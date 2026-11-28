@@ -1520,45 +1520,54 @@ impl Agent {
     }
 
     /// Peers that can answer a chat question without exposing a workspace to its model.
+    /// Like chat, this follows the saved allowlist without a restart.
     pub(crate) fn chat_context_peers(&self) -> HashSet<EndpointId> {
-        let trust = self.inner.trust.lock().unwrap();
-        self.inner
-            .peers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, peer)| trust.get(id).is_some() && live_context(peer))
-            .map(|(id, _)| *id)
-            .collect()
+        self.inner.with_chat_allowlist(|allowed| {
+            self.inner
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, peer)| allowed(id) && live_context(peer))
+                .map(|(id, _)| *id)
+                .collect()
+        })
     }
 
     /// Candidate sources only; previewing does not open a stream to any peer.
     pub(crate) fn chat_context_sources(&self, responder: Option<EndpointId>) -> Vec<EndpointId> {
-        self.chat_context_routes(responder)
+        self.chat_context_routes(responder, None)
             .map_or_else(Vec::new, |routes| {
                 routes.sources.into_iter().map(|(id, _, _)| id).collect()
             })
     }
 
-    fn chat_context_routes(&self, responder: Option<EndpointId>) -> Option<ContextRoutes> {
-        let trust = self.inner.trust.lock().unwrap();
-        let peers = self.inner.peers.lock().unwrap();
-        let expected = if let Some(id) = responder {
-            let peer = peers
-                .get(&id)
-                .filter(|p| trust.get(&id).is_some() && live_context(p))?;
-            Some((id, peer.conn_id))
-        } else {
-            None
-        };
-        let mut sources = peers
-            .iter()
-            .filter(|(id, peer)| trust.get(id).is_some() && live_context(peer))
-            .filter_map(|(id, peer)| Some((*id, peer.conn_id, peer.context_conn.clone()?)))
-            .collect::<Vec<_>>();
-        sources.sort_unstable_by_key(|(id, _, _)| *id);
-        sources.truncate(context::MAX_SOURCES);
-        Some(ContextRoutes { expected, sources })
+    /// The responder's route and the sources to ask, among the peers `previewed` (all
+    /// when `None`): picked before the limit, so a peer that connected after the preview
+    /// can't take the place of one it showed.
+    fn chat_context_routes(
+        &self,
+        responder: Option<EndpointId>,
+        previewed: Option<&[EndpointId]>,
+    ) -> Option<ContextRoutes> {
+        self.inner.with_chat_allowlist(|allowed| {
+            let peers = self.inner.peers.lock().unwrap();
+            let expected = if let Some(id) = responder {
+                let peer = peers.get(&id).filter(|p| allowed(&id) && live_context(p))?;
+                Some((id, peer.conn_id))
+            } else {
+                None
+            };
+            let mut sources = peers
+                .iter()
+                .filter(|(id, peer)| allowed(id) && live_context(peer))
+                .filter(|(id, _)| previewed.is_none_or(|shown| shown.contains(id)))
+                .filter_map(|(id, peer)| Some((*id, peer.conn_id, peer.context_conn.clone()?)))
+                .collect::<Vec<_>>();
+            sources.sort_unstable_by_key(|(id, _, _)| *id);
+            sources.truncate(context::MAX_SOURCES);
+            Some(ContextRoutes { expected, sources })
+        })
     }
 
     /// One-shot context only: never sent to the responder, an executor, or a task's store.
@@ -1571,15 +1580,13 @@ impl Agent {
         let Some(query) = context::Query::new(question) else {
             return Vec::new();
         };
-        let Some(ContextRoutes { expected, sources }) = self.chat_context_routes(responder) else {
+        let Some(ContextRoutes { expected, sources }) =
+            self.chat_context_routes(responder, previewed)
+        else {
             return Vec::new();
         };
         let mut lookups = tokio::task::JoinSet::new();
         for (id, conn_id, conn) in sources {
-            // A newly connected peer may not have been shown in the page's preview.
-            if previewed.is_some_and(|peers| !peers.contains(&id)) {
-                continue;
-            }
             let inner = self.inner.clone();
             let query = query.clone();
             lookups.spawn(async move {
@@ -1677,6 +1684,11 @@ impl Agent {
         let task_id = self.inner.new_task_id();
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
+        // A question follows the saved allowlist too, as chat does; the live one stays
+        // locked through the send.
+        if task.question_only && !self.inner.with_chat_allowlist(|allowed| allowed(&peer)) {
+            bail!("That responder is unavailable. Context is unavailable.");
+        }
         let trust = task.question_only.then(|| self.inner.trust.lock().unwrap());
         if trust
             .as_ref()
@@ -2241,15 +2253,16 @@ impl Inner {
         source: (EndpointId, u64),
         responder: Option<(EndpointId, u64)>,
     ) -> bool {
-        let trust = self.trust.lock().unwrap();
-        let peers = self.peers.lock().unwrap();
-        let live = |(id, seq)| {
-            trust.get(&id).is_some()
-                && peers
-                    .get(&id)
-                    .is_some_and(|peer| peer.conn_id == seq && live_context(peer))
-        };
-        live(source) && responder.is_none_or(live)
+        self.with_chat_allowlist(|allowed| {
+            let peers = self.peers.lock().unwrap();
+            let live = |(id, seq): (EndpointId, u64)| {
+                allowed(&id)
+                    && peers
+                        .get(&id)
+                        .is_some_and(|peer| peer.conn_id == seq && live_context(peer))
+            };
+            live(source) && responder.is_none_or(live)
+        })
     }
 
     /// Holds the live grants and connection stable through `use_roots`, which may
@@ -5413,6 +5426,93 @@ mod tests {
             .await
             .unwrap();
         }
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_removed_from_the_saved_allowlist_gets_no_questions_or_lookups() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(home.path(), "alice").unwrap();
+        let bob_profile = crate::profile::Profile::open_in(home.path(), "bob").unwrap();
+        let mut alice = local_peer("alice");
+        let mut bob = local_peer("bob");
+        let alice_id = alice.secret_key.public();
+        let bob_id = bob.secret_key.public();
+        (_, alice.trust) = profile
+            .update_trust(|trust| {
+                trust.allow(grant("bob", bob_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        alice.chat_context_profile = Some(profile.clone());
+        // Bob shares a note Alice's lookup finds while he is on her allowlist.
+        (_, bob.trust) = bob_profile
+            .update_trust(|trust| {
+                trust.allow(grant("alice", alice_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        let notes = bob_profile.data_folder().join("chat-context");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("flight.txt"), "Osprey release notes").unwrap();
+        (_, bob.shares) = bob_profile.update_shares(|_| Ok(())).unwrap();
+        bob.chat_context_profile = Some(bob_profile);
+        let (alice, _alice_events) = Agent::bind(alice).await.unwrap();
+        let (bob, _bob_events) = Agent::bind(bob).await.unwrap();
+        bob.connect(alice.addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !alice.chat_context_peers().contains(&bob_id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(alice.chat_context_sources(Some(bob_id)), [bob_id]);
+        assert_eq!(
+            alice.lookup_chat_context("Osprey", None, None).await.len(),
+            1,
+            "bob's note is found while he is allowlisted"
+        );
+
+        profile
+            .update_trust(|trust| {
+                assert!(trust.remove("bob"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            alice.trusted().get(&bob_id).is_some(),
+            "live allowlist is unchanged"
+        );
+        assert!(
+            !alice.chat_context_peers().contains(&bob_id),
+            "not offered to answer questions"
+        );
+        assert!(
+            alice.chat_context_sources(None).is_empty(),
+            "not previewed as a context source"
+        );
+        assert!(
+            alice.chat_context_routes(Some(bob_id), None).is_none(),
+            "no route to it as a responder"
+        );
+        assert!(
+            alice
+                .lookup_chat_context("Osprey", None, None)
+                .await
+                .is_empty(),
+            "no lookup goes to it"
+        );
+        let mut question = LlmTask::new(Provider::Copilot, "What changed in Osprey?");
+        question.question_only = true;
+        let Err(error) = alice.send_task(bob_id, question, None) else {
+            panic!("a question went to a peer removed from the saved allowlist");
+        };
+        assert_eq!(
+            error.to_string(),
+            "That responder is unavailable. Context is unavailable."
+        );
         alice.shutdown().await;
         bob.shutdown().await;
     }

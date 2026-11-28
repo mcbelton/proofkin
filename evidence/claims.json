@@ -72,10 +72,11 @@
     {
       "id": "CHAT-2",
       "area": "chat",
-      "claim": "Only the owner token can send or read private chat in the UI. An unavailable, revoked, or older recipient never downgrades a private message to a broadcast or changes its group. A removal saved by the CLI stops private chat both ways and removes the peer from new recipient options without a restart. Unrelated web allowlist edits preserve CLI removals.",
+      "claim": "Only the owner token can send or read private chat in the UI. An unavailable, revoked, or older recipient never downgrades a private message to a broadcast or changes its group. A removal saved by the CLI stops private chat both ways and removes the peer from new recipient options without a restart; the removed peer is also no longer offered to answer questions, asked for context, or sent a question. Unrelated web allowlist edits preserve CLI removals.",
       "tests": [
         "ui::private_chat_requires_the_owner_and_refuses_unavailable_recipients",
         "lib::agent::removing_a_connected_peer_from_the_saved_allowlist_stops_chat_both_ways",
+        "lib::agent::a_peer_removed_from_the_saved_allowlist_gets_no_questions_or_lookups",
         "ui::cli_peer_removal_updates_private_recipients_and_survives_a_web_allowlist_edit"
       ]
     },

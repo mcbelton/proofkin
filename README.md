@@ -2594,6 +2594,8 @@ proofkin --name me --providers copilot --serve --ui
   the activity feed, a model, or Proofkin's task history or logs. Restarting clears history;
   removing a peer in the web UI or with `proofkin peers remove` stops sending and receiving
   chat with that peer without restarting, but does not erase copies it already received.
+  The removed peer also stops being offered to answer questions and stops being asked for
+  context at once.
 
   Choose **Ask an agent** to send a question to a model instead of a chat conversation.
   Pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
