@@ -184,8 +184,12 @@ async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool)
     .expect("chat event arrived")
 }
 
-async fn chat_pages(home: &std::path::Path, legacy: Option<&str>) -> [ChatPage; 4] {
-    let identities = ["boss", "alice", "bob", "observer"].map(|name| (name, SecretKey::generate()));
+async fn chat_pages<const COUNT: usize>(
+    home: &std::path::Path,
+    names: [&str; COUNT],
+    legacy: Option<&str>,
+) -> [ChatPage; COUNT] {
+    let identities = names.map(|name| (name, SecretKey::generate()));
     let mut pages = Vec::new();
     for (name, key) in &identities {
         let mut config = AgentConfig::new(*name, key.clone());
@@ -212,12 +216,15 @@ async fn chat_pages(home: &std::path::Path, legacy: Option<&str>) -> [ChatPage; 
                 });
             }
         }
+        let profile = Profile::open_in(home, name).unwrap();
+        config.trust.save(&profile.trust_path()).unwrap();
+        config.chat_context_profile = Some(profile.clone());
         let (agent, events) = Agent::bind(config).await.unwrap();
         let server = ui::start(
             agent.clone(),
             events,
             UiInfo {
-                profile: Profile::open_in(home, name).unwrap(),
+                profile,
                 network: Network::Local,
                 serving: false,
                 access: Access::ReadOnly,
@@ -241,7 +248,7 @@ async fn chat_pages(home: &std::path::Path, legacy: Option<&str>) -> [ChatPage; 
         });
     }
     let Ok(pages) = pages.try_into() else {
-        panic!("expected four chat pages");
+        panic!("expected {COUNT} chat pages");
     };
     pages
 }
@@ -276,10 +283,68 @@ fn chat_reply(item: &Value, by: &ChatPage) -> Vec<String> {
         .collect()
 }
 
+async fn wait_for_chat_listing(events: &mut Lines<BufReader<TcpStream>>, id: &str, offered: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            if let Some(data) = line.strip_prefix("data: ") {
+                let update: Value = serde_json::from_str(data).unwrap();
+                if update["type"] == "peers"
+                    && update["peers"][0]["id"] == id
+                    && update["peers"][0]["private_chat"] == offered
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("an open page learns whether Alice is an eligible recipient");
+}
+
+#[tokio::test]
+async fn cli_peer_removal_updates_private_recipients_and_survives_a_web_allowlist_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice] = chat_pages(home.path(), ["boss", "alice"], None).await;
+    let mut live = boss.events("/api/events").await;
+    connect_chat(&boss, &alice).await;
+    wait_for_chat_listing(&mut live, &alice.id(), true).await;
+
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            assert!(trust.remove("alice"));
+            Ok(())
+        })
+        .unwrap();
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["peers"][0]["id"], alice.id());
+    assert_eq!(state["peers"][0]["private_chat"], false);
+    wait_for_chat_listing(&mut live, &alice.id(), false).await;
+
+    let new_peer = SecretKey::generate().public();
+    let body = serde_json::json!({"ticket": new_peer.to_string(), "name": "another"});
+    let added = boss.call("POST", "/api/trust", Some(body)).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let saved = profile.trust().unwrap();
+    assert!(saved.get(&new_peer).is_some());
+    assert!(
+        saved.get(&alice.agent.id()).is_none(),
+        "do not restore the removed peer"
+    );
+    assert!(
+        boss.agent.trusted().get(&alice.agent.id()).is_some(),
+        "do not reload the live list"
+    );
+    boss.agent.shutdown().await;
+    alice.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn private_chat_with_boss_and_peers_keeps_history_and_live_events_private() {
     let home = tempfile::tempdir().unwrap();
-    let [boss, alice, bob, observer] = chat_pages(home.path(), None).await;
+    let [boss, alice, bob, observer] =
+        chat_pages(home.path(), ["boss", "alice", "bob", "observer"], None).await;
     for (left, right) in [
         (&boss, &alice),
         (&boss, &bob),
@@ -422,7 +487,8 @@ async fn private_chat_with_boss_and_peers_keeps_history_and_live_events_private(
 #[tokio::test]
 async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
     let home = tempfile::tempdir().unwrap();
-    let [boss, alice, bob, late] = chat_pages(home.path(), None).await;
+    let [boss, alice, bob, late] =
+        chat_pages(home.path(), ["boss", "alice", "bob", "observer"], None).await;
     connect_chat(&boss, &alice).await;
     connect_chat(&boss, &bob).await;
     let mut alice_private = alice.events("/api/private-chat/events").await;
@@ -430,7 +496,7 @@ async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
     let mut alice_activity = alice.events("/api/events").await;
     let mut late_private = late.events("/api/private-chat/events").await;
 
-    // Select All uses this snapshot of eligible endpoints, not an "all" audience flag.
+    // The API takes explicit endpoint ids; the page's Select All is tested in Node.
     let snapshot = boss.call("GET", "/api/state", None).await.json();
     let all: Vec<_> = snapshot["peers"]
         .as_array()
@@ -440,6 +506,7 @@ async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
         .map(|peer| peer["id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(all, vec![alice.id(), bob.id()]);
+    connect_chat(&boss, &late).await;
     let result = boss.private("private select all", all).await;
     assert_eq!(result.status, 200, "{}", result.body);
     assert_eq!(result.json()["sent"], 2);
@@ -450,7 +517,6 @@ async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
         first["members"]
     );
 
-    connect_chat(&boss, &late).await;
     assert_eq!(
         boss.private("same group", chat_reply(&first, &boss))
             .await
@@ -487,7 +553,12 @@ async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
 #[tokio::test]
 async fn private_chat_requires_the_owner_and_refuses_unavailable_recipients() {
     let home = tempfile::tempdir().unwrap();
-    let [boss, alice, legacy, offline] = chat_pages(home.path(), Some("bob")).await;
+    let [boss, alice, legacy, offline] = chat_pages(
+        home.path(),
+        ["boss", "alice", "bob", "observer"],
+        Some("bob"),
+    )
+    .await;
     connect_chat(&boss, &alice).await;
     connect_chat(&boss, &legacy).await;
     let mut alice_private = alice.events("/api/private-chat/events").await;
@@ -845,6 +916,193 @@ async fn ask_context(by: &ChatPage, target: &str) -> Response {
         Some(json!({ "target": target, "provider": "copilot", "prompt": "When does Osprey launch?" })),
     )
     .await
+}
+
+#[tokio::test]
+async fn chat_context_preview_shows_the_words_to_hash_and_the_candidate_peers() {
+    let home = tempfile::tempdir().unwrap();
+    let boss_key = SecretKey::generate();
+    let source_key = SecretKey::generate();
+    let calls = Arc::new(ChatResponder::default());
+    let boss = model_chat_page(
+        home.path(),
+        "boss",
+        boss_key.clone(),
+        ("source", source_key.public()),
+        calls.clone(),
+    )
+    .await;
+    let source = model_chat_page(
+        home.path(),
+        "source",
+        source_key,
+        ("boss", boss_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    let body = json!({
+        "target": "local",
+        "prompt": concat!("When does Osprey launch? OSPREY, one two three four five six seven eight ",
+            "nine ten eleven twelve thirteen fourteen fifteen sixteen"),
+    });
+    let preview = |body| boss.call("POST", "/api/chat/context-preview", Some(body));
+    let offline = preview(body.clone()).await;
+    assert_eq!(offline.status, 200);
+    assert_eq!(offline.json()["peers"], json!([]));
+    connect_chat(&boss, &source).await;
+    let online = preview(body).await;
+    assert_eq!(online.status, 200, "{}", online.body);
+    assert!(online.headers.contains("cache-control: no-store"));
+    assert_eq!(
+        online.json(),
+        json!({
+            "words": ["osprey", "launch", "one", "two", "three", "four", "five", "six", "seven",
+                      "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"],
+            "peers": [source.id()],
+        })
+    );
+    let no_words = preview(json!({ "target": source.id(), "prompt": "What can I do?" })).await;
+    assert_eq!(no_words.json(), json!({ "words": [], "peers": [] }));
+    assert!(calls.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        boss.call("GET", "/api/state", None).await.json()["tasks"],
+        json!([])
+    );
+    boss.agent.shutdown().await;
+    source.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_question_without_lookup_sends_no_context_query() {
+    let home = tempfile::tempdir().unwrap();
+    let source_key = SecretKey::generate();
+    let source = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(source_key.clone())
+        .alpns(vec![proofkin::protocol::ALPN.to_vec()])
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let calls = Arc::new(ChatResponder::default());
+    let boss = model_chat_page(
+        home.path(),
+        "boss",
+        SecretKey::generate(),
+        ("source", source_key.public()),
+        calls.clone(),
+    )
+    .await;
+    // Observe the request at the peer, not just the absence of excerpts in the UI.
+    let (conn, _send, _recv) = tokio::time::timeout(Duration::from_secs(10), async {
+        let addr = source.addr();
+        let (dial, conn) = tokio::join!(boss.agent.connect(addr.clone()), async {
+            source.accept().await.unwrap().await.unwrap()
+        });
+        dial.unwrap();
+        let (mut send, recv) = conn.accept_bi().await.unwrap();
+        let hello =
+            json!({ "type": "hello", "name": "source", "addr": addr, "chat_context": true });
+        send.write_all(hello.to_string().as_bytes()).await.unwrap();
+        send.write_all(&[10]).await.unwrap();
+        while !boss.agent.peers().iter().any(|peer| peer.id == source.id()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (conn, send, recv)
+    })
+    .await
+    .expect("the source advertised a context connection");
+    let prompt = "When does Osprey launch?";
+    let preview = boss
+        .call(
+            "POST",
+            "/api/chat/context-preview",
+            Some(json!({ "target": "local", "prompt": prompt })),
+        )
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    let preview = preview.json();
+    assert_eq!(preview["words"], json!(["osprey", "launch"]));
+    assert_eq!(preview["peers"], json!([source.id().to_string()]));
+    let skipped = boss
+        .call(
+            "POST",
+            "/api/chat/ask",
+            Some(json!({
+                "target": "local", "provider": "copilot", "prompt": prompt, "lookup_context": false,
+            })),
+        )
+        .await;
+    assert_eq!(skipped.status, 200, "{}", skipped.body);
+    assert_eq!(
+        skipped.json()["context"],
+        json!({ "status": "skipped", "excerpts": [] })
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while calls.calls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the question still reached the model");
+    assert_eq!(calls.calls.lock().unwrap()[0].prompt, prompt);
+
+    let unpreviewed = boss
+        .call(
+            "POST",
+            "/api/chat/ask",
+            Some(json!({
+                "target": "local", "provider": "copilot", "prompt": prompt, "context_peers": [],
+            })),
+        )
+        .await;
+    assert_eq!(unpreviewed.status, 200, "{}", unpreviewed.body);
+    assert_eq!(unpreviewed.json()["context"]["status"], "unavailable");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), conn.accept_bi())
+            .await
+            .is_err(),
+        "previewing, opting out and excluding a peer must not open a context stream"
+    );
+
+    // With lookup on, the same source receives precisely the hashes from the preview.
+    let observe = async {
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        assert_eq!(recv.read_u32().await.unwrap(), 4);
+        let mut target = [0; 4];
+        recv.read_exact(&mut target).await.unwrap();
+        assert_eq!(&target, b"null");
+        send.write_all(&4u32.to_be_bytes()).await.unwrap();
+        send.write_all(b"true").await.unwrap();
+        let len = recv.read_u32().await.unwrap() as usize;
+        let mut bytes = vec![0; len];
+        recv.read_exact(&mut bytes).await.unwrap();
+        send.write_all(&2u32.to_be_bytes()).await.unwrap();
+        send.write_all(b"[]").await.unwrap();
+        send.finish().unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let request = boss.call(
+        "POST",
+        "/api/chat/ask",
+        Some(json!({
+            "target": "local", "provider": "copilot", "prompt": prompt,
+            "context_peers": preview["peers"],
+        })),
+    );
+    let (answer, query) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request, observe)
+    })
+    .await
+    .expect("enabled lookup sent a query");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let terms = ["osprey", "launch"]
+        .map(|word| proofkin::evidence::sha256_hex(word.as_bytes()))
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(query, json!({ "terms": terms }));
+    boss.agent.shutdown().await;
+    source.close().await;
 }
 
 #[tokio::test]
@@ -4552,6 +4810,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/m365.js",
         "/tools.js",
         "/plan-text.js",
+        "/chat-audience.js",
         "/plan-builder.js",
         "/workers.js",
         "/factory.js",
@@ -4631,6 +4890,22 @@ fn the_plan_editor_keeps_plans_valid() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the plan editor's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn chat_page_keeps_private_audiences_fixed_and_blocks_unavailable_recipients() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_audience.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat audience tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

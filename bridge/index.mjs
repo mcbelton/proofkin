@@ -9,9 +9,12 @@
 //            usage: input_tokens (cached ones included), cached_input_tokens, output_tokens and
 //            cost_usd, each only when the SDK reports it)
 // stdout is reserved for protocol lines; all logging goes to stderr.
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { readFile, readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 
 console.log = console.info = console.debug = (...args) => console.error(...args);
@@ -355,21 +358,122 @@ export function codexConfigModel(home = process.env.CODEX_HOME ?? join(homedir()
   return undefined;
 }
 
-let codex, codexForQuestions;
-async function runCodex({ prompt, cwd, model, effort, access, mcp, question_only }, abortController) {
+function spawnCodexQuestion(args, options) {
+  // Use the SDK's bundled executable, not a CLI on PATH or the npm launcher:
+  // aborting the native child also stops it on Windows.
+  const require = createRequire(import.meta.url);
+  const { platform, arch } = process;
+  const targetOs = { darwin: "apple-darwin", linux: "unknown-linux-musl", win32: "pc-windows-msvc" }[platform];
+  const targetArch = { x64: "x86_64", arm64: "aarch64" }[arch];
+  if (!targetOs || !targetArch) throw new Error(`Codex does not ship for ${platform}-${arch}`);
+  const bundled = createRequire(require.resolve("@openai/codex/package.json"));
+  const root = dirname(bundled.resolve(`@openai/codex-${platform}-${arch}/package.json`));
+  const vendor = join(root, "vendor", `${targetArch}-${targetOs}`);
+  const name = platform === "win32" ? "codex.exe" : "codex";
+  const binary = [join(vendor, "bin", name), join(vendor, "codex", name)].find(existsSync);
+  if (!binary) throw new Error("Bundled Codex executable not found; run proofkin setup");
+  return spawn(binary, args, options);
+}
+
+async function codexSessionModel(thread, startedAt) {
+  if (typeof thread !== "string" || !/^[a-f0-9-]{36}$/i.test(thread)) return undefined;
+  // Exec's JSON events need not name the model. Read the turn metadata for this
+  // invocation, never config.toml (which a question doesn't load).
+  const home = process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  for (const offset of [0, -1, 1]) {
+    const date = new Date(startedAt + offset * 86_400_000).toISOString().slice(0, 10).split("-");
+    const dir = join(home, "sessions", ...date);
+    try {
+      const files = await readdir(dir);
+      const file = files.find((name) => name.startsWith("rollout-") && name.endsWith(`-${thread}.jsonl`));
+      if (!file) continue;
+      const rollout = await readFile(join(dir, file), "utf8");
+      for (const line of rollout.split(String.fromCharCode(10))) {
+        if (!line.trim()) continue;
+        const entry = JSON.parse(line);
+        if (entry.type === "turn_context" && typeof entry.payload?.model === "string") return entry.payload.model;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") console.error("codex: could not read the question's model metadata");
+    }
+  }
+  return undefined;
+}
+
+async function runCodexQuestion({ prompt, cwd, model, effort }, signal, launch) {
+  // The SDK exposes configuration overrides, but --ignore-user-config is an exec
+  // flag. Overrides alone merge with the user's MCP servers, hooks and other settings.
+  const args = ["exec", "--json", "--ignore-user-config", "--cd", cwd, "--skip-git-repo-check",
+    "--sandbox", "read-only", "-c", 'approval_policy="never"',
+    "-c", 'cli_auth_credentials_store="file"',
+    "-c", 'web_search="disabled"', "-c", "sandbox_workspace_write.network_access=false",
+    "-c", "features.shell_tool=false", "-c", "features.unified_exec=false",
+    "-c", "features.apply_patch_freeform=false"];
+  if (model) args.push("--model", model);
+  if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+  args.push("-"); // Pass the question as stdin, never as an option or a shell command.
+
+  const startedAt = Date.now();
+  const child = launch(args, { cwd, signal, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  let spawnError, inputError, stderr = "";
+  child.on("error", (error) => { spawnError = error; });
+  child.stdin.on("error", (error) => { inputError = error; });
+  child.stderr.setEncoding("utf8").on("data", (text) => { stderr = (stderr + text).slice(-8192); });
+  child.stdin.end(prompt);
+
+  let thread, reportedModel, usage, failure, finalResponse = "";
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line) continue;
+      const event = JSON.parse(line);
+      switch (event.type) {
+        case "thread.started":
+          thread = event.thread_id;
+          break;
+        case "turn.started":
+          reportedModel = typeof event.model === "string" ? event.model : undefined;
+          break;
+        case "item.completed":
+          if (event.item.type === "agent_message") finalResponse = event.item.text;
+          break;
+        case "turn.completed":
+          usage = event.usage;
+          break;
+        case "turn.failed":
+          failure = event.error.message;
+          break;
+      }
+    }
+    const code = await closed;
+    signal.throwIfAborted();
+    if (spawnError) throw spawnError;
+    if (failure) throw new Error(failure);
+    if (code !== 0) throw new Error(stderr.trim() || `Codex exited (${code})`);
+    if (inputError) throw inputError;
+    const used = reportedModel || model || await codexSessionModel(thread, startedAt);
+    return { text: finalResponse, model: used, effort: effort ?? undefined, usage: codexUsage({ usage }) };
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
+}
+
+let codex;
+export async function runCodex(request, abortController, {
+  launch = spawnCodexQuestion,
+  loadSdk = () => import("@openai/codex-sdk"),
+} = {}) {
+  const { prompt, cwd, model, effort, access, mcp, question_only } = request;
   if (Object.keys(mcp ?? {}).length > 0) throw new Error("Codex tasks can't use MCP servers here");
-  const { Codex } = await import("@openai/codex-sdk");
+  if (question_only) return runCodexQuestion(request, abortController.signal, launch);
+  const { Codex } = await loadSdk();
   codex ??= new Codex({
     // Credentials live in this agent's own CODEX_HOME (set by proofkin), never the OS keyring.
     config: { cli_auth_credentials_store: "file" },
   });
-  if (question_only) {
-    codexForQuestions ??= new Codex({ config: {
-      cli_auth_credentials_store: "file",
-      features: { shell_tool: false, unified_exec: false, apply_patch_freeform: false },
-    } });
-  }
-  const thread = (question_only ? codexForQuestions : codex).startThread({
+  const thread = codex.startThread({
     workingDirectory: cwd,
     model: model ?? undefined,
     modelReasoningEffort: effort ?? undefined,

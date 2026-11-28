@@ -236,6 +236,7 @@ for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
 Object.assign(fields, {
   "chat-ask": {}, "send-btn": {}, "chat-audience": {}, "chat-error": {},
   "chat-input": { value: "", focus() {} },
+  "chat-lookup": { checked: true }, "chat-lookup-preview": {}, "chat-lookup-error": {},
   "chat-context": {
     replaceChildren() { this.children = []; },
     append(...nodes) { this.children.push(...nodes); },
@@ -255,7 +256,8 @@ const submitter = script.slice(script.indexOf("async function submitComposer("),
 const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
   [code, renderer, submitter, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
   {
-    state: fakeState, chat: fakeChat, chatRecipients: () => [],
+    state: fakeState, chat: fakeChat, AbortController,
+    setTimeout(fn) { return queueMicrotask(fn); }, clearTimeout() {},
     $: (sel) => fields[sel.slice(1)],
     el: (tag, attrs, ...children) => Object.assign({ tag, children }, attrs),
     providerLabel: (value) => value, chatName: (id) => id,
@@ -263,7 +265,9 @@ const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
     upsertTask(task) { dispatched.push(task); },
     api: async (url, opts) => {
       posted.push([url, JSON.parse(opts.body)]);
+      if (url.endsWith("context-preview")) return { words: ["server-word"], peers: ["source-peer"] };
       if (!url.endsWith("ask")) return { sent: 1 };
+      if (!JSON.parse(opts.body).lookup_context) return { target: "named-peer", context: { status: "skipped" } };
       return { target: "named-peer", context: { status: "available", excerpts: [
         { text: snippet, source: { peer: "named-peer", share: "data", file: "chat-context/note.txt", line: 2 } },
       ] } };
@@ -281,9 +285,16 @@ async function checkChatSubmit() {
   fields["chat-effort"].value = "high";
   renderChatAsk();
   fields["chat-input"].value = "Question";
+  renderChatAsk();
+  assert.strictEqual(fields["send-btn"].disabled, true, "wait for what the lookup would send");
+  await new Promise(setImmediate);
+  assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Question" }]);
+  assert.strictEqual(fields["chat-lookup-preview"].textContent,
+    "Looks up context: the hashed words server-word go to source-peer. A peer can guess common words from them.");
   await submitComposer();
   assert.deepStrictEqual(posted.pop(), ["/api/chat/ask", {
     target: "named-peer", provider: "copilot", prompt: "Question", model: "small", effort: "high",
+    lookup_context: true, context_peers: ["source-peer"],
   }]);
   const panel = fields["chat-context"];
   const excerpt = panel.children[1].children[0].children[0];
@@ -295,6 +306,16 @@ async function checkChatSubmit() {
   assert.strictEqual(panel.children[0].text, "Context is unavailable.");
   showChatContext();
   assert(panel.hidden && panel.children.length === 0, "ephemeral results can be cleared");
+  fields["chat-lookup"].checked = false;
+  fields["chat-input"].value = "Without context";
+  renderChatAsk();
+  assert.strictEqual(fields["chat-lookup-preview"].textContent, "No peer will receive a context lookup.");
+  await submitComposer();
+  assert.deepStrictEqual(posted.splice(0), [["/api/chat/ask", {
+    target: "named-peer", provider: "copilot", prompt: "Without context", model: "small", effort: "high",
+    lookup_context: false,
+  }]]);
+  assert(panel.hidden, "opt-out is not shown as a failed lookup");
   fakeChat.active = "all";
   fields["chat-input"].value = "Plain text";
   await submitComposer();

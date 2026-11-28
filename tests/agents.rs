@@ -5703,6 +5703,157 @@ async fn delegated_tasks_report_their_place_in_the_queue_and_the_worker_its_load
     .await;
 }
 
+struct ChatQuestionModel {
+    calls: Mutex<Vec<String>>,
+    finish: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl Executor for ChatQuestionModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.calls.lock().unwrap().push(task.prompt.clone());
+        if task.prompt == "hold slot" {
+            self.finish.acquire().await?.forget();
+            return Ok(Ran::new("slot freed", None));
+        }
+        anyhow::bail!("provider error for: {}", task.prompt);
+    }
+}
+
+#[tokio::test]
+async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_running_them() {
+    use proofkin::agent::MAX_CONCURRENT_TASKS;
+    use proofkin::models::Offered;
+
+    let executor = Arc::new(ChatQuestionModel {
+        calls: Mutex::default(),
+        finish: tokio::sync::Semaphore::new(0),
+    });
+    let mut worker = Node::new("worker");
+    worker.executor = Some(executor.clone());
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    let offered = |id: &str, effort: &str| Offered {
+        id: id.into(),
+        efforts: vec![effort.into()],
+        ..Offered::default()
+    };
+    worker.set_offers(
+        Provider::Copilot,
+        vec![offered("osprey", "high"), offered("kite", "high")],
+    );
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let send = |task| boss.send_task(worker.id(), task, None).unwrap();
+    let blockers: Vec<_> = (0..MAX_CONCURRENT_TASKS)
+        .map(|_| send(LlmTask::new(Provider::Copilot, "hold slot")))
+        .collect();
+    wait_until(|| executor.calls.lock().unwrap().len() == MAX_CONCURRENT_TASKS).await;
+    let questions: Vec<_> = [
+        ("osprey", None, "osprey isn't offered by this responder"),
+        (
+            "osprey",
+            Some("high"),
+            "osprey isn't offered by this responder",
+        ),
+        ("kite", Some("high"), "high isn't supported by kite"),
+    ]
+    .into_iter()
+    .map(|(model, effort, why)| {
+        let mut task = LlmTask::new(Provider::Copilot, "an admitted question");
+        task.question_only = true;
+        task.model = Some(model.into());
+        task.effort = effort.map(str::to_owned);
+        task.exact_effort = task.effort.is_some();
+        (send(task), why)
+    })
+    .collect();
+    wait_until(|| {
+        boss.peers()[0].load.is_some_and(|load| {
+            load.running as usize == MAX_CONCURRENT_TASKS && load.queued as usize == questions.len()
+        })
+    })
+    .await;
+
+    worker.set_offers(Provider::Copilot, vec![offered("kite", "low")]);
+    executor.finish.add_permits(MAX_CONCURRENT_TASKS);
+    let deadline = Duration::from_secs(10);
+    for (question, why) in questions {
+        let result = timeout(deadline, question.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!result.ok && !result.refused);
+        assert_eq!(result.output, why);
+    }
+    for blocker in blockers {
+        let result = timeout(deadline, blocker.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.ok, "{}", result.output);
+    }
+    assert_eq!(
+        *executor.calls.lock().unwrap(),
+        vec!["hold slot"; MAX_CONCURRENT_TASKS]
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_chat_questions_audit_a_fixed_reason_instead_of_provider_text() {
+    let home = tempfile::tempdir().unwrap();
+    let audit = home.path().join("audit.jsonl");
+    let mut worker = Node::new("worker");
+    worker.executor = Some(Arc::new(ChatQuestionModel {
+        calls: Mutex::default(),
+        finish: tokio::sync::Semaphore::new(0),
+    }));
+    worker.audit = Some(Arc::new(AuditLog::new(audit.clone())));
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let mut question = LlmTask::new(Provider::Copilot, "private question about Osprey");
+    question.question_only = true;
+    let normal = LlmTask::new(Provider::Copilot, "ordinary task");
+    for task in [question, normal] {
+        let detail = format!("provider error for: {}", task.prompt);
+        let sent = boss.send_task(worker.id(), task, None).unwrap();
+        let result = timeout(Duration::from_secs(10), sent.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.output, detail, "the requester still gets the error");
+    }
+    let entries = AuditLog::read(&audit, 10).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].outcome, Outcome::Failed);
+    assert_eq!(entries[0].error.as_deref(), Some("the provider failed"));
+    assert_eq!(
+        entries[1].error.as_deref(),
+        Some("provider error for: ordinary task")
+    );
+    assert!(
+        !std::fs::read_to_string(&audit)
+            .unwrap()
+            .contains("private question about Osprey")
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 struct EditStarted {
     workspace: std::path::PathBuf,
     finish: oneshot::Sender<()>,

@@ -16,6 +16,7 @@ use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 use super::{ApiError, AppState, TaskBody, bad_request, now_ms, start_task_with};
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
+use crate::chat_context;
 use crate::llm::Provider;
 
 const LIMIT: usize = 200;
@@ -103,6 +104,42 @@ pub(super) async fn public(
     Ok(Json(json!({ "sent": sent })))
 }
 
+fn chat_responder(target: &str) -> Result<Option<EndpointId>, ApiError> {
+    if target == "local" {
+        return Ok(None);
+    }
+    target
+        .parse::<EndpointId>()
+        .map(Some)
+        .map_err(|_| bad_request("Choose this agent or one connected peer to answer."))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ContextPreviewBody {
+    target: String,
+    prompt: String,
+}
+
+pub(super) async fn context_preview(
+    State(app): State<AppState>,
+    body: Result<Json<ContextPreviewBody>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(body) = body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
+    let responder = chat_responder(&body.target)?;
+    let words = chat_context::query_words(&body.prompt);
+    let peers = if words.is_empty() {
+        Vec::new()
+    } else {
+        app.agent
+            .chat_context_sources(responder)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
+    };
+    Ok(no_store(Json(json!({ "words": words, "peers": peers }))))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AskBody {
@@ -111,6 +148,8 @@ pub(super) struct AskBody {
     prompt: String,
     model: Option<String>,
     effort: Option<String>,
+    lookup_context: Option<bool>,
+    context_peers: Option<Vec<String>>,
 }
 
 /// Only the question is dispatched. Excerpts are a separate, one-shot reply to the owner.
@@ -119,14 +158,21 @@ pub(super) async fn ask(
     body: Result<Json<AskBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
-    let responder = if body.target == "local" {
-        None
-    } else {
+    let responder = chat_responder(&body.target)?;
+    let lookup = body.lookup_context.unwrap_or(true);
+    let previewed = if let Some(peers) = body.context_peers {
+        if peers.len() > chat_context::MAX_SOURCES {
+            return Err(bad_request("Too many context sources."));
+        }
         Some(
-            body.target
-                .parse::<EndpointId>()
-                .map_err(|_| bad_request("Choose this agent or one connected peer to answer."))?,
+            peers
+                .iter()
+                .map(|id| id.parse::<EndpointId>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| bad_request("Invalid context source."))?,
         )
+    } else {
+        None
     };
     let body = TaskBody {
         target: body.target,
@@ -140,12 +186,25 @@ pub(super) async fn ask(
         attempts: None,
     };
     let task = start_task_with(&app, body, None, true)?;
-    let excerpts: Vec<_> = app.agent.lookup_chat_context(&task.prompt, responder).await
-        .into_iter().map(|(peer, hit)| json!({
-            "text": hit.text,
-            "source": { "peer": peer.to_string(), "share": hit.share, "file": hit.file, "line": hit.line },
-        })).collect();
-    let status = if excerpts.is_empty() {
+    let hits = if lookup {
+        app.agent
+            .lookup_chat_context(&task.prompt, responder, previewed.as_deref())
+            .await
+    } else {
+        Vec::new()
+    };
+    let excerpts: Vec<_> = hits
+        .into_iter()
+        .map(|(peer, hit)| {
+            json!({
+                "text": hit.text,
+                "source": { "peer": peer.to_string(), "share": hit.share, "file": hit.file, "line": hit.line },
+            })
+        })
+        .collect();
+    let status = if !lookup {
+        "skipped"
+    } else if excerpts.is_empty() {
         "unavailable"
     } else {
         "available"

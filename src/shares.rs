@@ -170,15 +170,16 @@ impl ShareStore {
     /// The owner's shares from `path` plus the built-in `data` share at `data`.
     pub fn load(path: &Path, data: PathBuf) -> Result<Self> {
         let mut store = Self::with_data(data);
-        if path.is_file() {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let saved: ShareStore = serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", path.display()))?;
-            store
-                .shares
-                .extend(saved.shares.into_iter().filter(|s| s.name != DATA_SHARE));
-        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let saved: ShareStore =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        store
+            .shares
+            .extend(saved.shares.into_iter().filter(|s| s.name != DATA_SHARE));
         Ok(store)
     }
 
