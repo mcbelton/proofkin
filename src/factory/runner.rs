@@ -1607,6 +1607,7 @@ mod tests {
                 commit: Some("c".into()),
                 files: files.iter().map(|f| (*f).to_owned()).collect(),
                 patch_sha256: None,
+                merged: None,
                 left_out: Vec::new(),
             });
         }

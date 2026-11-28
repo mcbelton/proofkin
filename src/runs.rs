@@ -748,6 +748,9 @@ impl RunRecord {
                     }
                     None => md += &format!("- No changes committed (branch `{}`)\n", git.branch),
                 }
+                if let Some(merged) = &git.merged {
+                    md += &format!("- {}\n", merged.sentence());
+                }
             }
             for c in e.checks.iter().filter(|c| !c.passed) {
                 md += &format!(

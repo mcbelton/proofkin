@@ -432,6 +432,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
         commit: Some("c0ffee".repeat(7)),
         files: vec!["report.rs".into()],
         patch_sha256: None,
+        merged: None,
         left_out: Vec::new(),
     });
     let states: std::collections::BTreeMap<String, StepState> = [(

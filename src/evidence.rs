@@ -55,10 +55,37 @@ pub struct GitCommit {
     pub files: Vec<String>,
     /// SHA-256 of the patch (`git diff base commit --binary`), sent alongside.
     pub patch_sha256: Option<String>,
+    /// The earlier work the task started from, when it no longer applied to the repository as
+    /// it was then and was merged onto it (absent otherwise, so other records sign as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<Merged>,
     /// Build and tool caches the task made that the commit left out (folders end with
     /// `/`), for the task's report. Not part of the record: older peers verify it as before.
     #[serde(skip)]
     pub left_out: Vec<String>,
+}
+
+/// Earlier work a task started from (an earlier step's or run's, or its own before a sign-off
+/// asked for changes) that was made on an older version of the repository, merged onto the
+/// version the task started from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Merged {
+    /// The files that didn't merge cleanly, whose conflicts the task's model resolved
+    /// (nothing is committed with conflict markers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+}
+
+impl Merged {
+    /// What a task's result and its run's report say about it.
+    pub fn sentence(&self) -> String {
+        let had = match self.conflicts.len() {
+            0 => "no file had conflicts".to_owned(),
+            1 => "1 file had conflicts, which it resolved".to_owned(),
+            n => format!("{n} files had conflicts, which it resolved"),
+        };
+        format!("Its earlier work was merged onto the current repository ({had})")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +376,9 @@ impl Evidence {
                 }
                 None => text += &format!("**No changes** committed (branch `{}`)\n", git.branch),
             }
+            if let Some(merged) = &git.merged {
+                text += &format!("{}\n", merged.sentence());
+            }
             if !git.left_out.is_empty() {
                 text += &format!(
                     "**Left out** of the commit (build and tool caches the task made): {}\n",
@@ -596,6 +626,35 @@ pub fn resume_prompt(task: &str, why: &str) -> String {
         "Your previous attempt at this task stopped before you finished:\n{}\nWhat it changed is \
          still in your folder: check it, finish the task, then stop.\n",
         crate::boundary::wrap("why the run stopped", why.trim())
+    );
+    let task = task
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(task);
+    crate::boundary::guard(&(prompt + "\n---\nThe task:\n" + task))
+}
+
+/// The prompt for a task whose earlier work was made on an older version of the repository
+/// and merged onto the current one, with conflicts in files `named` (Markdown): resolve them
+/// first, then do the task.
+pub fn merge_prompt(task: &str, named: &str) -> String {
+    let task = task
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(task);
+    crate::boundary::guard(&format!(
+        "## Merge conflicts with the repository\n\nThe work this step starts from was made on an \
+         older version of the repository. It was merged onto the current one, but these files \
+         have conflicts, marked `<<<<<<<`, `=======` and `>>>>>>>`: {named}. Resolve each \
+         first, keeping both sides' intent, then do the task.\n\n---\n{task}"
+    ))
+}
+
+/// The prompt for another attempt after the last one left conflict markers in files `named`
+/// (Markdown, with their lines): resolve them, then finish the task.
+pub fn markers_prompt(task: &str, named: &str) -> String {
+    let prompt = format!(
+        "Your previous attempt at this task left conflict markers (`<<<<<<<`, `=======` and \
+         `>>>>>>>`) in these files: {named}. Nothing is committed with them: resolve each, \
+         keeping both sides' intent, finish the task, then stop.\n"
     );
     let task = task
         .strip_prefix(crate::boundary::DIRECTIVE)

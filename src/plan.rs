@@ -6529,6 +6529,7 @@ send after ok @workiq apply=work",
                 commit: commit.map(Into::into),
                 files: vec!["parser.rs".into()],
                 patch_sha256: None,
+                merged: None,
                 left_out: Vec::new(),
             });
             StepState::Done {
@@ -6812,6 +6813,7 @@ send after ok @workiq apply=work",
             commit: Some("c1".into()),
             files: vec!["x".into()],
             patch_sha256: Some(crate::evidence::sha256_hex(patch.as_bytes())),
+            merged: None,
             left_out: Vec::new(),
         });
         let states: BTreeMap<String, StepState> = [(
@@ -6872,6 +6874,7 @@ send after ok @workiq apply=work",
                 commit: Some(format!("{branch}-commit")),
                 files: vec!["x".into()],
                 patch_sha256: None,
+                merged: None,
                 left_out: Vec::new(),
             });
             StepState::Done {
