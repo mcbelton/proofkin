@@ -147,6 +147,32 @@ function modelPickerOptions(agents, provider, previous, local = false, listing =
   return { models, model, efforts, effort, fixed: pick.fixed };
 }
 
+/** Chat keeps an explicit choice visible when the responder stops offering it. */
+function chatModelOptions(responder, provider, previous) {
+  const menu = modelMenu([responder], provider);
+  const offers = responder.offers?.[provider];
+  if (offers?.length) menu.models = menu.models.filter((m) => offers.some((o) => sameModel(m.id, o.id)));
+  const listed = previous.model && menu.models.find((m) => sameModel(m.id, previous.model));
+  const model = listed?.id ?? previous.model;
+  const missingModel = Boolean(model && !listed);
+  const rest = menu.models.filter((m) => m.id === model || !sameModel(m.id, menu.defaultModel ?? ""));
+  const models = [{ value: "", text: menu.defaultModel ? `${menu.defaultModel} (default)` : "Its default" }]
+    .concat(modelOptionData(rest));
+  const unavailable = (value) => ({ value, text: `${value} (unavailable)`, disabled: true });
+  if (missingModel) models.push(unavailable(model));
+
+  const pick = effortChoices(menu, model);
+  const fitted = provider === "claude" && pick.fitted === "minimal" ? "low" : pick.fitted;
+  const levels = responder.exact_effort && !missingModel
+    ? pick.levels.filter((e) => provider !== "claude" || e !== "minimal") : [];
+  const efforts = [{ value: "", text: pick.fixed ? "None for this model" : fitted ? `${fitted} (default)` : "Its default" }]
+    .concat(levels.map((e) => ({ value: e, text: e })));
+  const effort = previous.effort;
+  const missingEffort = Boolean(effort && !levels.includes(effort));
+  if (missingEffort) efforts.push(unavailable(effort));
+  return { models, model, efforts, effort, fixed: !levels.length && !effort, valid: !missingModel && !missingEffort };
+}
+
 // A plan-wide choice is offered only when all its peers can take it.
 function planModelMenu(agents, provider) {
   const menu = modelMenu(agents, provider);

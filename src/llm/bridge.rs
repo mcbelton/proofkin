@@ -24,6 +24,8 @@ struct Request<'a> {
     prompt: &'a str,
     cwd: &'a Path,
     access: Access,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    question_only: bool,
     model: Option<&'a str>,
     /// The reasoning effort (see [`crate::models::EFFORTS`]); the bridge maps it to what
     /// each SDK takes.
@@ -171,6 +173,7 @@ impl Bridge {
             prompt: &task.prompt,
             cwd,
             access,
+            question_only: task.question_only,
             model: task.model.as_deref(),
             effort: task.effort.as_deref(),
             mcp: mcp

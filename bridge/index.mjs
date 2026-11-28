@@ -244,14 +244,15 @@ export function claudeEffort(effort) {
   return effort === "minimal" ? "low" : ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined;
 }
 
-async function runClaude({ prompt, cwd, model, effort, access, mcp }, abortController) {
+async function runClaude({ prompt, cwd, model, effort, access, mcp, question_only }, abortController) {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
   const servers = claudeMcp(mcp);
   const level = claudeEffort(effort);
   const guard = async (input) => {
-    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp);
+    const reason = question_only ? "Tools are disabled for chat questions."
+      : toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp);
     if (!reason) return {};
-    console.error(`  claude: denied ${input.tool_name} (${reason})`);
+    if (!question_only) console.error(`  claude: denied ${input.tool_name} (${reason})`);
     return {
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
@@ -281,7 +282,8 @@ async function runClaude({ prompt, cwd, model, effort, access, mcp }, abortContr
       effort: level,
       // Deny anything not pre-approved; no user/project settings can widen it.
       permissionMode: "dontAsk",
-      allowedTools: [...CLAUDE_TOOLS[access], ...servers.allowed],
+      tools: question_only ? [] : undefined,
+      allowedTools: question_only ? [] : [...CLAUDE_TOOLS[access], ...servers.allowed],
       disallowedTools: ["WebFetch", "WebSearch", "Task"],
       settingSources: [],
       // Only the owner's servers for this task; never a project's .mcp.json.
@@ -353,15 +355,21 @@ export function codexConfigModel(home = process.env.CODEX_HOME ?? join(homedir()
   return undefined;
 }
 
-let codex;
-async function runCodex({ prompt, cwd, model, effort, access, mcp }, abortController) {
+let codex, codexForQuestions;
+async function runCodex({ prompt, cwd, model, effort, access, mcp, question_only }, abortController) {
   if (Object.keys(mcp ?? {}).length > 0) throw new Error("Codex tasks can't use MCP servers here");
   const { Codex } = await import("@openai/codex-sdk");
   codex ??= new Codex({
     // Credentials live in this agent's own CODEX_HOME (set by proofkin), never the OS keyring.
     config: { cli_auth_credentials_store: "file" },
   });
-  const thread = codex.startThread({
+  if (question_only) {
+    codexForQuestions ??= new Codex({ config: {
+      cli_auth_credentials_store: "file",
+      features: { shell_tool: false, unified_exec: false, apply_patch_freeform: false },
+    } });
+  }
+  const thread = (question_only ? codexForQuestions : codex).startThread({
     workingDirectory: cwd,
     model: model ?? undefined,
     modelReasoningEffort: effort ?? undefined,

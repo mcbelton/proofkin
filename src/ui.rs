@@ -34,6 +34,7 @@ use crate::profile::{Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::trust::{M365Grant, Ticket, TrustedPeer};
 
+mod chat;
 mod connect;
 mod factory;
 mod models;
@@ -360,6 +361,7 @@ struct Shared {
     port: AtomicU16,
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
+    private_chat: Mutex<chat::History>,
     tasks: Mutex<Vec<TaskView>>,
     /// Abort handles of running tasks (a plan's steps share one), for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, AbortHandle>>,
@@ -445,6 +447,9 @@ impl Shared {
 
     fn peers_json(&self) -> Value {
         let peers = self.agent.peers();
+        let private_chat = self.agent.private_chat_peers();
+        let exact_effort = self.agent.exact_effort_peers();
+        let chat_context = self.agent.chat_context_peers();
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -452,6 +457,9 @@ impl Shared {
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
                     "name": p.name,
+                    "private_chat": private_chat.contains(&p.id),
+                    "exact_effort": exact_effort.contains(&p.id),
+                    "chat_context": chat_context.contains(&p.id),
                     "capabilities": p.capabilities,
                     "owner": p.owner,
                     "role": p.role,
@@ -534,6 +542,7 @@ impl Shared {
         json!({
             "name": self.agent.name(),
             "id": self.agent.id().to_string(),
+            "boss": self.agent.owner_id().map(|id| id.to_string()),
             "short": self.agent.id().fmt_short().to_string(),
             "profile": self.info.profile.name,
             "network": match self.info.network { Network::Internet => "internet", Network::Local => "local" },
@@ -542,6 +551,7 @@ impl Shared {
             "access": self.info.access,
             "workspace": self.info.workspace.display().to_string(),
             "providers": self.info.providers,
+            "exact_effort": true,
             "accounts": accounts,
             // Its providers' default models and efforts and the models tasks may ask for,
             // as now set (a digital worker's include its owner's), and the models its
@@ -802,6 +812,9 @@ pub async fn start_with_work(
     bind: SocketAddr,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
 ) -> Result<UiServer> {
+    if !bind.ip().is_loopback() {
+        bail!("The web UI must listen on a loopback address.");
+    }
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
@@ -822,6 +835,7 @@ pub async fn start_with_work(
         port: AtomicU16::new(0),
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
+        private_chat: Mutex::default(),
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -901,6 +915,9 @@ pub async fn start_with_work(
                 Event::Chat { from, text } => pump.push_feed(
                     json!({ "kind": "chat", "from": from, "text": text, "self": false }),
                 ),
+                Event::PrivateChat(message) => {
+                    pump.private_chat.lock().unwrap().push(message);
+                }
                 Event::PeerBusy { .. } | Event::PeerModels { .. } => pump.broadcast_peers(),
                 Event::ModelsChanged => pump.broadcast_me(),
                 Event::Catalog { name, entries, .. } => {
@@ -1016,7 +1033,10 @@ pub async fn start_with_work(
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
-        .route("/api/chat", post(chat))
+        .route("/api/chat", post(chat::public))
+        .route("/api/chat/ask", post(chat::ask))
+        .route("/api/private-chat", get(chat::history).post(chat::private))
+        .route("/api/private-chat/events", get(chat::events))
         .route("/api/tasks", post(create_task).delete(clear_tasks))
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/audit", get(audit))
@@ -1521,24 +1541,6 @@ async fn events_stream(
 }
 
 #[derive(Deserialize)]
-struct ChatBody {
-    text: String,
-}
-
-async fn chat(
-    State(s): State<AppState>,
-    Json(body): Json<ChatBody>,
-) -> Result<Json<Value>, ApiError> {
-    let text = body.text.trim();
-    if text.is_empty() {
-        return Err(bad_request("message is empty"));
-    }
-    let sent = s.agent.broadcast(text);
-    s.push_feed(json!({ "kind": "chat", "from": s.agent.name(), "text": text, "self": true }));
-    Ok(Json(json!({ "sent": sent })))
-}
-
-#[derive(Deserialize)]
 struct TaskBody {
     provider: Provider,
     prompt: String,
@@ -1578,6 +1580,15 @@ fn start_task(
     body: TaskBody,
     via: Option<&'static str>,
 ) -> Result<TaskView, ApiError> {
+    start_task_with(s, body, via, false)
+}
+
+fn start_task_with(
+    s: &AppState,
+    body: TaskBody,
+    via: Option<&'static str>,
+    chat: bool,
+) -> Result<TaskView, ApiError> {
     let prompt = body.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err(bad_request("prompt is empty"));
@@ -1602,6 +1613,8 @@ fn start_task(
         crate::models::check_effort(effort).map_err(|e| bad_request(format!("{e:#}")))?;
         task.effort = Some(effort.to_ascii_lowercase());
     }
+    task.exact_effort = chat && task.effort.is_some();
+    task.question_only = chat;
     if body.target != "local" {
         task.mcp = body.mcp;
     }
@@ -1636,7 +1649,19 @@ fn start_task(
     }
     let route = match body.target.as_str() {
         "local" => match &s.executor {
-            Some(e) if e.providers().contains(&body.provider) => Route::Local(e.clone()),
+            Some(e) if e.providers().contains(&body.provider) => {
+                if chat {
+                    crate::models::check_chat_selection(
+                        &s.agent.models(),
+                        &s.agent.listed(),
+                        task.provider,
+                        task.model.as_deref(),
+                        task.effort.as_deref(),
+                    )
+                    .map_err(|error| bad_request(error.to_string()))?;
+                }
+                Route::Local(e.clone())
+            }
             _ => {
                 return Err(bad_request(format!(
                     "{} is not enabled on this agent",
@@ -1644,7 +1669,7 @@ fn start_task(
                 )));
             }
         },
-        "auto" => {
+        "auto" if !chat => {
             // A peer that allows the model and reasoning effort it asks for, if one does
             // (their hello says); else the first, which says why it refuses.
             let admits = |p: &PeerInfo| {
@@ -1662,7 +1687,7 @@ fn start_task(
                 })?;
             Route::Peer(peer.id, peer.name)
         }
-        squad if squad.starts_with('#') => {
+        squad if !chat && squad.starts_with('#') => {
             let squad = &squad[1..];
             let squads = SquadStore::load(&s.info.profile.squads_path()).map_err(internal)?;
             let peer = crate::plan::squad_member(
@@ -1681,7 +1706,39 @@ fn start_task(
                 .peers()
                 .into_iter()
                 .find(|p| p.id.to_string() == id)
-                .ok_or_else(|| bad_request("that peer is not connected"))?;
+                .ok_or_else(|| {
+                    bad_request(if chat {
+                        "That responder is unavailable. Context is unavailable."
+                    } else {
+                        "that peer is not connected"
+                    })
+                })?;
+            if chat {
+                if !s.agent.chat_context_peers().contains(&peer.id) {
+                    return Err(bad_request(
+                        "This responder can't answer chat questions safely. Context is unavailable.",
+                    ));
+                }
+                if !peer.capabilities.contains(&task.provider) {
+                    return Err(bad_request(format!(
+                        "{} does not serve {}",
+                        peer.name, task.provider
+                    )));
+                }
+                if task.exact_effort && !s.agent.exact_effort_peers().contains(&peer.id) {
+                    return Err(bad_request(
+                        "This responder can't take an exact reasoning effort. Use its default or update it.",
+                    ));
+                }
+                crate::models::check_chat_selection(
+                    &peer.models,
+                    &peer.offers,
+                    task.provider,
+                    task.model.as_deref(),
+                    task.effort.as_deref(),
+                )
+                .map_err(|error| bad_request(error.to_string()))?;
+            }
             Route::Peer(peer.id, peer.name)
         }
     };
@@ -1732,8 +1789,18 @@ fn start_task(
         let started = crate::runs::unix_now();
         let settled = match route {
             Route::Local(executor) => {
-                let ctx = TaskContext::new(shared.info.access, shared.info.workspace.clone());
-                match executor.execute(&task, &ctx).await {
+                let run = async {
+                    let folder = task
+                        .question_only
+                        .then(crate::factory::draft::EmptyFolder::new)
+                        .transpose()?;
+                    let ctx = match &folder {
+                        Some(folder) => TaskContext::new(Access::ReadOnly, folder.path()),
+                        None => TaskContext::new(shared.info.access, shared.info.workspace.clone()),
+                    };
+                    executor.execute(&task, &ctx).await
+                };
+                match run.await {
                     Ok(ran) => Settled {
                         model: ran.shown_model(),
                         usage: ran.usage.clone(),

@@ -5191,6 +5191,8 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.network = args.network;
         config.bind = args.listen;
         config.trust = profile.trust()?;
+        config.private_chat = args.ui;
+        config.chat_context_profile = Some(profile.clone());
         config.owner = profile.config.owner.clone();
         // A digital worker knows its owner by key: names on its allowlist can change.
         if profile.config.owner.is_some() {
@@ -5446,6 +5448,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     println!("! refused connection from {id} (not on the allowlist)")
                 }
                 Event::Chat { from, text } => println!("<{from}> {text}"),
+                Event::PrivateChat(_) => {}
                 Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::ModelsChanged => {}
                 Event::Catalog { name, entries, .. } => {
                     if entries > 0 {

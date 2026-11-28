@@ -269,16 +269,17 @@ impl CopilotBackend {
             _ => access,
         };
         let policy = AccessPolicy {
+            question_only: task.question_only,
             access,
             workspace: Workspace::new(workspace)
                 .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
         };
-        let mut tools: Vec<String> = available_tools(access)
-            .into_iter()
-            .map(String::from)
-            .collect();
-        tools.extend(mcp_tool_allowlist(mcp));
+        let mut tools = Vec::new();
+        if !task.question_only {
+            tools.extend(available_tools(access).into_iter().map(String::from));
+            tools.extend(mcp_tool_allowlist(mcp));
+        }
         let mut config = SessionConfig::default()
             .with_working_directory(workspace.to_path_buf())
             .with_available_tools(tools)
@@ -300,14 +301,15 @@ impl CopilotBackend {
         if !allowed.is_empty() {
             config = config.with_allowed_models(allowed.iter().cloned());
         }
-        // The reasoning effort as the model takes it: one it supports (the nearest below
-        // the one asked for), none if it supports none. A model the list doesn't know
-        // gets it as asked, and if the CLI refuses that, the task runs at the model's own.
+        // Defaults and ordinary tasks still fit effort to the model. An explicit chat
+        // choice must be taken unchanged or refused, including by the CLI itself.
         let mut effort = match (&task.effort, &task.model) {
-            (Some(effort), Some(model)) => match self.efforts_of(model).await {
-                Some(supported) => crate::models::fit_effort(effort, &supported),
-                None => Some(effort.clone()),
-            },
+            (Some(effort), Some(model)) => session_effort(
+                effort,
+                model,
+                self.efforts_of(model).await.as_deref(),
+                task.exact_effort,
+            )?,
             (effort, _) => effort.clone(),
         };
         let without = config.clone();
@@ -317,7 +319,9 @@ impl CopilotBackend {
         let session = match self.client.create_session(config).await {
             Ok(session) => session,
             Err(e)
-                if effort.is_some() && format!("{e:#}").to_ascii_lowercase().contains("effort") =>
+                if !task.exact_effort
+                    && effort.is_some()
+                    && format!("{e:#}").to_ascii_lowercase().contains("effort") =>
             {
                 eprintln!(
                     "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
@@ -444,6 +448,25 @@ fn session_usage(metrics: &UsageGetMetricsResult) -> Option<Usage> {
             .filter(|n| n.is_finite() && *n >= 0.0),
         cost_usd: None,
     })
+}
+
+fn session_effort(
+    effort: &str,
+    model: &str,
+    supported: Option<&[String]>,
+    exact: bool,
+) -> Result<Option<String>> {
+    if exact {
+        crate::models::check_exact_effort(
+            crate::llm::Provider::Copilot,
+            Some(model),
+            supported,
+            effort,
+        )?;
+    } else if let Some(levels) = supported {
+        return Ok(crate::models::fit_effort(effort, levels));
+    }
+    Ok(Some(effort.to_owned()))
 }
 
 /// Adds the reasoning effort of a usage event of the session's own agent (not a
@@ -864,6 +887,7 @@ fn millis<T: TryFrom<u64>>(secs: u64) -> Option<T> {
 }
 
 struct AccessPolicy {
+    question_only: bool,
     access: Access,
     workspace: Workspace,
     mcp: BTreeMap<String, McpServer>,
@@ -988,6 +1012,9 @@ impl PermissionHandler for AccessPolicy {
         _rid: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
+        if self.question_only {
+            return PermissionResult::reject(Some("Tools are disabled for chat questions.".into()));
+        }
         let req = Value::from(&data);
         if crate::profile::env_setting_os("DEBUG_PERMISSIONS").is_some() {
             eprintln!("  copilot: permission request {req}");
@@ -1025,6 +1052,32 @@ mod tests {
     use super::*;
     use PermissionRequestKind::*;
     use serde_json::json;
+
+    #[test]
+    fn an_explicit_chat_effort_is_not_fitted_to_a_copilot_model() {
+        let low = ["low".to_owned()];
+        assert_eq!(
+            session_effort("high", "model-a", Some(&low), true)
+                .unwrap_err()
+                .to_string(),
+            "high isn't supported by model-a"
+        );
+        assert!(session_effort("high", "model-b", Some(&[]), true).is_err());
+        assert_eq!(
+            session_effort("high", "model-a", Some(&low), false)
+                .unwrap()
+                .as_deref(),
+            Some("low"),
+            "default and task behavior is unchanged"
+        );
+        assert_eq!(
+            session_effort("high", "unlisted", None, true)
+                .unwrap()
+                .as_deref(),
+            Some("high"),
+            "let the CLI take or refuse the exact effort when support isn't known"
+        );
+    }
 
     /// A `node` in `dir` that prints `says`, as `node -p process.execPath` prints the
     /// executable it really is.

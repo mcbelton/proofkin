@@ -49,12 +49,27 @@ pub enum Message {
         /// [`crate::factory::catalog`]); changes come in a `catalog` message.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         catalog: Vec<CatalogItem>,
+        /// The sender has an owner UI that handles private chat. Absent on older peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        private_chat: bool,
+        /// The sender can take a task whose explicit effort must not be fitted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_effort: bool,
+        /// This peer supports source-side chat context and question-only tasks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat_context: bool,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
     },
     Chat {
         from: String,
+        text: String,
+    },
+    PrivateChat {
+        /// The same explicit recipients on each copy. The authenticated sender is
+        /// not listed here; the receiver adds its id to identify the conversation.
+        recipients: Vec<iroh::EndpointId>,
         text: String,
     },
     TaskRequest {
@@ -476,6 +491,9 @@ mod tests {
             offers: offers.clone(),
             agent: Some("fin-analyst@1.2.0".into()),
             catalog: Vec::new(),
+            private_chat: true,
+            exact_effort: true,
+            chat_context: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -485,7 +503,10 @@ mod tests {
         let older = json.replace(said, "").replace(
             r#","models":{"claude":{"default":"claude-sonnet-5.5","allowed":["claude-sonnet-5.5","claude-opus-5.5"],"effort":"max","efforts":["high","max"]}}"#,
             "",
-        );
+        ).replace(r#","private_chat":true"#, "");
+        let older = older
+            .replace(r#","exact_effort":true"#, "")
+            .replace(r#","chat_context":true"#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
             "{older}"
@@ -493,12 +514,21 @@ mod tests {
         let Message::Hello {
             models: none,
             offers: nothing,
+            private_chat,
+            exact_effort,
+            chat_context,
             ..
         } = serde_json::from_str(&older).unwrap()
         else {
             panic!("a hello");
         };
-        assert!(none.is_empty() && nothing.is_empty());
+        assert!(
+            none.is_empty()
+                && nothing.is_empty()
+                && !private_chat
+                && !exact_effort
+                && !chat_context
+        );
         // One older than efforts reads as no default effort, and any allowed.
         let no_effort = json.replace(r#","effort":"max","efforts":["high","max"]"#, "");
         assert_ne!(no_effort, json);

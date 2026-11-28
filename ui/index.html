@@ -165,11 +165,12 @@
     <main class="main" id="main">
       <h1 class="visually-hidden">Proofkin</h1>
       <div class="feed" id="feed" role="log" aria-live="polite" aria-label="Activity" tabindex="0"></div>
+      <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
 
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-top">
           <div class="segmented" role="radiogroup" aria-label="Send as">
-            <button type="button" role="radio" data-mode="chat" aria-checked="true">Chat</button>
+            <button type="button" role="radio" data-mode="chat" aria-checked="true">Chat<span id="chat-unread" hidden> (new)</span></button>
             <button type="button" role="radio" data-mode="task" aria-checked="false">Run task</button>
             <button type="button" role="radio" data-mode="plan" aria-checked="false">Plan</button>
           </div>
@@ -231,10 +232,45 @@
                     title="Run this plan on its own at set times (e.g. weekdays 09:00)">Schedule…</button>
           </div>
         </div>
+        <div id="chat-options" class="chat-options">
+          <label for="chat-conversation">Conversation</label>
+          <select id="chat-conversation">
+            <option value="all">All Peers</option>
+            <option value="new">New private chat</option>
+            <option value="ask">Ask an agent</option>
+          </select>
+          <fieldset id="chat-recipients" hidden>
+            <legend>Private recipients</legend>
+            <button type="button" class="btn small" id="chat-select-all">Select All</button>
+            <p class="muted small">Select All selects the peers connected now that support private chat.</p>
+            <div class="mcp-options" id="chat-recipient-options"></div>
+          </fieldset>
+          <fieldset id="chat-ask" hidden>
+            <legend>Ask an agent</legend>
+            <div class="task-opts chat-ask-options">
+              <div class="chat-ask-field">
+                <label for="chat-responder">Responder</label>
+                <select id="chat-responder" aria-describedby="chat-audience"></select>
+              </div>
+              <div class="chat-ask-field">
+                <label for="chat-model">Model</label>
+                <select id="chat-model"></select>
+              </div>
+              <div class="chat-ask-field">
+                <label for="chat-effort">Reasoning</label>
+                <select id="chat-effort"></select>
+              </div>
+            </div>
+          </fieldset>
+          <p class="muted small chat-audience" id="chat-audience" aria-live="polite">Public: you and all connected, allowlisted peers.</p>
+        </div>
+        <div id="chat-context" class="chat-context" role="status" aria-live="polite" hidden></div>
         <div id="plan-explain" class="plan-explain" role="region" aria-label="What this plan does" hidden></div>
         <div class="input-row">
-          <label for="composer-input" class="visually-hidden" id="composer-label">Message</label>
-          <textarea id="composer-input" rows="2" placeholder="Message all connected peers…"></textarea>
+          <label for="chat-input" class="visually-hidden" id="chat-label">Message</label>
+          <textarea id="chat-input" rows="2" placeholder="Message all connected peers…" aria-describedby="chat-audience chat-error"></textarea>
+          <label for="composer-input" class="visually-hidden" id="composer-label">Task prompt</label>
+          <textarea id="composer-input" rows="2" hidden></textarea>
           <div id="plan-problems" class="plan-problems" role="status" aria-live="polite" hidden></div>
           <div class="plan-track" id="plan-track" hidden></div>
           <div class="plan-models small" id="plan-models" hidden>
@@ -250,10 +286,11 @@
             <p class="muted small" id="plan-models-mixed" hidden></p>
             <p class="muted small" id="plan-models-note">Steps with their own <code>model=</code> or <code>effort=</code> keep their choices.</p>
           </div>
-          <button type="submit" class="btn primary" id="send-btn">
+          <button type="submit" class="btn primary" id="send-btn" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-2-7-8-1z"></path></svg><span>Send</span>
           </button>
         </div>
+        <p class="form-error" id="chat-error" role="alert"></p>
         <p class="hint" id="composer-hint">Enter to send · Shift+Enter for a new line</p>
       </form>
     </main>

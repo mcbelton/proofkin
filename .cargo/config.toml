@@ -2,3 +2,8 @@
 # Visual C++ Redistributable (VCRUNTIME140.dll) on users' machines.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Git subprocesses and localhost QUIC endpoints in parallel tests contend on shared
+# workers. Keep the tests' deadlines unchanged and limit concurrent fixtures instead.
+RUST_TEST_THREADS = "4"

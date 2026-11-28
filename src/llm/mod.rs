@@ -102,6 +102,12 @@ pub struct LlmTask {
     /// takes the nearest it supports below it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// An explicit chat effort must not be fitted or retried at the default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_effort: bool,
+    /// A chat question is dispatched without a share workspace, memory, or tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub question_only: bool,
     /// For delegated tasks: the peer's shared folder to run in (default: its `data` share).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
@@ -207,6 +213,8 @@ impl LlmTask {
             prompt: prompt.into(),
             model: None,
             effort: None,
+            exact_effort: false,
+            question_only: false,
             share: None,
             checks: Vec::new(),
             attempts: None,
@@ -592,12 +600,21 @@ impl Executor for SdkExecutor {
         if !ctx.mcp.is_empty() && task.provider == Provider::Codex {
             bail!("Codex tasks can't use MCP servers here; use Copilot or Claude");
         }
-        let mut task = with_role(self.role.as_deref(), task);
+        let mut task = if task.question_only {
+            task.clone()
+        } else {
+            with_role(self.role.as_deref(), task)
+        };
         // The model it asked for, if this agent's owner allows it; else the default. The
         // same for the reasoning effort.
         let choice = crate::models::choice(&self.models.read().unwrap(), task.provider);
         task.model = choice.pick(task.model.as_deref())?;
         task.effort = choice.pick_effort(task.effort.as_deref())?;
+        if task.exact_effort
+            && let Some(effort) = &task.effort
+        {
+            crate::models::check_exact_effort(task.provider, task.model.as_deref(), None, effort)?;
+        }
         if !ctx.mcp.is_empty() {
             // MCP results reach the model as external content: the rule always leads.
             let names: Vec<String> = ctx.mcp.keys().cloned().collect();

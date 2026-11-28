@@ -9,6 +9,7 @@ pub mod audit;
 pub mod auth;
 pub mod awake;
 pub mod boundary;
+mod chat_context;
 pub mod checks_mcp;
 pub mod design;
 pub mod docx;

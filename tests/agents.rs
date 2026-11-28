@@ -441,12 +441,16 @@ async fn wait_for_peers(agent: &Agent, count: usize) {
 #[tokio::test]
 async fn peers_discover_each_other_via_gossip_and_chat() {
     let (mut a, mut b, mut c) = (Node::new("a"), Node::new("b"), Node::new("c"));
+    let mut late = Node::new("late");
     mutual(&mut a, &mut b);
     mutual(&mut a, &mut c);
     mutual(&mut b, &mut c);
-    let (a, _ae) = a.start().await;
+    b.trusts(&late, None);
+    late.trusts(&b, None);
+    let (a, mut a_events) = a.start().await;
     let (b, _be) = b.start().await;
     let (c, mut c_events) = c.start().await;
+    let (late, mut late_events) = late.start().await;
 
     b.connect(a.addr()).await.unwrap();
     wait_for_peers(&a, 1).await;
@@ -464,6 +468,24 @@ async fn peers_discover_each_other_via_gossip_and_chat() {
             from: "b".into(),
             text: "hello".into()
         }
+    );
+
+    let chat = |event: &Event| matches!(event, Event::Chat { from, text: _ } if from == "b");
+    assert_eq!(next_matching(&mut a_events, chat).await, event);
+
+    // Revocation applies immediately, and allowlisted peers don't get old chat
+    // when they come online later.
+    assert!(b.remove_trusted("c"));
+    assert_eq!(b.broadcast("still connected"), 1);
+    assert!(
+        matches!(next_matching(&mut a_events, chat).await, Event::Chat { from: _, text } if text == "still connected")
+    );
+    wait_for_peers(&b, 1).await;
+    late.connect(b.addr()).await.unwrap();
+    wait_for_peers(&b, 2).await;
+    assert_eq!(b.broadcast("now connected"), 2);
+    assert!(
+        matches!(next_matching(&mut late_events, chat).await, Event::Chat { from: _, text } if text == "now connected")
     );
 }
 

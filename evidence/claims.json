@@ -51,9 +51,45 @@
     {
       "id": "NET-3",
       "area": "network",
-      "claim": "Allowlisted peers discover each other by gossip and chat is delivered to every connected peer.",
+      "claim": "Allowlisted peers discover each other by gossip. All Peers chat goes to the currently connected, allowlisted peers, without replay to peers that join later.",
       "tests": ["agents::peers_discover_each_other_via_gossip_and_chat", "lib::protocol::uses_tagged_json"],
       "live": ["worker1 got chat", "worker2 got chat"]
+    },
+    {
+      "id": "CHAT-1",
+      "area": "chat",
+      "claim": "Private chat works between peers and in both directions with the boss. Only the sender and selected recipients see its history and updates, never in All Peers activity. Replies keep the original members; Select All takes a private snapshot of the selected peers, not a broadcast to future peers.",
+      "tests": [
+        "ui::private_chat_with_boss_and_peers_keeps_history_and_live_events_private",
+        "ui::private_select_all_is_a_fixed_group_not_a_public_broadcast"
+      ]
+    },
+    {
+      "id": "CHAT-2",
+      "area": "chat",
+      "claim": "Only the owner token can send or read private chat in the UI. An unavailable, revoked, or older recipient never downgrades a private message to a broadcast or changes its group.",
+      "tests": ["ui::private_chat_requires_the_owner_and_refuses_unavailable_recipients"]
+    },
+    {
+      "id": "CHAT-3",
+      "area": "chat",
+      "claim": "Ask an agent in the chat composer offers its responder's default model and reasoning, and compatible choices from that responder's capabilities. The chosen values reach the named responder; unsupported explicit choices are refused, not replaced with defaults. All Peers and private messages do not use or require model settings.",
+      "tests": [
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
+        "ui::chat_asks_the_selected_responder_with_exact_choices_or_its_defaults",
+        "lib::llm::copilot::an_explicit_chat_effort_is_not_fitted_to_a_copilot_model"
+      ]
+    },
+    {
+      "id": "CHAT-4",
+      "area": "chat",
+      "claim": "Ask an agent searches opted-in text on connected source peers, shows only relevant lines with authorized source references, and checks the requester and selected responder against current grants at the source without an owner exception. Missing, revoked, or offline context is unavailable and is never replayed, stored, announced, logged, or dispatched to a model.",
+      "tests": [
+        "ui::chat_context_is_relevant_and_stays_out_of_dispatch_and_history",
+        "ui::chat_context_requires_all_grants_and_never_replays_when_revoked_or_offline",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
+        "lib::agent::chat_context_rechecks_a_source_grant_before_releasing_any_excerpt"
+      ]
     },
     {
       "id": "NET-4",
