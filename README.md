@@ -1360,7 +1360,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | Step option | What it does |
 | --- | --- |
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. |
-| `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour) also uses up an attempt: the next one goes on from what it changed. |
+| `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, so a *different* peer can verify the work independently. Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first. The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
@@ -1431,9 +1431,10 @@ review @alice:app verify=test Check the change:
 - **Retries**: when a task took more than one attempt, its output is the first attempt's
   report, then, for each later attempt, a line "Attempt 2 of 3, after these checks failed:
   fmt, clippy" and that attempt's report.
-- **A model run that stops**: a Copilot model run may take up to an hour of awake time (time
-  the machine sleeps doesn't count; Claude and Codex runs have no limit of their own; a
-  step's `timeout=` stops any sooner). A run that stops
+- **A model run that stops**: a Copilot model run may take up to an hour of awake time, not
+  counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
+  doesn't count either; Claude and Codex runs have no limit of their own; a step's
+  `timeout=`, which counts all of the step's time, stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
   stopped, and the output says "The model's run stopped before it finished: …" then
@@ -1448,7 +1449,8 @@ review @alice:app verify=test Check the change:
   (outside the model's sandbox, with your rights), and
   says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
   minutes, the runtime's limit. The model's MCP client is told to wait that long, with an
-  extra minute. A call the client cancels stops its check and still counts toward the limit;
+  extra minute. The time the model waits for them doesn't count toward a Copilot run's hour.
+  A call the client cancels stops its check and still counts toward the limit;
   a cancelled call that hasn't started never runs or counts. Closing the server's input also
   stops a running check. These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.

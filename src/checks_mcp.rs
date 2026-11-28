@@ -27,6 +27,9 @@ pub const MAX_RUNS: u32 = 10;
 pub const RUN_TIMEOUT: Duration = crate::evidence::CHECK_TIMEOUT;
 /// Extra time for the client to wait for the check to start and the server to reply.
 const CALL_MARGIN: Duration = Duration::from_secs(60);
+/// The longest the model's MCP client waits for one call (the server's `timeout_secs`): a
+/// run and the margin.
+pub const CALL_TIMEOUT: Duration = RUN_TIMEOUT.saturating_add(CALL_MARGIN);
 /// The MCP versions it speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -44,7 +47,7 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> McpSer
     }
     let mut server = McpServer::local(program.display().to_string(), args);
     server.tools = vec![TOOL.to_owned()];
-    server.timeout_secs = Some((RUN_TIMEOUT + CALL_MARGIN).as_secs());
+    server.timeout_secs = Some(CALL_TIMEOUT.as_secs());
     server
 }
 
