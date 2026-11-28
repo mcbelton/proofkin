@@ -13,6 +13,7 @@
   <script src="/models.js" defer></script>
   <script src="/branches.js" defer></script>
   <script src="/m365.js" defer></script>
+  <script src="/link.js" defer></script>
 <script src="/app.js" defer></script>
   <script src="/tools.js" defer></script>
 <script src="/plan-builder.js" defer></script>
@@ -22,6 +23,20 @@
 <script src="/connect.js" defer></script>
 </head>
 <body>
+  <section class="session-banner" id="session-banner" role="alert" aria-labelledby="session-h" hidden>
+    <div class="session-banner-body">
+      <h2 id="session-h">This page's link stopped working</h2>
+      <p>The agent restarted, and each start makes a new link. Open the new link from the terminal where the agent runs (it ends with #t=…), or paste it here.</p>
+      <form class="session-form" id="session-form" autocomplete="off" novalidate>
+        <label for="session-link">New link</label>
+        <div class="session-row">
+          <input type="text" id="session-link" spellcheck="false" autocapitalize="off" aria-describedby="session-error">
+          <button type="submit" class="btn primary" id="session-open">Open</button>
+        </div>
+        <p class="form-error" id="session-error" role="alert"></p>
+      </form>
+    </div>
+  </section>
   <a class="skip-link" href="#composer-input">Skip to message box</a>
 
   <header class="topbar">
@@ -56,7 +71,7 @@
       <section class="card" aria-labelledby="peers-h">
         <div class="card-head">
           <h2 id="peers-h">Connected peers</h2>
-          <span class="count" id="peer-count" aria-label="0 connected">0</span>
+          <span class="count" id="peer-count"></span>
         </div>
         <ul class="list" id="peer-list"></ul>
       </section>
@@ -85,7 +100,7 @@
         <div class="card-head">
           <h2 id="factory-h">Agent factory</h2>
           <span class="head-actions">
-            <button type="button" class="btn small" id="factory-catalog-btn" aria-label="Catalog">Catalog <span class="count" id="factory-catalog-count" aria-hidden="true" hidden>0</span></button>
+            <button type="button" class="btn small" id="factory-catalog-btn" aria-label="Catalog">Catalog <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
             <button type="button" class="btn small" id="factory-new-btn">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
             </button>
@@ -312,7 +327,7 @@
       <section id="approvals-panel" class="approvals-panel" aria-labelledby="approvals-h" hidden>
         <div class="card-head panel-head">
           <h2 id="approvals-h">Waiting for your approval</h2>
-          <span class="count" id="approvals-count">0</span>
+          <span class="count" id="approvals-count"></span>
         </div>
         <p class="muted small">Your answer is signed with this agent's key and becomes evidence in the requester's run.</p>
         <ol class="task-list" id="approvals-list"></ol>
@@ -322,7 +337,7 @@
           <h2 id="tasks-h" tabindex="-1">Tasks</h2>
           <span class="head-actions">
             <button type="button" class="btn small" id="clear-tasks-btn" hidden>Clear finished</button>
-            <span class="count" id="task-count">0</span>
+            <span class="count" id="task-count"></span>
           </span>
         </div>
         <ol class="task-list" id="task-list"></ol>
@@ -334,7 +349,7 @@
             <button type="button" class="btn small" id="add-monitor-btn">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add monitor
             </button>
-            <span class="count" id="incident-count" title="Open incidents">0</span>
+            <span class="count" id="incident-count" title="Open incidents"></span>
           </span>
         </div>
         <div id="health"></div>
@@ -344,7 +359,7 @@
           <h2 id="kb-h">Knowledge</h2>
           <span class="head-actions">
             <button type="button" class="btn small" id="kb-import-btn">Import from Microsoft 365</button>
-            <span class="count" id="kb-count">0</span>
+            <span class="count" id="kb-count"></span>
           </span>
         </div>
         <p class="muted small">What agents learned about your systems: saved by plan steps (<span class="mono">save=</span>), used by them (<span class="mono">context=</span>). TSGs fix incidents automatically.</p>
@@ -358,7 +373,7 @@
       <section class="runs-panel" aria-labelledby="schedules-h">
         <div class="card-head panel-head">
           <h2 id="schedules-h">Schedules</h2>
-          <span class="count" id="schedules-count">0</span>
+          <span class="count" id="schedules-count"></span>
         </div>
         <p class="muted small">Plans this agent runs on its own at set times, while it runs. Each run is an evidence run; a run never overlaps the previous one.</p>
         <ol class="task-list" id="schedule-list"></ol>
@@ -366,7 +381,7 @@
       <section class="runs-panel" aria-labelledby="runs-h">
         <div class="card-head panel-head">
           <h2 id="runs-h">Evidence runs</h2>
-          <span class="count" id="runs-count">0</span>
+          <span class="count" id="runs-count"></span>
         </div>
         <p class="muted small">Every plan run is saved with a verdict per claim, and so is every task that asked for checks or committed work. A claim is proven only by checks the peers' runtimes ran (or a sign-off), signed with their keys.</p>
         <ol class="task-list" id="runs-list"></ol>
@@ -374,7 +389,7 @@
       <section id="audit-panel" class="audit-panel" aria-labelledby="audit-h" hidden>
         <div class="card-head panel-head">
           <h2 id="audit-h">Peer task log</h2>
-          <span class="count" id="audit-count">0</span>
+          <span class="count" id="audit-count"></span>
         </div>
         <p class="muted small">Every task peers asked this agent to run. Prompts are not stored, only their fingerprint.</p>
         <ol class="task-list" id="audit-list"></ol>

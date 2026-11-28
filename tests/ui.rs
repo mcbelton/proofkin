@@ -1673,6 +1673,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
         commit: Some("c0ffee".repeat(7)),
         files: vec!["report.rs".into()],
         patch_sha256: None,
+        merged: None,
         left_out: Vec::new(),
     });
     let states: std::collections::BTreeMap<String, StepState> = [(
@@ -4711,6 +4712,7 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(r#"<script src="/models.js" defer>"#));
     assert!(page.contains(r#"<script src="/branches.js" defer>"#));
     assert!(page.contains(r#"<script src="/m365.js" defer>"#));
+    assert!(page.contains(r#"<script src="/link.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-text.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-builder.js" defer>"#));
     assert!(page.contains(r#"<script src="/workers.js" defer>"#));
@@ -4808,6 +4810,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/models.js",
         "/branches.js",
         "/m365.js",
+        "/link.js",
         "/tools.js",
         "/plan-text.js",
         "/chat-audience.js",
@@ -5020,6 +5023,135 @@ fn the_deploy_form_says_why_it_cant_deploy_before_it_sends() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A page whose link stopped working takes the agent's new link pasted in its banner: the
+/// whole link or its `#t=…` part, with spaces around it, gives its token; a link for another
+/// agent (another port or host) is refused with its address, and text without a token (no
+/// `t=`, an empty one) is refused in words. The cases (tests/link.test.cjs) run in node,
+/// which loads ui/link.js as the page does.
+#[test]
+fn a_pasted_new_link_gives_its_token_only_for_this_agent() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/link.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the pasted link tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A page whose link stopped working (the agent restarted, and each start makes a new link)
+/// says so at its top, in an alert that stays in view while the page scrolls and is hidden
+/// until then, with the New link field and its Open button, and leaves the focus where it
+/// was. The rest of the page keeps what it last showed, dimmed and inert under it, and sends
+/// nothing more: api() and a run's download refuse before they fetch, the health panel's
+/// refresh and the GitHub sign-in poll stop, and the event stream isn't opened again.
+#[tokio::test]
+async fn a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_more() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    let top = page.split("<body>").nth(1).unwrap().trim_start();
+    assert!(top.starts_with(r#"<section class="session-banner""#));
+    let banner = top.split("</section>").next().unwrap();
+    let tag = banner.split('>').next().unwrap();
+    assert!(
+        tag.contains(r#"role="alert""#) && tag.ends_with(" hidden"),
+        "{tag}"
+    );
+    for part in [
+        r#"<h2 id="session-h">This page's link stopped working</h2>"#,
+        "<p>The agent restarted, and each start makes a new link. Open the new link from the \
+         terminal where the agent runs (it ends with #t=…), or paste it here.</p>",
+        r#"<label for="session-link">New link</label>"#,
+        r#"<input type="text" id="session-link""#,
+        r#"<button type="submit" class="btn primary" id="session-open">Open</button>"#,
+        r#"<p class="form-error" id="session-error" role="alert"></p>"#,
+    ] {
+        assert!(banner.contains(part), "{part}");
+    }
+    let css = request(port, "GET", "/app.css", &host, None, None)
+        .await
+        .body;
+    let fixed = body_of(&css, ".session-banner {");
+    assert!(fixed.contains("position: fixed; top: 0;"), "{fixed}");
+    assert!(css.contains(".session-ended > [inert] {"));
+    let app = request(port, "GET", "/app.js", &host, None, None)
+        .await
+        .body;
+    let ended = body_of(&app, "function showAuthError() {");
+    for part in [
+        "clearInterval(opsRefresh);",
+        "clearTimeout(ghFlowTimer);",
+        ".inert = true;",
+        r#"classList.add("session-ended")"#,
+        r##"$("#session-banner").hidden = false;"##,
+    ] {
+        assert!(ended.contains(part), "{part}");
+    }
+    assert!(!ended.contains(".focus("), "the banner moves the focus");
+    assert!(!ended.contains("#feed"), "the feed keeps what it showed");
+    for part in [
+        "opsRefresh = setInterval(",
+        r##"$("#session-form").addEventListener("submit", openNewLink);"##,
+    ] {
+        assert!(app.contains(part), "{part}");
+    }
+    // Each way out asks first, and stops once the session has ended.
+    let guard = regex::Regex::new(r"if \(authLost\) (throw|return)\b").unwrap();
+    for (head, out) in [
+        ("async function api(path, options = {}) {", "fetch("),
+        ("async function downloadRun(id, button) {", "fetch("),
+        ("function pollGhFlow() {", "setTimeout("),
+        ("function connectEvents() {", "new EventSource("),
+    ] {
+        let body = body_of(&app, head);
+        let asks = guard.find(body).expect(head).start();
+        assert!(asks < body.find(out).expect(head), "{head}");
+    }
+    agent.shutdown().await;
+}
+
+/// No count shows a number before its list has loaded, so a page that never loads (its link
+/// stopped working) shows no zeros as if they were data: each badge starts empty, with no
+/// label, and takes no room until its list fills it.
+#[tokio::test]
+async fn no_count_shows_a_number_before_its_list_loads() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    let count = regex::Regex::new(r#"<span class="count\b[^"]*"([^>]*)>([^<]*)</span>"#).unwrap();
+    let badges: Vec<_> = count.captures_iter(&page).collect();
+    assert!(badges.len() >= 9, "{}", badges.len());
+    for badge in &badges {
+        assert!(
+            badge[2].trim().is_empty() && !badge[1].contains("aria-label"),
+            "{}",
+            &badge[0]
+        );
+    }
+    let css = request(port, "GET", "/app.css", &host, None, None)
+        .await
+        .body;
+    assert!(css.contains(".count:empty { display: none; }"));
+    agent.shutdown().await;
+}
+
+/// The block of `script` (JavaScript or CSS) that opens with `head`, up to its `}` at the
+/// start of a line.
+fn body_of<'a>(script: &'a str, head: &str) -> &'a str {
+    script
+        .split(head)
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .unwrap_or_else(|| panic!("no {head}"))
 }
 
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

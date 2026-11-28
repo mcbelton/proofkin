@@ -38,6 +38,23 @@ pub struct Worktree {
     unfinished: Option<String>,
 }
 
+/// How [`Worktree::apply`] applied a patch: as it was, or, when the repository had moved on
+/// since its work was made, merged onto the worktree's commit, with the files that didn't
+/// merge cleanly (they have conflict markers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub merged: bool,
+    pub conflicts: Vec<String>,
+}
+
+/// A file with conflict markers in what a task changed, and their lines (see
+/// [`Worktree::conflict_markers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Markers {
+    pub path: String,
+    pub lines: Vec<u32>,
+}
+
 /// How a task's commits are made: by `proofkin`, never by the owner's git identity.
 const COMMITTER: [&str; 4] = [
     "-c",
@@ -166,6 +183,71 @@ fn numstat_paths(listing: &str) -> Vec<String> {
     paths
 }
 
+/// The files and lines `git diff --check` output `report` says have conflict markers.
+fn parse_markers(report: &str) -> Vec<Markers> {
+    let mut found: Vec<Markers> = Vec::new();
+    for line in report.lines() {
+        let Some((path, line)) = line
+            .strip_suffix(": leftover conflict marker")
+            .and_then(|at| at.rsplit_once(':'))
+        else {
+            continue;
+        };
+        let Ok(line) = line.parse() else {
+            continue;
+        };
+        match found.iter_mut().find(|m| m.path == path) {
+            Some(m) => m.lines.push(line),
+            None => found.push(Markers {
+                path: path.to_owned(),
+                lines: vec![line],
+            }),
+        }
+    }
+    found
+}
+
+/// `path` as Markdown code, its backticks and control characters replaced.
+fn code(path: &str) -> String {
+    let path: String = path
+        .chars()
+        .map(|c| match c {
+            '`' => '\'',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect();
+    format!("`{path}`")
+}
+
+/// Files that didn't merge cleanly, as Markdown: `a.txt`, `b.txt`.
+pub fn conflicts_named(paths: &[String]) -> String {
+    paths.iter().map(|p| code(p)).collect::<Vec<_>>().join(", ")
+}
+
+/// Files with conflict markers and their lines, as Markdown: `a.txt` (lines 1, 3, 5),
+/// `b.txt` (line 2); the first 20 files with their first 10 lines, then how many more.
+pub fn markers_named(found: &[Markers]) -> String {
+    const FILES: usize = 20;
+    const LINES: usize = 10;
+    let mut named: Vec<String> = found
+        .iter()
+        .take(FILES)
+        .map(|m| {
+            let mut lines: Vec<String> = m.lines.iter().take(LINES).map(u32::to_string).collect();
+            if m.lines.len() > LINES {
+                lines.push(format!("and {} more", m.lines.len() - LINES));
+            }
+            let word = if m.lines.len() == 1 { "line" } else { "lines" };
+            format!("{} ({word} {})", code(&m.path), lines.join(", "))
+        })
+        .collect();
+    if found.len() > FILES {
+        named.push(format!("and {} more files", found.len() - FILES));
+    }
+    named.join(", ")
+}
+
 impl Worktree {
     /// Adds a worktree of `repo`'s current commit on new branch `branch`, under `root`.
     pub async fn create(repo: &Path, root: &Path, branch: &str) -> Result<Self> {
@@ -205,7 +287,11 @@ impl Worktree {
     /// Applies `patch` to the worktree's files. Refused if it would create a symlink
     /// or write any file a task's model may not write (credentials, git hooks and
     /// config, editor tasks, agent settings), so a peer can't plant them by patch.
-    pub async fn apply(&self, patch: &str) -> Result<()> {
+    /// A patch that doesn't apply as it is (the repository moved on since its work was made)
+    /// is merged onto the worktree's commit with git's three-way merge, from the versions of
+    /// the files it was made on: files that don't merge cleanly keep conflict markers, and
+    /// are listed.
+    pub async fn apply(&self, patch: &str) -> Result<Applied> {
         if patch.lines().any(|l| {
             let l = l.trim_end();
             (l.starts_with("new file mode ") || l.starts_with("new mode ")) && l.ends_with("120000")
@@ -229,17 +315,164 @@ impl Worktree {
                     bail!("the patch may not change {path}: {reason}");
                 }
             }
-            git(
+            if git(
                 &self.path,
                 &self.hooks,
                 &["apply", "--whitespace=nowarn", &file_arg],
             )
             .await
-            .context("applying the patch from the earlier step")
+            .is_ok()
+            {
+                return Ok(Applied::default());
+            }
+            self.merge(patch, &file_arg)
+                .await
+                .context("applying the patch from the earlier step")
         }
         .await;
         let _ = std::fs::remove_file(&file);
-        result.map(drop)
+        result
+    }
+
+    /// Merges `patch` (in file `file_arg`), which doesn't apply as it is, onto the worktree's
+    /// files (`git apply --3way`), leaving what it changed unstaged as a plain `git apply`
+    /// does. Nothing changes if it can't be merged either.
+    async fn merge(&self, patch: &str, file_arg: &str) -> Result<Applied> {
+        let args = ["apply", "--3way", "--whitespace=nowarn", file_arg];
+        let mut cmd = Command::from(git_command(&self.path, &self.hooks, &args));
+        cmd.kill_on_drop(true);
+        let out = cmd
+            .output()
+            .await
+            .context("running git (is it installed and on PATH?)")?;
+        // It fails when files have conflicts too, having merged them: they are unmerged.
+        let conflicts: Vec<String> = git(
+            &self.path,
+            &self.hooks,
+            &["diff", "--name-only", "--diff-filter=U", "-z"],
+        )
+        .await?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+        if !out.status.success() && conflicts.is_empty() {
+            if self.lacks_bases(patch).await? {
+                bail!(
+                    "it doesn't apply to the repository as it is now, and can't be merged onto \
+                     it: the version it was made on isn't in this repository"
+                );
+            }
+            bail!(
+                "it doesn't apply to the repository as it is now, and merging it failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        git(&self.path, &self.hooks, &["reset", "-q"]).await?;
+        Ok(Applied {
+            merged: true,
+            conflicts,
+        })
+    }
+
+    /// Whether this repository lacks a version of a file `patch` was made on (a blob its
+    /// `index` lines name), which a three-way merge needs.
+    async fn lacks_bases(&self, patch: &str) -> Result<bool> {
+        let blobs: Vec<&str> = patch
+            .lines()
+            .filter_map(|l| l.strip_prefix("index "))
+            .filter_map(|ids| ids.split("..").next())
+            .filter(|old| old.bytes().any(|b| b != b'0'))
+            .collect();
+        if blobs.is_empty() {
+            return Ok(false);
+        }
+        let list = self.path.with_extension("bases");
+        std::fs::write(&list, blobs.join("\n") + "\n")?;
+        let result = async {
+            let args = ["cat-file", "--batch-check"];
+            let mut cmd = Command::from(git_command(&self.path, &self.hooks, &args));
+            cmd.stdin(std::fs::File::open(&list)?).kill_on_drop(true);
+            let found = git_output(&args, cmd.output().await)?;
+            anyhow::Ok(found.lines().any(|l| l.ends_with(" missing")))
+        }
+        .await;
+        let _ = std::fs::remove_file(&list);
+        result
+    }
+
+    /// The conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in what the task changed since
+    /// the worktree's commit, committed or not and new files too, as `git diff --check` finds
+    /// them, by file; empty if there are none. New files of build and tool caches don't
+    /// count: they aren't committed (see [`Worktree::commit`]).
+    pub async fn conflict_markers(&self) -> Result<Vec<Markers>> {
+        // Everything is staged in a copy of the worktree's index, so new files count too
+        // and its own index stays as it is.
+        let own = git(
+            &self.path,
+            &self.hooks,
+            &["rev-parse", "--git-path", "index"],
+        )
+        .await?;
+        let index = std::path::absolute(self.path.with_extension("markers-index"))?;
+        std::fs::copy(self.path.join(own.trim()), &index)
+            .context("copying the worktree's index")?;
+        let result = async {
+            let staged = |args: &[&str]| {
+                let mut cmd = Command::from(git_command(&self.path, &self.hooks, args));
+                cmd.env("GIT_INDEX_FILE", &index).kill_on_drop(true);
+                cmd
+            };
+            git_output(&["add"], staged(&["add", "-A"]).output().await)?;
+            let args = [
+                "diff",
+                "--cached",
+                "--no-color",
+                "--check",
+                self.base.as_str(),
+            ];
+            let out = staged(&args).output().await.context("running git")?;
+            // It exits with 2 when it finds any.
+            if !matches!(out.status.code(), Some(0..=3)) {
+                bail!(
+                    "git diff failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(parse_markers(&String::from_utf8_lossy(&out.stdout)))
+        }
+        .await;
+        let _ = std::fs::remove_file(&index);
+        let mut found = result?;
+        // The base commit's files and folders, read only if a file is named like a cache: one
+        // it doesn't have is left out of the commit.
+        if found
+            .iter()
+            .any(|m| cache_part(&m.path, &|_: &str| false).is_some())
+        {
+            let listing = git(
+                &self.path,
+                &self.hooks,
+                &[
+                    "-c",
+                    "core.quotepath=off",
+                    "ls-tree",
+                    "-r",
+                    "-t",
+                    "-z",
+                    "--name-only",
+                    &self.base,
+                ],
+            )
+            .await?;
+            let known: std::collections::HashSet<&str> =
+                listing.split('\0').filter(|p| !p.is_empty()).collect();
+            found.retain(|m| {
+                known.contains(m.path.as_str())
+                    || cache_part(&m.path, &|f: &str| known.contains(f)).is_none()
+            });
+        }
+        Ok(found)
     }
 
     /// Commits everything the task changed but build and tool caches (see
@@ -253,6 +486,7 @@ impl Worktree {
             commit: None,
             files: Vec::new(),
             patch_sha256: None,
+            merged: None,
             left_out: Vec::new(),
         };
         git(&self.path, &self.hooks, &["add", "-A"]).await?;
@@ -475,6 +709,167 @@ mod tests {
         .await
         .unwrap();
         dir
+    }
+
+    /// Commits everything in `dir` with `message`.
+    async fn commit_all(dir: &Path, hooks: &Path, message: &str) {
+        git(dir, hooks, &["add", "-A"]).await.unwrap();
+        git(
+            dir,
+            hooks,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A repository where a task changed `a.txt` from `base` to `work`, and which then changed
+    /// it to `now`: the repository, the worktrees' folder, a worktree of the commit now, and
+    /// the task's patch.
+    async fn moved_on(
+        base: &str,
+        work: &str,
+        now: &str,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Worktree, String) {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        std::fs::write(repo.path().join("a.txt"), base).unwrap();
+        commit_all(repo.path(), &hooks, "base").await;
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/1-1")
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("a.txt"), work).unwrap();
+        let (_, patch) = wt.commit("task 1").await.unwrap();
+        drop(wt);
+        std::fs::write(repo.path().join("a.txt"), now).unwrap();
+        commit_all(repo.path(), &hooks, "moved on").await;
+        let next = Worktree::create(repo.path(), root.path(), "p2p/boss/2-1")
+            .await
+            .unwrap();
+        (repo, root, next, patch.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_patch_made_on_an_older_commit_is_merged_onto_a_newer_one() {
+        // The task changed line 2; the repository then changed line 5 of the same file.
+        let base = "1\n2\n3\n4\n5\n6\n7\n";
+        let work = "1\nTWO\n3\n4\n5\n6\n7\n";
+        let now = "1\n2\n3\n4\nFIVE\n6\n7\n";
+        let (_repo, _root, next, patch) = moved_on(base, work, now).await;
+        let applied = next.apply(&patch).await.unwrap();
+        assert!(
+            applied.merged && applied.conflicts.is_empty(),
+            "{applied:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(next.path.join("a.txt")).unwrap(),
+            "1\nTWO\n3\n4\nFIVE\n6\n7\n"
+        );
+        assert!(next.conflict_markers().await.unwrap().is_empty());
+        // Left unstaged, as a patch that applies as it is.
+        let staged = git(
+            &next.path,
+            &next.hooks,
+            &["diff", "--cached", "--name-only"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged, "");
+    }
+
+    #[tokio::test]
+    async fn lines_both_changed_keep_conflict_markers_and_apply_lists_their_file() {
+        let (_repo, _root, next, patch) = moved_on("base\n", "mine\n", "moved on\n").await;
+        let applied = next.apply(&patch).await.unwrap();
+        assert!(applied.merged);
+        assert_eq!(applied.conflicts, ["a.txt"]);
+        let text = std::fs::read_to_string(next.path.join("a.txt")).unwrap();
+        assert!(text.contains("\nmoved on\n=======\nmine\n"), "{text}");
+        // A new file with a marker counts too.
+        std::fs::write(next.path.join("b.txt"), "x\n=======\ny\n").unwrap();
+        let found = next.conflict_markers().await.unwrap();
+        assert_eq!(
+            found,
+            [
+                Markers {
+                    path: "a.txt".into(),
+                    lines: vec![1, 3, 5],
+                },
+                Markers {
+                    path: "b.txt".into(),
+                    lines: vec![2],
+                },
+            ]
+        );
+        assert_eq!(
+            markers_named(&found),
+            "`a.txt` (lines 1, 3, 5), `b.txt` (line 2)"
+        );
+        // Resolved, there are none.
+        std::fs::write(next.path.join("a.txt"), "moved on, and mine\n").unwrap();
+        std::fs::remove_file(next.path.join("b.txt")).unwrap();
+        assert!(next.conflict_markers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_patch_whose_base_isnt_in_the_repository_fails_saying_so() {
+        // Work made in another repository, on a version of a.txt this one never had.
+        let elsewhere = repo().await;
+        let hooks = elsewhere.path().join("hooks");
+        std::fs::write(elsewhere.path().join("a.txt"), "elsewhere\n").unwrap();
+        commit_all(elsewhere.path(), &hooks, "elsewhere").await;
+        std::fs::write(elsewhere.path().join("a.txt"), "elsewhere, changed\n").unwrap();
+        let patch = git(elsewhere.path(), &hooks, &["diff", "--binary"])
+            .await
+            .unwrap();
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let err = wt.apply(&patch).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the version it was made on isn't in this repository"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusals_come_before_any_merge() {
+        let (_repo, _root, next, patch) = moved_on("base\n", "mine\n", "moved on\n").await;
+        let planted = format!(
+            "{patch}diff --git a/.vscode/tasks.json b/.vscode/tasks.json\n\
+             new file mode 100644\n--- /dev/null\n+++ b/.vscode/tasks.json\n\
+             @@ -0,0 +1 @@\n+{{}}\n"
+        );
+        let err = next.apply(&planted).await.unwrap_err();
+        assert!(format!("{err:#}").contains(".vscode/tasks.json"), "{err:#}");
+        let link = format!(
+            "{patch}diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n\
+             @@ -0,0 +1 @@\n+/etc/passwd\n\\ No newline at end of file\n"
+        );
+        let err = next.apply(&link).await.unwrap_err();
+        assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+        // Nothing was merged.
+        assert_eq!(
+            std::fs::read_to_string(next.path.join("a.txt")).unwrap(),
+            "moved on\n"
+        );
+        assert!(!next.path.join(".vscode").exists());
     }
 
     #[tokio::test]

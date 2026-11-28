@@ -1360,10 +1360,10 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | Step option | What it does |
 | --- | --- |
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. |
-| `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour) also uses up an attempt: the next one goes on from what it changed. |
+| `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
-| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, so a *different* peer can verify the work independently. Needs edit access in a `--worktrees` folder. |
-| `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first. The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
+| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, so a *different* peer can verify the work independently. If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
+| `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt. See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
 | `model=name` | The model the step runs on, e.g. `model=claude-sonnet-5.5` (otherwise the plan's model, the named agent's, or the peer's default). The peer refuses a model its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it (see [Models](#models)). Not on sign-offs, team steps or `@workiq` steps. |
@@ -1413,6 +1413,17 @@ review @alice:app verify=test Check the change:
   (``**Model** `claude-sonnet-5.5` (copilot)``), so the record vouches for it.
 - An `apply=` patch may not create symlinks or touch files the model itself may not write
   (credentials, git and editor config, agent settings).
+- **Earlier work on a repository that moved on**: a step that starts from earlier work (an
+  earlier step's, `apply=`; an earlier run's, `base=` and **Build on it…**; its own when a
+  sign-off asks for changes) starts from your repository as it is now. When the work's patch
+  no longer applies as it is, because the repository changed since the work was made, it is
+  merged with git's three-way merge (`git apply --3way`), from the versions of the files the
+  work was made on; the refusals above come first. Files that don't merge cleanly keep
+  conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), and the step's model is told, before
+  its task, to resolve each, keeping both sides' intent. Work that can't be merged even so
+  (the version it was made on isn't in the repository, say) fails the step, saying why. The
+  result and the run's report say so: "Its earlier work was merged onto the current
+  repository (1 file had conflicts, which it resolved)".
 - **Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
   `~/.proofkin-worktrees/<profile>`, with git hooks disabled. The work is committed there and
@@ -1431,9 +1442,20 @@ review @alice:app verify=test Check the change:
 - **Retries**: when a task took more than one attempt, its output is the first attempt's
   report, then, for each later attempt, a line "Attempt 2 of 3, after these checks failed:
   fmt, clippy" and that attempt's report.
-- **A model run that stops**: a Copilot model run may take up to an hour of awake time (time
-  the machine sleeps doesn't count; Claude and Codex runs have no limit of their own; a
-  step's `timeout=` stops any sooner). A run that stops
+- **No commit with conflict markers**: after each model run, before the checks, the runtime
+  looks for conflict markers in what the task changed, new files too, as `git diff --check`
+  finds them (lines that start with seven `<`, `=`, `>` or `|`, then a space or the line's
+  end). An attempt that leaves any fails, naming the files and lines: with attempts left, the
+  output says "Attempt 2 of 3, after conflict markers were left in `a.txt` (lines 1, 3, 5)"
+  and the next attempt is told where they are. If it was the last attempt, the task fails
+  saying so, and what the model changed is committed to the task's branch first; the error
+  names the branch and commit. Files whose own lines look like markers (a heading underlined
+  with exactly seven `=`) can be given a longer `conflict-marker-size` in your
+  `.gitattributes`, which git's check follows.
+- **A model run that stops**: a Copilot model run may take up to an hour of awake time, not
+  counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
+  doesn't count either; Claude and Codex runs have no limit of their own; a step's
+  `timeout=`, which counts all of the step's time, stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
   stopped, and the output says "The model's run stopped before it finished: …" then
@@ -1448,7 +1470,8 @@ review @alice:app verify=test Check the change:
   (outside the model's sandbox, with your rights), and
   says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
   minutes, the runtime's limit. The model's MCP client is told to wait that long, with an
-  extra minute. A call the client cancels stops its check and still counts toward the limit;
+  extra minute. The time the model waits for them doesn't count toward a Copilot run's hour.
+  A call the client cancels stops its check and still counts toward the limit;
   a cancelled call that hasn't started never runs or counts. Closing the server's input also
   stops a running check. These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
@@ -1459,7 +1482,8 @@ review @alice:app verify=test Check the change:
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
-  applied in its new worktree) and gets the note, and its card says it is done again. Then
+  applied in its new worktree, merged onto the repository as it is now if it moved on since)
+  and gets the note, and its card says it is done again. Then
   the sign-off asks again, showing the new results and the note it answered. A sign-off
   allows 2 rounds of changes unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
   approve or reject only); once they are used, the approver can only approve or reject. An
@@ -2742,7 +2766,9 @@ proofkin --name me --providers copilot --serve --ui
   and a fresh signature check, or **Download** its `run.json` for anyone to verify
   (`proofkin runs verify --file`). Its work can go in a pull request from there
   ([after the run](#pull-request-steps-opening-the-pull-request-from-the-plan)), or a new
-  plan can start from it before it is merged (**Build on it…**, `base=RUN:STEP`). Results
+  plan can start from it before it is merged (**Build on it…**, `base=RUN:STEP`), even once
+  your repository moved on: its work is merged onto the repository as it is now, conflicts
+  left for the step's model. Results
   that carry valid signed evidence show **Signed ✓**. A step that searched Microsoft 365
   (`workiq=`) or asked it (`@workiq`) shows where its work context came from: how many
   results were kept, with their labels (*no label information* for those Work IQ gave
@@ -2771,7 +2797,8 @@ passed in the link's `#t=` fragment (never sent in requests or logged; the page 
 session storage and removes it from the address bar). API calls without it get `401`.
 Requests whose `Host` isn't `127.0.0.1`/`localhost` are refused (DNS-rebinding defense).
 Pages are served with a strict Content-Security-Policy and all peer text is rendered as
-text, never HTML. Restarting the agent invalidates old links; use the new link it prints.
+text, never HTML. Restarting the agent invalidates old links: a page still open says so at
+its top and takes the new link pasted there.
 Press Ctrl+C in the terminal to stop the agent.
 
 ## Connect other agents (MCP and A2A)
@@ -3482,7 +3509,7 @@ Workflow for a change:
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a page whose link stopped working reads the new link pasted in its banner
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
