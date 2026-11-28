@@ -2592,30 +2592,38 @@ proofkin --name me --providers copilot --serve --ui
   delivery receipt. Private messages are text only (up to 8,000 UTF-8 bytes and 64 recipients);
   only the local UI owner can read that agent's latest 200 private messages. They never enter
   the activity feed, a model, or Proofkin's task history or logs. Restarting clears history;
-  removing a peer from the allowlist stops future messages, not copies it already received.
+  removing a peer in the web UI or with `proofkin peers remove` stops sending and receiving
+  chat with that peer without restarting, but does not erase copies it already received.
 
   Choose **Ask an agent** to send a question to a model instead of a chat conversation.
   Pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
   folder). **Model** and **Reasoning** start at that responder's defaults and list the
-  other choices it allows and its model supports. If a selection is no longer available,
-  choose another; Proofkin won't substitute a different model or reasoning level.
+  other choices it allows and its model supports. If a model or reasoning level you selected
+  is withdrawn after you ask, the question fails rather than substituting another choice.
   Update peers before choosing them as chat responders. Only the typed question goes
   to the chosen model provider, in an empty workspace without peer memory or task tools.
-  Its reply is kept under **Tasks**, not in a chat feed.
+  Its reply is kept under **Tasks**, not in a chat feed. For a failed question, the
+  responder's audit log records a fixed reason, not the provider's error text.
+  Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
+  A model provider configured there, such as Azure OpenAI, does not apply to questions.
 
-  Proofkin also looks for related excerpts in connected peers' shares. To make notes
-  searchable, put UTF-8 `.txt` or `.md` files directly in a `chat-context` folder at the
-  root of a share (including `data`). Publish only notes suitable for that share's
-  audience. Proofkin skips linked files, Work IQ marked files, and files with recognized
-  secrets. The lookup is bounded and matches topic words. Eligible sources get
-  fingerprints of those words, which they can match against their notes, not the full
-  question or any conversation history.
+  **Look up context in peers' shared notes** is on by default. Before you send, the
+  composer lists the words it hashes and the peers it would ask. Eligible sources get
+  unsalted SHA-256 hashes of up to 16 topic words, not the full question or any chat
+  history. A peer can guess common words by hashing a word list. Untick the box to ask
+  without the lookup; no peer gets a context query.
+
+  To make notes searchable, put UTF-8 `.txt` or `.md` files directly in a `chat-context`
+  folder at the root of a share (including `data`). Publish only notes suitable for that
+  share's audience. Proofkin skips linked files, Work IQ marked files, and files with
+  recognized secrets.
 
   The source requires a folder grant for you and for any peer you chose to answer.
   Being the boss or owning a worker gives no automatic grant. The source checks the
-  grants again before sending. At most four matching lines are shown, each labeled with
-  its peer, share, relative filename and line. If none can be released, including when
-  a source is offline or access was revoked, you see **Context is unavailable**. The
+  live and saved grants and shares again before sending. At most four matching lines are
+  shown, each labeled with its peer, share, relative filename and line. If none can be
+  released, including when a source is offline or access was revoked, you see
+  **Context is unavailable**. The
   excerpts are only in the current Ask response: never in chat or task history,
   notifications, caches, logs, or model input. A revocation does not recall copies
   already released to an authorized requester. All Peers and private messages do not

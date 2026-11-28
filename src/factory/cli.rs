@@ -1708,10 +1708,11 @@ async fn run_evaluation(
     providers.dedup();
     let worker = runner::eval_worker(profile, agent.addr(), &agent.trusted(), &providers)?;
     if let Some(entry) = &worker.entry {
+        profile.update_trust(|trust| {
+            trust.allow(entry.clone());
+            Ok(())
+        })?;
         agent.allow(entry.clone());
-        let mut trust = profile.trust()?;
-        trust.allow(entry.clone());
-        trust.save(&profile.trust_path())?;
     }
     let folders = profile.shares()?;
     let setup = match resumable {

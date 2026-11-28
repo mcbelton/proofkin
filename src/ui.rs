@@ -2,7 +2,7 @@
 //! 127.0.0.1 only, guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ use crate::plan::{Plan, SquadStore, StepState};
 use crate::profile::{Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
-use crate::trust::{M365Grant, Ticket, TrustedPeer};
+use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
 
 mod chat;
 mod connect;
@@ -50,6 +50,7 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
+const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MODELS_JS: &str = include_str!("../ui/models.js");
 const BRANCHES_JS: &str = include_str!("../ui/branches.js");
@@ -356,6 +357,8 @@ fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
 
 struct Shared {
     agent: Agent,
+    trust_edits: Mutex<()>,
+    listed_chat_peers: Mutex<HashSet<iroh::EndpointId>>,
     info: UiInfo,
     executor: Option<Arc<dyn Executor>>,
     token: String,
@@ -446,9 +449,8 @@ impl Shared {
         self.push_feed(json!({ "kind": "system", "level": level, "text": text.into() }));
     }
 
-    fn peers_json(&self) -> Value {
+    fn peers_json(&self, private_chat: &HashSet<iroh::EndpointId>) -> Value {
         let peers = self.agent.peers();
-        let private_chat = self.agent.private_chat_peers();
         let exact_effort = self.agent.exact_effort_peers();
         let chat_context = self.agent.chat_context_peers();
         let peers_json: Vec<Value> = peers
@@ -516,9 +518,19 @@ impl Shared {
     }
 
     fn broadcast_peers(&self) {
-        let mut msg = self.peers_json();
+        self.publish_peers(false);
+    }
+
+    fn publish_peers(&self, chat_changes_only: bool) {
+        let mut listed = self.listed_chat_peers.lock().unwrap();
+        let private_chat = self.agent.private_chat_peers();
+        if chat_changes_only && *listed == private_chat {
+            return;
+        }
+        let mut msg = self.peers_json(&private_chat);
         msg["type"] = json!("peers");
         self.send(msg);
+        *listed = private_chat;
     }
 
     /// This agent changed (e.g. its models): pages show it again.
@@ -708,16 +720,28 @@ impl Shared {
         self.send(json!({ "type": "runs" }));
     }
 
-    fn save_trust(&self) -> Result<(), ApiError> {
-        self.agent
-            .trusted()
-            .save(&self.info.profile.trust_path())
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-            })
+    /// Saves only this edit, then applies it live in the same order as other UI edits.
+    fn edit_trust<T>(
+        &self,
+        change: impl FnOnce(&mut TrustStore) -> Result<T>,
+        apply: impl FnOnce(&Agent, &T),
+    ) -> Result<T> {
+        let _edit = self.trust_edits.lock().unwrap();
+        let (changed, _) = self.info.profile.update_trust(change)?;
+        apply(&self.agent, &changed);
+        Ok(changed)
+    }
+
+    fn allow_saved_peer(&self, peer: TrustedPeer) -> Result<(), ApiError> {
+        self.edit_trust(
+            |trust| {
+                trust.allow(peer.clone());
+                Ok(peer)
+            },
+            |agent, peer| agent.allow(peer.clone()),
+        )
+        .map(|_| ())
+        .map_err(trust_edit_error)
     }
 }
 
@@ -830,6 +854,8 @@ pub async fn start_with_work(
         + 1;
     let shared = Arc::new(Shared {
         agent,
+        trust_edits: Mutex::new(()),
+        listed_chat_peers: Mutex::default(),
         info,
         executor,
         token: token.clone(),
@@ -883,7 +909,19 @@ pub async fn start_with_work(
         // When each key was last reported refused: one that keeps dialing (a teammate who
         // allowlisted this agent first) is reported again only after a while.
         let mut refused: HashMap<iroh::EndpointId, std::time::Instant> = HashMap::new();
-        while let Some(event) = events.recv().await {
+        // A CLI edit doesn't change connections or emit an agent event. Refresh the
+        // recipient list on already-open pages without reloading the live allowlist.
+        let mut chat_grants = tokio::time::interval(Duration::from_secs(1));
+        chat_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = chat_grants.tick() => {
+                    pump.publish_peers(true);
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
             match event {
                 Event::PeerConnected { name, .. } => {
                     pump.system("join", format!("{name} connected"));
@@ -1036,6 +1074,7 @@ pub async fn start_with_work(
         .route("/api/events", get(events_stream))
         .route("/api/chat", post(chat::public))
         .route("/api/chat/ask", post(chat::ask))
+        .route("/api/chat/context-preview", post(chat::context_preview))
         .route("/api/private-chat", get(chat::history).post(chat::private))
         .route("/api/private-chat/events", get(chat::events))
         .route("/api/tasks", post(create_task).delete(clear_tasks))
@@ -1254,6 +1293,10 @@ pub async fn start_with_work(
         .route(
             "/plan-text.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
+        )
+        .route(
+            "/chat-audience.js",
+            get(|| async { asset("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
         )
         .route(
             "/markdown.js",
@@ -1520,7 +1563,7 @@ async fn require_token(
 }
 
 async fn state(State(s): State<AppState>) -> Json<Value> {
-    let mut v = s.peers_json();
+    let mut v = s.peers_json(&s.agent.private_chat_peers());
     v["me"] = s.me_json();
     v["feed"] = json!(s.feed.lock().unwrap().iter().cloned().collect::<Vec<_>>());
     v["tasks"] = json!(s.tasks.lock().unwrap().clone());
@@ -1799,6 +1842,15 @@ fn start_task_with(
                         Some(folder) => TaskContext::new(Access::ReadOnly, folder.path()),
                         None => TaskContext::new(shared.info.access, shared.info.workspace.clone()),
                     };
+                    if task.question_only {
+                        crate::models::check_chat_selection(
+                            &shared.agent.models(),
+                            &shared.agent.listed(),
+                            task.provider,
+                            task.model.as_deref(),
+                            task.effort.as_deref(),
+                        )?;
+                    }
                     executor.execute(&task, &ctx).await
                 };
                 match run.await {
@@ -3852,16 +3904,32 @@ async fn link_repo(
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
     s.agent.set_shares(shares);
-    for peer in &body.grant {
-        let Some(mut entry) = s.agent.trusted().get_by_name(peer).cloned() else {
-            continue;
-        };
-        if !entry.shares.contains(&repo.name) {
-            entry.shares.push(repo.name.clone());
-        }
-        s.agent.allow(entry);
+    if !body.grant.is_empty() {
+        s.edit_trust(
+            |trust| {
+                let mut granted = Vec::new();
+                for peer in &mut trust.peers {
+                    if body.grant.contains(&peer.name) && !peer.shares.contains(&repo.name) {
+                        peer.shares.push(repo.name.clone());
+                        granted.push(peer.id);
+                    }
+                }
+                Ok(granted)
+            },
+            |agent, granted| {
+                let live = agent.trusted();
+                for id in granted {
+                    if let Some(mut peer) = live.get(id).cloned()
+                        && !peer.shares.contains(&repo.name)
+                    {
+                        peer.shares.push(repo.name.clone());
+                        agent.allow(peer);
+                    }
+                }
+            },
+        )
+        .map_err(trust_edit_error)?;
     }
-    s.save_trust()?;
     s.system(
         "info",
         format!(
@@ -4646,12 +4714,7 @@ fn m365_grant(given: Option<M365Body>) -> Result<Option<M365Grant>, ApiError> {
         .map_err(bad_request)
 }
 
-/// The GitHub account a peer's entry gets from `given` (see [`AllowBody::github`]), else
-/// the one it has (`kept`).
-fn github_account(given: Option<String>, kept: Option<String>) -> Result<Option<String>, ApiError> {
-    let Some(given) = given else {
-        return Ok(kept);
-    };
+fn github_account(given: &str) -> Result<Option<String>, ApiError> {
     let login = given.trim().trim_start_matches('@');
     if login.is_empty() {
         Ok(None)
@@ -4659,6 +4722,28 @@ fn github_account(given: Option<String>, kept: Option<String>) -> Result<Option<
         Ok(Some(login.to_owned()))
     } else {
         Err(bad_request(format!("{login:?} isn't a GitHub login")))
+    }
+}
+
+#[derive(Debug)]
+struct PeerNotAllowed;
+
+impl std::fmt::Display for PeerNotAllowed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("not on the allowlist")
+    }
+}
+
+impl std::error::Error for PeerNotAllowed {}
+
+fn trust_edit_error(error: anyhow::Error) -> ApiError {
+    if error.is::<PeerNotAllowed>() {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": error.to_string() })),
+        )
+    } else {
+        internal(format!("{error:#}"))
     }
 }
 
@@ -4679,35 +4764,36 @@ async fn allow_peer(
         return Err(bad_request("that is this agent's own ticket"));
     }
     let shares = granted_shares(&s, body.delegate, body.shares)?;
-    let m365 = match body.m365 {
-        Some(given) => m365_grant(given)?,
-        None => s.agent.trusted().m365_of(&ticket.addr.id, &name),
-    };
-    let github = github_account(
-        body.github,
-        s.agent.trusted().github_of(&ticket.addr.id, &name),
-    )?;
-    let peer = TrustedPeer {
-        name: name.clone(),
-        id: ticket.addr.id,
-        addrs: ticket.addr.addrs,
-        can_delegate: body.delegate,
-        tasks_per_hour: body
-            .tasks_per_hour
-            .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),
-        access: if body.delegate {
-            body.access
-        } else {
-            Access::ReadOnly
-        },
-        shares,
-        m365,
-        github,
-        agents: s.agent.trusted().agents_of(&ticket.addr.id, &name),
-    };
+    let m365 = body.m365.map(m365_grant).transpose()?;
+    let github = body.github.as_deref().map(github_account).transpose()?;
+    let peer = s
+        .edit_trust(
+            |trust| {
+                let peer = TrustedPeer {
+                    name: name.clone(),
+                    id: ticket.addr.id,
+                    addrs: ticket.addr.addrs,
+                    can_delegate: body.delegate,
+                    tasks_per_hour: body
+                        .tasks_per_hour
+                        .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),
+                    access: if body.delegate {
+                        body.access
+                    } else {
+                        Access::ReadOnly
+                    },
+                    shares,
+                    m365: m365.unwrap_or_else(|| trust.m365_of(&ticket.addr.id, &name)),
+                    github: github.unwrap_or_else(|| trust.github_of(&ticket.addr.id, &name)),
+                    agents: trust.agents_of(&ticket.addr.id, &name),
+                };
+                trust.allow(peer.clone());
+                Ok(peer)
+            },
+            |agent, peer| agent.allow(peer.clone()),
+        )
+        .map_err(trust_edit_error)?;
     let words = grant_words(&peer);
-    s.agent.allow(peer);
-    s.save_trust()?;
     s.system(
         "info",
         if words.is_empty() {
@@ -4787,40 +4873,43 @@ async fn change_peer(
     Path(id): Path<String>,
     Json(body): Json<PeerGrantBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some(mut peer) = s
-        .agent
-        .trusted()
-        .peers
-        .into_iter()
-        .find(|p| p.id.to_string() == id)
-    else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not on the allowlist" })),
-        ));
-    };
     let shares = granted_shares(&s, body.delegate, body.shares)?;
-    if let Some(given) = body.m365 {
-        peer.m365 = m365_grant(given)?;
-    }
-    peer.github = github_account(body.github, peer.github.take())?;
-    peer.can_delegate = body.delegate;
-    peer.tasks_per_hour = body
-        .tasks_per_hour
-        .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR);
-    peer.access = if body.delegate {
-        body.access
-    } else {
-        Access::ReadOnly
-    };
-    peer.shares = shares;
+    let m365 = body.m365.map(m365_grant).transpose()?;
+    let github = body.github.as_deref().map(github_account).transpose()?;
+    let peer = s
+        .edit_trust(
+            |trust| {
+                let peer = trust
+                    .peers
+                    .iter_mut()
+                    .find(|peer| peer.id.to_string() == id)
+                    .ok_or(PeerNotAllowed)?;
+                if let Some(given) = m365 {
+                    peer.m365 = given;
+                }
+                if let Some(given) = github {
+                    peer.github = given;
+                }
+                peer.can_delegate = body.delegate;
+                peer.tasks_per_hour = body
+                    .tasks_per_hour
+                    .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR);
+                peer.access = if body.delegate {
+                    body.access
+                } else {
+                    Access::ReadOnly
+                };
+                peer.shares = shares;
+                Ok(peer.clone())
+            },
+            |agent, peer| agent.allow(peer.clone()),
+        )
+        .map_err(trust_edit_error)?;
     let name = peer.name.clone();
     let mut words = grant_words(&peer);
     if !peer.can_delegate {
         words.insert(0, "chat only (it may not delegate tasks)".to_owned());
     }
-    s.agent.allow(peer);
-    s.save_trust()?;
     s.system(
         "info",
         format!("Changed what {name} may do: {}", words.join("; ")),
@@ -4833,24 +4922,28 @@ async fn remove_peer(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let matching = |trust: &TrustStore| {
+        trust
+            .peers
+            .iter()
+            .find(|peer| peer.id.to_string() == id || peer.name == id)
+            .map(|peer| peer.name.clone())
+    };
     let name = s
-        .agent
-        .trusted()
-        .peers
-        .iter()
-        .find(|p| p.id.to_string() == id)
-        .map(|p| p.name.clone());
-    if !s.agent.remove_trusted(&id) {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not on the allowlist" })),
-        ));
-    }
-    s.save_trust()?;
-    s.system(
-        "info",
-        format!("Removed {} from the allowlist", name.unwrap_or(id)),
-    );
+        .edit_trust(
+            |trust| {
+                let name = matching(trust)
+                    .or_else(|| matching(&s.agent.trusted()))
+                    .ok_or(PeerNotAllowed)?;
+                trust.remove(&id);
+                Ok(name)
+            },
+            |agent, _| {
+                agent.remove_trusted(&id);
+            },
+        )
+        .map_err(trust_edit_error)?;
+    s.system("info", format!("Removed {name} from the allowlist"));
     s.broadcast_peers();
     Ok(Json(json!({ "removed": true })))
 }

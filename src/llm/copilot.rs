@@ -375,7 +375,12 @@ impl CopilotBackend {
             Some(reply) => reply.map_err(anyhow::Error::from),
             None => {
                 let _ = session.abort().await;
-                Err(anyhow!("timed out after {TASK_TIMEOUT:?}"))
+                let why = format!("timed out after {TASK_TIMEOUT:?}");
+                Err(if task.question_only {
+                    crate::audit::QuestionFailure::TimedOut.with_detail(why)
+                } else {
+                    anyhow!("{why}")
+                })
             }
         };
         guard.0 = None;

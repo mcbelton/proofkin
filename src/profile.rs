@@ -938,6 +938,14 @@ impl Profile {
         crate::trust::TrustStore::load(&self.trust_path())
     }
 
+    /// Changes the saved allowlist under its lock (see [`crate::trust::TrustStore::update`]).
+    pub fn update_trust<T>(
+        &self,
+        change: impl FnOnce(&mut crate::trust::TrustStore) -> Result<T>,
+    ) -> Result<(T, crate::trust::TrustStore)> {
+        crate::trust::TrustStore::update(&self.trust_path(), change)
+    }
+
     fn instance_lock_path(&self) -> PathBuf {
         self.dir.join("agent.lock")
     }

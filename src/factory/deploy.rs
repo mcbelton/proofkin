@@ -618,16 +618,17 @@ fn place(
     })?;
     // Its owner (on its allowlist since it was made) gives it tasks in its folders, and its
     // canary's, at most at the agent's access.
-    let mut trust = worker.trust()?;
     let mut granted = vec![DATA_SHARE.to_owned(), runner::SHARE.to_owned()];
     granted.extend(folders.iter().cloned());
-    if let Some(entry) = trust.peers.iter_mut().find(|p| p.name == owner.name) {
-        entry.can_delegate = true;
-        entry.tasks_per_hour = entry.tasks_per_hour.max(runner::TASKS_PER_HOUR);
-        entry.access = access;
-        entry.shares = granted;
-    }
-    trust.save(&worker.trust_path())?;
+    worker.update_trust(|trust| {
+        if let Some(entry) = trust.peers.iter_mut().find(|p| p.name == owner.name) {
+            entry.can_delegate = true;
+            entry.tasks_per_hour = entry.tasks_per_hour.max(runner::TASKS_PER_HOUR);
+            entry.access = access;
+            entry.shares = granted;
+        }
+        Ok(())
+    })?;
     // Its copy of the release, then the pin that names it.
     let dir = worker.dir.join(RELEASE_DIR);
     let copy = dir.join(version);

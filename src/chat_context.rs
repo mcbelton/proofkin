@@ -37,14 +37,10 @@ pub(crate) struct Query {
 
 impl Query {
     pub(crate) fn new(question: &str) -> Option<Self> {
-        let (question, _) = crate::redact::redact(question);
-        let mut terms = BTreeSet::new();
-        for term in words(&question).map(|word| sha256_hex(word.as_bytes())) {
-            terms.insert(term);
-            if terms.len() == MAX_TERMS {
-                break;
-            }
-        }
+        let terms = query_words(question)
+            .iter()
+            .map(|word| sha256_hex(word.as_bytes()))
+            .collect::<BTreeSet<_>>();
         (!terms.is_empty()).then_some(Self { terms })
     }
 
@@ -63,6 +59,16 @@ impl Query {
             .collect::<BTreeSet<_>>()
             .len()
     }
+}
+
+/// The words whose hashes go on the wire, in the order they appear in the question.
+pub(crate) fn query_words(question: &str) -> Vec<String> {
+    let (question, _) = crate::redact::redact(question);
+    let mut seen = BTreeSet::new();
+    words(&question)
+        .filter(|word| seen.insert(word.clone()))
+        .take(MAX_TERMS)
+        .collect()
 }
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {

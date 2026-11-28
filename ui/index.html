@@ -8,6 +8,7 @@
   <title>Proofkin</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/plan-text.js" defer></script>
+  <script src="/chat-audience.js" defer></script>
   <script src="/markdown.js" defer></script>
   <script src="/models.js" defer></script>
   <script src="/branches.js" defer></script>
@@ -268,7 +269,7 @@
         <div id="plan-explain" class="plan-explain" role="region" aria-label="What this plan does" hidden></div>
         <div class="input-row">
           <label for="chat-input" class="visually-hidden" id="chat-label">Message</label>
-          <textarea id="chat-input" rows="2" placeholder="Message all connected peers…" aria-describedby="chat-audience chat-error"></textarea>
+          <textarea id="chat-input" rows="2" placeholder="Message all connected peers…" aria-describedby="chat-audience chat-lookup-preview chat-error"></textarea>
           <label for="composer-input" class="visually-hidden" id="composer-label">Task prompt</label>
           <textarea id="composer-input" rows="2" hidden></textarea>
           <div id="plan-problems" class="plan-problems" role="status" aria-live="polite" hidden></div>
@@ -295,6 +296,11 @@
           <button type="submit" class="btn primary" id="send-btn" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-2-7-8-1z"></path></svg><span>Send</span>
           </button>
+        </div>
+        <div id="chat-lookup-options" hidden>
+          <label class="mcp-chip"><input type="checkbox" id="chat-lookup" checked aria-describedby="chat-lookup-preview"> Look up context in peers' shared notes</label>
+          <p class="muted small chat-audience" id="chat-lookup-preview" aria-live="polite"></p>
+          <p class="form-error" id="chat-lookup-error" role="alert" hidden></p>
         </div>
         <p class="form-error" id="chat-error" role="alert"></p>
         <p class="hint" id="composer-hint">Enter to send · Shift+Enter for a new line</p>

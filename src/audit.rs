@@ -109,6 +109,47 @@ pub fn refused_by(error: &anyhow::Error) -> Option<&'static str> {
         .map(|r| r.by)
 }
 
+/// These fixed reasons are safe to store. The details are for the requester only.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum QuestionFailure {
+    Selection,
+    TimedOut,
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct QuestionError {
+    kind: QuestionFailure,
+    detail: String,
+}
+
+impl std::fmt::Display for QuestionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for QuestionError {}
+
+impl QuestionFailure {
+    pub(crate) fn with_detail(self, detail: String) -> anyhow::Error {
+        QuestionError { kind: self, detail }.into()
+    }
+
+    fn summary(error: &anyhow::Error) -> &'static str {
+        match error
+            .downcast_ref::<QuestionError>()
+            .map(|error| error.kind)
+        {
+            Some(Self::Selection) => "the model or effort isn't allowed",
+            Some(Self::TimedOut) => "it timed out",
+            Some(Self::Cancelled) => "it was cancelled",
+            None if error.is::<tokio::time::error::Elapsed>() => "it timed out",
+            None => "the provider failed",
+        }
+    }
+}
+
 impl AuditEntry {
     /// `started` is when the request arrived; the duration is measured up to now.
     pub fn new(
@@ -120,15 +161,39 @@ impl AuditEntry {
         result: &anyhow::Result<String>,
         started: SystemTime,
     ) -> Self {
+        Self::from_result(
+            peer,
+            peer_id,
+            task_id,
+            task,
+            access,
+            result.as_ref().map(|_| ()),
+            started,
+        )
+    }
+
+    pub(crate) fn from_result(
+        peer: &str,
+        peer_id: &EndpointId,
+        task_id: u64,
+        task: &LlmTask,
+        access: Option<Access>,
+        result: Result<(), &anyhow::Error>,
+        started: SystemTime,
+    ) -> Self {
         let duration = started.elapsed().unwrap_or_default();
         let outcome = match (access, result) {
             (None, _) => Outcome::Refused,
             (Some(_), Ok(_)) => Outcome::Done,
             (Some(_), Err(_)) => Outcome::Failed,
         };
-        let error = result.as_ref().err().map(|e| {
-            let text = format!("{e:#}");
-            text.chars().take(MAX_ERROR_CHARS).collect()
+        let error = result.err().map(|error| {
+            if task.question_only {
+                QuestionFailure::summary(error).to_owned()
+            } else {
+                let text = format!("{error:#}");
+                text.chars().take(MAX_ERROR_CHARS).collect()
+            }
         });
         Self {
             ts_ms: started

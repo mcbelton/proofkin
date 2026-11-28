@@ -2170,7 +2170,7 @@ fn run_worker(command: WorkerCommand) -> Result<()> {
         } => {
             let owner = Profile::open(&owner)?;
             let addr = proofkin::EndpointAddr::new(owner.identity()?.public());
-            let mut trust = owner.trust()?;
+            let trust = owner.trust()?;
             let spec = workers::WorkerSpec {
                 name,
                 role,
@@ -2180,8 +2180,10 @@ fn run_worker(command: WorkerCommand) -> Result<()> {
                 workiq,
             };
             let created = workers::create(&owner, addr, &trust, &spec)?;
-            trust.allow(created.entry);
-            trust.save(&owner.trust_path())?;
+            owner.update_trust(|trust| {
+                trust.allow(created.entry);
+                Ok(())
+            })?;
             let worker = &created.worker;
             println!(
                 "digital worker '{}' created for '{}' (endpoint id {}); it runs on '{}''s accounts",
@@ -4912,51 +4914,52 @@ fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 );
             }
-            let mut trust = profile.trust()?;
-            let m365 = match grant {
-                Some(grant) => grant,
-                None => trust.m365_of(&ticket.addr.id, &name),
-            };
-            let m365_note = m365
-                .as_ref()
-                .map(|g| format!("; Microsoft 365 {}", g.describe()))
-                .unwrap_or_default();
-            let github = match github {
-                Some(login) => Some(login),
-                None if no_github => None,
-                None => trust.github_of(&ticket.addr.id, &name),
-            };
-            let github_note = github
-                .as_deref()
-                .map(|g| format!("; GitHub account {g}"))
-                .unwrap_or_default();
-            let agents = match agents {
-                Some(mut list) => {
-                    list.sort();
-                    list.dedup();
-                    list
-                }
-                None if no_agents => Vec::new(),
-                None => trust.agents_of(&ticket.addr.id, &name),
-            };
-            let agents_note = if agents.is_empty() {
-                String::new()
-            } else {
-                format!("; factory agents {}", agents.join(","))
-            };
-            trust.allow(TrustedPeer {
-                name: name.clone(),
-                id: ticket.addr.id,
-                addrs: ticket.addr.addrs,
-                can_delegate: delegate,
-                tasks_per_hour,
-                access,
-                shares: share.clone(),
-                m365,
-                github,
-                agents,
-            });
-            trust.save(&profile.trust_path())?;
+            let ((m365_note, github_note, agents_note), _) = profile.update_trust(|trust| {
+                let m365 = match grant {
+                    Some(grant) => grant,
+                    None => trust.m365_of(&ticket.addr.id, &name),
+                };
+                let m365_note = m365
+                    .as_ref()
+                    .map(|g| format!("; Microsoft 365 {}", g.describe()))
+                    .unwrap_or_default();
+                let github = match github {
+                    Some(login) => Some(login),
+                    None if no_github => None,
+                    None => trust.github_of(&ticket.addr.id, &name),
+                };
+                let github_note = github
+                    .as_deref()
+                    .map(|g| format!("; GitHub account {g}"))
+                    .unwrap_or_default();
+                let agents = match agents {
+                    Some(mut list) => {
+                        list.sort();
+                        list.dedup();
+                        list
+                    }
+                    None if no_agents => Vec::new(),
+                    None => trust.agents_of(&ticket.addr.id, &name),
+                };
+                let agents_note = if agents.is_empty() {
+                    String::new()
+                } else {
+                    format!("; factory agents {}", agents.join(","))
+                };
+                trust.allow(TrustedPeer {
+                    name: name.clone(),
+                    id: ticket.addr.id,
+                    addrs: ticket.addr.addrs,
+                    can_delegate: delegate,
+                    tasks_per_hour,
+                    access,
+                    shares: share.clone(),
+                    m365,
+                    github,
+                    agents,
+                });
+                Ok((m365_note, github_note, agents_note))
+            })?;
             let rights = if delegate {
                 format!(
                     "may delegate up to {tasks_per_hour} tasks/hour with {access} access in: {}",
@@ -5021,17 +5024,17 @@ fn run_peers(command: PeersCommand) -> Result<()> {
                     }
                 })
                 .transpose()?;
-            let mut trust = profile.trust()?;
-            let Some(entry) = trust
-                .peers
-                .iter_mut()
-                .find(|p| p.name == peer || p.id.to_string() == peer)
-            else {
-                bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
-            };
-            entry.github = account.clone();
-            let name = entry.name.clone();
-            trust.save(&profile.trust_path())?;
+            let (name, _) = profile.update_trust(|trust| {
+                let Some(entry) = trust
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                else {
+                    bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
+                };
+                entry.github = account.clone();
+                Ok(entry.name.clone())
+            })?;
             match account {
                 Some(login) => println!(
                     "profile '{}': {name}'s GitHub account is {login}",
@@ -5045,11 +5048,12 @@ fn run_peers(command: PeersCommand) -> Result<()> {
         }
         PeersCommand::Remove { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
-            let mut trust = profile.trust()?;
-            if !trust.remove(&peer) {
-                bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
-            }
-            trust.save(&profile.trust_path())?;
+            profile.update_trust(|trust| {
+                if !trust.remove(&peer) {
+                    bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
+                }
+                Ok(())
+            })?;
             println!("profile '{}': removed {peer}", profile.name);
         }
     }

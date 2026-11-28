@@ -787,18 +787,15 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         .await;
     assert_eq!(refused["error"], "'carol' isn't on your allowlist");
     let carol = SecretKey::generate().public();
-    agent.allow(proofkin::TrustedPeer {
-        name: "carol".into(),
-        id: carol,
-        addrs: Default::default(),
-        can_delegate: false,
-        tasks_per_hour: 0,
-        access: Access::ReadOnly,
-        shares: Vec::new(),
-        m365: None,
-        github: None,
-        agents: Vec::new(),
-    });
+    let (status, body) = ui
+        .raw(
+            "POST",
+            "/api/trust",
+            &json!({"ticket": carol.to_string(), "name": "carol"}),
+            true,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
     let refused = ui
         .call(
             "PUT",

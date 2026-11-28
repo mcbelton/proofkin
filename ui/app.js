@@ -149,6 +149,8 @@ function showAuthError() {
   chat.active = "all";
   $("#chat-options").hidden = true;
   showChatContext();
+  clearChatLookup();
+  $("#chat-lookup-options").hidden = true;
   $("#private-feed").replaceChildren();
   $("#private-feed").hidden = true;
   $("#feed").hidden = false;
@@ -500,11 +502,10 @@ function appendFeed(item) {
 // ---------- chat conversations ----------
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
-  source: null,
+  source: null, lookup: null,
 };
 const PRIVATE_CHAT = "/api/private-chat";
 const chatKey = (members) => members.slice().sort().join(",");
-const chatPeers = () => state.peers.filter((peer) => peer.private_chat);
 
 function chatName(id) {
   const peer = state.trusted.find((item) => item.id === id);
@@ -512,10 +513,8 @@ function chatName(id) {
   return id === state.me?.boss ? `${name} (boss)` : name;
 }
 
-function chatRecipients(key = chat.active) {
-  if (key === "new") return Array.from(chat.selected);
-  if (key === "all" || key === "ask") return [];
-  return key.split(",").filter((id) => id !== state.me?.id);
+function privateChatAudience() {
+  return chatAudience.privateMessage(chat.active, chat.selected, state.me?.id, state.peers, state.trusted);
 }
 
 function renderChatPicker() {
@@ -529,7 +528,7 @@ function renderChatPicker() {
     el("option", { value: "new", text: "New private chat" }),
     el("option", { value: "ask", text: "Ask an agent" }));
   for (const key of conversations) {
-    const names = chatRecipients(key).map(chatName).join(", ");
+    const names = chatAudience.recipients(key, chat.selected, state.me?.id).map(chatName).join(", ");
     select.append(el("option", { value: key, text: `Private: ${names}${chat.unread.has(key) ? " (new)" : ""}` }));
   }
   select.value = chat.active;
@@ -540,8 +539,8 @@ function renderChatRecipients() {
   field.hidden = chat.active !== "new";
   field.disabled = composerBusy || authLost;
   if (field.hidden) return;
-  const peers = chatPeers().map((peer) => peer.id);
-  const candidates = new Set(peers.concat(Array.from(chat.selected)));
+  const peers = chatAudience.selectAll(state.peers, state.trusted);
+  const candidates = new Set([...peers, ...chat.selected]);
   const list = $("#chat-recipient-options");
   const focused = list.contains(document.activeElement) ? document.activeElement.value : null;
   list.replaceChildren();
@@ -554,10 +553,10 @@ function renderChatRecipients() {
       else chat.selected.delete(id);
       updateChatAudience();
     } });
-    list.append(el("label", { class: "mcp-chip" }, input, `${chatName(id)}${peers.includes(id) ? "" : " (unavailable)"}`));
+    list.append(el("label", { class: "mcp-chip" }, input, `${chatName(id)}${peers.has(id) ? "" : " (unavailable)"}`));
     if (focused === id) input.focus();
   }
-  $("#chat-select-all").disabled = !peers.length;
+  $("#chat-select-all").disabled = !peers.size;
 }
 
 function chatAskTargets() {
@@ -603,21 +602,80 @@ function renderChatAsk() {
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
-  $("#send-btn").disabled = busy || !pick?.valid;
+  const previewReady = updateChatLookup(chosen?.target);
+  $("#send-btn").disabled = busy || !pick?.valid || !previewReady;
   const note = $("#chat-audience");
   const audience = chosen
-    ? `Send only your question to ${chosen.name}. See Tasks for the reply. Proofkin looks for related excerpts in peer shares.${pick.valid ? "" : " Choose an available model and reasoning level."}`
+    ? `Send only your question to ${chosen.name}. See Tasks for the reply.${pick.valid ? "" : " Choose an available model and reasoning level."}`
     : key ? "This responder is unavailable. Reconnect it or choose another responder."
       : "Choose one responder. The question is not sent to your chat conversations.";
   if (note.textContent !== audience) note.textContent = audience;
+}
+
+function clearChatLookup() {
+  if (!chat.lookup) return;
+  clearTimeout(chat.lookup.timer);
+  chat.lookup.controller.abort();
+  chat.lookup = null;
+  $("#chat-lookup-preview").textContent = "";
+  $("#chat-lookup-error").textContent = "";
+  $("#chat-lookup-error").hidden = true;
+}
+
+function updateChatLookup(target) {
+  const box = $("#chat-lookup");
+  const note = $("#chat-lookup-preview");
+  const errorNote = $("#chat-lookup-error");
+  box.disabled = composerBusy || authLost;
+  const prompt = $("#chat-input").value.trim();
+  let message = "Choose a responder and write a question to see what the lookup sends.";
+  let problem = "";
+  let ready = true;
+  if (!box.checked || !prompt || !target || authLost) {
+    clearChatLookup();
+    if (!box.checked) message = "No peer will receive a context lookup.";
+  } else {
+    if (chat.lookup?.target !== target || chat.lookup?.prompt !== prompt || chat.lookup?.peers !== state.peers) {
+      clearChatLookup();
+      const preview = { target, prompt, peers: state.peers, controller: new AbortController() };
+      chat.lookup = preview;
+      preview.timer = setTimeout(async () => {
+        try {
+          preview.result = await api("/api/chat/context-preview", {
+            method: "POST",
+            body: JSON.stringify({ target, prompt }),
+            signal: preview.controller.signal,
+          });
+        } catch (error) {
+          preview.error = error.message;
+        }
+        if (chat.lookup === preview) renderChatAsk();
+      }, 250);
+    }
+    const { result, error } = chat.lookup;
+    ready = Boolean(result);
+    if (result?.peers.length) {
+      message = `Looks up context: the hashed words ${result.words.join(", ")} go to ${result.peers.map(chatName).join(", ")}. A peer can guess common words from them.`;
+    } else if (result) {
+      message = result.words.length ? "No connected peers are available for this context lookup."
+        : "No words to look up in this question.";
+    } else {
+      message = error ? "Untick the lookup to ask without it, or tick it again to retry." : "Checking what the lookup sends...";
+      problem = error ?? "";
+    }
+  }
+  if (note.textContent !== message) note.textContent = message;
+  if (errorNote.textContent !== problem) errorNote.textContent = problem;
+  errorNote.hidden = !problem;
+  return ready;
 }
 
 // Only populate this panel from the one response. It never feeds history or a later question.
 function showChatContext(context) {
   const panel = $("#chat-context");
   panel.replaceChildren();
-  panel.hidden = !context;
-  if (!context) return;
+  panel.hidden = !context || context.status === "skipped";
+  if (panel.hidden) return;
   if (context.status !== "available") {
     panel.append(el("p", { class: "muted small", text: "Context is unavailable." }));
     return;
@@ -632,20 +690,18 @@ function showChatContext(context) {
 
 function updateChatAudience() {
   if (chat.active === "ask") return renderChatAsk();
-  const ids = chatRecipients();
-  const eligible = new Set(chatPeers().map((peer) => peer.id));
-  const unavailable = ids.some((id) => !eligible.has(id));
+  const { recipients: ids, unavailable, canSend } = privateChatAudience();
   const isPublic = chat.active === "all";
   const publicNames = state.peers.filter((peer) => state.trusted.some((entry) => entry.id === peer.id))
     .map((peer) => chatName(peer.id)).join(", ");
   const audience = isPublic
     ? `Public: you and all connected, allowlisted peers${publicNames ? ` (${publicNames})` : " (none connected)"}.`
     : ids.length
-      ? `Private: you and ${ids.map(chatName).join(", ")}.${unavailable ? " Some recipients are unavailable; reconnect them before sending." : ""}`
+      ? `Private: you and ${ids.map(chatName).join(", ")}.${unavailable.length ? ` Unavailable: ${unavailable.map(chatName).join(", ")}. All recipients must be available to send.` : ""}`
       : "Private: choose who can see this message. No recipients selected.";
   const note = $("#chat-audience");
   if (note.textContent !== audience) note.textContent = audience;
-  $("#send-btn").disabled = authLost || composerBusy || !state.me || (!isPublic && (!ids.length || unavailable));
+  $("#send-btn").disabled = authLost || composerBusy || !state.me || (!isPublic && !canSend);
 }
 
 function renderPrivateFeed(jump = false) {
@@ -4278,7 +4334,11 @@ function updateComposer() {
     : chat.active === "all" ? "Message all connected peers…" : "Write a private message…";
   $("#chat-options").hidden = !chatting || authLost;
   $("#chat-ask").hidden = !asking;
-  if (!asking || authLost) showChatContext();
+  $("#chat-lookup-options").hidden = !asking || authLost;
+  if (!asking || authLost) {
+    clearChatLookup();
+    showChatContext();
+  }
   $("#chat-error").hidden = !chatting;
   $("#chat-conversation").disabled = composerBusy || authLost;
   const showPrivate = chatting && !asking && chat.active !== "all" && !authLost;
@@ -4325,14 +4385,21 @@ async function submitComposer(e) {
   // An existing issue chosen without its number: the choice asks for it.
   if (state.mode === "plan" && !planTrack.ready()) return;
   const audience = chat.active;
-  const recipients = chatRecipients();
+  const asking = chatting && audience === "ask";
+  const chosen = asking && chatAskTargets().get($("#chat-responder").value);
+  if (asking && !chosen) return;
+  const lookupContext = asking && $("#chat-lookup").checked;
+  const preview = chat.lookup;
+  if (lookupContext && (!preview?.result || preview.target !== chosen.target || preview.prompt !== text)) return;
+  const privateMessage = chatting && !asking && audience !== "all" ? privateChatAudience() : null;
+  if (privateMessage && !privateMessage.canSend) return;
   composerBusy = true;
   updateComposer();
   try {
     if (chatting) {
       $("#chat-error").textContent = "";
       if (audience === "ask") {
-        const { target, provider } = chatAskTargets().get($("#chat-responder").value);
+        const { target, provider } = chosen;
         showChatContext();
         const { context, ...task } = await api("/api/chat/ask", {
           method: "POST",
@@ -4340,6 +4407,8 @@ async function submitComposer(e) {
             target, provider, prompt: text,
             model: $("#chat-model").value || null,
             effort: $("#chat-effort").value || null,
+            lookup_context: lookupContext,
+            ...(lookupContext ? { context_peers: preview.result.peers } : {}),
           }),
         });
         // A live task update may have arrived while the request looked up context.
@@ -4350,7 +4419,9 @@ async function submitComposer(e) {
         const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text }) });
         if (res.sent === 0) $("#chat-error").textContent = "No peers were connected, so nobody received the message.";
       } else {
-        const res = await api(PRIVATE_CHAT, { method: "POST", body: JSON.stringify({ text, recipients }) });
+        const res = await api(PRIVATE_CHAT, {
+          method: "POST", body: JSON.stringify({ text, recipients: privateMessage.recipients }),
+        });
         rememberPrivate([res.item]);
         if (audience === "new" && !authLost) {
           input.value = "";
@@ -4669,9 +4740,15 @@ function init() {
   for (const b of document.querySelectorAll("[data-mode]")) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
 
   $("#composer").addEventListener("submit", submitComposer);
-  window.addEventListener("pagehide", () => showChatContext());
+  window.addEventListener("pagehide", () => {
+    clearChatLookup();
+    showChatContext();
+  });
+  window.addEventListener("pageshow", () => {
+    if (!authLost && state.mode === "chat" && chat.active === "ask") renderChatAsk();
+  });
   $("#chat-conversation").addEventListener("change", (change) => chooseChat(change.target.value));
-  for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
+  for (const id of ["chat-responder", "chat-model", "chat-effort", "chat-lookup"]) {
     $("#" + id).addEventListener("change", () => {
       if (id === "chat-responder") showChatContext();
       $("#chat-error").textContent = "";
@@ -4680,9 +4757,12 @@ function init() {
   }
   $("#chat-select-all").addEventListener("click", () => {
     // Capture these ids now. Reconnecting and new peers never expand this selection.
-    chat.selected = new Set(chatPeers().map((peer) => peer.id));
+    chat.selected = chatAudience.selectAll(state.peers, state.trusted);
     renderChatRecipients();
     updateChatAudience();
+  });
+  $("#chat-input").addEventListener("input", () => {
+    if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
   });
   $("#chat-input").addEventListener("keydown", (press) => {
     const { key: pressed, isComposing, shiftKey } = press;

@@ -137,8 +137,7 @@ pub(super) async fn create(
     let created =
         workers::create(&me, s.agent.addr(), &s.agent.trusted(), &spec).map_err(refused)?;
     let name = created.worker.name.clone();
-    s.agent.allow(created.entry);
-    s.save_trust()?;
+    s.allow_saved_peer(created.entry)?;
     let started = spec.start_with_owner.then(|| sup.start(&name));
     s.system(
         "info",
@@ -227,9 +226,13 @@ pub(super) async fn delete(
         )));
     }
     let ended = workers::delete(&me, &name).map_err(|e| conflict(format!("{e:#}")))?;
-    if s.agent.remove_trusted(&name) {
-        s.save_trust()?;
-    }
+    s.edit_trust(
+        |trust| Ok(trust.remove(&name)),
+        |agent, _| {
+            agent.remove_trusted(&name);
+        },
+    )
+    .map_err(super::trust_edit_error)?;
     let left = {
         let mut squads = s.squads.lock().unwrap();
         let left = squads.remove_member(&name);

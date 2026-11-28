@@ -27,21 +27,33 @@ pub(super) async fn publish_agent(
     let profile = s.profile_now();
     let store = FactoryStore::of(&profile);
     known(&store, &name)?;
-    let mut trust = s.agent.trusted();
-    let (shared, changed) = catalog::publish(
-        &store,
-        &mut trust,
-        &name,
-        &body.peers,
-        &body.versions,
-        &profile.name,
-    )
-    .map_err(refused)?;
-    // The running agent holds the allowlist: it takes the grants, and tells the peers.
-    for entry in changed {
-        s.agent.allow(entry);
-    }
-    s.save_trust()?;
+    let (shared, _) = s
+        .edit_trust(
+            |trust| {
+                catalog::publish(
+                    &store,
+                    trust,
+                    &name,
+                    &body.peers,
+                    &body.versions,
+                    &profile.name,
+                )
+            },
+            |agent, (_, changed)| {
+                let live = agent.trusted();
+                for saved in changed {
+                    if let Some(mut peer) = live.get(&saved.id).cloned() {
+                        peer.agents.retain(|entry| entry != &name);
+                        if saved.agents.contains(&name) {
+                            peer.agents.push(name.clone());
+                            peer.agents.sort();
+                        }
+                        agent.allow(peer);
+                    }
+                }
+            },
+        )
+        .map_err(refused)?;
     s.agent.refresh_catalog();
     s.system(
         "info",
