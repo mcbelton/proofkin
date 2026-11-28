@@ -93,7 +93,35 @@ impl Executor for FakeExecutor {
 }
 
 impl FakeExecutor {
+    /// Told the earlier work its task starts from was merged with conflicts, or that its last
+    /// attempt left conflict markers, it says what it was told and resolves them keeping both
+    /// sides' lines (not if its task says "leave-conflicts", nor, if it says
+    /// "resolve-on-retry", before it is told markers were left), then does its task.
     async fn answer(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<String> {
+        let retried = task.prompt.contains("left conflict markers");
+        let merged = task
+            .prompt
+            .contains("## Merge conflicts with the repository\n");
+        if !retried && !merged {
+            return self.task_answer(task, ctx).await;
+        }
+        let own = ["then do the task.\n\n---\n", "\n---\nThe task:\n"]
+            .into_iter()
+            .filter_map(|told| task.prompt.rsplit_once(told))
+            .map(|(_, own)| own)
+            .min_by_key(|own| own.len())
+            .expect("the task follows what it was told");
+        let told = &task.prompt[..task.prompt.len() - own.len()];
+        if !own.contains("leave-conflicts") && (retried || !own.contains("resolve-on-retry")) {
+            resolve_conflicts(&ctx.workspace)?;
+        }
+        let mut own_task = task.clone();
+        own_task.prompt = own.to_owned();
+        let answer = self.task_answer(&own_task, ctx).await?;
+        Ok(format!("told: {told}\n{answer}"))
+    }
+
+    async fn task_answer(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<String> {
         // A lead's model writing the team plan of a team step: only read-only and with no
         // MCP servers, it has the member build the task, noting the model and effort it
         // planned on, the notes it read in the folder and the changes its owner asked for.
@@ -378,6 +406,50 @@ fn git(dir: &std::path::Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?}");
+}
+
+/// Resolves the conflicts in the files under `dir` as a model keeping both sides would: the
+/// marker lines go, both sides' lines stay.
+fn resolve_conflicts(dir: &std::path::Path) -> std::io::Result<()> {
+    let marker = |line: &str| {
+        ["<<<<<<<", "=======", ">>>>>>>"]
+            .iter()
+            .any(|m| line.starts_with(m))
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.ends_with(".git") {
+            continue;
+        }
+        if path.is_dir() {
+            resolve_conflicts(&path)?;
+        } else if let Ok(text) = std::fs::read_to_string(&path)
+            && text.lines().any(marker)
+        {
+            let kept: Vec<&str> = text.lines().filter(|&l| !marker(l)).collect();
+            std::fs::write(&path, kept.join("\n") + "\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// Commits `text` as `file` in repository `dir`.
+fn commit_file(dir: &std::path::Path, file: &str, text: &str) {
+    std::fs::write(dir.join(file), text).unwrap();
+    git(dir, &["add", "-A"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            file,
+        ],
+    );
 }
 
 /// A git repository with one commit.
@@ -2548,6 +2620,167 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
     assert_eq!(String::from_utf8_lossy(&shown.stdout), "started\n");
 }
 
+/// A started node: its agent and its events.
+type Started = (Agent, UnboundedReceiver<Event>);
+
+/// A worker serving git folder "app" (its README.md says "demo") with worktrees to a boss,
+/// connected: the folder, the worker and the boss.
+async fn worktree_worker() -> (tempfile::TempDir, Started, Started) {
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    let worker = worker.start().await;
+    let boss = boss.start().await;
+    boss.0.connect(worker.0.addr()).await.unwrap();
+    wait_for_peers(&boss.0, 1).await;
+    (repo, worker, boss)
+}
+
+/// A task in folder "app" starting from earlier work `patch`, with `attempts`.
+fn from_earlier_work(prompt: &str, patch: &str, attempts: u32) -> LlmTask {
+    let mut task = LlmTask::new(Provider::Copilot, prompt)
+        .in_share("app")
+        .with_checks(Vec::new(), Some(attempts));
+    task.patch = Some(patch.to_owned());
+    task
+}
+
+/// The text of `file` on `branch` of repository `dir`.
+fn shown(dir: &std::path::Path, branch: &str, file: &str) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["show", &format!("{branch}:{file}")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn a_task_whose_earlier_work_conflicts_is_told_and_its_result_says_it_was_merged() {
+    let (repo, (worker, _we), (boss, _be)) = worktree_worker().await;
+    // Earlier work changed README.md's line; then the repository changed it too.
+    let earlier = LlmTask::new(Provider::Copilot, "write README.md").in_share("app");
+    let earlier = boss.delegate_verified(worker.id(), earlier).await.unwrap();
+    let patch = earlier.patch.unwrap();
+    commit_file(repo.path(), "README.md", "moved on\n");
+
+    // Its model is told which file has conflicts before its task, and resolves them; the
+    // result says the work was merged, and its commit has no conflict markers.
+    let task = from_earlier_work("show README.md", &patch, 1);
+    let done = boss.delegate_verified(worker.id(), task).await.unwrap();
+    assert!(done.ok && done.verified, "{}", done.output);
+    assert!(
+        done.output.starts_with(
+            "told: ## Merge conflicts with the repository\n\nThe work this step starts from was \
+             made on an older version of the repository. It was merged onto the current one, but \
+             these files have conflicts, marked `<<<<<<<`, `=======` and `>>>>>>>`: `README.md`. \
+             Resolve each first, keeping both sides' intent, then do the task.\n\n---\n\n\
+             README.md says: moved on\nmade by the model\n"
+        ),
+        "{}",
+        done.output
+    );
+    assert!(
+        done.output.contains(
+            "\nIts earlier work was merged onto the current repository (1 file had conflicts, \
+             which it resolved)\n"
+        ),
+        "{}",
+        done.output
+    );
+    let git_record = done.evidence.unwrap().git.unwrap();
+    assert_eq!(git_record.merged.unwrap().conflicts, ["README.md"]);
+    assert_eq!(
+        shown(repo.path(), &git_record.branch, "README.md"),
+        "moved on\nmade by the model\n"
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_that_leaves_conflict_markers_fails_and_the_next_is_told_why() {
+    let (repo, (worker, _we), (boss, _be)) = worktree_worker().await;
+    let earlier = LlmTask::new(Provider::Copilot, "write README.md").in_share("app");
+    let earlier = boss.delegate_verified(worker.id(), earlier).await.unwrap();
+    let patch = earlier.patch.unwrap();
+    commit_file(repo.path(), "README.md", "moved on\n");
+
+    // Its first attempt leaves the markers: nothing is committed, and the next attempt is
+    // told where they are.
+    let mut seen = Vec::new();
+    let done = boss
+        .send_task(
+            worker.id(),
+            from_earlier_work("resolve-on-retry", &patch, 2),
+            None,
+        )
+        .unwrap()
+        .finish(|p| seen.push(p.text))
+        .await
+        .unwrap();
+    assert!(done.ok, "{}", done.output);
+    assert!(
+        done.output.contains(
+            "copilot did: resolve-on-retry\n\n\
+             Attempt 2 of 2, after conflict markers were left in `README.md` (lines 1, 3, 5)\n\n\
+             told: Your previous attempt at this task left conflict markers (`<<<<<<<`, \
+             `=======` and `>>>>>>>`) in these files: `README.md` (lines 1, 3, 5). Nothing is \
+             committed with them"
+        ),
+        "{}",
+        done.output
+    );
+    let told = "attempt 2 of 2: the model is working, told what failed (conflict markers)";
+    assert!(seen.iter().any(|t| t == told), "{seen:?}");
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    let branch = evidence.git.unwrap().branch;
+    assert_eq!(
+        shown(repo.path(), &branch, "README.md"),
+        "moved on\nmade by the model\n"
+    );
+
+    // With no attempt left, the task fails saying so, and what it changed, markers and all,
+    // stays on its branch.
+    let failed = boss
+        .send_task(
+            worker.id(),
+            from_earlier_work("leave-conflicts", &patch, 1),
+            None,
+        )
+        .unwrap()
+        .finish(|_| {})
+        .await
+        .unwrap();
+    assert!(!failed.ok);
+    let (why, kept) = failed
+        .output
+        .split_once(" (what it changed is on branch ")
+        .unwrap_or_else(|| panic!("{}", failed.output));
+    assert_eq!(
+        why,
+        "conflict markers are left in `README.md` (lines 1, 3, 5)"
+    );
+    let branch = kept.split_once(", commit ").unwrap().0;
+    let left = shown(repo.path(), branch, "README.md");
+    assert!(
+        left.contains("\nmoved on\n=======\nmade by the model\n"),
+        "{left}"
+    );
+}
+
 /// A call [`FakePulls`] answered: the folder, the ask as it came (with the sign-offs that
 /// checked out), the issues, and who asked and how.
 type OpenCall = (String, PullRequestAsk, Vec<String>, Asked);
@@ -3344,6 +3577,63 @@ async fn a_step_starts_from_an_earlier_runs_unmerged_commit() {
         matches!(&states["next"], StepState::Failed { error, .. } if error == "base=run-1:nope: evidence run run-1 has no step nope"),
         "{:?}",
         states["next"]
+    );
+}
+
+#[tokio::test]
+async fn a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_the_conflict() {
+    let (repo, (worker, _we), (boss, _be)) = worktree_worker().await;
+    let squads = SquadStore::default();
+
+    // A run's work changed README.md's line; since, the repository changed it too.
+    let text = "impl @worker:app create README.md";
+    let first = Plan::parse(text).unwrap();
+    let states = timeout(
+        Duration::from_secs(60),
+        run_plan(&boss, &squads, &first, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let runs = tempfile::tempdir().unwrap();
+    let mut record = RunRecord::new("boss", &boss.id().to_string(), text, &first, &states, 0);
+    record.id = "run-1".into();
+    record
+        .peer_ids
+        .insert("worker".into(), worker.id().to_string());
+    record.save(runs.path()).unwrap();
+    commit_file(repo.path(), "README.md", "moved on\n");
+
+    // A step building on it has its work merged onto the repository as it is now: its model
+    // resolves the conflict, the step is done, and its report says the work was merged.
+    let ctx = RunContext {
+        recipients: proofkin::plan::Recipients {
+            runs_dir: Some(runs.path().to_path_buf()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let text = "next @worker:app base=run-1:impl show README.md";
+    let next = Plan::parse(text).unwrap();
+    let states = timeout(
+        Duration::from_secs(60),
+        run_plan_with(&boss, &squads, &next, &ctx, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["next"], StepState::Done { output, .. }
+            if output.contains("`README.md`. Resolve each first")
+                && output.contains("README.md says: moved on\nmade by the model\n")),
+        "{:?}",
+        states["next"]
+    );
+    let report = RunRecord::new("boss", "id", text, &next, &states, 0).render_markdown();
+    assert!(
+        report.contains(
+            "- Its earlier work was merged onto the current repository (1 file had conflicts, \
+             which it resolved)\n"
+        ),
+        "{report}"
     );
 }
 

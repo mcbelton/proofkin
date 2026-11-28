@@ -3696,9 +3696,12 @@ impl Inner {
         } else {
             None
         };
-        if let (Some(patch), Some(wt)) = (&task.patch, &worktree) {
-            wt.apply(patch).await?;
-        }
+        // Earlier work that no longer applies as it is (the repository moved on since it was
+        // made) is merged onto the worktree's commit, its conflicts left for the model.
+        let applied = match (&task.patch, &worktree) {
+            (Some(patch), Some(wt)) => wt.apply(patch).await?,
+            _ => crate::worktree::Applied::default(),
+        };
         // (name, owner command); built-in checks have no command.
         let checks: Vec<(&String, Option<&String>)> = task
             .checks
@@ -3750,10 +3753,20 @@ impl Inner {
         }
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
+        // Conflicts merging the earlier work left come first: the model resolves them, then
+        // does the task.
+        let task_prompt = if applied.conflicts.is_empty() {
+            task.prompt.clone()
+        } else {
+            crate::evidence::merge_prompt(
+                &task.prompt,
+                &crate::worktree::conflicts_named(&applied.conflicts),
+            )
+        };
         // What its memory knows goes in front of the task, for a requester who may have
         // it; every attempt gets it.
         let recall = self.recall(id);
-        let asked = recall.prompt(&task.prompt);
+        let asked = recall.prompt(&task_prompt);
         // A deployed agent's release comes first: its instructions and skills.
         let pinned = self.deployed.as_ref().and_then(|d| d.current().ok());
         let asked = match &pinned {
@@ -3816,21 +3829,15 @@ impl Inner {
                     let mut why = format!("{e:#}");
                     // What the model changed stays on the task's branch, to look at or go on from.
                     if let Some(wt) = &worktree {
-                        let (subject, own) = commit_subject(task);
-                        let message = format!(
-                            "{subject} (unfinished)\n\n{}Task {task_id} from {from}: the model's run stopped before it finished. Kept by {} with Proofkin.",
-                            own.map(|o| format!("{o}\n\n")).unwrap_or_default(),
-                            self.name
-                        );
-                        if let Ok((record, _)) = wt.commit(&message).await
-                            && let Some(commit) = record.commit
-                        {
-                            why += &format!(
-                                " (what it changed is on branch {}, commit {})",
-                                wt.branch,
-                                commit.chars().take(12).collect::<String>()
-                            );
-                        }
+                        why += &keep_unfinished_work(
+                            wt,
+                            task,
+                            task_id,
+                            from,
+                            &self.name,
+                            "the model's run stopped before it finished",
+                        )
+                        .await;
                     }
                     // The Microsoft 365 changes it made are named, however the run ended.
                     let made = changes_made(&workiq_sessions);
@@ -3844,6 +3851,43 @@ impl Inner {
             effort = ran.effort.or(effort);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
             reports.push(ran.output);
+            // Nothing is committed with conflict markers: an attempt that leaves any fails, and
+            // the next one is told where they are.
+            if let Some(wt) = &worktree {
+                let found = wt
+                    .conflict_markers()
+                    .await
+                    .context("looking for conflict markers")?;
+                if !found.is_empty() {
+                    let named = crate::worktree::markers_named(&found);
+                    failed_before = vec!["conflict markers".to_owned()];
+                    stopped_before = false;
+                    if used < attempts {
+                        reports.push(format!(
+                            "Attempt {} of {attempts}, after conflict markers were left in \
+                             {named}",
+                            used + 1
+                        ));
+                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named);
+                        continue;
+                    }
+                    let mut why = format!("conflict markers are left in {named}");
+                    why += &keep_unfinished_work(
+                        wt,
+                        task,
+                        task_id,
+                        from,
+                        &self.name,
+                        "conflict markers were left in it",
+                    )
+                    .await;
+                    let made = changes_made(&workiq_sessions);
+                    if !made.is_empty() {
+                        why += &format!("\n\n{made}");
+                    }
+                    bail!("{why}");
+                }
+            }
             results.clear();
             for (i, (name, command)) in checks.iter().enumerate() {
                 let mut text = match attempts {
@@ -4007,7 +4051,11 @@ impl Inner {
                     message += &format!("\nRefs: {r}");
                 }
             }
-            let (commit, text) = wt.commit(&message).await?;
+            let (mut commit, text) = wt.commit(&message).await?;
+            // It says when the earlier work it started from was merged onto the repository.
+            commit.merged = applied.merged.then_some(crate::evidence::Merged {
+                conflicts: applied.conflicts,
+            });
             evidence.git = Some(commit);
             patch = text;
         }
@@ -4063,6 +4111,35 @@ impl Inner {
 fn changes_made(sessions: &[crate::workiq::gateway::SessionGuard]) -> String {
     let made: Vec<String> = sessions.iter().flat_map(|s| s.changes()).collect();
     crate::workiq::changes::made_section(&made)
+}
+
+/// Commits what is left of `task`'s work in `wt` when the task fails before it is done (`why`),
+/// so it can be looked at or gone on from: where it is, for the task's result (empty if
+/// nothing was left). `name` is the agent's.
+async fn keep_unfinished_work(
+    wt: &Worktree,
+    task: &LlmTask,
+    task_id: u64,
+    from: &str,
+    name: &str,
+    why: &str,
+) -> String {
+    let (subject, own) = commit_subject(task);
+    let message = format!(
+        "{subject} (unfinished)\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
+         Proofkin.",
+        own.map(|o| format!("{o}\n\n")).unwrap_or_default()
+    );
+    if let Ok((record, _)) = wt.commit(&message).await
+        && let Some(commit) = record.commit
+    {
+        return format!(
+            " (what it changed is on branch {}, commit {})",
+            wt.branch,
+            commit.chars().take(12).collect::<String>()
+        );
+    }
+    String::new()
 }
 
 /// The subject of the commit of `task`'s work, and the line under it, if any: the title of

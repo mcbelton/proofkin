@@ -1815,9 +1815,10 @@
     {
       "id": "EDD-10",
       "area": "evidence",
-      "claim": "A plan's step can start from an earlier evidence run's work, merged or not (base=RUN:STEP; only on steps a model does in a folder, not with apply=): the commit step STEP of run RUN made, read from the run's signed record, which must check out (signatures and the patch's signed hash), is applied in its worktree first. The plan check says when the run, the step or its work isn't there, the step fails saying so if it is gone by then, and the run's report says which run's work the step started from. A run's card offers Build on it, which starts such a plan.",
+      "claim": "A plan's step can start from an earlier evidence run's work, merged or not (base=RUN:STEP; only on steps a model does in a folder, not with apply=): the commit step STEP of run RUN made, read from the run's signed record, which must check out (signatures and the patch's signed hash), is applied in its worktree first, merged onto the repository as it is now when the repository moved on since (EDD-14). The plan check says when the run, the step or its work isn't there, the step fails saying so if it is gone by then, and the run's report says which run's work the step started from. A run's card offers Build on it, which starts such a plan.",
       "tests": [
         "agents::a_step_starts_from_an_earlier_runs_unmerged_commit",
+        "agents::a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_the_conflict",
         "lib::plan::a_step_starts_from_an_earlier_runs_work_as_its_record_has_it",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
@@ -1853,6 +1854,20 @@
       "claim": "A task that stops before its work is committed other than by its model's run stopping (it is cancelled, or its agent stops) keeps what the model changed (issue #243): its worktree, asked to when the task made it, commits what is left to the task's branch as \"<subject> (unfinished)\" when it goes, leaving out build and tool caches as task commits do. A worktree that wasn't asked to (one that checks a patch) commits nothing, and once a task's work was committed nothing more is.",
       "tests": [
         "lib::worktree::a_dropped_worktree_keeps_its_unfinished_work_on_its_branch_when_asked_to"
+      ]
+    },
+    {
+      "id": "EDD-14",
+      "area": "evidence",
+      "claim": "Earlier work a task starts from (an earlier step's, apply=; an earlier run's, base=RUN:STEP and Build on it; its own when a sign-off asked for changes) that no longer applies as it is, because the repository moved on since it was made, is merged onto the task's worktree with git's three-way merge (git apply --3way), from the versions of the files it was made on (issue #383). The refusals of symlinks and of files the model may not write come first; work that can't be merged even so fails the task saying why, as when the version it was made on isn't in the repository. Files that don't merge cleanly keep conflict markers, and the model is told before its task (Merge conflicts with the repository, naming them) to resolve each, keeping both sides' intent. Nothing is committed with conflict markers: after each model run, before the checks, what the task changed is searched for them as git diff --check finds them (new files too; new build and tool caches, which aren't committed, don't count); an attempt that leaves any fails, naming the files and lines, and the next attempt is told so; when it was the last, the task fails saying so, and what it changed is committed to its branch, naming the branch and commit. A task that started from merged work says so in its signed result and record (Its earlier work was merged onto the current repository (N files had conflicts, which it resolved)), and so does its run's report.",
+      "tests": [
+        "lib::worktree::a_patch_made_on_an_older_commit_is_merged_onto_a_newer_one",
+        "lib::worktree::lines_both_changed_keep_conflict_markers_and_apply_lists_their_file",
+        "lib::worktree::a_patch_whose_base_isnt_in_the_repository_fails_saying_so",
+        "lib::worktree::refusals_come_before_any_merge",
+        "agents::a_task_whose_earlier_work_conflicts_is_told_and_its_result_says_it_was_merged",
+        "agents::an_attempt_that_leaves_conflict_markers_fails_and_the_next_is_told_why",
+        "agents::a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_the_conflict"
       ]
     },
     {
