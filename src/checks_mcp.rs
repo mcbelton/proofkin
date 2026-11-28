@@ -365,6 +365,13 @@ mod tests {
         );
     }
 
+    /// How long the slow check waits, in seconds, once it has started.
+    const SLOW_CHECK_SECS: u64 = 300;
+    /// How long a slow-check test may take. It stays well below [`SLOW_CHECK_SECS`], so a
+    /// server that waited for the slow check fails it, and leaves a busy machine time to start
+    /// the checks' shells (#389).
+    const SLOW_TEST_LIMIT: Duration = Duration::from_secs(60);
+
     async fn with_slow_check(
         client: impl AsyncFnOnce(DuplexStream, Lines<BufReader<DuplexStream>>),
     ) {
@@ -372,11 +379,11 @@ mod tests {
         let started = dir.path().join("started.txt");
         let mut server = checks(dir.path());
         let slow = if cfg!(windows) {
-            "echo started>started.txt & ping -n 60 127.0.0.1 >nul"
+            format!("echo started>started.txt & ping -n {SLOW_CHECK_SECS} 127.0.0.1 >nul")
         } else {
-            "echo started >started.txt; sleep 60"
+            format!("echo started >started.txt; sleep {SLOW_CHECK_SECS}")
         };
-        server.checks.insert("slow".into(), slow.into());
+        server.checks.insert("slow".into(), slow);
         let (mut input, reader) = tokio::io::duplex(4096);
         let (writer, output) = tokio::io::duplex(4096);
         let client = async move {
@@ -386,7 +393,7 @@ mod tests {
             }
             client(input, BufReader::new(output).lines()).await;
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::time::timeout(SLOW_TEST_LIMIT, async {
             tokio::join!(serve_on(reader, writer, server), client)
         })
         .await
