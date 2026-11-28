@@ -1084,10 +1084,11 @@
     {
       "id": "NET-8",
       "area": "network",
-      "claim": "Waits count only the time the machine is awake (src/awake.rs; issue #243): they go in ticks of at most 10 s, and a tick that ends more than 15 s later than asked for (the machine was suspended) counts nothing, so a suspension costs a wait at most one tick. The task grace (NET-7), a Copilot model run's hour (EDD-12; the SDK's own wait is a week, so it never stops a run first) and a step's timeout= use them: time spent asleep doesn't use up a peer's grace, a model's run or a step's timeout, so the tasks running when a laptop goes to sleep go on after it wakes. Only the current outage's grace can stop a task; an earlier disconnect's timer cannot act after a reconnect, even if the peer is gone again.",
+      "claim": "Waits count only the time the machine is awake (src/awake.rs; issue #243): they go in ticks of at most 10 s, and a tick that ends more than 15 s later than asked for (the machine was suspended) counts nothing, so a suspension costs a wait at most one tick. The task grace (NET-7), a Copilot model run's hour (EDD-12; the SDK's own wait is a week, so it never stops a run first) and a step's timeout= use them: time spent asleep doesn't use up a peer's grace, a model's run or a step's timeout, so the tasks running when a laptop goes to sleep go on after it wakes. Only the current outage's grace can stop a task; an earlier disconnect's timer cannot act after a reconnect, even if the peer is gone again. A wait can also leave out the time a condition holds (issue #385): a tick that ends while it holds counts nothing, so the wait ends that much later, while work that finishes first still wins; a Copilot run's hour leaves out the time its model waits for its own checks (EDD-11). Waits without a condition are as before.",
       "tests": [
         "lib::awake::time_the_machine_was_suspended_doesnt_count",
         "lib::awake::a_timeout_counts_only_awake_time_and_lets_work_that_ends_in_time_finish",
+        "lib::awake::a_timeout_leaves_out_the_time_its_condition_holds_and_work_that_ends_first_wins",
         "lib::agent::an_old_disconnect_cannot_report_or_expire_a_newer_disconnect",
         "agents::a_requester_gone_past_the_task_grace_stops_its_tasks_with_a_reason"
       ]
@@ -1825,7 +1826,7 @@
     {
       "id": "EDD-11",
       "area": "evidence",
-      "claim": "A task that asks for its folder's checks gives its model (Copilot or Claude; not Codex, which takes no MCP servers) a run_check tool: the worker starts proofkin task-checks as the task's MCP server proofkin-checks, which runs one of the step's checks in the task's workspace, outside the model's sandbox as the runtime does, and answers whether it passed, with its exit code, time and the end of its output (secrets redacted), at most 10 runs a task, each up to 30 minutes as in the runtime. The model's MCP client is told to wait that long plus one minute. A cancelled call gets no answer: its check stops if it has started and still counts as a run; a cancelled waiting call never runs or counts. Closing the server's input stops the running check and ends the server. A check the step doesn't name is refused, and so is an 11th run. The runtime still runs the checks after the model, and only those runs are evidence.",
+      "claim": "A task that asks for its folder's checks gives its model (Copilot or Claude; not Codex, which takes no MCP servers) a run_check tool: the worker starts proofkin task-checks as the task's MCP server proofkin-checks, which runs one of the step's checks in the task's workspace, outside the model's sandbox as the runtime does, and answers whether it passed, with its exit code, time and the end of its output (secrets redacted), at most 10 runs a task, each up to 30 minutes as in the runtime. The model's MCP client is told to wait that long plus one minute. The time the model waits for its run_check calls doesn't count toward a Copilot run's hour (EDD-12, NET-8; issue #385): the session's events say when a run_check call starts and, by its toolCallId, when it ends, and a call pauses the hour only until it is as old as the longest its client waits for one, so an end the watcher missed can't pause it for longer; other tools' calls (another MCP server's, or the shell) don't pause it. A cancelled call gets no answer: its check stops if it has started and still counts as a run; a cancelled waiting call never runs or counts. Closing the server's input stops the running check and ends the server. A check the step doesn't name is refused, and so is an 11th run. The runtime still runs the checks after the model, and only those runs are evidence.",
       "tests": [
         "agents::a_tasks_model_runs_its_checks_while_it_works",
         "lib::checks_mcp::the_model_runs_the_steps_checks_while_it_works_a_few_times",
@@ -1834,13 +1835,14 @@
         "lib::checks_mcp::cancelling_a_waiting_call_drops_it_without_counting_a_run",
         "lib::checks_mcp::closing_the_input_stops_the_running_check_and_ends_the_server",
         "lib::llm::copilot::a_servers_timeout_goes_in_copilots_config_and_a_server_without_one_has_none",
+        "lib::llm::copilot::a_run_check_call_in_progress_pauses_the_runs_hour_for_at_most_a_calls_limit",
         "lib::llm::copilot::shell_runs_in_an_offline_sandbox_without_bypass"
       ]
     },
     {
       "id": "EDD-12",
       "area": "evidence",
-      "claim": "A model run that stops before it finishes (it runs out of time, a Copilot run being allowed up to an hour of awake time (NET-8), or its provider fails) is a failed attempt: with attempts left, the next one goes on in the same worktree, told why the last run stopped, its progress saying it goes on from where the last run stopped and the result listing the stopped attempt; when it was the last attempt, what the model changed is committed to the task's branch before the error goes back, naming the branch and commit. A step whose task failed shows its peer's error alone: only a result that says it succeeded without the record its checks or sign-off need is suspect.",
+      "claim": "A model run that stops before it finishes (it runs out of time, a Copilot run being allowed up to an hour of awake time, not counting its own checks (NET-8, EDD-11), or its provider fails) is a failed attempt: with attempts left, the next one goes on in the same worktree, told why the last run stopped, its progress saying it goes on from where the last run stopped and the result listing the stopped attempt; when it was the last attempt, what the model changed is committed to the task's branch before the error goes back, naming the branch and commit. A step whose task failed shows its peer's error alone: only a result that says it succeeded without the record its checks or sign-off need is suspect.",
       "tests": [
         "agents::a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work",
         "lib::plan::a_failed_step_says_what_its_peer_said_and_only_a_success_needs_its_record"
