@@ -28,11 +28,16 @@ use crate::team::{
     again_prompt, changes_prompt, clip, one_line, peers_text, skills_text, squads_text,
     written_plan,
 };
+use crate::tracker::{self, Destination, Slot, TrackerConfig};
 
 pub use crate::factory::draft::TRIES;
 
 /// The longest goal (and note), in characters.
 pub const MAX_GOAL: usize = crate::factory::draft::MAX_DESCRIPTION;
+
+/// What the CLI and MCP tell the owner when a draft sets `track: off`.
+pub const UNTRACKED_NOTICE: &str = "The draft doesn't track the run on GitHub (track: off): \
+    no issues, and no results there. To track it, pick New issue under Track on GitHub.";
 
 /// The first line of a plan a model drafted starts with this.
 const HEADER: &str = "// Drafted by ";
@@ -176,43 +181,62 @@ pub struct Available {
     pub knowledge: KnowledgeBase,
     pub skills: Skills,
     pub recipients: Recipients,
-    /// The tracker's repository (`owner/repo`), if the profile has one.
-    pub tracker: Option<String>,
+    pub tracker: Option<Destination>,
+    pub tasks_tracker: Option<Destination>,
 }
 
 impl Available {
     /// What `profile` may use with `peers` connected, its `squads`, and `recipients` (see
     /// [`Recipients::of`]).
-    pub fn of(
+    pub async fn of(
         profile: &Profile,
         peers: Vec<PeerInfo>,
         squads: SquadStore,
         recipients: Recipients,
     ) -> Self {
+        async fn destination(profile: &Profile, slot: Slot) -> Option<Destination> {
+            let config = TrackerConfig::load(&slot.path(profile)).ok().flatten()?;
+            Some(config.destination(profile).await)
+        }
+        let (tracker, tasks_tracker) = tokio::join!(
+            destination(profile, Slot::Main),
+            destination(profile, Slot::Tasks),
+        );
         Self {
             peers,
             squads,
             knowledge: profile.knowledge(),
             skills: profile.skills(),
             recipients,
-            tracker: crate::tracker::TrackerConfig::load(&profile.tracker_path())
-                .ok()
-                .flatten()
-                .map(|c| c.repo),
+            tracker,
+            tasks_tracker,
         }
     }
 
     /// The problems of plan `text`, as Run plan's check finds them.
     pub fn check(&self, text: &str) -> Vec<Problem> {
-        match Plan::parse(text) {
-            Ok(plan) => preflight(
-                &plan,
-                &self.peers,
-                &self.squads,
-                &self.knowledge,
-                &self.skills,
-                &self.recipients,
-            ),
+        self.problems(Plan::parse(text))
+    }
+
+    fn problems(&self, parsed: Result<Plan>) -> Vec<Problem> {
+        match parsed {
+            Ok(plan) => {
+                let mut problems = preflight(
+                    &plan,
+                    &self.peers,
+                    &self.squads,
+                    &self.knowledge,
+                    &self.skills,
+                    &self.recipients,
+                );
+                let destination = if plan.kind == Some(crate::plan::Kind::Task) {
+                    self.tasks_tracker.as_ref().or(self.tracker.as_ref())
+                } else {
+                    self.tracker.as_ref()
+                };
+                problems.extend(destination.and_then(|dest| dest.warning(&plan)));
+                problems
+            }
             Err(e) => vec![Problem {
                 step: None,
                 claim: None,
@@ -282,10 +306,22 @@ impl Available {
             }
         );
         text += &match &self.tracker {
-            Some(repo) => format!("\nThe tracker's repository (track:, issue=#N): {repo}\n"),
-            None => "\nThe tracker's repository (track:, issue=#N): none is linked, so write \
-                     neither\n"
-                .to_owned(),
+            Some(tracker) => format!(
+                "\nThe tracker's repository (track:, issue=#N): {}\n",
+                tracker.repo
+            ),
+            None => "\nThe tracker's repository (track:, issue=#N): none is linked\n".to_owned(),
+        };
+        text += &match &self.tasks_tracker {
+            Some(tracker) => format!(
+                "The tracker for tasks (kind: task): {}, {}\n",
+                tracker.repo,
+                tracker
+                    .visibility
+                    .as_deref()
+                    .unwrap_or("visibility unknown"),
+            ),
+            None => "The tracker for tasks (kind: task): none is linked\n".to_owned(),
         };
         text
     }
@@ -295,6 +331,9 @@ impl Available {
 #[derive(Debug, Clone, Serialize)]
 pub struct Drafted {
     pub plan: String,
+    /// The draft explicitly says `track: off`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub untracked: bool,
     pub problems: Vec<Problem>,
     pub provider: Provider,
     pub model: Option<String>,
@@ -316,6 +355,33 @@ impl Drafted {
 fn redacted(text: &str) -> String {
     crate::redact::redact(text.trim()).0
 }
+
+/// What the prompt asks of a plan's first lines: the kind of work it is, and its
+/// description in Markdown, with headings by kind.
+const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
+    Start the plan with a `kind:` line and an `about:` line, before its claims and steps:\n\n\
+    - `kind:` says what kind of work the plan is, from what the plan should do, and from the \
+    issue's text for an issue: `bug` (something works wrong), `feature` (something new), \
+    `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
+    (work that isn't a change to the tracker's repository, such as a document, research, a \
+    decision or an event).\n\
+    - `about:` describes the plan in Markdown. Its first line is a one-line summary, which \
+    titles the run's issue. The lines indented under it by two spaces give the rest, in parts \
+    with short bold headings, an empty line between parts.\n\n\
+    The headings, by kind:\n\n\
+    - bug: **What happens**, **What should happen**, **How to reproduce**, **Impact**;\n\
+    - feature: **Why** (who needs it, and for what), **What changes**, **Done when**, \
+    **Not included**;\n\
+    - enhancement: **Now**, **Better**, **Done when**, **Not included**;\n\
+    - docs: **Missing or wrong**, **The docs will say**, **Where**;\n\
+    - task: **Goal**, **Deliverable** (what, for whom, by when), **Sources**, **Done when**.\n\n\
+    Write in it only what the owner said, or the issue's text: mark what they don't say \
+    *to confirm*, rather than guess it. No fenced code blocks in it: they would end the \
+    plan's block. For example, a plan's first lines:\n\n\
+    ```plan\nkind: bug\nabout: Empty lines in a step's text go missing\n  **What happens**\n  \
+    The parser drops the empty lines in a step's text.\n\n  **What should happen**\n  \
+    They are kept as written.\n\n  **How to reproduce**\n  *to confirm*\n\n  **Impact**\n  \
+    *to confirm*\n```";
 
 /// The prompt that asks the model for the plan `request` asks for, knowing what
 /// `available` holds.
@@ -346,8 +412,46 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     }
     text += "## How a plan is written\n\n";
     text += FORMAT;
+    text += "\n\n";
+    text += DESCRIBE;
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
+    if available.tracker.is_some() || available.tasks_tracker.is_some() {
+        text += "\n\nThe owner chooses whether and how to track the run with **Track on GitHub** \
+                 beside **Run plan**. Without a `track:` line, the run is tracked as a new \
+                 issue, with a sub-issue per step and each result commented on its issue. \
+                 Results that may hold Microsoft 365 content stay off GitHub anyway.\n\n\
+                 Write `track: #N` or `track: <title>` only if the owner asks for it, or as \
+                 the issue section above says for the issue the plan is for.";
+        if available.tasks_tracker.is_some() {
+            text += "\n\nFor work outside the main tracker's repository, use `kind: task` and \
+                     leave `track:` out so the plan is tracked in the tasks repository, unless \
+                     the owner asks for an untracked run. Issue numbers in `track: #N` and \
+                     `issue=#N` refer to the repository the run uses. An issue supplied above \
+                     is from the main tracker: don't route its number to a different repository. \
+                     Never put private source text in plan descriptions, claims or steps that \
+                     will be posted on GitHub.";
+            if available.tracker.is_some() {
+                text += " For work tracked in the main repository, you may use `track: off` \
+                         when it draws on private content, such as Microsoft 365 or personal data.";
+            } else {
+                text += " There is no main tracker: plans of every other kind are not tracked \
+                         and should name no issues.";
+            }
+        } else {
+            text += " Otherwise leave `track:` out, except that you may write `track: off` only when:\n\
+                     - the owner asks for an untracked run;\n\
+                     - the work isn't about the tracker's repository (named above); or\n\
+                     - the work draws on private content, such as Microsoft 365 (`workiq=`, \
+                     `@workiq` steps) or personal data.\n\n\
+                     For work outside the tracker's repository, use `kind: task` and `track: off`.";
+        }
+        text += "\n\nIf you write `track: off`, start the plan with a comment that says why. \
+                 For example: `// Not tracked: the tracker is the code repository, and \
+                 the brief draws on private email.`";
+    } else {
+        text += "\n\nNo tracker is linked, so write neither `track:` nor `issue=`.";
+    }
     text += "\n\n## Examples\n\nThe playbooks: ready-made plans, each with what it is for. In \
              them, {{name}} stands for a value you write from what you may use; the first \
              lines say which ones.\n";
@@ -455,9 +559,11 @@ pub(crate) async fn write(
         "{}\n{plan}\n",
         header(provider, tried.model.as_deref(), request)
     );
+    let (parsed, untracked) = Plan::parse_with_untracked(&plan);
     Ok(Drafted {
-        problems: available.check(&plan),
+        problems: available.problems(parsed),
         plan,
+        untracked,
         provider,
         model: tried.model,
         effort: tried.effort,
@@ -501,7 +607,7 @@ pub fn provider_for(profile: &Profile, asked: Option<Provider>) -> Result<Provid
 /// The text of issue `n` of the profile's tracker repository, as a step with `issue=#n`
 /// gets it.
 pub async fn issue_text(profile: &Profile, n: u64) -> Result<String> {
-    let Some(tracker) = crate::tracker::open(profile).await? else {
+    let Some(tracker) = tracker::open(profile, Slot::Main).await? else {
         bail!(
             "profile '{}' has no tracker, so it has no issue #{n}; link one with: proofkin tracker link <owner/repo> --profile {0}",
             profile.name
@@ -621,7 +727,7 @@ pub async fn draft_offline(
     };
     let (peers, recipients) = connected(profile, wait, network).await?;
     let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
-    let available = Available::of(profile, peers, squads, recipients);
+    let available = Available::of(profile, peers, squads, recipients).await;
     let executor = SdkExecutor::start(ExecutorConfig {
         providers: vec![provider],
         bridge_script: bridge,
@@ -701,7 +807,11 @@ mod tests {
             knowledge,
             skills: Skills::new(dir.path().join("skills")),
             recipients: Recipients::default(),
-            tracker: Some("acme/app".into()),
+            tracker: Some(Destination {
+                repo: "acme/app".into(),
+                visibility: Some("public".into()),
+            }),
+            tasks_tracker: None,
         };
         Fixture { dir, available }
     }
@@ -756,6 +866,62 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_leaves_tracking_to_the_owner_and_says_when_to_turn_it_off() {
+        let f = fixture();
+        let prompt = prompt(&goal("Fix the parser"), &f.available);
+        for said in [
+            "The owner chooses whether and how to track the run with **Track on GitHub** beside \
+             **Run plan**.",
+            "Without a `track:` line, the run is tracked as a new issue, with a sub-issue per \
+             step and each result commented on its issue.",
+            "Results that may hold Microsoft 365 content stay off GitHub anyway.",
+            "Write `track: #N` or `track: <title>` only if the owner asks for it, or as the issue \
+             section above says for the issue the plan is for.",
+            "you may write `track: off` only when:",
+            "- the owner asks for an untracked run;",
+            "- the work isn't about the tracker's repository (named above); or",
+            "- the work draws on private content, such as Microsoft 365 (`workiq=`, `@workiq` \
+             steps) or personal data.",
+            "If you write `track: off`, start the plan with a comment that says why.",
+        ] {
+            assert!(prompt.contains(said), "{said:?} in {prompt}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_names_the_tasks_trackers_repository_and_visibility_or_says_none() {
+        let mut fixture = fixture();
+        let ask = goal("Write a one-page leadership brief using recent email");
+        let unlinked = prompt(&ask, &fixture.available);
+        assert!(unlinked.contains("The tracker for tasks (kind: task): none is linked"));
+        assert!(unlinked.contains("use `kind: task` and `track: off`"));
+
+        fixture.available.tasks_tracker = Some(Destination {
+            repo: "acme/tasks".into(),
+            visibility: Some("private".into()),
+        });
+        let linked = prompt(&ask, &fixture.available);
+        assert!(linked.contains("The tracker for tasks (kind: task): acme/tasks, private"));
+        assert!(
+            linked.contains("leave `track:` out so the plan is tracked in the tasks repository")
+        );
+        assert!(linked.contains("### brief:") && linked.contains("For review, not to send"));
+        assert!(!linked.contains("use `kind: task` and `track: off`"));
+    }
+
+    #[test]
+    fn the_prompt_without_a_tracker_says_to_write_neither_track_nor_issue() {
+        let mut f = fixture();
+        f.available.tracker = None;
+        let prompt = prompt(&goal("Fix the parser"), &f.available);
+        assert!(
+            prompt.contains("No tracker is linked, so write neither `track:` nor `issue=`."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("**Track on GitHub**"), "{prompt}");
+    }
+
+    #[test]
     fn the_prompt_for_an_issue_says_not_to_give_both_track_and_issue() {
         let f = fixture();
         let request = Request {
@@ -779,6 +945,47 @@ mod tests {
             .collect();
         let refused = "The plan check refuses a step whose `issue=` is the run's own `track: #N`";
         assert!(both.len() == 1 && both[0].starts_with(refused), "{both:?}");
+    }
+
+    /// The model is asked to start the plan with the kind of work it is and its
+    /// description (#354): the kind from the goal or the issue, the description in Markdown
+    /// with headings by kind, written only from what the owner or the issue says.
+    #[test]
+    fn the_prompt_asks_for_the_kind_and_an_about_text_with_headings_by_kind() {
+        let f = fixture();
+        let prompt = prompt(&goal("Fix the parser"), &f.available);
+        let format = prompt.find(FORMAT).unwrap();
+        let asked = prompt.find(DESCRIBE).unwrap();
+        let may_use = prompt.find("## What you may use").unwrap();
+        assert!(format < asked && asked < may_use);
+        for kind in crate::plan::Kind::ALL {
+            let named = format!("`{}` (", kind.name());
+            assert!(DESCRIBE.contains(&named), "{named}");
+        }
+        for said in [
+            "Start the plan with a `kind:` line and an `about:` line, before its claims",
+            "from what the plan should do, and from the issue's text for an issue",
+            "`about:` describes the plan in Markdown. Its first line is a one-line summary",
+            "- bug: **What happens**, **What should happen**, **How to reproduce**, **Impact**;",
+            "- feature: **Why** (who needs it, and for what), **What changes**, **Done when**, \
+             **Not included**;",
+            "- enhancement: **Now**, **Better**, **Done when**, **Not included**;",
+            "- docs: **Missing or wrong**, **The docs will say**, **Where**;",
+            "- task: **Goal**, **Deliverable** (what, for whom, by when), **Sources**, \
+             **Done when**.",
+            "only what the owner said, or the issue's text: mark what they don't say \
+             *to confirm*",
+            "No fenced code blocks in it",
+        ] {
+            assert!(DESCRIBE.contains(said), "{said:?}");
+        }
+        // Its example starts a plan that checks out.
+        let (_, example) = DESCRIBE.split_once("```plan\n").unwrap();
+        let text = format!("{}fix @alice:app Fix it", example.trim_end_matches("```"));
+        let plan = Plan::parse(&text).unwrap();
+        assert_eq!(plan.kind, Some(crate::plan::Kind::Bug));
+        let first = "Empty lines in a step's text go missing\n**What happens**\n";
+        assert!(plan.about.unwrap().starts_with(first));
     }
 
     #[tokio::test]
@@ -821,6 +1028,32 @@ mod tests {
                 "try 2 of 3: fixing 1 problem".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_draft_marks_a_real_track_off_directive_even_when_other_lines_have_errors() {
+        let f = fixture();
+        for (plan, expected_untracked, expected_errors) in [
+            ("track: OFF\nbroken", true, 1),
+            (
+                "// track: off\nfix @alice:app Fix the parser\n  track: off",
+                false,
+                0,
+            ),
+        ] {
+            let model = Scripted::new(&[fenced(plan), fenced(plan), fenced(plan)]);
+            let drafted = write(
+                &model,
+                default_model(),
+                &goal("Fix the parser"),
+                &f.available,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(drafted.untracked, expected_untracked, "{plan}");
+            assert_eq!(drafted.errors(), expected_errors, "{:?}", drafted.problems);
+        }
     }
 
     #[tokio::test]

@@ -35,6 +35,11 @@
 //! issue and each step as a sub-issue: `track: #12` works on issue 12, `track: <title>`
 //! names a new issue and `track: off` leaves the run untracked; `issue=#15` makes a
 //! step work on an existing issue.
+//!
+//! `kind: bug|feature|enhancement|docs|task` says what kind of work the plan is, and
+//! `about: <summary>` (with the lines indented under it) describes it in Markdown: the
+//! issues its tracked run makes get the kind's type and label, and the run's issue the
+//! description.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -498,6 +503,77 @@ fn parse_track(rest: &str) -> Result<Track> {
     Ok(Track::New(rest.to_owned()))
 }
 
+/// What kind of work a plan is (`kind:` line): its tracked run's issues get the kind's
+/// type and label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Something that works wrong.
+    Bug,
+    /// Something new.
+    Feature,
+    /// Something that works, made better.
+    Enhancement,
+    /// Documentation only.
+    Docs,
+    /// Work that isn't a change to the tracker's repository, such as a document,
+    /// research, a decision or an event.
+    Task,
+}
+
+impl Kind {
+    /// Every kind, as `kind:` lists them.
+    pub const ALL: [Kind; 5] = [
+        Kind::Bug,
+        Kind::Feature,
+        Kind::Enhancement,
+        Kind::Docs,
+        Kind::Task,
+    ];
+
+    /// How `kind:` writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Bug => "bug",
+            Kind::Feature => "feature",
+            Kind::Enhancement => "enhancement",
+            Kind::Docs => "docs",
+            Kind::Task => "task",
+        }
+    }
+}
+
+fn parse_kind(rest: &str) -> Result<Kind> {
+    let rest = rest.trim();
+    Kind::ALL
+        .into_iter()
+        .find(|k| k.name().eq_ignore_ascii_case(rest))
+        .ok_or_else(|| anyhow!("kind: needs one of bug, feature, enhancement, docs, task"))
+}
+
+/// The longest description a plan may have (`about:` and the lines indented under it).
+pub const MAX_ABOUT: usize = 6_000;
+
+/// The plan's description: the `about:` line's text, then the lines indented under it.
+fn parse_about(first: &str, continuation: &str) -> Result<String> {
+    let first = first.trim();
+    let about = if first.is_empty() {
+        continuation.trim_start_matches('\n').to_owned()
+    } else if continuation.is_empty() {
+        first.to_owned()
+    } else {
+        format!("{first}\n{continuation}")
+    };
+    if about.trim().is_empty() {
+        bail!("about: needs the plan's description: about: <what the plan is for>");
+    }
+    let chars = about.chars().count();
+    if chars > MAX_ABOUT {
+        bail!("about: a plan's description has at most 6,000 characters (this one has {chars})");
+    }
+    Ok(about)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     #[serde(default)]
@@ -513,17 +589,30 @@ pub struct Plan {
     /// The reasoning effort for model steps that don't set `effort=`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// What kind of work it is (`kind:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// Its description in Markdown (`about:`), whose first line is its summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 impl Plan {
     /// Parses and validates plan text (see the module docs). Reports every problem
     /// with its line number.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_with_untracked(text).0
+    }
+
+    /// Also reads whether `track: off` is set, even if other lines have problems.
+    pub(crate) fn parse_with_untracked(text: &str) -> (Result<Self>, bool) {
         let mut steps = Vec::new();
         let mut claims = Vec::new();
         let mut track = None;
         let mut model = None;
         let mut effort = None;
+        let mut kind = None;
+        let mut about = None;
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut n = 0;
@@ -558,6 +647,20 @@ impl Plan {
                     crate::models::check_effort(level)
                         .map(|()| effort = Some(level.to_ascii_lowercase()))
                 }
+            } else if let Some(rest) = line.strip_prefix("kind:") {
+                if kind.is_some() {
+                    Err(anyhow!("kind: is given twice; a plan has one"))
+                } else {
+                    parse_kind(rest).map(|k| kind = Some(k))
+                }
+            } else if let Some(rest) = line.strip_prefix("about:") {
+                let (continuation, next) = continuation_after(&lines, at);
+                n = next;
+                if about.is_some() {
+                    Err(anyhow!("about: is given twice; a plan has one"))
+                } else {
+                    parse_about(rest, &continuation).map(|a| about = Some(a))
+                }
             } else {
                 let (continuation, next) = continuation_after(&lines, at);
                 n = next;
@@ -567,8 +670,9 @@ impl Plan {
                 errors.push(format!("line {}: {e}", at + 1));
             }
         }
+        let untracked = track == Some(Track::Off);
         if !errors.is_empty() {
-            bail!("{}", errors.join("\n"));
+            return (Err(anyhow!("{}", errors.join("\n"))), untracked);
         }
         let plan = Plan {
             claims,
@@ -576,9 +680,10 @@ impl Plan {
             track,
             model,
             effort,
+            kind,
+            about,
         };
-        plan.validate()?;
-        Ok(plan)
+        (plan.validate().map(|()| plan), untracked)
     }
 
     fn apply_model_defaults(&self, step: &mut Step) {
@@ -1210,6 +1315,15 @@ const STEP_OPTIONS: &[&str] = &[
 pub const FORMAT: &str = "\
 One setting, claim, step or comment per line:
 - `// comment`: ignored.
+- `kind: bug|feature|enhancement|docs|task`: what kind of work the plan is, at most one, \
+before the claims and steps: `bug` (something that works wrong), `feature` (something new), \
+`enhancement` (something that works, made better), `docs` (documentation only) or `task` \
+(work that isn't a change to the tracker's repository, such as a document, research, a \
+decision or an event). The issues a tracked run makes get its type and label.
+- `about: summary`: the plan's description in Markdown, at most one, before the claims and \
+steps. Lines indented under it continue it, kept as written; at most 6,000 characters in \
+all. Its first line is its summary: the title of the run's new issue unless `track:` names \
+one. The run's issue holds the whole description.
 - `model: name` and `effort: minimal|low|medium|high|xhigh|max`: before the claims and steps, \
 at most one of each. They set defaults for the steps a model runs, not `approve`, `pr`, \
 `team` or `@workiq` steps. A step's own `model=` or `effort=` wins. `model:` needs all model \
@@ -1270,8 +1384,9 @@ Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] what to approve`: a sign-off: that \
 person (`@me`: you) approves the work so far before the steps after it go on. `changes=N` \
 (0 to 5, default 2): how many times they may ask for changes, which the work before it \
-makes. It has no folder, `verify=`, `apply=`, `base=`, `save=`, `workiq=`, `agent=`, \
-`model=` or `effort=`, and isn't for a squad.
+makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
+read-only `@workiq` steps revised. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
+`save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,login] [title]`: opens a pull request \
 with the work of the steps before it in that folder, by the peer that holds its clone (the \
 folder must take pull request steps). `reviewers=` (or `reviewer=`; at most 10, or `none`): \
@@ -3176,6 +3291,8 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         track: None,
         model: None,
         effort: None,
+        kind: None,
+        about: None,
     }
 }
 
@@ -4472,10 +4589,23 @@ pub async fn run_plan_with(
                         }
                     }
                 } else if step.is_workiq() {
-                    // Asked of Work IQ by this agent: nothing is sent to a peer.
+                    let question = match reworks.remove(&step.id) {
+                        Some(rework) => {
+                            again = Some(format!("Making changes {} asked for", rework.by));
+                            let draft = crate::boundary::wrap(
+                                "earlier Work IQ answer",
+                                rework.previous_answer.as_deref().unwrap_or_default(),
+                            );
+                            format!(
+                                "{prompt}\n\n## Changes asked for\n\n{} reviewed the earlier answer at sign-off {}. Revise it as requested:\n\n{}\n\n{draft}",
+                                rework.by, rework.signoff, rework.note,
+                            )
+                        }
+                        None => prompt,
+                    };
                     (
                         step.workiq_name(),
-                        Box::pin(ask_workiq(ctx, step, prompt.clone())),
+                        Box::pin(ask_workiq(ctx, step, crate::boundary::guard(&question))),
                     )
                 } else {
                     let peer = match pick_peer(agent, step, squads, ctx, tried.get(&step.id)) {
@@ -4717,10 +4847,7 @@ pub async fn run_plan_with(
                         let (by, note) = changes_asked(&delivered).unwrap_or_default();
                         let used = rounds.get(&id).copied().unwrap_or(0);
                         let allowed = step.changes.unwrap_or(DEFAULT_CHANGE_ROUNDS);
-                        let redo: Vec<String> = redoable(plan, step, &states)
-                            .iter()
-                            .map(|s| s.id.clone())
-                            .collect();
+                        let redo = redoable(plan, step, &states);
                         if used < allowed && !redo.is_empty() {
                             // The work it is on is done again with their note, then they
                             // are asked again; its card says so meanwhile.
@@ -4734,31 +4861,34 @@ pub async fn run_plan_with(
                                         "{by} asked for changes (round {} of {allowed}): {}; asks again once {} {} done again",
                                         used + 1,
                                         crate::runs::one_line(&note),
-                                        redo.join(", "),
+                                        redo.iter().map(|step| step.id.as_str()).collect::<Vec<_>>().join(", "),
                                         if redo.len() == 1 { "is" } else { "are" }
                                     ),
                                 )),
                             };
-                            for s in redo {
-                                let (patch, labels) = match &states[&s] {
-                                    StepState::Done { patch, .. } => (
+                            for source in redo {
+                                let step_id = &source.id;
+                                let (patch, labels, previous_answer) = match &states[step_id] {
+                                    StepState::Done { output, patch, .. } => (
                                         patch.clone(),
-                                        result_labels(&states[&s]).unwrap_or_default(),
+                                        result_labels(&states[step_id]).unwrap_or_default(),
+                                        source.is_workiq().then(|| output.clone()),
                                     ),
-                                    _ => (None, Vec::new()),
+                                    _ => (None, Vec::new(), None),
                                 };
                                 reworks.insert(
-                                    s.clone(),
+                                    step_id.clone(),
                                     Rework {
                                         signoff: id.clone(),
                                         by: by.clone(),
                                         note: note.clone(),
                                         patch,
                                         labels,
+                                        previous_answer,
                                     },
                                 );
-                                on_update(&s, &StepState::Waiting);
-                                states.insert(s, StepState::Waiting);
+                                on_update(step_id, &StepState::Waiting);
+                                states.insert(step_id.clone(), StepState::Waiting);
                             }
                             on_update(&id, &waiting);
                             states.insert(id, StepState::Waiting);
@@ -4810,6 +4940,7 @@ struct Rework {
     /// The Microsoft 365 labels that work held (see [`result_labels`]): it goes to the peer
     /// that does the step again, so that peer must be allowed them.
     labels: Vec<String>,
+    previous_answer: Option<String>,
 }
 
 /// What the model doing a step again is told about the changes asked for.
@@ -4820,17 +4951,22 @@ fn rework_text(rework: &Rework) -> String {
     )
 }
 
-/// The steps a sign-off's approver may have done again when they ask for changes: the
-/// steps a model does that it waits for directly, done.
+/// Finished steps the sign-off waits for directly can be done again if a model ran them.
+/// Read-only Work IQ steps also qualify for the owner's own sign-off with `changes=`.
 fn redoable<'a>(
     plan: &'a Plan,
     signoff: &Step,
     states: &BTreeMap<String, StepState>,
 ) -> Vec<&'a Step> {
+    let owner_can_redo_workiq =
+        signoff.changes.is_some() && matches!(&signoff.target, Target::Peer(name) if name == "me");
     plan.steps
         .iter()
         .filter(|s| signoff.after.contains(&s.id))
-        .filter(|s| !s.approve && !s.pr && s.team.is_none() && !s.is_workiq())
+        .filter(|step| !step.approve && !step.pr && step.team.is_none())
+        .filter(|step| {
+            !step.is_workiq() || (owner_can_redo_workiq && step.applies_changes().is_none())
+        })
         .filter(|s| matches!(states.get(&s.id), Some(StepState::Done { .. })))
         .collect()
 }
@@ -5059,6 +5195,92 @@ mod tests {
             let err = Plan::parse(text).unwrap_err().to_string();
             assert!(err.contains(expected), "{text:?}: {err}");
         }
+    }
+
+    #[test]
+    fn a_plan_says_what_kind_of_work_it_is_in_any_case_and_refuses_another_or_a_second() {
+        for (text, kind) in [
+            ("bug", Kind::Bug),
+            ("Feature", Kind::Feature),
+            ("ENHANCEMENT", Kind::Enhancement),
+            ("docs", Kind::Docs),
+            ("  tAsk ", Kind::Task),
+        ] {
+            let plan = Plan::parse(&format!("kind:{text}\na @x Do it")).unwrap();
+            assert_eq!(plan.kind, Some(kind), "{text:?}");
+        }
+        let plan = Plan::parse("kind: BUG\na @x Do it").unwrap();
+        assert_eq!(serde_json::to_value(&plan).unwrap()["kind"], "bug");
+        let refused = "kind: needs one of bug, feature, enhancement, docs, task";
+        for (text, expected) in [
+            ("kind: chore\na @x Do it", format!("line 1: {refused}")),
+            ("a @x Do it\nkind:", format!("line 2: {refused}")),
+            ("kind: documentation\na @x Do it", refused.to_owned()),
+            (
+                "kind: bug\nkind: bug\na @x Do it",
+                "line 2: kind: is given twice; a plan has one".to_owned(),
+            ),
+        ] {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(&expected), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_about_line_and_the_lines_indented_under_it_describe_the_plan() {
+        let plan = Plan::parse(
+            "kind: feature\nabout: Plans  say what they are for\n  **Why**\n\n  - the owner \
+             asked\n    - nested\n\nclaim: C-1 It works\na @x claims=C-1 verify=test Do it\n  more",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.about.as_deref(),
+            Some("Plans  say what they are for\n**Why**\n\n- the owner asked\n  - nested")
+        );
+        assert_eq!(plan.claims[0].id, "C-1");
+        assert_eq!(plan.steps[0].prompt, "Do it\nmore");
+        let about = |text: &str| Plan::parse(text).unwrap().about;
+        assert_eq!(
+            about("about:\n  Summary\n  - more\na @x Do it").as_deref(),
+            Some("Summary\n- more")
+        );
+        assert_eq!(about("a @x Do it\nabout: Last").as_deref(), Some("Last"));
+        let long = |n: usize| format!("about: {}\na @x Do it", "é".repeat(n));
+        assert_eq!(about(&long(MAX_ABOUT)).unwrap().chars().count(), MAX_ABOUT);
+        for (text, expected) in [
+            (
+                long(MAX_ABOUT + 1),
+                "line 1: about: a plan's description has at most 6,000 characters (this one \
+                 has 6001)",
+            ),
+            (
+                "about: One\n  more\nabout: Two\na @x Do it".to_owned(),
+                "line 3: about: is given twice; a plan has one",
+            ),
+            (
+                "about:\na @x Do it".to_owned(),
+                "line 1: about: needs the plan's description",
+            ),
+        ] {
+            let err = Plan::parse(&text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn plans_without_kind_or_about_parse_and_load_as_before() {
+        let plan =
+            Plan::parse("track: #3\nclaim: C-1 It works\na @x claims=C-1 verify=t Do it").unwrap();
+        assert_eq!((plan.kind, plan.about.as_deref()), (None, None));
+        let json = serde_json::to_value(&plan).unwrap();
+        assert!(
+            json.get("kind").is_none() && json.get("about").is_none(),
+            "{json}"
+        );
+        let saved = serde_json::json!({"claims": json["claims"], "steps": json["steps"],
+            "track": json["track"]});
+        let loaded: Plan = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, plan);
     }
 
     #[test]
@@ -7884,7 +8106,10 @@ send after ok @workiq apply=work",
                 &options,
                 &["verify", "claim", "skills", "reviewer", "base"][..],
             ),
-            (&lines, &["claim", "track", "model", "effort"][..]),
+            (
+                &lines,
+                &["claim", "track", "model", "effort", "kind", "about"][..],
+            ),
             (&targets, &[WORKIQ_TARGET][..]),
         ] {
             for w in known {
@@ -7911,9 +8136,13 @@ send after ok @workiq apply=work",
 
         // And the values and limits the parser takes.
         let sources: Vec<&str> = WORKIQ_SOURCES.iter().map(|(name, _)| *name).collect();
+        let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
         let mut parts = vec![
             "`// comment`".to_owned(),
             "`track: off`".to_owned(),
+            format!("`kind: {}`", kinds.join("|")),
+            "Lines indented under it continue it".to_owned(),
+            "at most 6,000 characters".to_owned(),
             "`@me`".to_owned(),
             "`#squad:folder`".to_owned(),
             "Lines indented under a step's line".to_owned(),

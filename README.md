@@ -873,6 +873,8 @@ plan, then run it yourself.
     a review by #qa before the sign-off"). The model gets the plan and your note, and
     writes the whole plan again.
   - **Run plan** stays your click, with the editor's check and tracking choice.
+    The model leaves tracking to you; if a draft says `track: off`, **Describe** tells
+    you.
 - **From the command line:** `plan draft` prints the plan, or writes it to `--out`, then
   its problems. It exits 1 while errors remain. Choose a provider with `--using`, or
   override its defaults with `--model <name>` and `--effort <level>`.
@@ -889,8 +891,9 @@ plan, then run it yourself.
   `run_plan` still runs a plan, so an agent can draft one, show it to its user, then run
   it.
 - **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?}`
-  answers `{plan, problems, provider, model, effort, tries}`. With no provider named, the
-  first signed-in provider writes it. Omit model or effort to use the profile's default.
+  answers `{plan, problems, provider, model, effort, tries, untracked?}`. With no provider
+  named, the first signed-in provider writes it. Omit model or effort to use the profile's
+  default.
   Invalid or disallowed model and reasoning choices are refused with HTTP 400 before
   looking up an issue or asking a model. Progress goes out as events.
 
@@ -903,6 +906,18 @@ plan, then run it yourself.
   `track: #N`. To change a plan, the plan and your note.
 - A reference of the plan format: every step kind and option the parser takes. It is kept
   next to the parser, and a test fails when the parser takes something it doesn't name.
+- What to start the plan with: a `kind:` line, from what the plan should do (and the
+  issue's text, for an issue), and an `about:` description in Markdown, its first line a
+  summary, with short bold headings by kind:
+  - bug: **What happens**, **What should happen**, **How to reproduce**, **Impact**;
+  - feature: **Why** (who needs it, and for what), **What changes**, **Done when**,
+    **Not included**;
+  - enhancement: **Now**, **Better**, **Done when**, **Not included**;
+  - docs: **Missing or wrong**, **The docs will say**, **Where**;
+  - task: **Goal**, **Deliverable** (what, for whom, by when), **Sources**, **Done when**.
+
+  It writes there only what you said or the issue's text, and marks what isn't known
+  *to confirm*.
 - What this agent may use, as the plan check sees it:
   - connected peers and digital workers, with their roles and providers;
   - the folders each shares with you, with its access and checks, and whether it takes
@@ -910,8 +925,8 @@ plan, then run it yourself.
   - squads, skills and the factory agents plans may use (`agent=`);
   - knowledge topic names (`context=`) and each folder's MCP server names (`mcp=`);
   - whether Work IQ is signed in and changes are on;
-  - the tracker's repository;
-  - the playbooks, as examples.
+  - the main tracker and, if linked, the tasks tracker's repository and visibility;
+  - the playbooks, including `brief` as an example of work outside a code repository.
 - Never file contents, knowledge text, tokens, Microsoft 365 content or past results. The
   model works read-only in an empty folder with no tools, as a [factory](#the-agent-factory)
   draft's does. Since it is the profile's own model, an agent that runs no tasks for
@@ -922,6 +937,11 @@ text around it is dropped. The plan is checked as **Run plan** checks it. While 
 errors, the model gets them and writes the whole plan again, at most 3 tries in all.
 Warnings are kept and shown. The plan starts with a comment naming the model and the
 goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`.
+
+For work outside the main tracker's repository, the draft uses `kind: task`. With a
+[tasks tracker](#tracked-work) linked, it leaves tracking on there by default. Without
+one, it sets `track: off` and explains why rather than sending the work to the code
+repository. If no tracker is linked at all, it needs no `track:` line.
 
 **A draft is data.** Drafting runs, grants, sends and changes nothing. Running it is a
 separate action, through the usual check and tracking choice (a tracked run posts its steps
@@ -1318,10 +1338,24 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `track: #N`, `track: title` or `track: off` | Chooses how the run is [tracked on GitHub](#tracked-work). |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
+| `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to the tracker's repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
+| `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 
 Use each of these lines at most once. `model:` and `effort:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
-choice or one a step's peer doesn't allow.
+choice or one a step's peer doesn't allow. Comments (`//`) stay out of the run, so say
+what a plan is for with `about:`:
+
+```text
+kind: bug
+about: Empty lines in a step's text go missing
+  **What happens**
+  The parser drops them.
+
+  **What should happen**
+  They are kept as written.
+fix @alice:app verify=test Keep the empty lines in a step's text
+```
 
 | Step option | What it does |
 | --- | --- |
@@ -1412,10 +1446,12 @@ review @alice:app verify=test Check the change:
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
   (outside the model's sandbox, with your rights), and
-  says whether it passed, with the end of its output: at most 10 runs a task, each up to 20
-  minutes. They help the model find a mistake before it finishes, instead of in a failed
-  attempt; they aren't evidence. The runtime runs the checks again after the model, and
-  only those runs count.
+  says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
+  minutes, the runtime's limit. The model's MCP client is told to wait that long, with an
+  extra minute. A call the client cancels stops its check and still counts toward the limit;
+  a cancelled call that hasn't started never runs or counts. Closing the server's input also
+  stops a running check. These runs help the model find mistakes before it finishes; they
+  aren't evidence. The runtime runs the checks again after the model, and only those runs count.
 - **Approvals**: the approver sees the request in their web UI (**Waiting for your
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
@@ -1426,9 +1462,12 @@ review @alice:app verify=test Check the change:
   applied in its new worktree) and gets the note, and its card says it is done again. Then
   the sign-off asks again, showing the new results and the note it answered. A sign-off
   allows 2 rounds of changes unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
-  approve or reject only); once they are used, the approver can only approve or reject. A
-  pull request step after the sign-off opens the reworked branch. Approvers on agents
-  older than 0.25 only approve or reject.
+  approve or reject only); once they are used, the approver can only approve or reject. An
+  explicit `changes=N` on your own sign-off (`approve @me`) also lets you have read-only
+  `@workiq` steps revised. Peer approvers can approve Work IQ work with a note or reject
+  it, but their requests for changes only redo model steps. A pull request step after the
+  sign-off opens the reworked branch. Approvers on agents older than 0.25 only approve or
+  reject.
 
 **4. Every run is saved with a verdict per claim.**
 
@@ -1508,6 +1547,23 @@ where, and the plan is filled in and checked.
 | `implement-spec` | The accepted spec (and design) built as specified, with a test proving each acceptance criterion (`test`, `lint`, `spec:api`, `spec:trace`), verified by a reviewer squad, then signed off |
 | `implement-speckit` | A Spec Kit feature, OpenSpec change or spec document on SharePoint or OneDrive built as specified: a claim per user story, requirement and success criterion, a test per claim (`test`), verified by a reviewer squad, then signed off ([Spec Kit and OpenSpec](#spec-kit-and-openspec)) |
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
+| `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
+
+For `brief`, give `subject` and `audience`; `approver` defaults to `me`:
+
+```powershell
+proofkin playbook show brief --set subject="Q4 priorities and risks" --set audience="Leadership" > brief.plan
+```
+
+Sign in to Work IQ on your own agent. No peer, shared folder or Microsoft 365 grant is
+needed with the default approver. Review the draft, ask for changes at your own sign-off
+(`approve @me`) if needed, then sign off the revised one-page brief. A peer approver can
+approve with a note for the revision or reject; they can't have Work IQ redo the draft.
+The draft and revision end with a **For review, not to send** section for sources and
+what they leave out. The brief above that section is written to send as is. The playbook
+itself doesn't save or send a Microsoft 365 message or document. Link a private tasks
+tracker or choose **Don't track** before running if the main tracker is public. Work IQ
+results stay in the run, but plan text and sign-off notes can go on tracked issues.
 
 Checks the playbooks name (`build`, `test`, `lint`, `secscan`, `licenses`, `secrets`) are
 your folder's checks (`share add --check ...`); rename them with `--set test=unit` etc.
@@ -1949,6 +2005,28 @@ is tracked on GitHub, where your team already tracks work:
 
 - the run gets an **issue**, and each step a **sub-issue** of it, assigned to your GitHub
   account. A step's issue is *blocked by* the issues of the steps it runs after;
+- the plan's `about:` text is the run issue's **About** section (redacted, at most 6,000
+  characters), before *What it must prove* and *Steps*, and its first line titles the
+  issue unless `track:` gives a title. With `track: #N`, the run comments the text on
+  that issue once, when it starts, after *📝 Run `<id>` of **<agent>**:*;
+- with a `kind:` line, the run issue the run makes gets the kind's **issue type** and
+  **label**, and each step issue it makes gets the type *Task* and the same label:
+
+  | `kind:` | label | the run issue's type |
+  | --- | --- | --- |
+  | `bug` | `bug` | Bug |
+  | `feature` | `feature` | Feature |
+  | `enhancement` | `enhancement` | Feature |
+  | `docs` | `documentation` | Task |
+  | `task` | `task` | Task |
+
+  They are found by name in the repository, ignoring case, when the run starts. A
+  missing label is made (with a colour and a one-line description); a repository without
+  issue types, or without that type, gives no type. A label or type that can't be found
+  or made leaves the issues without it, and the run's tracking problems say so (*the
+  issues have no label `task`: …*). Issues that were there already keep their own type
+  and labels: one you name (`track: #N`, `issue=#N`) and a step's sub-issue an earlier
+  run left. Without `kind:`, the issues get no label or type, and without `about:` the run's issue has no About section;
 - on the project's **board**, each item says which agent does it (an `Agent` text field,
   added if the board has none), and its **Status** follows the run: *In progress* while the
   step runs, *In review* while its commit waits for a pull request (or a sign-off waits for
@@ -1987,7 +2065,30 @@ proofkin tracker add --open --closed --profile boss   # put the repository's exi
 proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged
 ```
 
-In plan text, `track:` says what the run works on, and `issue=` what a step works on:
+**A tracker for tasks.** To keep personal or business work out of a code repository,
+link a separate, private repository for `kind: task` plans:
+
+```powershell
+proofkin tracker link acme/private-work --project https://github.com/users/alice/projects/5 --for tasks --profile boss
+proofkin tracker status --for tasks --profile boss
+```
+
+`tracker items`, `tracker add` and `tracker unlink` also take `--for tasks`.
+Without that option they use the main tracker. The web UI's **Tracker** card shows both;
+use **Link** or **Change** to set **Repository for tasks** and its optional board, and
+**Stop tracking tasks** to unlink just that one. `tracker sync` and the agent's periodic
+check settle both trackers.
+
+A `kind: task` plan uses the tasks tracker when linked, otherwise the main tracker.
+Other plans always use the main tracker. The plan check warns but does not stop a task
+plan that would be tracked in a public repository. Link a private one for tasks, or use
+`track: off`. **Track on GitHub** shows the repository and its visibility before the
+run. After a restart a run resumes tracking in its original repository, even if it is
+now linked in the other slot. If neither tracker points there, the run continues without
+tracking and reports why.
+
+In plan text, `track:` says what the run works on, and `issue=` what a step works on.
+Both issue numbers refer to the repository that run uses:
 
 ```text
 track: #12
@@ -1999,7 +2100,7 @@ signoff after ui approve @me claims=C-1 Try the export and approve it
 
 Here the run works on issue #12 (reopened if it is closed; `track: <title>` makes a new issue with that title,
 `track: off` leaves the run untracked; without a `track:` line the run gets a new issue
-named after its first claim). Step `api` works on #15, made a sub-issue of #12 if it isn't
+named after its `about:` summary, else its first claim). Step `api` works on #15, made a sub-issue of #12 if it isn't
 one; `ui` and `signoff` get new sub-issues. No step may also say `issue=#12`: the plan
 check refuses a step whose `issue=` is the run's own `track: #N`, so name an issue one way,
 with `track: #N` or with `issue=#N` on the step that does the work. A later run with
@@ -2582,7 +2683,14 @@ proofkin --name me --providers copilot --serve --ui
   the issues are assigned to, and that anyone can read them when the repository is public.
   An existing issue is looked up as you type its number: its title, and a warning when it
   is closed (running reopens it) or doesn't exist (the plan would run untracked). Run plan
-  and Schedule… ask for the number when it's missing. "What is a
+  and Schedule… ask for the number when it's missing. **Kind**, beside it, says what kind
+  of work the plan is (*None*, Bug, Feature, Enhancement, Docs or Task): it writes the
+  plan's `kind:` line, and *None* removes it. When the run is tracked, the line under it
+  says what that does: *The run's issue is labelled `bug` (and typed Bug where the
+  repository has issue types).* For an existing issue it says that the issues the run
+  makes for its steps get the label, and that the issue keeps its own. The Builder and the
+  Text view keep the `kind:` and `about:` lines as written; edit the description in the
+  Text view. "What is a
   plan?" stays folded until you open it.
 - **Knowledge**: the knowledge base's topics and TSGs. **Import from Microsoft 365** does
   what `proofkin kb import workiq` does: you name the topic, say what to look for and where
@@ -3348,7 +3456,7 @@ Workflow for a change:
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
-- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit and rehearse plan templates; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
+- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse and brief plan templates; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML
