@@ -31,6 +31,7 @@ pub mod protocol;
 pub mod pulls;
 pub mod redact;
 pub mod render;
+pub mod resume;
 pub mod runs;
 pub mod schedule;
 pub mod setup;

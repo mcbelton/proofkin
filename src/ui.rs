@@ -155,6 +155,9 @@ struct TaskView {
     /// For a task given to a squad: the squad (`target` is the member that has it).
     #[serde(skip_serializing_if = "Option::is_none")]
     squad: Option<String>,
+    /// For a step of a run that resumes a stopped one: that run (see [`crate::resume`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumes: Option<String>,
 }
 
 /// A team step's team run as the page shows it.
@@ -234,6 +237,8 @@ struct StoredTask {
     plan_issue: Option<crate::tracker::IssueRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     squad: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumes: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -276,6 +281,7 @@ impl From<&TaskView> for StoredTask {
             issue: t.issue.clone(),
             plan_issue: t.plan_issue.clone(),
             squad: t.squad.clone(),
+            resumes: t.resumes.clone(),
         }
     }
 }
@@ -324,6 +330,7 @@ impl StoredTask {
             issue: self.issue,
             plan_issue: self.plan_issue,
             squad: self.squad,
+            resumes: self.resumes,
         }
     }
 }
@@ -656,6 +663,7 @@ impl Shared {
                 issue: None,
                 plan_issue: None,
                 squad: None,
+                resumes: None,
             };
             self.add_task(view.clone());
             self.send(json!({ "type": "task", "task": view }));
@@ -1036,6 +1044,7 @@ pub async fn start_with_work(
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
+        .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/previews", post(create_preview))
         .route("/api/approvals/{id}", post(answer_approval))
         .route("/api/ops", get(ops_state))
@@ -1729,6 +1738,7 @@ fn start_task(
             Route::Squad(squad, _) => Some(squad.clone()),
             _ => None,
         },
+        resumes: None,
     };
     s.add_task(view.clone());
     s.send(json!({ "type": "task", "task": view }));
@@ -2180,6 +2190,46 @@ fn show_tracked(
     }
 }
 
+/// The task of plan step `step` (task `id` of plan `plan_id`) before it starts.
+fn step_view(
+    id: u64,
+    plan_id: u64,
+    step: &crate::plan::Step,
+    via: Option<&'static str>,
+) -> TaskView {
+    TaskView {
+        id,
+        provider: step.provider,
+        model: None,
+        usage: None,
+        prompt: step.prompt.clone(),
+        target: first_target(step),
+        status: "waiting",
+        output: None,
+        started_ms: now_ms(),
+        finished_ms: None,
+        plan: Some(plan_id),
+        step: Some(step.id.clone()),
+        after: step.after.clone(),
+        approval: step.approve,
+        team_step: step.team.is_some(),
+        pull_request: step.pr,
+        workiq: step.is_workiq(),
+        evidence: None,
+        preview: None,
+        preview_label: None,
+        via,
+        run: None,
+        progress: None,
+        team: None,
+        for_peer: None,
+        issue: None,
+        plan_issue: None,
+        squad: None,
+        resumes: None,
+    }
+}
+
 /// Starts plan `text` (`via`: another agent started it, over MCP or A2A).
 fn start_plan(
     s: &AppState,
@@ -2217,36 +2267,7 @@ fn start_plan(
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
-        let view = TaskView {
-            id,
-            provider: step.provider,
-            model: None,
-            usage: None,
-            prompt: step.prompt.clone(),
-            target: first_target(step),
-            status: "waiting",
-            output: None,
-            started_ms: now_ms(),
-            finished_ms: None,
-            plan: Some(plan_id),
-            step: Some(step.id.clone()),
-            after: step.after.clone(),
-            approval: step.approve,
-            team_step: step.team.is_some(),
-            pull_request: step.pr,
-            workiq: step.is_workiq(),
-            evidence: None,
-            preview: None,
-            preview_label: None,
-            via,
-            run: None,
-            progress: None,
-            team: None,
-            for_peer: None,
-            issue: None,
-            plan_issue: None,
-            squad: None,
-        };
+        let view = step_view(id, plan_id, step, via);
         s.add_task(view.clone());
         s.send(json!({ "type": "task", "task": view }));
     }
@@ -2275,6 +2296,118 @@ fn start_plan(
             "Plan started: {} step{}",
             ids.len(),
             if ids.len() == 1 { "" } else { "s" }
+        ),
+    );
+    Ok(StartedPlan {
+        plan: plan_id,
+        steps: ids,
+        done: handle,
+    })
+}
+
+/// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
+/// that reuses the steps that finished there and runs the others, each failed step as the
+/// body asks. Its steps show up as tasks; it answers as `POST /api/plans` does.
+async fn resume_run(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(ask): Json<crate::resume::Ask>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no run {id}") })),
+        )
+    };
+    crate::profile::validate_name(&id).map_err(|_| missing())?;
+    if !profile.runs_dir().join(&id).join("run.json").is_file() {
+        return Err(missing());
+    }
+    let going = |why: String| (StatusCode::CONFLICT, Json(json!({ "error": why })));
+    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), &id) {
+        return Err(going(why));
+    }
+    s.agent.settle_peers().await;
+    let squads = s.squads.lock().unwrap().clone();
+    let ready = crate::resume::start_with(&s.agent, &profile, squads, &id, &ask)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let started = start_resumed(&s, ready).map_err(going)?;
+    Ok(Json(
+        json!({ "plan": started.plan, "steps": started.steps }),
+    ))
+}
+
+/// Starts the run that resumes a stopped one (`ready`, see [`resume_run`]): its reused steps
+/// show as they ended there, the others as they go. Refused if the stopped run is being
+/// resumed already.
+fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<StartedPlan, String> {
+    let crate::resume::ReadyResume {
+        resumed,
+        ready,
+        recipients,
+        work,
+        ..
+    } = ready;
+    let earlier = resumed.earlier.id.clone();
+    let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let ids: HashMap<String, u64> = resumed
+        .plan
+        .steps
+        .iter()
+        .map(|step| {
+            let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+            (step.id.clone(), id)
+        })
+        .collect();
+    let mut progress = PlanProgress {
+        run_id: crate::runs::new_run_id(),
+        text: resumed.earlier.plan_text.clone(),
+        // Its reused steps' evidence falls within it.
+        started: resumed.earlier.started_unix,
+        plan: plan_id,
+        steps: ids.clone(),
+        tracked: resumed.tracked().cloned(),
+        resumes: Some(resumed.resuming()),
+        ..PlanProgress::default()
+    };
+    for (step, state) in &resumed.finished {
+        progress.step(step, state);
+    }
+    {
+        // Kept before it starts, so the run isn't resumed twice at once.
+        let _runs = s.plan_runs.lock().unwrap();
+        let dir = s.info.profile.runs_in_progress_dir();
+        if let Some(why) = crate::resume::still_going(&dir, &earlier) {
+            return Err(why);
+        }
+        progress.save(&dir);
+    }
+    for step in &resumed.plan.steps {
+        let mut view = step_view(ids[&step.id], plan_id, step, None);
+        view.resumes = Some(earlier.clone());
+        if let Some(state) = resumed.finished.get(&step.id) {
+            apply_state(s, &mut view, state);
+        }
+        s.add_task(view.clone());
+        s.send(json!({ "type": "task", "task": view }));
+    }
+    let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
+    let handle = tokio::spawn(run_plan_here(
+        s.clone(),
+        resumed.plan,
+        ready,
+        recipients,
+        work,
+        progress,
+        false,
+    ));
+    keep_running(s, &ids, &handle);
+    s.system(
+        "task",
+        format!(
+            "Resuming run {earlier}: {reused} step{} reused, {runs} to run",
+            if reused == 1 { "" } else { "s" },
         ),
     );
     Ok(StartedPlan {
@@ -2322,6 +2455,9 @@ struct PlanProgress {
     /// The work it waits for (see [`crate::plan::SentStep`]).
     #[serde(default)]
     sent: std::collections::BTreeMap<String, crate::plan::SentStep>,
+    /// For a run that resumes a stopped one: that run, and what it reuses and does again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumes: Option<crate::resume::Resuming>,
     /// It ended (or was cancelled): nothing is kept any more.
     #[serde(skip)]
     ended: bool,
@@ -2361,7 +2497,8 @@ impl PlanProgress {
         self.finished.insert(step.to_owned(), state.clone());
     }
 
-    /// Where the run goes on from after a restart.
+    /// Where the run goes on from after a restart, or for a run that resumes a stopped one,
+    /// from the start.
     fn resume(&self) -> crate::plan::Resume {
         let finished = self
             .finished
@@ -2377,6 +2514,11 @@ impl PlanProgress {
         crate::plan::Resume {
             finished,
             sent: self.sent.clone(),
+            redo: self
+                .resumes
+                .as_ref()
+                .map(|r| r.redo.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -2417,8 +2559,10 @@ async fn run_plan_here(
     );
     let step_ids = progress.steps.clone();
     let squads = shared.squads.lock().unwrap().clone();
+    let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
-    // restart takes up the issues it had.
+    // restart takes up the issues it had, and one that resumes a stopped run takes up
+    // that run's (an untracked one resumes untracked).
     let mut tracking_problem = None;
     let tracking = if resumed {
         match &progress.tracked {
@@ -2442,6 +2586,32 @@ async fn run_plan_here(
             },
             None => None,
         }
+    } else if let Some(resuming) = &resuming {
+        match &progress.tracked {
+            Some(tracked) => {
+                let labelled = crate::plan::with_result_labels(&plan, &progress.resume().finished);
+                match crate::tracker::take_up(
+                    &shared.info.profile,
+                    &labelled,
+                    &run_id,
+                    shared.agent.name(),
+                    tracked,
+                    &resuming.run,
+                )
+                .await
+                {
+                    Ok(tracking) => tracking,
+                    Err(err) => {
+                        let problem =
+                            format!("The run's issues on GitHub aren't taken up: {err:#}");
+                        shared.system("warn", problem.clone());
+                        tracking_problem = Some(problem);
+                        None
+                    }
+                }
+            }
+            None => None,
+        }
     } else {
         match crate::tracker::start(&shared.info.profile, &plan, &run_id, shared.agent.name()).await
         {
@@ -2457,20 +2627,29 @@ async fn run_plan_here(
     {
         show_tracked(&shared, &step_ids, &t.tracked, 0);
     }
-    // Steps that ended before a restart were shown and tracked then.
-    let ended_before: std::collections::HashSet<String> =
+    // Steps that ended before a restart, or in the run this one resumes, were shown and
+    // tracked then: until a sign-off has one done again.
+    let mut ended_before: std::collections::HashSet<String> =
         progress.finished.keys().cloned().collect();
-    let resume = if resumed {
+    if resumed {
         wait_for_peers(&shared, &ready, &ended_before).await;
-        progress.resume()
-    } else {
-        crate::plan::Resume::default()
+    }
+    let resume = progress.resume();
+    let runs_dir = shared.info.profile.runs_dir();
+    let earlier = resuming
+        .as_ref()
+        .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
+    let work_log = match (&resuming, &earlier) {
+        (Some(r), Some(earlier)) => {
+            crate::plan::WorkLog::with(crate::resume::reused_workiq(&runs_dir, earlier, &r.reused))
+        }
+        _ => crate::plan::WorkLog::default(),
     };
     let progress = Arc::new(Mutex::new(PlanProgress {
         tracked: tracking
             .as_ref()
             .map(|t| t.tracked.clone())
-            .or(progress.tracked.clone()),
+            .or(progress.tracked.clone().filter(|_| resumed)),
         ..progress
     }));
     shared
@@ -2500,10 +2679,16 @@ async fn run_plan_here(
             .unwrap_or_default(),
         recipients,
         work_context: work,
-        work_log: crate::plan::WorkLog::default(),
+        work_log,
         resume,
         journal: Some(journal),
-        notices: crate::plan::notices(&shared.info.profile, &plan),
+        notices: crate::plan::notices(
+            &shared.info.profile,
+            &match &resuming {
+                Some(r) => crate::resume::running_plan(&plan, &r.reused),
+                None => plan.clone(),
+            },
+        ),
     };
     let agent = shared.agent.clone();
     let states = crate::plan::run_plan_with(&agent, &squads, &ready, &ctx, |step, state| {
@@ -2512,7 +2697,10 @@ async fn run_plan_here(
             shared.running.lock().unwrap().remove(&id);
         }
         if ended_before.contains(step) {
-            return;
+            if state.finished() {
+                return;
+            }
+            ended_before.remove(step);
         }
         shared.update_task(id, |t| apply_state(&shared, t, state));
         if let Some(t) = &tracking {
@@ -2536,6 +2724,11 @@ async fn run_plan_here(
     run.id = run_id;
     run.peer_ids = crate::runs::peer_ids(&shared.agent);
     run.workiq = ctx.work_log.records();
+    match (&resuming, &earlier) {
+        (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
+        (Some(r), None) => run.resumes = Some(r.run.clone()),
+        (None, None) => {}
+    }
     if let Some(t) = tracking {
         let known = t.tracked.problems.len();
         let tracked = t.finish(&run).await;
@@ -2567,9 +2760,13 @@ async fn run_plan_here(
             shared.update_task(*id, |t| t.run = Some(run_id.clone()));
         }
     }
+    let labelled = crate::plan::with_actual_labels(&plan, &ctx.work_log);
     let saved = crate::plan::save_knowledge(
         &shared.info.profile.knowledge(),
-        &crate::plan::with_actual_labels(&plan, &ctx.work_log),
+        &match &resuming {
+            Some(r) => crate::resume::knowledge_plan(&labelled, &r.reused),
+            None => labelled,
+        },
         &states,
         &run.id,
     );
@@ -2656,11 +2853,20 @@ fn resume_plans(shared: &AppState) -> usize {
 /// Goes on with one plan run (see [`resume_plans`]); how many tasks it took up.
 fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, String> {
     let profile = &shared.info.profile;
-    let plan = Plan::parse(&progress.text).map_err(|e| format!("{e:#}"))?;
+    let mut plan = Plan::parse(&progress.text).map_err(|e| format!("{e:#}"))?;
+    // A run that resumes a stopped one: its steps run where it moved them, and only those
+    // that run need Work IQ.
+    let running = match &progress.resumes {
+        Some(r) => {
+            crate::resume::move_steps(&mut plan, &r.moved).map_err(|e| format!("{e:#}"))?;
+            crate::resume::running_plan(&plan, &r.reused)
+        }
+        None => plan.clone(),
+    };
     let ready = plan
         .prepare(&profile.knowledge(), &profile.skills())
         .map_err(|e| format!("{e:#}"))?;
-    let work = crate::plan::work_context(profile, &plan).map_err(|e| format!("{e:#}"))?;
+    let work = crate::plan::work_context(profile, &running).map_err(|e| format!("{e:#}"))?;
     let recipients = crate::plan::Recipients::of(&shared.agent, profile);
     let mut open = 0;
     for (step, id) in &progress.steps {
@@ -4261,7 +4467,26 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "tracked": run.tracked,
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
+        "resume": run_resume_json(s, id),
     }))
+}
+
+/// What resuming run `id` would reuse and run, and where each failed step's work could be
+/// sent back to (see [`crate::resume::Resumed::preview`]), or why it can't be resumed.
+fn run_resume_json(s: &Shared, id: &str) -> Value {
+    let profile = &s.info.profile;
+    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
+        return json!({ "refused": why });
+    }
+    match crate::resume::prepare(
+        &profile.runs_dir(),
+        id,
+        &s.agent.id().to_string(),
+        &crate::resume::Ask::default(),
+    ) {
+        Ok(resumed) => resumed.preview(),
+        Err(e) => json!({ "refused": format!("{e:#}") }),
+    }
 }
 
 /// What Work IQ found for each step that used it (its `workiq=` search, or a `@workiq` step's
@@ -4421,6 +4646,7 @@ async fn open_run_pull_request(
         issue: None,
         plan_issue: None,
         squad: None,
+        resumes: None,
     };
     s.add_task(view.clone());
     s.send(json!({ "type": "task", "task": view }));
@@ -4827,6 +5053,7 @@ mod tests {
             issue: None,
             plan_issue: None,
             squad: None,
+            resumes: None,
         }
     }
 
