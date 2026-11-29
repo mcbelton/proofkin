@@ -3909,8 +3909,14 @@ async fn run_saved(boss: &Agent, profile: &Profile, text: &str) -> RunRecord {
         .expect("the run finished")
 }
 
+/// The boss's model for retrospectives. It keeps each prompt and how many runs were saved in
+/// `runs` when it was asked.
 #[derive(Default)]
-struct RetroModel(Mutex<Vec<String>>);
+struct RetroModel {
+    asked: Mutex<Vec<String>>,
+    runs: Mutex<Option<std::path::PathBuf>>,
+    saved_when_asked: Mutex<Vec<usize>>,
+}
 
 #[async_trait]
 impl Executor for RetroModel {
@@ -3921,7 +3927,11 @@ impl Executor for RetroModel {
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
         assert_eq!(ctx.access, Access::ReadOnly);
         assert_eq!(std::fs::read_dir(&ctx.workspace)?.count(), 0);
-        self.0.lock().unwrap().push(task.prompt.clone());
+        self.asked.lock().unwrap().push(task.prompt.clone());
+        if let Some(runs) = &*self.runs.lock().unwrap() {
+            let saved = RunRecord::list(runs)?.len();
+            self.saved_when_asked.lock().unwrap().push(saved);
+        }
         Ok(Ran::new(
             r#"["Run the quick checks before making dependent steps wait."]"#,
             None,
@@ -3945,6 +3955,7 @@ async fn a_failed_plan_teaches_the_boss_and_the_next_draft_reads_its_lesson() {
     });
     profile.save().unwrap();
     let model = Arc::new(RetroModel::default());
+    *model.runs.lock().unwrap() = Some(profile.runs_dir());
     let mut boss = Node::new("boss");
     boss.executor = Some(model.clone());
     let worker = checked_worker("worker", repo.path(), "missing.txt", &mut boss);
@@ -3962,8 +3973,13 @@ async fn a_failed_plan_teaches_the_boss_and_the_next_draft_reads_its_lesson() {
     );
     assert!(matches!(state_in(&run, "ship"), StepState::Skipped { .. }));
     assert_eq!(tasked(&mut events), ["verify"]);
+    assert_eq!(
+        *model.saved_when_asked.lock().unwrap(),
+        [1],
+        "the run is saved before its model is asked for lessons"
+    );
     {
-        let asked = model.0.lock().unwrap();
+        let asked = model.asked.lock().unwrap();
         assert_eq!(asked.len(), 1);
         let facts: serde_json::Value = serde_json::from_str(
             asked[0]
