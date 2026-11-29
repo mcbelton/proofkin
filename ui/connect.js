@@ -63,7 +63,7 @@ function renderConnect() {
     el("p", { class: "muted small", text: "On: agents with the token run tasks and plans on your peers (never on this computer); their work shows up under Tasks." }),
     connectRow("MCP", info.mcp, "MCP address"),
     connectRow("A2A", info.card, "agent card address"),
-    info.fixed_port ? null : el("p", { class: "small warn-text", text: `These addresses change when the agent restarts: start it with --ui-port ${info.port} to keep them.` }),
+    info.fixed_port ? null : el("p", { class: "small warn-text", text: `To set these addresses explicitly, start the agent with --ui-port ${info.port}.` }),
     setup,
   ].filter(Boolean));
 }

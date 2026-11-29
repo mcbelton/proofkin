@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -41,10 +41,13 @@ mod factory;
 mod models;
 mod releases;
 mod retro;
+mod sessions;
 mod sharing;
 mod tools;
 mod workers;
 mod workiq;
+
+pub use sessions::sign_out_sessions;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
@@ -1127,6 +1130,7 @@ pub async fn start_with_work(
         }
     });
 
+    let auth = sessions::Auth::new(&shared.info.profile, shared.token.clone());
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
@@ -1317,9 +1321,14 @@ pub async fn start_with_work(
             get(factory::get_evaluation).delete(factory::cancel_evaluation),
         )
         .route_layer(middleware::from_fn_with_state(
-            shared.clone(),
-            require_token,
-        ));
+            auth.clone(),
+            sessions::require_token,
+        ))
+        .merge(
+            Router::new()
+                .route("/api/session", post(sessions::create))
+                .with_state(auth),
+        );
     // Other agents (MCP, A2A): their own token, never the web UI's.
     let integrations = Router::new()
         .route(
@@ -1614,34 +1623,6 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, "forbidden host").into_response()
-    }
-}
-
-#[derive(Deserialize)]
-struct TokenQuery {
-    token: Option<String>,
-}
-
-/// API calls need the access token (header, or `?token=` for EventSource).
-async fn require_token(
-    State(s): State<AppState>,
-    Query(q): Query<TokenQuery>,
-    headers: HeaderMap,
-    req: Request,
-    next: Next,
-) -> Response {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "));
-    if bearer == Some(s.token.as_str()) || q.token.as_deref() == Some(s.token.as_str()) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or wrong access token" })),
-        )
-            .into_response()
     }
 }
 
@@ -4120,12 +4101,15 @@ fn report_closed(shared: &Shared, slot: Slot, numbers: &[u64]) {
     }
 }
 
-/// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`), closes the tracked run issues
-/// whose pull requests have all merged (see [`crate::tracker::settle`]).
+/// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`; 0: never), closes the tracked run
+/// issues whose pull requests have all merged (see [`crate::tracker::settle`]).
 fn settle_tracked_runs(shared: &AppState) {
     let secs = crate::profile::env_setting("TRACKER_SETTLE_SECS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(600);
+    if secs == 0 {
+        return;
+    }
     let weak = Arc::downgrade(shared);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(secs));

@@ -159,14 +159,17 @@ enum Command {
     /// Operations: health report and incidents.
     #[command(subcommand)]
     Ops(OpsCommand),
-    /// Open a running agent's web UI in the default browser.
+    /// Open a running agent's web UI, or sign out its tabs.
     Open {
-        /// Profile of the running agent.
+        /// Profile of the agent.
         #[arg(long)]
         profile: String,
         /// Print the private link instead of opening a browser.
         #[arg(long)]
         print: bool,
+        /// Forget every tab's sign-in without opening a browser.
+        #[arg(long, conflicts_with = "print")]
+        sign_out: bool,
     },
     /// Let other agents (VS Code, Claude Code, any MCP or A2A client on this computer)
     /// hand work to this profile's peers: turns it on and shows the token and how to
@@ -1842,9 +1845,9 @@ struct RunArgs {
     /// Open the web UI (served on 127.0.0.1 only) instead of the terminal prompt.
     #[arg(long)]
     ui: bool,
-    /// Port for the web UI (default: any free port).
-    #[arg(long, default_value_t = 0, requires = "ui")]
-    ui_port: u16,
+    /// Port for the web UI (default: reuse the profile's port; 0 picks a free port).
+    #[arg(long, requires = "ui")]
+    ui_port: Option<u16>,
     /// Don't open the web UI in the browser automatically.
     #[arg(long, requires = "ui")]
     no_open: bool,
@@ -1872,8 +1875,45 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn run_open(name: &str, print: bool) -> Result<()> {
+/// The web UI port the profile used last, kept so its tabs come back at the same origin.
+/// 0 (a free port) when there is none, it can't be read, or another program has it now:
+/// the agent still starts, and open tabs need the new link once.
+fn saved_ui_port(path: &std::path::Path) -> u16 {
+    let saved = match std::fs::read_to_string(path) {
+        Ok(saved) => saved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) => {
+            eprintln!(
+                "could not read the web UI port in {} ({e}); using a free port",
+                path.display()
+            );
+            return 0;
+        }
+    };
+    let Ok(port) = saved.trim().parse::<u16>() else {
+        eprintln!(
+            "{} doesn't hold a port; the web UI uses a free port",
+            path.display()
+        );
+        return 0;
+    };
+    if port != 0 && std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        eprintln!(
+            "the web UI's port {port} is taken; using a free port (open tabs need the new link once)"
+        );
+        return 0;
+    }
+    port
+}
+
+async fn run_open(name: &str, print: bool, sign_out: bool) -> Result<()> {
     let profile = Profile::open(name)?;
+    if sign_out {
+        let count = proofkin::ui::sign_out_sessions(&profile)?;
+        let tabs = if count == 1 { "tab" } else { "tabs" };
+        println!("profile '{name}': signed out {count} {tabs}.");
+        return Ok(());
+    }
     let Some(link) = proofkin::ui::running_link(&profile).await? else {
         let start = format!("proofkin --name {name} --ui");
         bail!("no agent for profile '{name}' is running with --ui; start one with: {start}");
@@ -1919,7 +1959,11 @@ async fn main() -> Result<()> {
         Some(Command::Monitor(command)) => run_monitor(command),
         Some(Command::Schedule(command)) => run_schedule(command),
         Some(Command::Ops(command)) => run_ops(command),
-        Some(Command::Open { profile, print }) => run_open(&profile, print).await,
+        Some(Command::Open {
+            profile,
+            print,
+            sign_out,
+        }) => run_open(&profile, print, sign_out).await,
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
@@ -5706,8 +5750,15 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             workers: workers.clone(),
         };
         let local = executor.clone().map(|e| e as Arc<dyn Executor>);
-        let bind = SocketAddr::from(([127, 0, 0, 1], args.ui_port));
-        let server = proofkin::ui::start(agent.clone(), events, info, local, bind).await?;
+        // A tab can reconnect only at its original origin. An explicit port still wins.
+        let port = match args.ui_port {
+            Some(port) => port,
+            None => saved_ui_port(&profile.ui_port_path()),
+        };
+        let bind = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = proofkin::ui::start(agent.clone(), events, info, local, bind)
+            .await
+            .context("starting the web UI (use --ui-port to choose a different port)")?;
         let open = format!("proofkin open --profile {}", profile.name);
         if std::io::stdout().is_terminal() {
             println!("web UI: {}", server.url);
@@ -6551,6 +6602,21 @@ mod tests {
         ]));
         assert!(!parse(&["runs", "verify", "20261115-1"]));
         assert!(!parse(&["runs", "verify"]));
+    }
+
+    #[test]
+    fn the_web_ui_reuses_its_saved_port_unless_it_is_missing_unreadable_or_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-port");
+        assert_eq!(saved_ui_port(&path), 0);
+        std::fs::write(&path, "not a port").unwrap();
+        assert_eq!(saved_ui_port(&path), 0);
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        std::fs::write(&path, port.to_string()).unwrap();
+        assert_eq!(saved_ui_port(&path), 0);
+        drop(taken);
+        assert_eq!(saved_ui_port(&path), port);
     }
 
     #[test]

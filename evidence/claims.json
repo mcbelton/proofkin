@@ -282,13 +282,26 @@
     {
       "id": "UI-1",
       "area": "web ui",
-      "claim": "The web UI is reachable only from this machine with the per-run token (DNS rebinding refused), sets a strict CSP, and runs tasks. The agent keeps its current link in its profile's private ui-link file, not in redirected startup output, and removes it on normal shutdown. proofkin open --profile P opens the link (--print prints it) only after the token works on the running UI's state endpoint; a missing or stale link is reported with the command to start the agent. A page whose link stopped working (the agent restarted, and each start makes a new link) says so at its top, shows its profile's proofkin open command, takes the new link pasted in a URL input, shows no counts as data and sends no more requests.",
+      "claim": "The web UI is reachable only from this machine with the current link token or a live session (DNS rebinding refused), sets a strict CSP, and runs tasks. The agent keeps its current link in its profile's private ui-link file, not in redirected startup output, and removes it on normal shutdown. proofkin open --profile P opens the link (--print prints it) only after the token works on the running UI's state endpoint; a missing or stale link is reported with the command to start the agent.",
       "tests": [
         "ui::ui_requires_token_and_local_host_and_runs_tasks",
-        "ui::ui_link_open_prints_only_a_running_agents_link",
-        "ui::a_pasted_new_link_gives_its_token_only_for_this_agent",
-        "ui::a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_more",
-        "ui::no_count_shows_a_number_before_its_list_loads"
+        "ui::ui_link_open_prints_only_a_running_agents_link"
+      ]
+    },
+    {
+      "id": "UI-6",
+      "area": "web ui",
+      "claim": "The web UI link is still per start. Only its current bearer can POST /api/session; the tab exchanges the link, then keeps and uses only the 32-byte random session in its own session storage. The profile keeps only the SHA-256 hash and timestamps in its private ui-sessions.json, never exposing the session in state, activity or audit data. The agent reuses the profile's port by default (a saved port that is missing, unreadable or taken gives way to a free one), so sessions reconnect and reload state after a restart, while the old link is refused. Sessions expire after 7 days unused, save their last use at most hourly, and the 21st sign-in evicts the least recently used. proofkin open --sign-out --profile P reports the number forgotten; it and removing the file revoke sessions, including an open event stream, without changing the current link. A signed-out tab shows the banner and its profile's proofkin open command, takes a new link, shows no counts as data before loading, and stops its requests.",
+      "tests": [
+        "ui::ui_session_exchange_needs_the_current_link_and_keeps_only_a_private_hash",
+        "ui::ui_sessions_expire_after_seven_days_unused_and_save_uses_at_most_hourly",
+        "ui::the_twenty_first_ui_session_evicts_the_least_recently_used_not_the_oldest",
+        "ui::a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not",
+        "ui::open_sign_out_and_file_removal_revoke_live_ui_sessions",
+        "ui::the_page_exchanges_only_this_agents_link_and_stores_the_session",
+        "ui::a_signed_out_tab_shows_the_banner_and_stops_its_requests",
+        "ui::no_count_shows_a_number_before_its_list_loads",
+        "bin::the_web_ui_reuses_its_saved_port_unless_it_is_missing_unreadable_or_taken"
       ]
     },
     {

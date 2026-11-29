@@ -141,23 +141,26 @@ impl ChatPage {
     }
 
     async fn events(&self, path: &str) -> Lines<BufReader<TcpStream>> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut socket = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
-            let crlf = String::from_iter([char::from(13), char::from(10)]);
-            let get = format!(
-                "GET {path}?token={} HTTP/1.1{crlf}Host: {}{crlf}{crlf}",
-                self.token, self.host
-            );
-            socket.write_all(get.as_bytes()).await.unwrap();
-            let mut lines = BufReader::new(socket).lines();
-            let status = lines.next_line().await.unwrap().unwrap();
-            assert!(status.starts_with("HTTP/1.1 200 "), "{path}: {status}");
-            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
-            lines
-        })
-        .await
-        .expect("event stream opened")
+        ui_events(self.port, path, &self.token).await
     }
+}
+
+async fn ui_events(port: u16, path: &str, token: &str) -> Lines<BufReader<TcpStream>> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let crlf = String::from_iter([char::from(13), char::from(10)]);
+        let get = format!(
+            "GET {path}?token={token} HTTP/1.1{crlf}Host: 127.0.0.1:{port}{crlf}Connection: close{crlf}{crlf}"
+        );
+        socket.write_all(get.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        let status = lines.next_line().await.unwrap().unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 "), "{path}: {status}");
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        lines
+    })
+    .await
+    .expect("event stream opened")
 }
 
 async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool) -> Value {
@@ -1922,6 +1925,157 @@ async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
     let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
     let (port, token) = rest.split_once("/#t=").unwrap();
     (agent, port.parse().unwrap(), token.to_owned())
+}
+
+async fn new_ui_session(port: u16, link: &str) -> String {
+    let host = format!("127.0.0.1:{port}");
+    let res = request(port, "POST", "/api/session", &host, Some(link), None).await;
+    assert_eq!(res.status, 200);
+    assert!(res.headers.contains("cache-control: no-store"));
+    let session = res.json()["session"].as_str().unwrap().to_owned();
+    assert_eq!(
+        data_encoding::HEXLOWER
+            .decode(session.as_bytes())
+            .unwrap()
+            .len(),
+        32
+    );
+    session
+}
+
+#[tokio::test]
+async fn ui_session_exchange_needs_the_current_link_and_keeps_only_a_private_hash() {
+    use sha2::{Digest, Sha256};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let path = profile.dir.join("ui-sessions.json");
+    let wrong = if link.starts_with('0') { "1" } else { "0" }.repeat(32);
+    for token in [None, Some(wrong.as_str())] {
+        let res = request(port, "POST", "/api/session", &host, token, None).await;
+        assert_eq!(res.status, 401);
+        assert!(res.json()["error"].is_string());
+    }
+    let foreign = request(
+        port,
+        "POST",
+        "/api/session",
+        "evil.example:80",
+        Some(&link),
+        None,
+    )
+    .await;
+    assert_eq!(foreign.status, 403);
+    assert!(!path.exists());
+
+    let session = new_ui_session(port, &link).await;
+    let refused = request(port, "POST", "/api/session", &host, Some(&session), None).await;
+    assert_eq!(refused.status, 401, "a session cannot mint another session");
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(session.as_bytes()));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(&session) && !saved.contains(&link));
+    let file: Value = serde_json::from_str(&saved).unwrap();
+    let entries = file.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = entries[0].as_object().unwrap();
+    assert_eq!(entry.len(), 3);
+    assert_eq!(entry["sha256"], hash);
+    assert!(entry["created_ns"].as_u64().unwrap() > 0);
+    assert_eq!(entry["created_ns"], entry["last_used_ns"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let from_disk = request(port, "GET", "/api/state", &host, Some(&hash), None).await;
+    assert_eq!(from_disk.status, 401, "the hash is not a bearer token");
+    for path in ["/api/state", "/api/audit"] {
+        let res = request(port, "GET", path, &host, Some(&session), None).await;
+        assert_eq!(res.status, 200);
+        assert!(!res.body.contains(&session) && !res.body.contains(&hash));
+    }
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_sessions_expire_after_seven_days_unused_and_save_uses_at_most_hourly() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let path = profile.dir.join("ui-sessions.json");
+    let session = new_ui_session(port, &link).await;
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    let set_age = |seconds: u64| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let used = u64::try_from(nanos).unwrap() - seconds * 1_000_000_000;
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file[0]["created_ns"] = json!(used);
+        file[0]["last_used_ns"] = json!(used);
+        let saved = file.to_string();
+        std::fs::write(&path, &saved).unwrap();
+        saved
+    };
+    let unknown = "0".repeat(64);
+    assert_eq!(state(&unknown).await.status, 401);
+
+    let saved = set_age(59 * 60);
+    assert_eq!(state(&session).await.status, 200);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    let saved = set_age(60 * 60);
+    assert_eq!(state(&session).await.status, 200);
+    let updated = std::fs::read_to_string(&path).unwrap();
+    let before: Value = serde_json::from_str(&saved).unwrap();
+    let after: Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(after[0]["created_ns"], before[0]["created_ns"]);
+    assert!(
+        after[0]["last_used_ns"].as_u64().unwrap() > before[0]["last_used_ns"].as_u64().unwrap()
+    );
+    assert_eq!(state(&session).await.status, 200);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+
+    let week = 7 * 24 * 60 * 60;
+    set_age(week - 60);
+    assert_eq!(state(&session).await.status, 200);
+    let saved = set_age(week);
+    assert_eq!(state(&session).await.status, 401);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved, "no revival");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_twenty_first_ui_session_evicts_the_least_recently_used_not_the_oldest() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    let mut sessions = Vec::new();
+    for _ in 0..20 {
+        sessions.push(new_ui_session(port, &link).await);
+    }
+    // Even a use within the hour (not saved to disk) changes the eviction order.
+    assert_eq!(state(&sessions[0]).await.status, 200);
+    sessions.push(new_ui_session(port, &link).await);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(profile.dir.join("ui-sessions.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved.as_array().unwrap().len(), 20);
+    for (index, token) in sessions.iter().enumerate() {
+        assert_eq!(
+            state(token).await.status,
+            if index == 1 { 401 } else { 200 }
+        );
+    }
+    agent.shutdown().await;
 }
 
 /// Waits until the profile's `tasks.json` keeps `want` (each task's "id:status").
@@ -4295,6 +4449,99 @@ async fn ui_link_open_prints_only_a_running_agents_link() {
 }
 
 #[tokio::test]
+async fn a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not() {
+    let fixture = TrackerFixture::new();
+    let (mut child, port, old_link) = fixture.start_ui("0").await;
+    let session = new_ui_session(port, &old_link).await;
+    child.kill().await.unwrap();
+
+    let (mut child, restarted_port, link) = fixture.start_ui("0").await;
+    assert_eq!(
+        restarted_port, port,
+        "existing tabs reconnect at the same origin"
+    );
+    assert!(old_link != link);
+    let host = format!("127.0.0.1:{port}");
+    for (token, status) in [(&old_link, 401), (&link, 200), (&session, 200)] {
+        let res = request(port, "GET", "/api/state", &host, Some(token), None).await;
+        assert_eq!(res.status, status);
+    }
+    let stale = request(port, "POST", "/api/session", &host, Some(&old_link), None).await;
+    assert_eq!(stale.status, 401);
+
+    let mut events = ui_events(port, "/api/events", &session).await;
+    let chat = r#"{"text":"the tab reconnected"}"#;
+    let sent = request(port, "POST", "/api/chat", &host, Some(&session), Some(chat)).await;
+    assert_eq!(sent.status, 200);
+    let feed = next_chat_event(&mut events, true).await;
+    assert_eq!(feed["text"], "the tab reconnected");
+    assert!(!feed.to_string().contains(&session));
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn open_sign_out_and_file_removal_revoke_live_ui_sessions() {
+    let fixture = TrackerFixture::new();
+    let (mut child, port, link) = fixture.start_ui("0").await;
+    let host = format!("127.0.0.1:{port}");
+    let path = fixture.profile.dir.join("ui-sessions.json");
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    let first = new_ui_session(port, &link).await;
+    let second = new_ui_session(port, &link).await;
+    let mut events = ui_events(port, "/api/events", &first).await;
+    assert_eq!(state(&first).await.status, 200);
+
+    let sign_out = || async {
+        let out = tokio::time::timeout(
+            Duration::from_secs(30),
+            fixture
+                .command(&["open", "--sign-out", "--profile", "boss"])
+                .output(),
+        )
+        .await
+        .expect("proofkin open --sign-out finished")
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains(&first) && !stdout.contains(&second));
+        stdout
+    };
+    assert!(sign_out().await.contains("signed out 2 tabs"));
+    assert!(!path.exists());
+    assert_eq!(state(&first).await.status, 401);
+    assert_eq!(state(&second).await.status, 401);
+    assert_eq!(state(&link).await.status, 200, "the link still works");
+
+    let chat = r#"{"text":"after sign-out"}"#;
+    let sent = request(port, "POST", "/api/chat", &host, Some(&link), Some(chat)).await;
+    assert_eq!(sent.status, 200);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = events.next_line().await.unwrap() {
+            assert!(
+                !line.contains("after sign-out"),
+                "revoked stream received feed data"
+            );
+        }
+    })
+    .await
+    .expect("the revoked stream closed");
+
+    let third = new_ui_session(port, &link).await;
+    assert_eq!(state(&third).await.status, 200);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(state(&third).await.status, 401);
+    new_ui_session(port, &link).await;
+    child.kill().await.unwrap();
+    assert!(sign_out().await.contains("signed out 1 tab"));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn tasks_tracker_cli_links_reports_and_unlinks_its_own_repository() {
     let fixture = TrackerFixture::new();
     fixture.tracker(&["link", "acme/app"]).await;
@@ -5643,18 +5890,15 @@ fn the_deploy_form_says_why_it_cant_deploy_before_it_sends() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// A page whose link stopped working takes the agent's new link pasted in its banner: the
-/// whole link or its `#t=…` part, with spaces around it, gives its token; a link for another
-/// agent (another port or host) is refused with its address, and text without a token (no
-/// `t=`, an empty one) is refused in words. The cases (tests/link.test.cjs) run in node,
-/// which loads ui/link.js as the page does.
+/// The pasted link must be for this agent. The browser then exchanges it and stores the
+/// session only; a rejected link leaves an existing sign-in alone (tests/link.test.cjs).
 #[test]
-fn a_pasted_new_link_gives_its_token_only_for_this_agent() {
+fn the_page_exchanges_only_this_agents_link_and_stores_the_session() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/link.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()
-        .expect("node must be installed to run the pasted link tests");
+        .expect("node must be installed to run the UI link and session tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -5663,14 +5907,13 @@ fn a_pasted_new_link_gives_its_token_only_for_this_agent() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// A page whose link stopped working (the agent restarted, and each start makes a new link)
-/// says so at its top, in an alert that stays in view while the page scrolls and is hidden
+/// A signed-out tab says so at its top, in an alert that stays in view while it scrolls and is hidden
 /// until then, with the New link field and its Open button, and leaves the focus where it
 /// was. The rest of the page keeps what it last showed, dimmed and inert under it, and sends
 /// nothing more: api() and a run's download refuse before they fetch, the health panel's
 /// refresh and the GitHub sign-in poll stop, and the event stream isn't opened again.
 #[tokio::test]
-async fn a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_more() {
+async fn a_signed_out_tab_shows_the_banner_and_stops_its_requests() {
     let home = tempfile::tempdir().unwrap();
     let (agent, port, _) = solo_ui(home.path()).await;
     let host = format!("127.0.0.1:{port}");
@@ -5684,10 +5927,10 @@ async fn a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_
         "{tag}"
     );
     for part in [
-        r#"<h2 id="session-h">This page's link stopped working</h2>"#,
-        "The agent restarted, and each start makes a new link.",
-        "or run <code>proofkin open --profile solo</code>.",
-        "You can also paste the link here.",
+        r#"<h2 id="session-h">This tab is signed out</h2>"#,
+        "Its sign-in ended: it went unused for 7 days, or every tab was signed out.",
+        "Run <code>proofkin open --profile solo</code>, open the link the agent printed",
+        "(it ends with #t=…), or paste it here.",
         r#"<label for="session-link">New link</label>"#,
         r#"<input type="text" id="session-link" inputmode="url""#,
         r#"placeholder="http://127.0.0.1:7420/#t=…""#,
@@ -5705,6 +5948,16 @@ async fn a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_
     let app = request(port, "GET", "/app.js", &host, None, None)
         .await
         .body;
+    let start = body_of(&app, "async function startSession() {");
+    assert!(
+        start.find("token = await exchangeLink(link);").unwrap()
+            < start.find("connectEvents();").unwrap()
+    );
+    assert!(
+        body_of(&app, "async function openNewLink(e) {")
+            .contains("await exchangeLink(link.token);")
+    );
+    assert!(body_of(&app, "function connectEvents() {").contains("loadState().catch("));
     let ended = body_of(&app, "function showAuthError() {");
     for part in [
         "clearInterval(opsRefresh);",
@@ -5738,8 +5991,8 @@ async fn a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_
     agent.shutdown().await;
 }
 
-/// No count shows a number before its list has loaded, so a page that never loads (its link
-/// stopped working) shows no zeros as if they were data: each badge starts empty, with no
+/// No count shows a number before its list has loaded, so a page that never loads (its sign-in
+/// ended) shows no zeros as if they were data: each badge starts empty, with no
 /// label, and takes no room until its list fills it.
 #[tokio::test]
 async fn no_count_shows_a_number_before_its_list_loads() {
