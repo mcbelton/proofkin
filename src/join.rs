@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::auth::ProviderTools;
+use crate::evidence::sha256_hex;
 use crate::gh_auth::{Gh, GhCli};
-use crate::github::{CloneUpdate, GithubCredentials, RepoStore, link_url, parse_repo};
-use crate::invite::Invite;
+use crate::github::{CloneUpdate, GithubCredentials, Repo, RepoStore, parse_repo};
+use crate::invite::{Invite, InvitedShare};
 use crate::profile::{ClaudeAuth, DEFAULT_GITHUB_HOST, GithubAuth, validate_name};
 use crate::shares::DATA_SHARE;
 use crate::store::write_atomic;
@@ -51,11 +52,35 @@ pub struct Joined {
 struct PendingJoin {
     boss_id: EndpointId,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret_hash: Option<String>,
     /// The canonical paths of the invited folders we prepared, by name.
     folders: BTreeMap<String, PathBuf>,
+    /// The folder reserved by this join but not yet ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preparing: Option<String>,
 }
 
 impl PendingJoin {
+    fn new(invite: &Invite) -> Self {
+        Self {
+            boss_id: invite.boss.addr.id,
+            name: invite.name.clone(),
+            secret_hash: Some(sha256_hex(invite.secret())),
+            folders: BTreeMap::new(),
+            preparing: None,
+        }
+    }
+
+    fn matches(&self, invite: &Invite) -> bool {
+        self.boss_id == invite.boss.addr.id
+            && self.name == invite.name
+            && self
+                .secret_hash
+                .as_ref()
+                .is_none_or(|hash| *hash == sha256_hex(invite.secret()))
+    }
+
     fn load(path: &Path) -> Result<Option<Self>> {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -64,6 +89,24 @@ impl PendingJoin {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    fn abandon_folder(&mut self, name: &str, path: &Path) -> Result<()> {
+        self.folders.remove(name);
+        self.preparing = None;
+        if self.folders.is_empty() {
+            Self::remove(path)
+        } else {
+            self.save(path)
+        }
+    }
+
+    fn remove(path: &Path) -> Result<()> {
+        fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
     }
 }
 
@@ -106,24 +149,15 @@ impl JoinArgs {
         }
 
         let _instance = profile.lock_instance()?;
-        let prepared = check_target(&profile, &invite, &pending_path)?;
+        let (pending, repos) = check_target(&profile, &invite, &pending_path)?;
         let key = profile.identity()?;
         ensure!(
             key.public() != invite.boss.addr.id,
             "this is the boss's own profile"
         );
         profile.save()?;
-        if let Some(repos) = prepared {
-            refresh_folders(&repos, github.as_ref()).await?;
-        } else {
-            let folders = prepare_folders(&profile, &invite, github.as_ref()).await?;
-            let pending = PendingJoin {
-                boss_id: invite.boss.addr.id,
-                name: invite.name.clone(),
-                folders,
-            };
-            write_atomic(&pending_path, &serde_json::to_vec_pretty(&pending)?)?;
-        }
+        refresh_folders(&repos, github.as_ref()).await?;
+        prepare_folders(&profile, &invite, github.as_ref(), &pending_path, pending).await?;
         invite.submit(key, network).await.map_err(|e| {
             if e.is::<crate::invite::Refused>() {
                 e
@@ -155,8 +189,7 @@ impl JoinArgs {
             });
             Ok(())
         })?;
-        fs::remove_file(&pending_path)
-            .with_context(|| format!("removing {}", pending_path.display()))?;
+        PendingJoin::remove(&pending_path)?;
         Ok(Joined {
             boss: invite.boss.name,
             profile: profile.name,
@@ -224,47 +257,85 @@ fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> 
     Ok(())
 }
 
+fn folder_conflict(profile: &Profile, name: &str) -> anyhow::Error {
+    anyhow!(
+        "folder '{name}' already exists for profile '{}'; choose a fresh worker profile",
+        profile.name
+    )
+}
+
 fn check_target(
     profile: &Profile,
     invite: &Invite,
     pending_path: &Path,
-) -> Result<Option<RepoStore>> {
+) -> Result<(Option<PendingJoin>, RepoStore)> {
     ensure!(
         profile.trust()?.peers.is_empty(),
         "profile '{}' already has peers; choose a fresh worker profile",
         profile.name
     );
     let pending = PendingJoin::load(pending_path)?;
-    if let Some(pending) = &pending {
-        ensure!(
-            pending.boss_id == invite.boss.addr.id && pending.name == invite.name,
-            "profile '{}' has a pending join for another invite; choose a fresh worker profile",
-            profile.name
-        );
-    }
-    let conflict = |name: &str| {
+    ensure!(
+        pending
+            .as_ref()
+            .is_none_or(|pending| pending.matches(invite)),
+        "profile '{}' has a pending join for another invite; choose a fresh worker profile",
+        profile.name
+    );
+    let changed = || {
         anyhow!(
-            "folder '{name}' already exists for profile '{}'; choose a fresh worker profile",
+            "folders for profile '{}' no longer match the pending join; choose a fresh worker profile",
             profile.name
         )
     };
+    let preparing = if let Some(record) = &pending
+        && let Some(name) = record.preparing.as_deref()
+    {
+        ensure!(
+            record.secret_hash.is_some()
+                && invite
+                    .setup
+                    .shares
+                    .iter()
+                    .find(|f| !record.folders.contains_key(&f.name))
+                    .is_some_and(|f| f.name == name),
+            changed()
+        );
+        Some((name, interrupted_folder_path(profile, name)?))
+    } else {
+        None
+    };
+    let preparing_name = preparing.as_ref().map(|(name, _)| *name);
     let check_folder = |name: &str, path: &Path| -> Result<()> {
+        if let Some((preparing, expected)) = &preparing
+            && name == *preparing
+        {
+            ensure!(
+                points_to_folder(path, expected),
+                folder_conflict(profile, name)
+            );
+            return Ok(());
+        }
         if let Some(expected) = pending.as_ref().and_then(|p| p.folders.get(name))
             && canonical_folder(path)? == *expected
         {
             return Ok(());
         }
-        Err(conflict(name))
+        Err(folder_conflict(profile, name))
     };
 
     let shares = profile.shares()?;
     for share in shares.shares.iter().filter(|s| s.name != DATA_SHARE) {
         check_folder(&share.name, &share.path)?;
     }
-    let repos = RepoStore::load(&profile.repos_path())?;
+    let mut repos = RepoStore::load(&profile.repos_path())?;
     for repo in &repos.repos {
         check_folder(&repo.name, &repo.path)?;
     }
+    // Only completed clones can be fast-forwarded.
+    repos
+        .repos
+        .retain(|r| Some(r.name.as_str()) != preparing_name);
 
     let root = profile.repos_dir();
     let mut remaining: BTreeSet<_> = pending
@@ -275,11 +346,13 @@ fn check_target(
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
+                let name = entry.file_name();
                 ensure!(
-                    !remaining.is_empty()
-                        && entry.file_type()?.is_dir()
-                        && remaining.remove(canonical_folder(&entry.path())?.as_path()),
-                    conflict(&entry.file_name().to_string_lossy())
+                    entry.file_type()?.is_dir()
+                        && (preparing_name.is_some_and(|preparing| name == preparing)
+                            || !remaining.is_empty()
+                                && remaining.remove(canonical_folder(&entry.path())?.as_path())),
+                    folder_conflict(profile, &name.to_string_lossy())
                 );
             }
         }
@@ -287,42 +360,80 @@ fn check_target(
         Err(e) => return Err(e).with_context(|| format!("reading {}", root.display())),
     }
 
-    let Some(pending) = &pending else {
-        return Ok(None);
+    let Some(record) = &pending else {
+        return Ok((None, repos));
     };
-    let changed = || {
-        anyhow!(
-            "folders for profile '{}' no longer match the pending join; choose a fresh worker profile",
-            profile.name
-        )
-    };
+    let completed_shares = shares
+        .shares
+        .iter()
+        .filter(|s| Some(s.name.as_str()) != preparing_name)
+        .count();
     ensure!(
-        remaining.is_empty()
-            && pending.folders.len() == invite.setup.shares.len()
-            && shares.shares.len() == pending.folders.len() + 1
-            && repos.repos.len()
-                == invite
-                    .setup
-                    .shares
-                    .iter()
-                    .filter(|f| f.repo.is_some())
-                    .count(),
+        remaining.is_empty() && completed_shares == record.folders.len() + 1,
         changed()
     );
-    for folder in &invite.setup.shares {
-        ensure!(shares.get(&folder.name).is_some(), changed());
+    // Older join records don't have a hash and always describe a complete setup.
+    ensure!(
+        record.secret_hash.is_some() || record.folders.len() == invite.setup.shares.len(),
+        changed()
+    );
+    let mut linked = 0;
+    for (name, path) in &record.folders {
+        let folder = invite
+            .setup
+            .shares
+            .iter()
+            .find(|f| f.name == *name)
+            .ok_or_else(changed)?;
+        ensure!(
+            shares.get(name).is_some() && canonical_folder(&root.join(name))? == *path,
+            changed()
+        );
         if let Some(slug) = &folder.repo {
-            let repo = repos.get(&folder.name).map_err(|_| changed())?;
+            let repo = repos.get(name).map_err(|_| changed())?;
             let (host, slug) = parse_repo(slug, github_selection(profile).0)?;
             ensure!(repo.host == host && repo.slug == slug, changed());
+            linked += 1;
         }
     }
-    Ok(Some(repos))
+    ensure!(repos.repos.len() == linked, changed());
+    Ok((pending, repos))
 }
 
 fn canonical_folder(path: &Path) -> Result<PathBuf> {
     path.canonicalize()
         .with_context(|| format!("finding {}", path.display()))
+}
+
+fn interrupted_folder_path(profile: &Profile, name: &str) -> Result<PathBuf> {
+    let root = profile.repos_dir();
+    let path = root.join(name);
+    let expected = match root.canonicalize() {
+        Ok(root) => root.join(name),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(e).with_context(|| format!("finding {}", root.display())),
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(
+            metadata.is_dir() && canonical_folder(&path)? == expected,
+            folder_conflict(profile, name)
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("finding {}", path.display())),
+    }
+    Ok(expected)
+}
+
+fn points_to_folder(path: &Path, expected: &Path) -> bool {
+    // The folder may already have been deleted, and its stored share path may omit
+    // the Windows verbatim prefix. Canonicalize only the parent in that case.
+    path == expected
+        || path.file_name() == expected.file_name()
+            && path
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .as_deref()
+                == expected.parent()
 }
 
 async fn require_program(program: &str, hint: &str) -> Result<()> {
@@ -391,51 +502,188 @@ async fn prepare_folders(
     profile: &Profile,
     invite: &Invite,
     github: Option<&GithubCredentials>,
-) -> Result<BTreeMap<String, PathBuf>> {
-    let root = profile.repos_dir();
-    let checks = &invite.setup.checks;
-    let mut folders = BTreeMap::new();
-    for folder in &invite.setup.shares {
-        let path = root.join(&folder.name);
-        if let Some(repo) = &folder.repo {
-            let github = github.context("missing GitHub account for the invited repository")?;
-            let (host, slug) = parse_repo(repo, &github.host)?;
-            link_url(
-                profile,
-                github,
-                &github.url(&slug),
-                &host,
-                &slug,
-                Some(&folder.name),
-                Access::Full,
-                checks.clone(),
-            )
-            .await?;
-        } else {
-            fs::create_dir_all(&root)?;
-            fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
+    pending_path: &Path,
+    pending: Option<PendingJoin>,
+) -> Result<()> {
+    let mut pending = match pending {
+        Some(pending) => pending,
+        None if invite.setup.shares.is_empty() => {
+            return PendingJoin::new(invite).save(pending_path);
         }
-        folders.insert(folder.name.clone(), canonical_folder(&path)?);
-    }
-    if !invite.setup.shares.is_empty() {
-        profile.update_shares(|shares| {
-            for folder in &invite.setup.shares {
-                let name = &folder.name;
-                if folder.repo.is_some() {
-                    shares.set_pull_requests(name, true, false)?;
-                } else {
-                    ensure!(
-                        shares.get(name).is_none(),
-                        "folder '{name}' is already shared"
-                    );
-                    shares.add_with(name, &root.join(name), Access::Full, checks.clone(), false)?;
-                }
-                shares.set_task_limit(name, Some(NonZeroU32::MIN))?;
-            }
-            Ok(())
+        None => PendingJoin::new(invite),
+    };
+    for folder in &invite.setup.shares {
+        if pending.folders.contains_key(&folder.name) {
+            continue;
+        }
+        prepare_folder(
+            profile,
+            folder,
+            &invite.setup.checks,
+            github,
+            pending_path,
+            &mut pending,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "could not prepare folder '{}'; run the same proofkin join command again",
+                folder.name
+            )
         })?;
     }
-    Ok(folders)
+    Ok(())
+}
+
+async fn prepare_folder(
+    profile: &Profile,
+    folder: &InvitedShare,
+    checks: &BTreeMap<String, String>,
+    github: Option<&GithubCredentials>,
+    pending_path: &Path,
+    pending: &mut PendingJoin,
+) -> Result<()> {
+    let name = folder.name.as_str();
+    if pending.preparing.as_deref() == Some(name) {
+        discard_interrupted_folder(profile, name)?;
+    }
+    let root = profile.repos_dir();
+    let path = root.join(name);
+    fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(folder_conflict(profile, name)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("finding {}", path.display())),
+    }
+    // Reserve the name before creating the directory, even if a clone is interrupted.
+    if pending.preparing.is_none() {
+        pending.preparing = Some(name.to_owned());
+        pending.save(pending_path)?;
+    }
+
+    let repos_path = profile.repos_path();
+    let mut created = false;
+    let mut shared_path = None;
+    let mut linked_repo = None;
+    let prepared = async {
+        fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
+        created = true;
+        let repo = if let Some(repo) = &folder.repo {
+            let github = github.context("missing GitHub account for the invited repository")?;
+            let (host, slug) = parse_repo(repo, &github.host)?;
+            let branch = github.clone_into_empty(&github.url(&slug), &path).await?;
+            Some((host, slug, branch))
+        } else {
+            None
+        };
+        let canonical = canonical_folder(&path)?;
+        let mut repos = RepoStore::load(&repos_path)?;
+        ensure!(repos.get(name).is_err(), folder_conflict(profile, name));
+        let (shared, _) = profile.update_shares(|shares| {
+            ensure!(shares.get(name).is_none(), folder_conflict(profile, name));
+            let shared = shares
+                .add_with(name, &path, Access::Full, checks.clone(), repo.is_some())?
+                .path
+                .clone();
+            if repo.is_some() {
+                shares.set_pull_requests(name, true, false)?;
+            }
+            shares.set_task_limit(name, Some(NonZeroU32::MIN))?;
+            Ok(shared)
+        })?;
+        shared_path = Some(shared.clone());
+        if let Some((host, slug, branch)) = repo {
+            let repo = Repo {
+                name: name.to_owned(),
+                path: shared,
+                host,
+                slug,
+                branch,
+            };
+            repos.repos.push(repo.clone());
+            repos.save(&repos_path)?;
+            linked_repo = Some(repo);
+        }
+        pending.folders.insert(name.to_owned(), canonical);
+        pending.preparing = None;
+        pending.save(pending_path)
+    }
+    .await;
+    if let Err(error) = prepared {
+        let cleaned = if created {
+            discard_folder(
+                profile,
+                name,
+                &path,
+                shared_path.as_deref(),
+                linked_repo.as_ref(),
+            )
+        } else {
+            Ok(())
+        };
+        // Keep the reservation if cleanup fails, so a retry can finish it.
+        return match cleaned.and_then(|()| pending.abandon_folder(name, pending_path)) {
+            Ok(()) => Err(error),
+            Err(cleanup) => {
+                Err(error.context(format!("could not clean up folder '{name}': {cleanup:#}")))
+            }
+        };
+    }
+    Ok(())
+}
+
+fn discard_interrupted_folder(profile: &Profile, name: &str) -> Result<()> {
+    let path = interrupted_folder_path(profile, name)?;
+    let shares = profile.shares()?;
+    let repos = RepoStore::load(&profile.repos_path())?;
+    let shared = shares.get(name).map(|s| s.path.as_path());
+    let linked = repos.get(name).ok();
+    ensure!(
+        shared.is_none_or(|s| points_to_folder(s, &path))
+            && linked.is_none_or(|r| points_to_folder(&r.path, &path)),
+        folder_conflict(profile, name)
+    );
+    discard_folder(profile, name, &path, shared, linked)
+}
+
+fn discard_folder(
+    profile: &Profile,
+    name: &str,
+    path: &Path,
+    shared: Option<&Path>,
+    linked: Option<&Repo>,
+) -> Result<()> {
+    // Free disk space before updating the stores, but try all three cleanup steps.
+    let removed = match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("could not remove {}", path.display()))
+        }
+        _ => Ok(()),
+    };
+    let unshared = if let Some(shared) = shared {
+        profile
+            .update_shares(|shares| {
+                if shares.get(name).is_some_and(|s| s.path == shared) {
+                    shares.remove(name)?;
+                }
+                Ok(())
+            })
+            .map(drop)
+            .context("could not remove the failed folder's share")
+    } else {
+        Ok(())
+    };
+    let unlink = || -> Result<()> {
+        if let Some(repo) = linked {
+            let repos_path = profile.repos_path();
+            let mut repos = RepoStore::load(&repos_path)?;
+            repos.repos.retain(|r| r != repo);
+            repos.save(&repos_path)?;
+        }
+        Ok(())
+    };
+    let unlinked = unlink().context("could not remove the failed repository link");
+    removed.and(unshared).and(unlinked)
 }
 
 async fn refresh_folders(repos: &RepoStore, github: Option<&GithubCredentials>) -> Result<()> {
@@ -444,7 +692,12 @@ async fn refresh_folders(repos: &RepoStore, github: Option<&GithubCredentials>) 
         let updated = github
             .update_clone(repo, Duration::ZERO)
             .await
-            .with_context(|| format!("updating the clone for folder '{}'", repo.name))?;
+            .with_context(|| {
+                format!(
+                    "could not update the clone for folder '{}'; run the same proofkin join command again",
+                    repo.name
+                )
+            })?;
         if let CloneUpdate::Kept { head, why } = updated {
             eprintln!("Keeping folder '{}' at {head}: {why}", repo.name);
         }

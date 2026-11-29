@@ -63,11 +63,7 @@ impl RepoStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        crate::store::write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn get(&self, name: &str) -> Result<&Repo> {
@@ -196,6 +192,11 @@ impl GithubCredentials {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        self.clone_into_empty(url, dir).await
+    }
+
+    /// Clones into a directory the caller reserved and will clean up on failure.
+    pub(crate) async fn clone_into_empty(&self, url: &str, dir: &Path) -> Result<String> {
         let target = dir.to_string_lossy().into_owned();
         self.git(None, &["clone", "-q", url, &target])
             .await

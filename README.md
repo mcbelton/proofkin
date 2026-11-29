@@ -611,8 +611,11 @@ The boss admits the worker for chat only. Once the boss accepts, the worker allo
 boss to delegate tasks with full access in the invited folders only. Join prints the start
 command, or starts the worker in the terminal if you pass `--start`. If the boss refuses or
 can't be reached after preparation, the local setup can remain, but the boss gets no access.
-If the boss didn't answer, run the same `proofkin join` command again once the boss is online.
-Join reuses the prepared folders and fast-forwards their clones when it can, as before a task.
+If join fails or is interrupted while setting up a folder, run the same `proofkin join`
+command again after fixing any problem. Join clears what it made for the unfinished folder,
+keeps the prepared folders, and finishes the rest. If the boss didn't answer, retry once the
+boss is online.
+On retry, join fast-forwards the prepared clones when it can, as before a task.
 The profile must still have no peers and only those folders, at their original paths. A different
 invite can't reuse that setup.
 

@@ -1456,7 +1456,13 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     assert!(!link_path.exists());
 }
 
-async fn invite_page(profile: Profile) -> ChatPage {
+fn invite_profile(home: &std::path::Path, role: &str) -> Profile {
+    // The OS credential store keys identities by profile name, not by temp directory.
+    let name = format!("ui-invite-{role}-{}", uuid::Uuid::new_v4().simple());
+    Profile::open_in(home, &name).unwrap()
+}
+
+async fn invite_page(profile: &Profile) -> ChatPage {
     let mut config = AgentConfig::new(&profile.name, profile.identity().unwrap());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -1471,7 +1477,7 @@ async fn invite_page(profile: Profile) -> ChatPage {
     };
     let info = UiInfo {
         workspace: profile.dir.clone(),
-        profile,
+        profile: profile.clone(),
         network: Network::Local,
         serving: false,
         access: Access::ReadOnly,
@@ -1525,7 +1531,8 @@ async fn open_machine_invites(page: &ChatPage) -> Value {
 #[tokio::test]
 async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity() {
     let home = tempfile::tempdir().unwrap();
-    let page = invite_page(Profile::open_in(home.path(), "boss").unwrap()).await;
+    let profile = invite_profile(home.path(), "boss");
+    let page = invite_page(&profile).await;
     let mut events = page.events("/api/events").await;
     let setup = json!({
         "name": "laptop", "shares": ["shop=acme/shop", "notes"],
@@ -1534,12 +1541,12 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
     });
     let issued_at = Utc::now().timestamp();
     let created = page.call("POST", "/api/invites", Some(setup.clone())).await;
-    assert_eq!(created.status, 200);
+    assert_eq!(created.status, 200, "{}", created.body);
     assert!(created.headers.contains("cache-control: no-store"));
     let body = created.json();
     let code = body["code"].as_str().unwrap();
     let invite = Invite::parse(code).unwrap();
-    assert_eq!(invite.boss.name, "boss");
+    assert_eq!(invite.boss.name, profile.name);
     assert_eq!(invite.boss.addr.id, page.agent.id());
     assert_eq!(invite.name, "laptop");
     let valid_until = issued_at + 1800..=Utc::now().timestamp() + 1800;
@@ -1608,14 +1615,16 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
     assert_eq!(open_machine_invites(&page).await, json!([]));
     endpoint.close().await;
     page.agent.shutdown().await;
+    profile.delete_identity().unwrap();
 }
 
 #[tokio::test]
 async fn the_open_invite_list_omits_revoked_and_expired_invites() {
     let home = tempfile::tempdir().unwrap();
-    let page = invite_page(Profile::open_in(home.path(), "boss").unwrap()).await;
+    let profile = invite_profile(home.path(), "boss");
+    let page = invite_page(&profile).await;
     let created = page.call("POST", "/api/invites", Some(json!({}))).await;
-    assert_eq!(created.status, 200);
+    assert_eq!(created.status, 200, "{}", created.body);
     let invite = Invite::parse(created.json()["code"].as_str().unwrap()).unwrap();
     assert!(invite.name.starts_with("worker-"));
     let path = format!("/api/invites/{}", invite.name);
@@ -1634,7 +1643,7 @@ async fn the_open_invite_list_omits_revoked_and_expired_invites() {
             Some(json!({ "name": "brief", "expires": "1s" })),
         )
         .await;
-    assert_eq!(created.status, 200);
+    assert_eq!(created.status, 200, "{}", created.body);
     // Allow a little slack for the 1 s expiry without masking a late expiry.
     tokio::time::timeout(Duration::from_secs(5), async {
         while open_machine_invites(&page).await != json!([]) {
@@ -1644,15 +1653,17 @@ async fn the_open_invite_list_omits_revoked_and_expired_invites() {
     .await
     .expect("the invite closed at its expiry");
     page.agent.shutdown().await;
+    profile.delete_identity().unwrap();
 }
 
 #[tokio::test]
 async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setup() {
     let home = tempfile::tempdir().unwrap();
-    let page = invite_page(Profile::open_in(home.path(), "boss").unwrap()).await;
-    let mut worker = Profile::open_in(home.path(), "worker").unwrap();
-    worker.config.owner = Some("boss".to_owned());
-    let worker_page = invite_page(worker).await;
+    let profile = invite_profile(home.path(), "boss");
+    let page = invite_page(&profile).await;
+    let mut worker = invite_profile(home.path(), "worker");
+    worker.config.owner = Some(profile.name.clone());
+    let worker_page = invite_page(&worker).await;
     let state = worker_page.call("GET", "/api/state", None).await.json();
     assert_eq!(state["me"]["can_invite"], false);
 
@@ -1682,6 +1693,8 @@ async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setu
     assert_eq!(open_machine_invites(&page).await, json!([]));
     worker_page.agent.shutdown().await;
     page.agent.shutdown().await;
+    worker.delete_identity().unwrap();
+    profile.delete_identity().unwrap();
 }
 
 #[tokio::test]
