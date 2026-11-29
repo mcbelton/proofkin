@@ -184,6 +184,8 @@ pub struct Status {
     pub draft_mergeable: bool,
     /// The rollup may contain failures, even if some checks are still running.
     pub checks_pending_or_failed: bool,
+    /// GitHub reports a failed or errored check in the head's rollup.
+    pub checks_failed: bool,
 }
 
 impl Status {
@@ -197,6 +199,7 @@ impl Status {
             Some("BEHIND") => Some("the branch to be brought up to date"),
             Some("BLOCKED") => Some("GitHub's required reviews or checks"),
             Some("DIRTY") => Some("merge conflicts to be resolved"),
+            Some("UNSTABLE") if self.checks_failed => Some("failed GitHub checks to be fixed"),
             Some("UNSTABLE") => Some("GitHub checks to pass"),
             Some("HAS_HOOKS") => Some("GitHub's merge hooks"),
             _ if self.conflict.is_some() => Some("merge conflicts to be resolved"),
@@ -673,6 +676,7 @@ impl PullRequests for ProfilePulls {
             draft_mergeable,
             checks_pending_or_failed: !checks.is_null()
                 && checks["state"].as_str() != Some("SUCCESS"),
+            checks_failed: matches!(checks["state"].as_str(), Some("FAILURE" | "ERROR")),
         })
     }
 

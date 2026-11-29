@@ -1485,8 +1485,11 @@ ship after ok pr @alice:shop
   still block readiness, and merge conflict handling is unchanged.
 - If a required CI check fails on the pull request's current head, the folder's agent gives
   its model the failed job's name and the last 200 lines of its GitHub Actions failure log
-  (redacted, as external content) in a worktree of the pull request's branch. The task is
-  to fix the cause and change nothing else, never skipping or deleting a failing test.
+  (redacted, as external content) in a worktree of the pull request's branch. If GitHub
+  requires no checks on the pull request (as in a repository without branch protection),
+  every check must pass for it to be ready, so any failed check is fixed the same way.
+  The task is to fix the cause and change nothing else, never skipping or deleting a
+  failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
   Proofkin commits `Fix CI: <job>` and pushes only if the remote head is unchanged. The
   comment names the job, model and checks, and says the commit came after the sign-offs.
@@ -1500,7 +1503,8 @@ ship after ok pr @alice:shop
   update it pushes while review rounds remain. An already-requested review is fine. If
   GitHub refuses with HTTP 403 or 422, the step says so once and doesn't ask again on that
   pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
-- The step says what it is waiting for. It says **ready to merge** and posts one
+- The step says what it is waiting for, including GitHub checks that failed rather than
+  ones still running. It says **ready to merge** and posts one
   **Ready to merge** comment per head commit when GitHub reports `CLEAN`, no review
   thread that counts is unresolved, and the Copilot review it requested for that head
   is no longer pending. Use `draft=on` to open a draft. When it is mergeable, its checks
@@ -1636,7 +1640,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
 | `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off` and `draft=on`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
-| `ci=off` | On a `pr` step: leave failing required checks for people to fix. |
+| `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
