@@ -313,6 +313,23 @@ impl Worktree {
         })
     }
 
+    /// [`Worktree::create`] on branch `branch`, or `branch-2`, `branch-3`… when an earlier
+    /// task already has that name: task ids start again in each run of a CLI boss, so a
+    /// resumed run can come back within the same second as the run before it.
+    pub async fn create_unique(repo: &Path, root: &Path, branch: &str) -> Result<Self> {
+        let mut n = 1;
+        loop {
+            let name = match n {
+                1 => branch.to_owned(),
+                n => format!("{branch}-{n}"),
+            };
+            match Self::create(repo, root, &name).await {
+                Err(e) if n < 10 && format!("{e:#}").contains("already exists") => n += 1,
+                created => return created,
+            }
+        }
+    }
+
     /// Starts from the PR's known head without advancing its branch until a push succeeds.
     pub(crate) async fn for_merge(
         repo: &Path,
@@ -985,6 +1002,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(staged.trim(), "b.txt");
+    }
+
+    #[tokio::test]
+    async fn a_task_branch_that_is_taken_gets_the_next_free_name() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let first = Worktree::create_unique(repo.path(), trees.path(), "p2p/boss/2-100")
+            .await
+            .unwrap();
+        let second = Worktree::create_unique(repo.path(), trees.path(), "p2p/boss/2-100")
+            .await
+            .unwrap();
+        assert_eq!(first.branch, "p2p/boss/2-100");
+        assert_eq!(second.branch, "p2p/boss/2-100-2");
+        assert_ne!(first.path, second.path);
     }
 
     async fn repo() -> tempfile::TempDir {

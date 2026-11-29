@@ -4631,7 +4631,7 @@ impl Inner {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let branch = format!("p2p/{}/{task_id}-{stamp}", branch_part(from));
-            let mut wt = Worktree::create(&share.path, &self.worktrees_dir, &branch)
+            let mut wt = Worktree::create_unique(&share.path, &self.worktrees_dir, &branch)
                 .await
                 .context("creating the task's worktree")?;
             // If the task stops before its work is committed (it is cancelled, or this agent
