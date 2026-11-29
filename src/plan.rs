@@ -50,7 +50,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::agent::{Agent, Delivered, PeerInfo};
+use crate::agent::{Agent, ApprovalSteps, Delivered, PeerInfo};
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, check_topics, labels_of_mark, union_labels, with_mark};
 use crate::llm::{LlmTask, Provider};
@@ -2986,6 +2986,26 @@ pub fn ancestors(plan: &Plan, id: &str) -> std::collections::BTreeSet<String> {
     found
 }
 
+/// The committed work the approval was asked about, including work an earlier step applied.
+fn signoff_steps(
+    plan: &Plan,
+    earlier: &std::collections::BTreeSet<String>,
+    states: &BTreeMap<String, StepState>,
+) -> ApprovalSteps {
+    plan.steps
+        .iter()
+        .filter(|s| earlier.contains(&s.id))
+        .filter_map(|s| match &states[&s.id] {
+            state @ StepState::Done {
+                evidence: Some(e), ..
+            } if e.git.as_ref().is_some_and(|git| git.commit.is_some()) => {
+                Some((s.id.clone(), state.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The steps whose work pull request step `pr` may open: those it waits for (directly or
 /// through others) that a model does in its folder, on its peer or on a squad (whose
 /// member may be its peer).
@@ -3844,6 +3864,7 @@ fn rejoin(
     progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
     retro: &crate::retro::Trace,
     step: &str,
+    approval_steps: Option<ApprovalSteps>,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -3873,7 +3894,11 @@ fn rejoin(
                 preview: BTreeMap::new(),
                 changes,
             };
-            Box::pin(async move { agent.rejoin_approval(approver, task_id, &ask).await })
+            Box::pin(async move {
+                agent
+                    .ask_approval(approver, task_id, &ask, true, approval_steps)
+                    .await
+            })
         }
         (SentWork::Changes, _) => Box::pin(async {
             Err(anyhow!(
@@ -4443,10 +4468,22 @@ pub async fn run_plan_with(
                     continue;
                 }
                 if let Some(sent) = sent_before.remove(&step.id) {
+                    let mut approval_steps = None;
                     if let SentWork::Approval { text, .. } = &sent.work {
                         asked_texts.insert(step.id.clone(), text.clone());
+                        if sent.peer_id.is_none() {
+                            approval_steps =
+                                Some(signoff_steps(plan, &ancestors(plan, &step.id), &states));
+                        }
                     }
-                    let (peer_name, work) = rejoin(agent, sent, &progress_tx, &ctx.retro, &step.id);
+                    let (peer_name, work) = rejoin(
+                        agent,
+                        sent,
+                        &progress_tx,
+                        &ctx.retro,
+                        &step.id,
+                        approval_steps,
+                    );
                     let state = StepState::Running {
                         peer: peer_name.clone(),
                         progress: Some(Progress::new(
@@ -4590,6 +4627,9 @@ pub async fn run_plan_with(
                                 }
                                 _ => None,
                             };
+                            let approval_steps = approver
+                                .is_none()
+                                .then(|| signoff_steps(plan, &earlier, &states));
                             (
                                 name,
                                 Box::pin(async move {
@@ -4599,7 +4639,15 @@ pub async fn run_plan_with(
                                             told.notice_failed(&title, &error);
                                         });
                                     }
-                                    agent.request_approval_as(approver, task_id, &ask).await
+                                    agent
+                                        .ask_approval(
+                                            approver,
+                                            task_id,
+                                            &ask,
+                                            false,
+                                            approval_steps,
+                                        )
+                                        .await
                                 }),
                             )
                         }

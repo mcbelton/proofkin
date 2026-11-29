@@ -2053,6 +2053,17 @@
       ]
     },
     {
+      "id": "EDD-16",
+      "area": "evidence",
+      "claim": "An owner's open plan sign-off (approve @me) shows the committed work it covers, including earlier steps whose work was applied. GET /api/approvals/ID/changes and the approval card say who did each step, the changed files with added and removed line counts when available, and whether the patch matches its signed evidence. Changes opens only a matching patch within the size limit, read-only and as text; otherwise the card says why. A sign-off with no earlier work lists none, and peer approvals are unchanged.",
+      "tests": [
+        "ui::an_owner_signoff_shows_the_workers_signed_patch_and_file_counts",
+        "ui::a_signoff_withholds_a_patch_altered_after_signing",
+        "ui::a_signoff_with_no_earlier_work_lists_no_changes",
+        "ui::the_signoff_card_lists_work_and_renders_the_patch_as_text"
+      ]
+    },
+    {
       "id": "TRK-6",
       "area": "tracking",
       "claim": "With a tracker linked, Plan mode and the plan editor offer Track on GitHub beside Run plan: a new issue (with a sub-issue per step), an existing issue it works on (by number) or don't track, which reads and writes the plan's track: line (a title, #N or N, off in any case; a track: line in a step's text isn't the plan's). The line under it says what running the plan does there before it runs: the repository and the board (links that open a new tab), the account the issues are assigned to, the new issue's title when the plan names one, and that anyone can read them when the repository is public (the tracker reads its visibility; tracker status says it too), or that nothing goes to GitHub. An existing issue is looked up as its number is typed (GET /api/tracker/issues/N): its title, with a warning when it is closed (running reopens it), doesn't exist (the plan would run untracked) or can't be looked up; Run plan and Schedule… ask for the number when it is missing instead of opening a new issue.",

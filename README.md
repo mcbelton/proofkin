@@ -1653,6 +1653,12 @@ review @alice:app verify=test Check the change:
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
   providers and no delegation rights.
+  For your own plan sign-off (`approve @me`), **What you're approving** also lists the
+  earlier steps' committed work, including any work they applied: who made it and which
+  files changed, with lines added and removed where available. Open **Changes** to read
+  a step's patch before a pull request exists, even if the worker is on another machine.
+  The web UI only shows a patch that matches the step's signed evidence, and says when
+  it doesn't match or is too large to show. Sign-offs sent to another peer are unchanged.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
