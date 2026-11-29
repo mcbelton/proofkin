@@ -287,6 +287,9 @@ pub struct Progress {
     pub attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
+    /// What the model did in this attempt, for workers that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
     /// A check result or the reason an attempt ended, without output or commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retro: Option<crate::retro::Observation>,
@@ -305,6 +308,77 @@ impl Progress {
             ..Self::default()
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    pub tool_calls: u64,
+    pub edits: u64,
+    /// Unique paths relative to the workspace.
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ActivityCheck>,
+    /// Seconds since the worker saw the last event, not a time on the worker's clock.
+    pub idle_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Activity {
+    /// The CLI's live activity line: no model message.
+    pub fn describe(&self) -> String {
+        fn count(value: u64, word: &str) -> String {
+            format!("{value} {word}{}", if value == 1 { "" } else { "s" })
+        }
+        let mut text = if self.edits == 0 {
+            count(self.tool_calls, "tool call")
+        } else {
+            format!(
+                "{} changed ({})",
+                count(self.files.len() as u64, "file"),
+                count(self.edits, "edit")
+            )
+        };
+        if !self.checks.is_empty() {
+            let checks = self
+                .checks
+                .iter()
+                .map(|check| {
+                    let mark = match check.status {
+                        ActivityCheckStatus::Running => "…",
+                        ActivityCheckStatus::Passed => "✓",
+                        ActivityCheckStatus::Failed => "✗",
+                        ActivityCheckStatus::NoResult => "?",
+                    };
+                    format!("{} {mark}", check.name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            text += &format!(" · checks: {checks}");
+        }
+        text += &match self.idle_secs {
+            0..60 => format!(" · active {} s ago", self.idle_secs),
+            60..600 => format!(" · active {} min ago", self.idle_secs / 60),
+            _ => format!(" · no activity for {} min", self.idle_secs / 60),
+        };
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCheck {
+    pub name: String,
+    pub status: ActivityCheckStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityCheckStatus {
+    Running,
+    Passed,
+    Failed,
+    #[serde(other)]
+    NoResult,
 }
 
 /// A step of a lead's team run, as the lead reports it upward.

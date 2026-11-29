@@ -1029,6 +1029,14 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   failed (fmt)", "attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed",
   "attempt 2 of 3: the model is working, going on from where its last run stopped",
   "committing the work". The attempt comes first when a task has more than one.
+- **Copilot activity**: beneath the model's progress, the step shows its files changed
+  and edit count (or tool calls if it hasn't edited), the checks it ran (`✓` passed, `✗`
+  failed, `…` running), and how long since its last event. At ten minutes without an event,
+  it warns, for example, "no activity for 12 min". Updates come at most every 15 seconds
+  while events arrive, and every two minutes while quiet. The web UI also shows the first
+  line of the model's latest message (up to 140 characters, with secrets redacted); the CLI
+  leaves out that note. Claude and Codex keep the progress text above. Activity isn't saved
+  in the run record.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -1317,9 +1325,22 @@ ship after ok pr @alice:shop
   waits, and on a tracked run its issue is **In review**. Merging is up to the
   repository's reviewers: branch protection still decides what merging needs. A
   `timeout=` on the step stops the wait; the pull request stays open.
+- If GitHub says the open pull request has conflicts, the folder's agent fetches and
+  merges its base branch into the pull request's branch, at most once per base commit.
+  A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
+  conflicts, the agent gives its model just those files to resolve, with two attempts
+  and the `verify=` checks of the step that made the branch's work. It won't commit
+  conflict markers or a resolution that fails those checks. It rechecks the pull request
+  before pushing so it doesn't update a branch for a conflict that's out of date.
+  The step's progress and a pull request comment say what happened; for a model resolution,
+  the comment names the files, the model and the checks that passed. If the resolution
+  fails or the agent serves no model provider, they say which conflicts need resolving by
+  hand and the step keeps waiting. The signed work is still the earlier commit: the comment
+  makes clear that the merge commit came after the sign-offs and a person still merges the pull
+  request. Use `update=off` on the `pr` step to leave its branch alone.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   finds the pull request it opened and follows that one.
-- It takes no options for a model, only `timeout=`, `issue=` and `reviewers=`. It needs
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=` and `update=off`. It needs
   edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
   request steps. An older agent never says that its folder does, so it is never sent one.
 
@@ -1444,7 +1465,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | Instead of a model, the folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=` and `reviewers=`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=` and `update=off`. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's own words when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
@@ -1529,7 +1550,11 @@ review @alice:app verify=test Check the change:
   `timeout=`, which counts all of the step's time, stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
-  stopped, and the output says "The model's run stopped before it finished: …" then
+  stopped. After a Copilot run, the next attempt also sees the worktree's changes since
+  the task's base (`git diff --stat`, up to 30 files), its `run_check` outcomes, and the
+  first lines of its last three messages (short and redacted). It is told to pick up that
+  work and inspect only what it needs to finish. The output says "The model's run stopped
+  before it finished: …" then
   "Attempt 2 of 3, after the model's run stopped". If it was the last attempt, the task fails
   with that error, and what the model changed is committed to the task's branch first; the
   error names the branch and commit. A task that stops before its work is committed in any

@@ -276,6 +276,9 @@ pub struct Step {
     /// who signed off before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers: Option<Vec<String>>,
+    /// Leave conflicts with the base branch for people to resolve (`update=off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_off: bool,
     /// How many times a sign-off's approver may ask for changes (`changes=N`, at most
     /// [`MAX_CHANGE_ROUNDS`]; 0: they only approve or reject): the work it is on is done
     /// again with their note, then they are asked again. None: [`DEFAULT_CHANGE_ROUNDS`].
@@ -1395,10 +1398,11 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,login] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [title]`: opens a pull request \
 with the work of the steps before it in that folder, by the peer that holds its clone (the \
 folder must take pull request steps). `reviewers=` (or `reviewer=`; at most 10, or `none`): \
-who is asked to review it (default: those who signed off before it). Of the other options \
+who is asked to review it (default: those who signed off before it). `update=off` leaves \
+conflicts with the base for people to resolve. Of the other options \
 it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
@@ -1603,6 +1607,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut model, mut effort) = (None, None);
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
+    let mut update_off = false;
     let mut changes: Option<u32> = None;
     let mut base: Option<String> = None;
     let mut once = std::collections::HashSet::new();
@@ -1630,6 +1635,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "effort"
                         | "changes"
                         | "base"
+                        | "update"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
@@ -1724,6 +1730,17 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "reviewers" | "reviewer" => {
                         add(reviewers.get_or_insert_with(Vec::new), value);
+                    }
+                    "update" => {
+                        if !pr {
+                            bail!(
+                                "update= is for pull request steps (name after steps pr @peer:folder)"
+                            );
+                        }
+                        if value != "off" {
+                            bail!("use update=off to turn off pull request updates, got {value:?}");
+                        }
+                        update_off = true;
                     }
                     "changes" => {
                         let n: u32 = value.parse().map_err(|_| {
@@ -1878,6 +1895,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         effort,
         pr,
         reviewers,
+        update_off,
         changes,
         base,
     };
@@ -3106,6 +3124,7 @@ fn pr_ask(
         title: crate::llm::title_of(words),
         signoffs,
         reviewers: Vec::new(),
+        update_off: step.update_off,
     })
 }
 
@@ -3431,6 +3450,8 @@ pub fn run_pull_request(
         title,
         signoffs,
         reviewers,
+        // A request from a finished run is not a PR step of its plan.
+        update_off: true,
     };
     Ok((work, ask))
 }
@@ -6755,6 +6776,27 @@ send after ok @workiq apply=work",
                 .to_string()
                 .contains("no step before it committed work to 'app' on bob"),
         );
+    }
+
+    #[test]
+    fn only_pull_request_steps_can_turn_off_automatic_updates() {
+        let plan =
+            |option| Plan::parse(&format!("a @bob:app Do it\np after a pr @bob:app {option}"));
+        assert!(!plan("").unwrap().steps[1].update_off);
+        assert!(plan("update=off").unwrap().steps[1].update_off);
+        assert!(plan("update=always").is_err());
+        assert!(plan("update=off update=off").is_err());
+        for text in [
+            "a @bob:app update=off Do it",
+            "a team @bob:app update=off Do it",
+            "a approve @bob update=off Sign off",
+            "a @workiq update=off Answer this",
+        ] {
+            assert!(
+                format!("{:#}", Plan::parse(text).unwrap_err())
+                    .contains("update= is for pull request steps")
+            );
+        }
     }
 
     #[test]

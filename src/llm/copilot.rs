@@ -23,11 +23,12 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::policy::{Workspace, home_secret_paths};
-use super::{Access, LlmTask, Ran, Usage};
+use super::{Access, ActivityReporter, LlmTask, Ran, Usage};
 use crate::mcp::McpServer;
 use crate::profile::{
     CopilotCredentials, DEFAULT_GITHUB_HOST, INHERITED_CREDENTIAL_VARS, github_login,
 };
+use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 /// The longest one Copilot model run may take, in awake time, not counting the time its
 /// model waits for its own checks ([`CheckCalls`]). A task with attempts left goes on in
@@ -282,6 +283,7 @@ impl CopilotBackend {
         workspace: &Path,
         mcp: &BTreeMap<String, McpServer>,
         allowed: &[String],
+        activity: Option<&ActivityReporter>,
     ) -> Result<Ran> {
         let access = match (&self.sandbox, access) {
             (SandboxSupport::Unsupported(reason), Access::Full) => {
@@ -299,6 +301,7 @@ impl CopilotBackend {
                 .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
         };
+        let activity_workspace = activity.map(|_| policy.workspace.clone());
         let mut tools = Vec::new();
         if !task.question_only {
             tools.extend(available_tools(access).into_iter().map(String::from));
@@ -368,9 +371,14 @@ impl CopilotBackend {
         let efforts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let checks = Arc::new(std::sync::Mutex::new(CheckCalls::default()));
         let mut events = session.subscribe();
+        if let Some(activity) = activity {
+            activity.record(None, |_| {});
+        }
         let _watcher = AbortTaskOnDrop(tokio::spawn({
             let (models, efforts, checks) = (models.clone(), efforts.clone(), checks.clone());
+            let activity = activity.cloned().zip(activity_workspace);
             async move {
+                let mut activity_events = ActivityEvents::default();
                 loop {
                     match events.recv().await {
                         Ok(event) => {
@@ -392,6 +400,14 @@ impl CopilotBackend {
                                 &event.data,
                                 Instant::now(),
                             );
+                            if let Some((activity, workspace)) = &activity {
+                                activity_events.note(
+                                    activity,
+                                    workspace,
+                                    &event.event_type,
+                                    &event.data,
+                                );
+                            }
                         }
                         Err(e) if matches!(e.kind(), RecvErrorKind::Lagged(_)) => {}
                         Err(_) => break,
@@ -541,6 +557,104 @@ fn add_usage_model(models: &mut Vec<String>, kind: &str, sub_agent: bool, data: 
     }
 }
 
+fn is_run_check(data: &Value) -> bool {
+    data["mcpServerName"] == session_server(crate::checks_mcp::SERVER)
+        && data["mcpToolName"] == crate::checks_mcp::TOOL
+}
+
+/// The same check may run more than once, and calls don't have to end in start order.
+#[derive(Default)]
+struct ActivityEvents {
+    checks: BTreeMap<String, usize>,
+}
+
+impl ActivityEvents {
+    fn note(
+        &mut self,
+        activity: &ActivityReporter,
+        workspace: &Workspace,
+        kind: &str,
+        data: &Value,
+    ) {
+        let message = if kind == "assistant.message" {
+            data["content"].as_str()
+        } else {
+            None
+        };
+        activity.record(message, |summary| match kind {
+            "tool.execution_start" => {
+                summary.tool_calls += 1;
+                if is_run_check(data) {
+                    if let (Some(id), Some(name)) = (
+                        data["toolCallId"].as_str(),
+                        data["arguments"]["name"].as_str(),
+                    ) {
+                        self.checks.insert(id.to_owned(), summary.checks.len());
+                        summary.checks.push(ActivityCheck {
+                            name: name.to_owned(),
+                            status: ActivityCheckStatus::Running,
+                        });
+                    }
+                } else if data["mcpServerName"].is_null()
+                    && data["toolName"]
+                        .as_str()
+                        .is_some_and(|tool| WRITE_TOOLS.contains(&tool))
+                {
+                    summary.edits += 1;
+                    if let Some(path) = data["arguments"]["path"].as_str()
+                        && let Ok(path) = workspace.relative(path)
+                    {
+                        let path = path
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/");
+                        let path = crate::redact::redact(&path).0;
+                        if !summary.files.contains(&path) {
+                            summary.files.push(path);
+                        }
+                    }
+                }
+            }
+            "tool.execution_complete" => {
+                if let Some(index) = data["toolCallId"]
+                    .as_str()
+                    .and_then(|id| self.checks.remove(id))
+                {
+                    let check = &mut summary.checks[index];
+                    check.status = check_status(&data["result"], &check.name);
+                }
+            }
+            _ => {}
+        });
+    }
+}
+
+fn check_status(result: &Value, name: &str) -> ActivityCheckStatus {
+    fn result_text(value: &Value) -> Option<&str> {
+        match value {
+            Value::String(text) => Some(text),
+            Value::Array(items) => items.iter().find_map(result_text),
+            Value::Object(fields) => ["content", "textResultForLlm", "text"]
+                .iter()
+                .find_map(|key| fields.get(*key).and_then(result_text)),
+            _ => None,
+        }
+    }
+    let text = result_text(result).unwrap_or_default().trim_start();
+    // The complete event's result can already have passed through the MCP spotlight hook.
+    let line = text
+        .lines()
+        .nth(usize::from(text.starts_with("<external_content ")));
+    let prefix = format!("check {name} ");
+    match line
+        .and_then(|line| line.strip_prefix(&prefix))
+        .and_then(|rest| rest.split_whitespace().next())
+    {
+        Some("passed") => ActivityCheckStatus::Passed,
+        Some("failed") => ActivityCheckStatus::Failed,
+        _ => ActivityCheckStatus::NoResult,
+    }
+}
+
 /// The model's `run_check` calls in progress (by `toolCallId`) and when each started, from
 /// the session's events: a run's hour doesn't count the time its model waits for its own
 /// checks (#385).
@@ -554,10 +668,8 @@ impl CheckCalls {
         let Some(id) = data["toolCallId"].as_str() else {
             return;
         };
-        let run_check = data["mcpServerName"] == session_server(crate::checks_mcp::SERVER)
-            && data["mcpToolName"] == crate::checks_mcp::TOOL;
         match kind {
-            "tool.execution_start" if run_check => {
+            "tool.execution_start" if is_run_check(data) => {
                 self.0.insert(id.to_owned(), now);
             }
             "tool.execution_complete" => {
@@ -1514,6 +1626,127 @@ mod tests {
                 .with_effort(Some("turbo".into()))
                 .effort,
             None
+        );
+    }
+
+    #[test]
+    fn activity_counts_tools_and_relative_edits_and_tracks_each_checks_result() {
+        const START: &str = "tool.execution_start";
+        const END: &str = "tool.execution_complete";
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let activity = ActivityReporter::default();
+        let mut events = ActivityEvents::default();
+        let mut note = |kind, data| events.note(&activity, &workspace, kind, &data);
+        let absolute = workspace.root().join("src").join("main.rs");
+        note(START, json!({"toolName": "view"}));
+        note(
+            START,
+            json!({"toolName": "edit", "arguments": {"path": "src/main.rs"}}),
+        );
+        note(
+            START,
+            json!({"toolName": "edit", "arguments": {"path": absolute}}),
+        );
+        note(
+            START,
+            json!({"toolName": "create", "arguments": {"path": "new.txt"}}),
+        );
+        let check = |id, name, server| {
+            json!({
+                "toolCallId": id, "mcpServerName": server, "mcpToolName": "run_check",
+                "arguments": {"name": name}
+            })
+        };
+        note(START, check("other", "doc", "mcp-docs"));
+        note(START, check("first", "fmt", "mcp-proofkin-checks"));
+        note(START, check("second", "clippy", "mcp-proofkin-checks"));
+        note(START, check("third", "claims", "mcp-proofkin-checks"));
+        assert_eq!(
+            activity.snapshot().checks[0].status,
+            ActivityCheckStatus::Running
+        );
+        note(
+            END,
+            json!({"toolCallId": "other", "result": {"content": "check doc passed"}}),
+        );
+        // The MCP tool can complete successfully even though the check failed.
+        note(
+            END,
+            json!({
+                "toolCallId": "second", "success": true,
+                "result": {"content": "check clippy failed (exit code 1, 0.1 s)"}
+            }),
+        );
+        note(
+            END,
+            json!({
+                "toolCallId": "first", "success": true,
+                "result": {"content": [{"type": "text", "text": crate::boundary::wrap(
+                    "check", "check fmt passed (exit code 0, 0.1 s)")}]}
+            }),
+        );
+        let summary = activity.snapshot();
+        assert_eq!(summary.tool_calls, 8);
+        assert_eq!(summary.edits, 3);
+        assert_eq!(summary.files, ["src/main.rs", "new.txt"]);
+        assert_eq!(
+            summary
+                .checks
+                .iter()
+                .map(|check| (check.name.as_str(), check.status))
+                .collect::<Vec<_>>(),
+            [
+                ("fmt", ActivityCheckStatus::Passed),
+                ("clippy", ActivityCheckStatus::Failed),
+                ("claims", ActivityCheckStatus::Running),
+            ]
+        );
+    }
+
+    #[test]
+    fn activity_keeps_three_first_lines_and_redacts_a_note_before_truncating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let activity = ActivityReporter::default();
+        let mut events = ActivityEvents::default();
+        let bearer = format!("Running checks\tBearer\t{}", "a".repeat(32));
+        for content in ["Old note", "Edited parser\nhide this", &bearer] {
+            events.note(
+                &activity,
+                &workspace,
+                "assistant.message",
+                &json!({"content": content}),
+            );
+        }
+        let prefix = "é".repeat(115);
+        let secret = format!("ghp_{}", "a".repeat(40));
+        let message = format!("{prefix} {secret} trailing text\nnot a note");
+        events.note(
+            &activity,
+            &workspace,
+            "assistant.message",
+            &json!({"content": message}),
+        );
+        events.note(
+            &activity,
+            &workspace,
+            "assistant.usage",
+            &json!({"content": "not a message"}),
+        );
+        let note = activity.snapshot().note.unwrap();
+        let expected: String = format!("{prefix} [REDACTED:github-token] trailing text")
+            .chars()
+            .take(140)
+            .collect();
+        assert_eq!(note, expected);
+        assert_eq!(
+            activity.handoff().1,
+            [
+                "Edited parser",
+                "Running checks Bearer [REDACTED:bearer-token]",
+                &note,
+            ]
         );
     }
 

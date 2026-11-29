@@ -229,9 +229,19 @@ impl RunRecord {
             steps: plan
                 .steps
                 .iter()
-                .map(|s| StepRecord {
-                    step: s.clone(),
-                    state: states.get(&s.id).cloned().unwrap_or(StepState::Waiting),
+                .map(|s| {
+                    let mut state = states.get(&s.id).cloned().unwrap_or(StepState::Waiting);
+                    if let StepState::Running {
+                        progress: Some(progress),
+                        ..
+                    } = &mut state
+                    {
+                        progress.activity = None;
+                    }
+                    StepRecord {
+                        step: s.clone(),
+                        state,
+                    }
                 })
                 .collect(),
         }
@@ -387,6 +397,7 @@ impl RunRecord {
             effort: task.effort.clone(),
             pr: false,
             reviewers: None,
+            update_off: false,
             changes: None,
             base: None,
         };

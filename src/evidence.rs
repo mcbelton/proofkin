@@ -621,12 +621,59 @@ pub fn retry_prompt(task: &str, checks: &[CheckResult]) -> String {
 
 /// The prompt for another attempt after the model's last run on the task stopped before it
 /// finished (`why`: it ran out of time, or its provider failed): go on from the work it left.
-pub fn resume_prompt(task: &str, why: &str) -> String {
-    let prompt = format!(
+pub fn resume_prompt(
+    task: &str,
+    why: &str,
+    changes: Option<&str>,
+    checks: &[crate::protocol::ActivityCheck],
+    notes: &[String],
+) -> String {
+    use std::fmt::Write as _;
+
+    use crate::protocol::ActivityCheckStatus;
+
+    let mut prompt = format!(
         "Your previous attempt at this task stopped before you finished:\n{}\nWhat it changed is \
          still in your folder: check it, finish the task, then stop.\n",
         crate::boundary::wrap("why the run stopped", why.trim())
     );
+    let mut summary = String::new();
+    if let Some(stat) = changes {
+        if stat.trim().is_empty() {
+            writeln!(summary, "No files changed in the worktree.").unwrap();
+        } else {
+            writeln!(summary, "Files changed in the worktree so far:").unwrap();
+            writeln!(summary, "{}", stat.trim_end()).unwrap();
+        }
+    }
+    if !checks.is_empty() {
+        writeln!(summary, "Checks the last attempt ran:").unwrap();
+        for check in checks {
+            let how = match check.status {
+                ActivityCheckStatus::Passed => "passed",
+                ActivityCheckStatus::Failed => "failed",
+                ActivityCheckStatus::Running => "was still running when the attempt stopped",
+                ActivityCheckStatus::NoResult => "did not report a result",
+            };
+            writeln!(summary, "- {}: {how}", check.name).unwrap();
+        }
+    }
+    if !notes.is_empty() {
+        writeln!(summary, "Last notes from the model:").unwrap();
+        for note in notes {
+            writeln!(summary, "- {note}").unwrap();
+        }
+    }
+    if !summary.is_empty() {
+        let summary = crate::redact::redact(&summary).0;
+        let detail = crate::boundary::wrap("previous attempt activity", &summary);
+        writeln!(prompt, "{detail}").unwrap();
+        writeln!(
+            prompt,
+            "Go on from what it left. Inspect only what you need to finish the task."
+        )
+        .unwrap();
+    }
     let task = task
         .strip_prefix(crate::boundary::DIRECTIVE)
         .unwrap_or(task);

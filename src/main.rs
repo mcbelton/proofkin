@@ -6408,7 +6408,17 @@ fn print_step(id: &str, state: &StepState) {
         StepState::Running {
             peer,
             progress: Some(progress),
-        } => println!("  step {id}: {peer}: {}", progress.text),
+        } => {
+            if let Some(activity) = &progress.activity {
+                println!(
+                    "  step {id}: {peer}: {} · {}",
+                    progress.text,
+                    activity.describe()
+                );
+            } else {
+                println!("  step {id}: {peer}: {}", progress.text);
+            }
+        }
         StepState::Running { peer, .. } => println!("  step {id}: running on {peer}"),
         StepState::Done {
             peer,

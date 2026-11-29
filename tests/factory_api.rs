@@ -250,10 +250,23 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         .add_agent("helper", "---\ndescription: Helps\n---\nHelp with reports.")
         .unwrap();
     let key = boss.identity().unwrap();
+    let alice_key = SecretKey::generate();
     let mut config = AgentConfig::new("boss", key.clone());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     config.shares = boss.shares().unwrap();
+    config.trust.allow(proofkin::TrustedPeer {
+        name: "alice".into(),
+        id: alice_key.public(),
+        addrs: Default::default(),
+        can_delegate: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
     let (agent, events) = Agent::bind(config).await.unwrap();
     let supervisor = Supervisor::new(
         boss.clone(),
@@ -843,7 +856,6 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     assert_eq!(empty, json!({ "entries": [] }));
     let alice_home = tempfile::tempdir().unwrap();
     let alice_store = FactoryStore::new(alice_home.path().join("factory"));
-    let alice_key = SecretKey::generate();
     let mut notes = FactoryStore::of(&boss).draft("ask").unwrap().unwrap();
     notes.blueprint["name"] = json!("notes");
     alice_store
@@ -905,19 +917,13 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     config.trust = alice_trust;
     config.publisher = Some(publisher.clone());
     let (alice, _alice_events) = Agent::bind(config).await.unwrap();
-    agent.allow(proofkin::TrustedPeer {
-        name: "alice".into(),
-        id: alice.id(),
-        addrs: alice.addr().addrs.into_iter().collect(),
-        can_delegate: false,
-        tasks_per_hour: 0,
-        access: Access::ReadOnly,
-        shares: Vec::new(),
-        m365: None,
-        github: None,
-        agents: Vec::new(),
-    });
     let listed = tokio::time::timeout(Duration::from_secs(20), async {
+        // Establish the connection explicitly instead of polling after allow's background
+        // dial, which doesn't report connection failures to the test.
+        alice
+            .connect(agent.addr())
+            .await
+            .expect("alice connects to boss");
         loop {
             let listed = ui.call("GET", catalog, catalog, Value::Null, 200).await;
             if !listed["entries"].as_array().unwrap().is_empty() {
