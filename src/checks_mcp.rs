@@ -9,12 +9,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines,
 };
+use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::check_slots::{CheckSlots, SLOTS_ENV};
+use crate::evidence::CheckProgress;
 use crate::mcp::McpServer;
 
 /// The server's name in the task's MCP servers.
@@ -25,17 +28,18 @@ pub const TOOL: &str = "run_check";
 pub const MAX_RUNS: u32 = 10;
 /// The longest one run may take, the same limit as the runtime's.
 pub const RUN_TIMEOUT: Duration = crate::evidence::CHECK_TIMEOUT;
-/// Extra time for the client to wait for the check to start and the server to reply.
-const CALL_MARGIN: Duration = Duration::from_secs(60);
-/// The longest the model's MCP client waits for one call (the server's `timeout_secs`): a
-/// run and the margin.
-pub const CALL_TIMEOUT: Duration = RUN_TIMEOUT.saturating_add(CALL_MARGIN);
+/// Transport backstop, not the check deadline. The provider takes a fixed wall-clock
+/// timeout, so leave the 30-minute limit to the server once it actually starts the check.
+/// Stay within the largest millisecond delay supported by the SDKs' JavaScript timers.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(i32::MAX as u64 / 1000);
+/// Keep clients that request progress informed even when a check is only queued.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 /// The MCP versions it speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The MCP server a worker gives a task's model: `program` (this program) serving
 /// `checks` (name, command) in the task's workspace `dir`.
-pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> McpServer {
+pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> Result<McpServer> {
     let mut args = vec![
         "task-checks".to_owned(),
         "--dir".to_owned(),
@@ -45,10 +49,25 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> McpSer
         args.push("--check".to_owned());
         args.push(format!("{name}={command}"));
     }
-    let mut server = McpServer::local(program.display().to_string(), args);
-    server.tools = vec![TOOL.to_owned()];
-    server.timeout_secs = Some(CALL_TIMEOUT.as_secs());
-    server
+    // The provider may start the server in a different directory or with a different
+    // environment. Give it the same queue and limit as the worker's own checks.
+    let slots = CheckSlots::for_user()?;
+    Ok(McpServer {
+        env: BTreeMap::from([
+            (
+                "PROOFKIN_HOME".to_owned(),
+                slots
+                    .home
+                    .to_str()
+                    .context("Proofkin home is not valid UTF-8")?
+                    .to_owned(),
+            ),
+            (SLOTS_ENV.to_owned(), slots.limit.to_string()),
+        ]),
+        tools: vec![TOOL.to_owned()],
+        timeout_secs: Some(CALL_TIMEOUT.as_secs()),
+        ..McpServer::local(program.display().to_string(), args)
+    })
 }
 
 /// The server: the checks (name → command), where they run, and how many runs were made.
@@ -56,6 +75,7 @@ pub struct Checks {
     dir: PathBuf,
     checks: BTreeMap<String, String>,
     runs: u32,
+    slots: Result<CheckSlots>,
 }
 
 impl Checks {
@@ -64,6 +84,7 @@ impl Checks {
             dir,
             checks,
             runs: 0,
+            slots: CheckSlots::for_user(),
         }
     }
 
@@ -144,16 +165,33 @@ impl Checks {
                 true,
             );
         }
-        self.runs += 1;
-        let r = crate::evidence::run_check(name, command, &self.dir, RUN_TIMEOUT).await;
+        let (r, waited) = crate::evidence::run_check_in(
+            self.slots.as_ref(),
+            name,
+            command,
+            &self.dir,
+            RUN_TIMEOUT,
+            |state| {
+                if matches!(state, CheckProgress::Starting) {
+                    self.runs += 1;
+                }
+            },
+        )
+        .await;
         let how = match r.exit_code {
             Some(code) => format!("exit code {code}"),
             None => "it timed out or couldn't start".to_owned(),
         };
         let output = crate::redact::redact(&r.output).0;
+        let waited = waited.map_or_else(String::new, |d| {
+            format!(
+                "; waited {:.1} s for a check slot on this machine",
+                d.as_secs_f64()
+            )
+        });
         said(
             format!(
-                "check {name} {} ({how}, {:.1} s); {} of {MAX_RUNS} runs left\n\n{}",
+                "check {name} {} ({how}, {:.1} s){waited}; {} of {MAX_RUNS} runs left\n\n{}",
                 if r.passed { "passed" } else { "failed" },
                 r.millis as f64 / 1000.0,
                 MAX_RUNS - self.runs,
@@ -197,6 +235,14 @@ pub async fn serve_on(
         };
         let reply = match message {
             Ok(message) => {
+                let token = &message["params"]["_meta"]["progressToken"];
+                let report = message["method"] == "tools/call"
+                    && message["params"]["name"] == TOOL
+                    && (token.is_string() || token.is_number());
+                let mut tick =
+                    tokio::time::interval_at(Instant::now() + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
+                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut progress = 0u64;
                 let handling = server.handle(&message);
                 tokio::pin!(handling);
                 loop {
@@ -217,6 +263,25 @@ pub async fn serve_on(
                             } else {
                                 waiting.push_back(next);
                             }
+                        }
+                        _ = tick.tick(), if report => {
+                            // Clients that renew their deadline on progress can keep waiting
+                            // for a slot. The command's own timer still starts at admission.
+                            progress += 1;
+                            let note = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": { "progressToken": token, "progress": progress },
+                            });
+                            let mut line = serde_json::to_vec(&note)?;
+                            line.push(0x0a);
+                            // A client that stops reading must not keep the check's slot.
+                            tokio::time::timeout(PROGRESS_INTERVAL, async {
+                                writer.write_all(&line).await?;
+                                writer.flush().await
+                            })
+                            .await
+                            .context("MCP client did not read check progress")??;
                         }
                     }
                 }
@@ -439,13 +504,76 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_model_check_sends_progress_past_the_run_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = CheckSlots {
+            home: dir.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+        };
+        let slot = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let mut server = checks(dir.path());
+        server.slots = Ok(slots);
+        let (mut input, reader) = tokio::io::duplex(4096);
+        let (writer, output) = tokio::io::duplex(4096);
+        let client = async move {
+            let mut request = check_request(1, "test");
+            request["params"]["_meta"] = json!({ "progressToken": "waiting" });
+            send(&mut input, request).await;
+            let mut replies = BufReader::new(output).lines();
+            let mut reply = async || -> Value {
+                let line = replies
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("a JSON-RPC message");
+                serde_json::from_str(&line).unwrap()
+            };
+            for progress in 1..=2 {
+                let note = reply().await;
+                assert_eq!(note["method"], "notifications/progress", "{note}");
+                assert_eq!(
+                    note["params"],
+                    json!({ "progressToken": "waiting", "progress": progress })
+                );
+                if progress == 1 {
+                    // This queue wait already exceeds the old client deadline as well.
+                    tokio::time::advance(RUN_TIMEOUT * 2).await;
+                }
+            }
+            drop(slot);
+            tokio::time::resume();
+            loop {
+                let result = reply().await;
+                if result["method"] != "notifications/progress" {
+                    assert_eq!(result["id"], 1, "{result}");
+                    assert_eq!(result["result"]["isError"], false, "{result}");
+                    assert!(
+                        result["result"]["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("; waited ")
+                    );
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(RUN_TIMEOUT * 2 + SLOW_TEST_LIMIT, async {
+            tokio::join!(serve_on(reader, writer, server), client)
+        })
+        .await
+        .expect("the waiting call starts once the slot is free");
+        result.unwrap();
+    }
+
     #[test]
     fn a_worker_starts_it_with_the_steps_checks_in_the_tasks_workspace() {
         let server = server(
             Path::new("/opt/proofkin"),
             Path::new("/work/tree"),
             &[("test".into(), "cargo test".into())],
-        );
+        )
+        .unwrap();
         assert_eq!(server.command.as_deref(), Some("/opt/proofkin"));
         assert_eq!(
             server.args,
@@ -458,9 +586,11 @@ mod tests {
             ]
         );
         assert_eq!(server.tools, [TOOL]);
-        assert_eq!(
-            server.timeout_secs,
-            Some((RUN_TIMEOUT + CALL_MARGIN).as_secs())
-        );
+        assert_eq!(server.timeout_secs, Some(CALL_TIMEOUT.as_secs()));
+        let config = server.to_json();
+        let home = config["env"]["PROOFKIN_HOME"].as_str().unwrap();
+        let slots = CheckSlots::for_user().unwrap();
+        assert_eq!(Path::new(home), slots.home.as_path());
+        assert_eq!(config["env"][SLOTS_ENV], slots.limit.to_string());
     }
 }

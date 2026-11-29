@@ -1979,7 +1979,7 @@
     {
       "id": "EDD-11",
       "area": "evidence",
-      "claim": "A task that asks for its folder's checks gives its model (Copilot or Claude; not Codex, which takes no MCP servers) a run_check tool: the worker starts proofkin task-checks as the task's MCP server proofkin-checks, which runs one of the step's checks in the task's workspace, outside the model's sandbox as the runtime does, and answers whether it passed, with its exit code, time and the end of its output (secrets redacted), at most 10 runs a task, each up to 30 minutes as in the runtime. The model's MCP client is told to wait that long plus one minute. The time the model waits for its run_check calls doesn't count toward a Copilot run's hour (EDD-12, NET-8; issue #385): the session's events say when a run_check call starts and, by its toolCallId, when it ends, and a call pauses the hour only until it is as old as the longest its client waits for one, so an end the watcher missed can't pause it for longer; other tools' calls (another MCP server's, or the shell) don't pause it. A cancelled call gets no answer: its check stops if it has started and still counts as a run; a cancelled waiting call never runs or counts. Closing the server's input stops the running check and ends the server. A check the step doesn't name is refused, and so is an 11th run. The runtime still runs the checks after the model, and only those runs are evidence.",
+      "claim": "A task that asks for its folder's checks gives its model (Copilot or Claude; not Codex, which takes no MCP servers) a run_check tool: the worker starts proofkin task-checks as the task's MCP server proofkin-checks, which runs one of the step's checks in the task's workspace, outside the model's sandbox as the runtime does, and answers whether it passed, with its exit code, time and the end of its output (secrets redacted), at most 10 runs a task, each up to 30 minutes once it starts (EDD-15), as in the runtime. The MCP client has a separate transport deadline, not the check's run limit. The time the model waits for its run_check calls doesn't count toward a Copilot run's hour (EDD-12, NET-8; issue #385): the session's events say when a run_check call starts and, by its toolCallId, when it ends, and a call pauses the hour only until it is as old as the longest its client waits for one, so an end the watcher missed can't pause it for longer; other tools' calls (another MCP server's, or the shell) don't pause it. A cancelled call gets no answer: its check stops if it has started and still counts as a run; a cancelled waiting call never runs or counts. Closing the server's input stops the running check and ends the server. A check the step doesn't name is refused, and so is an 11th run. The runtime still runs the checks after the model, and only those runs are evidence.",
       "tests": [
         "agents::a_tasks_model_runs_its_checks_while_it_works",
         "lib::checks_mcp::the_model_runs_the_steps_checks_while_it_works_a_few_times",
@@ -2022,6 +2022,22 @@
         "agents::a_task_whose_earlier_work_conflicts_is_told_and_its_result_says_it_was_merged",
         "agents::an_attempt_that_leaves_conflict_markers_fails_and_the_next_is_told_why",
         "agents::a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_the_conflict"
+      ]
+    },
+    {
+      "id": "EDD-15",
+      "area": "evidence",
+      "claim": "Workers and proofkin task-checks processes using the same Proofkin home take a machine-wide slot for each share check command (issue #448). PROOFKIN_CHECK_SLOTS sets the count, otherwise it is a quarter of the logical processors, rounded down with at least one. Checks waiting for slots get them in ticket order. The lock at check-slots/slot-N.lock is released on completion, timeout, cancellation or process death. A slot wait does not use up the check's runtime: a step reports 'waiting for a check slot on this machine' with the count running, and the model's run_check tool reports the wait separately from the command time. The tool sends progress while queued to clients that request it so they can keep waiting beyond the run limit. Cancelling while queued doesn't count as a run or hold up the next check. Built-in checks do not take a slot.",
+      "tests": [
+        "lib::check_slots::one_slot_admits_waiting_checks_in_ticket_order",
+        "lib::check_slots::a_cancelled_waiter_cannot_hold_up_the_queue",
+        "lib::check_slots::waiting_longer_than_a_checks_timeout_leaves_its_full_run_time",
+        "lib::check_slots::a_check_releases_its_slot_on_timeout_and_cancellation",
+        "check_slots::one_slot_serializes_task_checks_processes_and_the_tool_reports_its_wait",
+        "check_slots::a_slot_is_available_after_its_holding_process_dies",
+        "check_slots::a_model_can_cancel_its_slot_wait_without_spending_a_run",
+        "lib::checks_mcp::a_queued_model_check_sends_progress_past_the_run_time_limit",
+        "agents::a_worker_reports_check_slot_waits_and_built_in_checks_dont_wait"
       ]
     },
     {
