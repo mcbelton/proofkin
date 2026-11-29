@@ -2386,15 +2386,9 @@ fn show_tracked(
     known: usize,
 ) {
     if known == 0
-        && let Some(issue) = &tracked.issue
+        && let Some(line) = tracked.issue_line()
     {
-        shared.system(
-            "info",
-            format!(
-                "Tracking the run on GitHub: issue #{} ({}), a sub-issue per step",
-                issue.number, issue.url
-            ),
-        );
+        shared.system("info", format!("Tracking the run on GitHub: {line}"));
     }
     for (step, id) in step_ids {
         shared.update_task(*id, |t| {

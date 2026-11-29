@@ -30,7 +30,15 @@
 //!   Task. The run's issue holds the plan's description (`about:`) in its About section,
 //!   and its title is the description's first line unless `track:` names one. Issues a
 //!   person named keep their labels and type; one named with `track: #N` gets the
-//!   description as a comment when the run starts.
+//!   description as a comment when the run starts;
+//! - an issue has at most [`MAX_SUB_ISSUES`] sub-issues. When GitHub refuses a step's
+//!   issue because the run's issue has that many, the run goes on in the issue that
+//!   continues it: the one a comment on it names (`<!-- proofkin:continued-in #M -->`,
+//!   by the account or someone who can push to the repository), and so on, else a new
+//!   one titled like it with "(continued)", with its labels, issue type and status on
+//!   the board, which such a comment then names. A later run on the full issue follows
+//!   those comments before it makes any issue. An issue GitHub refused is none: the
+//!   run's problems say why the step has no issue.
 //!
 //! Everything goes through GitHub's GraphQL API with the GitHub CLI (`gh api graphql`,
 //! the request on stdin and the profile's token in `GH_TOKEN`). Issues need the
@@ -77,6 +85,30 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(180);
 /// The most problems a run keeps.
 const MAX_PROBLEMS: usize = 50;
+/// The most sub-issues GitHub lets an issue have.
+const MAX_SUB_ISSUES: u64 = 100;
+/// The most issues a run follows from the one it is tracked on to the one that continues
+/// it, and so on (see [`Tracker::continuation`]).
+const MAX_CONTINUATIONS: usize = 20;
+/// The most pages of an issue's comments read for the one naming its continuation.
+const MAX_COMMENT_PAGES: usize = 10;
+/// The most times issues GitHub refused under a full issue are made again under the one
+/// that continues it.
+const PLACING_ROUNDS: usize = 3;
+/// The start of the marker in a comment on a full issue that names the issue continuing
+/// it (`<!-- proofkin:continued-in #M -->`), and of the one in that issue's body.
+const CONTINUED_IN: &str = "<!-- proofkin:continued-in #";
+const CONTINUES: &str = "<!-- proofkin:continues #";
+
+/// Looking for a full issue's continuation and making one, one run at a time, so runs at
+/// the same time don't make one each.
+static CONTINUING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The issue a comment's [`CONTINUED_IN`] marker names, if it has one.
+fn continued_in(body: &str) -> Option<u64> {
+    let (_, rest) = body.split_once(CONTINUED_IN)?;
+    rest.split_once("-->")?.0.trim().parse().ok()
+}
 
 /// The default tracker or its override for `kind: task` plans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -553,13 +585,13 @@ struct Op {
 }
 
 /// An issue to make: its title and text, the id of the issue it is a sub-issue of, and
-/// the ids of its label and issue type.
+/// the ids of its labels and issue type.
 #[derive(Debug, Clone, Default)]
 struct NewIssue {
     title: String,
     body: String,
     parent: Option<String>,
-    label: Option<String>,
+    labels: Vec<String>,
     issue_type: Option<String>,
 }
 
@@ -570,6 +602,46 @@ fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
         input,
         select: "clientMutationId",
     }
+}
+
+/// What GitHub answered to one mutation of a batch: its data (null if it failed) and the
+/// error that names it, if it failed.
+struct Answer {
+    data: Value,
+    error: String,
+}
+
+/// GitHub refused to make an issue, in its words: it answered no issue.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GitHub refused it: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Why `e` failed, in GitHub's words when it refused an issue.
+fn refusal(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Refused>() {
+        Some(Refused(why)) => why.clone(),
+        None => format!("{e:#}"),
+    }
+}
+
+/// Whether GitHub said no because the parent issue has its [`MAX_SUB_ISSUES`] ("Parent
+/// cannot have more than 100 sub-issues").
+fn parent_is_full(why: &str) -> bool {
+    let why = why.to_lowercase().replace("sub issue", "sub-issue");
+    why.contains("sub-issue") && why.contains(&MAX_SUB_ISSUES.to_string())
+}
+
+/// Whether GitHub refused the issue `e` failed to make because its parent is full.
+fn refused_as_full(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>()
+        .is_some_and(|Refused(why)| parent_is_full(why))
 }
 
 /// A tracker connected to GitHub with an account.
@@ -624,6 +696,10 @@ const AGENT_FIELD_MUTATION: &str = "mutation AgentField($input: CreateProjectV2F
 const LABELS_QUERY: &str = "query Labels($owner: String!, $name: String!, $label: String!) { repository(owner: $owner, name: $name) { labels(first: 100, query: $label) { nodes { id name } } } }";
 
 const ISSUE_TYPES_QUERY: &str = "query IssueTypes($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { issueTypes(first: 25) { nodes { id name } } } }";
+
+const CONTINUATION_QUERY: &str = "query Continuation($owner: String!, $name: String!, $number: Int!, $before: String) { repository(owner: $owner, name: $name) { issue(number: $number) { comments(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { body viewerDidAuthor authorAssociation } } } } }";
+
+const ISSUE_MARKS_QUERY: &str = "query IssueMarks($id: ID!) { node(id: $id) { ... on Issue { labels(first: 100) { nodes { id } } issueType { id } } } }";
 
 /// The label of a plan of `kind`'s issues: its name, and the colour and description it
 /// is made with where the repository has none.
@@ -985,6 +1061,28 @@ impl Tracker {
 
     /// Runs `ops` (in order, `size` to a request); each one's result by position.
     async fn run_ops_in(&self, name: &str, ops: Vec<Op>, size: usize) -> Vec<Result<Value>> {
+        let answers = self.answer_ops_in(name, ops, size).await;
+        answers
+            .into_iter()
+            .map(|answer| {
+                let answer = answer?;
+                if answer.data.is_null() {
+                    bail!("{}", answer.error);
+                }
+                Ok(answer.data)
+            })
+            .collect()
+    }
+
+    /// Runs `ops` (in order, `BATCH` to a request); what GitHub answered to each, by
+    /// position, or why their request failed.
+    async fn answer_ops(&self, name: &str, ops: Vec<Op>) -> Vec<Result<Answer>> {
+        self.answer_ops_in(name, ops, BATCH).await
+    }
+
+    /// Runs `ops` (in order, `size` to a request); what GitHub answered to each, by
+    /// position, or why their request failed.
+    async fn answer_ops_in(&self, name: &str, ops: Vec<Op>, size: usize) -> Vec<Result<Answer>> {
         let mut results = Vec::with_capacity(ops.len());
         for chunk in ops.chunks(size.max(1)) {
             let mut vars = serde_json::Map::new();
@@ -1006,10 +1104,10 @@ impl Tracker {
                 Ok(reply) => {
                     for i in 0..chunk.len() {
                         let alias = format!("m{i}");
-                        results.push(match reply.data.get(&alias) {
-                            Some(v) if !v.is_null() => Ok(v.clone()),
-                            _ => Err(anyhow!("{}", reply.error_for(&alias))),
-                        });
+                        results.push(Ok(Answer {
+                            data: reply.data.get(&alias).cloned().unwrap_or(Value::Null),
+                            error: reply.error_for(&alias),
+                        }));
                     }
                 }
                 Err(e) => {
@@ -1022,7 +1120,9 @@ impl Tracker {
     }
 
     /// Creates `new` issues, assigned to the account, with their labels and issue types.
-    /// If GitHub refuses those, the issues are made without them, and `.1` says why.
+    /// If GitHub refuses those, the issues are made without them, and `.1` says why. An
+    /// issue GitHub refuses (it answers none) fails with [`Refused`], saying why; one it
+    /// refuses because its parent is full isn't tried again (see [`Tracker::place`]).
     async fn create(&self, new: &[NewIssue]) -> (Vec<Result<Issue>>, Option<String>) {
         let ops = |assign: bool, marked: bool| {
             new.iter()
@@ -1036,8 +1136,8 @@ impl Tracker {
                     if let Some(parent) = &issue.parent {
                         input["parentIssueId"] = json!(parent);
                     }
-                    if marked && let Some(label) = &issue.label {
-                        input["labelIds"] = json!([label]);
+                    if marked && !issue.labels.is_empty() {
+                        input["labelIds"] = json!(issue.labels);
                     }
                     if marked && let Some(issue_type) = &issue.issue_type {
                         input["issueTypeId"] = json!(issue_type);
@@ -1051,9 +1151,37 @@ impl Tracker {
                 })
                 .collect::<Vec<_>>()
         };
+        let made = |answer: Result<Answer>, new: &NewIssue| -> Result<Issue> {
+            let answer = answer?;
+            let text = |key: &str| {
+                answer
+                    .data
+                    .pointer(&format!("/issue/{key}"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let id = text("id");
+            if id.is_empty() {
+                return Err(Refused(answer.error).into());
+            }
+            Ok(Issue {
+                id,
+                number: answer
+                    .data
+                    .pointer("/issue/number")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                title: new.title.clone(),
+                url: text("url"),
+                open: true,
+                body: new.body.clone(),
+                ..Issue::default()
+            })
+        };
         // Someone who can't be assigned in the repository still gets the issues, and so
         // do issues GitHub won't label or type.
-        let has_marks = |i: &NewIssue| i.label.is_some() || i.issue_type.is_some();
+        let has_marks = |i: &NewIssue| !i.labels.is_empty() || i.issue_type.is_some();
         let mut tries = Vec::new();
         if new.iter().any(has_marks) {
             tries.extend([(true, true), (false, true)]);
@@ -1061,46 +1189,311 @@ impl Tracker {
         tries.extend([(true, false), (false, false)]);
         let (mut results, mut refused) = (Vec::new(), None);
         for (assign, marked) in tries {
-            results = self.run_ops("CreateIssues", ops(assign, marked)).await;
-            if results.is_empty() || results.iter().any(Result::is_ok) {
+            let answers = self.answer_ops("CreateIssues", ops(assign, marked)).await;
+            results = answers
+                .into_iter()
+                .zip(new)
+                .map(|(answer, new)| made(answer, new))
+                .collect::<Vec<_>>();
+            // Without them, a full parent refuses its sub-issues all the same.
+            let settled = |r: &Result<Issue>| match r {
+                Ok(_) => true,
+                Err(e) => refused_as_full(e),
+            };
+            if results.is_empty() || results.iter().any(settled) {
                 break;
             }
             if marked
                 && !assign
                 && let Some(Err(e)) = results.first()
             {
-                refused = Some(format!("{e:#}"));
+                refused = Some(refusal(e));
             }
         }
         if !results.iter().any(Result::is_ok) {
             refused = None;
         }
-        let made = results
-            .into_iter()
-            .zip(new)
-            .map(|(r, new)| {
-                let v = r?;
-                let issue = v.get("issue").context("GitHub didn't return the issue")?;
-                Ok(Issue {
-                    id: issue
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    number: issue.get("number").and_then(Value::as_u64).unwrap_or(0),
-                    title: new.title.clone(),
-                    url: issue
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    open: true,
-                    body: new.body.clone(),
-                    ..Issue::default()
+        (results, refused)
+    }
+
+    /// Makes `new` issues and links the existing issues `link` (by node id) as sub-issues
+    /// of the last issue of `chain`. Those GitHub refuses because that issue has its
+    /// [`MAX_SUB_ISSUES`] go under the issue that continues it instead, which `chain` gets
+    /// (see [`Tracker::continue_chain`]). The issues made, by position, and why GitHub
+    /// refused their labels and types; `problems` say what couldn't be linked.
+    async fn place(
+        &self,
+        chain: &mut Vec<Issue>,
+        new: &[NewIssue],
+        link: &[String],
+        problems: &mut Vec<String>,
+    ) -> (Vec<Result<Issue>>, Option<String>) {
+        let mut made: Vec<Result<Issue>> =
+            new.iter().map(|_| Err(anyhow!("it wasn't made"))).collect();
+        let mut unlinked: BTreeMap<usize, String> = BTreeMap::new();
+        let mut making: Vec<usize> = (0..new.len()).collect();
+        let mut linking: Vec<usize> = (0..link.len()).collect();
+        let mut refused = None;
+        for round in 1..=PLACING_ROUNDS {
+            let Some(parent) = chain.last().map(|i| i.id.clone()) else {
+                break;
+            };
+            let batch: Vec<NewIssue> = making
+                .iter()
+                .map(|i| NewIssue {
+                    parent: Some(parent.clone()),
+                    ..new[*i].clone()
                 })
-            })
-            .collect();
+                .collect();
+            let (results, why) = self.create(&batch).await;
+            refused = refused.or(why);
+            let mut full = Vec::new();
+            for (i, result) in making.iter().zip(results) {
+                if result.as_ref().is_err_and(refused_as_full) {
+                    full.push(*i);
+                }
+                made[*i] = result;
+            }
+            let ops: Vec<Op> = linking
+                .iter()
+                .map(|i| Op {
+                    field: "addSubIssue",
+                    input_type: "AddSubIssueInput",
+                    input: json!({ "issueId": parent, "subIssueId": link[*i] }),
+                    select: "subIssue { id }",
+                })
+                .collect();
+            let mut full_links = Vec::new();
+            for (i, answer) in linking.iter().zip(self.answer_ops("SubIssues", ops).await) {
+                let why = match answer {
+                    Ok(a) if a.data.pointer("/subIssue/id").is_some() => {
+                        unlinked.remove(i);
+                        continue;
+                    }
+                    Ok(a) => a.error,
+                    Err(e) => format!("{e:#}"),
+                };
+                if parent_is_full(&why) {
+                    full_links.push(*i);
+                }
+                unlinked.insert(*i, why);
+            }
+            (making, linking) = (full, full_links);
+            if (making.is_empty() && linking.is_empty())
+                || round == PLACING_ROUNDS
+                || !self.continue_chain(chain, problems).await
+            {
+                break;
+            }
+        }
+        for why in unlinked.into_values() {
+            if !why.to_lowercase().contains("already") {
+                problems.push(format!("linking the issues: {why}"));
+            }
+        }
         (made, refused)
+    }
+
+    /// Follows `chain` from its last issue to the one that continues it (see
+    /// [`Tracker::continuation`]) while the last has its [`MAX_SUB_ISSUES`]; `problems`
+    /// say what couldn't be looked up.
+    async fn follow_continuations(&self, chain: &mut Vec<Issue>, problems: &mut Vec<String>) {
+        while chain.len() < MAX_CONTINUATIONS
+            && let Some(last) = chain.last()
+            && last.summary.1 >= MAX_SUB_ISSUES
+        {
+            let n = last.number;
+            match self.continuation(n).await {
+                Ok(Some(next)) if chain.iter().all(|i| i.number != next.number) => {
+                    chain.push(next);
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    problems.push(format!("looking for the issue that continues #{n}: {e:#}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Continues the last issue of `chain`, which GitHub said has its [`MAX_SUB_ISSUES`]:
+    /// with the issue that continues it (see [`Tracker::continuation`]), and the ones that
+    /// continue that in turn while they are full too, else with a new one (see
+    /// [`Tracker::make_continuation`]). Whether `chain` ends with an issue that has room
+    /// now; `problems` say why not. One run at a time, so runs don't make one each.
+    async fn continue_chain(&self, chain: &mut Vec<Issue>, problems: &mut Vec<String>) -> bool {
+        let _one_at_a_time = CONTINUING.lock().await;
+        while chain.len() < MAX_CONTINUATIONS {
+            let Some(full) = chain.last().cloned() else {
+                return false;
+            };
+            let next = match self.continuation(full.number).await {
+                Ok(Some(next)) if chain.iter().all(|i| i.number != next.number) => next,
+                Ok(_) => match self.make_continuation(&full, problems).await {
+                    Ok(next) => next,
+                    Err(e) => {
+                        problems.push(format!(
+                            "continuing #{}, which has GitHub's maximum of {MAX_SUB_ISSUES} \
+                             sub-issues: {e:#}",
+                            full.number
+                        ));
+                        return false;
+                    }
+                },
+                Err(e) => {
+                    problems.push(format!(
+                        "looking for the issue that continues #{}: {e:#}",
+                        full.number
+                    ));
+                    return false;
+                }
+            };
+            let room = next.summary.1 < MAX_SUB_ISSUES;
+            chain.push(next);
+            if room {
+                return true;
+            }
+        }
+        let first = chain.first().map(|i| i.number).unwrap_or_default();
+        problems.push(format!(
+            "#{first} is continued in {MAX_CONTINUATIONS} issues, each with GitHub's maximum \
+             of {MAX_SUB_ISSUES} sub-issues"
+        ));
+        false
+    }
+
+    /// The issue that continues issue `n` of the tracker repository: the one the newest
+    /// comment on `n` with the [`CONTINUED_IN`] marker names, if the account or someone
+    /// who can push to the repository wrote it (so no one else can move a run's issues);
+    /// none if there is none, or that issue is gone.
+    async fn continuation(&self, n: u64) -> Result<Option<Issue>> {
+        let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
+        let mut before = Value::Null;
+        for _ in 0..MAX_COMMENT_PAGES {
+            let vars = json!({ "owner": owner, "name": name, "number": n, "before": before });
+            let data = self.api.graphql(CONTINUATION_QUERY, vars).await?.ok()?;
+            let comments = data
+                .pointer("/repository/issue/comments")
+                .with_context(|| format!("GitHub didn't return the comments on #{n}"))?;
+            let nodes = comments.get("nodes").and_then(Value::as_array);
+            // The newest first.
+            let named = nodes.into_iter().flatten().rev().find_map(|c| {
+                let by = c.get("authorAssociation").and_then(Value::as_str);
+                let trusted = c.get("viewerDidAuthor").and_then(Value::as_bool) == Some(true)
+                    || matches!(by, Some("OWNER" | "MEMBER" | "COLLABORATOR"));
+                let body = c.get("body").and_then(Value::as_str);
+                body.filter(|_| trusted).and_then(continued_in)
+            });
+            if let Some(m) = named {
+                let (mut found, _) = self.find_issues(&[m]).await?;
+                return Ok(found.remove(&m));
+            }
+            let page = |key: &str| comments.pointer(&format!("/pageInfo/{key}")).cloned();
+            before = page("startCursor").unwrap_or(Value::Null);
+            if page("hasPreviousPage") != Some(Value::Bool(true)) || before.is_null() {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Makes the issue that continues `full`, which has its [`MAX_SUB_ISSUES`]: titled like
+    /// it with "(continued)", saying it continues it (with the [`CONTINUES`] marker), with
+    /// its labels and issue type, and on the board in its status. A comment on `full` then
+    /// names it (with the [`CONTINUED_IN`] marker), for later runs. `problems` say what
+    /// it couldn't be given.
+    async fn make_continuation(&self, full: &Issue, problems: &mut Vec<String>) -> Result<Issue> {
+        let n = full.number;
+        let (labels, issue_type) = self.issue_marks(&full.id).await.unwrap_or_else(|e| {
+            problems.push(format!("reading the labels and type of #{n}: {e:#}"));
+            (Vec::new(), None)
+        });
+        let title = full.title.trim();
+        let title = title.strip_suffix(" (continued)").unwrap_or(title);
+        let continued = NewIssue {
+            title: format!("{} (continued)", clip(title, 200)),
+            body: format!(
+                "Continues #{n}, which has GitHub's maximum of {MAX_SUB_ISSUES} \
+                 sub-issues.\n\n{CONTINUES}{n} -->"
+            ),
+            labels,
+            issue_type,
+            ..NewIssue::default()
+        };
+        let (made, refused) = self.create(std::slice::from_ref(&continued)).await;
+        let mut issue = made.into_iter().next().context("GitHub made no issue")??;
+        let m = issue.number;
+        if let Some(why) = refused {
+            problems.push(format!(
+                "#{m} has none of the labels and type of #{n}: GitHub refused them: {why}"
+            ));
+        }
+        let said = format!(
+            "Continued in #{m}: this issue has GitHub's maximum of {MAX_SUB_ISSUES} \
+             sub-issues.\n\n{CONTINUED_IN}{m} -->"
+        );
+        let comment = op(
+            "addComment",
+            "AddCommentInput",
+            json!({ "subjectId": full.id, "body": said }),
+        );
+        if let Some(Err(e)) = self.run_ops("Continued", vec![comment]).await.pop() {
+            problems.push(format!("saying on #{n} that #{m} continues it: {e:#}"));
+        }
+        if self.board.is_some() {
+            match self.board_add(std::slice::from_ref(&issue.id)).await.pop() {
+                Some(Ok(item)) => {
+                    let status = full.status.as_deref();
+                    if let Some(set) = status.and_then(|s| self.status_named_op(&item, s)) {
+                        match self.run_ops("ContinuedStatus", vec![set]).await.pop() {
+                            Some(Err(e)) => {
+                                problems.push(format!("setting the status of #{m}: {e:#}"));
+                            }
+                            _ => issue.status.clone_from(&full.status),
+                        }
+                    }
+                    issue.item = Some(item);
+                }
+                Some(Err(e)) => problems.push(format!("putting #{m} on the board: {e:#}")),
+                None => {}
+            }
+        }
+        Ok(issue)
+    }
+
+    /// The ids of issue `id`'s labels and of its issue type (none where GitHub has no
+    /// issue types).
+    async fn issue_marks(&self, id: &str) -> Result<(Vec<String>, Option<String>)> {
+        let mut reply = self
+            .api
+            .graphql(ISSUE_MARKS_QUERY, json!({ "id": id }))
+            .await?;
+        if reply
+            .errors
+            .iter()
+            .any(|e| e.message.contains("doesn't exist on type"))
+        {
+            let untyped = ISSUE_MARKS_QUERY.replace(" issueType { id }", "");
+            reply = self.api.graphql(&untyped, json!({ "id": id })).await?;
+        }
+        let data = reply.ok()?;
+        let node = data
+            .get("node")
+            .filter(|n| !n.is_null())
+            .context("GitHub didn't return the issue")?;
+        let labels = node
+            .pointer("/labels/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        let issue_type = node
+            .pointer("/issueType/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok((labels, issue_type))
     }
 
     /// The label and issue types of the issues a run of a plan of `kind` makes, found by
@@ -2167,6 +2560,10 @@ pub struct TrackedRun {
     /// The run's issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<IssueRef>,
+    /// The issue the run's issue continues, by number: the one the plan named
+    /// (`track: #N`), which has GitHub's maximum of sub-issues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<u64>,
     /// Each step's issue, by step.
     #[serde(default)]
     pub steps: BTreeMap<String, IssueRef>,
@@ -2179,14 +2576,28 @@ pub struct TrackedRun {
 }
 
 impl TrackedRun {
+    /// Where the run is tracked: its issue (and the full one it continues), with a
+    /// sub-issue per step.
+    pub fn issue_line(&self) -> Option<String> {
+        let issue = self.issue.as_ref()?;
+        Some(match self.continues {
+            Some(n) => format!(
+                "issue #{}, which continues #{n} (full), a sub-issue per step ({})",
+                issue.number, issue.url
+            ),
+            None => format!(
+                "issue #{} ({}), a sub-issue per step",
+                issue.number, issue.url
+            ),
+        })
+    }
+
     /// Lines saying where the run is tracked, and what didn't work.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if let Some(issue) = &self.issue {
+        if let Some(line) = self.issue_line() {
             lines.push(format!(
-                "tracked on GitHub: issue #{} ({}), a sub-issue per step{}",
-                issue.number,
-                issue.url,
+                "tracked on GitHub: {line}{}",
                 self.board
                     .as_ref()
                     .map(|b| format!(", on the board {b}"))
@@ -2232,6 +2643,8 @@ struct Run {
     /// Whether a run made the run's issue (see [`made_by_a_run`]): only then does this run
     /// close it, or set it In review or Done.
     own_issue: bool,
+    /// The full issue the run's issue continues (see [`TrackedRun::continues`]).
+    continues: Option<u64>,
     steps: BTreeMap<String, StepIssue>,
     problems: Vec<String>,
     /// Each step's last status and agent on the board.
@@ -2375,6 +2788,7 @@ impl Run {
                 number: self.issue.number,
                 url: self.issue.url.clone(),
             }),
+            continues: self.continues,
             steps: self
                 .steps
                 .iter()
@@ -2435,8 +2849,16 @@ impl Run {
         let mut problems = Vec::new();
         // The kind's label and issue types, looked up once the run makes an issue.
         let mut marks = None;
-        let run_issue = match &plan.track {
-            Some(Track::Issue(n)) => existing[n].clone(),
+        // The run's issue, then the issues that continue it while each has GitHub's
+        // maximum of sub-issues: the run is tracked on the last.
+        let mut chain = match &plan.track {
+            Some(Track::Issue(n)) => {
+                let mut chain = vec![existing[n].clone()];
+                tracker
+                    .follow_continuations(&mut chain, &mut problems)
+                    .await;
+                chain
+            }
             other => {
                 let title = match other {
                     Some(Track::New(title)) => title.clone(),
@@ -2446,7 +2868,7 @@ impl Run {
                 let issue = NewIssue {
                     title,
                     body: run_body(plan, run_id, agent),
-                    label: found.label.clone(),
+                    labels: found.label.iter().cloned().collect(),
                     issue_type: found.run_type.clone(),
                     ..NewIssue::default()
                 };
@@ -2460,45 +2882,34 @@ impl Run {
                     }
                     None => found,
                 });
-                issue
+                vec![issue]
             }
         };
-        let mut ops = Vec::new();
-        if !run_issue.open {
-            ops.push(op(
-                "reopenIssue",
-                "ReopenIssueInput",
-                json!({ "issueId": run_issue.id }),
-            ));
-        }
         // The steps' issues: named ones, earlier runs' sub-issues (unless a run at the
         // same time works on them), else new ones. An earlier run's sub-issue gets the
         // step's title and text in this run, and a comment that this run took it over.
         let mut claim = Claim::new(&tracker.config);
         let mut steps: BTreeMap<String, Issue> = BTreeMap::new();
         let mut new = Vec::new();
+        let mut link = Vec::new();
         let mut taken = Vec::new();
         for step in &plan.steps {
             if let Some(n) = step.issue {
                 claim.take(n);
                 let issue = existing[&n].clone();
                 match issue.parent {
-                    Some(p) if p == run_issue.number => {}
+                    Some(p) if chain.iter().any(|i| i.number == p) => {}
                     Some(p) => problems.push(format!(
                         "#{n} (step {}) is a sub-issue of #{p}, so it stays there",
                         step.id
                     )),
-                    None => ops.push(op(
-                        "addSubIssue",
-                        "AddSubIssueInput",
-                        json!({ "issueId": run_issue.id, "subIssueId": issue.id }),
-                    )),
+                    None => link.push(issue.id.clone()),
                 }
                 steps.insert(step.id.clone(), issue);
-            } else if let Some(sub) = run_issue
-                .subs
-                .iter()
-                .find(|s| s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s.number))
+            } else if let Some(sub) =
+                chain.iter().rev().flat_map(|i| &i.subs).find(|s| {
+                    s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s.number)
+                })
             {
                 let (title, body) = (step_title(step), step_body(step, run_id, agent));
                 let said = format!(
@@ -2529,7 +2940,6 @@ impl Run {
                     NewIssue {
                         title: step_title(step),
                         body: step_body(step, run_id, agent),
-                        parent: Some(run_issue.id.clone()),
                         ..NewIssue::default()
                     },
                 ));
@@ -2541,12 +2951,14 @@ impl Run {
                 None => tracker.marks(plan.kind, &mut problems).await,
             };
             for (_, issue) in &mut new {
-                issue.label.clone_from(&marks.label);
+                issue.labels = marks.label.iter().cloned().collect();
                 issue.issue_type.clone_from(&marks.step_type);
             }
         }
+        // Under the run's issue, or the one that continues it once it is full.
+        let issues: Vec<NewIssue> = new.iter().map(|(_, n)| n.clone()).collect();
         let (made, refused) = tracker
-            .create(&new.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>())
+            .place(&mut chain, &issues, &link, &mut problems)
             .await;
         if let Some(why) = refused {
             problems.push(unmarked(plan.kind, &why));
@@ -2559,6 +2971,17 @@ impl Run {
                 }
                 Err(e) => problems.push(format!("step {step} has no issue: {e:#}")),
             }
+        }
+        let first = chain.first().map(|i| i.number);
+        let run_issue = chain.pop().context("the run has no issue")?;
+        let continues = first.filter(|n| *n != run_issue.number);
+        let mut ops = Vec::new();
+        if !run_issue.open {
+            ops.push(op(
+                "reopenIssue",
+                "ReopenIssueInput",
+                json!({ "issueId": run_issue.id }),
+            ));
         }
         // Issues that were there already get the owner as assignee too.
         let assign: Vec<&Issue> = std::iter::once(&run_issue)
@@ -2595,6 +3018,7 @@ impl Run {
             issue: StepIssue::from(&run_issue),
             previous: run_issue.status.clone(),
             own_issue: made_by_a_run(&run_issue),
+            continues,
             texts: plan
                 .steps
                 .iter()
@@ -2812,8 +3236,8 @@ impl Run {
 
     /// Ends the run on its issue: the verdict, then done (nothing left to merge), in
     /// review (its steps' work waits for pull requests) or back where it was. An issue a
-    /// person named (`track: #N`, see [`made_by_a_run`]) always goes back where it was,
-    /// and stays open.
+    /// person named (`track: #N`, see [`made_by_a_run`]), or one continuing it, always goes
+    /// back where it was, and stays open.
     async fn finish(&mut self, run: &RunRecord) {
         let succeeded = run.passed()
             || (run.claims.is_empty()
@@ -2823,11 +3247,13 @@ impl Run {
                     .all(|s| matches!(s.state, StepState::Done { .. })));
         let mut comment = run_comment(run, &self.steps, &self.tracker.login);
         if succeeded && !self.own_issue {
+            let why = match self.continues {
+                Some(n) => format!("continues #{n}"),
+                None => format!("was named with `track: #{}`", self.issue.number),
+            };
             comment += &format!(
                 "\n\nThis issue stays open: a run closes only an issue it made (`track: <title>`, \
-                 or no `track:`), and this one was named with `track: #{}`, so it may hold other \
-                 work.",
-                self.issue.number
+                 or no `track:`), and this one {why}, so it may hold other work."
             );
         }
         let mut ops = vec![op(
@@ -3603,6 +4029,7 @@ async fn taken_up(
         issue: StepIssue::from(&run_issue),
         previous: run_issue.status.clone(),
         own_issue: made_by_a_run(&run_issue),
+        continues: tracked.continues,
         texts: plan
             .steps
             .iter()
@@ -3704,6 +4131,12 @@ mod tests {
         merged: bool,
         /// The pull requests that will close it.
         closed_by: Vec<u64>,
+        /// The ids of its labels and issue type.
+        labels: Vec<String>,
+        issue_type: Option<String>,
+        /// Its comments: their text, and whether the account wrote them (else someone
+        /// who can't push to the repository did).
+        comments: Vec<(String, bool)>,
     }
 
     /// GitHub as far as tracking uses it: issues, sub-issues and a board, with every
@@ -3730,7 +4163,12 @@ mod tests {
         label_fails: bool,
         /// Creating an issue with a label or an issue type fails.
         refuse_marks: bool,
+        /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
+        refuse_titles: Vec<(&'static str, &'static str)>,
     }
+
+    /// What GitHub answers to a 101st sub-issue.
+    const FULL: &str = "Parent cannot have more than 100 sub-issues";
 
     const STATUSES: &[(&str, &str)] = &[
         ("o-todo", "Todo"),
@@ -3838,16 +4276,42 @@ mod tests {
             let mut issues = self.issues.lock().unwrap();
             let s = |key: &str| input[key].as_str().unwrap_or_default().to_owned();
             let marked = input.get("labelIds").is_some() || input.get("issueTypeId").is_some();
+            let parent = match field {
+                "createIssue" => input
+                    .get("parentIssueId")
+                    .and_then(Value::as_str)
+                    .map(Fake::number),
+                "addSubIssue" => Some(Fake::number(&s("issueId"))),
+                _ => None,
+            };
+            // GitHub refuses an issue a 101st sub-issue.
+            let full = parent
+                .is_some_and(|p| issues.values().filter(|i| i.parent == Some(p)).count() >= 100);
+            let refused = self
+                .refuse_titles
+                .iter()
+                .find(|(title, _)| *title == input["title"])
+                .map(|(_, why)| *why);
             match field {
                 "createIssue" if self.refuse_marks && marked => {
                     json!({ "__error": "Resource not accessible by integration" })
                 }
+                "createIssue" if full => {
+                    json!({ "__error": FULL, "__data": { "issue": null } })
+                }
+                "createIssue" if refused.is_some() => {
+                    json!({ "__error": refused, "__data": { "issue": null } })
+                }
                 "createIssue" => {
                     let number = issues.keys().max().copied().unwrap_or(0) + 1;
-                    let parent = input
-                        .get("parentIssueId")
-                        .and_then(Value::as_str)
-                        .map(Fake::number);
+                    let labels = input
+                        .get("labelIds")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
                     issues.insert(
                         number,
                         FakeIssue {
@@ -3856,14 +4320,27 @@ mod tests {
                             open: true,
                             body: s("body"),
                             parent,
+                            labels,
+                            issue_type: input
+                                .get("issueTypeId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
                             ..FakeIssue::default()
                         },
                     );
                     json!({ "issue": { "id": format!("I{number}"), "number": number, "url": format!("https://github.com/acme/app/issues/{number}") } })
                 }
+                "addSubIssue" if full => json!({ "__error": FULL }),
                 "addSubIssue" => {
                     let child = Fake::number(&s("subIssueId"));
-                    issues.get_mut(&child).unwrap().parent = Some(Fake::number(&s("issueId")));
+                    issues.get_mut(&child).unwrap().parent = parent;
+                    json!({ "subIssue": { "id": s("subIssueId") } })
+                }
+                "addComment" => {
+                    let n: u64 = s("subjectId").trim_start_matches('I').parse().unwrap_or(0);
+                    if let Some(issue) = issues.get_mut(&n) {
+                        issue.comments.push((s("body"), true));
+                    }
                     json!({ "clientMutationId": null })
                 }
                 "addProjectV2ItemById" => {
@@ -4029,6 +4506,31 @@ mod tests {
                     }
                     json!({ "repository": repo })
                 }
+                "Continuation" => {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(("Continuation".into(), variables.clone()));
+                    let issues = self.issues.lock().unwrap();
+                    let n = variables["number"].as_u64().unwrap();
+                    let nodes: Vec<Value> = issues[&n]
+                        .comments
+                        .iter()
+                        .map(|(body, mine)| {
+                            let by = if *mine { "OWNER" } else { "NONE" };
+                            json!({ "body": body, "viewerDidAuthor": mine, "authorAssociation": by })
+                        })
+                        .collect();
+                    json!({ "repository": { "issue": { "comments": {
+                        "pageInfo": { "hasPreviousPage": false, "startCursor": null }, "nodes": nodes } } } })
+                }
+                "IssueMarks" => {
+                    let issues = self.issues.lock().unwrap();
+                    let i = &issues[&Fake::number(variables["id"].as_str().unwrap())];
+                    let labels: Vec<Value> = i.labels.iter().map(|l| json!({ "id": l })).collect();
+                    let issue_type = i.issue_type.as_ref().map(|t| json!({ "id": t }));
+                    json!({ "node": { "labels": { "nodes": labels }, "issueType": issue_type } })
+                }
                 "ItemsByNumber" => {
                     let mut repo = serde_json::Map::new();
                     for part in query.split(": issueOrPullRequest(number: ").skip(1) {
@@ -4107,7 +4609,8 @@ mod tests {
                                 path: vec![json!(alias)],
                                 ..GqlError::default()
                             });
-                            data.insert(alias, Value::Null);
+                            let answered = result.get("__data").cloned();
+                            data.insert(alias, answered.unwrap_or(Value::Null));
                         } else {
                             data.insert(alias, result);
                         }
@@ -5319,6 +5822,301 @@ mod tests {
         save_open_runs(&path, &tracker.config, &before).unwrap();
         let config_now = TrackerConfig::load(&path).unwrap().unwrap();
         assert_eq!(config_now.open_runs, [11, 99, 13]);
+    }
+
+    /// Issue `n`, "Small findings", and its sub-issues `subs`, closed: GitHub's maximum of
+    /// 100 (#434).
+    fn full_issue(n: u64, subs: std::ops::RangeInclusive<u64>) -> Vec<FakeIssue> {
+        let full = FakeIssue {
+            number: n,
+            title: "Small findings".into(),
+            open: true,
+            body: "Small findings, one sub-issue each.".into(),
+            ..FakeIssue::default()
+        };
+        let subs = subs.map(|number| FakeIssue {
+            number,
+            title: format!("Finding {number}"),
+            body: format!("Finding {number}."),
+            parent: Some(n),
+            ..FakeIssue::default()
+        });
+        std::iter::once(full).chain(subs).collect()
+    }
+
+    /// The issues `fake` looked for the continuations of, in order.
+    fn looked_up(fake: &Fake) -> Vec<Value> {
+        let calls = fake.calls("Continuation");
+        calls.iter().map(|c| c["number"].clone()).collect()
+    }
+
+    /// A step issue GitHub refuses (its reply has `issue: null` and an error, #434) is no
+    /// issue: the run's problems say why in GitHub's words, and nothing is linked, put on
+    /// the board or assigned with an empty id.
+    #[tokio::test]
+    async fn a_step_issue_github_refuses_is_a_problem_saying_why_and_nothing_uses_it() {
+        let why = "Body is too long (maximum is 65536 characters)";
+        let fake = Arc::new(Fake {
+            refuse_titles: vec![("Show it in the web UI", why)],
+            review_column: true,
+            ..Fake::default()
+        });
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = TrackerConfig {
+            repo: "acme/refused".into(),
+            ..config()
+        };
+        let plan = Plan::parse(PLAN).unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            problems(&tracking),
+            [format!("step ui has no issue: GitHub refused it: {why}")]
+        );
+        let steps: Vec<&String> = tracking.tracked.steps.keys().collect();
+        assert_eq!(steps, ["api", "signoff"]);
+        assert!(fake.calls("addBlockedBy").is_empty());
+        let ids = [
+            "id",
+            "issueId",
+            "subIssueId",
+            "blockingIssueId",
+            "parentIssueId",
+            "subjectId",
+            "assignableId",
+            "contentId",
+            "itemId",
+        ];
+        for (field, input) in fake.calls.lock().unwrap().iter() {
+            for key in ids {
+                let id = input.get(key).and_then(Value::as_str);
+                assert!(
+                    id.is_none_or(|id| !id.is_empty() && !id.ends_with("I0")),
+                    "{field}: {input}"
+                );
+            }
+        }
+    }
+
+    /// A run tracked on an issue with GitHub's maximum of 100 sub-issues (#434) makes the
+    /// issue that continues it, once: titled like it with "(continued)", saying so with a
+    /// marker, with its labels and type, on the board in its status, and named in a comment
+    /// on it. The step issues GitHub refused under the full issue go under the new one, as
+    /// does a named step issue, and the run is tracked there; it stays open.
+    #[tokio::test]
+    async fn a_full_run_issue_is_continued_once_and_the_refused_step_issues_go_there() {
+        let mut issues = full_issue(10, 11..=110);
+        issues[0].labels = vec!["LA-findings".into()];
+        issues[0].issue_type = Some("IT-Task".into());
+        issues[0].item = Some("PVTI10".into());
+        issues[0].status = Some("Todo".into());
+        issues.push(FakeIssue {
+            number: 111,
+            title: "Document it".into(),
+            open: true,
+            body: "The tracker's docs.".into(),
+            ..FakeIssue::default()
+        });
+        let fake = Fake::with(&issues);
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = TrackerConfig {
+            repo: "acme/full".into(),
+            ..config()
+        };
+        let text = "track: #10\n\
+                    notes @worker Write the release notes\n\
+                    check after notes @worker Check them\n\
+                    docs after notes @worker issue=#111 Document it";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
+        let continued: Vec<Value> = fake
+            .calls("createIssue")
+            .into_iter()
+            .filter(|c| c["title"] == "Small findings (continued)")
+            .collect();
+        assert_eq!(continued.len(), 1, "{continued:?}");
+        assert_eq!(
+            continued[0]["body"],
+            "Continues #10, which has GitHub's maximum of 100 sub-issues.\n\n\
+             <!-- proofkin:continues #10 -->"
+        );
+        assert_eq!(continued[0]["labelIds"], json!(["LA-findings"]));
+        assert_eq!(continued[0]["issueTypeId"], "IT-Task");
+        assert!(continued[0].get("parentIssueId").is_none());
+        let statuses: Vec<Value> = fake
+            .calls("updateProjectV2ItemFieldValue")
+            .iter()
+            .filter(|c| c["itemId"] == "PVTI112")
+            .filter_map(|c| c.pointer("/value/singleSelectOptionId").cloned())
+            .collect();
+        // In the full issue's status, then in progress while the run is on it.
+        assert_eq!(statuses, [json!("o-todo"), json!("o-prog")]);
+        {
+            let issues = fake.issues.lock().unwrap();
+            assert_eq!(
+                issues[&10].comments,
+                [(
+                    "Continued in #112: this issue has GitHub's maximum of 100 sub-issues.\n\n\
+                     <!-- proofkin:continued-in #112 -->"
+                        .to_owned(),
+                    true
+                )]
+            );
+            for step in ["notes", "check", "docs"] {
+                let n = tracking.tracked.steps[step].number;
+                assert_eq!(issues[&n].parent, Some(112), "{step}");
+            }
+            assert_eq!(
+                issues.values().filter(|i| i.parent == Some(10)).count(),
+                100
+            );
+        }
+        assert_eq!(tracking.tracked.steps["docs"].number, 111);
+        assert_eq!(tracking.tracked.issue.as_ref().unwrap().number, 112);
+        assert_eq!(tracking.tracked.continues, Some(10));
+        assert_eq!(
+            tracking.tracked.describe()[0],
+            "tracked on GitHub: issue #112, which continues #10 (full), a sub-issue per step \
+             (https://github.com/acme/app/issues/112), on the board \
+             https://github.com/users/alice/projects/4"
+        );
+
+        // A run that passed leaves it open, back in its status, and says why.
+        let mut states = BTreeMap::new();
+        for step in ["notes", "check", "docs"] {
+            tracking.update(step, &done("worker", None));
+            states.insert(step.to_owned(), done("worker", None));
+        }
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        assert!(fake.open(112) && fake.status(112).as_deref() == Some("Todo"));
+        assert!(
+            fake.calls("closeIssue")
+                .iter()
+                .all(|c| c["issueId"] != "I112")
+        );
+        let end = fake
+            .calls("addComment")
+            .into_iter()
+            .rfind(|c| c["subjectId"] == "I112")
+            .unwrap();
+        let end = end["body"].as_str().unwrap();
+        assert!(
+            end.ends_with("and this one continues #10, so it may hold other work."),
+            "{end}"
+        );
+    }
+
+    /// A later run tracked on the full issue (#434) finds the issue that continues it by the
+    /// marker in the newest comment on it that the account (or someone who can push to the
+    /// repository) wrote, before it makes any issue: its step issue goes under that one,
+    /// which the run is tracked on, and it makes no other. Someone else's marker is not
+    /// followed.
+    #[tokio::test]
+    async fn a_later_run_finds_the_continuation_by_its_comment_and_makes_none() {
+        let mut issues = full_issue(10, 11..=110);
+        issues[0].comments = vec![
+            (format!("Continued in #111.\n\n{CONTINUED_IN}111 -->"), true),
+            (format!("Moved.\n\n{CONTINUED_IN}7 -->"), false),
+        ];
+        issues.push(FakeIssue {
+            number: 111,
+            title: "Small findings (continued)".into(),
+            open: true,
+            body: format!("Continues #10.\n\n{CONTINUES}10 -->"),
+            ..FakeIssue::default()
+        });
+        issues.push(FakeIssue {
+            number: 7,
+            title: "Someone else's".into(),
+            open: true,
+            body: "Not this one.".into(),
+            ..FakeIssue::default()
+        });
+        let fake = Fake::with(&issues);
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = TrackerConfig {
+            repo: "acme/continued".into(),
+            ..config()
+        };
+        let plan = Plan::parse("track: #10\nnotes @worker Write the release notes").unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r2", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(created[0]["parentIssueId"], "I111");
+        assert_eq!(tracking.tracked.issue.as_ref().unwrap().number, 111);
+        assert_eq!(tracking.tracked.continues, Some(10));
+        assert_eq!(looked_up(&fake), [json!(10)]);
+        assert_eq!(fake.issues.lock().unwrap()[&10].comments.len(), 2);
+        assert!(fake.calls("addSubIssue").is_empty());
+    }
+
+    /// A continuation with GitHub's maximum of sub-issues too (#434) is continued in turn:
+    /// in a new issue titled like the first, which a later run then follows to through
+    /// both comments.
+    #[tokio::test]
+    async fn a_full_continuation_is_followed_to_the_next_one() {
+        let mut issues = full_issue(10, 11..=110);
+        issues[0].comments = vec![(format!("{CONTINUED_IN}111 -->"), true)];
+        let mut next = full_issue(111, 112..=211);
+        next[0].title = "Small findings (continued)".into();
+        issues.extend(next);
+        let fake = Fake::with(&issues);
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = || TrackerConfig {
+            repo: "acme/chain".into(),
+            ..config()
+        };
+        let plan = Plan::parse("track: #10\nnotes @worker Write the release notes").unwrap();
+        let first = start_with(fake.clone(), repo(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&first).is_empty(), "{:?}", problems(&first));
+        let created = fake.calls("createIssue");
+        let continued: Vec<&Value> = created
+            .iter()
+            .filter(|c| c["title"] == "Small findings (continued)")
+            .collect();
+        assert_eq!(continued.len(), 1, "{created:?}");
+        assert!(
+            continued[0]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("Continues #111, which has GitHub's maximum of 100 sub-issues."),
+            "{}",
+            continued[0]["body"]
+        );
+        assert_eq!(first.tracked.issue.as_ref().unwrap().number, 212);
+        assert_eq!(first.tracked.continues, Some(10));
+        assert_eq!(fake.issues.lock().unwrap()[&213].parent, Some(212));
+        let said = fake.issues.lock().unwrap()[&111].comments.clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].0.ends_with("<!-- proofkin:continued-in #212 -->"),
+            "{said:?}"
+        );
+
+        let plan = Plan::parse("track: #10\ncheck @worker Check the release notes").unwrap();
+        let looked = looked_up(&fake).len();
+        let later = start_with(fake.clone(), repo(), &plan, "r2", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&later).is_empty(), "{:?}", problems(&later));
+        assert_eq!(looked_up(&fake)[looked..], [json!(10), json!(111)]);
+        let made = fake.calls("createIssue")[created.len()..].to_vec();
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0]["parentIssueId"], "I212");
+        assert_eq!(later.tracked.issue.as_ref().unwrap().number, 212);
+        assert_eq!(later.tracked.continues, Some(10));
     }
 
     #[tokio::test]

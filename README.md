@@ -2312,6 +2312,18 @@ over. A run closes only an issue a run made (`track: <title>`, or no `track:` li
 issue you name with `track: #12`, such as an epic or a bucket of findings, may hold other
 work, so when the run passes it says so on the issue, puts it back where it was on the
 board and leaves it open.
+GitHub lets an issue have at most 100 sub-issues. When the issue a run is tracked on has
+that many, the run **continues it** in another issue: the one a comment on it names with
+the marker `<!-- proofkin:continued-in #M -->` (written by the tracker's account, or by
+someone who can push to the repository), and that one's in turn while it is full too.
+If there is none, the run makes one, titled *<title> (continued)*, with the full issue's
+labels, issue type and board status, and the text *Continues #12, which has GitHub's
+maximum of 100 sub-issues.*, and comments on #12 that it is *Continued in #M*. The run's
+new sub-issues go under that issue and the run is tracked there; the feed says *Tracking
+the run on GitHub: issue #M, which continues #12 (full), …*. A later run with
+`track: #12` finds the continuation before it makes any issue. Like #12, it stays open
+when a run passes. An issue GitHub refuses to make is left out, and the run's tracking
+problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status; **Plan it** starts a plan on an
 item, with a step per open sub-issue. **Add existing issues** (`tracker add`) puts the
