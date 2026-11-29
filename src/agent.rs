@@ -2141,6 +2141,12 @@ impl Agent {
         });
     }
 
+    /// Resolves when this agent stops accepting work, including in its web UI.
+    pub(crate) async fn wait_stopped(&self) {
+        let mut shutdown = self.inner.shutdown.subscribe();
+        let _ = shutdown.wait_for(|stopped| *stopped).await;
+    }
+
     /// Stops accepting peers, closes every connection and the endpoint. Peers learn
     /// first: the tasks this agent gave them are cancelled, and those it was running
     /// for them stop (reported as not done here, so another worker may take them).
