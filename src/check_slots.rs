@@ -307,12 +307,24 @@ mod tests {
                 .unwrap();
         assert_eq!(timed_out.exit_code, None);
         assert!(timed_out.output.contains("timed out"), "{timed_out:?}");
-        assert!(try_lock(&path).unwrap().is_some());
+        assert!(becomes_free(&path).await);
 
         let mut cancelled = Box::pin(check(Duration::from_secs(30)));
         assert!(futures_util::poll!(&mut cancelled).is_pending());
         assert!(try_lock(&path).unwrap().is_none());
         drop(cancelled);
-        assert!(try_lock(&path).unwrap().is_some());
+        assert!(becomes_free(&path).await);
+    }
+
+    /// Whether `path` can be locked within 2 s: a child process another test's thread is
+    /// starting holds a copy of every open file, this lock too, until it runs its program.
+    async fn becomes_free(path: &Path) -> bool {
+        for _ in 0..200 {
+            if try_lock(path).unwrap().is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
     }
 }
