@@ -4794,6 +4794,11 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
         !out.status.success() && error.contains("the boss refused the invite"),
         "{error}"
     );
+    // The boss answered: running the same command again can't help.
+    assert!(
+        !error.contains("run the same proofkin join command again"),
+        "{error}"
+    );
     assert!(!error.contains(&code));
     assert_eq!(boss_profile.trust().unwrap(), trusted);
     assert!(replay.trust().unwrap().peers.is_empty());

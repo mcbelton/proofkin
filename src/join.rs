@@ -125,10 +125,14 @@ impl JoinArgs {
             write_atomic(&pending_path, &serde_json::to_vec_pretty(&pending)?)?;
         }
         invite.submit(key, network).await.map_err(|e| {
-            anyhow!(
-                "the boss didn't answer ({:#}); run the same proofkin join command again",
+            if e.is::<crate::invite::Refused>() {
                 e
-            )
+            } else {
+                anyhow!(
+                    "the boss didn't answer ({:#}); run the same proofkin join command again",
+                    e
+                )
+            }
         })?;
 
         // A refusal (or loss of the reply) must not leave the boss with task access here.

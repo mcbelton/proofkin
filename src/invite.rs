@@ -117,6 +117,20 @@ impl Setup {
     }
 }
 
+/// The boss answered an invite and refused it: running the same join again can't help.
+#[derive(Debug)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the boss refused the invite (it may be used, expired or revoked); ask the boss for a new one",
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Deliberately not `Debug`: neither the invite nor its secret is log data.
 #[derive(Serialize, Deserialize)]
 pub struct Invite {
@@ -221,7 +235,7 @@ impl Invite {
             .as_slice()
         {
             [ACCEPTED] => Ok(()),
-            [REFUSED] => bail!("the boss refused the invite (it may be used, expired or revoked)"),
+            [REFUSED] => Err(Refused.into()),
             _ => bail!("the boss sent an invalid invite reply"),
         }
     }
