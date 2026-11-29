@@ -88,10 +88,13 @@ def failed_output(output):
     """{test id: its lines of `cargo test` output} for each failed test.
 
     A section runs from the `---- name stdout ----` line to the next such line, the
-    `failures:` list or the next test target.
+    `failures:` list or the next test target. A test that runs itself as a child process
+    prints the child's own `failures:` and sections inside its panic message: a `failures:`
+    line followed by a section header belongs to that report and is kept.
     """
     sections, target, current = {}, "?", None
-    for line in output.splitlines():
+    lines = output.splitlines()
+    for i, line in enumerate(lines):
         running = re.match(r"^\s*Running (?:unittests )?(\S+)", line)
         if running:
             target, current = target_of(running.group(1)), None
@@ -105,7 +108,9 @@ def failed_output(output):
             current.append(line)
             continue
         if re.match(r"^failures:\s*$", line):
-            current = None
+            following = next((rest for rest in lines[i + 1:] if rest.strip()), "")
+            if not re.match(r"^---- \S+ stdout ----$", following):
+                current = None
         if current is not None:
             current.append(line)
     return sections

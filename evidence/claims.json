@@ -667,6 +667,7 @@
         "lib::plan::only_pull_request_steps_can_turn_off_automatic_updates",
         "lib::plan::only_pull_request_steps_can_turn_off_addressing_review_comments",
         "lib::plan::only_pull_request_steps_can_turn_off_ci_fixes",
+        "lib::pulls::reviews::answers_are_read_from_a_fenced_reply_and_before_the_runtime_s_changed_files",
         "pull_reviews::a_pull_request_step_fixes_a_failed_required_check_on_its_head",
         "pull_reviews::a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head",
         "pull_reviews::a_ci_fix_does_not_overwrite_a_moved_remote_head",

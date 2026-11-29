@@ -450,7 +450,15 @@ pub(crate) struct ReviewAnswer {
 }
 
 pub(crate) fn answers(output: &str, threads: &[&ReviewThread]) -> Result<Vec<ReviewAnswer>> {
-    let list: Vec<ReviewAnswer> = serde_json::from_str(output)
+    // The model's answer may be fenced, and the runtime adds the files it changed after it:
+    // read the first JSON list and nothing after it.
+    let answer = crate::team::written_plan(output);
+    let not_a_list = || anyhow::anyhow!("the model didn't return a JSON list of review answers");
+    let start = answer.find('[').ok_or_else(not_a_list)?;
+    let list: Vec<ReviewAnswer> = serde_json::Deserializer::from_str(&answer[start..])
+        .into_iter()
+        .next()
+        .ok_or_else(not_a_list)?
         .context("the model didn't return a JSON list of review answers")?;
     if list.len() != threads.len() {
         bail!("the model must answer each review thread exactly once");
@@ -478,4 +486,41 @@ pub(crate) fn answers(output: &str, threads: &[&ReviewThread]) -> Result<Vec<Rev
                 .context("the model didn't answer each requested review thread")
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str) -> ReviewThread {
+        ReviewThread {
+            id: id.to_owned(),
+            path: "docs/a.md".to_owned(),
+            line: Some(2),
+            is_outdated: false,
+            comments: Vec::new(),
+            copilot: true,
+        }
+    }
+
+    #[test]
+    fn answers_are_read_from_a_fenced_reply_and_before_the_runtime_s_changed_files() {
+        let one = thread("PRRT_1");
+        let threads = [&one];
+        let list = r#"[{"thread_id":"PRRT_1","answer":"fixed","reply":"Corrected the typo."}]"#;
+        // As a model wrote them on a live pull request: bare, then fenced; the runtime then
+        // adds the files the task changed.
+        let changed = "\n\n---\n**Files changed in the workspace (1):**\n- modified `docs/a.md`\n";
+        for output in [
+            format!("{list}{changed}"),
+            format!("```json\n{list}\n```{changed}"),
+            format!("Fixed it.\n\n{list}"),
+        ] {
+            let answers = answers(&output, &threads).expect(&output);
+            assert!(answers[0].answer == Decision::Fixed, "{output}");
+            assert_eq!(answers[0].reply, "Corrected the typo.");
+        }
+        assert!(answers("Fixed it.", &threads).is_err());
+        assert!(answers("[]", &threads).is_err());
+    }
 }
