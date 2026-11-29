@@ -28,6 +28,7 @@ impl TaskChecks {
                 ("PROOFKIN_HOME", home.as_os_str()),
                 ("PROOFKIN_CHECK_SLOTS", OsStr::new("1")),
             ])
+            .env_remove("PROOFKIN_CHECK_SLOTS_QUICK_SECS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -168,6 +169,31 @@ echo done >first-finished
     assert!(seconds.parse::<f64>().unwrap() >= 0.1, "{text}");
     first.close().await;
     second.close().await;
+}
+
+#[tokio::test]
+async fn a_check_with_five_quick_runs_starts_with_all_slots_taken() {
+    let home = tempfile::tempdir().unwrap();
+    let command = "echo ready";
+    let mut first = TaskChecks::start(home.path(), home.path(), command);
+    for id in 1..=5 {
+        first.run(id).await;
+        let reply = first.reply().await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    first.close().await;
+
+    let holder = hold_first_slot(home.path());
+    let work = tempfile::tempdir().unwrap();
+    let mut next = TaskChecks::start(home.path(), work.path(), command);
+    next.run(1).await;
+    let reply = next.reply().await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("; waited "), "{text}");
+    assert!(text.contains("9 of 10 runs left"), "{text}");
+    drop(holder);
+    next.close().await;
 }
 
 #[tokio::test]

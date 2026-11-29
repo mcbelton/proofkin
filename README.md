@@ -407,13 +407,21 @@ proofkin --name worker2 --providers copilot,claude --serve
 Several agents can share one identity by passing the same `--profile`. Each still runs its
 own provider processes.
 
-Workers on one machine that use the same Proofkin home share a limit on running folder
-check commands, even across profiles. By default it is a quarter of the logical processors
+Workers on one machine that use the same Proofkin home share slots for folder check
+commands, even across profiles. The default count is a quarter of the logical processors
 (rounded down, at least one: three on a 12-core machine). Set `PROOFKIN_CHECK_SLOTS` to the
-same positive whole number in each worker's environment; `1` runs one check at a time.
+same positive whole number in each worker's environment; `1` lets one check that needs a
+slot run at a time.
 The locks live in `check-slots/slot-N.lock` in the Proofkin home (`PROOFKIN_HOME` if set).
 The oldest waiting check takes the next free slot. Built-in checks, such as `spec:trace`,
 don't take a slot.
+
+Workers and the model's `run_check` tool automatically keep the last five run times per
+check name and command hash in `check-slots/durations.json`. A check skips the slot queue
+only if all five runs finished in under 30 seconds. If a check that skipped the queue is
+still running after 60 seconds, it is recorded as slow right away so its next run takes a
+slot. Set `PROOFKIN_CHECK_SLOTS_QUICK_SECS` in each worker's environment to change the
+30-second cutoff; `0` makes every check command take a slot.
 
 `proofkin profile delete --profile P` removes a profile: its identity key, stored
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
