@@ -77,6 +77,10 @@ enum Command {
     /// Manage which peers (public keys) a profile's agents talk to and accept tasks from.
     #[command(subcommand)]
     Peers(PeersCommand),
+    /// Invite a machine to join, or manage existing invites.
+    Invite(proofkin::invite::InviteArgs),
+    /// Set up this machine as a worker using an invite from its boss.
+    Join(proofkin::join::JoinArgs),
     /// Manage the folders a profile shares with peers for their tasks.
     #[command(subcommand)]
     Share(ShareCommand),
@@ -1937,6 +1941,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Auth(command)) => run_auth(command).await,
         Some(Command::Peers(command)) => run_peers(command),
+        Some(Command::Invite(args)) => args.run(),
+        Some(Command::Join(args)) => run_join(args).await,
         Some(Command::Share(command)) => run_share(command),
         Some(Command::Mcp(command)) => run_mcp(command),
         Some(Command::Plugin(command)) => run_plugin(command).await,
@@ -5516,6 +5522,40 @@ async fn run_auth(command: AuthCommand) -> Result<()> {
     Ok(())
 }
 
+async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
+    let start = args.start;
+    let bridge = BridgeArg { bridge: None };
+    let joined = args.join(&bridge.path()).await?;
+    let name = joined.profile;
+    let provider = joined.provider;
+    let network = joined.network;
+    let listen = (network == Network::Local).then(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    println!("Joined {} using profile '{name}'.", joined.boss);
+    if start {
+        return run_agent(RunArgs {
+            name: Some(name),
+            profile: None,
+            network,
+            listen,
+            peers: Vec::new(),
+            providers: vec![provider],
+            serve: true,
+            workspace: PathBuf::from("."),
+            access: Access::ReadOnly,
+            ui: false,
+            ui_port: None,
+            no_open: false,
+            bridge,
+        })
+        .await;
+    }
+    let local = listen.map_or_else(String::new, |addr| {
+        format!(" --network local --listen {addr}")
+    });
+    println!("Start the worker: proofkin --name={name} --providers {provider} --serve{local}");
+    Ok(())
+}
+
 async fn run_agent(args: RunArgs) -> Result<()> {
     let Some(name) = args.name.clone() else {
         use clap::CommandFactory;
@@ -5544,7 +5584,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
     let local = TaskContext::new(args.access, std::path::absolute(&args.workspace)?);
     let shares = profile.shares()?;
 
-    let (agent, mut events) = {
+    let (agent, mut events, invite_activity) = {
         if args.serve && executor.is_none() {
             bail!("--serve requires --providers");
         }
@@ -5598,7 +5638,14 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             // And Work IQ to its owner's tasks that ask for a folder's `workiq` server.
             config.workiq_gateway = Some(proofkin::workiq::gateway::Gateway::new(profile.clone()));
         }
-        Agent::bind(config).await?
+        if profile.config.owner.is_none() {
+            let (invites, activity) = proofkin::invite::Acceptor::new(profile.clone());
+            let (agent, events) = Agent::bind_with_invites(config, invites).await?;
+            (agent, events, Some(activity))
+        } else {
+            let (agent, events) = Agent::bind(config).await?;
+            (agent, events, None)
+        }
     };
     agent.watch_shares(
         profile.shares_path(),
@@ -5660,6 +5707,11 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         name: profile.name.clone(),
         addr: agent.addr(),
     };
+    if invite_activity.is_some()
+        && let Err(error) = proofkin::invite::publish_ticket(&profile, &ticket)
+    {
+        eprintln!("could not keep this agent's addresses for invites: {error:#}");
+    }
     println!("ticket: {}", ticket.encode());
     let allowed = profile.trust()?.peers.len();
     if allowed == 0 {
@@ -5756,9 +5808,16 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             None => saved_ui_port(&profile.ui_port_path()),
         };
         let bind = SocketAddr::from(([127, 0, 0, 1], port));
-        let server = proofkin::ui::start(agent.clone(), events, info, local, bind)
-            .await
-            .context("starting the web UI (use --ui-port to choose a different port)")?;
+        let server = proofkin::ui::start_with_invites(
+            agent.clone(),
+            events,
+            info,
+            local,
+            bind,
+            invite_activity,
+        )
+        .await
+        .context("starting the web UI (use --ui-port to choose a different port)")?;
         let open = format!("proofkin open --profile {}", profile.name);
         if std::io::stdout().is_terminal() {
             println!("web UI: {}", server.url);
@@ -5822,6 +5881,13 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         }
     }
 
+    if let Some(mut activity) = invite_activity {
+        tokio::spawn(async move {
+            while let Some(event) = activity.recv().await {
+                println!("{}", event.text());
+            }
+        });
+    }
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {

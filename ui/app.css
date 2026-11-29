@@ -174,6 +174,11 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .trust-shares, .trust-github, .trust-m365 { overflow-wrap: anywhere; }
 .badge.ok { background: var(--success-soft); color: var(--success); }
 
+.invite-panel { display: grid; gap: 6px; border-top: 1px solid var(--border); padding-top: 10px; }
+.invite-panel .card-head { flex-wrap: wrap; }
+.invite-panel h3 { margin: 0; font-size: 13px; font-weight: 600; }
+#invite-list-error:empty { display: none; }
+
 .icon-btn { border: 0; background: transparent; color: var(--muted); padding: 6px; border-radius: var(--radius-sm); cursor: pointer; display: inline-grid; place-items: center; }
 .icon-btn:hover { background: var(--danger-soft); color: var(--danger); }
 
@@ -743,6 +748,10 @@ dialog h2 { font-size: 16px; }
 .field [aria-invalid="true"] { border-color: var(--danger); }
 .pair-rows { display: flex; flex-direction: column; gap: 6px; }
 .pair-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 6px; align-items: center; }
+#invite-dialog fieldset { min-width: 0; }
+#invite-dialog .pair-row { align-items: end; }
+#invite-dialog .pair-row .field { min-width: 0; }
+#invite-dialog .pair-row .btn { align-self: end; }
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
 .check input { margin-top: 3px; accent-color: var(--accent); }
 .form-error { margin: 0; color: var(--danger); font-size: 13px; min-height: 1.2em; }

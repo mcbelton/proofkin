@@ -51,14 +51,14 @@ impl ProviderTools {
         cmd
     }
 
-    pub fn claude(&self, profile: &Profile) -> Result<Command> {
+    pub(crate) fn claude_program(&self) -> Result<PathBuf> {
         let scope = self.bridge_dir.join("node_modules").join("@anthropic-ai");
         let exe = if cfg!(windows) {
             "claude.exe"
         } else {
             "claude"
         };
-        let path = std::fs::read_dir(&scope)
+        std::fs::read_dir(&scope)
             .ok()
             .into_iter()
             .flatten()
@@ -75,8 +75,11 @@ impl ProviderTools {
                     "bundled Claude CLI not found under {}; run npm install in bridge/",
                     scope.display()
                 )
-            })?;
-        let mut cmd = Self::isolated(Command::new(path));
+            })
+    }
+
+    pub fn claude(&self, profile: &Profile) -> Result<Command> {
+        let mut cmd = Self::isolated(Command::new(self.claude_program()?));
         cmd.env("CLAUDE_CONFIG_DIR", profile.home(Provider::Claude)?);
         Ok(cmd)
     }

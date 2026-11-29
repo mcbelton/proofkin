@@ -4425,6 +4425,418 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
     );
 }
 
+fn join_command(home: &std::path::Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+    command
+        .args(args)
+        .current_dir(home)
+        .envs([
+            ("PROOFKIN_HOME", home.as_os_str()),
+            ("PROOFKIN_SECRET_STORE", std::ffi::OsStr::new("file")),
+            ("PROOFKIN_GH", home.join("gh-not-installed").as_os_str()),
+        ])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn join_output(mut command: tokio::process::Command) -> std::process::Output {
+    timeout(Duration::from_secs(60), command.output())
+        .await
+        .expect("the command finished")
+        .unwrap()
+}
+
+async fn issue_worker_invite(home: &std::path::Path, setup: &[&str]) -> String {
+    let mut command = join_command(home, &["invite", "laptop", "--profile", "boss"]);
+    command.args(setup);
+    let out = join_output(command).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .strip_prefix("proofkin join ")
+        .unwrap()
+        .to_owned()
+}
+
+fn join_test_provider(home: &std::path::Path, name: &str) -> Profile {
+    let mut profile = Profile::open_in(&home.join("profiles"), name).unwrap();
+    profile.config.codex = Some(proofkin::profile::CodexAuth::Login);
+    profile.save().unwrap();
+    profile.home(Provider::Codex).unwrap();
+    let bridge = home.join("bridge");
+    let cli = bridge.join("node_modules/@openai/codex/bin");
+    std::fs::create_dir_all(&cli).unwrap();
+    std::fs::write(
+        cli.join("codex.js"),
+        "if (process.argv.slice(-2).join(' ') !== 'login status') process.exit(1);
+         console.log('Logged in for the test');",
+    )
+    .unwrap();
+    std::fs::write(
+        bridge.join("index.mjs"),
+        "import { createInterface } from 'node:readline';
+         for await (const line of createInterface({ input: process.stdin })) {
+             const { id, model, effort } = JSON.parse(line);
+             console.log(JSON.stringify({ id, model, effort, ok: true, text: 'ready to check' }));
+         }",
+    )
+    .unwrap();
+    profile
+}
+
+fn join_test_gh(home: &std::path::Path) -> std::path::PathBuf {
+    const STATUS: &str =
+        r#"{"hosts":{"github.com":[{"login":"test-user","state":"success","active":true}]}}"#;
+    let path = home.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
+    let body = if cfg!(windows) {
+        format!(
+            r#"@echo off
+if not "%~1"=="auth" exit /b 1
+if "%~2"=="status" echo {STATUS}
+if "%~2"=="token" echo fake-join-token
+"#
+        )
+    } else {
+        format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  'auth status') echo '{STATUS}' ;;
+  'auth token') echo fake-join-token ;;
+  *) exit 1 ;;
+esac
+"#
+        )
+    };
+    std::fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+fn join_repo_command(
+    home: &std::path::Path,
+    args: &[&str],
+    git_config: &std::path::Path,
+) -> tokio::process::Command {
+    let mut command = join_command(home, args);
+    command.envs([
+        ("PROOFKIN_GH", join_test_gh(home).as_os_str()),
+        ("PROOFKIN_BRIDGE", home.join("bridge/index.mjs").as_os_str()),
+        ("GIT_CONFIG_GLOBAL", git_config.as_os_str()),
+        ("GIT_ALLOW_PROTOCOL", std::ffi::OsStr::new("file")),
+    ]);
+    command
+}
+
+#[tokio::test]
+async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut boss = join_command(
+        home.path(),
+        &[
+            "--name",
+            "boss",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut boss_lines = BufReader::new(boss.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(60), async {
+        while let Some(line) = boss_lines.next_line().await.unwrap() {
+            if line.starts_with("ticket: ") {
+                return;
+            }
+        }
+        panic!("the boss did not start");
+    })
+    .await
+    .unwrap();
+    let boss_profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+
+    let seed = git_repo();
+    let origin = home.path().join("origin.git");
+    let origin = origin.to_str().unwrap();
+    git(seed.path(), &["branch", "-M", "main"]);
+    git(
+        home.path(),
+        &["init", "-q", "--bare", "--initial-branch=main", origin],
+    );
+    git(seed.path(), &["push", "-q", origin, "main"]);
+    // Real repo linking, with Git redirecting just this slug to the local repository.
+    let git_config = home.path().join("test.gitconfig");
+    let repo_url = proofkin::github::GithubCredentials {
+        user: "test-user".into(),
+        host: "github.com".into(),
+        token: String::new(),
+    }
+    .url("acme/app");
+    git(
+        home.path(),
+        &[
+            "config",
+            "--file",
+            git_config.to_str().unwrap(),
+            &format!("url.{origin}.insteadOf"),
+            &repo_url,
+        ],
+    );
+    let check = exists_check("README.md");
+    let code = issue_worker_invite(
+        home.path(),
+        &[
+            "--share",
+            "app=acme/app",
+            "--share",
+            "scratch",
+            "--check",
+            &format!("test={check}"),
+            "--model",
+            "demo-model",
+            "--effort",
+            "high",
+        ],
+    )
+    .await;
+    let boss_ticket = proofkin::invite::Invite::parse(&code).unwrap().boss;
+    let profile = join_test_provider(home.path(), "dev-laptop");
+    let mut worker = join_repo_command(
+        home.path(),
+        &["join", &code, "--profile", "dev-laptop", "--yes", "--start"],
+        &git_config,
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .spawn()
+    .unwrap();
+    // A connection also proves that the boss added the worker to its live allowlist.
+    timeout(Duration::from_secs(60), async {
+        let mut joined = false;
+        let mut connected = false;
+        while let Some(line) = boss_lines.next_line().await.unwrap() {
+            assert!(!line.contains(&code));
+            joined |= line == "laptop joined with an invite";
+            connected |= line.starts_with("+ laptop (");
+            if joined && connected {
+                return;
+            }
+        }
+        panic!("the boss did not see the worker join and connect");
+    })
+    .await
+    .unwrap();
+    let trusted = boss_profile.trust().unwrap();
+    let admitted = trusted.get_by_name("laptop").unwrap();
+    assert!(!admitted.can_delegate && admitted.shares.is_empty());
+
+    let profile = profile.reload().unwrap();
+    let grant = profile.trust().unwrap();
+    let grant = grant.get(&boss_ticket.addr.id).unwrap();
+    assert!(grant.can_delegate && grant.access == Access::Full);
+    assert_eq!(grant.name, "boss");
+    assert_eq!(grant.shares, ["app", "scratch"]);
+    assert_eq!(grant.addrs, boss_ticket.addr.addrs);
+    assert_eq!(profile.github_user().as_deref(), Some("test-user"));
+    let defaults = &profile.config.models[&Provider::Codex];
+    assert_eq!(defaults.default.as_deref(), Some("demo-model"));
+    assert_eq!(defaults.effort.as_deref(), Some("high"));
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    let repo = repos.get("app").unwrap();
+    assert_eq!(
+        (repo.slug.as_str(), repo.branch.as_str()),
+        ("acme/app", "main")
+    );
+    let shares = profile.shares().unwrap();
+    for (name, linked) in [("app", true), ("scratch", false)] {
+        let share = shares.get(name).unwrap();
+        assert_eq!(share.max_access, Access::Full);
+        assert_eq!(share.task_limit.map(|n| n.get()), Some(1));
+        assert_eq!(share.worktrees, linked);
+        assert_eq!(share.pull_requests, linked);
+        assert_eq!(share.checks.get("test"), Some(&check));
+    }
+    assert_eq!(shares.get("app").unwrap().path, repo.path);
+    assert!(repo.path.join("README.md").is_file());
+
+    // Another machine can prepare the same setup, but only the first key is admitted.
+    let replay_home = tempfile::tempdir().unwrap();
+    let replay = join_test_provider(replay_home.path(), "laptop");
+    let out = join_output(join_repo_command(
+        replay_home.path(),
+        &["join", &code, "--yes"],
+        &git_config,
+    ))
+    .await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("the boss refused the invite"),
+        "{error}"
+    );
+    assert!(!error.contains(&code));
+    assert_eq!(boss_profile.trust().unwrap(), trusted);
+    assert!(replay.trust().unwrap().peers.is_empty());
+
+    std::fs::write(
+        home.path().join("join.plan"),
+        "verify @laptop:app using codex verify=test Check the clone",
+    )
+    .unwrap();
+    let mut input = Vec::new();
+    writeln!(input, "/plan join.plan").unwrap();
+    boss.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&input)
+        .await
+        .unwrap();
+    let run = timeout(Duration::from_secs(60), async {
+        let runs = boss_profile.runs_dir();
+        loop {
+            if let Some(run) = RunRecord::list(&runs).unwrap().first() {
+                return RunRecord::load(&runs, &run.id).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the boss saved the run");
+    let state = state_in(&run, "verify");
+    let StepState::Done {
+        evidence: Some(e),
+        verified,
+        model,
+        output,
+        peer,
+        patch,
+    } = state
+    else {
+        panic!("the worker's step did not pass: {state:?}");
+    };
+    assert_eq!(peer, "laptop");
+    assert!(patch.is_none());
+    assert!(*verified && e.checks_passed());
+    assert_eq!(e.signer_id, admitted.id.to_string());
+    assert_eq!(model.as_deref(), Some("demo-model (high reasoning)"));
+    assert!(output.contains("ready to check"), "{output}");
+    assert_eq!(e.checks[0].command, check);
+    assert_eq!(e.checks[0].output.trim(), "demo");
+    for agent in [&mut worker, &mut boss] {
+        drop(agent.stdin.take());
+        assert!(
+            timeout(Duration::from_secs(15), agent.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let code = issue_worker_invite(
+        home.path(),
+        &[
+            "--share",
+            "app=acme/app",
+            "--share",
+            "scratch",
+            "--check",
+            "test=echo example",
+            "--check",
+            "lint=echo another",
+        ],
+    )
+    .await;
+    let boss_id = proofkin::invite::Invite::parse(&code).unwrap().boss.addr.id;
+    let out = join_output(join_command(home.path(), &["join", &code])).await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let error = String::from_utf8_lossy(&out.stderr);
+    let (review, _) = said.split_once("Join this boss? [y/N]").unwrap();
+    for text in [
+        "Boss: boss",
+        &boss_id.to_string(),
+        "app: clone github.com/acme/app",
+        "scratch: create an empty folder",
+        "with your rights",
+        "echo example",
+        "echo another",
+    ] {
+        assert!(review.contains(text), "missing {text:?} in {review}");
+    }
+    assert!(!said.contains(&code) && !error.contains(&code));
+    assert!(
+        !out.status.success() && error.contains("Join cancelled; nothing changed."),
+        "{error}"
+    );
+    let profile = Profile::open_in(&home.path().join("profiles"), "laptop").unwrap();
+    assert!(!profile.dir.exists() && !profile.repos_dir().exists());
+}
+
+#[tokio::test]
+async fn join_yes_skips_the_prompt_but_still_checks_the_provider_sign_in() {
+    let home = tempfile::tempdir().unwrap();
+    let code = issue_worker_invite(home.path(), &["--share", "scratch"]).await;
+    let out = join_output(join_command(home.path(), &["join", &code, "--yes"])).await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("scratch: create an empty folder"));
+    assert!(!said.contains("Join this boss?"), "{said}");
+    assert!(
+        !out.status.success() && error.contains("proofkin auth login copilot --profile laptop"),
+        "{error}"
+    );
+    let profile = Profile::open_in(&home.path().join("profiles"), "laptop").unwrap();
+    assert!(!profile.dir.exists() && !profile.repos_dir().exists());
+}
+
+#[tokio::test]
+async fn join_with_a_missing_tool_leaves_the_profile_and_folders_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = join_test_provider(home.path(), "laptop");
+    let saved = std::fs::read(profile.dir.join("profile.json")).unwrap();
+    let code = issue_worker_invite(
+        home.path(),
+        &["--share", "app=acme/app", "--model", "new-model"],
+    )
+    .await;
+    let out = join_output(join_command(home.path(), &["join", &code, "--yes"])).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("install the GitHub CLI (gh)"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(profile.dir.join("profile.json")).unwrap(),
+        saved
+    );
+    assert_eq!(
+        std::fs::read_dir(&profile.dir).unwrap().count(),
+        2,
+        "only the sign-in was there"
+    );
+    assert!(!profile.repos_dir().exists());
+}
+
 #[tokio::test]
 async fn a_tasks_model_runs_its_checks_while_it_works() {
     let repo = git_repo();

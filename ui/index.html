@@ -86,6 +86,16 @@
           </button>
         </div>
         <ul class="list" id="trust-list"></ul>
+        <section class="invite-panel" id="machine-invites" aria-labelledby="invites-h" hidden>
+          <div class="card-head">
+            <h3 id="invites-h">Open invites</h3>
+            <button type="button" class="btn small" id="invite-open">Invite a machine…</button>
+          </div>
+          <ul class="list" id="invite-list" aria-labelledby="invites-h">
+            <li class="empty">Loading open invites…</li>
+          </ul>
+          <p class="form-error" id="invite-list-error" role="alert"></p>
+        </section>
       </section>
 
       <section class="card" aria-labelledby="workers-h">
@@ -461,6 +471,66 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="add-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="add-submit">Add peer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="invite-dialog" aria-labelledby="invite-h">
+    <form method="dialog" id="invite-form" novalidate>
+      <h2 id="invite-h">Invite a machine</h2>
+      <p class="muted small">Send the one-time join command privately. After joining, the machine can chat with you. You can run tasks with full access in just the folders it sets up for you.</p>
+      <label class="field">
+        <span>Name <span class="muted">(optional)</span></span>
+        <input id="invite-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="e.g. laptop…" aria-describedby="invite-name-hint">
+        <span class="muted small" id="invite-name-hint">This name appears on your allowlist. Leave it blank to generate one.</span>
+      </label>
+      <fieldset class="field" aria-describedby="invite-folders-hint">
+        <legend>Folders on the new machine</legend>
+        <div class="pair-rows" id="invite-folders"></div>
+        <button type="button" class="btn small" id="invite-add-folder">Add folder</button>
+        <span class="muted small" id="invite-folders-hint">Use a GitHub repository such as <span class="mono">acme/shop</span>, or leave the repository blank to create an empty folder.</span>
+      </fieldset>
+      <fieldset class="field" aria-describedby="invite-checks-hint">
+        <legend>Checks</legend>
+        <div class="pair-rows" id="invite-checks"></div>
+        <button type="button" class="btn small" id="invite-add-check">Add check</button>
+        <span class="muted small" id="invite-checks-hint">Each command can run in every invited folder, with the rights of the person running Proofkin on that machine.</span>
+      </fieldset>
+      <label class="field">
+        <span>Model <span class="muted">(optional)</span></span>
+        <input id="invite-model" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="e.g. gpt-5.4…" aria-describedby="invite-model-hint">
+        <span class="muted small" id="invite-model-hint">Use a model the new machine's provider offers, or leave this blank to use its default.</span>
+      </label>
+      <label class="field">
+        <span>Reasoning effort</span>
+        <select id="invite-effort">
+          <option value="">Provider default</option>
+        </select>
+      </label>
+      <label class="field narrow">
+        <span>Expires after</span>
+        <input id="invite-expires" type="text" value="24h" spellcheck="false" autocomplete="off" aria-describedby="invite-expires-hint">
+        <span class="muted small" id="invite-expires-hint">For example, 30m, 24h, or 7d. The default is 24 hours; the limit is 7 days.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="invite-error" role="alert" tabindex="-1"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="invite-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="invite-submit">Create invite</button>
+        </div>
+      </div>
+    </form>
+    <form method="dialog" id="invite-result" hidden>
+      <h2 id="invite-result-h">Invite created</h2>
+      <p class="muted small" id="invite-command-hint">Copy the command and send it privately to the person setting up the new machine. You won't see it again after closing this dialog.</p>
+      <label class="field">
+        <span>Join command</span>
+        <textarea id="invite-command" class="mono" rows="4" readonly spellcheck="false" autocomplete="off" aria-describedby="invite-command-hint"></textarea>
+      </label>
+      <p class="form-error" id="invite-copy-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="submit" class="btn">Done</button>
+        <button type="button" class="btn primary" id="invite-copy" aria-label="Copy join command">Copy</button>
       </div>
     </form>
   </dialog>
