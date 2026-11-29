@@ -3216,7 +3216,7 @@ function showPlanLessons(report, lessons) {
       }))) return;
       error.textContent = "";
       remove.disabled = true;
-      remove.textContent = "Deleting...";
+      remove.textContent = "Deleting…";
       try {
         await api(`/api/kb/plan-lessons/${encodeURIComponent(lesson.id)}`, { method: "DELETE" });
         if (report.contains(row)) {
