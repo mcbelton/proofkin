@@ -24,6 +24,13 @@ if (args[0] === "pr") {
   console.log(["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"));
   process.exit(0);
 }
+if (args[0] === "run") {
+  assert.deepEqual(args, ["run", "view", "--repo", "github.com/acme/app", "--job", "713", "--log-failed"]);
+  assert.equal(head(), state.checkHead);
+  record({ op: "FailedJobLog", variables: { head: head() } });
+  fs.writeSync(1, state.jobLog);
+  process.exit(0);
+}
 assert.equal(args[0], "api");
 if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   assert.ok(prior.some((call) => call.op === "OpenPullRequest"));
@@ -89,12 +96,25 @@ switch (op) {
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
     const conflict = state.conflict && state.conflict.head === head();
+    const rollup = state.checkHead === head() ? state.ciRollup : state.draftChecks;
     data({ repository: { pullRequest: { id: "PR_7", state: state.state,
       mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
       mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : state.mergeStateStatus,
       isDraft, baseRefName: "main", baseRefOid: state.conflict?.base,
-      commits: { nodes: [{ commit: { statusCheckRollup: state.draftChecks ? { state: state.draftChecks } : null } }] },
+      commits: { nodes: [{ commit: { statusCheckRollup: rollup ? { state: rollup } : null } }] },
       headRefName: state.branch, headRefOid: head(), isCrossRepository: false } } });
+    break;
+  }
+  case "PullRequestFailedChecks": {
+    assert.equal(variables.number, 7);
+    assert.ok(query.includes("contexts(first: 100, after: $after)"));
+    assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
+    const current = head();
+    const oid = state.checkCommitOverride ?? current;
+    const checks = state.checkHead === current ? state.checks : [];
+    data({ repository: { pullRequest: { headRefOid: current,
+      commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },
+    } } });
     break;
   }
   case "CopilotReviews": {

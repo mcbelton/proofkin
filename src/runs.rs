@@ -399,6 +399,7 @@ impl RunRecord {
             reviewers: None,
             update_off: false,
             comments_off: false,
+            ci_off: false,
             draft: false,
             changes: None,
             base: None,

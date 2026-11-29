@@ -1,4 +1,4 @@
-//! Review thread access, round records and model answers for pull request steps.
+//! Review threads, maintenance round records and model answers for pull request steps.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use crate::github::{GithubCredentials, Repo};
 use crate::tracker::{Api, GhApi, Reply};
 
-pub(crate) const MAX_ROUNDS: usize = 3;
+const MAX_ROUNDS: usize = 3;
+const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
+const CI_MARKER: &str = "<!-- proofkin-ci-round: ";
 const READY_MARKER: &str = "<!-- proofkin-ready-to-merge: ";
 
 #[derive(Debug, Default)]
@@ -21,7 +23,8 @@ pub struct ReviewThreads {
     pub(crate) unresolved: usize,
     pub(crate) ignored: usize,
     pub(crate) new: Vec<ReviewThread>,
-    pub(crate) rounds: Vec<ReviewRound>,
+    rounds: Vec<ReviewRound>,
+    ci_heads: Vec<String>,
     ready: Vec<String>,
 }
 
@@ -125,7 +128,7 @@ impl PageInfo {
         self.end_cursor
             .filter(|cursor| !cursor.is_empty() && Some(cursor.as_str()) != previous)
             .map(Some)
-            .context("GitHub didn't return a new page cursor for the pull request's comments")
+            .context("GitHub didn't return a new page cursor for the pull request")
     }
 }
 
@@ -259,13 +262,10 @@ pub(super) async fn read(
                 if let Some(round) = ReviewRound::from_comment(&comment.body) {
                     reviews.rounds.push(round);
                 }
-                if let Some(head) = comment
-                    .body
-                    .lines()
-                    .last()
-                    .and_then(|line| line.strip_prefix(READY_MARKER))
-                    .and_then(|marker| marker.strip_suffix(" -->"))
-                {
+                if let Some(head) = commit_marker(&comment.body, CI_MARKER) {
+                    reviews.ci_heads.push(head.to_owned());
+                }
+                if let Some(head) = commit_marker(&comment.body, READY_MARKER) {
                     reviews.ready.push(head.to_owned());
                 }
             }
@@ -325,16 +325,17 @@ impl ReviewRound {
 }
 
 #[derive(Default)]
-pub(crate) struct ReviewRounds {
+pub(crate) struct MaintenanceRounds {
     ids: HashSet<String>,
     tried: HashSet<String>,
+    ci_heads: HashSet<String>,
     pub(crate) loaded: bool,
     pub(crate) ready: HashSet<String>,
 }
 
-type RoundLock = tokio::sync::Mutex<ReviewRounds>;
+type RoundLock = tokio::sync::Mutex<MaintenanceRounds>;
 
-impl ReviewRounds {
+impl MaintenanceRounds {
     /// Multiple steps following the same PR must not start a round from the same snapshot.
     pub(crate) fn watch(repo: &Path, id: &str) -> Arc<RoundLock> {
         type Watches = BTreeMap<(PathBuf, String), Weak<RoundLock>>;
@@ -354,18 +355,31 @@ impl ReviewRounds {
         for round in &snapshot.rounds {
             self.remember(round);
         }
+        self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ready.extend(snapshot.ready.iter().cloned());
         self.loaded = true;
     }
 
-    pub(crate) fn remember(&mut self, round: &ReviewRound) {
+    fn remember(&mut self, round: &ReviewRound) {
         if self.ids.insert(round.id.clone()) {
             self.tried.extend(round.tried.iter().cloned());
         }
     }
 
     pub(crate) fn exhausted(&self) -> bool {
-        self.ids.len() >= MAX_ROUNDS
+        self.ids.len() + self.ci_heads.len() >= MAX_ROUNDS
+    }
+
+    pub(crate) fn can_fix_ci(&self, head: &str) -> bool {
+        self.loaded
+            && !self.exhausted()
+            && self.ci_heads.len() < MAX_CI_ROUNDS
+            && !self.ci_heads.contains(head)
+    }
+
+    pub(crate) fn start_ci(&mut self, head: &str) -> String {
+        self.ci_heads.insert(head.to_owned());
+        format!("{CI_MARKER}{head} -->")
     }
 
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
@@ -382,8 +396,21 @@ impl ReviewRounds {
     }
 }
 
+fn is_commit(head: &str) -> bool {
+    matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn commit_marker<'a>(body: &'a str, marker: &str) -> Option<&'a str> {
+    let head = body
+        .lines()
+        .last()?
+        .strip_prefix(marker)?
+        .strip_suffix(" -->")?;
+    is_commit(head).then_some(head)
+}
+
 pub(crate) fn ready_comment(head: &str) -> Result<String> {
-    if !(head.len() == 40 || head.len() == 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_commit(head) {
         bail!("GitHub didn't report a valid head commit");
     }
     Ok(format!(

@@ -21,8 +21,10 @@ use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::{CloneUpdate, GithubCredentials, Repo};
 use crate::tracker::Api;
 
+mod ci;
 mod copilot;
 pub(crate) mod reviews;
+pub use ci::FailedCheck;
 pub use copilot::CopilotReview;
 pub use reviews::ReviewThreads;
 
@@ -53,6 +55,9 @@ pub struct PullRequestAsk {
     /// Whether to leave review comments for people to address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub comments_off: bool,
+    /// Whether to leave failing required checks for people to fix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ci_off: bool,
     /// Open as a draft and mark it ready for review once the draft's work is ready.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
@@ -177,6 +182,8 @@ pub struct Status {
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
+    /// The rollup may contain failures, even if some checks are still running.
+    pub checks_pending_or_failed: bool,
 }
 
 impl Status {
@@ -270,6 +277,16 @@ pub trait PullRequests: Send + Sync {
         _id: &str,
         _history: bool,
     ) -> Result<Option<ReviewThreads>> {
+        Ok(None)
+    }
+
+    /// A failed required check on the pull request's specified head, if there is one.
+    async fn failed_check(
+        &self,
+        _share: &str,
+        _number: u64,
+        _head: &str,
+    ) -> Result<Option<FailedCheck>> {
         Ok(None)
     }
 
@@ -654,6 +671,8 @@ impl PullRequests for ProfilePulls {
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             draft_mergeable,
+            checks_pending_or_failed: !checks.is_null()
+                && checks["state"].as_str() != Some("SUCCESS"),
         })
     }
 
@@ -665,6 +684,16 @@ impl PullRequests for ProfilePulls {
     ) -> Result<Option<ReviewThreads>> {
         let (repo, creds) = self.linked(share)?;
         Ok(Some(reviews::read(&repo, &creds, id, history).await?))
+    }
+
+    async fn failed_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Option<FailedCheck>> {
+        let (repo, creds) = self.linked(share)?;
+        ci::failed_check(&repo, creds, number, head).await
     }
 
     async fn copilot_review(
@@ -842,6 +871,7 @@ mod tests {
             signoffs: Vec::new(),
             update_off: false,
             comments_off: false,
+            ci_off: false,
             draft: false,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
