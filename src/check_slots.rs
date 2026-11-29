@@ -581,7 +581,23 @@ mod tests {
             _ = &mut first => panic!("the check is still running after the overrun"),
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
+        // Recording the overrun, like the next run's wait, can find the queue's lock held for
+        // a moment (see becomes_free), which only real time ends.
+        tokio::time::resume();
+        let mut recorded = false;
+        for _ in 0..200 {
+            if !history.is_quick() {
+                recorded = true;
+                break;
+            }
+            tokio::select! {
+                _ = &mut first => panic!("the check is still running after the overrun"),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        assert!(recorded, "the overrun is recorded while the check runs");
         assert_waits(&slots, "test", "simulated check").await;
+        tokio::time::pause();
 
         let ((), overrun) = first.await;
         assert!(overrun.is_some());

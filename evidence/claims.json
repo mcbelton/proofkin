@@ -679,6 +679,7 @@
         "lib::shares::only_folders_with_worktrees_take_pull_request_steps",
         "lib::pulls::only_task_branches_are_asked_for",
         "lib::pulls::a_description_closes_the_issues_and_names_who_asked",
+        "lib::pulls::live_check_ci_fix_20261129_0906",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
     },
