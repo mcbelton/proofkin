@@ -26,6 +26,9 @@ pub const MAX_PATCH_BYTES: usize = 1 << 20;
 /// carry it (see [`crate::github::branch_proof`]).
 pub const NOTES_REF: &str = "proofkin";
 
+// Local bookkeeping for resuming a PR step. Not part of its signed proof or pushed notes.
+pub(crate) const PR_UPDATES_REF: &str = "proofkin-pr-updates";
+
 type GitLock = Mutex<()>;
 
 /// Worktree creation and notes share a lock only when they use the same Git directory.
@@ -39,6 +42,15 @@ fn repo_lock(common: PathBuf) -> Arc<GitLock> {
     let lock = Arc::new(GitLock::new(()));
     locks.insert(common, Arc::downgrade(&lock));
     lock
+}
+
+/// The lock of `repo`'s Git directory, from `common` as `git rev-parse --git-common-dir`
+/// printed it in `repo`.
+fn lock_of(repo: &Path, common: &str) -> Result<Arc<GitLock>> {
+    let common = repo.join(common);
+    Ok(repo_lock(common.canonicalize().with_context(|| {
+        format!("resolving {}", common.display())
+    })?))
 }
 
 pub struct Worktree {
@@ -60,6 +72,12 @@ pub struct Worktree {
 pub struct Applied {
     pub merged: bool,
     pub conflicts: Vec<String>,
+}
+
+/// Git's merge result before the model or checks can change it.
+pub(crate) struct PendingMerge {
+    pub conflicts: Vec<String>,
+    tree: String,
 }
 
 /// A file with conflict markers in what a task changed, and their lines (see
@@ -273,12 +291,7 @@ impl Worktree {
         let (Some(common), Some(base), None) = (lines.next(), lines.next(), lines.next()) else {
             bail!("git did not report its common directory and base commit");
         };
-        let common = repo.join(common);
-        let git_lock = repo_lock(
-            common
-                .canonicalize()
-                .with_context(|| format!("resolving {}", common.display()))?,
-        );
+        let git_lock = lock_of(repo, common)?;
         let guard = git_lock.lock().await;
         let path = root.join(branch.replace('/', "-"));
         let path_arg = path.to_string_lossy().into_owned();
@@ -298,6 +311,152 @@ impl Worktree {
             hooks,
             unfinished: None,
         })
+    }
+
+    /// Starts from the PR's known head without advancing its branch until a push succeeds.
+    pub(crate) async fn for_merge(
+        repo: &Path,
+        root: &Path,
+        branch: &str,
+        head: &str,
+    ) -> Result<Self> {
+        let hooks = root.join(".no-hooks");
+        std::fs::create_dir_all(&hooks)?;
+        let common = git(repo, &hooks, &["rev-parse", "--git-common-dir"]).await?;
+        let git_lock = lock_of(repo, common.trim())?;
+        let guard = git_lock.lock().await;
+        let path = root.join(format!("pr-{}", uuid::Uuid::new_v4().simple()));
+        let path_arg = path.to_string_lossy();
+        let branch_ref = format!("refs/heads/{branch}");
+        let local = git(repo, &hooks, &["rev-parse", "--verify", &branch_ref]).await?;
+        if local.trim() != head {
+            bail!("the local branch {branch} moved on from the pull request's head");
+        }
+        git(
+            repo,
+            &hooks,
+            &["worktree", "add", "--detach", &path_arg, head],
+        )
+        .await?;
+        drop(guard);
+        Ok(Self {
+            repo: repo.to_owned(),
+            git_lock,
+            path,
+            branch: branch.to_owned(),
+            base: head.to_owned(),
+            hooks,
+            unfinished: None,
+        })
+    }
+
+    /// Merges the fetched base commit without committing, even on a fast-forward.
+    /// `None`: that base is already an ancestor of the PR head.
+    pub(crate) async fn merge_base(&self, base: &str) -> Result<Option<PendingMerge>> {
+        let mut args = COMMITTER.to_vec();
+        args.extend([
+            "-c",
+            "rerere.enabled=false",
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "--no-edit",
+            "--no-autostash",
+            base,
+        ]);
+        let result = git(&self.path, &self.hooks, &args).await;
+        let conflicts = self.unmerged().await?;
+        if conflicts.is_empty() {
+            result?;
+        }
+        let head = git(
+            &self.path,
+            &self.hooks,
+            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+        )
+        .await;
+        if conflicts.is_empty() && head.is_err() {
+            return Ok(None);
+        }
+        if head?.trim() != base {
+            bail!("Git didn't merge the expected base commit");
+        }
+        if !conflicts.is_empty() {
+            // Snapshot Git's merge, including its markers, to stage only the resolution later.
+            git(&self.path, &self.hooks, &["add", "-A"]).await?;
+        }
+        let tree = self.resolution_tree().await?;
+        Ok(Some(PendingMerge { conflicts, tree }))
+    }
+
+    /// Stages the resolution on top of Git's merge rather than taking the model's index.
+    pub(crate) async fn stage_resolution(&self, merge: &PendingMerge) -> Result<Vec<Markers>> {
+        git(&self.path, &self.hooks, &["read-tree", &merge.tree]).await?;
+        for chunk in merge.conflicts.chunks(32) {
+            // A rename conflict can name paths already absent from both tree and workspace.
+            // update-index accepts those paths and doesn't recurse into directories.
+            let mut args = vec!["update-index", "--add", "--remove", "--"];
+            args.extend(chunk.iter().map(String::as_str));
+            git(&self.path, &self.hooks, &args).await?;
+        }
+        let outside = git(
+            &self.path,
+            &self.hooks,
+            &["diff", "--name-only", "--no-renames", "-z"],
+        )
+        .await?;
+        if !outside.is_empty() {
+            bail!("the merge resolution changed files other than the conflicts");
+        }
+        self.index_markers(None).await
+    }
+
+    pub(crate) async fn resolution_tree(&self) -> Result<String> {
+        Ok(git(&self.path, &self.hooks, &["write-tree"])
+            .await?
+            .trim()
+            .to_owned())
+    }
+
+    /// Commits exactly the verified tree and the two pinned parents, not any model commits.
+    pub(crate) async fn commit_merge(
+        &self,
+        tree: &str,
+        base: &str,
+        message: &str,
+    ) -> Result<String> {
+        let mut args = COMMITTER.to_vec();
+        args.extend([
+            "commit-tree",
+            tree,
+            "-p",
+            &self.base,
+            "-p",
+            base,
+            "--no-gpg-sign",
+            "-m",
+            message,
+        ]);
+        Ok(git(&self.path, &self.hooks, &args).await?.trim().to_owned())
+    }
+
+    /// A local fast-forward after a successful push; fetch refuses checked-out branches.
+    pub(crate) async fn record_merge(&self, commit: &str) -> Result<()> {
+        let refspec = format!("{commit}:refs/heads/{}", self.branch);
+        git(
+            &self.repo,
+            &self.hooks,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                ".",
+                &refspec,
+            ],
+        )
+        .await
+        .map(drop)
     }
 
     /// Has what is left in the worktree committed to its branch with `message` if the
@@ -370,16 +529,7 @@ impl Worktree {
             .await
             .context("running git (is it installed and on PATH?)")?;
         // It fails when files have conflicts too, having merged them: they are unmerged.
-        let conflicts: Vec<String> = git(
-            &self.path,
-            &self.hooks,
-            &["diff", "--name-only", "--diff-filter=U", "-z"],
-        )
-        .await?
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
+        let conflicts = self.unmerged().await?;
         if !out.status.success() && conflicts.is_empty() {
             if self.lacks_bases(patch).await? {
                 bail!(
@@ -397,6 +547,19 @@ impl Worktree {
             merged: true,
             conflicts,
         })
+    }
+
+    async fn unmerged(&self) -> Result<Vec<String>> {
+        Ok(git(
+            &self.path,
+            &self.hooks,
+            &["diff", "--name-only", "--diff-filter=U", "-z"],
+        )
+        .await?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
     }
 
     /// Whether this repository lacks a version of a file `patch` was made on (a blob its
@@ -465,18 +628,11 @@ impl Worktree {
     /// them, by file; empty if there are none. New files of build and tool caches don't
     /// count: they aren't committed (see [`Worktree::commit`]).
     pub async fn conflict_markers(&self) -> Result<Vec<Markers>> {
+        // Everything is staged in a copy of the worktree's index, so new files count too
+        // and its own index stays as it is.
         let index = self.copy_index().await?;
         index.git(&["add", "-A"]).await?;
-        let args = ["diff", "--cached", "--no-color", "--check", &self.base];
-        let out = index.command(&args).output().await.context("running git")?;
-        // It exits with 2 when it finds any.
-        if !matches!(out.status.code(), Some(0..=3)) {
-            bail!(
-                "git diff failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let mut found = parse_markers(&String::from_utf8_lossy(&out.stdout));
+        let mut found = self.index_markers(Some(&index.path)).await?;
         // The base commit's files and folders, read only if a file is named like a cache: one
         // it doesn't have is left out of the commit.
         if found
@@ -506,6 +662,32 @@ impl Worktree {
             });
         }
         Ok(found)
+    }
+
+    async fn index_markers(&self, index: Option<&Path>) -> Result<Vec<Markers>> {
+        let args = [
+            "diff",
+            "--cached",
+            "--no-color",
+            "--check",
+            self.base.as_str(),
+        ];
+        let mut cmd = Command::from(git_command(&self.path, &self.hooks, &args));
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+        let out = cmd
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("running git")?;
+        if !matches!(out.status.code(), Some(0..=3)) {
+            bail!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(parse_markers(&String::from_utf8_lossy(&out.stdout)))
     }
 
     /// Commits everything the task changed but build and tool caches (see
@@ -579,11 +761,15 @@ impl Worktree {
 
     /// Attaches `text` to `commit` as a note under [`NOTES_REF`].
     pub async fn note(&self, commit: &str, text: &str) -> Result<()> {
+        self.note_under(NOTES_REF, commit, text).await
+    }
+
+    pub(crate) async fn note_under(&self, reference: &str, commit: &str, text: &str) -> Result<()> {
         let _lock = self.git_lock.lock().await;
         let file = self.path.with_extension("note");
         std::fs::write(&file, text)?;
         let file_arg = file.to_string_lossy().into_owned();
-        let notes_ref = format!("--ref={NOTES_REF}");
+        let notes_ref = format!("--ref={reference}");
         let result = git(
             &self.path,
             &self.hooks,
@@ -700,10 +886,18 @@ fn unstage_caches(worktree: &Path, hooks: &Path) -> Result<Vec<String>> {
 
 /// The note under [`NOTES_REF`] on commit `rev` of `repo`, if it has one.
 pub async fn read_note(repo: &Path, rev: &str) -> Result<Option<String>> {
+    read_note_under(repo, NOTES_REF, rev).await
+}
+
+pub(crate) async fn read_note_under(
+    repo: &Path,
+    reference: &str,
+    rev: &str,
+) -> Result<Option<String>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo)
-        .args(["notes", &format!("--ref={NOTES_REF}"), "show", rev])
+        .args(["notes", &format!("--ref={reference}"), "show", rev])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -841,6 +1035,44 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_resolution_can_remove_paths_from_a_rename_conflict() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        let branch = "p2p/boss/rename";
+        let ours = Worktree::create(repo.path(), root.path(), branch)
+            .await
+            .unwrap();
+        std::fs::rename(ours.path.join("a.txt"), ours.path.join("ours.txt")).unwrap();
+        let (work, _) = ours.commit("Rename to ours.txt").await.unwrap();
+        let head = work.commit.unwrap();
+        drop(ours);
+
+        std::fs::rename(repo.path().join("a.txt"), repo.path().join("theirs.txt")).unwrap();
+        commit_all(repo.path(), &hooks, "Rename to theirs.txt").await;
+        let base = git(repo.path(), &hooks, &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let wt = Worktree::for_merge(repo.path(), root.path(), branch, &head)
+            .await
+            .unwrap();
+        let merge = wt.merge_base(base.trim()).await.unwrap().unwrap();
+        assert!(merge.conflicts.iter().any(|name| name == "a.txt"));
+        assert!(!wt.path.join("a.txt").exists());
+
+        std::fs::remove_file(wt.path.join("theirs.txt")).unwrap();
+        assert!(wt.stage_resolution(&merge).await.unwrap().is_empty());
+        let tree = wt.resolution_tree().await.unwrap();
+        assert_eq!(
+            git(&wt.path, &hooks, &["ls-tree", "--name-only", &tree])
+                .await
+                .unwrap()
+                .trim(),
+            "ours.txt"
+        );
     }
 
     /// A repository where a task changed `a.txt` from `base` to `work`, and which then changed

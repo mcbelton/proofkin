@@ -1378,9 +1378,22 @@ ship after ok pr @alice:shop
   waits, and on a tracked run its issue is **In review**. Merging is up to the
   repository's reviewers: branch protection still decides what merging needs. A
   `timeout=` on the step stops the wait; the pull request stays open.
+- If GitHub says the open pull request has conflicts, the folder's agent fetches and
+  merges its base branch into the pull request's branch, at most once per base commit.
+  A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
+  conflicts, the agent gives its model just those files to resolve, with two attempts
+  and the `verify=` checks of the step that made the branch's work. It won't commit
+  conflict markers or a resolution that fails those checks. It rechecks the pull request
+  before pushing so it doesn't update a branch for a conflict that's out of date.
+  The step's progress and a pull request comment say what happened; for a model resolution,
+  the comment names the files, the model and the checks that passed. If the resolution
+  fails or the agent serves no model provider, they say which conflicts need resolving by
+  hand and the step keeps waiting. The signed work is still the earlier commit: the comment
+  makes clear that the merge commit came after the sign-offs and a person still merges the pull
+  request. Use `update=off` on the `pr` step to leave its branch alone.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   finds the pull request it opened and follows that one.
-- It takes no options for a model, only `timeout=`, `issue=` and `reviewers=`. It needs
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=` and `update=off`. It needs
   edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
   request steps. An older agent never says that its folder does, so it is never sent one.
 
@@ -1505,7 +1518,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | Instead of a model, the folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=` and `reviewers=`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=` and `update=off`. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's own words when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |

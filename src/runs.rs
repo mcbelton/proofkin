@@ -397,6 +397,7 @@ impl RunRecord {
             effort: task.effort.clone(),
             pr: false,
             reviewers: None,
+            update_off: false,
             changes: None,
             base: None,
         };

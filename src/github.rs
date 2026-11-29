@@ -323,6 +323,52 @@ impl GithubCredentials {
             .map(drop)
     }
 
+    /// Fetches the actual base of a pull request (which may have been retargeted).
+    pub(crate) async fn fetch_pr_base(&self, repo: &Repo, branch: &str) -> Result<String> {
+        let source = format!("refs/heads/{branch}");
+        let target = format!("refs/remotes/origin/{branch}");
+        let dir = Some(repo.path.as_path());
+        self.git(dir, &["check-ref-format", &source]).await?;
+        let refspec = format!("+{source}:{target}");
+        self.git(dir, &["fetch", "-q", "--no-tags", "origin", &refspec])
+            .await?;
+        self.git(
+            dir,
+            &["rev-parse", "--verify", &format!("{target}^{{commit}}")],
+        )
+        .await
+    }
+
+    /// Publishes a merge made on `head`, but only if the remote branch is still at `head`.
+    /// The lease also prevents recreating a branch that was deleted while the model worked.
+    pub(crate) async fn push_pr_merge(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        commit: &str,
+    ) -> Result<()> {
+        if !crate::pulls::task_branch_ok(branch) {
+            bail!("only branches agents' tasks made (p2p/...) are pushed from here");
+        }
+        let dir = Some(repo.path.as_path());
+        let parent = self
+            .git(dir, &["rev-parse", &format!("{commit}^1")])
+            .await?;
+        if parent != head {
+            bail!("the merge commit doesn't build on the pull request's head");
+        }
+        let target = format!("refs/heads/{branch}");
+        let lease = format!("--force-with-lease={target}:{head}");
+        let refspec = format!("{commit}:{target}");
+        self.git(
+            dir,
+            &["push", "-q", "--no-verify", &lease, "origin", &refspec],
+        )
+        .await
+        .map(drop)
+    }
+
     /// Deletes task branch `branch`: on GitHub first (if it was pushed), then in the
     /// clone, so a failure leaves it listed to try again.
     pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> Result<()> {
