@@ -602,6 +602,8 @@ In terminal 2, once `+ worker` appears:
 | `/ask <provider> [--model <name>] [--effort <level>] <prompt>` | Run a task locally (needs `--providers`), on that model and [reasoning effort](#models) if given |
 | `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down |
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`), in dependency order |
+| `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
+| `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `/squads` | List your squads and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -889,6 +891,31 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   steps its work could be sent back to, what would run then and the other peers and
   folders the plan check accepts for it; or why it can't be resumed (`refused`).
 
+#### Plans learn from their runs
+
+When a plan finishes, whatever its verdict, the boss's own model writes up to five
+one-line suggestions for future plans. It uses runtime facts: which peers ran the steps,
+how long they took, why attempts ended, check results and times, sign-off rounds and notes,
+and moves between squad members. It never sees step output, check output or Microsoft 365
+content. Failure reasons are redacted and limited to 300 characters; notes from sign-offs
+on marked work are left out.
+
+New lessons appear at the end of the run's report under **Lessons** and go into the
+**Knowledge** topic `plan-lessons`, with the run's id and date. A lesson already there
+(ignoring case and punctuation) isn't added twice. The topic keeps the newest 50 and
+retains Microsoft 365 sensitivity labels from the runs, so a step's `context=` only
+shares it with recipients who may have those labels, as with `save=`. The drafter
+reads the newest 20 as advice; they don't change the plan check.
+
+Add `retro: off` to a plan to skip that run's retrospective, or use
+`proofkin plans retro off --profile P` to stop writing lessons for that profile (`on`
+to start again). A profile with no model signed in skips retrospectives and says so once.
+Existing lessons remain. To remove an individual lesson, open `plan-lessons` in
+**Knowledge** and choose **Delete lesson**, or find its id after `lesson:` in
+`proofkin kb show plan-lessons --profile P` and run
+`proofkin kb remove plan-lessons --lesson ID --profile P`. Removing a lesson doesn't
+rewrite the report of the run that added it.
+
 #### Drafting a plan with a model
 
 Your profile's own model can write a plan for you, from a goal in your words or from a
@@ -968,7 +995,9 @@ plan, then run it yourself.
   - whether Work IQ is signed in and changes are on;
   - the main tracker and, if linked, the tasks tracker's repository and visibility;
   - the playbooks, including `brief` as an example of work outside a code repository.
-- Never file contents, knowledge text, tokens, Microsoft 365 content or past results. The
+- **Lessons from earlier runs:** the newest 20 planning lessons, as external content.
+  They advise the draft without granting access or changing the plan check.
+- Never file contents, other knowledge text, tokens, Microsoft 365 content or past step results. The
   model works read-only in an empty folder with no tools, as a [factory](#the-agent-factory)
   draft's does. Since it is the profile's own model, an agent that runs no tasks for
   peers (no `--providers`) can still draft.
@@ -1377,6 +1406,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
 | `track: #N`, `track: title` or `track: off` | Chooses how the run is [tracked on GitHub](#tracked-work). |
+| `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to the tracker's repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
@@ -3128,8 +3158,9 @@ against call budgets.
   and every file matches ([The agent factory](#the-agent-factory)).
 - A plan your model drafts is data: the model works read-only in an empty folder with no
   tools, and sees names (peers, folders, checks, skills, topics), never file contents,
-  knowledge text, tokens or Microsoft 365 content. Secrets in the goal are redacted, and an
-  issue's text comes as external content. Drafting runs, grants and sends nothing: only your
+  knowledge text other than planning lessons, tokens or Microsoft 365 content. Secrets in the
+  goal are redacted; an issue's text and earlier runs' lessons come as external content.
+  Drafting runs, grants and sends nothing: only your
   **Run plan** (or `/plan`) starts it, through the plan check
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
 

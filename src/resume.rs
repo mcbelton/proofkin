@@ -907,6 +907,7 @@ impl ReadyResume {
             work_log: WorkLog::with(resumed.workiq.clone()),
             resume: resumed.resume(),
             notices: self.notices.clone(),
+            retro: crate::retro::Trace::new(&self.ready),
             ..RunContext::default()
         };
         // The reused steps' issues ended with the run they ran in, unless a sign-off has one
@@ -944,6 +945,15 @@ impl ReadyResume {
             }
             run.tracked = Some(tracked);
         }
+        crate::retro::finish(
+            agent.local_executor(),
+            &self.profile,
+            &self.ready,
+            &ctx.retro,
+            &mut run,
+            |line| eprintln!("{line}"),
+        )
+        .await;
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }

@@ -29,6 +29,12 @@ const line = (text, what, given = defaults) => {
 const fixed = (text, edits) => planText.applyFix(text, edits);
 
 const cases = [
+  ["Builder preserves a run's retrospective opt-out",
+    planText.formatPlan(planText.parsePlan("retro: off\na @x Do it")).text,
+    "retro: off\n\na @x Do it"],
+  ["A retrospective line in a continuation is task text",
+    planText.formatPlan(planText.parsePlan("a @x Do it\n  retro: off")).text,
+    "a @x Do it\n  retro: off"],
   // Skills clicked in an empty plan start a step, then add up.
   ["skill in an empty plan", part("|", "skill=adr"), "step1 @worker:repo skill=adr [What to do]"],
   ["a second skill", part("step1 @worker:repo skill=adr |What to do", "skill=api-contract"),
