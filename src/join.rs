@@ -1,19 +1,26 @@
 //! Review, prepare and redeem a machine invite on the worker.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
+use iroh::EndpointId;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::auth::ProviderTools;
 use crate::gh_auth::{Gh, GhCli};
-use crate::github::{GithubCredentials, RepoStore, link_url, parse_repo};
+use crate::github::{CloneUpdate, GithubCredentials, RepoStore, link_url, parse_repo};
 use crate::invite::Invite;
 use crate::profile::{ClaudeAuth, DEFAULT_GITHUB_HOST, GithubAuth, validate_name};
+use crate::shares::DATA_SHARE;
+use crate::store::write_atomic;
 use crate::trust::DEFAULT_TASKS_PER_HOUR;
 use crate::{Access, Network, Profile, Provider, TrustedPeer};
 
@@ -40,6 +47,26 @@ pub struct Joined {
     pub network: Network,
 }
 
+#[derive(Deserialize, Serialize)]
+struct PendingJoin {
+    boss_id: EndpointId,
+    name: String,
+    /// The canonical paths of the invited folders we prepared, by name.
+    folders: BTreeMap<String, PathBuf>,
+}
+
+impl PendingJoin {
+    fn load(path: &Path) -> Result<Option<Self>> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
 impl JoinArgs {
     pub async fn join(self, bridge: &Path) -> Result<Joined> {
         let invite = Invite::parse(&self.code)?;
@@ -61,7 +88,8 @@ impl JoinArgs {
         review(&invite, &profile, provider, self.yes)?;
 
         // Neither the profile, its identity nor the shared folders are written during preflight.
-        check_target(&profile, &invite)?;
+        let pending_path = profile.dir.join("join-pending.json");
+        check_target(&profile, &invite, &pending_path)?;
         require_program("git", "install Git and put it on PATH").await?;
         let github = if invite.setup.shares.iter().any(|f| f.repo.is_some()) {
             Some(github_account(&mut profile).await?)
@@ -78,15 +106,30 @@ impl JoinArgs {
         }
 
         let _instance = profile.lock_instance()?;
-        check_target(&profile, &invite)?;
+        let prepared = check_target(&profile, &invite, &pending_path)?;
         let key = profile.identity()?;
         ensure!(
             key.public() != invite.boss.addr.id,
             "this is the boss's own profile"
         );
         profile.save()?;
-        prepare_folders(&profile, &invite, github.as_ref()).await?;
-        invite.submit(key, network).await?;
+        if let Some(repos) = prepared {
+            refresh_folders(&repos, github.as_ref()).await?;
+        } else {
+            let folders = prepare_folders(&profile, &invite, github.as_ref()).await?;
+            let pending = PendingJoin {
+                boss_id: invite.boss.addr.id,
+                name: invite.name.clone(),
+                folders,
+            };
+            write_atomic(&pending_path, &serde_json::to_vec_pretty(&pending)?)?;
+        }
+        invite.submit(key, network).await.map_err(|e| {
+            anyhow!(
+                "the boss didn't answer ({:#}); run the same proofkin join command again",
+                e
+            )
+        })?;
 
         // A refusal (or loss of the reply) must not leave the boss with task access here.
         profile.update_trust(|trust| {
@@ -108,6 +151,8 @@ impl JoinArgs {
             });
             Ok(())
         })?;
+        fs::remove_file(&pending_path)
+            .with_context(|| format!("removing {}", pending_path.display()))?;
         Ok(Joined {
             boss: invite.boss.name,
             profile: profile.name,
@@ -175,25 +220,105 @@ fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> 
     Ok(())
 }
 
-fn check_target(profile: &Profile, invite: &Invite) -> Result<()> {
+fn check_target(
+    profile: &Profile,
+    invite: &Invite,
+    pending_path: &Path,
+) -> Result<Option<RepoStore>> {
     ensure!(
         profile.trust()?.peers.is_empty(),
         "profile '{}' already has peers; choose a fresh worker profile",
         profile.name
     );
-    let shares = profile.shares()?;
-    let repos = RepoStore::load(&profile.repos_path())?;
-    for folder in &invite.setup.shares {
+    let pending = PendingJoin::load(pending_path)?;
+    if let Some(pending) = &pending {
         ensure!(
-            shares.get(&folder.name).is_none()
-                && repos.repos.iter().all(|r| r.name != folder.name)
-                && !profile.repos_dir().join(&folder.name).try_exists()?,
-            "folder '{}' already exists for profile '{}'; choose a fresh worker profile",
-            folder.name,
+            pending.boss_id == invite.boss.addr.id && pending.name == invite.name,
+            "profile '{}' has a pending join for another invite; choose a fresh worker profile",
             profile.name
         );
     }
-    Ok(())
+    let conflict = |name: &str| {
+        anyhow!(
+            "folder '{name}' already exists for profile '{}'; choose a fresh worker profile",
+            profile.name
+        )
+    };
+    let check_folder = |name: &str, path: &Path| -> Result<()> {
+        if let Some(expected) = pending.as_ref().and_then(|p| p.folders.get(name))
+            && canonical_folder(path)? == *expected
+        {
+            return Ok(());
+        }
+        Err(conflict(name))
+    };
+
+    let shares = profile.shares()?;
+    for share in shares.shares.iter().filter(|s| s.name != DATA_SHARE) {
+        check_folder(&share.name, &share.path)?;
+    }
+    let repos = RepoStore::load(&profile.repos_path())?;
+    for repo in &repos.repos {
+        check_folder(&repo.name, &repo.path)?;
+    }
+
+    let root = profile.repos_dir();
+    let mut remaining: BTreeSet<_> = pending
+        .as_ref()
+        .map(|p| p.folders.values().map(PathBuf::as_path).collect())
+        .unwrap_or_default();
+    match fs::read_dir(&root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                ensure!(
+                    !remaining.is_empty()
+                        && entry.file_type()?.is_dir()
+                        && remaining.remove(canonical_folder(&entry.path())?.as_path()),
+                    conflict(&entry.file_name().to_string_lossy())
+                );
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", root.display())),
+    }
+
+    let Some(pending) = &pending else {
+        return Ok(None);
+    };
+    let changed = || {
+        anyhow!(
+            "folders for profile '{}' no longer match the pending join; choose a fresh worker profile",
+            profile.name
+        )
+    };
+    ensure!(
+        remaining.is_empty()
+            && pending.folders.len() == invite.setup.shares.len()
+            && shares.shares.len() == pending.folders.len() + 1
+            && repos.repos.len()
+                == invite
+                    .setup
+                    .shares
+                    .iter()
+                    .filter(|f| f.repo.is_some())
+                    .count(),
+        changed()
+    );
+    for folder in &invite.setup.shares {
+        ensure!(shares.get(&folder.name).is_some(), changed());
+        if let Some(slug) = &folder.repo {
+            let repo = repos.get(&folder.name).map_err(|_| changed())?;
+            let (host, slug) = parse_repo(slug, github_selection(profile).0)?;
+            ensure!(repo.host == host && repo.slug == slug, changed());
+        }
+    }
+    Ok(Some(repos))
+}
+
+fn canonical_folder(path: &Path) -> Result<PathBuf> {
+    path.canonicalize()
+        .with_context(|| format!("finding {}", path.display()))
 }
 
 async fn require_program(program: &str, hint: &str) -> Result<()> {
@@ -262,10 +387,12 @@ async fn prepare_folders(
     profile: &Profile,
     invite: &Invite,
     github: Option<&GithubCredentials>,
-) -> Result<()> {
+) -> Result<BTreeMap<String, PathBuf>> {
     let root = profile.repos_dir();
     let checks = &invite.setup.checks;
+    let mut folders = BTreeMap::new();
     for folder in &invite.setup.shares {
+        let path = root.join(&folder.name);
         if let Some(repo) = &folder.repo {
             let github = github.context("missing GitHub account for the invited repository")?;
             let (host, slug) = parse_repo(repo, &github.host)?;
@@ -281,10 +408,10 @@ async fn prepare_folders(
             )
             .await?;
         } else {
-            std::fs::create_dir_all(&root)?;
-            let path = root.join(&folder.name);
-            std::fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
+            fs::create_dir_all(&root)?;
+            fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
         }
+        folders.insert(folder.name.clone(), canonical_folder(&path)?);
     }
     if !invite.setup.shares.is_empty() {
         profile.update_shares(|shares| {
@@ -303,6 +430,20 @@ async fn prepare_folders(
             }
             Ok(())
         })?;
+    }
+    Ok(folders)
+}
+
+async fn refresh_folders(repos: &RepoStore, github: Option<&GithubCredentials>) -> Result<()> {
+    for repo in &repos.repos {
+        let github = github.context("missing GitHub account for the invited repository")?;
+        let updated = github
+            .update_clone(repo, Duration::ZERO)
+            .await
+            .with_context(|| format!("updating the clone for folder '{}'", repo.name))?;
+        if let CloneUpdate::Kept { head, why } = updated {
+            eprintln!("Keeping folder '{}' at {head}: {why}", repo.name);
+        }
     }
     Ok(())
 }

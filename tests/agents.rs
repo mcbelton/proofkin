@@ -4447,8 +4447,8 @@ async fn join_output(mut command: tokio::process::Command) -> std::process::Outp
         .unwrap()
 }
 
-async fn issue_worker_invite(home: &std::path::Path, setup: &[&str]) -> String {
-    let mut command = join_command(home, &["invite", "laptop", "--profile", "boss"]);
+async fn issue_worker_invite(home: &std::path::Path, name: &str, setup: &[&str]) -> String {
+    let mut command = join_command(home, &["invite", name, "--profile", "boss"]);
     command.args(setup);
     let out = join_output(command).await;
     assert!(
@@ -4537,23 +4537,19 @@ fn join_repo_command(
     command
 }
 
-#[tokio::test]
-async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
-    use std::io::Write as _;
+async fn start_join_boss(
+    home: &std::path::Path,
+    listen: &str,
+) -> (
+    tokio::process::Child,
+    tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+) {
     use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let home = tempfile::tempdir().unwrap();
     let mut boss = join_command(
-        home.path(),
-        &[
-            "--name",
-            "boss",
-            "--network",
-            "local",
-            "--listen",
-            "127.0.0.1:0",
-        ],
+        home,
+        &["--name", "boss", "--network", "local", "--listen", listen],
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -4570,19 +4566,34 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     })
     .await
     .unwrap();
-    let boss_profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    (boss, boss_lines)
+}
 
+async fn stop_join_agent(agent: &mut tokio::process::Child) {
+    drop(agent.stdin.take());
+    assert!(
+        timeout(Duration::from_secs(15), agent.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+fn join_test_repo(
+    home: &std::path::Path,
+) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let seed = git_repo();
-    let origin = home.path().join("origin.git");
-    let origin = origin.to_str().unwrap();
+    let origin_path = home.join("origin.git");
+    let origin = origin_path.to_str().unwrap();
     git(seed.path(), &["branch", "-M", "main"]);
     git(
-        home.path(),
+        home,
         &["init", "-q", "--bare", "--initial-branch=main", origin],
     );
     git(seed.path(), &["push", "-q", origin, "main"]);
     // Real repo linking, with Git redirecting just this slug to the local repository.
-    let git_config = home.path().join("test.gitconfig");
+    let git_config = home.join("test.gitconfig");
     let repo_url = proofkin::github::GithubCredentials {
         user: "test-user".into(),
         host: "github.com".into(),
@@ -4590,7 +4601,7 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     }
     .url("acme/app");
     git(
-        home.path(),
+        home,
         &[
             "config",
             "--file",
@@ -4599,9 +4610,23 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
             &repo_url,
         ],
     );
+    (seed, origin_path, git_config)
+}
+
+#[tokio::test]
+async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let (mut boss, mut boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let boss_profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let (_seed, _origin, git_config) = join_test_repo(home.path());
     let check = exists_check("README.md");
     let code = issue_worker_invite(
         home.path(),
+        "laptop",
         &[
             "--share",
             "app=acme/app",
@@ -4739,15 +4764,135 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     assert_eq!(e.checks[0].command, check);
     assert_eq!(e.checks[0].output.trim(), "demo");
     for agent in [&mut worker, &mut boss] {
-        drop(agent.stdin.take());
+        stop_join_agent(agent).await;
+    }
+}
+
+#[tokio::test]
+async fn join_retries_the_same_invite_and_fast_forwards_the_prepared_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let (seed, origin, git_config) = join_test_repo(home.path());
+    let profile = join_test_provider(home.path(), "laptop");
+
+    // Issue a LAN invite while the boss has an address, then take it offline.
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let code = issue_worker_invite(
+        home.path(),
+        "laptop",
+        &["--share", "app=acme/app", "--share", "scratch"],
+    )
+    .await;
+    let different = issue_worker_invite(home.path(), "tablet", &[]).await;
+    let ticket = proofkin::invite::Invite::parse(&code).unwrap().boss;
+    let listen = ticket
+        .addr
+        .ip_addrs()
+        .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+        .expect("the boss published its loopback address")
+        .to_string();
+    stop_join_agent(&mut boss).await;
+
+    let join = |code: &str| {
+        join_output(join_repo_command(
+            home.path(),
+            &["join", code, "--profile", "laptop", "--yes"],
+            &git_config,
+        ))
+    };
+    let out = join(&code).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && error.contains("the boss didn't answer (")
+            && error.contains("run the same proofkin join command again"),
+        "{error}"
+    );
+    assert!(!error.contains(&code));
+    assert!(profile.trust().unwrap().peers.is_empty());
+    let pending = profile.dir.join("join-pending.json");
+    let saved = std::fs::read(&pending).unwrap();
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    let shares = profile.shares().unwrap();
+    let app = &repos.get("app").unwrap().path;
+    let scratch = &shares.get("scratch").unwrap().path;
+    let record: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({
+            "boss_id": ticket.addr.id,
+            "name": "laptop",
+            "folders": {
+                "app": app.canonicalize().unwrap(),
+                "scratch": scratch.canonicalize().unwrap(),
+            },
+        })
+    );
+    assert!(app.join("README.md").is_file());
+    for folder in [app, scratch] {
+        std::fs::write(folder.join("local.txt"), "keep this").unwrap();
+    }
+    commit_file(seed.path(), "remote.txt", "new upstream commit\n");
+    git(
+        seed.path(),
+        &["push", "-q", origin.to_str().unwrap(), "main"],
+    );
+    assert!(!app.join("remote.txt").exists());
+
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), &listen).await;
+    let out = join(&different).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("pending join for another invite"),
+        "{error}"
+    );
+
+    let extra = home.path().join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    for name in ["extra", "scratch"] {
+        profile
+            .update_shares(|store| store.add(name, &extra, Access::ReadOnly).map(drop))
+            .unwrap();
+        let out = join(&code).await;
+        let error = String::from_utf8_lossy(&out.stderr);
         assert!(
-            timeout(Duration::from_secs(15), agent.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
+            !out.status.success() && error.contains(&format!("folder '{name}' already exists")),
+            "{error}"
+        );
+        profile
+            .update_shares(|store| {
+                *store = shares.clone();
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(std::fs::read(&pending).unwrap(), saved);
+    assert!(profile.trust().unwrap().peers.is_empty());
+
+    let out = join(&code).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!pending.exists());
+    assert_eq!(profile.shares().unwrap(), shares);
+    assert_eq!(
+        proofkin::github::RepoStore::load(&profile.repos_path()).unwrap(),
+        repos
+    );
+    for folder in [app, scratch] {
+        assert_eq!(
+            std::fs::read_to_string(folder.join("local.txt")).unwrap(),
+            "keep this"
         );
     }
+    assert!(app.join("remote.txt").is_file(), "the clone fast-forwarded");
+    let trust = profile.trust().unwrap();
+    assert_eq!(
+        trust.get(&ticket.addr.id).unwrap().shares,
+        ["app", "scratch"]
+    );
+    stop_join_agent(&mut boss).await;
 }
 
 #[tokio::test]
@@ -4755,6 +4900,7 @@ async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_ch
     let home = tempfile::tempdir().unwrap();
     let code = issue_worker_invite(
         home.path(),
+        "laptop",
         &[
             "--share",
             "app=acme/app",
@@ -4795,7 +4941,7 @@ async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_ch
 #[tokio::test]
 async fn join_yes_skips_the_prompt_but_still_checks_the_provider_sign_in() {
     let home = tempfile::tempdir().unwrap();
-    let code = issue_worker_invite(home.path(), &["--share", "scratch"]).await;
+    let code = issue_worker_invite(home.path(), "laptop", &["--share", "scratch"]).await;
     let out = join_output(join_command(home.path(), &["join", &code, "--yes"])).await;
     let said = String::from_utf8_lossy(&out.stdout);
     let error = String::from_utf8_lossy(&out.stderr);
@@ -4816,6 +4962,7 @@ async fn join_with_a_missing_tool_leaves_the_profile_and_folders_untouched() {
     let saved = std::fs::read(profile.dir.join("profile.json")).unwrap();
     let code = issue_worker_invite(
         home.path(),
+        "laptop",
         &["--share", "app=acme/app", "--model", "new-model"],
     )
     .await;
