@@ -20,7 +20,7 @@ use crate::evidence::{
     CHECK_TIMEOUT, Evidence, EvidenceKind, MAX_ATTEMPTS, retry_prompt, run_built_in, run_check,
     sha256_hex,
 };
-use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
+use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
 use crate::shares::{DATA_SHARE, Share, ShareInfo, ShareStore, effective_access};
 use crate::trust::{TrustStore, TrustedPeer};
@@ -4342,16 +4342,34 @@ impl Inner {
                     failed_before.join(", ")
                 ),
             };
-            self.send_progress(
-                id,
-                task_id,
-                Progress {
-                    attempt: Some(used),
-                    attempts: Some(attempts),
-                    ..Progress::new(Phase::Running, text)
-                },
-            );
-            let ran = match executor.execute(&prompt, &ctx).await {
+            let progress = Progress {
+                attempt: Some(used),
+                attempts: Some(attempts),
+                ..Progress::new(Phase::Running, text)
+            };
+            self.send_progress(id, task_id, progress.clone());
+            let activity = (task.provider == Provider::Copilot && !task.question_only)
+                .then(ActivityReporter::default);
+            let ran = if let Some(activity) = &activity {
+                activity
+                    .during(
+                        executor.execute_with_activity(&prompt, &ctx, Some(activity)),
+                        |activity| {
+                            self.send_progress(
+                                id,
+                                task_id,
+                                Progress {
+                                    activity: Some(activity),
+                                    ..progress.clone()
+                                },
+                            );
+                        },
+                    )
+                    .await
+            } else {
+                executor.execute(&prompt, &ctx).await
+            };
+            let ran = match ran {
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
                 Err(error) if task.question_only => return Err(error),
@@ -4365,7 +4383,30 @@ impl Inner {
                         used + 1
                     ));
                     stopped_before = true;
-                    prompt.prompt = crate::evidence::resume_prompt(&asked, &why);
+                    let changes = if let (Some(_), Some(wt)) = (&activity, &worktree) {
+                        match wt.diff_stat().await {
+                            Ok(stat) => Some(stat),
+                            Err(error) => {
+                                eprintln!(
+                                    "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                                    self.name
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let (checks, notes) = activity
+                        .as_ref()
+                        .map_or_else(Default::default, ActivityReporter::handoff);
+                    prompt.prompt = crate::evidence::resume_prompt(
+                        &asked,
+                        &why,
+                        changes.as_deref(),
+                        &checks,
+                        &notes,
+                    );
                     continue;
                 }
                 Err(e) => {

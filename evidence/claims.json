@@ -439,9 +439,10 @@
     {
       "id": "EDD-3",
       "area": "evidence",
-      "claim": "In a folder shared with --worktrees, each editing task works on its own git branch with hooks disabled; its work is committed and returned as a patch whose hash is signed (new files of build and tool caches the model made, such as __pycache__/, *.pyc, node_modules/ or a top-level target/, stay out unless the base commit has that folder, and the task's report names the files committed, the first 20 then how many more, and lists what was left out), the shared folder itself stays untouched, and another peer can apply the patch in its own worktree to check the work independently; a patch can't create symlinks or files the model itself may not write.",
+      "claim": "In a folder shared with --worktrees, each editing task works on its own git branch with hooks disabled; its work is committed and returned as a patch whose hash is signed (new files of build and tool caches the model made, such as __pycache__/, *.pyc, node_modules/ or a top-level target/, stay out unless the base commit has that folder, and the task's report names the files committed, the first 20 then how many more, and lists what was left out), the shared folder itself stays untouched, and another peer can apply the patch in its own worktree to check the work independently; a patch can't create symlinks or files the model itself may not write. Creating worktrees and attaching evidence notes uses a lock shared by worktrees of the same Git repository, not by unrelated repositories.",
       "tests": [
         "lib::worktree::tasks_commit_on_their_own_branch_and_patches_apply_elsewhere",
+        "lib::worktree::linked_worktrees_share_a_git_lock_but_separate_repositories_do_not",
         "lib::shares::data_folder_is_built_in_read_only_and_per_profile",
         "agents::worktree_tasks_commit_on_a_branch_and_another_peer_verifies_the_patch",
         "agents::a_task_with_skills_commits_with_its_title_as_the_subject",
@@ -1135,10 +1136,15 @@
     {
       "id": "LIVE-1",
       "area": "live status",
-      "claim": "A peer working on a task says what it is doing as it changes: its place in the queue for a task slot, each model attempt (told what failed before it), each check its runtime runs, and committing the work. The requester sees it live (CLI, web UI, and MCP and A2A task status), and each serving agent tells its peers how busy it is (tasks running and queued, and how many of them are theirs). A task says what it is part of on the requester's side (a step of a run, or a task), which the worker's activity and audit log show. Older peers ignore the new messages and fields.",
+      "claim": "A peer working on a task says what it is doing as it changes: its place in the queue for a task slot, each model attempt (told what failed before it), each check its runtime runs, and committing the work. The requester sees it live (CLI, web UI, and MCP and A2A task status), and each serving agent tells its peers how busy it is (tasks running and queued, and how many of them are theirs). A task says what it is part of on the requester's side (a step of a run, or a task), which the worker's activity and audit log show. Older peers ignore the new messages and fields. While a Copilot model runs, its progress carries its tool-call count, edit count and workspace-relative files, run_check outcomes, seconds since its last event and a short redacted note. Updates are at least 15 seconds apart, with a heartbeat after two quiet minutes. Running task cards and the CLI show the activity (only the web UI shows the note), with a warning on the card from ten minutes without an event. Claude and Codex retain the plain progress text; activity is not saved in run records.",
       "tests": [
         "agents::delegated_tasks_report_their_place_in_the_queue_and_the_worker_its_load",
         "agents::delegated_tasks_report_each_attempt_and_check",
+        "agents::copilot_activity_reaches_the_requester_as_part_of_running_progress",
+        "lib::llm::copilot::activity_counts_tools_and_relative_edits_and_tracks_each_checks_result",
+        "lib::llm::copilot::activity_keeps_three_first_lines_and_redacts_a_note_before_truncating_it",
+        "lib::llm::activity::activity_updates_coalesce_at_15_seconds_and_heartbeat_at_two_minutes",
+        "ui::running_task_cards_show_activity_and_warn_after_ten_minutes_without_events",
         "lib::protocol::progress_load_and_origins_keep_older_peers_working"
       ],
       "live": ["boss saw live what worker1 was doing on its step"]
@@ -1917,8 +1923,9 @@
     {
       "id": "EDD-12",
       "area": "evidence",
-      "claim": "A model run that stops before it finishes (it runs out of time, a Copilot run being allowed up to an hour of awake time, not counting its own checks (NET-8, EDD-11), or its provider fails) is a failed attempt: with attempts left, the next one goes on in the same worktree, told why the last run stopped, its progress saying it goes on from where the last run stopped and the result listing the stopped attempt; when it was the last attempt, what the model changed is committed to the task's branch before the error goes back, naming the branch and commit. A step whose task failed shows its peer's error alone: only a result that says it succeeded without the record its checks or sign-off need is suspect.",
+      "claim": "A model run that stops before it finishes (it runs out of time, a Copilot run being allowed up to an hour of awake time, not counting its own checks (NET-8, EDD-11), or its provider fails) is a failed attempt: with attempts left, the next one goes on in the same worktree, told why the last run stopped, its progress saying it goes on from where the last run stopped and the result listing the stopped attempt; when it was the last attempt, what the model changed is committed to the task's branch before the error goes back, naming the branch and commit. A step whose task failed shows its peer's error alone: only a result that says it succeeded without the record its checks or sign-off need is suspect. After a Copilot run stops, the next attempt gets the worktree diff stat against the task base (up to 30 changed files, including untracked work, without staging it), the checks the model ran and how they ended, and its last three short redacted first lines. It is told to go on from this work rather than read the code again.",
       "tests": [
+        "lib::worktree::a_retry_worktree_stat_names_at_most_30_files_without_staging_them",
         "agents::a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work",
         "lib::plan::a_failed_step_says_what_its_peer_said_and_only_a_success_needs_its_record"
       ]

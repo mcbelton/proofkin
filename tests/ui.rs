@@ -5228,6 +5228,21 @@ async fn the_page_follows_the_ux_guidelines() {
     agent.shutdown().await;
 }
 
+#[test]
+fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("task_activity.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the task card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The plan editor (ui/plan-text.js) keeps plans valid: its palette puts each part
 /// where the plan syntax expects it, the plan check's fixes change the text as they
 /// say, and the builder's model writes back the plan it read, each edit changing only

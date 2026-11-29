@@ -1000,6 +1000,14 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   failed (fmt)", "attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed",
   "attempt 2 of 3: the model is working, going on from where its last run stopped",
   "committing the work". The attempt comes first when a task has more than one.
+- **Copilot activity**: beneath the model's progress, the step shows its files changed
+  and edit count (or tool calls if it hasn't edited), the checks it ran (`✓` passed, `✗`
+  failed, `…` running), and how long since its last event. At ten minutes without an event,
+  it warns, for example, "no activity for 12 min". Updates come at most every 15 seconds
+  while events arrive, and every two minutes while quiet. The web UI also shows the first
+  line of the model's latest message (up to 140 characters, with secrets redacted); the CLI
+  leaves out that note. Claude and Codex keep the progress text above. Activity isn't saved
+  in the run record.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -1499,7 +1507,11 @@ review @alice:app verify=test Check the change:
   `timeout=`, which counts all of the step's time, stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
-  stopped, and the output says "The model's run stopped before it finished: …" then
+  stopped. After a Copilot run, the next attempt also sees the worktree's changes since
+  the task's base (`git diff --stat`, up to 30 files), its `run_check` outcomes, and the
+  first lines of its last three messages (short and redacted). It is told to pick up that
+  work and inspect only what it needs to finish. The output says "The model's run stopped
+  before it finished: …" then
   "Attempt 2 of 3, after the model's run stopped". If it was the last attempt, the task fails
   with that error, and what the model changed is committed to the task's branch first; the
   error names the branch and commit. A task that stops before its work is committed in any

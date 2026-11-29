@@ -164,7 +164,7 @@ impl Workspace {
     }
 
     /// `path` relative to the workspace, after resolving `..` and symlinks.
-    fn relative(&self, path: &str) -> Result<PathBuf, String> {
+    pub(super) fn relative(&self, path: &str) -> Result<PathBuf, String> {
         let root = self.root.to_string_lossy();
         let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
         let outside = || format!("{path} is outside the workspace {root}");
