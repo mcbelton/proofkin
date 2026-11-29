@@ -143,9 +143,18 @@ pub const SPEC_IMPORT: &str = "implement-speckit";
 
 /// Describes playbook `name` step by step, before any value is filled in.
 pub fn outline(name: &str) -> Result<Outline> {
-    use crate::plan::{Plan, Target};
-    let mut vars = BTreeMap::new();
+    outline_with(name, &BTreeMap::new())
+}
+
+/// Describes playbook `name` step by step, with the values `given` filled in (as
+/// `playbook show --set` takes them) and the others still to pick.
+pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outline> {
+    use crate::plan::{ANY_SQUAD, Plan, Target};
+    let mut vars = given.clone();
     for (var, _) in variables(name)? {
+        if vars.contains_key(&var) {
+            continue;
+        }
         let value = match var.as_str() {
             "peer" => PICKED_PEER.to_owned(),
             "folder" => PICKED_FOLDER.to_owned(),
@@ -296,14 +305,17 @@ pub fn outline(name: &str) -> Result<Outline> {
         );
     }
     if !squads.is_empty() {
-        needs.push(format!(
-            "A squad of reviewers: {}",
-            squads
-                .iter()
-                .map(|s| format!("#{s}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        // The built-in #any is named like any squad, but there is none to create.
+        let named: Vec<String> = squads
+            .iter()
+            .map(|s| match s.as_str() {
+                ANY_SQUAD => {
+                    format!("#{s} (built in: every peer on your allowlist, no squad to create)")
+                }
+                _ => format!("#{s}"),
+            })
+            .collect();
+        needs.push(format!("A squad of reviewers: {}", named.join(", ")));
     }
     if !topics.is_empty() {
         needs.push(format!(
@@ -727,6 +739,28 @@ mod tests {
                 o.steps
             );
         }
+    }
+
+    #[test]
+    fn explaining_a_playbook_on_any_names_it_and_says_no_squad_is_created() {
+        let sdlc = outline_with("sdlc", &vars(&[("reviewers", "any")])).unwrap();
+        let verify = sdlc
+            .steps
+            .iter()
+            .find(|s| s.starts_with("**verify**"))
+            .unwrap();
+        assert!(verify.contains("a member of squad #any"), "{verify}");
+        let any = "A squad of reviewers: #any (built in: every peer on your allowlist, no \
+                   squad to create)";
+        assert!(sdlc.needs.iter().any(|n| n == any), "{:?}", sdlc.needs);
+        // Others are named as they were, and only the values given are filled in.
+        let qa = outline_with("sdlc", &vars(&[("peer", "alice")])).unwrap();
+        assert!(qa.needs.iter().any(|n| n == "A squad of reviewers: #qa"));
+        assert!(
+            qa.steps[0].contains("@alice in the folder you pick"),
+            "{:?}",
+            qa.steps
+        );
     }
 
     #[test]

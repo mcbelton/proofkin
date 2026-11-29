@@ -29,7 +29,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, Outcome};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::plan::{Plan, SquadStore, StepState};
+use crate::plan::{ANY_SQUAD, Plan, SquadStore, StepState};
 use crate::profile::{Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
@@ -164,6 +164,10 @@ struct TaskView {
     /// For a task given to a squad: the squad (`target` is the member that has it).
     #[serde(skip_serializing_if = "Option::is_none")]
     squad: Option<String>,
+    /// For a squad step that checks another step's work: that it ran on the peer that made
+    /// the work, as no other member could (see [`crate::plan::StepState::note`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     /// For a step of a run that resumes a stopped one: that run (see [`crate::resume`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
@@ -247,6 +251,8 @@ struct StoredTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     squad: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
 }
 
@@ -290,6 +296,7 @@ impl From<&TaskView> for StoredTask {
             issue: t.issue.clone(),
             plan_issue: t.plan_issue.clone(),
             squad: t.squad.clone(),
+            note: t.note.clone(),
             resumes: t.resumes.clone(),
         }
     }
@@ -339,6 +346,7 @@ impl StoredTask {
             issue: self.issue,
             plan_issue: self.plan_issue,
             squad: self.squad,
+            note: self.note,
             resumes: self.resumes,
         }
     }
@@ -412,6 +420,9 @@ struct Shared {
     /// The agent factory's evaluation that runs, by its id, to cancel it (see
     /// [`factory::cancel`]).
     evaluations: Mutex<HashMap<String, AbortHandle>>,
+    /// What squads learned about their members' checks from the evidence runs, for the
+    /// Squads card (see [`CheckTimes`]).
+    check_times: Mutex<CheckTimes>,
 }
 
 type AppState = Arc<Shared>;
@@ -419,6 +430,27 @@ type ApiError = (StatusCode, Json<Value>);
 /// Team runs this agent leads, by (peer, its task id): the run's id, and the task id
 /// here of each of its steps.
 type TeamRuns = HashMap<(String, u64), (String, HashMap<String, u64>)>;
+
+/// The profile's evidence runs as squads learn from them (see [`crate::plan::choose_peer`]),
+/// and when they were last read: they are read again a minute later, or once a run is saved.
+#[derive(Default)]
+struct CheckTimes {
+    read: Option<std::time::Instant>,
+    history: crate::check_history::CheckHistory,
+}
+
+impl CheckTimes {
+    const FRESH: Duration = Duration::from_secs(60);
+
+    /// The history, read again from `runs_dir` if it is older than [`Self::FRESH`].
+    fn now(&mut self, runs_dir: &std::path::Path) -> &crate::check_history::CheckHistory {
+        if self.read.is_none_or(|at| at.elapsed() >= Self::FRESH) {
+            self.history.refresh(runs_dir, crate::runs::unix_now());
+            self.read = Some(std::time::Instant::now());
+        }
+        &self.history
+    }
+}
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -495,9 +527,8 @@ impl Shared {
                 })
             })
             .collect();
-        let trusted: Vec<Value> = self
-            .agent
-            .trusted()
+        let allowlist = self.agent.trusted();
+        let trusted: Vec<Value> = allowlist
             .peers
             .iter()
             .map(|t| {
@@ -515,26 +546,50 @@ impl Shared {
                 })
             })
             .collect();
-        let squads: Vec<Value> = self
-            .squads
-            .lock()
-            .unwrap()
-            .squads
-            .iter()
-            .map(|s| {
-                let members: Vec<Value> = s
-                    .members
-                    .iter()
-                    .map(|m| json!({ "name": m, "online": peers.iter().any(|p| &p.name == m) }))
-                    .collect();
-                json!({ "name": s.name, "members": members })
-            })
-            .collect();
+        let saved = self.squads.lock().unwrap();
+        let mut times = self.check_times.lock().unwrap();
+        let history = times.now(&self.info.profile.runs_dir());
+        let listed = |names: &[&str]| -> Vec<Value> {
+            names
+                .iter()
+                .map(|&m| {
+                    let mut member =
+                        json!({ "name": m, "online": peers.iter().any(|p| p.name == m) });
+                    // How long its checks typically take, once an evidence run says.
+                    if let Some(line) = history.summary(m) {
+                        member["checks"] = json!(line);
+                    }
+                    member
+                })
+                .collect()
+        };
+        let mut squads: Vec<Value> = Vec::new();
+        // The built-in `#any` first: every peer on the allowlist (unless a squad of the
+        // same name, saved before it was built in, hides it).
+        if saved.is_any(ANY_SQUAD) {
+            let mut names: Vec<&str> = allowlist.peers.iter().map(|t| t.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            let members = listed(&names);
+            squads.push(json!({ "name": ANY_SQUAD, "built_in": true, "members": members }));
+        }
+        for s in &saved.squads {
+            let names: Vec<&str> = s.members.iter().map(String::as_str).collect();
+            squads.push(json!({ "name": s.name, "members": listed(&names) }));
+        }
         json!({ "peers": peers_json, "trusted": trusted, "squads": squads })
     }
 
     fn broadcast_peers(&self) {
         self.publish_peers(false);
+    }
+
+    /// An evidence run was saved: pages list it, and the Squads card says again how long
+    /// the members' checks take.
+    fn runs_changed(&self) {
+        self.check_times.lock().unwrap().read = None;
+        self.send(json!({ "type": "runs" }));
+        self.broadcast_peers();
     }
 
     fn publish_peers(&self, chat_changes_only: bool) {
@@ -694,6 +749,7 @@ impl Shared {
                 issue: None,
                 plan_issue: None,
                 squad: None,
+                note: None,
                 resumes: None,
             };
             self.add_task(view.clone());
@@ -735,7 +791,7 @@ impl Shared {
                 t.run = Some(run.clone());
             });
         }
-        self.send(json!({ "type": "runs" }));
+        self.runs_changed();
     }
 
     /// Saves only this edit, then applies it live in the same order as other UI edits.
@@ -970,6 +1026,7 @@ async fn start_inner(
         gh: crate::gh_auth::Flows::new(Arc::new(crate::gh_auth::GhCli::new())),
         plan_runs: Mutex::new(HashMap::new()),
         evaluations: Mutex::new(HashMap::new()),
+        check_times: Mutex::new(CheckTimes::default()),
     });
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     let stopped = stopped.saturating_sub(resume_plans(&shared));
@@ -1704,7 +1761,8 @@ struct TaskBody {
     provider: Provider,
     prompt: String,
     /// "local", "auto" (first peer serving the provider), a peer endpoint id, or
-    /// "#squad" (the squad's least busy member that can run it).
+    /// "#squad" (the squad's least busy member that can run it; "#any": any peer on the
+    /// allowlist).
     target: String,
     /// For peers: the shared folder to run in (default: their `data` folder).
     share: Option<String>,
@@ -1939,6 +1997,7 @@ fn start_task_with(
             Route::Squad(squad, _) => Some(squad.clone()),
             _ => None,
         },
+        note: None,
         resumes: None,
     };
     s.add_task(view.clone());
@@ -2171,7 +2230,7 @@ fn save_task_run(
                 ("warn", run.verdict_line())
             };
             shared.system(level, format!("Evidence run {}: {text}", run.id));
-            shared.send(json!({ "type": "runs" }));
+            shared.runs_changed();
             shared.send(json!({ "type": "ops" }));
             Some(run.id)
         }
@@ -2323,6 +2382,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.status = "running";
             t.target = step_target(t, peer);
             t.progress = progress.clone();
+            t.note = None;
         }
         StepState::Done {
             peer,
@@ -2331,6 +2391,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             verified,
             patch,
             model,
+            note,
         } => {
             t.status = "done";
             t.target = step_target(t, peer);
@@ -2338,6 +2399,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.finished_ms = Some(now_ms());
             t.progress = None;
             t.model = model.clone();
+            t.note = note.clone();
             t.evidence = evidence
                 .as_ref()
                 .map(|_| if *verified { "verified" } else { "unverified" });
@@ -2357,6 +2419,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             evidence,
             verified,
             model,
+            note,
         } => {
             t.status = "failed";
             if let Some(peer) = peer {
@@ -2366,6 +2429,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.finished_ms = Some(now_ms());
             t.progress = None;
             t.model = model.clone();
+            t.note = note.clone();
             t.evidence = evidence
                 .as_ref()
                 .map(|_| if *verified { "verified" } else { "unverified" });
@@ -2440,6 +2504,7 @@ fn step_view(
         issue: None,
         plan_issue: None,
         squad: None,
+        note: None,
         resumes: None,
     }
 }
@@ -2998,7 +3063,7 @@ async fn run_plan_here(
     if !saved.is_empty() {
         shared.system("info", format!("Knowledge saved: {}", saved.join(", ")));
     }
-    shared.send(json!({ "type": "runs" }));
+    shared.runs_changed();
     shared.send(json!({ "type": "ops" }));
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
@@ -3023,8 +3088,8 @@ async fn wait_for_peers(shared: &Shared, plan: &Plan, ended: &std::collections::
         let ready = open.iter().all(|s| match &s.target {
             crate::plan::Target::Peer(name) => name == "me" || online(name),
             crate::plan::Target::Squad(name) => squads
-                .get(name)
-                .is_none_or(|squad| squad.members.iter().any(|m| online(m))),
+                .online(name, &peers)
+                .is_none_or(|members| !members.is_empty()),
             crate::plan::Target::Workiq => true,
         });
         if ready || std::time::Instant::now() >= deadline {
@@ -3376,6 +3441,7 @@ async fn save_squad(
     State(s): State<AppState>,
     Json(body): Json<SquadBody>,
 ) -> Result<Json<Value>, ApiError> {
+    SquadStore::check_name(body.name.trim()).map_err(|e| bad_request(format!("{e:#}")))?;
     let trusted = s.agent.trusted();
     if let Some(unknown) = body
         .members
@@ -4920,6 +4986,7 @@ async fn open_run_pull_request(
         issue: None,
         plan_issue: None,
         squad: None,
+        note: None,
         resumes: None,
     };
     s.add_task(view.clone());
@@ -5352,6 +5419,7 @@ mod tests {
             issue: None,
             plan_issue: None,
             squad: None,
+            note: None,
             resumes: None,
         }
     }

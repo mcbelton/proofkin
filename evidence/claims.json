@@ -440,11 +440,21 @@
     {
       "id": "SQD-1",
       "area": "squads",
-      "claim": "A boss groups peers into squads; a squad step runs on an online member that serves the provider and the folder, preferring the least busy one.",
+      "claim": "A boss groups peers into squads; a squad step runs on an online member that serves the provider and the folder, preferring the least busy one. #any is a built-in squad of every peer on the boss's allowlist (issue #401), so plans need no squad set up: a step on #any[:folder] (or /delegate <provider>@#any) goes to the least busy connected peer that can run it there (its provider, folder, checks, access and MCP servers), leaving out those that can't, and while one peer is busy the next #any step goes to another. With no peer able, the plan check and the pick say so and why, naming #any. The name any is reserved: SquadStore::set, proofkin squad create and the web UI's New squad refuse it (any is built in: every peer on your allowlist), while a squad named any saved before keeps working and the plan check warns that it hides the built-in one. proofkin squad list shows #any (built in) first, the web UI lists it as a fixed first row of the Squads card (no Change or Remove) and in its peer choices, the drafting prompt puts steps any peer sharing the folder can do on #any:folder unless the goal names a peer or a squad (sign-offs still go to a person), and playbook explain names #any and says it needs no squad created.",
       "tests": [
         "lib::plan::squads_persist_and_validate",
         "lib::plan::squad_steps_pick_the_least_busy_capable_member",
-        "agents::plans_run_dependent_steps_across_squads"
+        "agents::plans_run_dependent_steps_across_squads",
+        "lib::plan::a_squad_named_any_is_refused_as_any_is_built_in",
+        "lib::plan::any_steps_go_to_the_least_busy_connected_peer_that_can_run_them",
+        "lib::plan::the_plan_check_says_whether_any_peer_can_run_an_any_step",
+        "lib::plan_draft::the_prompt_says_steps_any_peer_sharing_the_folder_can_do_go_on_any",
+        "lib::plan_draft::a_draft_for_a_profile_without_squads_may_put_its_steps_on_any",
+        "lib::playbooks::explaining_a_playbook_on_any_names_it_and_says_no_squad_is_created",
+        "agents::any_steps_go_to_a_free_worker_while_another_is_busy",
+        "agents::the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first",
+        "ui::the_squads_card_and_peer_choices_list_the_built_in_any",
+        "ui::ui_runs_plans_and_shows_squads"
       ]
     },
     {
@@ -1912,6 +1922,34 @@
       "tests": [
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
         "lib::plan::squad_steps_pick_the_least_busy_capable_member"
+      ]
+    },
+    {
+      "id": "SQD-9",
+      "area": "squads",
+      "claim": "A step that checks another step's work is independent by default (issue #402): a squad step (#any included) with apply=X goes to a member other than the peer that did X (as X's finished state says) when another member can run it, even when that peer is the least busy, and when it moves after a refusal the next member isn't that peer either. When only that peer can run it, it runs there, and its card and result (the run report, runs show, the web UI's task card, and a tracked run's comment on its issue) say checked by the same peer that made the work (worker): no other member could run it. The plan check warns, without stopping the plan, when a step checks its own work: apply=X where both name the same @peer (name another peer, or use a squad), or a squad step that only one member of its squad can run, and that member can run X too (only worker in #dev can run it); not when two members can run it. Resume's Run it again lists the places on peers other than the one that made the work first.",
+      "tests": [
+        "lib::plan::squad_steps_that_check_work_go_to_a_member_other_than_the_one_that_made_it",
+        "lib::plan::the_plan_check_warns_when_a_step_checks_its_own_work",
+        "lib::resume::a_step_that_checks_work_lists_the_other_peers_first_to_run_again_on",
+        "lib::tracker::a_step_comment_says_when_it_checked_work_on_the_peer_that_made_it",
+        "agents::a_squad_step_that_checks_work_goes_to_a_member_other_than_the_one_that_made_it",
+        "agents::a_squad_step_that_checks_work_moves_to_a_member_other_than_the_one_that_made_it"
+      ]
+    },
+    {
+      "id": "SQD-10",
+      "area": "squads",
+      "claim": "Squads learn who finishes from the boss's evidence runs, with nothing to set up (issue #403): when a plan's squad step (#any included) with checks (verify=) picks a member, it reads the runs saved in the last 14 days, and the steps of the run going on as they end, and finds each capable member's runs of those checks in the step's folder (failed steps included). A member whose most recent run of one of them timed out (no exit code) is left out while another capable member didn't time out, and gets the step when it is the only one able; of the rest the least busy goes first, then of those equally busy the one with the shortest typical time (the median, over its last 5 steps where those checks ran and passed, of the time they took in all; a member with no such run comes after those with one), then by name. Runs older than 14 days, in another folder or of other checks don't count; with no history, or for a step without verify=, the choice is by load and name as before. The step's progress says why when the pick isn't the least busy member first by name (on w2: w1's last test check timed out; on w3: its test checks take 4 min, w2's 9 min). The saved runs are read once per plan run and again when a step ends, only those whose record changed, and one that doesn't parse is skipped. proofkin squad list and the web UI's Squads card show each member's typical check times by folder, and which last timed out.",
+      "tests": [
+        "lib::check_history::typical_times_are_the_median_of_the_last_five_passing_runs",
+        "lib::check_history::the_history_reads_saved_runs_again_only_when_they_change",
+        "lib::plan::squad_steps_with_checks_go_to_the_member_whose_checks_take_the_least_time",
+        "lib::plan::squad_steps_leave_out_a_member_whose_last_check_timed_out",
+        "agents::a_squad_step_skips_the_member_whose_last_run_of_its_check_timed_out",
+        "agents::the_cli_squad_list_says_how_long_members_checks_typically_take",
+        "ui::squad_members_say_how_long_their_checks_typically_take",
+        "ui::the_squads_card_and_peer_choices_list_the_built_in_any"
       ]
     },
     {

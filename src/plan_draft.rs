@@ -21,7 +21,7 @@ use crate::boundary::{guard, wrap};
 use crate::factory::draft::{DraftModel, Reading, ask_until};
 use crate::knowledge::KnowledgeBase;
 use crate::llm::{Access, Executor, ExecutorConfig, Provider, SdkExecutor};
-use crate::plan::{FORMAT, Plan, Problem, Recipients, SquadStore, preflight};
+use crate::plan::{ANY_SQUAD, FORMAT, Plan, Problem, Recipients, SquadStore, preflight};
 use crate::profile::Profile;
 use crate::skills::Skills;
 use crate::team::{
@@ -416,6 +416,13 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     text += DESCRIBE;
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
+    if available.squads.is_any(ANY_SQUAD) {
+        text += "\n\nSquad `#any` is built in: every peer on this agent's allowlist. A step any \
+                 peer sharing its folder can do goes on `#any:folder` (the least busy \
+                 connected peer that can run it there), unless the owner's goal names a peer \
+                 or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
+                 `#any`.";
+    }
     if available.tracker.is_some() || available.tasks_tracker.is_some() {
         text += "\n\nThe owner chooses whether and how to track the run with **Track on GitHub** \
                  beside **Run plan**. Without a `track:` line, the run is tracked as a new \
@@ -867,6 +874,33 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_says_steps_any_peer_sharing_the_folder_can_do_go_on_any() {
+        let mut f = fixture();
+        let asked = prompt(&goal("Fix the parser"), &f.available);
+        for said in [
+            "Squads (#squad: a step runs on its least busy member):\n\
+             - #any: every peer on your allowlist (built in)\n- #devs: alice\n",
+            "A step any peer sharing its folder can do goes on `#any:folder` (the least busy \
+             connected peer that can run it there), unless the owner's goal names a peer or a \
+             squad.",
+            "Sign-offs still go to a person (`@me` or `@name`), never to `#any`.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        // A squad of its own named any, saved before #any was built in, hides it.
+        f.available.squads.squads.push(Squad {
+            name: "any".into(),
+            members: vec!["alice".into()],
+        });
+        let hidden = prompt(&goal("Fix the parser"), &f.available);
+        assert!(
+            hidden.contains("- #devs: alice\n- #any: alice\n"),
+            "{hidden}"
+        );
+        assert!(!hidden.contains("(built in)") && !hidden.contains("goes on `#any:folder`"));
+    }
+
+    #[test]
     fn the_prompt_leaves_tracking_to_the_owner_and_says_when_to_turn_it_off() {
         let f = fixture();
         let prompt = prompt(&goal("Fix the parser"), &f.available);
@@ -1028,6 +1062,38 @@ mod tests {
                 "copilot's model is writing the plan".to_owned(),
                 "try 2 of 3: fixing 1 problem".to_owned(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_for_a_profile_without_squads_may_put_its_steps_on_any() {
+        let mut f = fixture();
+        f.available.squads = SquadStore::default();
+        let plan = "fix #any:app Fix the parser";
+        let model = Scripted::new(&[fenced(plan)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(drafted.tries, 1);
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        assert!(
+            drafted.plan.ends_with(&format!("\n{plan}\n")),
+            "{}",
+            drafted.plan
+        );
+        let asked = &model.asked()[0].0.prompt;
+        assert!(
+            asked.contains(
+                "Squads (#squad: a step runs on its least busy member):\n\
+                 - #any: every peer on your allowlist (built in)\n\n"
+            ),
+            "{asked}"
         );
     }
 

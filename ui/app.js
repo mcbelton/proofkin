@@ -1015,6 +1015,8 @@ function taskNode(t) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
     if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
   }
+  // A step that checks another step's work, run on the peer that made it: no other member could run it.
+  if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
   const team = t.status === "running" ? t.progress?.steps : t.team?.steps;
   if (team?.length) {
@@ -1194,10 +1196,6 @@ function renderSquads() {
   const list = $("#squad-list");
   list.replaceChildren();
   const squads = state.squads ?? [];
-  if (!squads.length) {
-    list.append(el("li", { class: "empty" }, "Group peers into squads, then give a squad steps in a ",
-      el("strong", { text: "Plan" }), "."));
-  }
   for (const s of squads) {
     const online = s.members.filter((m) => m.online).length;
     // What each online member takes (it says in its hello); offline ones say when they connect.
@@ -1206,10 +1204,12 @@ function renderSquads() {
       return peer ? { peer, about: squadMember(peer, providerLabel) } : null;
     });
     const none = online > 0 && takes.every((t) => !t?.about.takes);
+    // A squad of your own named any, saved before #any was built in, hides it: it can only go.
+    const hides = !s.built_in && s.name === "any";
     list.append(el("li", { class: "squad" },
       el("div", { class: "who" },
         el("span", { class: "name", text: `#${s.name}` }),
-        el("span", { class: "sub", text: `${online}/${s.members.length} online` }),
+        el("span", { class: "sub", text: squadOnline(s) }),
         el("ul", { class: "squad-members" }, ...s.members.map((m, i) => {
           const busy = state.tasks.filter((t) => t.status === "running" && t.target === m.name).length;
           const known = takes[i];
@@ -1219,18 +1219,28 @@ function renderSquads() {
             el("span", { class: `dot${m.online ? " on" : ""}`, "aria-hidden": "true" }),
             el("span", { text: m.name }),
             el("span", { class: "muted small", text: m.online ? `${busy ? ` · ${busy} running` : " · idle"}${runs}` : " · offline" }),
-            known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null);
+            known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null,
+            // How long its checks typically take, by folder, as your evidence runs say: steps with checks go to the member that finishes them.
+            m.checks ? el("span", { class: "squad-times muted small", text: `Typical check times ${m.checks}` }) : null);
         })),
-        none ? el("span", { class: "warn-text small", text: "No online member can take its steps now." }) : null),
-      el("div", { class: "row-actions" },
-        el("button", {
-          type: "button", class: "btn small", "aria-label": `Change squad ${s.name}`,
-          onclick: (e) => openSquadDialog(s, e.currentTarget),
-        }, "Change…"),
-        el("button", {
-          type: "button", class: "icon-btn", title: `Remove squad ${s.name}`, "aria-label": `Remove squad ${s.name}`,
-          onclick: () => removeSquad(s.name),
-        }, icon(ICONS.trash)))));
+        none ? el("span", { class: "warn-text small", text: "No online member can take its steps now." }) : null,
+        hides ? el("span", { class: "warn-text small", text: "Saved before #any was built in: it hides the built-in #any (every peer on your allowlist). Remove it to use that one." }) : null),
+      // #any is built in and follows your allowlist: there is nothing to change or remove.
+      s.built_in
+        ? el("div", { class: "row-actions" }, el("span", { class: "muted small", text: "Built in" }))
+        : el("div", { class: "row-actions" },
+          hides ? null : el("button", {
+            type: "button", class: "btn small", "aria-label": `Change squad ${s.name}`,
+            onclick: (e) => openSquadDialog(s, e.currentTarget),
+          }, "Change…"),
+          el("button", {
+            type: "button", class: "icon-btn", title: `Remove squad ${s.name}`, "aria-label": `Remove squad ${s.name}`,
+            onclick: () => removeSquad(s.name),
+          }, icon(ICONS.trash)))));
+  }
+  if (!squads.some((s) => !s.built_in)) {
+    list.append(el("li", { class: "empty" }, "Group peers into squads of your own, then give a squad steps in a ",
+      el("strong", { text: "Plan" }), "."));
   }
 }
 
@@ -1458,7 +1468,8 @@ async function submitSquad(e) {
     $("#squad-error").textContent = "Enter a name and pick at least one member.";
     return;
   }
-  if (!squadEditing && (state.squads ?? []).some((s) => s.name === name)) {
+  // any is built in: the server says so in its own words.
+  if (!squadEditing && name !== "any" && (state.squads ?? []).some((s) => s.name === name)) {
     $("#squad-error").textContent = `There is already a squad #${name}: use Change… on it instead.`;
     return;
   }
@@ -2340,7 +2351,8 @@ function renderPlaybookVars(name) {
     } else if (APPROVER_VARS.has(v.name)) {
       field = select(v.name, [["me", "me (you, in this UI)"], ...state.trusted.map((t) => [t.name, t.name])], v.default);
     } else if (v.name === "reviewers" && (state.squads ?? []).length) {
-      field = select("reviewers", state.squads.map((s) => [s.name, `#${s.name} (${s.members.map((m) => m.name).join(", ")})`]), v.default);
+      field = select("reviewers", state.squads.map((s) => [s.name, s.built_in
+        ? `#${s.name} (every peer on your allowlist)` : `#${s.name} (${s.members.map((m) => m.name).join(", ")})`]), v.default);
     } else {
       field = el("input", { type: "text", name: v.name, value: v.default ?? "", spellcheck: "false", autocomplete: "off" });
       if (v.name === "spec") field.placeholder = "e.g. D:\\src\\shop\\specs\\001-photo-albums";
@@ -2930,7 +2942,7 @@ function renderPalette() {
         ...(p.shares ?? []).filter((s) => s.name !== "data").map((s) =>
           part(`@${p.name}:${s.name}`, `${p.name}'s ${s.name} folder (${ACCESS_SHORT[s.access] ?? s.access})`)),
       ]),
-      ...(state.squads ?? []).map((s) => part(`#${s.name}`, `Any online member of squad ${s.name}`)),
+      ...squadTargets(state.squads ?? [], workers).map(([value, label]) => part(value, label)),
       part("@workiq", "Your agent asks Microsoft 365 (Work IQ) itself: the answer is context, never proof"),
     ]),
     section("Checks and MCP servers", "What those folders' owners offer; workiq= searches your Microsoft 365 for the step's own words when it is sent", [
@@ -4416,7 +4428,7 @@ function renderTaskOptions() {
   for (const p of serving) targets.push([p.id, `${p.name}${release(p)}`]);
   // Squads with an online member that serves the provider: the task goes to the least busy.
   const squads = (state.squads ?? []).filter((s) => squadServing(s, provider).length)
-    .map((s) => [`#${s.name}`, `#${s.name} · ${s.members.filter((m) => m.online).length}/${s.members.length} online`]);
+    .map((s) => [`#${s.name}`, `#${s.name} · ${squadOnline(s)}`]);
   const option = ([v, label]) => el("option", { value: v, text: label });
   targetSel.replaceChildren(...targets.map(option),
     ...(squads.length ? [el("optgroup", { label: "Squads" }, ...squads.map(option))] : []));

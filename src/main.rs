@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::auth::{LoginMethod, ProviderTools};
-use proofkin::plan::{Plan, SquadStore, StepState, run_plan_with};
+use proofkin::plan::{ANY_SQUAD, Plan, SquadStore, StepState, run_plan_with};
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
 use proofkin::upgrade::{Upgrade, Version, try_binary};
@@ -23,15 +23,15 @@ const COMMANDS: &str = "\
 commands:
   <text>                                broadcast a chat message
   /ask <provider> [--model <name>] [--effort <level>] <prompt>  run a task locally (provider: copilot|claude|codex; level: minimal|low|medium|high|xhigh|max)
-  /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it
+  /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it; @#any: the least busy peer on your allowlist that can run it
   /tasks                                list your running tasks
   /cancel <n>                           cancel your running task n (the peer stops it too)
-  /plan <file>                          run a plan: steps on peers (@name) or squads (#squad), in dependency order
+  /plan <file>                          run a plan: steps on peers (@name) or squads (#squad, or #any: any peer on your allowlist), in dependency order
   /runs                                 list saved evidence runs (proofkin runs show <id> for a report)
   /approvals                            list approval requests waiting for you
   /approve <n> [note], /reject <n> <why>  answer approval request n (signed with your key)
   /changes <n> <what>                   ask for changes instead: the work is done again, then you are asked again
-  /squads                               list your squads and which members are online
+  /squads                               list your squads (first #any, built in: every peer on your allowlist) and which members are online
   /peers                                list connected peers and the providers they serve
   /ticket                               print this agent's ticket (give it to peers)
   /help                                 show this help
@@ -445,7 +445,9 @@ enum SquadCommand {
     #[command(after_help = "\
 examples:
   proofkin squad create qa --member alice,tester --profile boss
-In a plan, `#qa` runs a step on the least busy online member of squad qa.")]
+In a plan, `#qa` runs a step on the least busy online member of squad qa. `#any` is built in:
+every peer on your allowlist, so no squad is needed for a step any peer can do (`any` can't
+name a squad of yours).")]
     Create {
         name: String,
         /// Allowlist names of the members (comma-separated).
@@ -1096,7 +1098,16 @@ enum PlaybookCommand {
     /// List the playbooks and what they need.
     List,
     /// Explain what a playbook does, step by step, and what you need to run it.
-    Explain { name: String },
+    #[command(after_help = "\
+examples:
+  proofkin playbook explain sdlc
+  proofkin playbook explain sdlc --set reviewers=any   (reviews on #any: no squad to create)")]
+    Explain {
+        name: String,
+        /// A value to explain it with, as show takes it: NAME=VALUE (repeatable).
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+    },
     /// Print a playbook as a plan, filled in with --set values.
     #[command(after_help = "\
 examples:
@@ -4006,13 +4017,13 @@ fn run_playbook(command: PlaybookCommand) -> Result<()> {
                 );
             }
         }
-        PlaybookCommand::Explain { name } => {
+        PlaybookCommand::Explain { name, set } => {
             let description = playbooks::list()
                 .into_iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, d)| d)
                 .unwrap_or_default();
-            let o = playbooks::outline(&name)?;
+            let o = playbooks::outline_with(&name, &set_vars(&set)?)?;
             println!("{name}: {description}\n\nWhat it does, step by step:");
             for (i, step) in o.steps.iter().enumerate() {
                 println!("  {}. {}", i + 1, step.replace("**", ""));
@@ -4476,6 +4487,7 @@ fn run_squad(command: SquadCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
+            SquadStore::check_name(&name)?;
             let trust = profile.trust()?;
             if let Some(unknown) = member.iter().find(|m| trust.get_by_name(m).is_none()) {
                 bail!(
@@ -4495,9 +4507,40 @@ fn run_squad(command: SquadCommand) -> Result<()> {
             );
         }
         SquadCommand::List { profile } => {
+            use proofkin::check_history::{CheckHistory, HISTORY_DAYS, TYPICAL_OF};
             let profile = Profile::open(&profile.name)?;
-            for squad in SquadStore::load(&profile.squads_path())?.squads {
-                println!("  {:<12} {}", squad.name, squad.members.join(", "));
+            let squads = SquadStore::load(&profile.squads_path())?;
+            let mut members = std::collections::BTreeSet::new();
+            if squads.is_any(ANY_SQUAD) {
+                let trust = profile.trust()?;
+                println!(
+                    "  #{ANY_SQUAD} (built in): every peer on your allowlist ({})",
+                    trust.peers.len()
+                );
+                members.extend(trust.peers.into_iter().map(|p| p.name));
+            }
+            for squad in squads.squads {
+                let hides = if squad.name == ANY_SQUAD {
+                    " (saved before #any was built in: it hides the built-in one)"
+                } else {
+                    ""
+                };
+                println!("  {:<12} {}{hides}", squad.name, squad.members.join(", "));
+                members.extend(squad.members);
+            }
+            // What squads learned about their members from your evidence runs, once one says.
+            let history = CheckHistory::load(&profile.runs_dir(), proofkin::runs::unix_now());
+            let times: Vec<(String, String)> = members
+                .into_iter()
+                .filter_map(|m| history.summary(&m).map(|line| (m, line)))
+                .collect();
+            if !times.is_empty() {
+                println!(
+                    "Typical check times by folder (the median of a member's last {TYPICAL_OF} passing runs in {HISTORY_DAYS} days):"
+                );
+                for (member, line) in times {
+                    println!("  {member:<12} {line}");
+                }
             }
         }
         SquadCommand::Remove { name, profile } => {
@@ -6060,26 +6103,36 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             }
             "/squads" => {
                 let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+                let online: Vec<String> = agent.peers().into_iter().map(|p| p.name).collect();
+                let with_state = |m: &String| {
+                    let state = if online.contains(m) {
+                        "online"
+                    } else {
+                        "offline"
+                    };
+                    format!("{m} ({state})")
+                };
+                if squads.is_any(ANY_SQUAD) {
+                    let trusted = agent.trusted();
+                    let members: Vec<String> =
+                        trusted.peers.iter().map(|p| with_state(&p.name)).collect();
+                    println!(
+                        "  #{ANY_SQUAD} (built in: every peer on your allowlist): {}",
+                        if members.is_empty() {
+                            "none yet".to_owned()
+                        } else {
+                            members.join(", ")
+                        }
+                    );
+                }
                 if squads.squads.is_empty() {
                     println!(
-                        "no squads; create one with: proofkin squad create <name> --member a,b --profile {}",
+                        "no squads of your own; create one with: proofkin squad create <name> --member a,b --profile {}",
                         profile.name
                     );
                 }
-                let online: Vec<String> = agent.peers().into_iter().map(|p| p.name).collect();
                 for squad in squads.squads {
-                    let members: Vec<String> = squad
-                        .members
-                        .iter()
-                        .map(|m| {
-                            let state = if online.contains(m) {
-                                "online"
-                            } else {
-                                "offline"
-                            };
-                            format!("{m} ({state})")
-                        })
-                        .collect();
+                    let members: Vec<String> = squad.members.iter().map(with_state).collect();
                     println!("  #{}: {}", squad.name, members.join(", "));
                 }
             }
@@ -6527,6 +6580,7 @@ fn print_step(id: &str, state: &StepState) {
             evidence,
             verified,
             model,
+            note,
             ..
         } => {
             println!(
@@ -6537,6 +6591,7 @@ fn print_step(id: &str, state: &StepState) {
                     .unwrap_or_default()
             );
             print_evidence(evidence.as_ref(), *verified);
+            print_note(note.as_deref());
         }
         StepState::Failed {
             peer,
@@ -6544,6 +6599,7 @@ fn print_step(id: &str, state: &StepState) {
             evidence,
             verified,
             model,
+            note,
         } => {
             println!(
                 "=== step {id}{}{} failed: {error}",
@@ -6556,8 +6612,16 @@ fn print_step(id: &str, state: &StepState) {
                     .unwrap_or_default()
             );
             print_evidence(evidence.as_ref(), *verified);
+            print_note(note.as_deref());
         }
         StepState::Skipped { reason } => println!("  step {id}: skipped ({reason})"),
+    }
+}
+
+/// What a finished step's result says about where it ran (see `StepState::note`).
+fn print_note(note: Option<&str>) {
+    if let Some(note) = note {
+        println!("  note: {note}");
     }
 }
 

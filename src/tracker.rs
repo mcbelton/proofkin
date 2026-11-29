@@ -3156,6 +3156,7 @@ impl Run {
                 evidence,
                 verified,
                 model,
+                note,
                 ..
             } => {
                 let who = if step.approve {
@@ -3176,6 +3177,7 @@ impl Run {
                     *verified,
                     &self.run_id,
                     model.as_deref(),
+                    note.as_deref(),
                     self.keeper(step, m365),
                 )));
                 if to_merge {
@@ -3191,6 +3193,7 @@ impl Run {
                 evidence,
                 verified,
                 model,
+                note,
             } => {
                 let who = peer
                     .as_deref()
@@ -3204,6 +3207,7 @@ impl Run {
                     *verified,
                     &self.run_id,
                     model.as_deref(),
+                    note.as_deref(),
                     self.keeper(step, m365),
                 )));
                 (Status::Todo, who, issue.open)
@@ -3559,8 +3563,9 @@ fn evidence_line(e: &Evidence, verified: bool) -> String {
     )
 }
 
-/// A done step's comment; its result stays off GitHub when it may hold Microsoft 365
-/// content (`kept_by`: the agent whose run record has it).
+/// A done step's comment, with what its result says about where it ran (`note`); its
+/// result stays off GitHub when it may hold Microsoft 365 content (`kept_by`: the agent
+/// whose run record has it).
 #[allow(clippy::too_many_arguments)]
 fn done_comment(
     step: &Step,
@@ -3570,6 +3575,7 @@ fn done_comment(
     verified: bool,
     run_id: &str,
     model: Option<&str>,
+    note: Option<&str>,
     kept_by: Option<&str>,
 ) -> String {
     if step.approve {
@@ -3584,9 +3590,10 @@ fn done_comment(
         return md;
     }
     let mut md = format!(
-        "✅ **{who}** did step `{}` of run `{run_id}`{}.",
+        "✅ **{who}** did step `{}` of run `{run_id}`{}.{}",
         step.id,
-        with_model(model)
+        with_model(model),
+        noted(note)
     );
     if let Some(e) = evidence {
         md += &format!("\n\n{}", evidence_line(e, verified));
@@ -3631,8 +3638,16 @@ fn with_model(model: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-/// A failed step's comment; why it failed stays off GitHub when it may hold Microsoft 365
-/// content (`kept_by`: the agent whose run record has it).
+/// What a step's comment says about where it ran, as its result does (see
+/// [`StepState::note`]): a step that checks another step's work ran on the peer that made it.
+fn noted(note: Option<&str>) -> String {
+    note.map(|note| format!("\n\nNote: {}.", safe(note, 500)))
+        .unwrap_or_default()
+}
+
+/// A failed step's comment, with what its result says about where it ran (`note`); why it
+/// failed stays off GitHub when it may hold Microsoft 365 content (`kept_by`: the agent
+/// whose run record has it).
 #[allow(clippy::too_many_arguments)]
 fn failed_comment(
     step: &Step,
@@ -3642,6 +3657,7 @@ fn failed_comment(
     verified: bool,
     run_id: &str,
     model: Option<&str>,
+    note: Option<&str>,
     kept_by: Option<&str>,
 ) -> String {
     let mut md = if step.approve {
@@ -3658,6 +3674,7 @@ fn failed_comment(
             with_model(model)
         )
     };
+    md += &noted(note);
     if let Some(e) = evidence {
         md += &format!("\n\n{}", evidence_line(e, verified));
     }
@@ -4767,6 +4784,7 @@ mod tests {
             verified: true,
             patch: None,
             model: Some("claude-sonnet-5.5".into()),
+            note: None,
         }
     }
 
@@ -5252,6 +5270,7 @@ mod tests {
             verified: true,
             patch: None,
             model: None,
+            note: None,
         };
         // A worker's memory put labeled knowledge in its task: its signed evidence says so.
         let mut labeled = evidence(None);
@@ -5267,6 +5286,7 @@ mod tests {
             evidence: None,
             verified: false,
             model: None,
+            note: None,
         };
         let mut states = BTreeMap::new();
         for (id, state) in [
@@ -5669,6 +5689,71 @@ mod tests {
         );
         // The run's issue goes back to where it was, and isn't left for settling.
         assert!(fake.open(10) && fake.status(10).as_deref() == Some("Todo"));
+    }
+
+    /// A step's comment says what its result says about where it ran: here two steps that
+    /// checked another step's work on the peer that made it (one done, one failed), as no
+    /// other member of their squad could run them.
+    #[tokio::test]
+    async fn a_step_comment_says_when_it_checked_work_on_the_peer_that_made_it() {
+        let fake = Fake::with(&[]);
+        let text = "make #dev:app Make it\n\
+            check after make #dev:app apply=make Check it\n\
+            again after make #dev:app apply=make Check it again";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let note =
+            "checked by the same peer that made the work (worker): no other member could run it";
+        let checked = StepState::Done {
+            peer: "worker".into(),
+            output: "Looks right.".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: Some(note.into()),
+        };
+        let broke = StepState::Failed {
+            peer: Some("worker".into()),
+            error: "It doesn't build.".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: Some(note.into()),
+        };
+        let states = BTreeMap::from([
+            ("make".to_owned(), done("worker", None)),
+            ("check".to_owned(), checked),
+            ("again".to_owned(), broke),
+        ]);
+        for id in ["make", "check", "again"] {
+            tracking.update(id, &states[id]);
+        }
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        let comments: Vec<String> = fake
+            .calls("addComment")
+            .iter()
+            .map(|c| c["body"].as_str().unwrap().to_owned())
+            .collect();
+        let said = format!("\n\nNote: {note}.\n\n");
+        assert!(!comments[0].contains("Note:"), "{}", comments[0]);
+        assert!(
+            comments[1].starts_with("✅ **worker** did step `check` of run `r1`.")
+                && comments[1].contains(&said),
+            "{}",
+            comments[1]
+        );
+        assert!(
+            comments[2].starts_with("❌ Step `again` of run `r1` failed on **worker**.")
+                && comments[2].contains(&said),
+            "{}",
+            comments[2]
+        );
     }
 
     /// The issue of a run that passed waits while it has other open work, then settling
@@ -6739,6 +6824,7 @@ mod tests {
             verified: false,
             patch: None,
             model: None,
+            note: None,
         };
         let held = HashSet::new();
         let holds = |id: &str| {

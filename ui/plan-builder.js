@@ -32,15 +32,14 @@ const planBuilder = (() => {
   const workers = () => state.peers.filter((p) => p.capabilities.length);
 
   /// Who can do a step: each worker in its data folder and in the folders it shares
-  /// with you, and each squad.
+  /// with you, and each squad (the built-in #any also in each of those folders).
   function runners() {
     const peers = workers().flatMap((p) => [
       [`@${p.name}`, `${p.name}, in its data folder`],
       ...(p.shares ?? []).filter((f) => f.name !== "data")
         .map((f) => [`@${p.name}:${f.name}`, `${p.name}, in ${f.name} (${ACCESS_SHORT[f.access] ?? f.access})`]),
     ]);
-    const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: any online member`]);
-    return { Peers: peers, Squads: squads };
+    return { Peers: peers, Squads: squadTargets(state.squads ?? [], workers()) };
   }
 
   /// Who can take a team step: a peer's folder with a team plan (its agent runs the
@@ -690,7 +689,10 @@ const planBuilder = (() => {
   }
 
   function addStep() {
-    const options = Object.values(runners()).flat();
+    // The one peer or squad of yours there is runs it (built-in #any could only pick it too).
+    const builtIn = (state.squads ?? []).filter((q) => q.built_in).map((q) => `#${q.name}`);
+    const options = Object.values(runners()).flat()
+      .filter(([v]) => !builtIn.some((b) => v === b || v.startsWith(`${b}:`)));
     const step = {
       id: freeName(plan.steps.map((s) => s.id), (n) => `step${n}`), after: [], approve: false,
       target: options.length === 1 ? options[0][0] : null, using: null, options: [], todo: "", notes: [],

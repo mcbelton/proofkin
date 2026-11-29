@@ -1,8 +1,9 @@
 // Proofkin web UI: models. Which models and reasoning efforts a task may ask an agent
 // for, from what it says (its settings, and the models its account offers it), for the
 // Run task form and Describe view (app.js) and the plan builder's step cards; what a
-// squad member runs, for the squad dialog and card; and the Models dialog, where an
-// owner picks them for this agent and its digital workers.
+// squad member runs, for the squad dialog and card, and how lists of squads name them
+// (the built-in #any among them); and the Models dialog, where an owner picks them for
+// this agent and its digital workers.
 // The pure helpers at the top are tested in node (tests/models.test.cjs); the dialog
 // uses app.js helpers ($, el, api, toast, providerLabel, state) when it opens.
 "use strict";
@@ -509,6 +510,29 @@ function squadMember(peer, label = (p) => p) {
   });
   const folders = shares.map((s) => (s.team ? `${s.name} (team plan)` : s.name));
   return { takes, text: [...who, runs.join(", ") || "team steps only", `folders ${folders.join(", ")}`].join(" · ") };
+}
+
+/** How many of `squad`'s members are online, as the Squads card and Run task's Run on
+ * say it; the built-in #any (`built_in`) also says it is every peer on your allowlist. */
+function squadOnline(squad) {
+  const online = `${squad.members.filter((m) => m.online).length}/${squad.members.length} online`;
+  return squad.built_in ? `every peer on your allowlist · ${online}` : online;
+}
+
+/** The squads a plan step may go to, as [target, label] for the plan builder: each of
+ * `squads` (`#name`: its least busy online member, in its data folder) and, for the built-in
+ * #any (every peer on your allowlist), each folder one of `peers` (those connected that run
+ * tasks) shares with you (`#any:folder`: the least busy peer that can run it there). */
+function squadTargets(squads, peers) {
+  return squads.flatMap((q) => {
+    if (!q.built_in) return [[`#${q.name}`, `#${q.name}: any online member`]];
+    const folders = [...new Set(peers.flatMap((p) => (p.shares ?? []).map((f) => f.name)))]
+      .filter((f) => f !== "data").sort();
+    return [
+      [`#${q.name}`, `#${q.name}: any peer on your allowlist, in its data folder`],
+      ...folders.map((f) => [`#${q.name}:${f}`, `#${q.name}:${f}: any peer on your allowlist that shares ${f}`]),
+    ];
+  });
 }
 
 /** Saves each provider whose settings changed; errors stay in the dialog, with the form. */

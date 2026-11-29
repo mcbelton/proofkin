@@ -1934,6 +1934,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
             verified: true,
             patch: None,
             model: None,
+            note: None,
         },
     )]
     .into_iter()
@@ -3210,7 +3211,7 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(failed["movable"], true, "{details}");
     assert_eq!(
         failed["places"],
-        serde_json::json!(["@worker:web"]),
+        serde_json::json!(["@worker:web", "#any:app", "#any:web"]),
         "{details}"
     );
 
@@ -3451,7 +3452,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     assert!(
         claude
             .body
-            .contains("no online member of squad devs can run it"),
+            .contains("no online member of squad #devs can run it"),
         "{}",
         claude.body
     );
@@ -3758,6 +3759,19 @@ async fn ui_runs_plans_and_shows_squads() {
     )
     .await;
     assert_eq!(bad.status, 400);
+    // `any` is built in (every peer on the allowlist): no squad may take its name.
+    let any = post(
+        "/api/squads",
+        r#"{"name":"any","members":["worker"]}"#.into(),
+    )
+    .await;
+    assert_eq!(any.status, 400);
+    assert!(
+        any.body
+            .contains("any is built in: every peer on your allowlist"),
+        "{}",
+        any.body
+    );
     let made = post(
         "/api/squads",
         r#"{"name":"qa","members":["worker"]}"#.into(),
@@ -3767,8 +3781,16 @@ async fn ui_runs_plans_and_shows_squads() {
     let state = request(port, "GET", "/api/state", &host, Some(token), None)
         .await
         .json();
-    assert_eq!(state["squads"][0]["name"], "qa");
-    assert_eq!(state["squads"][0]["members"][0]["online"], true);
+    // The built-in `#any` first, with every peer on the allowlist, then the squads made.
+    assert_eq!(state["squads"][0]["name"], "any");
+    assert_eq!(state["squads"][0]["built_in"], true);
+    assert_eq!(
+        state["squads"][0]["members"],
+        serde_json::json!([{ "name": "worker", "online": true }])
+    );
+    assert_eq!(state["squads"][1]["name"], "qa");
+    assert_eq!(state["squads"][1].get("built_in"), None);
+    assert_eq!(state["squads"][1]["members"][0]["online"], true);
     assert!(
         home.path().join("boss/squads.json").is_file(),
         "saved to the profile"
@@ -6457,6 +6479,89 @@ fn the_page_exchanges_only_this_agents_link_and_stores_the_session() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
+/// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
+/// own named any, saved before `#any` was built in, says it hides it and offers only Remove);
+/// in Run task's Run on; and in the plan builder's peer choices, in its data folder and in
+/// each other folder a worker shares. Under each member, the card says how long its checks
+/// typically take, once an evidence run says. The cases (tests/squads.test.cjs) run in node,
+/// which loads ui/models.js and the Squads card's code from ui/app.js as the page does.
+#[test]
+fn the_squads_card_and_peer_choices_list_the_built_in_any() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/squads.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the squad list tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Squads card's members say how long their checks typically take, by folder: `GET
+/// /api/state` sends it with each member the evidence runs saved in the profile say
+/// something about, and nothing with the others.
+#[tokio::test]
+async fn squad_members_say_how_long_their_checks_typically_take() {
+    use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
+    use proofkin::plan::{Plan, SquadStore, StepState};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let mut squads = SquadStore::default();
+    squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    // A run whose step w1 ran in its folder app, where its test check passed in 12 s.
+    let text = "fix #dev:app verify=test fix it";
+    let plan = Plan::parse(text).unwrap();
+    let w1 = SecretKey::generate();
+    let mut evidence = Evidence::new(EvidenceKind::Task, "w1", w1.public(), w1.public(), 1);
+    evidence.share = Some("app".into());
+    evidence.checks = vec![CheckResult {
+        name: "test".into(),
+        command: "cargo test".into(),
+        exit_code: Some(0),
+        passed: true,
+        millis: 12_000,
+        output: String::new(),
+    }];
+    let state = StepState::Done {
+        peer: "w1".into(),
+        output: "fixed".into(),
+        evidence: Some(evidence.sign("fixed", &w1)),
+        verified: true,
+        patch: None,
+        model: None,
+        note: None,
+    };
+    let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
+    let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &states, 0);
+    run.save(&profile.runs_dir()).unwrap();
+
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let state = request(port, "GET", "/api/state", &host, Some(&token), None)
+        .await
+        .json();
+    let dev = state["squads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "dev")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        dev["members"],
+        json!([
+            { "name": "w1", "online": false, "checks": "in app: test 12 s" },
+            { "name": "w2", "online": false },
+        ])
+    );
+    agent.shutdown().await;
 }
 
 /// A signed-out tab says so at its top, in an alert that stays in view while it scrolls and is hidden

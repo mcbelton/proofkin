@@ -10,6 +10,7 @@ pub mod auth;
 pub mod awake;
 pub mod boundary;
 mod chat_context;
+pub mod check_history;
 mod check_slots;
 pub mod checks_mcp;
 pub mod design;

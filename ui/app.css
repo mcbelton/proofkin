@@ -493,6 +493,7 @@ textarea { resize: vertical; }
 .squad-members li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
 .squad-members .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
 .squad-members .dot.on { background: var(--success); }
+.squad-members .squad-times { flex-basis: 100%; padding-left: 14px; }
 .audit-panel { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 4px; }
 .audit-panel > p { margin: 0 0 8px; }
 .audit-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; background: var(--surface); }

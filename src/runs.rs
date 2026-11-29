@@ -705,6 +705,9 @@ impl RunRecord {
         if let Some(apply) = &step.apply {
             md += &format!("- Applied the commit of step {apply}\n");
         }
+        if let Some(note) = s.state.note() {
+            md += &format!("- Note: {note}\n");
+        }
         if let Some((run, from)) = step.base.as_deref().and_then(|b| b.split_once(':')) {
             md += &format!("- Started from the commit of step {from} of evidence run {run}\n");
         }
@@ -1049,6 +1052,7 @@ mod tests {
             verified,
             patch: None,
             model: None,
+            note: None,
         }
     }
 
@@ -1178,6 +1182,7 @@ mod tests {
             verified: false,
             patch: None,
             model: None,
+            note: None,
         };
         states.insert("ask".to_owned(), answer);
         states.insert("notes".to_owned(), done("written", None, false));
