@@ -37,14 +37,16 @@ const CHECKS: &str = "query PullRequestFailedChecks(
     } }
 }";
 
-/// One failed required check, with a job ID only for a trusted Actions check.
+/// One failed check to fix, with a job ID only for a trusted Actions check.
 #[derive(Debug)]
 pub struct FailedCheck {
     pub(crate) name: String,
     job: Option<NonZeroU64>,
 }
 
-/// Prefer a check with a job log to a status reported by an external CI service.
+/// A failed required check, or any failed check if GitHub requires none on the pull request
+/// (as in a repository without branch protection), when every check has to pass for it to be
+/// ready. Prefer a check with a job log to a status reported by an external CI service.
 pub(super) async fn failed_check(
     repo: &Repo,
     creds: GithubCredentials,
@@ -57,7 +59,10 @@ pub(super) async fn failed_check(
         .with_context(|| format!("{} isn't owner/name", repo.slug))?;
     let api = GhApi::new(creds);
     let mut after = None;
-    let mut without_log = None;
+    let mut any_required = false;
+    let mut required_without_log = None;
+    let mut optional = None;
+    let mut optional_without_log = None;
     loop {
         let data = confirmed(
             api.graphql(
@@ -78,7 +83,9 @@ pub(super) async fn failed_check(
         let page = Page::<Value>::deserialize(&rollup["contexts"])
             .context("reading the pull request's check results")?;
         for check in page.nodes {
-            if check["isRequired"].as_bool() != Some(true) {
+            let required = check["isRequired"].as_bool() == Some(true);
+            any_required |= required;
+            if any_required && !required {
                 continue;
             }
             let (name, job) = if check["status"].as_str() == Some("COMPLETED")
@@ -104,14 +111,20 @@ pub(super) async fn failed_check(
                 .trim()
                 .to_owned();
             let failed = FailedCheck { name, job };
-            if job.is_some() {
-                return Ok(Some(failed));
-            }
-            without_log.get_or_insert(failed);
+            match (required, job.is_some()) {
+                (true, true) => return Ok(Some(failed)),
+                (true, false) => required_without_log.get_or_insert(failed),
+                (false, true) => optional.get_or_insert(failed),
+                (false, false) => optional_without_log.get_or_insert(failed),
+            };
         }
         after = page.page_info.next(after.as_deref())?;
         if after.is_none() {
-            return Ok(without_log);
+            return Ok(if any_required {
+                required_without_log
+            } else {
+                optional.or(optional_without_log)
+            });
         }
     }
 }

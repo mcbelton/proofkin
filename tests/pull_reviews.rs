@@ -785,6 +785,46 @@ fn a_pull_request_step_fixes_a_failed_required_check_on_its_head() {
 }
 
 #[test]
+fn a_pull_request_step_fixes_a_failed_check_when_github_requires_none() {
+    with_fake_gh(
+        "a_pull_request_step_fixes_a_failed_check_when_github_requires_none",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            // A repository without branch protection: GitHub requires no check and calls a
+            // pull request with a failed one unstable. The failure is on the second page.
+            let mut failed = f.state["checks"][0].clone();
+            failed["isRequired"] = json!(false);
+            let mut passed = failed.clone();
+            passed["name"] = json!("passed check");
+            passed["conclusion"] = json!("SUCCESS");
+            let mut other = passed.clone();
+            other["name"] = json!("lint");
+            f.state["checks"] = json!([passed, other, failed]);
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.state["ciRollup"] = json!("FAILURE");
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            assert_ne!(head, f.signed);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%s", &head]),
+                format!("Fix CI: {JOB}")
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                "{comments:?}"
+            );
+            assert_eq!(f.calls("FailedJobLog"), [json!({"head": f.signed})]);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
     with_fake_gh(
         "a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head",
@@ -888,11 +928,17 @@ fn a_pull_request_step_can_leave_failing_checks_to_people() {
             f.fail_ci_here();
             let run = f.start();
             f.wait_polls(3).await;
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.state["ciRollup"] = json!("FAILURE");
+            f.save();
+            f.wait_polls(3).await;
             let progress = f.finish(run, false).await;
-            assert!(progress.iter().any(|p| {
-                p.text
-                    .contains("waiting for GitHub's required reviews or checks")
-            }));
+            for wait in [
+                "waiting for GitHub's required reviews or checks",
+                "waiting for failed GitHub checks to be fixed",
+            ] {
+                assert!(progress.iter().any(|p| p.text.contains(wait)), "{wait}");
+            }
             assert!(f.calls("PullRequestFailedChecks").is_empty());
             assert!(f.calls("FailedJobLog").is_empty());
             assert!(f.ci_comments().is_empty());
