@@ -329,7 +329,7 @@
     {
       "id": "UI-6",
       "area": "web ui",
-      "claim": "The web UI link is still per start. Only its current bearer can POST /api/session; the tab exchanges the link, then keeps and uses only the 32-byte random session in its own session storage. The profile keeps only the SHA-256 hash and timestamps in its private ui-sessions.json, never exposing the session in state, activity or audit data. The agent reuses the profile's port by default, so sessions reconnect and reload state after a restart, while the old link is refused. Sessions expire after 7 days unused, save their last use at most hourly, and the 21st sign-in evicts the least recently used. proofkin open --sign-out --profile P reports the number forgotten; it and removing the file revoke sessions, including an open event stream, without changing the current link. A signed-out tab shows the banner and its profile's proofkin open command, takes a new link, shows no counts as data before loading, and stops its requests.",
+      "claim": "The web UI link is still per start. Only its current bearer can POST /api/session; the tab exchanges the link, then keeps and uses only the 32-byte random session in its own session storage. The profile keeps only the SHA-256 hash and timestamps in its private ui-sessions.json, never exposing the session in state, activity or audit data. The agent reuses the profile's port by default (a saved port that is missing, unreadable or taken gives way to a free one), so sessions reconnect and reload state after a restart, while the old link is refused. Sessions expire after 7 days unused, save their last use at most hourly, and the 21st sign-in evicts the least recently used. proofkin open --sign-out --profile P reports the number forgotten; it and removing the file revoke sessions, including an open event stream, without changing the current link. A signed-out tab shows the banner and its profile's proofkin open command, takes a new link, shows no counts as data before loading, and stops its requests.",
       "tests": [
         "ui::ui_session_exchange_needs_the_current_link_and_keeps_only_a_private_hash",
         "ui::ui_sessions_expire_after_seven_days_unused_and_save_uses_at_most_hourly",
@@ -338,7 +338,8 @@
         "ui::open_sign_out_and_file_removal_revoke_live_ui_sessions",
         "ui::the_page_exchanges_only_this_agents_link_and_stores_the_session",
         "ui::a_signed_out_tab_shows_the_banner_and_stops_its_requests",
-        "ui::no_count_shows_a_number_before_its_list_loads"
+        "ui::no_count_shows_a_number_before_its_list_loads",
+        "bin::the_web_ui_reuses_its_saved_port_unless_it_is_missing_unreadable_or_taken"
       ]
     },
     {
