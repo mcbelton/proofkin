@@ -28,7 +28,7 @@ pub(crate) struct CheckSlots {
 
 pub(crate) struct Slot {
     pub waited: Option<Duration>,
-    _lock: File,
+    _lock: Lock,
 }
 
 pub(crate) struct CheckHistory {
@@ -49,13 +49,24 @@ type Durations = BTreeMap<String, Vec<RunDuration>>;
 
 struct Ticket {
     number: u64,
-    lock: File,
+    lock: Lock,
 }
 
 enum Admission {
-    Granted(File),
+    Granted(Lock),
     Waiting(usize),
     Retry,
+}
+
+/// A locked queue, slot or ticket file. Dropping it unlocks the file before closing it: a
+/// child process that another thread is starting has a copy of every open file until it runs
+/// its program, and on Unix that copy would keep the lock held after ours is closed.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl CheckSlots {
@@ -302,11 +313,11 @@ fn ticket_number(name: &str) -> Option<u64> {
     number.parse().ok()
 }
 
-fn try_lock_queue(dir: &Path) -> Result<Option<File>> {
+fn try_lock_queue(dir: &Path) -> Result<Option<Lock>> {
     try_lock(&dir.join("queue.lock"))
 }
 
-fn try_lock(path: &Path) -> Result<Option<File>> {
+fn try_lock(path: &Path) -> Result<Option<Lock>> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -314,7 +325,7 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(Lock(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", path.display()))
@@ -322,7 +333,7 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
     }
 }
 
-fn remove_ticket(path: &Path, lock: File) -> Result<()> {
+fn remove_ticket(path: &Path, lock: Lock) -> Result<()> {
     // The queue lock still excludes other pollers, so it is safe to close and unlink.
     drop(lock);
     fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
@@ -446,35 +457,45 @@ mod tests {
                 .unwrap();
         assert_eq!(timed_out.exit_code, None);
         assert!(timed_out.output.contains("timed out"), "{timed_out:?}");
-        assert!(becomes_free(&path).await);
+        assert!(try_lock(&path).unwrap().is_some(), "released on timeout");
 
         let mut cancelled = Box::pin(check(Duration::from_secs(30)));
-        // Its first poll can find the queue's lock held for a moment (see becomes_free), so
-        // taking the slot can take a few polls.
-        let mut held = false;
-        for _ in 0..200 {
-            assert!(futures_util::poll!(&mut cancelled).is_pending());
-            if try_lock(&path).unwrap().is_none() {
-                held = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(held, "the running check holds its slot");
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(
+            try_lock(&path).unwrap().is_none(),
+            "the running check holds its slot"
+        );
         drop(cancelled);
-        assert!(becomes_free(&path).await);
+        assert!(
+            try_lock(&path).unwrap().is_some(),
+            "released on cancellation"
+        );
     }
 
-    /// Whether `path` can be locked within 2 s: a child process another test's thread is
-    /// starting holds a copy of every open file, this lock too, until it runs its program.
-    async fn becomes_free(path: &Path) -> bool {
-        for _ in 0..200 {
-            if try_lock(path).unwrap().is_some() {
-                return true;
+    #[cfg(unix)]
+    #[test]
+    fn a_released_lock_is_free_while_a_starting_child_has_a_copy_of_it() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slot-1.lock");
+        let lock = try_lock(&path).unwrap().unwrap();
+        let starting = std::thread::spawn(|| {
+            let mut child = std::process::Command::new("true");
+            // SAFETY: before running its program, the forked child only sleeps, which is
+            // async-signal-safe and doesn't allocate.
+            unsafe {
+                child.pre_exec(|| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    Ok(())
+                });
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        false
+            child.status()
+        });
+        // The child has forked by now, with a copy of the locked file, and is still sleeping.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(lock);
+        assert!(try_lock(&path).unwrap().is_some());
+        assert!(starting.join().unwrap().unwrap().success());
     }
 
     async fn record_runs(history: &CheckHistory, millis: [u64; HISTORY_LEN]) {

@@ -652,7 +652,9 @@ pub(crate) fn drafting_section(kb: &KnowledgeBase) -> String {
     )
 }
 
-/// Learn once at the end of a run (regardless of its verdict), before saving its report.
+/// Learn once at the end of a run (regardless of its verdict), after it is saved: the model
+/// can take a while, and the run's evidence mustn't depend on the agent still running then.
+/// The run is saved again with its lessons, which end its report.
 /// The result is local; it never goes to the tracker or into a team step's signed reply.
 pub async fn finish(
     executor: Option<&dyn Executor>,
@@ -662,7 +664,16 @@ pub async fn finish(
     run: &mut RunRecord,
     notice: impl Fn(String) + Sync,
 ) {
-    if let Err(error) = finish_inner(executor, profile, plan, trace, run, &notice).await {
+    let learned = run.lessons.is_none();
+    let result = async {
+        finish_inner(executor, profile, plan, trace, run, &notice).await?;
+        if learned && run.lessons.is_some() {
+            run.save(&profile.runs_dir())?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(error) = result {
         notice(format!(
             "Plan run {}: could not save a retrospective: {error:#}",
             run.id

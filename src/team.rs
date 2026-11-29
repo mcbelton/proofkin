@@ -602,6 +602,15 @@ impl TeamRunner {
         record.id = run_id;
         record.peer_ids = crate::runs::peer_ids(agent);
         record.workiq = ctx.work_log.records();
+        if let Err(e) = record.save(&self.profile.runs_dir()) {
+            eprintln!("could not save team run {}: {e:#}", record.id);
+        }
+        crate::plan::save_knowledge(
+            &kb,
+            &crate::plan::with_actual_labels(&plan, &ctx.work_log),
+            &finals,
+            &record.id,
+        );
         crate::retro::finish(
             agent.local_executor(),
             &self.profile,
@@ -611,18 +620,9 @@ impl TeamRunner {
             |line| eprintln!("{line}"),
         )
         .await;
-        if let Err(e) = record.save(&self.profile.runs_dir()) {
-            eprintln!("could not save team run {}: {e:#}", record.id);
-        }
         // Work IQ and the retrospective stay local: the record goes to the requester.
         record.workiq.clear();
         record.lessons = None;
-        crate::plan::save_knowledge(
-            &kb,
-            &crate::plan::with_actual_labels(&plan, &ctx.work_log),
-            &finals,
-            &record.id,
-        );
 
         let mut output = format!(
             "Team run {} by {}: {}\n",

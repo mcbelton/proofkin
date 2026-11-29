@@ -955,15 +955,6 @@ impl ReadyResume {
             }
             run.tracked = Some(tracked);
         }
-        crate::retro::finish(
-            agent.local_executor(),
-            &self.profile,
-            &self.ready,
-            &ctx.retro,
-            &mut run,
-            |line| eprintln!("{line}"),
-        )
-        .await;
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }
@@ -976,6 +967,15 @@ impl ReadyResume {
             &states,
             &run.id,
         );
+        crate::retro::finish(
+            agent.local_executor(),
+            &self.profile,
+            &self.ready,
+            &ctx.retro,
+            &mut run,
+            |line| eprintln!("{line}"),
+        )
+        .await;
         run
     }
 }

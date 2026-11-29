@@ -6220,15 +6220,6 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                         claim.claim.text
                                     );
                                 }
-                                proofkin::retro::finish(
-                                    agent.local_executor(),
-                                    &profile,
-                                    &ready,
-                                    &ctx.retro,
-                                    &mut run,
-                                    |line| eprintln!("{line}"),
-                                )
-                                .await;
                                 match run.save(&runs_dir) {
                                     Ok(report) => println!("  report: {}", report.display()),
                                     Err(e) => eprintln!("could not save the run: {e:#}"),
@@ -6242,6 +6233,15 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                 if !saved.is_empty() {
                                     println!("  knowledge saved: {}", saved.join(", "));
                                 }
+                                proofkin::retro::finish(
+                                    agent.local_executor(),
+                                    &profile,
+                                    &ready,
+                                    &ctx.retro,
+                                    &mut run,
+                                    |line| eprintln!("{line}"),
+                                )
+                                .await;
                             },
                         );
                         println!("running plan {file} as task {n} (/cancel {n} to stop it)");

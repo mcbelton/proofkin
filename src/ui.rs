@@ -3021,15 +3021,6 @@ async fn run_plan_here(
             ..Default::default()
         });
     }
-    crate::retro::finish(
-        shared.executor.as_deref().or(agent.local_executor()),
-        &shared.info.profile,
-        &ready,
-        &ctx.retro,
-        &mut run,
-        |line| shared.system("info", line),
-    )
-    .await;
     let saved_run = match run.save(&shared.info.profile.runs_dir()) {
         Ok(_) => {
             shared.system(
@@ -3065,6 +3056,18 @@ async fn run_plan_here(
     }
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));
+    crate::retro::finish(
+        shared.executor.as_deref().or(agent.local_executor()),
+        &shared.info.profile,
+        &ready,
+        &ctx.retro,
+        &mut run,
+        |line| shared.system("info", line),
+    )
+    .await;
+    if run.lessons.is_some() {
+        shared.runs_changed();
+    }
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
         run_id: saved_run,
