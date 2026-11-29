@@ -49,13 +49,13 @@ assert.equal(line.tag, "p");
 assert.equal(line.className, "task-activity");
 assert.equal(nodes[nodes.indexOf(line) - 1].className.trim(), "task-progress");
 assert.equal(line.textContent,
-  "9 files changed (41 edits) · checks: fmt ✓, clippy ✗, claims … · active 20 s ago · 'Working with <markup> stays text'");
+  "9 files changed (41 edits) · checks: fmt ✓, clippy ✗, claims … · active 20\u00a0s ago · “Working with <markup> stays text”");
 assert.equal(line.children.length, 0);
 
 assert.equal(activityLine(render({ ...activity, idle_secs: 599 })).className, "task-activity");
 assert.equal(activityLine(render({ ...activity, idle_secs: 600 })).className, "task-activity idle");
 const idle = activityLine(render({ tool_calls: 162, files: [], edits: 0, idle_secs: 720 }));
-assert.equal(idle.textContent, "162 tool calls · no activity for 12 min");
+assert.equal(idle.textContent, "162 tool calls · no activity for 12\u00a0min");
 assert.equal(idle.className, "task-activity idle");
 assert.equal(activityLine(render(undefined)), undefined);
 assert.equal(activityLine(render(activity, "done")), undefined);
