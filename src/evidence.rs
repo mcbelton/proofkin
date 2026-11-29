@@ -497,15 +497,35 @@ pub(crate) async fn run_check_in(
     timeout: Duration,
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
-    let slot = match slots.map_err(|e| anyhow!("{:#}", e)) {
-        Ok(slots) => slots.acquire(|n| progress(CheckProgress::Waiting(n))).await,
-        Err(e) => Err(e),
-    };
-    match slot {
-        Ok(slot) => {
+    let admission: Result<_> = async {
+        let slots = slots.map_err(|e| anyhow!("{:#}", e))?;
+        let history = slots.history(name, command);
+        let slot = if history.is_quick() {
+            None
+        } else {
+            Some(
+                slots
+                    .acquire(|n| progress(CheckProgress::Waiting(n)))
+                    .await?,
+            )
+        };
+        Ok((history, slot))
+    }
+    .await;
+    match admission {
+        Ok((history, slot)) => {
             progress(CheckProgress::Starting);
-            let result = run_check_command(name, command, dir, timeout).await;
-            (result, slot.waited)
+            let check = run_check_command(name, command, dir, timeout);
+            let (result, overrun) = if slot.is_none() {
+                history.watch_quick(check).await
+            } else {
+                (check.await, None)
+            };
+            let waited = slot.and_then(|slot| slot.waited);
+            history
+                .record(result.millis, result.exit_code.is_some(), overrun)
+                .await;
+            (result, waited)
         }
         Err(e) => (
             check_result(

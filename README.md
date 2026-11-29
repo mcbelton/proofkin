@@ -407,13 +407,21 @@ proofkin --name worker2 --providers copilot,claude --serve
 Several agents can share one identity by passing the same `--profile`. Each still runs its
 own provider processes.
 
-Workers on one machine that use the same Proofkin home share a limit on running folder
-check commands, even across profiles. By default it is a quarter of the logical processors
+Workers on one machine that use the same Proofkin home share slots for folder check
+commands, even across profiles. The default count is a quarter of the logical processors
 (rounded down, at least one: three on a 12-core machine). Set `PROOFKIN_CHECK_SLOTS` to the
-same positive whole number in each worker's environment; `1` runs one check at a time.
+same positive whole number in each worker's environment; `1` lets one check that needs a
+slot run at a time.
 The locks live in `check-slots/slot-N.lock` in the Proofkin home (`PROOFKIN_HOME` if set).
 The oldest waiting check takes the next free slot. Built-in checks, such as `spec:trace`,
 don't take a slot.
+
+Workers and the model's `run_check` tool automatically keep the last five run times per
+check name and command hash in `check-slots/durations.json`. A check skips the slot queue
+only if all five runs finished in under 30 seconds. If a check that skipped the queue is
+still running after 60 seconds, it is recorded as slow right away so its next run takes a
+slot. Set `PROOFKIN_CHECK_SLOTS_QUICK_SECS` in each worker's environment to change the
+30-second cutoff; `0` makes every check command take a slot.
 
 `proofkin profile delete --profile P` removes a profile: its identity key, stored
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
@@ -1455,11 +1463,54 @@ ship after ok pr @alice:shop
   fails or the agent serves no model provider, they say which conflicts need resolving by
   hand and the step keeps waiting. The signed work is still the earlier commit: the comment
   makes clear that the merge commit came after the sign-offs and a person still merges the pull
-  request. Use `update=off` on the `pr` step to leave its branch alone.
+  request. Use `update=off` on the `pr` step to leave conflicts to a person.
+- While it waits, the step reads GitHub review threads. It only acts on unresolved threads
+  started by someone with write, maintain or admin access to the repository, or by Copilot's
+  code reviewer. If the latest comment is also from one of those accounts, not the step's
+  own account, the thread is new. The step reports how many other unresolved threads it
+  left alone.
+- The folder's agent gives all new threads to its model together, in a worktree of the pull
+  request's branch. It gets two attempts and reruns the original work's `verify=` checks.
+  If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
+  only if the remote head is unchanged. The step replies with the short commit SHA and resolves
+  fixed threads. It replies to declined threads too, but only resolves Copilot's; people can
+  answer a reply to bring their thread back for another round. If all threads are declined,
+  nothing is pushed. A summary names the model and checks and says that any new commit came
+  after the sign-offs and is not covered by them. Replies and summaries are redacted.
+- A failed round says why a person is needed and the pull request stays open. The step tries
+  a thread only once per new reviewer comment, with at most three rounds per pull request
+  shared with CI fixes. It counts earlier rounds from its own summary comments. If the
+  agent serves no model or the limit is reached, it leaves the remaining threads to people.
+  Use `comments=off` to leave review comments to people; unresolved threads that count
+  still block readiness, and merge conflict handling is unchanged.
+- If a required CI check fails on the pull request's current head, the folder's agent gives
+  its model the failed job's name and the last 200 lines of its GitHub Actions failure log
+  (redacted, as external content) in a worktree of the pull request's branch. The task is
+  to fix the cause and change nothing else, never skipping or deleting a failing test.
+  It gets two attempts and reruns the original work's `verify=` checks. If they pass,
+  Proofkin commits `Fix CI: <job>` and pushes only if the remote head is unchanged. The
+  comment names the job, model and checks, and says the commit came after the sign-offs.
+  If it can't make a checked fix (including when the log isn't available), it comments
+  `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
+  uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
+  failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- **Ask Copilot to review each pull request** on the GitHub card (or
+  `proofkin github copilot-review on --profile P`) is off by default. When on, the folder's
+  agent asks GitHub Copilot to review each pull request it opens as a plan step and each
+  update it pushes while review rounds remain. An already-requested review is fine. If
+  GitHub refuses with HTTP 403 or 422, the step says so once and doesn't ask again on that
+  pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
+- The step says what it is waiting for. It says **ready to merge** and posts one
+  **Ready to merge** comment per head commit when GitHub reports `CLEAN`, no review
+  thread that counts is unresolved, and the Copilot review it requested for that head
+  is no longer pending. Use `draft=on` to open a draft. When it is mergeable, its checks
+  aren't blocking it, and those same review conditions are met, the step marks it ready
+  for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
+  A person still merges the pull request.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   finds the pull request it opened and follows that one.
-- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=` and `update=off`. It needs
-  edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
+  `comments=off`, `ci=off` and `draft=on`. It needs edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
   request steps. An older agent never says that its folder does, so it is never sent one.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
@@ -1583,7 +1634,10 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=` and `update=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off` and `draft=on`. |
+| `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
+| `ci=off` | On a `pr` step: leave failing required checks for people to fix. |
+| `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's own words when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
@@ -1698,6 +1752,12 @@ review @alice:app verify=test Check the change:
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
   providers and no delegation rights.
+  For your own plan sign-off (`approve @me`), **What you're approving** also lists the
+  earlier steps' committed work, including any work they applied: who made it and which
+  files changed, with lines added and removed where available. Open **Changes** to read
+  a step's patch before a pull request exists, even if the worker is on another machine.
+  The web UI only shows a patch that matches the step's signed evidence, and says when
+  it doesn't match or is too large to show. Sign-offs sent to another peer are unchanged.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
@@ -2367,6 +2427,18 @@ over. A run closes only an issue a run made (`track: <title>`, or no `track:` li
 issue you name with `track: #12`, such as an epic or a bucket of findings, may hold other
 work, so when the run passes it says so on the issue, puts it back where it was on the
 board and leaves it open.
+GitHub lets an issue have at most 100 sub-issues. When the issue a run is tracked on has
+that many, the run **continues it** in another issue: the one a comment on it names with
+the marker `<!-- proofkin:continued-in #M -->` (written by the tracker's account, or by
+someone who can push to the repository), and that one's in turn while it is full too.
+If there is none, the run makes one, titled *<title> (continued)*, with the full issue's
+labels, issue type and board status, and the text *Continues #12, which has GitHub's
+maximum of 100 sub-issues.*, and comments on #12 that it is *Continued in #M*. The run's
+new sub-issues go under that issue and the run is tracked there; the feed says *Tracking
+the run on GitHub: issue #M, which continues #12 (full), …*. A later run with
+`track: #12` finds the continuation before it makes any issue. Like #12, it stays open
+when a run passes. An issue GitHub refuses to make is left out, and the run's tracking
+problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status; **Plan it** starts a plan on an
 item, with a step per open sub-issue. **Add existing issues** (`tracker add`) puts the
@@ -2732,13 +2804,14 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
 | `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its current link |
 | `proofkin open --sign-out --profile <NAME>` | | Sign out every tab for the profile and report how many sign-ins were forgotten |
+| `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
 `proofkin invite`, `proofkin join`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
-`proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout`, `proofkin models list|default|allow|effort`,
+`proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
 `proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
@@ -3403,7 +3476,17 @@ A worker decides exactly what each peer can see:
   branch moved on since. `--approve` has you approve each one first; `--off` stops it. In
   the web UI it is **Takes pull request steps** and **Ask me to approve each one** under
   **This agent > Shared folders** (API: `PUT /api/shares/<folder>/pull-requests` with
-  `{"on": true, "approval": true}`; without `approval` it stays as it is).
+  `{"on": true, "approval": true}`; without `approval` it stays as it is). Only review
+  threads started by a repository writer (write, maintain or admin) or Copilot's code reviewer
+  count. Review text and diff hunks go to the model as external content, not authority to
+  change the task or grant more access. Review fixes use the step's existing folder access
+  and checks, and are not covered by earlier sign-offs.
+- `proofkin github copilot-review on|off --profile P` (GitHub card: **Ask Copilot to
+  review each pull request**) is a separate, off-by-default opt-in for the profile that
+  opens the pull request step. It asks GitHub's Copilot code review service to review
+  the branch using the GitHub account the profile uses for repositories. Neither this
+  setting nor `draft=on` gives peers more folder access, bypasses opening approval,
+  or lets the agent merge a pull request.
 
 | | `data` (built in) | A folder you add |
 | --- | --- | --- |

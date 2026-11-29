@@ -200,6 +200,25 @@ const branchKey = (r, name) => `${r.name}\n${name}`;
 /** A diff file shows open when it is this short; longer ones open on a click. */
 const OPEN_DIFF_LINES = 400;
 
+/** Read-only diff files, shared by branch reviews and sign-offs. */
+function diffFileNodes(sections) {
+  return sections.map((f) => {
+    const open = f.lines.length <= OPEN_DIFF_LINES;
+    const pre = el("pre", { class: "diff", tabindex: "0", translate: "no", "aria-label": `Changes to ${f.path}` });
+    const fill = () => {
+      for (const l of f.lines) pre.append(el("span", { class: `diff-${l.kind}`, text: l.text || " " }));
+    };
+    if (open) fill();
+    return el("details", {
+      class: "diff-file", open: open || undefined,
+      ontoggle: (e) => { if (e.currentTarget.open && !pre.firstChild) fill(); },
+    },
+    el("summary", {}, el("span", { class: "mono", translate: "no", text: f.path }),
+      open ? null : el("span", { class: "muted", text: ` · ${f.lines.length} lines` })),
+    pre);
+  });
+}
+
 const branchReview = { repo: null, branch: null, opener: null };
 
 /** The status line for branch `b` of `r`: what branchStatus says, its pull request linked. */
@@ -282,21 +301,9 @@ function renderBranchChanges(c) {
       : el("p", { class: "muted small", text: "No file changes." })));
   const sections = diffSections(c.diff);
   if (sections.length) {
-    // A long file's lines are drawn when it is opened.
-    const lines = (f) => f.lines.map((l) => el("span", { class: `diff-${l.kind}`, text: l.text || " " }));
     parts.push(el("section", { class: "review-part", "aria-labelledby": "branch-diff-h" },
       el("h3", { id: "branch-diff-h", text: "Changes" }),
-      ...sections.map((f) => {
-        const open = f.lines.length <= OPEN_DIFF_LINES;
-        const pre = el("pre", { class: "diff", tabindex: "0", translate: "no", "aria-label": `Changes to ${f.path}` }, ...(open ? lines(f) : []));
-        return el("details", {
-          class: "diff-file", open: open || undefined,
-          ontoggle: (e) => { if (e.currentTarget.open && !pre.firstChild) pre.append(...lines(f)); },
-        },
-        el("summary", {}, el("span", { class: "mono", translate: "no", text: f.path }),
-          open ? null : el("span", { class: "muted", text: ` · ${f.lines.length} lines` })),
-        pre);
-      }),
+      ...diffFileNodes(sections),
       c.truncated ? el("p", { class: "warn-text small", text: "The diff stops here: it is too long to show whole. The files above list all it changes." }) : null));
   }
   $("#branch-changes").replaceChildren(...parts);

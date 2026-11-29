@@ -1530,6 +1530,57 @@ async function cancelTask(t, button) {
 }
 
 // ---------- approvals ----------
+function approvalChanges(id, details) {
+  const content = el("div", { class: "review-body" });
+  let loaded = false;
+  details.addEventListener("toggle", async () => {
+    if (!details.open || loaded) return;
+    loaded = true;
+    content.replaceChildren(el("p", { class: "muted small", role: "status", text: "Reading changes…" }));
+    try {
+      const { steps } = await api(`/api/approvals/${id}/changes`);
+      content.replaceChildren(...steps.map((step) => el("div", { class: "review-part" },
+        el("h3", { text: `${step.step} · ${step.peer}` }),
+        el("ul", { class: "review-list" }, ...step.files.map((file) => el("li", {},
+          el("span", { class: "mono", translate: "no", text: file.path }), " ",
+          file.added === null ? el("span", { class: "muted", text: "(line counts unavailable)" })
+            : el("span", { class: "diff-counts" },
+              el("span", { class: "diff-added", text: `+${file.added}` }), " ",
+              el("span", { class: "diff-removed", text: `−${file.removed}` }))))),
+        el("div", { class: "task-actions" }, step.verified && step.patch
+          ? el("button", {
+            type: "button", class: "btn small", "aria-label": `Changes from ${step.step} on ${step.peer}`,
+            onclick: (e) => openApprovalPatch(step, e.currentTarget),
+          }, "Changes")
+          : el("p", { class: "warn-text small", text: step.reason })))));
+    } catch (err) {
+      content.replaceChildren(el("p", { class: "form-error", role: "alert", text: err.message }));
+      loaded = false;
+    }
+  });
+  return content;
+}
+
+function openApprovalPatch(step, opener) {
+  const files = diffFileNodes(diffSections(step.patch));
+  const close = el("button", { type: "button", class: "btn small", onclick: () => dialog.close() }, "Close");
+  const dialog = el("dialog", { class: "wide", "aria-labelledby": "approval-patch-h" },
+    el("div", { class: "dialog-body" },
+      el("div", { class: "card-head" },
+        el("h2", { id: "approval-patch-h", text: `Changes from ${step.step} · ${step.peer}` }),
+        el("span", { class: "head-actions" }, close)),
+      el("div", { class: "review-body" }, files.length ? files
+        : el("pre", { class: "diff", tabindex: "0", translate: "no", text: step.patch }))));
+  guardDialog(dialog);
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (opener.isConnected) opener.focus();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  close.focus();
+}
+
 function renderApprovals() {
   const list = $("#approvals-list");
   const approvals = state.approvals ?? [];
@@ -1560,12 +1611,14 @@ function renderApprovals() {
         error.textContent = err.message;
       }
     };
+    const details = el("details", {}, el("summary", { text: "What you're approving" }),
+      el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text)));
+    if (a.plan_signoff) details.append(approvalChanges(a.id, details));
     return el("li", { class: "task approval" },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: `${a.title} · from ${a.from}` }),
         el("span", { class: "status waiting", text: "Needs you" })),
-      el("details", {}, el("summary", { text: "What you're approving" }),
-        el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text))),
+      details,
       a.preview ? el("div", { class: "task-actions" },
         el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ approval: a.id }, e.currentTarget) }, previewText(a.preview)),
         el("span", {
@@ -3311,7 +3364,8 @@ async function loadGithub() {
   $("#link-repo-btn").hidden = !signedIn;
   if (!signedIn) {
     box.append(el("p", { class: "muted small", text: "Sign in to clone your repositories, let agents work on them on their own branches, and open pull requests." }),
-      el("button", { type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"));
+      el("button", { type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
+      githubCopilotReview());
     return;
   }
   box.append(el("p", { class: "small" }, github.account.user
@@ -3320,6 +3374,7 @@ async function loadGithub() {
     : `Uses ${github.account.owner}'s GitHub account (digital worker)`));
   if (github.account.user) box.append(el("div", { id: "github-scopes" }));
   renderGithubScopes();
+  box.append(githubCopilotReview());
   // A sign-in still waits for its code (e.g. the page was reloaded): show it again, unless
   // it is the one just closed here (it reads as waiting until gh is switched back).
   if (github.flow?.state === "waiting" && !$("#gh-flow-dialog").open && github.flow.code !== ghFlow?.code) {
@@ -3347,6 +3402,33 @@ async function loadGithub() {
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
   }
+}
+
+function githubCopilotReview() {
+  const error = el("p", { class: "form-error", role: "alert" });
+  const saving = el("span", { class: "muted small", role: "status" });
+  const toggle = el("input", { type: "checkbox", role: "switch", "aria-describedby": "github-copilot-review-hint" });
+  toggle.checked = github.copilot_review;
+  toggle.addEventListener("change", async () => {
+    const enabled = toggle.checked;
+    error.textContent = "";
+    toggle.disabled = true;
+    saving.textContent = "Saving…";
+    try {
+      const saved = await api("/api/github/copilot-review", { method: "PUT", body: JSON.stringify({ enabled }) });
+      github.copilot_review = toggle.checked = saved.copilot_review;
+    } catch (err) {
+      toggle.checked = github.copilot_review;
+      error.textContent = err.message;
+    } finally {
+      toggle.disabled = false;
+      saving.textContent = "";
+    }
+  });
+  return el("div", {},
+    el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request"),
+    el("p", { class: "muted small", id: "github-copilot-review-hint", text: "For pull requests opened by this agent's plan steps. Your repository must support Copilot code review." }),
+    saving, error);
 }
 
 /// Says where each listed task branch's work is (a pull request open or merged, its

@@ -50,7 +50,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::agent::{Agent, Delivered, PeerInfo};
+use crate::agent::{Agent, ApprovalSteps, Delivered, PeerInfo};
 use crate::check_history::{CheckHistory, sooner_text, timed_out_text};
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, check_topics, labels_of_mark, union_labels, with_mark};
@@ -313,6 +313,15 @@ pub struct Step {
     /// Leave conflicts with the base branch for people to resolve (`update=off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_off: bool,
+    /// Leave pull request review comments for people to address (`comments=off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comments_off: bool,
+    /// Leave failed required checks for people to fix (`ci=off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ci_off: bool,
+    /// Open the pull request as a draft (`draft=on`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     /// How many times a sign-off's approver may ask for changes (`changes=N`, at most
     /// [`MAX_CHANGE_ROUNDS`]; 0: they only approve or reject): the work it is on is done
     /// again with their note, then they are asked again. None: [`DEFAULT_CHANGE_ROUNDS`].
@@ -1435,12 +1444,14 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [title]`: opens a pull request \
 with the work of the steps before it in that folder, by the peer that holds its clone (the \
 folder must take pull request steps). `reviewers=` (or `reviewer=`; at most 10, or `none`): \
-who is asked to review it (default: those who signed off before it). `update=off` leaves \
-conflicts with the base for people to resolve. Of the other options \
-it takes only `timeout=` and `issue=`, and no `using`.
+who is asked to review it (default: those who signed off before it). `comments=off` leaves \
+review threads to people, and `ci=off` leaves failed checks to people. \
+`update=off` leaves conflicts with the base for people to resolve. \
+`draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
+Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
 may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=` or \
@@ -1644,7 +1655,8 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut model, mut effort) = (None, None);
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
-    let mut update_off = false;
+    let (mut update_off, mut comments_off, mut draft) = (false, false, false);
+    let mut ci_off = false;
     let mut changes: Option<u32> = None;
     let mut base: Option<String> = None;
     let mut once = std::collections::HashSet::new();
@@ -1673,6 +1685,9 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "changes"
                         | "base"
                         | "update"
+                        | "comments"
+                        | "ci"
+                        | "draft"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
@@ -1768,16 +1783,33 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     "reviewers" | "reviewer" => {
                         add(reviewers.get_or_insert_with(Vec::new), value);
                     }
-                    "update" => {
+                    "update" | "comments" | "ci" => {
                         if !pr {
                             bail!(
-                                "update= is for pull request steps (name after steps pr @peer:folder)"
+                                "{key}= is for pull request steps (name after steps pr @peer:folder)"
                             );
                         }
                         if value != "off" {
-                            bail!("use update=off to turn off pull request updates, got {value:?}");
+                            bail!(
+                                "use {key}=off to leave pull request {key} to people, got {value:?}"
+                            );
                         }
-                        update_off = true;
+                        match key {
+                            "update" => update_off = true,
+                            "comments" => comments_off = true,
+                            _ => ci_off = true,
+                        }
+                    }
+                    "draft" => {
+                        if !pr {
+                            bail!(
+                                "draft= is for pull request steps (name after steps pr @peer:folder)"
+                            );
+                        }
+                        if value != "on" {
+                            bail!("use draft=on to open a draft pull request, got {value:?}");
+                        }
+                        draft = true;
                     }
                     "changes" => {
                         let n: u32 = value.parse().map_err(|_| {
@@ -1933,6 +1965,9 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         pr,
         reviewers,
         update_off,
+        comments_off,
+        ci_off,
+        draft,
         changes,
         base,
     };
@@ -3226,6 +3261,26 @@ pub fn ancestors(plan: &Plan, id: &str) -> std::collections::BTreeSet<String> {
     found
 }
 
+/// The committed work the approval was asked about, including work an earlier step applied.
+fn signoff_steps(
+    plan: &Plan,
+    earlier: &std::collections::BTreeSet<String>,
+    states: &BTreeMap<String, StepState>,
+) -> ApprovalSteps {
+    plan.steps
+        .iter()
+        .filter(|s| earlier.contains(&s.id))
+        .filter_map(|s| match &states[&s.id] {
+            state @ StepState::Done {
+                evidence: Some(e), ..
+            } if e.git.as_ref().is_some_and(|git| git.commit.is_some()) => {
+                Some((s.id.clone(), state.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The steps whose work pull request step `pr` may open: those it waits for (directly or
 /// through others) that a model does in its folder, on its peer or on a squad (whose
 /// member may be its peer).
@@ -3365,6 +3420,9 @@ fn pr_ask(
         signoffs,
         reviewers: Vec::new(),
         update_off: step.update_off,
+        comments_off: step.comments_off,
+        ci_off: step.ci_off,
+        draft: step.draft,
     })
 }
 
@@ -3692,6 +3750,9 @@ pub fn run_pull_request(
         reviewers,
         // A request from a finished run is not a PR step of its plan.
         update_off: true,
+        comments_off: true,
+        ci_off: true,
+        draft: false,
     };
     Ok((work, ask))
 }
@@ -4084,6 +4145,7 @@ fn rejoin(
     progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
     retro: &crate::retro::Trace,
     step: &str,
+    approval_steps: Option<ApprovalSteps>,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -4113,7 +4175,11 @@ fn rejoin(
                 preview: BTreeMap::new(),
                 changes,
             };
-            Box::pin(async move { agent.rejoin_approval(approver, task_id, &ask).await })
+            Box::pin(async move {
+                agent
+                    .ask_approval(approver, task_id, &ask, true, approval_steps)
+                    .await
+            })
         }
         (SentWork::Changes, _) => Box::pin(async {
             Err(anyhow!(
@@ -4717,10 +4783,22 @@ pub async fn run_plan_with(
                     continue;
                 }
                 if let Some(sent) = sent_before.remove(&step.id) {
+                    let mut approval_steps = None;
                     if let SentWork::Approval { text, .. } = &sent.work {
                         asked_texts.insert(step.id.clone(), text.clone());
+                        if sent.peer_id.is_none() {
+                            approval_steps =
+                                Some(signoff_steps(plan, &ancestors(plan, &step.id), &states));
+                        }
                     }
-                    let (peer_name, work) = rejoin(agent, sent, &progress_tx, &ctx.retro, &step.id);
+                    let (peer_name, work) = rejoin(
+                        agent,
+                        sent,
+                        &progress_tx,
+                        &ctx.retro,
+                        &step.id,
+                        approval_steps,
+                    );
                     // Taken up on the peer that made the work it checks: no other member
                     // could run it when it was sent.
                     if matches!(step.target, Target::Squad(_))
@@ -4875,6 +4953,9 @@ pub async fn run_plan_with(
                                 }
                                 _ => None,
                             };
+                            let approval_steps = approver
+                                .is_none()
+                                .then(|| signoff_steps(plan, &earlier, &states));
                             (
                                 name,
                                 Box::pin(async move {
@@ -4884,7 +4965,15 @@ pub async fn run_plan_with(
                                             told.notice_failed(&title, &error);
                                         });
                                     }
-                                    agent.request_approval_as(approver, task_id, &ask).await
+                                    agent
+                                        .ask_approval(
+                                            approver,
+                                            task_id,
+                                            &ask,
+                                            false,
+                                            approval_steps,
+                                        )
+                                        .await
                                 }),
                             )
                         }
@@ -7125,6 +7214,78 @@ send after ok @workiq apply=work",
             assert!(
                 format!("{:#}", Plan::parse(text).unwrap_err())
                     .contains("update= is for pull request steps")
+            );
+        }
+    }
+
+    #[test]
+    fn only_pull_request_steps_can_turn_off_addressing_review_comments() {
+        let plan =
+            |option| Plan::parse(&format!("a @bob:app Do it\np after a pr @bob:app {option}"));
+        assert!(!plan("").unwrap().steps[1].comments_off);
+        assert!(plan("comments=off").unwrap().steps[1].comments_off);
+        assert!(plan("comments=on").is_err());
+        assert!(plan("comments=off comments=off").is_err());
+        for text in [
+            "a @bob:app comments=off Do it",
+            "a team @bob:app comments=off Do it",
+            "a approve @bob comments=off Sign off",
+            "a @workiq comments=off Answer this",
+        ] {
+            assert!(
+                format!("{:#}", Plan::parse(text).unwrap_err())
+                    .contains("comments= is for pull request steps")
+            );
+        }
+    }
+
+    #[test]
+    fn only_pull_request_steps_can_turn_off_ci_fixes() {
+        let plan = |option| {
+            Plan::parse(&format!(
+                "a @bob:app Do it
+p after a pr @bob:app {option}"
+            ))
+        };
+        assert!(!plan("").unwrap().steps[1].ci_off);
+        let off = plan("ci=off").unwrap();
+        let wire = serde_json::to_value(&off.steps[1]).unwrap();
+        assert_eq!(wire["ci_off"], true);
+        assert!(plan("ci=on").is_err());
+        assert!(plan("ci=off ci=off").is_err());
+        for step in [
+            "a @bob:app",
+            "a team @bob:app",
+            "a approve @bob",
+            "a @workiq",
+        ] {
+            let error = Plan::parse(&format!("{step} ci=off Do it")).unwrap_err();
+            assert!(format!("{error:#}").contains("ci= is for pull request steps"));
+        }
+    }
+
+    #[test]
+    fn only_pull_request_steps_can_open_a_draft() {
+        let plan =
+            |option| Plan::parse(&format!("a @bob:app Do it\np after a pr @bob:app {option}"));
+        assert!(!plan("").unwrap().steps[1].draft);
+        let draft = plan("draft=on").unwrap();
+        let wire = serde_json::to_value(&draft.steps[1]).unwrap();
+        assert_eq!(wire["draft"], true);
+        assert!(plan("draft=off").is_err());
+        assert!(plan("draft=on draft=on").is_err());
+        for step in [
+            "a @bob:app",
+            "a team @bob:app",
+            "a approve @bob",
+            "a @workiq",
+        ] {
+            assert!(
+                format!(
+                    "{:#}",
+                    Plan::parse(&format!("{step} draft=on Do it")).unwrap_err()
+                )
+                .contains("draft= is for pull request steps")
             );
         }
     }

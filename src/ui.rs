@@ -44,6 +44,7 @@ mod releases;
 mod retro;
 mod sessions;
 mod sharing;
+mod signoff_changes;
 mod tools;
 mod workers;
 mod workiq;
@@ -1262,6 +1263,7 @@ async fn start_inner(
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/previews", post(create_preview))
         .route("/api/approvals/{id}", post(answer_approval))
+        .route("/api/approvals/{id}/changes", get(signoff_changes::changes))
         .route("/api/ops", get(ops_state))
         .route("/api/monitors", post(add_monitor))
         .route("/api/monitors/{name}", delete(delete_monitor))
@@ -1276,6 +1278,7 @@ async fn start_inner(
             get(plan_draft_options).post(draft_plan_route),
         )
         .route("/api/github", get(github_state))
+        .route("/api/github/copilot-review", put(github_copilot_review))
         .route("/api/github/login", post(github_sign_in))
         .route("/api/github/login/new", post(github_sign_in_new))
         .route("/api/github/grant", post(github_grant))
@@ -2450,15 +2453,9 @@ fn show_tracked(
     known: usize,
 ) {
     if known == 0
-        && let Some(issue) = &tracked.issue
+        && let Some(line) = tracked.issue_line()
     {
-        shared.system(
-            "info",
-            format!(
-                "Tracking the run on GitHub: issue #{} ({}), a sub-issue per step",
-                issue.number, issue.url
-            ),
-        );
+        shared.system("info", format!("Tracking the run on GitHub: {line}"));
     }
     for (step, id) in step_ids {
         shared.update_task(*id, |t| {
@@ -3800,9 +3797,21 @@ async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError
         "accounts": accounts,
         "repos": repos,
         "serving": s.info.serving,
+        "copilot_review": profile.config.copilot_review,
         // A sign-in that waits for its code to be entered on GitHub, or the last one.
         "flow": s.gh.current(),
     })))
+}
+
+async fn github_copilot_review(
+    State(s): State<AppState>,
+    Json(body): Json<ToggleBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_copilot_review(body.enabled)
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "copilot_review": body.enabled })))
 }
 
 #[derive(Deserialize)]

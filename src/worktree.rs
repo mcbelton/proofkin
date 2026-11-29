@@ -331,7 +331,7 @@ impl Worktree {
     }
 
     /// Starts from the PR's known head without advancing its branch until a push succeeds.
-    pub(crate) async fn for_merge(
+    pub(crate) async fn for_pull_request(
         repo: &Path,
         root: &Path,
         branch: &str,
@@ -428,6 +428,46 @@ impl Worktree {
         self.index_markers(None).await
     }
 
+    /// Stages workspace changes, not commits or index entries made by the model.
+    pub(crate) async fn stage_pull_changes(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<(bool, Vec<Markers>)> {
+        git(&self.path, &self.hooks, &["read-tree", &self.base]).await?;
+        git(&self.path, &self.hooks, &["add", "-A"]).await?;
+        let (path, hooks) = (self.path.clone(), self.hooks.clone());
+        tokio::task::spawn_blocking(move || unstage_caches(&path, &hooks))
+            .await
+            .context("leaving caches out of the commit")??;
+        let changes = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-renames",
+                "-z",
+                &self.base,
+            ],
+        )
+        .await?;
+        if changes.is_empty() {
+            return Ok((false, Vec::new()));
+        }
+        let mut raw = changes.split_terminator(char::from(0u8));
+        while let Some(header) = raw.next() {
+            let path = raw.next().context("git didn't report the changed path")?;
+            if let Some(reason) = workspace.check_write(path) {
+                bail!("the model cannot change {path}: {reason}");
+            }
+            if matches!(header.split_whitespace().nth(1), Some("120000" | "160000")) {
+                bail!("the model cannot add a symbolic link or submodule at {path}");
+            }
+        }
+        Ok((true, self.index_markers(None).await?))
+    }
+
     pub(crate) async fn resolution_tree(&self) -> Result<String> {
         Ok(git(&self.path, &self.hooks, &["write-tree"])
             .await?
@@ -435,30 +475,37 @@ impl Worktree {
             .to_owned())
     }
 
-    /// Commits exactly the verified tree and the two pinned parents, not any model commits.
+    /// Commits exactly the verified tree on the pinned head, not any model commits.
+    pub(crate) async fn commit_pull_changes(&self, tree: &str, message: &str) -> Result<String> {
+        self.commit_pull_tree(tree, None, message).await
+    }
+
     pub(crate) async fn commit_merge(
         &self,
         tree: &str,
         base: &str,
         message: &str,
     ) -> Result<String> {
+        self.commit_pull_tree(tree, Some(base), message).await
+    }
+
+    async fn commit_pull_tree(
+        &self,
+        tree: &str,
+        base: Option<&str>,
+        message: &str,
+    ) -> Result<String> {
         let mut args = COMMITTER.to_vec();
-        args.extend([
-            "commit-tree",
-            tree,
-            "-p",
-            &self.base,
-            "-p",
-            base,
-            "--no-gpg-sign",
-            "-m",
-            message,
-        ]);
+        args.extend(["commit-tree", tree, "-p", &self.base]);
+        if let Some(base) = base {
+            args.extend(["-p", base]);
+        }
+        args.extend(["--no-gpg-sign", "-m", message]);
         Ok(git(&self.path, &self.hooks, &args).await?.trim().to_owned())
     }
 
     /// A local fast-forward after a successful push; fetch refuses checked-out branches.
-    pub(crate) async fn record_merge(&self, commit: &str) -> Result<()> {
+    pub(crate) async fn record_pull_commit(&self, commit: &str) -> Result<()> {
         let refspec = format!("{commit}:refs/heads/{}", self.branch);
         git(
             &self.repo,
@@ -1088,7 +1135,7 @@ mod tests {
         let base = git(repo.path(), &hooks, &["rev-parse", "HEAD"])
             .await
             .unwrap();
-        let wt = Worktree::for_merge(repo.path(), root.path(), branch, &head)
+        let wt = Worktree::for_pull_request(repo.path(), root.path(), branch, &head)
             .await
             .unwrap();
         let merge = wt.merge_base(base.trim()).await.unwrap().unwrap();

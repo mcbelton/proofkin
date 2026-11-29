@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -339,9 +340,9 @@ impl GithubCredentials {
         .await
     }
 
-    /// Publishes a merge made on `head`, but only if the remote branch is still at `head`.
+    /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
     /// The lease also prevents recreating a branch that was deleted while the model worked.
-    pub(crate) async fn push_pr_merge(
+    pub(crate) async fn push_pr_commit(
         &self,
         repo: &Repo,
         branch: &str,
@@ -356,7 +357,7 @@ impl GithubCredentials {
             .git(dir, &["rev-parse", &format!("{commit}^1")])
             .await?;
         if parent != head {
-            bail!("the merge commit doesn't build on the pull request's head");
+            bail!("the commit doesn't build on the pull request's head");
         }
         let target = format!("refs/heads/{branch}");
         let lease = format!("--force-with-lease={target}:{head}");
@@ -456,6 +457,48 @@ impl GithubCredentials {
         branch_proof(&repo.path, branch, profile, pushed).await
     }
 
+    pub(crate) async fn collaborator_can_write(&self, repo: &Repo, login: &str) -> Result<bool> {
+        if !login_ok(login) {
+            return Ok(false);
+        }
+        let mut cmd = Command::new(gh_program());
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            &format!("repos/{}/collaborators/{login}/permission", repo.slug),
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+        for var in INHERITED_CREDENTIAL_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env("GH_TOKEN", &self.token)
+            .env("GH_HOST", &self.host)
+            .env("GH_PROMPT_DISABLED", "1");
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the collaborator permission request")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            let error = String::from_utf8_lossy(&out.stderr);
+            if error.contains("(HTTP 404)") {
+                return Ok(false);
+            }
+            bail!(
+                "couldn't check {login}'s repository permission: {}",
+                error.trim()
+            );
+        }
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .context("reading GitHub's collaborator permission")?;
+        let permission = answer["permission"]
+            .as_str()
+            .context("GitHub didn't report the collaborator's permission")?;
+        // GitHub reports the effective base permission, including write for maintain.
+        Ok(matches!(permission, "write" | "maintain" | "admin"))
+    }
+
     /// Asks GitHub account `login` to review pull request `number` of the repository. GitHub
     /// refuses accounts that aren't its collaborators, and the pull request's author; the
     /// error says why, in its words.
@@ -516,6 +559,18 @@ impl GithubCredentials {
         title: &str,
         body: &str,
     ) -> Result<String> {
+        self.create_pr_with_draft(repo, head, title, body, false)
+            .await
+    }
+
+    pub(crate) async fn create_pr_with_draft(
+        &self,
+        repo: &Repo,
+        head: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<String> {
         let mut cmd = Command::new(gh_program());
         cmd.args([
             "pr",
@@ -528,27 +583,44 @@ impl GithubCredentials {
             head,
             "--title",
             title,
-            "--body",
-            body,
+            "--body-file",
+            "-",
         ])
-        .stdin(Stdio::null())
+        // A multiline body can't be passed as an argument to a Windows batch launcher.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
+        if draft {
+            cmd.arg("--draft");
+        }
         for var in INHERITED_CREDENTIAL_VARS {
             cmd.env_remove(var);
         }
         cmd.env("GH_TOKEN", &self.token)
             .env("GH_HOST", &self.host)
             .env("GH_PROMPT_DISABLED", "1");
-        let out = cmd
-            .output()
-            .await
+        let mut child = cmd
+            .spawn()
             .context("running the GitHub CLI (gh) to open the pull request")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("opening a pipe to the GitHub CLI")?;
+        let send = async move {
+            use tokio::io::AsyncWriteExt;
+            let mut pipe = stdin;
+            pipe.write_all(body.as_bytes()).await
+        };
+        let (sent, out) = tokio::join!(send, child.wait_with_output());
+        let out = out.context("running the GitHub CLI (gh) to open the pull request")?;
         if !out.status.success() {
             bail!(
                 "opening the pull request failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
+        sent.context("sending the pull request's description to the GitHub CLI")?;
         let text = String::from_utf8_lossy(&out.stdout);
         Ok(text
             .lines()

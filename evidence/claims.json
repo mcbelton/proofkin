@@ -660,16 +660,35 @@
     {
       "id": "PLAN-3",
       "area": "plans",
-      "claim": "A plan can end with a pull request step (name after steps pr @peer:folder [title]): the folder's agent opens the pull request from the branch of the work before it in that folder (the step whose branch has the others' work through apply=; separate branches, a step without a folder, a squad, @me and model options are refused by the plan check), titled with the step's words or else those of the step that started the work. It is sent only to a folder whose owner lets peers open pull requests there (share pull-requests, or Takes pull request steps in the web UI; only folders with worktrees, and older agents never say so) and to a peer with edit access; the folder's agent opens it only for work it signed for that peer, with the branch's head still the step's commit. The step waits, saying the pull request is open with its link, until it is merged by a person (done, with a signed record) or closed without being merged (failed); a second try finds the pull request it opened, even if its own merge advanced the branch (it never opens a new pull request from that merge). While waiting it reads GitHub's mergeability with its state. Unless update=off (accepted only on a pull request step), when GitHub reports a conflict it merges the base into the pull request branch in a worktree, at most once per base commit. It commits and pushes a clean merge as Merge <base> into <branch>. If the merge has conflicts, its model is told which files to resolve, keeping both sides' intent and changing nothing else, with two attempts and the signed work's verify= checks. No unresolved markers or failed checks are committed. Progress and a PR comment say what happened: the files, model and passed checks for a successful resolution, or which conflicts need resolving by hand if it failed or there is no model provider. A successful update's comment names the earlier signed commit and says the merge came after the sign-offs, not covered by them.",
+      "claim": "A plan can end with a pull request step (name after steps pr @peer:folder [title]): the folder's agent opens the pull request from the branch of the work before it in that folder (the step whose branch has the others' work through apply=; separate branches, a step without a folder, a squad, @me and model options are refused by the plan check), titled with the step's words or else those of the step that started the work. It is sent only to a folder whose owner lets peers open pull requests there (share pull-requests, or Takes pull request steps in the web UI; only folders with worktrees, and older agents never say so) and to a peer with edit access; the folder's agent opens it only for work it signed for that peer, with the branch's head still the step's commit. The step waits, saying the pull request is open with its link, until it is merged by a person (done, with a signed record) or closed without being merged (failed); a second try finds the pull request it opened, even if its own merge advanced the branch (it never opens a new pull request from that merge). While waiting it reads GitHub's mergeability with its state. Unless update=off (accepted only on a pull request step), when GitHub reports a conflict it merges the base into the pull request branch in a worktree, at most once per base commit. It commits and pushes a clean merge as Merge <base> into <branch>. If the merge has conflicts, its model is told which files to resolve, keeping both sides' intent and changing nothing else, with two attempts and the signed work's verify= checks. No unresolved markers or failed checks are committed. Progress and a PR comment say what happened: the files, model and passed checks for a successful resolution, or which conflicts need resolving by hand if it failed or there is no model provider. A successful update's comment names the earlier signed commit and says the merge came after the sign-offs, not covered by them. The step reads GitHub review threads in the same polling loop. Only unresolved threads started by a repository writer or Copilot count, and a thread is new when its latest comment is also from one of those accounts, not its own. Unless comments=off (accepted only on a pull request step), new threads go to one model task in a detached worktree as external content, with two attempts and the signed work's verify= checks. It pushes only checked fixes without conflict markers, under a lease, then replies and resolves the fixed threads and any declined Copilot threads; declined human threads stay open. Replies and summaries are redacted and the summary says any new commit came after the sign-offs. Failed rounds say why a person is needed, and the step leaves remaining threads to people if it serves no model or has done three rounds shared by reviews and CI fixes. Unless ci=off (accepted only on a pull request step), a failed required check on the head commit goes to the model on the folder's agent in a detached worktree, with the job name and last 200 lines of its GitHub Actions failure log redacted and treated as external content. The model fixes only the cause, without skipping or deleting failing tests, with two attempts and the signed work's verify= checks. If they pass, Proofkin commits Fix CI: <job>, pushes under a lease, and comments with the job, model and checks, saying the commit came after the sign-offs. If it cannot fix it, it comments CI needs a person: <job>. Each head is tried once, with at most two CI rounds per pull request. Its own summary comments record these rounds, tried threads and tried heads so retries do not repeat them.",
       "tests": [
         "agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged",
         "lib::plan::pull_request_steps_open_the_work_before_them_in_their_folder",
         "lib::plan::only_pull_request_steps_can_turn_off_automatic_updates",
+        "lib::plan::only_pull_request_steps_can_turn_off_addressing_review_comments",
+        "lib::plan::only_pull_request_steps_can_turn_off_ci_fixes",
+        "pull_reviews::a_pull_request_step_fixes_a_failed_required_check_on_its_head",
+        "pull_reviews::a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head",
+        "pull_reviews::a_ci_fix_does_not_overwrite_a_moved_remote_head",
+        "pull_reviews::ci_uses_at_most_two_of_the_three_pull_request_maintenance_rounds",
+        "pull_reviews::a_pull_request_step_can_leave_failing_checks_to_people",
+        "pull_reviews::pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness",
         "pull_updates::pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person",
         "lib::worktree::a_pull_request_resolution_can_remove_paths_from_a_rename_conflict",
         "lib::shares::only_folders_with_worktrees_take_pull_request_steps",
         "lib::pulls::only_task_branches_are_asked_for",
         "lib::pulls::a_description_closes_the_issues_and_names_who_asked",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
+      "id": "PR-2",
+      "area": "github",
+      "claim": "The opening profile opts in to GitHub Copilot code reviews (off by default) in the GitHub card or with proofkin github copilot-review on|off --profile P. A pull request step asks via GitHub after opening and after its own successful pushes while review rounds remain. HTTP 409 is already requested; 403 and 422 are reported once and stop requests for that PR; 429 and 503 are reported and retried only after the next eligible push. The step waits for a submitted Copilot review of the requested head, including a review with no line comments, and remembers outstanding requests across retries. The progress line names blockers and reports ready to merge only at CLEAN with no unresolved qualifying review threads (even with comments=off) and no pending requested Copilot review of that head. Its own Ready to merge comment is posted once per head commit, also across retries. Only a pull request step accepts draft=on; it opens a draft, marks it ready for review once mergeable with no blocking checks or reviews, and waits for CLEAN before calling it ready to merge. The step still never merges the pull request.",
+      "tests": [
+        "pull_reviews::pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness",
+        "lib::plan::only_pull_request_steps_can_open_a_draft",
+        "ui::the_github_card_switch_and_cli_save_the_same_profile_copilot_setting",
         "ui::the_plan_editor_keeps_plans_valid"
       ]
     },
@@ -1316,13 +1335,17 @@
     {
       "id": "TRK-1",
       "area": "tracking",
-      "claim": "With a tracker linked (a repository and, optionally, a GitHub Project), each plan run is tracked on GitHub: the run gets an issue (or works on an existing one with track: #N; track: <title> names a new one and track: off leaves the run untracked) and each step a sub-issue of it (or an existing issue named with issue=#N, made a sub-issue of the run's), assigned to the profile's GitHub account and blocked by the issues of the steps it runs after. On the board each item says which agent does it (an Agent field, added if the board has none).       A later run on the same issue takes up its steps' open sub-issues again, unless a run at the same time works on them: then it makes its own. A sub-issue it takes up gets its step's title and text in that run, and a comment that the run took it over. A plan can't give two steps one issue, or a step the run's own.",
+      "claim": "With a tracker linked (a repository and, optionally, a GitHub Project), each plan run is tracked on GitHub: the run gets an issue (or works on an existing one with track: #N; track: <title> names a new one and track: off leaves the run untracked) and each step a sub-issue of it (or an existing issue named with issue=#N, made a sub-issue of the run's), assigned to the profile's GitHub account and blocked by the issues of the steps it runs after. On the board each item says which agent does it (an Agent field, added if the board has none).       A later run on the same issue takes up its steps' open sub-issues again, unless a run at the same time works on them: then it makes its own. A sub-issue it takes up gets its step's title and text in that run, and a comment that the run took it over. A plan can't give two steps one issue, or a step the run's own. An issue GitHub refuses to make (it answers no issue) is none: the run's problems say why, in GitHub's words (step <id> has no issue: GitHub refused it: ...), and nothing else is done with it. GitHub allows an issue 100 sub-issues: when the run's issue has that many, the run continues it in the issue a comment on it names with the marker <!-- proofkin:continued-in #M --> (written by the account or by someone who can push to the repository), and in that one's continuation while it is full too. If there is none, it makes a new one titled <title> (continued), with the full issue's labels, issue type and board status, whose text says it continues it (with the marker <!-- proofkin:continues #N -->), and comments the marker on the full issue. The step issues GitHub refused go under the continuation, the run is tracked there (Tracking the run on GitHub: issue #M, which continues #N (full)), and like a named issue it stays open. A later run on the issue finds the continuation before it makes any issue and makes no new one.",
       "tests": [
         "lib::tracker::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
         "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
               "lib::tracker::runs_at_the_same_time_on_an_issue_dont_share_a_steps_sub_issue",
         "lib::tracker::a_run_that_takes_over_an_earlier_runs_sub_issue_gives_it_its_steps_title_and_text",
-        "lib::plan::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues"
+        "lib::plan::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues",
+        "lib::tracker::a_step_issue_github_refuses_is_a_problem_saying_why_and_nothing_uses_it",
+        "lib::tracker::a_full_run_issue_is_continued_once_and_the_refused_step_issues_go_there",
+        "lib::tracker::a_later_run_finds_the_continuation_by_its_comment_and_makes_none",
+        "lib::tracker::a_full_continuation_is_followed_to_the_next_one"
       ]
     },
     {
@@ -2067,17 +2090,34 @@
     {
       "id": "EDD-15",
       "area": "evidence",
-      "claim": "Workers and proofkin task-checks processes using the same Proofkin home take a machine-wide slot for each share check command (issue #448). PROOFKIN_CHECK_SLOTS sets the count, otherwise it is a quarter of the logical processors, rounded down with at least one. Checks waiting for slots get them in ticket order. The lock at check-slots/slot-N.lock is released on completion, timeout, cancellation or process death. A slot wait does not use up the check's runtime: a step reports 'waiting for a check slot on this machine' with the count running, and the model's run_check tool reports the wait separately from the command time. The tool sends progress while queued to clients that request it so they can keep waiting beyond the run limit. Cancelling while queued doesn't count as a run or hold up the next check. Built-in checks do not take a slot.",
+      "claim": "Workers and proofkin task-checks processes using the same Proofkin home share machine-wide slots for share check commands (issue #448). PROOFKIN_CHECK_SLOTS sets the count, otherwise it is a quarter of the logical processors, rounded down with at least one. Checks waiting for slots get them in ticket order. The lock at check-slots/slot-N.lock is released on completion, timeout, cancellation or process death. A slot wait does not use up the check's runtime: a step reports 'waiting for a check slot on this machine' with the count running, and the model's run_check tool reports the wait separately from the command time. The tool sends progress while queued to clients that request it so they can keep waiting beyond the run limit. Cancelling while queued doesn't count as a run or hold up the next check. Built-in checks do not take a slot. Workers and the model's tool keep the last five command run times per check name and command hash in check-slots/durations.json, updated under the queue lock (issue #453). A command skips the slot queue only if all five runs finished in under 30 seconds. One still running 60 seconds after skipping is recorded as slow then, without waiting for it to finish, so the next run takes a slot. PROOFKIN_CHECK_SLOTS_QUICK_SECS changes the 30-second cutoff; 0 makes every check command take a slot.",
       "tests": [
         "lib::check_slots::one_slot_admits_waiting_checks_in_ticket_order",
         "lib::check_slots::a_cancelled_waiter_cannot_hold_up_the_queue",
         "lib::check_slots::waiting_longer_than_a_checks_timeout_leaves_its_full_run_time",
         "lib::check_slots::a_check_releases_its_slot_on_timeout_and_cancellation",
+        "lib::check_slots::a_check_with_a_slow_run_in_its_last_five_waits",
+        "lib::check_slots::a_check_without_five_runs_of_history_waits",
+        "lib::check_slots::changing_a_checks_command_starts_a_new_history",
+        "lib::check_slots::a_zero_quick_cutoff_makes_a_quick_check_wait",
+        "lib::check_slots::an_overrunning_quick_check_makes_the_next_run_wait",
+        "check_slots::a_check_with_five_quick_runs_starts_with_all_slots_taken",
         "check_slots::one_slot_serializes_task_checks_processes_and_the_tool_reports_its_wait",
         "check_slots::a_slot_is_available_after_its_holding_process_dies",
         "check_slots::a_model_can_cancel_its_slot_wait_without_spending_a_run",
         "lib::checks_mcp::a_queued_model_check_sends_progress_past_the_run_time_limit",
         "agents::a_worker_reports_check_slot_waits_and_built_in_checks_dont_wait"
+      ]
+    },
+    {
+      "id": "EDD-16",
+      "area": "evidence",
+      "claim": "An owner's open plan sign-off (approve @me) shows the committed work it covers, including earlier steps whose work was applied. GET /api/approvals/ID/changes and the approval card say who did each step, the changed files with added and removed line counts when available, and whether the patch matches its signed evidence. Changes opens only a matching patch within the size limit, read-only and as text; otherwise the card says why. A sign-off with no earlier work lists none, and peer approvals are unchanged.",
+      "tests": [
+        "ui::an_owner_signoff_shows_the_workers_signed_patch_and_file_counts",
+        "ui::a_signoff_withholds_a_patch_altered_after_signing",
+        "ui::a_signoff_with_no_earlier_work_lists_no_changes",
+        "ui::the_signoff_card_lists_work_and_renders_the_patch_as_text"
       ]
     },
     {

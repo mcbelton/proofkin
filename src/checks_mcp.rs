@@ -16,7 +16,7 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::check_slots::{CheckSlots, SLOTS_ENV};
+use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::CheckProgress;
 use crate::mcp::McpServer;
 
@@ -50,7 +50,7 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> Result
         args.push(format!("{name}={command}"));
     }
     // The provider may start the server in a different directory or with a different
-    // environment. Give it the same queue and limit as the worker's own checks.
+    // environment. Give it the same queue and limits as the worker's own checks.
     let slots = CheckSlots::for_user()?;
     Ok(McpServer {
         env: BTreeMap::from([
@@ -63,6 +63,7 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> Result
                     .to_owned(),
             ),
             (SLOTS_ENV.to_owned(), slots.limit.to_string()),
+            (QUICK_SECS_ENV.to_owned(), slots.quick_secs.to_string()),
         ]),
         tools: vec![TOOL.to_owned()],
         timeout_secs: Some(CALL_TIMEOUT.as_secs()),
@@ -510,6 +511,7 @@ mod tests {
         let slots = CheckSlots {
             home: dir.path().to_path_buf(),
             limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
         };
         let slot = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
         let mut server = checks(dir.path());
@@ -592,5 +594,6 @@ mod tests {
         let slots = CheckSlots::for_user().unwrap();
         assert_eq!(Path::new(home), slots.home.as_path());
         assert_eq!(config["env"][SLOTS_ENV], slots.limit.to_string());
+        assert_eq!(config["env"][QUICK_SECS_ENV], slots.quick_secs.to_string());
     }
 }

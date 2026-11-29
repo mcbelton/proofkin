@@ -22,10 +22,56 @@ use crate::evidence::{
 };
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
-use crate::pulls::{CheckedWork, Conflict, Opened, PullRequestAsk, PullRequests, Updated};
+use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
+use crate::pulls::{
+    CheckedWork, Conflict, CopilotReview, FailedCheck, Opened, PullHead, PullRequestAsk,
+    PullRequests, ReviewThreads, Updated,
+};
 use crate::shares::{DATA_SHARE, Share, ShareInfo, ShareStore, effective_access};
 use crate::trust::{TrustStore, TrustedPeer};
 use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, markers_named};
+
+#[derive(Clone, Copy)]
+enum PullTask<'a> {
+    Ci(&'a str),
+    Conflicts(&'a PendingMerge),
+    Reviews(&'a [&'a ReviewThread]),
+}
+
+impl PullTask<'_> {
+    async fn stage(
+        self,
+        wt: &Worktree,
+        workspace: &crate::llm::policy::Workspace,
+    ) -> Result<(bool, Vec<crate::worktree::Markers>)> {
+        match self {
+            Self::Conflicts(merge) => Ok((false, wt.stage_resolution(merge).await?)),
+            Self::Ci(_) | Self::Reviews(_) => wt.stage_pull_changes(workspace).await,
+        }
+    }
+
+    fn answers(self, output: &str, changed: bool) -> Result<Vec<ReviewAnswer>> {
+        if matches!(self, Self::Ci(_)) && !changed {
+            bail!("the model didn't change any files to fix CI");
+        }
+        let Self::Reviews(threads) = self else {
+            return Ok(Vec::new());
+        };
+        let answers = reviews::answers(output, threads)?;
+        let fixed = answers.iter().any(|a| a.answer == Decision::Fixed);
+        match (fixed, changed) {
+            (true, false) => bail!("the model said it fixed review comments but changed no files"),
+            (false, true) => bail!("the model changed files but declined all review comments"),
+            _ => Ok(answers),
+        }
+    }
+}
+
+struct VerifiedPullTask {
+    tree: String,
+    details: String,
+    answers: Vec<ReviewAnswer>,
+}
 
 /// Maximum number of peer-delegated tasks an agent runs at once; more are queued.
 pub const MAX_CONCURRENT_TASKS: usize = 2;
@@ -365,10 +411,16 @@ pub struct ApprovalInfo {
     /// [`Agent::approval_preview`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<&'static str>,
+    /// The owner's own plan sign-off can show the work it was asked to approve.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_signoff: bool,
     /// It may also be answered by asking for changes (see [`Answer::Changes`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub changes: bool,
 }
+
+/// A local sign-off's snapshot of the steps that made the work it covers, in plan order.
+pub(crate) type ApprovalSteps = Arc<[(String, crate::plan::StepState)]>;
 
 /// How a person answers an approval request (see [`Agent::answer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +526,7 @@ struct IncomingApproval {
     requester: EndpointId,
     task_id: u64,
     preview: crate::preview::Sources,
+    steps: Option<ApprovalSteps>,
 }
 
 /// Most open approval requests one peer may have with this agent.
@@ -1833,7 +1886,7 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, false).await
+        self.ask_approval(peer, task_id, ask, false, None).await
     }
 
     /// Waits again for approval request `task_id`, which a plan run of this agent sent
@@ -1846,15 +1899,16 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, true).await
+        self.ask_approval(peer, task_id, ask, true, None).await
     }
 
-    async fn ask_approval(
+    pub(crate) async fn ask_approval(
         &self,
         peer: Option<EndpointId>,
         task_id: u64,
         ask: &ApprovalAsk,
         rejoin: bool,
+        steps: Option<ApprovalSteps>,
     ) -> Result<Delivered> {
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
@@ -1879,7 +1933,7 @@ impl Agent {
         );
         if target == me {
             self.inner
-                .add_approval(me, self.inner.name.clone(), task_id, ask.clone());
+                .add_approval(me, self.inner.name.clone(), task_id, ask.clone(), steps);
         } else {
             let sent = self
                 .inner
@@ -1987,6 +2041,16 @@ impl Agent {
             .get(&id)
             .map(|a| a.preview.clone())?;
         crate::preview::label(&sources).map(|_| crate::preview::site(&sources))
+    }
+
+    /// The earlier work shown only for an open, local plan sign-off.
+    pub(crate) fn approval_steps(&self, id: u64) -> Option<ApprovalSteps> {
+        self.inner
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|a| a.steps.clone())
     }
 
     /// Approves or rejects request `id`; the answer is signed with this agent's key.
@@ -2977,6 +3041,7 @@ impl Inner {
         from: String,
         task_id: u64,
         ask: ApprovalAsk,
+        steps: Option<ApprovalSteps>,
     ) -> bool {
         let ApprovalAsk {
             title,
@@ -3022,11 +3087,13 @@ impl Inner {
                         title: title.chars().take(200).collect(),
                         text: text.chars().take(MAX_APPROVAL_TEXT).collect(),
                         preview: crate::preview::label(&preview),
+                        plan_signoff: steps.is_some(),
                         changes,
                     },
                     requester,
                     task_id,
                     preview,
+                    steps,
                 },
             );
         }
@@ -3530,7 +3597,7 @@ impl Inner {
                 progress: None,
             },
         );
-        self.add_approval(me, self.name.clone(), task_id, ask);
+        self.add_approval(me, self.name.clone(), task_id, ask, None);
         let mut guard = CancelOnDrop {
             inner: self.clone(),
             peer: me,
@@ -3546,7 +3613,7 @@ impl Inner {
     /// request from the branch an earlier task of `from`'s committed to in this folder (or
     /// finds the one opened for it before), asks the step's reviewers to review one it
     /// opened, and follows it until it is merged (done) or closed (failed), saying where it
-    /// is. Only an update of its branch takes a slot, not the wait for it to be merged.
+    /// is. Model and branch maintenance take a slot, not the wait for it to merge.
     #[allow(clippy::too_many_arguments)]
     async fn open_pull_request(
         self: &Arc<Self>,
@@ -3645,6 +3712,9 @@ impl Inner {
                 if !task.issues.is_empty() {
                     text += &format!("- It closes: {}\n", task.issues.join(", "));
                 }
+                if checked.draft {
+                    text += "- Opens as a draft\n";
+                }
                 text += "\nApproving pushes the branch and opens the pull request, which says you approved it.";
                 let answer = self
                     .ask_own_user(ApprovalAsk {
@@ -3726,50 +3796,20 @@ impl Inner {
                 .filter(|r| r.not_asked.is_none())
                 .map(|r| r.login.as_str())
                 .collect();
-            let mut state = opened.state.clone();
-            let mut said = String::new();
-            let mut head = resume.map_or_else(|| ask.commit.clone(), |(head, _)| head);
-            let mut tried = HashSet::new();
-            while state != "MERGED" && state != "CLOSED" {
-                if said != state {
-                    self.send_progress(
-                        id,
-                        task_id,
-                        Progress::new(
-                            Phase::PullRequest,
-                            format!(
-                                "pull request #{} is open{}: waiting for it to be merged ({})",
-                                opened.number,
-                                if reviewing.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(", with a review asked of {}", reviewing.join(", "))
-                                },
-                                opened.url
-                            ),
-                        ),
-                    );
-                    said = state.clone();
-                }
-                tokio::time::sleep(pulls.poll()).await;
-                // GitHub not answering isn't an answer: it is asked again next time.
-                if let Ok(now) = pulls.status(&share.name, opened.number).await {
-                    state = now.state;
-                    if !ask.update_off
-                        && let Some(conflict) = now.conflict
-                        && conflict.branch == ask.branch
-                        && conflict.head_commit == head
-                        && tried.insert(conflict.base_commit.clone())
-                        && let Some(commit) = self
-                            .update_pull_branch(
-                                &*pulls, id, task_id, &share, &opened, &conflict, &signed,
-                            )
-                            .await
-                    {
-                        head = commit;
-                    }
-                }
-            }
+            let head = resume.map_or_else(|| ask.commit.clone(), |(head, _)| head);
+            let state = self
+                .follow_pull_request(
+                    pulls.as_ref(),
+                    id,
+                    task_id,
+                    &share,
+                    &opened,
+                    ask,
+                    &signed,
+                    head,
+                    &reviewing,
+                )
+                .await;
             let merged = state == "MERGED";
             let plural =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -3847,6 +3887,660 @@ impl Inner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn follow_pull_request(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        ask: &PullRequestAsk,
+        signed: &Evidence,
+        mut head: String,
+        reviewing: &[&str],
+    ) -> String {
+        if matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
+            return opened.state.clone();
+        }
+        self.send_progress(
+            id,
+            task_id,
+            Progress::new(
+                Phase::PullRequest,
+                format!(
+                    "pull request #{} is open{}: waiting for it to be merged ({})",
+                    opened.number,
+                    if reviewing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", with a review asked of {}", reviewing.join(", "))
+                    },
+                    opened.url
+                ),
+            ),
+        );
+        let report = |previous: &mut String, note: &str| {
+            if previous != note {
+                self.pull_progress(id, task_id, opened, note);
+                *previous = note.to_owned();
+            }
+        };
+        let mut copilot = self
+            .pull_copilot(
+                pulls,
+                id,
+                task_id,
+                share,
+                opened,
+                (!opened.existed).then_some(&head),
+            )
+            .await;
+        let mut copilot_head = head.clone();
+        let mut copilot_done = None;
+        let mut unasked_push = false;
+        let mut tried = HashSet::new();
+        let mut round_watch = None;
+        let mut review_note = String::new();
+        let mut ci_note = String::new();
+        let mut last_wait = String::new();
+        loop {
+            tokio::time::sleep(pulls.poll()).await;
+            let now = match pulls.status(&share.name, opened.number).await {
+                Ok(now) => now,
+                Err(error) => {
+                    let note = crate::redact::redact(&format!(
+                        "waiting for GitHub to report the pull request's state: {error:#}"
+                    ))
+                    .0;
+                    report(&mut last_wait, &note);
+                    continue;
+                }
+            };
+            if matches!(now.state.as_str(), "MERGED" | "CLOSED") {
+                return now.state;
+            }
+            let Some(tip) = now.head.as_ref().filter(|tip| tip.branch == ask.branch) else {
+                report(
+                    &mut last_wait,
+                    "waiting for GitHub to report this pull request's head",
+                );
+                continue;
+            };
+            let watch =
+                round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));
+            let Ok(mut rounds) = watch.try_lock() else {
+                continue;
+            };
+
+            // Read the submitted review first, then its threads. A review without any
+            // comments also counts as finished; a review of the old head doesn't.
+            let mut copilot_wait = None;
+            if copilot_head != tip.commit || copilot.is_none() {
+                // Another attempt watching this PR may have pushed and asked on this head.
+                match pulls.copilot_review(&share.name, opened.number, None).await {
+                    Ok((review, _)) => {
+                        copilot = Some(review);
+                        copilot_head.clone_from(&tip.commit);
+                    }
+                    Err(error) => {
+                        copilot_wait = Some(
+                            crate::redact::redact(&format!(
+                                "the status of the Copilot review request ({error:#})"
+                            ))
+                            .0,
+                        );
+                        copilot = None;
+                    }
+                }
+            }
+            if let Some(review) = &copilot
+                && review.pending_at(&tip.commit)
+                && copilot_done.as_ref() != Some(&tip.commit)
+            {
+                match pulls.copilot_reviewed(&share.name, &tip.id, review).await {
+                    Ok(true) => {
+                        copilot_done = Some(tip.commit.clone());
+                    }
+                    Ok(false) => copilot_wait = Some("Copilot's review".to_owned()),
+                    Err(error) => {
+                        copilot_wait = Some(
+                            crate::redact::redact(&format!(
+                                "GitHub to report Copilot's review ({error:#})"
+                            ))
+                            .0,
+                        );
+                    }
+                }
+            }
+            let snapshot = match pulls
+                .review_threads(&share.name, &tip.id, !rounds.loaded)
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let note =
+                        crate::redact::redact(&format!("couldn't read review comments: {error:#}"))
+                            .0;
+                    report(&mut review_note, &note);
+                    None
+                }
+            };
+            if let Some(snapshot) = &snapshot {
+                rounds.sync(snapshot);
+            }
+            if unasked_push && rounds.loaded {
+                unasked_push = false;
+                if head == tip.commit && !rounds.exhausted() {
+                    copilot = self
+                        .pull_copilot(pulls, id, task_id, share, opened, Some(&head))
+                        .await;
+                    copilot_head.clone_from(&head);
+                    last_wait.clear();
+                    continue;
+                }
+            }
+            let mut pushed = None;
+            if !ask.update_off
+                && let Some(conflict) = &now.conflict
+                && conflict.head_commit == head
+                && tried.insert(conflict.base_commit.clone())
+            {
+                last_wait.clear();
+                pushed = self
+                    .update_pull_branch(pulls, id, task_id, share, opened, conflict, signed)
+                    .await;
+            }
+            if pushed.is_none()
+                && !ask.comments_off
+                && let Some(snapshot) = &snapshot
+            {
+                let before = review_note.clone();
+                pushed = self
+                    .poll_pull_reviews(
+                        pulls,
+                        id,
+                        task_id,
+                        share,
+                        opened,
+                        tip,
+                        tip.commit == head,
+                        signed,
+                        &mut rounds,
+                        &mut review_note,
+                        snapshot,
+                    )
+                    .await;
+                if before != review_note {
+                    last_wait.clear();
+                }
+            }
+            if pushed.is_none()
+                && !ask.ci_off
+                && now.checks_pending_or_failed
+                && tip.commit == head
+                && rounds.can_fix_ci(&head)
+            {
+                match pulls.failed_check(&share.name, opened.number, &head).await {
+                    Ok(Some(check)) => {
+                        let marker = rounds.start_ci(&head);
+                        pushed = self
+                            .fix_pull_ci(
+                                pulls, id, task_id, share, opened, tip, signed, &check, &marker,
+                            )
+                            .await;
+                        last_wait.clear();
+                    }
+                    Ok(None) => ci_note.clear(),
+                    Err(error) => {
+                        let note = crate::redact::redact(&format!(
+                            "couldn't read the pull request's required checks: {error:#}"
+                        ))
+                        .0;
+                        report(&mut ci_note, &note);
+                    }
+                }
+            }
+            if let Some(commit) = pushed {
+                head = commit;
+                if rounds.loaded {
+                    if !rounds.exhausted() {
+                        copilot = self
+                            .pull_copilot(pulls, id, task_id, share, opened, Some(&head))
+                            .await;
+                        copilot_head.clone_from(&head);
+                    }
+                } else {
+                    unasked_push = true;
+                }
+                last_wait.clear();
+                continue; // Never report readiness from the snapshot before a push.
+            }
+
+            let mut waiting = Vec::new();
+            match snapshot.map(|snapshot| snapshot.unresolved) {
+                Some(0) => (),
+                Some(1) => waiting.push("1 unresolved review thread".to_owned()),
+                Some(n) => waiting.push(format!("{n} unresolved review threads")),
+                None => {
+                    waiting.push("GitHub to confirm which review threads are unresolved".to_owned())
+                }
+            }
+            if let Some(why) = copilot_wait {
+                waiting.push(why);
+            }
+            let promote = ask.draft && now.can_mark_ready() && waiting.is_empty();
+            let merge_wait = now.merge_wait();
+            let announce =
+                merge_wait.is_none() && waiting.is_empty() && !rounds.ready.contains(&tip.commit);
+            // Don't act on a different head or merge state that arrived while polling reviews.
+            if (promote || announce)
+                && !pulls
+                    .status(&share.name, opened.number)
+                    .await
+                    .is_ok_and(|current| {
+                        current.head.as_ref() == Some(tip)
+                            && if promote {
+                                current.can_mark_ready()
+                            } else {
+                                current.merge_wait().is_none()
+                            }
+                    })
+            {
+                report(
+                    &mut last_wait,
+                    "waiting for GitHub to confirm the pull request is ready",
+                );
+                continue;
+            }
+            if promote {
+                let note = match pulls.mark_ready(&share.name, &tip.id).await {
+                    Ok(()) => "marked the draft ready for review; waiting for GitHub to confirm it can be merged".to_owned(),
+                    Err(error) => crate::redact::redact(&format!("couldn't mark the draft ready for review: {error:#}")).0,
+                };
+                report(&mut last_wait, &note);
+                continue;
+            }
+            if let Some(why) = merge_wait {
+                waiting.insert(0, why.to_owned());
+            }
+            if !waiting.is_empty() {
+                report(
+                    &mut last_wait,
+                    &format!("waiting for {}", waiting.join("; ")),
+                );
+                continue;
+            }
+            if announce {
+                let result = async {
+                    let body = reviews::ready_comment(&tip.commit)?;
+                    pulls.comment(&share.name, &tip.id, &body).await
+                }
+                .await;
+                match result {
+                    Ok(()) => {
+                        rounds.ready.insert(tip.commit.clone());
+                    }
+                    Err(error) => {
+                        // GitHub may have posted it even if we didn't get its reply.
+                        rounds.loaded = false;
+                        let note = crate::redact::redact(&format!(
+                            "ready to merge; couldn't comment on GitHub: {error:#}"
+                        ))
+                        .0;
+                        report(&mut last_wait, &note);
+                        continue;
+                    }
+                }
+            }
+            report(
+                &mut last_wait,
+                "ready to merge; waiting for a person to merge it",
+            );
+        }
+    }
+
+    async fn pull_copilot(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        head: Option<&str>,
+    ) -> Option<CopilotReview> {
+        let (review, notice) = match pulls.copilot_review(&share.name, opened.number, head).await {
+            Ok((review, notice)) => (Some(review), notice),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "couldn't check the Copilot review request: {error:#}"
+                )),
+            ),
+        };
+        if let Some(notice) = notice {
+            self.pull_progress(id, task_id, opened, &crate::redact::redact(&notice).0);
+        }
+        review
+    }
+
+    fn pull_progress(&self, id: &EndpointId, task_id: u64, opened: &Opened, note: &str) {
+        self.send_progress(
+            id,
+            task_id,
+            Progress::new(
+                Phase::PullRequest,
+                format!("pull request #{}: {note} ({})", opened.number, opened.url),
+            ),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_pull_reviews(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        tip: &PullHead,
+        owns_head: bool,
+        signed: &Evidence,
+        rounds: &mut MaintenanceRounds,
+        last_note: &mut String,
+        reviews: &ReviewThreads,
+    ) -> Option<String> {
+        let ignored = match reviews.ignored {
+            0 => String::new(),
+            1 => "; 1 review thread from another account left alone".into(),
+            n => format!("; {n} review threads from other accounts left alone"),
+        };
+        let previously_reported = !last_note.is_empty();
+        let mut report = |note: &str| {
+            let note = format!("{}{ignored}", crate::redact::redact(note).0);
+            if *last_note != note {
+                self.pull_progress(id, task_id, opened, &note);
+                *last_note = note;
+            }
+        };
+        let pending: Vec<_> = reviews
+            .new
+            .iter()
+            .filter(|thread| !rounds.tried(thread))
+            .collect();
+        let manual = match reviews.unresolved {
+            0 => "waiting for it to be merged".to_owned(),
+            1 => "1 review thread needs you".to_owned(),
+            n => format!("{n} review threads need you"),
+        };
+        if rounds.exhausted() || pending.is_empty() {
+            if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
+                report(&manual);
+            }
+            return None;
+        }
+        if !owns_head {
+            report(&format!(
+                "{manual}: the pull request's head isn't the step's work"
+            ));
+            return None;
+        }
+        if self
+            .executor
+            .as_deref()
+            .is_none_or(|e| e.providers().is_empty())
+        {
+            report("review comments need a person: this agent serves no model provider");
+            return None;
+        }
+        let round = rounds.start(&pending);
+        report(&format!("addressing {} review comments", pending.len()));
+        let (head, summary) = match self
+            .address_pull_reviews(pulls, id, task_id, share, opened, tip, signed, &pending)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => (None, format!("review comments need a person: {error:#}")),
+        };
+        let summary = crate::redact::redact(&summary).0;
+        let body = format!("{summary}\n\n{}", round.marker());
+        match pulls.comment(&share.name, &tip.id, &body).await {
+            Ok(()) => report(&summary),
+            Err(error) => report(&format!("{summary}; couldn't comment on GitHub: {error:#}")),
+        }
+        head
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn address_pull_reviews(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        tip: &PullHead,
+        signed: &Evidence,
+        threads: &[&ReviewThread],
+    ) -> Result<(Option<String>, String)> {
+        let original = signed
+            .git
+            .as_ref()
+            .and_then(|git| git.commit.as_deref())
+            .context("the work doesn't have a signed commit")?;
+        let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+        let (access, active) = self.pull_update_access(id, share)?;
+        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+        if repo.path.canonicalize()? != share.path.canonicalize()? {
+            bail!("the linked clone isn't the shared folder");
+        }
+        let wt =
+            Worktree::for_pull_request(&repo.path, &self.worktrees_dir, &tip.branch, &tip.commit)
+                .await?;
+        let result = self
+            .run_pull_task(
+                id,
+                task_id,
+                access,
+                &active,
+                &wt,
+                PullTask::Reviews(threads),
+                signed,
+            )
+            .await?;
+
+        let current = pulls.status(&share.name, opened.number).await?;
+        if current.head.as_ref() != Some(tip) {
+            bail!("the pull request closed or its head changed while addressing comments");
+        }
+        let current = pulls
+            .review_threads(&share.name, &tip.id, false)
+            .await?
+            .context("the pull request's review threads are no longer available")?;
+        if !threads.iter().all(|thread| current.new.contains(thread)) {
+            bail!("the threads changed while the model was addressing them");
+        }
+        let (still_allowed, _) = self.pull_update_access(id, share)?;
+        if still_allowed < access {
+            bail!("the requester's access changed while addressing comments");
+        }
+        let mut problems = Vec::new();
+        let commit = if result.answers.iter().any(|a| a.answer == Decision::Fixed) {
+            let commit = wt
+                .commit_pull_changes(&result.tree, "Address review comments")
+                .await?;
+            creds
+                .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
+                .await?;
+            if let Err(error) =
+                Self::record_pull_update(&wt, opened.number, original, &commit).await
+            {
+                problems.push(format!("couldn't advance the local branch: {error:#}"));
+            }
+            Some(commit)
+        } else {
+            None
+        };
+        let mut fixed = Vec::new();
+        let mut declined = Vec::new();
+        for (thread, answer) in threads.iter().zip(result.answers) {
+            let location = match thread.line {
+                Some(line) => format!("{}:{line}", thread.path),
+                None => thread.path.clone(),
+            };
+            let reply = answer.reply.trim();
+            let (body, resolve) = match answer.answer {
+                Decision::Fixed => {
+                    fixed.push(location);
+                    let short: String = commit
+                        .as_deref()
+                        .expect("fixed answers have a commit")
+                        .chars()
+                        .take(7)
+                        .collect();
+                    (format!("Fixed in `{short}`: {reply}"), true)
+                }
+                Decision::Declined => {
+                    declined.push(location);
+                    (format!("Not changed: {reply}"), thread.copilot)
+                }
+            };
+            let body = crate::redact::redact(&body).0;
+            if let Err(error) = pulls.reply_to_review(&share.name, &thread.id, &body).await {
+                problems.push(format!(
+                    "couldn't reply to {}: {error:#}",
+                    conflicts_named(std::slice::from_ref(&thread.path))
+                ));
+            } else if resolve
+                && let Err(error) = pulls.resolve_review(&share.name, &thread.id).await
+            {
+                problems.push(format!(
+                    "couldn't resolve {}: {error:#}",
+                    conflicts_named(std::slice::from_ref(&thread.path))
+                ));
+            }
+        }
+        let mut summary = format!(
+            "Addressed review comments: {} fixed, {} declined. {}",
+            fixed.len(),
+            declined.len(),
+            result.details
+        );
+        if !fixed.is_empty() {
+            summary += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
+        }
+        if !declined.is_empty() {
+            summary += &format!("\n\nDeclined: {}.", conflicts_named(&declined));
+        }
+        if let Some(commit) = &commit {
+            summary += &format!(
+                "\n\nThe signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request."
+            );
+        }
+        if !problems.is_empty() {
+            summary += &format!("\n\nreview comments need a person: {}", problems.join("; "));
+        }
+        Ok((commit, summary))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fix_pull_ci(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        tip: &PullHead,
+        signed: &Evidence,
+        check: &FailedCheck,
+        marker: &str,
+    ) -> Option<String> {
+        let report = |note: &str| self.pull_progress(id, task_id, opened, note);
+        let job = &check.name;
+        report(&format!("fixing CI: {job}"));
+        let result = async {
+            let original = signed
+                .git
+                .as_ref()
+                .and_then(|git| git.commit.as_deref())
+                .context("the work doesn't have a signed commit")?;
+            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let (access, active) = self.pull_update_access(id, share)?;
+            let (repo, creds) = pulls.merge_repository(&share.name).await?;
+            if repo.path.canonicalize()? != share.path.canonicalize()? {
+                bail!("the linked clone isn't the shared folder");
+            }
+            let wt = Worktree::for_pull_request(
+                &repo.path,
+                &self.worktrees_dir,
+                &tip.branch,
+                &tip.commit,
+            )
+            .await?;
+            let prompt = check.prompt(&check.log(&repo, &creds).await?);
+            let fixed = self
+                .run_pull_task(id, task_id, access, &active, &wt, PullTask::Ci(&prompt), signed)
+                .await?;
+            let current = pulls.status(&share.name, opened.number).await?;
+            if current.head.as_ref() != Some(tip) {
+                bail!("the pull request closed or its head changed while fixing CI");
+            }
+            if self.pull_update_access(id, share)?.0 < access {
+                bail!("the requester's access changed while fixing CI");
+            }
+            let commit = wt
+                .commit_pull_changes(&fixed.tree, &format!("Fix CI: {job}"))
+                .await?;
+            creds.push_pr_commit(&repo, &tip.branch, &tip.commit, &commit).await?;
+            let mut summary = format!(
+                "Fixed CI: `{job}`. {}
+
+The signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request.",
+                fixed.details,
+            );
+            if let Err(error) = Self::record_pull_update(&wt, opened.number, original, &commit).await {
+                summary += &format!(" Couldn't advance the local branch: {error:#}");
+            }
+            Ok::<_, anyhow::Error>((commit, summary))
+        }
+        .await;
+        let (head, summary) = match result {
+            Ok((commit, summary)) => (Some(commit), summary),
+            Err(error) => (None, format!("CI needs a person: `{job}`. {error:#}")),
+        };
+        let summary = crate::redact::redact(&summary).0;
+        let body = format!(
+            "{summary}
+
+{marker}"
+        );
+        match pulls.comment(&share.name, &tip.id, &body).await {
+            Ok(()) => report(&summary),
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                report(&format!("{summary}; couldn't comment on GitHub: {why}"));
+            }
+        }
+        head
+    }
+
+    async fn record_pull_update(
+        wt: &Worktree,
+        number: u64,
+        original: &str,
+        commit: &str,
+    ) -> Result<()> {
+        let record = serde_json::to_string(&Updated {
+            branch: wt.branch.clone(),
+            signed: original.to_owned(),
+            number,
+        })?;
+        wt.note_under(crate::worktree::PR_UPDATES_REF, commit, &record)
+            .await?;
+        wt.record_pull_commit(commit).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn update_pull_branch(
         &self,
         pulls: &dyn PullRequests,
@@ -3857,16 +4551,7 @@ impl Inner {
         conflict: &Conflict,
         signed: &Evidence,
     ) -> Option<String> {
-        let progress = |note: &str| {
-            self.send_progress(
-                id,
-                task_id,
-                Progress::new(
-                    Phase::PullRequest,
-                    format!("pull request #{}: {note} ({})", opened.number, opened.url),
-                ),
-            );
-        };
+        let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let base = &conflict.base;
         let branch = &conflict.branch;
         let original = signed.git.as_ref().and_then(|git| git.commit.as_deref())?;
@@ -3885,7 +4570,7 @@ impl Inner {
                 // one for which GitHub reported a conflict.
                 return Ok(None);
             }
-            let wt = Worktree::for_merge(
+            let wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir,
                 branch,
@@ -3906,13 +4591,22 @@ impl Inner {
                     format!("Merged {base} into {branch} cleanly and pushed."),
                 )
             } else {
-                let (tree, details) = self
-                    .resolve_pull_conflicts(id, task_id, access, &active, &wt, &merge, signed)
+                let resolution = self
+                    .run_pull_task(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        PullTask::Conflicts(&merge),
+                        signed,
+                    )
                     .await?;
                 (
-                    tree,
+                    resolution.tree,
                     format!(
-                        "Merged {base} into {branch} and pushed after resolving {files}. {details}"
+                        "Merged {base} into {branch} and pushed after resolving {files}. {}",
+                        resolution.details
                     ),
                 )
             };
@@ -3925,20 +4619,11 @@ impl Inner {
             let commit = wt.commit_merge(&tree, &fetched, &subject).await?;
             self.pull_update_access(id, share)?;
             creds
-                .push_pr_merge(&repo, branch, &conflict.head_commit, &commit)
+                .push_pr_commit(&repo, branch, &conflict.head_commit, &commit)
                 .await?;
-            let local = async {
-                let record = serde_json::to_string(&Updated {
-                    branch: branch.clone(),
-                    signed: original.to_owned(),
-                    number: opened.number,
-                })?;
-                wt.note_under(crate::worktree::PR_UPDATES_REF, &commit, &record)
-                    .await?;
-                wt.record_merge(&commit).await
-            }
-            .await
-            .err();
+            let local = Self::record_pull_update(&wt, opened.number, original, &commit)
+                .await
+                .err();
             Ok::<_, anyhow::Error>(Some((commit, note, local)))
         }
         .await;
@@ -4003,16 +4688,16 @@ impl Inner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn resolve_pull_conflicts(
+    async fn run_pull_task(
         &self,
         id: &EndpointId,
         task_id: u64,
         access: Access,
         share: &Share,
         wt: &Worktree,
-        merge: &PendingMerge,
+        work: PullTask<'_>,
         signed: &Evidence,
-    ) -> Result<(String, String)> {
+    ) -> Result<VerifiedPullTask> {
         let executor = self
             .executor
             .as_deref()
@@ -4024,9 +4709,11 @@ impl Inner {
             .or_else(|| providers.first().copied())
             .context("this agent serves no model provider")?;
         let workspace = crate::llm::policy::Workspace::new(&wt.path)?;
-        for path in &merge.conflicts {
-            if let Some(reason) = workspace.check_write(path) {
-                bail!("the model cannot change {path}: {reason}");
+        if let PullTask::Conflicts(merge) = work {
+            for path in &merge.conflicts {
+                if let Some(reason) = workspace.check_write(path) {
+                    bail!("the model cannot change {path}: {reason}");
+                }
             }
         }
         let checks = signed
@@ -4047,11 +4734,30 @@ impl Inner {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
-        let asked = crate::evidence::merge_prompt(
-            "Resolve each of these conflicts, keeping both sides' intent. Change nothing else. Do not commit or push.",
-            &named,
-        );
+        let (asked, action, label) = match work {
+            PullTask::Conflicts(merge) => {
+                let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
+                let prompt = crate::evidence::merge_prompt(
+                    "Resolve each of these conflicts, keeping both sides' intent. Change nothing else. Do not commit or push.",
+                    &named,
+                );
+                (
+                    prompt,
+                    "resolving pull request conflicts",
+                    "merge resolution",
+                )
+            }
+            PullTask::Ci(prompt) => (
+                prompt.to_owned(),
+                "fixing a failed pull request check",
+                "CI fix",
+            ),
+            PullTask::Reviews(threads) => (
+                reviews::prompt(threads),
+                "addressing pull request review comments",
+                "review changes",
+            ),
+        };
         let attempts = 2;
         let mut task = LlmTask::new(provider, asked.clone())
             .in_share(&share.name)
@@ -4079,7 +4785,10 @@ impl Inner {
                     Progress {
                         attempt: Some(used),
                         attempts: Some(attempts),
-                        ..Progress::new(Phase::Running, format!("attempt {used} of {attempts}: the model is resolving pull request conflicts"))
+                        ..Progress::new(
+                            Phase::Running,
+                            format!("attempt {used} of {attempts}: the model is {action}"),
+                        )
                     },
                 );
                 let ran = match executor.execute(&task, &ctx).await {
@@ -4096,7 +4805,7 @@ impl Inner {
                     }
                     Err(error) => return Err(error),
                 };
-                let markers = wt.stage_resolution(merge).await?;
+                let (changed, markers) = work.stage(wt, &workspace).await?;
                 if !markers.is_empty() {
                     let named = markers_named(&markers);
                     if used == attempts {
@@ -4105,6 +4814,20 @@ impl Inner {
                     task.prompt = crate::evidence::markers_prompt(&asked, &named);
                     continue;
                 }
+                let answers = match work.answers(&ran.output, changed) {
+                    Ok(answers) => answers,
+                    Err(error) if used < attempts => {
+                        task.prompt = crate::evidence::resume_prompt(
+                            &asked,
+                            &format!("{error:#}"),
+                            None,
+                            &[],
+                            &[],
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let tree = wt.resolution_tree().await?;
                 let results = self
                     .run_task_checks(id, task_id, &ctx.workspace, &checks, used, attempts)
@@ -4121,10 +4844,10 @@ impl Inner {
                     task.prompt = retry_prompt(&asked, &results);
                     continue;
                 }
-                if !wt.stage_resolution(merge).await?.is_empty()
+                if !work.stage(wt, &workspace).await?.1.is_empty()
                     || wt.resolution_tree().await? != tree
                 {
-                    bail!("the checks changed the merge resolution");
+                    bail!("the checks changed the {label}");
                 }
                 let model = ran.model.map_or_else(
                     || format!("{provider} (model not reported)"),
@@ -4135,14 +4858,20 @@ impl Inner {
                 } else {
                     format!("Checks passed: {}.", conflicts_named(&task.checks))
                 };
-                return Ok((tree, format!("Model: {model}. {passed}")));
+                return Ok(VerifiedPullTask {
+                    tree,
+                    details: format!("Model: {model}. {passed}"),
+                    answers,
+                });
             }
             unreachable!("both attempts return or retry")
         };
         if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
             tokio::time::timeout(Duration::from_secs(limit), work)
                 .await
-                .context("the model's merge task reached the agent's time limit")?
+                .with_context(|| {
+                    format!("the model's {label} task reached the agent's time limit")
+                })?
         } else {
             work.await
         }
@@ -5541,7 +6270,7 @@ async fn run_connection(
                         preview,
                         changes,
                     };
-                    if !inner.add_approval(peer_id, name.clone(), task_id, ask) {
+                    if !inner.add_approval(peer_id, name.clone(), task_id, ask, None) {
                         let msg = Message::TaskResult {
                             task_id,
                             ok: false,
