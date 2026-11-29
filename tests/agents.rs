@@ -4689,12 +4689,23 @@ fn join_test_repo(
     git(seed.path(), &["push", "-q", origin, "main"]);
     // Real repo linking, with Git redirecting just this slug to the local repository.
     let git_config = home.join("test.gitconfig");
+    redirect_join_repo(home, &git_config, "acme/app", &origin_path);
+    (seed, origin_path, git_config)
+}
+
+fn redirect_join_repo(
+    home: &std::path::Path,
+    git_config: &std::path::Path,
+    slug: &str,
+    origin: &std::path::Path,
+) {
+    let origin = origin.to_str().unwrap();
     let repo_url = proofkin::github::GithubCredentials {
         user: "test-user".into(),
         host: "github.com".into(),
         token: String::new(),
     }
-    .url("acme/app");
+    .url(slug);
     git(
         home,
         &[
@@ -4705,7 +4716,6 @@ fn join_test_repo(
             &repo_url,
         ],
     );
-    (seed, origin_path, git_config)
 }
 
 #[tokio::test]
@@ -4884,7 +4894,8 @@ async fn join_retries_the_same_invite_and_fast_forwards_the_prepared_folders() {
     )
     .await;
     let different = issue_worker_invite(home.path(), "tablet", &[]).await;
-    let ticket = proofkin::invite::Invite::parse(&code).unwrap().boss;
+    let invite = proofkin::invite::Invite::parse(&code).unwrap();
+    let ticket = &invite.boss;
     let listen = ticket
         .addr
         .ip_addrs()
@@ -4922,6 +4933,7 @@ async fn join_retries_the_same_invite_and_fast_forwards_the_prepared_folders() {
         serde_json::json!({
             "boss_id": ticket.addr.id,
             "name": "laptop",
+            "secret_hash": proofkin::evidence::sha256_hex(invite.secret()),
             "folders": {
                 "app": app.canonicalize().unwrap(),
                 "scratch": scratch.canonicalize().unwrap(),
@@ -4994,6 +5006,262 @@ async fn join_retries_the_same_invite_and_fast_forwards_the_prepared_folders() {
         ["app", "scratch"]
     );
     stop_join_agent(&mut boss).await;
+}
+
+#[tokio::test]
+async fn join_resumes_after_a_later_repository_cannot_be_cloned() {
+    let home = tempfile::tempdir().unwrap();
+    let (seed, origin, git_config) = join_test_repo(home.path());
+    let profile = join_test_provider(home.path(), "laptop");
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let setup = ["--share", "app=acme/app", "--share", "api=acme/api"];
+    let code = issue_worker_invite(home.path(), "laptop", &setup).await;
+    let invite = proofkin::invite::Invite::parse(&code).unwrap();
+    let join = || {
+        join_output(join_repo_command(
+            home.path(),
+            &["join", &code, "--yes"],
+            &git_config,
+        ))
+    };
+    let out = join().await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && error.contains("folder 'api'")
+            && error.contains("git clone failed")
+            && error.contains("run the same proofkin join command again"),
+        "{error}"
+    );
+    assert!(!error.contains(&code));
+    let pending = profile.dir.join("join-pending.json");
+    let saved = std::fs::read(&pending).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let app = profile.repos_dir().join("app");
+    let api = profile.repos_dir().join("api");
+    assert_eq!(
+        record["folders"],
+        serde_json::json!({"app": app.canonicalize().unwrap()})
+    );
+    let shares = profile.shares().unwrap();
+    let app_share = shares.get("app").unwrap();
+    assert_eq!(app_share.task_limit.map(|n| n.get()), Some(1));
+    assert!(app_share.worktrees && app_share.pull_requests);
+    assert!(shares.get("api").is_none());
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    assert!(repos.get("app").is_ok() && repos.get("api").is_err());
+    assert!(!api.exists());
+    assert!(profile.trust().unwrap().peers.is_empty());
+
+    std::fs::create_dir(&api).unwrap();
+    let out = join().await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("folder 'api' already exists"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&pending).unwrap(), saved);
+    std::fs::remove_dir(&api).unwrap();
+
+    std::fs::write(app.join("README.md"), "my local edit").unwrap();
+    commit_file(seed.path(), "remote.txt", "new upstream commit");
+    git(
+        seed.path(),
+        &["push", "-q", origin.to_str().unwrap(), "main"],
+    );
+    let api_origin = home.path().join("api.git");
+    let api_url = api_origin.to_str().unwrap();
+    git(
+        home.path(),
+        &["init", "-q", "--bare", "--initial-branch=main", api_url],
+    );
+    git(seed.path(), &["push", "-q", api_url, "main"]);
+    redirect_join_repo(home.path(), &git_config, "acme/api", &api_origin);
+
+    let out = join().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!pending.exists());
+    assert_eq!(
+        std::fs::read_to_string(app.join("README.md")).unwrap(),
+        "my local edit"
+    );
+    assert!(
+        app.join("remote.txt").is_file(),
+        "the first clone fast-forwarded"
+    );
+    let shares = profile.shares().unwrap();
+    assert_eq!(shares.get("app"), Some(app_share));
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    let api_repo = repos.get("api").unwrap();
+    assert_eq!(api_repo.slug, "acme/api");
+    assert_eq!(shares.get("api").unwrap().path, api_repo.path);
+    assert!(api.join("README.md").is_file());
+    let trust = profile.trust().unwrap();
+    let grant = trust.get(&invite.boss.addr.id).unwrap();
+    assert!(grant.can_delegate && grant.access == Access::Full);
+    assert_eq!(grant.shares, ["app", "api"]);
+    stop_join_agent(&mut boss).await;
+}
+
+#[tokio::test]
+async fn join_restarts_an_interrupted_folder_and_keeps_prepared_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let (_seed, origin, git_config) = join_test_repo(home.path());
+    let profile = join_test_provider(home.path(), "laptop");
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let setup = ["--share", "scratch", "--share", "api=acme/api"];
+    let code = issue_worker_invite(home.path(), "laptop", &setup).await;
+    let invite = proofkin::invite::Invite::parse(&code).unwrap();
+    let join = || {
+        join_output(join_repo_command(
+            home.path(),
+            &["join", &code, "--yes"],
+            &git_config,
+        ))
+    };
+    let out = join().await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("could not prepare folder 'api'"),
+        "{error}"
+    );
+
+    let pending = profile.dir.join("join-pending.json");
+    let scratch = profile.repos_dir().join("scratch");
+    let api = profile.repos_dir().join("api");
+    let leftover = api.join("interrupted.txt");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+    assert_eq!(
+        record["folders"],
+        serde_json::json!({"scratch": scratch.canonicalize().unwrap()})
+    );
+    record["preparing"] = serde_json::json!("api");
+    std::fs::write(&pending, serde_json::to_vec(&record).unwrap()).unwrap();
+    std::fs::write(scratch.join("local.txt"), "keep this").unwrap();
+    std::fs::create_dir(&api).unwrap();
+    std::fs::write(&leftover, "unfinished clone").unwrap();
+    redirect_join_repo(home.path(), &git_config, "acme/api", &origin);
+
+    let (_, shares) = profile
+        .update_shares(|shares| shares.add("api", &scratch, Access::ReadOnly).map(drop))
+        .unwrap();
+    let out = join().await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("folder 'api' already exists"),
+        "{error}"
+    );
+    assert_eq!(profile.shares().unwrap(), shares);
+    assert!(leftover.is_file());
+
+    // An interruption can also leave a share and link before the record is committed.
+    let (path, _) = profile
+        .update_shares(|shares| Ok(shares.add("api", &api, Access::ReadOnly)?.path.clone()))
+        .unwrap();
+    proofkin::github::RepoStore {
+        repos: vec![proofkin::github::Repo {
+            name: "api".into(),
+            host: "github.com".into(),
+            slug: "acme/api".into(),
+            path,
+            branch: "unfinished".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+
+    let out = join().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!pending.exists());
+    assert!(!leftover.exists());
+    assert_eq!(
+        std::fs::read_to_string(scratch.join("local.txt")).unwrap(),
+        "keep this"
+    );
+    assert!(api.join("README.md").is_file());
+    let shares = profile.shares().unwrap();
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    assert!(shares.get("api").unwrap().worktrees);
+    assert_eq!(repos.get("api").unwrap().branch, "main");
+    let trust = profile.trust().unwrap();
+    assert_eq!(
+        trust.get(&invite.boss.addr.id).unwrap().shares,
+        ["scratch", "api"]
+    );
+    stop_join_agent(&mut boss).await;
+}
+
+#[tokio::test]
+async fn join_refuses_an_invite_from_another_boss_after_partial_preparation() {
+    let home = tempfile::tempdir().unwrap();
+    let (_seed, _origin, git_config) = join_test_repo(home.path());
+    let profile = join_test_provider(home.path(), "laptop");
+    let setup = ["--share", "app=acme/app", "--share", "api=acme/api"];
+    let code = issue_worker_invite(home.path(), "laptop", &setup).await;
+    let join = |code: &str| {
+        join_output(join_repo_command(
+            home.path(),
+            &["join", code, "--yes"],
+            &git_config,
+        ))
+    };
+    let out = join(&code).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("could not prepare folder 'api'"),
+        "{error}"
+    );
+    let pending = profile.dir.join("join-pending.json");
+    let saved = std::fs::read(&pending).unwrap();
+
+    let other_home = tempfile::tempdir().unwrap();
+    let other = issue_worker_invite(other_home.path(), "laptop", &setup).await;
+    let out = join(&other).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("pending join for another invite"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&pending).unwrap(), saved);
+    assert!(profile.trust().unwrap().peers.is_empty());
+}
+
+#[tokio::test]
+async fn join_removes_the_clone_and_share_when_saving_the_repository_link_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let (_seed, _origin, git_config) = join_test_repo(home.path());
+    let profile = join_test_provider(home.path(), "laptop");
+    let code = issue_worker_invite(home.path(), "laptop", &["--share", "app=acme/app"]).await;
+    let blocked = profile.repos_path();
+    std::fs::create_dir(&blocked).unwrap();
+    let out = join_output(join_repo_command(
+        home.path(),
+        &["join", &code, "--yes"],
+        &git_config,
+    ))
+    .await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && error.contains("could not prepare folder 'app'")
+            && error.contains("repos.json")
+            && error.contains("run the same proofkin join command again"),
+        "{error}"
+    );
+    assert!(blocked.is_dir());
+    assert!(!profile.repos_dir().join("app").exists());
+    assert!(profile.shares().unwrap().get("app").is_none());
+    assert!(!profile.dir.join("join-pending.json").exists());
+    assert!(profile.trust().unwrap().peers.is_empty());
 }
 
 #[tokio::test]
