@@ -1213,6 +1213,41 @@ or a run downloaded from the web UI (its patches aren't checked then)
         #[arg(long = "profile", required_unless_present_any = ["dir", "file"])]
         profile: Option<String>,
     },
+    /// Resume a run that stopped (a step failed, was cancelled or didn't run): a new run of
+    /// its plan that reuses the steps that finished, with their signed results and work, and
+    /// runs the others; the steps after any step done again run again too.
+    #[command(after_help = "\
+Each failed step runs again where the plan put it, unless you say otherwise:
+  proofkin runs resume <run-id> --profile alice
+  proofkin runs resume <run-id> --on review=@fast:app --profile alice
+Send a failed step's work back with what it found: the model steps whose work it built on
+are done again first (each from its own work, told the failed step's result), then it runs
+again:
+  proofkin runs resume <run-id> --send-back review --note \"keep the API as it is\" --profile alice
+The profile's agent must not be running (resume from its web UI then: Tasks › the run's
+card › Resume…). Sign-offs for you (approve @me) are answered here: /approve N [note],
+/reject N <why> or /changes N <what>.")]
+    Resume {
+        /// The run's id (see `proofkin runs list`).
+        id: String,
+        /// Send this failed step's work back with its result (repeatable).
+        #[arg(long = "send-back", value_name = "STEP")]
+        send_back: Vec<String>,
+        /// Run this failed step again on another peer or folder (repeatable).
+        #[arg(long = "on", value_name = "STEP=@peer:folder")]
+        on: Vec<String>,
+        /// What you add for the steps whose work is sent back.
+        #[arg(long)]
+        note: Option<String>,
+        /// Seconds to wait for the profile's peers to connect.
+        #[arg(long, default_value_t = 10)]
+        wait: u64,
+        /// How to reach peers: over the internet or direct IPs only.
+        #[arg(long, value_enum, default_value_t = Network::Internet)]
+        network: Network,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1824,7 +1859,7 @@ async fn main() -> Result<()> {
         Some(Command::Worker(command)) => run_worker(command),
         Some(Command::Workiq(command)) => run_workiq(command).await,
         Some(Command::Squad(command)) => run_squad(command),
-        Some(Command::Runs(command)) => run_runs(command),
+        Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Kb(command)) => run_kb(command).await,
         Some(Command::Playbook(command)) => run_playbook(command),
         Some(Command::Skill(command)) => run_skill(command),
@@ -4050,9 +4085,22 @@ fn run_ops(command: OpsCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_runs(command: RunsCommand) -> Result<()> {
+async fn run_runs(command: RunsCommand) -> Result<()> {
     use proofkin::runs::{RunRecord, utc};
     match command {
+        RunsCommand::Resume {
+            id,
+            send_back,
+            on,
+            note,
+            wait,
+            network,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let ask = proofkin::resume::Ask::of_cli(&send_back, &on, note)?;
+            resume_run(&profile, &id, &ask, Duration::from_secs(wait), network).await?;
+        }
         RunsCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
             let runs = RunRecord::list(&profile.runs_dir())?;
@@ -4133,6 +4181,159 @@ fn run_runs(command: RunsCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `proofkin runs resume`: run `id` of `profile` resumed as `ask` asks (see
+/// [`proofkin::resume`]) by an agent of the profile, with the peers connected within `wait`
+/// over `network`. The sign-offs it asks of you are answered on this terminal.
+async fn resume_run(
+    profile: &Profile,
+    id: &str,
+    ask: &proofkin::resume::Ask,
+    wait: Duration,
+    network: Network,
+) -> Result<()> {
+    use proofkin::resume;
+    // What can't be resumed as asked is refused before any peer is dialed.
+    if let Some(why) = resume::still_going(&profile.runs_in_progress_dir(), id) {
+        bail!("{why}");
+    }
+    let boss = profile.identity()?.public().to_string();
+    resume::prepare(&profile.runs_dir(), id, &boss, ask)?;
+    let (agent, _instance) = resume::connect(profile, wait, network).await?;
+    let ready = match resume::start(&agent, profile, id, ask) {
+        Ok(ready) => ready,
+        Err(e) => {
+            agent.shutdown().await;
+            return Err(e);
+        }
+    };
+    let resumed = &ready.resumed;
+    let listed = |steps: &[String]| match steps {
+        [] => "none".to_owned(),
+        steps => steps.join(", "),
+    };
+    println!(
+        "resuming run {id}: reusing {}; running {}",
+        listed(&resumed.reused),
+        listed(&resumed.runs)
+    );
+    for (step, place) in &resumed.moved {
+        println!("  step {step} runs on {place}");
+    }
+    for (step, rework) in &resumed.redo {
+        let found: Vec<String> = rework.found.iter().map(|f| f.step.clone()).collect();
+        println!(
+            "  step {step} is done again first, told what step {} found",
+            found.join(" and ")
+        );
+    }
+    let answering = tokio::spawn(answer_signoffs(agent.clone()));
+    let run = ready.run(&agent, print_step).await;
+    answering.abort();
+    println!(
+        "=== run {} (resumes run {id}) finished: {} ===",
+        run.id,
+        run.verdict_line()
+    );
+    for claim in run.claim_results() {
+        println!(
+            "  {} {}: {}",
+            claim.verdict.label(),
+            claim.claim.id,
+            claim.claim.text
+        );
+    }
+    agent.shutdown().await;
+    Ok(())
+}
+
+/// Shows on this terminal each sign-off asked of `agent`'s user while a run goes (`proofkin
+/// runs resume`), and answers it as typed: `/approve N [note]`, `/reject N <why>` or
+/// `/changes N <what>`.
+async fn answer_signoffs(agent: Agent) {
+    // Read on a thread of its own: a read waiting for a line never holds up the exit.
+    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut shown = std::collections::HashSet::new();
+    let mut open = true;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                for a in agent.approvals() {
+                    if shown.insert(a.id) {
+                        println!(
+                            "=== sign-off #{} from {}: {} ===\n{}\n=== /approve {} [note]{} or /reject {} <why> ===",
+                            a.id,
+                            a.from,
+                            a.title,
+                            a.text,
+                            a.id,
+                            if a.changes {
+                                format!(", /changes {} <what to change>", a.id)
+                            } else {
+                                String::new()
+                            },
+                            a.id
+                        );
+                    }
+                }
+            }
+            line = lines.recv(), if open => match line {
+                Some(line) => answer_signoff(&agent, &line).await,
+                None => open = false,
+            },
+        }
+    }
+}
+
+/// Answers a sign-off as `line` says (see [`answer_signoffs`]).
+async fn answer_signoff(agent: &Agent, line: &str) {
+    use proofkin::agent::Answer;
+    let line = line.trim();
+    let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let answer = match command {
+        "" => return,
+        "/approve" => Answer::Approve,
+        "/reject" => Answer::Reject,
+        "/changes" => Answer::Changes,
+        _ => {
+            eprintln!(
+                "answer a sign-off with /approve N [note], /reject N <why> or /changes N <what>"
+            );
+            return;
+        }
+    };
+    let (n, note) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+    match n.parse::<u64>() {
+        Err(_) => eprintln!("usage: {command} <n> [note]"),
+        Ok(_) if answer == Answer::Reject && note.trim().is_empty() => {
+            eprintln!("say why: /reject {n} <why>")
+        }
+        Ok(_) if answer == Answer::Changes && note.trim().is_empty() => {
+            eprintln!("say what to change: /changes {n} <what>")
+        }
+        Ok(id) => match agent.answer(id, answer, note).await {
+            Ok(()) => match answer {
+                Answer::Approve => println!("approved request {id}"),
+                Answer::Reject => println!("rejected request {id}"),
+                Answer::Changes => println!(
+                    "asked for changes on request {id}: the work is done again, then you are asked again"
+                ),
+            },
+            Err(e) => eprintln!("{e:#}"),
+        },
+    }
 }
 
 fn run_squad(command: SquadCommand) -> Result<()> {

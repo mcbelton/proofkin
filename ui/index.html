@@ -11,6 +11,7 @@
   <script src="/markdown.js" defer></script>
   <script src="/models.js" defer></script>
   <script src="/branches.js" defer></script>
+  <script src="/resume.js" defer></script>
   <script src="/m365.js" defer></script>
   <script src="/link.js" defer></script>
 <script src="/app.js" defer></script>
@@ -874,6 +875,7 @@
       </div>
       <p id="run-verdict" class="run-verdict"></p>
       <p id="run-tracked" class="small" hidden></p>
+      <p id="run-resume" class="run-resume" hidden></p>
       <ul id="run-signatures" class="signature-list"></ul>
       <div id="run-prototypes" class="task-actions"></div>
       <div id="run-pulls" class="run-pulls" hidden></div>
@@ -899,6 +901,27 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="pull-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="pull-submit">Ask to open it</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="resume-dialog" aria-labelledby="resume-h">
+    <form method="dialog" id="resume-form" novalidate>
+      <h2 id="resume-h">Resume run</h2>
+      <p class="muted small" id="resume-intro">A new run of the same plan. The steps that finished are reused with their signed results and work, and get no task; the others run in plan order, and so do the steps after any step done again.</p>
+      <div class="resume-lists" id="resume-lists" aria-live="polite"></div>
+      <div class="resume-failed" id="resume-failed"></div>
+      <label class="field" id="resume-note-field" hidden>
+        <span>Note <span class="muted">(optional)</span></span>
+        <textarea id="resume-note" rows="3" maxlength="4000" aria-describedby="resume-note-hint"></textarea>
+        <span class="muted small" id="resume-note-hint">Told to the steps done again, with what the failed step found: what to change, or what to keep.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="resume-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="resume-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="resume-submit">Resume run</button>
+        </div>
       </div>
     </form>
   </dialog>

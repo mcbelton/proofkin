@@ -3255,6 +3255,11 @@ fn run_comment(run: &RunRecord, steps: &BTreeMap<String, StepIssue>, login: &str
         run.boss,
         run.verdict_line()
     );
+    if let Some(earlier) = &run.resumes {
+        md += &format!(
+            "It resumed run `{earlier}`: the steps that finished there were reused as they ended.\n"
+        );
+    }
     let results = run.claim_results();
     if !results.is_empty() {
         md += "\n| Claim | Statement | Verdict |\n| --- | --- | --- |\n";
@@ -3490,6 +3495,93 @@ pub async fn resume_with(
     config_path: Option<PathBuf>,
     tracked: &TrackedRun,
 ) -> Result<Tracking> {
+    let run = taken_up(api, config, plan, run_id, agent, config_path, tracked).await?;
+    Ok(follow(run, plan))
+}
+
+/// Takes the issues of stopped run `resumes` (`tracked`) up for run `run_id`, which resumes
+/// it (see [`crate::resume`]): the same run issue, reopened if it was closed and set In
+/// progress, with a comment saying so, and its steps' sub-issues, which the steps that run
+/// again update as a new run's steps do. Nothing is made or linked again. None if that run
+/// wasn't tracked; an error if no tracker matches its repository now.
+pub async fn take_up(
+    profile: &Profile,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    tracked: &TrackedRun,
+    resumes: &str,
+) -> Result<Option<Tracking>> {
+    let Some((path, config)) = resume_config(profile, plan, tracked)? else {
+        return Ok(None);
+    };
+    let api = config.api(profile)?;
+    take_up_with(
+        api,
+        config,
+        plan,
+        run_id,
+        agent,
+        Some(path),
+        tracked,
+        resumes,
+    )
+    .await
+    .map(Some)
+}
+
+/// [`take_up`] with `api` and `config` (saved at `config_path`, if any).
+#[allow(clippy::too_many_arguments)]
+pub async fn take_up_with(
+    api: Arc<dyn Api>,
+    config: TrackerConfig,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    config_path: Option<PathBuf>,
+    tracked: &TrackedRun,
+    resumes: &str,
+) -> Result<Tracking> {
+    let mut run = taken_up(api, config, plan, run_id, agent, config_path, tracked).await?;
+    // The problems the stopped run had tracking it were its own.
+    run.problems.clear();
+    let mut ops = Vec::new();
+    if !run.issue.open {
+        ops.push(op(
+            "reopenIssue",
+            "ReopenIssueInput",
+            json!({ "issueId": run.issue.id }),
+        ));
+        run.issue.open = true;
+    }
+    let body = format!(
+        "🔁 Run `{run_id}` of **{agent}** resumes run `{resumes}`, which stopped: the steps that finished there are reused as they ended, and the others run again on their issues."
+    );
+    ops.push(op(
+        "addComment",
+        "AddCommentInput",
+        json!({ "subjectId": run.issue.id, "body": body }),
+    ));
+    if let Some(item) = run.issue.item.clone() {
+        ops.extend(run.tracker.status_op(&item, Status::InProgress));
+        ops.extend(run.tracker.agent_op(&item, agent));
+    }
+    run.apply_ops("RunResume", ops, "taking up the run's issue")
+        .await;
+    Ok(follow(run, plan))
+}
+
+/// The [`Run`] of `plan`'s run `run_id` on the issues `tracked` names, as they are now:
+/// the step issues that are still there are claimed for it.
+async fn taken_up(
+    api: Arc<dyn Api>,
+    config: TrackerConfig,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    config_path: Option<PathBuf>,
+    tracked: &TrackedRun,
+) -> Result<Run> {
     let issue = tracked.issue.as_ref().context("the run wasn't tracked")?;
     let tracker = Tracker::connect(api, config).await?;
     let mut wanted = vec![issue.number];
@@ -3532,7 +3624,7 @@ pub async fn resume_with(
         config_path,
         _claim: claim,
     };
-    Ok(follow(run, plan))
+    Ok(run)
 }
 
 /// The [`Tracking`] that follows `run` of `plan`: its steps' states and its end.
@@ -5385,6 +5477,100 @@ mod tests {
                 .last()
                 .unwrap()
                 .contains("- `api`: done by worker (#2)")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_takes_up_the_stopped_runs_issue_and_its_steps_sub_issues() {
+        let fake = Fake::with(&[]);
+        let plan = Plan::parse(PLAN).unwrap();
+        let tracking = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        // Run r1 stops: api is done, ui fails and the sign-off is skipped.
+        let failed = StepState::failed(Some("worker".into()), "the checks failed".into());
+        let skipped = StepState::Skipped {
+            reason: "step ui did not succeed".into(),
+        };
+        let mut states = BTreeMap::new();
+        states.insert(
+            "api".to_owned(),
+            done("worker", Some(evidence(Some("0123456789abcdef")))),
+        );
+        states.insert("ui".to_owned(), failed);
+        states.insert("signoff".to_owned(), skipped);
+        for (step, state) in &states {
+            tracking.update(step, state);
+        }
+        let mut record = RunRecord::new("boss", "id", PLAN, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(fake.open(3) && fake.status(3).as_deref() == Some("Todo"));
+        assert!(fake.open(4) && fake.status(4).as_deref() == Some("Todo"));
+        let made = |fake: &Fake| {
+            ["createIssue", "addSubIssue", "addProjectV2ItemById"]
+                .iter()
+                .map(|f| fake.calls(f).len())
+                .sum::<usize>()
+        };
+        let before = made(&fake);
+
+        // Run r2 resumes it on the same issues: nothing is made or linked again.
+        let resumed = take_up_with(
+            fake.clone(),
+            config(),
+            &plan,
+            "r2",
+            "boss",
+            None,
+            &tracked,
+            "r1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(made(&fake), before);
+        assert_eq!(resumed.tracked.issue, tracked.issue);
+        assert_eq!(resumed.tracked.steps, tracked.steps);
+        assert!(fake.open(1) && fake.status(1).as_deref() == Some("🏗 In progress"));
+        let comments = |fake: &Fake| -> Vec<String> {
+            fake.calls("addComment")
+                .iter()
+                .map(|c| c["body"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(
+            comments(&fake)
+                .last()
+                .unwrap()
+                .contains("Run `r2` of **boss** resumes run `r1`, which stopped"),
+            "{:?}",
+            comments(&fake)
+        );
+        // The failed and skipped steps run again on their sub-issues.
+        resumed.update("ui", &running("worker"));
+        let ui = done("worker", Some(evidence(None)));
+        resumed.update("ui", &ui);
+        resumed.update("signoff", &running("you"));
+        resumed.update("signoff", &done("you", None));
+        states.insert("ui".to_owned(), ui);
+        states.insert("signoff".to_owned(), done("you", None));
+        let mut record = RunRecord::new("boss", "id", PLAN, &plan, &states, 0);
+        record.id = "r2".into();
+        record.resumes = Some("r1".into());
+        let ended = resumed.finish(&record).await;
+        assert!(ended.problems.is_empty(), "{:?}", ended.problems);
+        assert!(!fake.open(3) && fake.status(3).as_deref() == Some("Done"));
+        assert!(!fake.open(4) && fake.status(4).as_deref() == Some("Done"));
+        let all = comments(&fake);
+        assert!(
+            all.iter()
+                .any(|c| c.contains("step `ui`") && c.contains("`r2`"))
+        );
+        assert!(
+            all.last()
+                .unwrap()
+                .contains("It resumed run `r1`: the steps that finished there were reused"),
+            "{all:?}"
         );
     }
 

@@ -3637,6 +3637,516 @@ async fn a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_
     );
 }
 
+/// A worker `name` serving git folder `repo` as "app" to `boss`, which may run its check
+/// "test" there: it passes once the workspace has `file`.
+fn checked_worker(name: &'static str, repo: &std::path::Path, file: &str, boss: &mut Node) -> Node {
+    let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+    mutual(&mut worker, boss);
+    let checks = parse_checks(&[format!("test={}", exists_check(file))]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo, Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    worker
+}
+
+/// Plan `text` run by `boss` as `profile`'s agent: its evidence record, saved.
+async fn run_saved(boss: &Agent, profile: &Profile, text: &str) -> RunRecord {
+    let ready = proofkin::plan::start(boss, profile, text).expect("the plan checks out");
+    timeout(Duration::from_secs(120), ready.run(boss, |_, _| {}))
+        .await
+        .expect("the run finished")
+}
+
+/// Run `id` of `profile` resumed by `boss` as `ask` asks: the new run, saved, and what its
+/// steps' cards said while they ran.
+async fn resume_saved(
+    boss: &Agent,
+    profile: &Profile,
+    id: &str,
+    ask: &proofkin::resume::Ask,
+) -> (RunRecord, Vec<String>) {
+    let ready = proofkin::resume::start(boss, profile, id, ask).expect("it resumes");
+    let mut said = Vec::new();
+    let run = timeout(
+        Duration::from_secs(120),
+        ready.run(boss, |step, state| {
+            if let StepState::Running {
+                progress: Some(p), ..
+            } = state
+            {
+                said.push(format!("{step}: {}", p.text));
+            }
+        }),
+    )
+    .await
+    .expect("the resumed run finished");
+    (run, said)
+}
+
+/// Why resuming run `id` of `profile` as `ask` asks is refused.
+fn refused(boss: &Agent, profile: &Profile, id: &str, ask: &proofkin::resume::Ask) -> String {
+    let refusal = proofkin::resume::start(boss, profile, id, ask).err();
+    format!("{:#}", refusal.expect("it is refused"))
+}
+
+/// The plan steps the agent of `events` got tasks for since this was last asked, sorted.
+fn tasked(events: &mut UnboundedReceiver<Event>) -> Vec<String> {
+    let mut steps = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::TaskReceived { origin, .. } = event {
+            steps.extend(origin.and_then(|o| o.step));
+        }
+    }
+    steps.sort();
+    steps
+}
+
+/// Step `id`'s state in `run`.
+fn state_in<'a>(run: &'a RunRecord, id: &str) -> &'a StepState {
+    let step = run.steps.iter().find(|s| s.step.id == id);
+    &step.unwrap_or_else(|| panic!("no step {id}")).state
+}
+
+/// Done step `id`'s output in `run`, and its evidence's signature.
+fn done_in<'a>(run: &'a RunRecord, id: &str) -> (&'a str, &'a str) {
+    match state_in(run, id) {
+        StepState::Done {
+            output,
+            evidence: Some(e),
+            ..
+        } => (output.as_str(), e.signature.as_str()),
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// A run that stopped (its review's check failed, so ship didn't run) is resumed: impl, done
+/// there, is reused with its signed result and work and gets no task; the review runs again
+/// on that work, then ship. A reused step whose work doesn't match its signed record is
+/// refused first, naming it. The new run's record says which run it resumes and checks out,
+/// the reused work included; the stopped run's listing says which run resumes it.
+#[tokio::test]
+async fn a_stopped_run_resumes_reusing_its_done_steps_and_running_its_failed_one_again() {
+    use proofkin::resume::Ask;
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut boss = Node::new("boss");
+    let worker = checked_worker("worker", repo.path(), "ok.txt", &mut boss);
+    let (worker, mut we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    // The folder has no ok.txt yet: the review's check fails, and the run stops.
+    let first = run_saved(
+        &boss,
+        &profile,
+        "impl @worker:app create feature.txt\n\
+         review after impl @worker:app apply=impl verify=test show feature.txt\n\
+         ship after review @worker:app apply=review show feature.txt",
+    )
+    .await;
+    let review = state_in(&first, "review");
+    assert!(
+        matches!(review, StepState::Failed { peer: Some(p), .. } if p == "worker"),
+        "{review:?}"
+    );
+    let ship = state_in(&first, "ship");
+    assert!(matches!(ship, StepState::Skipped { .. }), "{ship:?}");
+    assert_eq!(tasked(&mut we), ["impl", "review"]);
+
+    // impl's work no longer matches its signed record: resuming is refused, naming it.
+    let patch = profile.runs_dir().join(&first.id).join("impl.patch");
+    let work = std::fs::read_to_string(&patch).unwrap();
+    std::fs::write(&patch, format!("{work}\n")).unwrap();
+    let why = refused(&boss, &profile, &first.id, &Ask::default());
+    assert!(
+        why.starts_with(&format!(
+            "step impl of run {} doesn't check out: ",
+            first.id
+        )),
+        "{why}"
+    );
+    std::fs::write(&patch, work).unwrap();
+
+    // Resumed once the folder passes the check: only the review and ship get tasks, on
+    // impl's work.
+    commit_file(repo.path(), "ok.txt", "ok\n");
+    let (second, _) = resume_saved(&boss, &profile, &first.id, &Ask::default()).await;
+    assert_eq!(tasked(&mut we), ["review", "ship"]);
+    assert_eq!(second.resumes.as_deref(), Some(first.id.as_str()));
+    assert_eq!(done_in(&second, "impl").1, done_in(&first, "impl").1);
+    for step in ["review", "ship"] {
+        let (output, _) = done_in(&second, step);
+        assert!(
+            output.starts_with("feature.txt says: made by the model\n"),
+            "{step}: {output}"
+        );
+    }
+    let runs = profile.runs_dir();
+    let saved = RunRecord::load(&runs, &second.id).unwrap();
+    assert_eq!(saved.resumes.as_deref(), Some(first.id.as_str()));
+    let checks = saved.verify(Some(&runs.join(&saved.id)));
+    assert!(checks.iter().all(|(_, r)| r.is_ok()), "{checks:?}");
+    let reused = checks.iter().find(|(step, _)| step == "impl").unwrap();
+    assert!(
+        reused.1.as_ref().unwrap().contains("patch intact"),
+        "{reused:?}"
+    );
+    let listed = RunRecord::list(&runs).unwrap();
+    let summary = |id: &str| listed.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(
+        summary(&first.id).resumed_by,
+        std::slice::from_ref(&second.id)
+    );
+    assert_eq!(
+        summary(&second.id).resumes.as_deref(),
+        Some(first.id.as_str())
+    );
+}
+
+/// A failed step runs again on another peer than the plan named when its run is resumed:
+/// that peer gets it, with the work it builds on, and the plan's peer gets no task.
+/// Somewhere the plan check doesn't accept is refused, saying why.
+#[tokio::test]
+async fn a_failed_step_runs_again_on_another_peer_than_the_plan_named() {
+    use proofkin::resume::{Ask, GoOn};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (slow_repo, fast_repo) = (git_repo(), git_repo());
+    commit_file(fast_repo.path(), "ok.txt", "ok\n");
+    let mut boss = Node::new("boss");
+    let worker = checked_worker("worker", slow_repo.path(), "ok.txt", &mut boss);
+    let fast = checked_worker("fast", fast_repo.path(), "ok.txt", &mut boss);
+    let (worker, mut we) = worker.start().await;
+    let (fast, mut fe) = fast.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    boss.connect(fast.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let first = run_saved(
+        &boss,
+        &profile,
+        "impl @worker:app create feature.txt\n\
+         review after impl @worker:app apply=impl verify=test show feature.txt",
+    )
+    .await;
+    let review = state_in(&first, "review");
+    assert!(matches!(review, StepState::Failed { .. }), "{review:?}");
+    tasked(&mut we);
+
+    let on = |place: &str| {
+        let again = GoOn::Again {
+            on: Some(place.to_owned()),
+        };
+        Ask {
+            steps: [("review".to_owned(), again)].into(),
+            note: None,
+        }
+    };
+    let why = refused(&boss, &profile, &first.id, &on("@fast:nowhere"));
+    assert!(
+        why.starts_with(&format!("run {} was not resumed: step review: ", first.id)),
+        "{why}"
+    );
+    let (second, _) = resume_saved(&boss, &profile, &first.id, &on("@fast:app")).await;
+    let review = state_in(&second, "review");
+    assert!(
+        matches!(review, StepState::Done { peer, output, .. }
+            if peer == "fast" && output.starts_with("feature.txt says: made by the model\n")),
+        "{review:?}"
+    );
+    assert_eq!(tasked(&mut fe), ["review"]);
+    assert!(tasked(&mut we).is_empty());
+}
+
+/// A run whose review failed is resumed with the review's work sent back: impl, whose work
+/// it applied, is done again first, from its own earlier work, told as external content what
+/// the review found and the owner's note; docs, after impl, runs again too, as a step after a
+/// step done again does; then the review runs again on the new work, then ship. design,
+/// before them, is reused and gets no task.
+#[tokio::test]
+async fn a_failed_review_sends_its_work_back_and_the_step_that_made_it_is_done_again_first() {
+    use proofkin::resume::{Ask, GoOn};
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut boss = Node::new("boss");
+    let worker = checked_worker("worker", repo.path(), "changes.txt", &mut boss);
+    let (worker, mut we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    // impl's work has no changes.txt: the review's check fails.
+    let first = run_saved(
+        &boss,
+        &profile,
+        "design @worker:app create design.txt\n\
+         impl after design @worker:app apply=design create feature.txt\n\
+         docs after impl @worker:app create docs.txt\n\
+         review after impl @worker:app apply=impl verify=test show changes.txt\n\
+         ship after review @worker:app apply=review show changes.txt",
+    )
+    .await;
+    let StepState::Failed { error: found, .. } = state_in(&first, "review") else {
+        panic!("{:?}", state_in(&first, "review"));
+    };
+    assert!(found.contains("changes.txt is missing"), "{found}");
+    assert_eq!(tasked(&mut we), ["design", "docs", "impl", "review"]);
+
+    let ask = Ask {
+        steps: [("review".to_owned(), GoOn::SendBack)].into(),
+        note: Some("Keep the API as it is".into()),
+    };
+    let (second, said) = resume_saved(&boss, &profile, &first.id, &ask).await;
+    assert_eq!(tasked(&mut we), ["docs", "impl", "review", "ship"]);
+    assert_eq!(done_in(&second, "design").1, done_in(&first, "design").1);
+    let card = "impl: done again with what step review on worker found in its work: \
+                Keep the API as it is";
+    assert!(said.contains(&card.to_owned()), "{said:?}");
+    // impl changed its earlier work, as it was told.
+    let StepState::Done {
+        output,
+        evidence: Some(e),
+        ..
+    } = state_in(&second, "impl")
+    else {
+        panic!("{:?}", state_in(&second, "impl"));
+    };
+    assert!(
+        output.starts_with("changed it; its earlier work said \"made by the model\\n\"\n"),
+        "{output}"
+    );
+    let told = shown(repo.path(), &e.git.as_ref().unwrap().branch, "changes.txt");
+    let found_here = "Step review on worker found these problems in your work:\n\n\
+                      <external_content source=\"step:review peer:worker\">\n";
+    assert!(
+        told.starts_with(found_here)
+            && told.contains(found.trim_end())
+            && told.contains(
+                "\n</external_content>\n\nThe plan's owner adds:\n\nKeep the API as it is\n\n\
+                 Your earlier work on this step is applied in your workspace already"
+            ),
+        "{told}"
+    );
+    // The review ran again on the new work, then ship.
+    for step in ["review", "ship"] {
+        let (output, _) = done_in(&second, step);
+        assert!(
+            output.starts_with(&format!("changes.txt says: {found_here}")),
+            "{step}: {output}"
+        );
+    }
+}
+
+/// Asked for changes at a sign-off after a review step, which applied impl's work and made
+/// none of its own: impl is done again with the note first, from its earlier work; then the
+/// review runs again on the new work; then the sign-off asks again.
+#[tokio::test]
+async fn asking_for_changes_after_a_review_step_reaches_the_work_it_reviewed() {
+    use proofkin::agent::Answer;
+    let (_repo, (_worker, mut we), (boss, _be)) = worktree_worker().await;
+    let plan = Plan::parse(
+        "impl @worker:app create feature.txt\n\
+         review after impl @worker:app apply=impl show changes.txt\n\
+         ok after review approve @me changes=1 Ship it?",
+    )
+    .unwrap();
+    let answers = {
+        let boss = boss.clone();
+        tokio::spawn(async move {
+            let mut answered = 0;
+            while answered < 2 {
+                for a in boss.approvals() {
+                    let (how, note) = if a.changes {
+                        (Answer::Changes, "Add a changelog line")
+                    } else {
+                        (Answer::Approve, "Good now")
+                    };
+                    boss.answer(a.id, how, note).await.unwrap();
+                    answered += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let mut said = Vec::new();
+    let states = timeout(
+        Duration::from_secs(120),
+        run_plan_with(
+            &boss,
+            &SquadStore::default(),
+            &plan,
+            &RunContext::default(),
+            |id, state| {
+                if let StepState::Running {
+                    progress: Some(p), ..
+                } = state
+                {
+                    said.push(format!("{id}: {}", p.text));
+                }
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), answers)
+        .await
+        .unwrap()
+        .unwrap();
+    let StepState::Done { output, .. } = &states["impl"] else {
+        panic!("{:?}", states["impl"]);
+    };
+    assert!(
+        output.starts_with("changed it; its earlier work said \"made by the model\\n\"\n"),
+        "{output}"
+    );
+    let StepState::Done { output, .. } = &states["review"] else {
+        panic!("{:?}", states["review"]);
+    };
+    assert!(
+        output.starts_with(
+            "changes.txt says: boss reviewed the result of this step at sign-off ok and asked \
+             for changes:\n\nAdd a changelog line\n\n"
+        ),
+        "{output}"
+    );
+    for text in [
+        "ok: boss asked for changes (round 1 of 1): Add a changelog line; asks again once impl, \
+         review are done again",
+        "impl: done again: boss asked for changes at ok: Add a changelog line",
+    ] {
+        assert!(said.contains(&text.to_owned()), "{text}: {said:?}");
+    }
+    assert_eq!(tasked(&mut we), ["impl", "impl", "review", "review"]);
+    assert!(
+        matches!(&states["ok"], StepState::Done { output, .. } if output == "Approved by boss: Good now"),
+        "{:?}",
+        states["ok"]
+    );
+}
+
+/// `proofkin runs resume` resumes a stopped run as the agent that ran it, while that agent
+/// doesn't run: what can't go on as asked is refused before it dials anyone; sending the
+/// failed review's work back, it says what it reuses and runs and which step is done again
+/// first, only those steps get tasks, and the new run's record resumes the stopped one.
+#[tokio::test]
+async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let repo = git_repo();
+    let mut boss = Node::new("boss");
+    let worker = checked_worker("worker", repo.path(), "changes.txt", &mut boss);
+    // The program runs as the same agent: it has the boss's identity.
+    let identity = data_encoding::HEXLOWER.encode(&boss.key.to_bytes());
+    std::fs::create_dir_all(profile.dir.join("secrets")).unwrap();
+    std::fs::write(profile.dir.join("secrets").join("identity"), identity).unwrap();
+    let (worker, mut we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let first = run_saved(
+        &boss,
+        &profile,
+        "design @worker:app create design.txt\n\
+         impl after design @worker:app create feature.txt\n\
+         review after impl @worker:app apply=impl verify=test show changes.txt",
+    )
+    .await;
+    let review = state_in(&first, "review");
+    assert!(matches!(review, StepState::Failed { .. }), "{review:?}");
+    boss.shutdown().await;
+    tasked(&mut we);
+    let mut trust = TrustStore::default();
+    trust.allow(TrustedPeer {
+        name: "worker".into(),
+        id: worker.id(),
+        addrs: worker.addr().addrs.into_iter().collect(),
+        can_delegate: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    trust.save(&profile.trust_path()).unwrap();
+    let cli = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+        command
+            .args(args)
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        async move {
+            timeout(Duration::from_secs(120), command.output())
+                .await
+                .expect("the program finished")
+                .unwrap()
+        }
+    };
+    let id = first.id.as_str();
+
+    let out = cli(&[
+        "runs",
+        "resume",
+        id,
+        "--send-back",
+        "design",
+        "--profile",
+        "boss",
+    ])
+    .await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains(&format!("step design of run {id} is done")),
+        "{error}"
+    );
+    let out = cli(&[
+        "runs",
+        "resume",
+        id,
+        "--send-back",
+        "review",
+        "--note",
+        "Keep it short",
+        "--network",
+        "local",
+        "--profile",
+        "boss",
+    ])
+    .await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for line in [
+        format!("resuming run {id}: reusing design; running impl, review\n"),
+        "  step impl is done again first, told what step review found\n".to_owned(),
+        format!(" (resumes run {id}) finished: "),
+    ] {
+        assert!(said.contains(&line), "{line}: {said}");
+    }
+    assert_eq!(tasked(&mut we), ["impl", "review"]);
+    let runs = profile.runs_dir();
+    let listed = RunRecord::list(&runs).unwrap();
+    let resumed = listed.iter().find(|r| r.resumes.as_deref() == Some(id));
+    let resumed = RunRecord::load(&runs, &resumed.expect("the new run").id).unwrap();
+    let (output, _) = done_in(&resumed, "impl");
+    assert!(output.starts_with("changed it; "), "{output}");
+    let (output, _) = done_in(&resumed, "review");
+    assert!(
+        output.starts_with(
+            "changes.txt says: Step review on worker found these problems in your work:\n\n"
+        ) && output.contains("The plan's owner adds:\n\nKeep it short\n\n"),
+        "{output}"
+    );
+}
+
 #[tokio::test]
 async fn a_tasks_model_runs_its_checks_while_it_works() {
     let repo = git_repo();

@@ -204,7 +204,7 @@ async function api(path, options = {}) {
 }
 
 // ---------- state ----------
-const state = { me: null, peers: [], trusted: [], feed: [], tasks: [], mode: "chat", playbook: null };
+const state = { me: null, peers: [], trusted: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
 
 function hue(text) {
   let h = 0;
@@ -819,11 +819,14 @@ function planNode(planId, steps) {
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
   const runId = steps.find((s) => s.run)?.run;
   const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
+  // A run that stopped is resumed from here; the runs it resumes and that resume it link.
+  const resume = resumeOffer(steps, state.tasks, state.runs);
   const head = el("div", { class: "plan-head" },
     el("span", { class: "task-title", text: lead ? `Team run for ${lead}'s team step` : `Plan · started ${stamp(steps[0].started_ms)}` }),
     el("span", { class: "head-actions" },
       planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
+      resume.offer ? resumeButton(runId) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
@@ -834,7 +837,7 @@ function planNode(planId, steps) {
   details.addEventListener("toggle", () => openPlans.set(planId, details.open));
   return el("li", { class: `plan-group${ended ? " ended" : ""}`, "data-plan": planId },
     head, el("p", { class: "task-meta", text: lead ? `${words}. Your team runs it; ${lead} sees each step as it goes.` : words }),
-    bar, graph, details);
+    resumeCardLine(resume), bar, graph, details);
 }
 
 function renderTasks() {
@@ -1270,6 +1273,11 @@ function renderApprovals() {
 async function loadRuns() {
   const res = await api("/api/runs");
   const list = $("#runs-list");
+  // A plan's card says which run resumes its run, also when the terminal resumed it.
+  const resumed = (runs) => JSON.stringify(runs.map((r) => r.resumed_by ?? []));
+  const changed = resumed(res.runs) !== resumed(state.runs);
+  state.runs = res.runs;
+  if (changed) renderTasks();
   $("#runs-count").textContent = res.runs.length;
   list.replaceChildren();
   if (!res.runs.length) {
@@ -1278,11 +1286,12 @@ async function loadRuns() {
   }
   for (const r of res.runs.slice(0, 20)) {
     const verdict = r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
+    const links = [r.resumes ? ` · resumes ${r.resumes}` : "", r.resumed_by?.length ? ` · resumed by ${r.resumed_by.join(", ")}` : ""].join("");
     list.append(el("li", { class: "run-item" },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
         el("span", { class: "task-title", text: r.title || r.id }),
         el("span", { class: `status ${r.passed ? "done" : r.claims ? "failed" : "skipped"}`, text: verdict })),
-      el("div", { class: "task-meta", text: `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done` })));
+      el("div", { class: "task-meta", text: `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done${links}` })));
   }
 }
 
@@ -1605,13 +1614,15 @@ async function openRun(id) {
     ] : []));
     $("#run-signatures").replaceChildren(...run.signatures.map((s) => el("li", { class: s.ok ? "ok" : "bad" },
       el("strong", { text: `${s.ok ? "✓" : "✗"} ${s.step}: ` }), s.text)));
+    renderRunResume(id, run);
     $("#run-prototypes").replaceChildren(...(run.previews ?? []).map((p) =>
       el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ run: id, step: p.step }, e.currentTarget) },
         `${previewText(p.label)} of step ${p.step}`)));
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
-    $("#run-dialog").showModal();
+    // Already open when another run is opened from it (the run it resumes, or resumes it).
+    if (!$("#run-dialog").open) $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
     toast(err.message, "error");
@@ -2893,6 +2904,8 @@ async function loadSkills() {
 function runDialogFor(title) {
   $("#run-h").textContent = title;
   $("#run-verdict").textContent = "";
+  $("#run-resume").hidden = true;
+  $("#run-resume").replaceChildren();
   $("#run-signatures").replaceChildren();
   $("#run-prototypes").replaceChildren();
   $("#run-workiq").hidden = true;
@@ -4592,10 +4605,11 @@ function init() {
     "#github-dialog", "#repo-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
-    "#branch-dialog", "#pull-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
+    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog"]) guardDialog($(id));
   initModelsDialog();
   initBranchReview();
+  initResumeDialog();
   $("#provider").addEventListener("change", renderTaskOptions);
   $("#target").addEventListener("change", () => { renderShareOptions(); renderModelOptions(); updateComposer(); });
   $("#share").addEventListener("change", () => { renderMcpOptions(); renderCheckOptions(); });
