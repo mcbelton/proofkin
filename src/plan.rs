@@ -282,6 +282,9 @@ pub struct Step {
     /// Leave pull request review comments for people to address (`comments=off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub comments_off: bool,
+    /// Leave failed required checks for people to fix (`ci=off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ci_off: bool,
     /// Open the pull request as a draft (`draft=on`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
@@ -1404,11 +1407,12 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [draft=on] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [title]`: opens a pull request \
 with the work of the steps before it in that folder, by the peer that holds its clone (the \
 folder must take pull request steps). `reviewers=` (or `reviewer=`; at most 10, or `none`): \
 who is asked to review it (default: those who signed off before it). `comments=off` leaves \
-review threads to people. `update=off` leaves conflicts with the base for people to resolve. \
+review threads to people, and `ci=off` leaves failed checks to people. \
+`update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
 Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
@@ -1615,6 +1619,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
     let (mut update_off, mut comments_off, mut draft) = (false, false, false);
+    let mut ci_off = false;
     let mut changes: Option<u32> = None;
     let mut base: Option<String> = None;
     let mut once = std::collections::HashSet::new();
@@ -1644,6 +1649,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "base"
                         | "update"
                         | "comments"
+                        | "ci"
                         | "draft"
                 ) && !once.insert(key)
                 {
@@ -1740,7 +1746,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     "reviewers" | "reviewer" => {
                         add(reviewers.get_or_insert_with(Vec::new), value);
                     }
-                    "update" | "comments" => {
+                    "update" | "comments" | "ci" => {
                         if !pr {
                             bail!(
                                 "{key}= is for pull request steps (name after steps pr @peer:folder)"
@@ -1751,10 +1757,10 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                                 "use {key}=off to leave pull request {key} to people, got {value:?}"
                             );
                         }
-                        if key == "update" {
-                            update_off = true;
-                        } else {
-                            comments_off = true;
+                        match key {
+                            "update" => update_off = true,
+                            "comments" => comments_off = true,
+                            _ => ci_off = true,
                         }
                     }
                     "draft" => {
@@ -1923,6 +1929,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         reviewers,
         update_off,
         comments_off,
+        ci_off,
         draft,
         changes,
         base,
@@ -3154,6 +3161,7 @@ fn pr_ask(
         reviewers: Vec::new(),
         update_off: step.update_off,
         comments_off: step.comments_off,
+        ci_off: step.ci_off,
         draft: step.draft,
     })
 }
@@ -3483,6 +3491,7 @@ pub fn run_pull_request(
         // A request from a finished run is not a PR step of its plan.
         update_off: true,
         comments_off: true,
+        ci_off: true,
         draft: false,
     };
     Ok((work, ask))
@@ -6849,6 +6858,31 @@ send after ok @workiq apply=work",
                 format!("{:#}", Plan::parse(text).unwrap_err())
                     .contains("comments= is for pull request steps")
             );
+        }
+    }
+
+    #[test]
+    fn only_pull_request_steps_can_turn_off_ci_fixes() {
+        let plan = |option| {
+            Plan::parse(&format!(
+                "a @bob:app Do it
+p after a pr @bob:app {option}"
+            ))
+        };
+        assert!(!plan("").unwrap().steps[1].ci_off);
+        let off = plan("ci=off").unwrap();
+        let wire = serde_json::to_value(&off.steps[1]).unwrap();
+        assert_eq!(wire["ci_off"], true);
+        assert!(plan("ci=on").is_err());
+        assert!(plan("ci=off ci=off").is_err());
+        for step in [
+            "a @bob:app",
+            "a team @bob:app",
+            "a approve @bob",
+            "a @workiq",
+        ] {
+            let error = Plan::parse(&format!("{step} ci=off Do it")).unwrap_err();
+            assert!(format!("{error:#}").contains("ci= is for pull request steps"));
         }
     }
 

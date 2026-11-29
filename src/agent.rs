@@ -22,10 +22,10 @@ use crate::evidence::{
 };
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
-use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewRounds, ReviewThread};
+use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
-    CheckedWork, Conflict, CopilotReview, Opened, PullHead, PullRequestAsk, PullRequests,
-    ReviewThreads, Updated,
+    CheckedWork, Conflict, CopilotReview, FailedCheck, Opened, PullHead, PullRequestAsk,
+    PullRequests, ReviewThreads, Updated,
 };
 use crate::shares::{DATA_SHARE, Share, ShareInfo, ShareStore, effective_access};
 use crate::trust::{TrustStore, TrustedPeer};
@@ -33,6 +33,7 @@ use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, mark
 
 #[derive(Clone, Copy)]
 enum PullTask<'a> {
+    Ci(&'a str),
     Conflicts(&'a PendingMerge),
     Reviews(&'a [&'a ReviewThread]),
 }
@@ -45,11 +46,14 @@ impl PullTask<'_> {
     ) -> Result<(bool, Vec<crate::worktree::Markers>)> {
         match self {
             Self::Conflicts(merge) => Ok((false, wt.stage_resolution(merge).await?)),
-            Self::Reviews(_) => wt.stage_review_changes(workspace).await,
+            Self::Ci(_) | Self::Reviews(_) => wt.stage_pull_changes(workspace).await,
         }
     }
 
     fn answers(self, output: &str, changed: bool) -> Result<Vec<ReviewAnswer>> {
+        if matches!(self, Self::Ci(_)) && !changed {
+            bail!("the model didn't change any files to fix CI");
+        }
         let Self::Reviews(threads) = self else {
             return Ok(Vec::new());
         };
@@ -3588,7 +3592,7 @@ impl Inner {
     /// request from the branch an earlier task of `from`'s committed to in this folder (or
     /// finds the one opened for it before), asks the step's reviewers to review one it
     /// opened, and follows it until it is merged (done) or closed (failed), saying where it
-    /// is. Updating its branch and addressing reviews take a slot, not the wait for it to merge.
+    /// is. Model and branch maintenance take a slot, not the wait for it to merge.
     #[allow(clippy::too_many_arguments)]
     async fn open_pull_request(
         self: &Arc<Self>,
@@ -3914,8 +3918,9 @@ impl Inner {
         let mut copilot_done = None;
         let mut unasked_push = false;
         let mut tried = HashSet::new();
-        let mut review_watch = None;
+        let mut round_watch = None;
         let mut review_note = String::new();
+        let mut ci_note = String::new();
         let mut last_wait = String::new();
         loop {
             tokio::time::sleep(pulls.poll()).await;
@@ -3941,7 +3946,7 @@ impl Inner {
                 continue;
             };
             let watch =
-                review_watch.get_or_insert_with(|| ReviewRounds::watch(&share.path, &tip.id));
+                round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));
             let Ok(mut rounds) = watch.try_lock() else {
                 continue;
             };
@@ -4046,6 +4051,32 @@ impl Inner {
                     .await;
                 if before != review_note {
                     last_wait.clear();
+                }
+            }
+            if pushed.is_none()
+                && !ask.ci_off
+                && now.checks_pending_or_failed
+                && tip.commit == head
+                && rounds.can_fix_ci(&head)
+            {
+                match pulls.failed_check(&share.name, opened.number, &head).await {
+                    Ok(Some(check)) => {
+                        let marker = rounds.start_ci(&head);
+                        pushed = self
+                            .fix_pull_ci(
+                                pulls, id, task_id, share, opened, tip, signed, &check, &marker,
+                            )
+                            .await;
+                        last_wait.clear();
+                    }
+                    Ok(None) => ci_note.clear(),
+                    Err(error) => {
+                        let note = crate::redact::redact(&format!(
+                            "couldn't read the pull request's required checks: {error:#}"
+                        ))
+                        .0;
+                        report(&mut ci_note, &note);
+                    }
                 }
             }
             if let Some(commit) = pushed {
@@ -4193,7 +4224,7 @@ impl Inner {
         tip: &PullHead,
         owns_head: bool,
         signed: &Evidence,
-        rounds: &mut ReviewRounds,
+        rounds: &mut MaintenanceRounds,
         last_note: &mut String,
         reviews: &ReviewThreads,
     ) -> Option<String> {
@@ -4313,7 +4344,9 @@ impl Inner {
         }
         let mut problems = Vec::new();
         let commit = if result.answers.iter().any(|a| a.answer == Decision::Fixed) {
-            let commit = wt.commit_review_changes(&result.tree).await?;
+            let commit = wt
+                .commit_pull_changes(&result.tree, "Address review comments")
+                .await?;
             creds
                 .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
                 .await?;
@@ -4386,6 +4419,88 @@ impl Inner {
             summary += &format!("\n\nreview comments need a person: {}", problems.join("; "));
         }
         Ok((commit, summary))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fix_pull_ci(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        tip: &PullHead,
+        signed: &Evidence,
+        check: &FailedCheck,
+        marker: &str,
+    ) -> Option<String> {
+        let report = |note: &str| self.pull_progress(id, task_id, opened, note);
+        let job = &check.name;
+        report(&format!("fixing CI: {job}"));
+        let result = async {
+            let original = signed
+                .git
+                .as_ref()
+                .and_then(|git| git.commit.as_deref())
+                .context("the work doesn't have a signed commit")?;
+            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let (access, active) = self.pull_update_access(id, share)?;
+            let (repo, creds) = pulls.merge_repository(&share.name).await?;
+            if repo.path.canonicalize()? != share.path.canonicalize()? {
+                bail!("the linked clone isn't the shared folder");
+            }
+            let wt = Worktree::for_pull_request(
+                &repo.path,
+                &self.worktrees_dir,
+                &tip.branch,
+                &tip.commit,
+            )
+            .await?;
+            let prompt = check.prompt(&check.log(&repo, &creds).await?);
+            let fixed = self
+                .run_pull_task(id, task_id, access, &active, &wt, PullTask::Ci(&prompt), signed)
+                .await?;
+            let current = pulls.status(&share.name, opened.number).await?;
+            if current.head.as_ref() != Some(tip) {
+                bail!("the pull request closed or its head changed while fixing CI");
+            }
+            if self.pull_update_access(id, share)?.0 < access {
+                bail!("the requester's access changed while fixing CI");
+            }
+            let commit = wt
+                .commit_pull_changes(&fixed.tree, &format!("Fix CI: {job}"))
+                .await?;
+            creds.push_pr_commit(&repo, &tip.branch, &tip.commit, &commit).await?;
+            let mut summary = format!(
+                "Fixed CI: `{job}`. {}
+
+The signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request.",
+                fixed.details,
+            );
+            if let Err(error) = Self::record_pull_update(&wt, opened.number, original, &commit).await {
+                summary += &format!(" Couldn't advance the local branch: {error:#}");
+            }
+            Ok::<_, anyhow::Error>((commit, summary))
+        }
+        .await;
+        let (head, summary) = match result {
+            Ok((commit, summary)) => (Some(commit), summary),
+            Err(error) => (None, format!("CI needs a person: `{job}`. {error:#}")),
+        };
+        let summary = crate::redact::redact(&summary).0;
+        let body = format!(
+            "{summary}
+
+{marker}"
+        );
+        match pulls.comment(&share.name, &tip.id, &body).await {
+            Ok(()) => report(&summary),
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                report(&format!("{summary}; couldn't comment on GitHub: {why}"));
+            }
+        }
+        head
     }
 
     async fn record_pull_update(
@@ -4611,6 +4726,11 @@ impl Inner {
                     "merge resolution",
                 )
             }
+            PullTask::Ci(prompt) => (
+                prompt.to_owned(),
+                "fixing a failed pull request check",
+                "CI fix",
+            ),
             PullTask::Reviews(threads) => (
                 reviews::prompt(threads),
                 "addressing pull request review comments",

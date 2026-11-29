@@ -454,16 +454,22 @@ const planBuilder = (() => {
     items.push(field(`${k}-issue`, "Its issue", issue, "An issue of the tracker's repository it works on; without one, a tracked run gives it a sub-issue"));
     set += Boolean(issue.value);
     if (s.pr) {
-      const draft = planText.valuesOf(s, "draft")[0] === "on";
-      const toggle = el("input", { type: "checkbox", checked: draft, "aria-describedby": `${k}-draft-hint` });
-      toggle.addEventListener("change", () => {
-        planText.setValues(s, "draft", toggle.checked ? "on" : null);
-        changed(true);
-      });
-      items.push(el("div", {},
-        el("label", { class: "check" }, toggle, "Open as a draft"),
-        el("p", { class: "muted small", id: `${k}-draft-hint`, text: "The step marks it ready for review once it can." })));
-      set += Number(draft);
+      for (const [option, value, label, hint] of [
+        ["draft", "on", "Open as a draft", "The step marks it ready for review once it can."],
+        ["ci", "off", "Leave failing checks to a person", "The step keeps waiting but does not try to fix failing checks."],
+      ]) {
+        const checked = planText.valuesOf(s, option)[0] === value;
+        const hintId = `${k}-${option}-hint`;
+        const toggle = el("input", { type: "checkbox", checked, "aria-describedby": hintId });
+        toggle.addEventListener("change", () => {
+          planText.setValues(s, option, toggle.checked ? value : null);
+          changed(true);
+        });
+        items.push(el("div", {},
+          el("label", { class: "check" }, toggle, label),
+          el("p", { class: "muted small", id: hintId, text: hint })));
+        set += Number(checked);
+      }
       return details(`${k}-more`, `More options${set ? ` (${set} set)` : ""}`, items);
     }
     // Microsoft 365 Copilot answers a @workiq step: no provider, model, folder or tools of its
@@ -638,7 +644,7 @@ const planBuilder = (() => {
     s.approve = kind === "signoff";
     s.team = kind === "team";
     s.pr = kind === "pr";
-    const prOptions = ["reviewers", "update", "comments", "draft"];
+    const prOptions = ["reviewers", "update", "comments", "ci", "draft"];
     if (kind !== "pr") {
       for (const option of prOptions) planText.setValues(s, option, null);
     }

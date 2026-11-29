@@ -429,7 +429,7 @@ impl Worktree {
     }
 
     /// Stages workspace changes, not commits or index entries made by the model.
-    pub(crate) async fn stage_review_changes(
+    pub(crate) async fn stage_pull_changes(
         &self,
         workspace: &Workspace,
     ) -> Result<(bool, Vec<Markers>)> {
@@ -476,9 +476,8 @@ impl Worktree {
     }
 
     /// Commits exactly the verified tree on the pinned head, not any model commits.
-    pub(crate) async fn commit_review_changes(&self, tree: &str) -> Result<String> {
-        self.commit_pull_tree(tree, None, "Address review comments")
-            .await
+    pub(crate) async fn commit_pull_changes(&self, tree: &str, message: &str) -> Result<String> {
+        self.commit_pull_tree(tree, None, message).await
     }
 
     pub(crate) async fn commit_merge(

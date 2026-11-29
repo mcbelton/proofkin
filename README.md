@@ -1425,11 +1425,22 @@ ship after ok pr @alice:shop
   nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
 - A failed round says why a person is needed and the pull request stays open. The step tries
-  a thread only once per new reviewer comment, with at most three rounds per pull request;
-  it counts earlier rounds from its own summary comments. If the agent serves no model or
-  the limit is reached, the step leaves the remaining threads to people. Use `comments=off`
-  to leave review comments to people; unresolved threads that count still block readiness,
-  and merge conflict handling is unchanged.
+  a thread only once per new reviewer comment, with at most three rounds per pull request
+  shared with CI fixes. It counts earlier rounds from its own summary comments. If the
+  agent serves no model or the limit is reached, it leaves the remaining threads to people.
+  Use `comments=off` to leave review comments to people; unresolved threads that count
+  still block readiness, and merge conflict handling is unchanged.
+- If a required CI check fails on the pull request's current head, the folder's agent gives
+  its model the failed job's name and the last 200 lines of its GitHub Actions failure log
+  (redacted, as external content) in a worktree of the pull request's branch. The task is
+  to fix the cause and change nothing else, never skipping or deleting a failing test.
+  It gets two attempts and reruns the original work's `verify=` checks. If they pass,
+  Proofkin commits `Fix CI: <job>` and pushes only if the remote head is unchanged. The
+  comment names the job, model and checks, and says the commit came after the sign-offs.
+  If it can't make a checked fix (including when the log isn't available), it comments
+  `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
+  uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
+  failing checks to a person**) to turn off CI fixes without turning off other maintenance.
 - **Ask Copilot to review each pull request** on the GitHub card (or
   `proofkin github copilot-review on --profile P`) is off by default. When on, the folder's
   agent asks GitHub Copilot to review each pull request it opens as a plan step and each
@@ -1445,9 +1456,8 @@ ship after ok pr @alice:shop
   A person still merges the pull request.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   finds the pull request it opened and follows that one.
-- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`
-  `comments=off` and `draft=on`. It needs
-  edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
+  `comments=off`, `ci=off` and `draft=on`. It needs edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
   request steps. An older agent never says that its folder does, so it is never sent one.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
@@ -1571,8 +1581,9 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off` and `draft=on`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off` and `draft=on`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
+| `ci=off` | On a `pr` step: leave failing required checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
