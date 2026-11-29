@@ -939,6 +939,23 @@ function usageText(u) {
   return parts.join(", ");
 }
 
+function taskActivityNode(activity) {
+  const count = (value, word) => `${value} ${word}${value === 1 ? "" : "s"}`;
+  const parts = [activity.edits
+    ? `${count(activity.files.length, "file")} changed (${count(activity.edits, "edit")})`
+    : count(activity.tool_calls, "tool call")];
+  if (activity.checks?.length) {
+    const marks = { passed: "✓", failed: "✗", running: "…" };
+    parts.push(`checks: ${activity.checks.map((check) => `${check.name} ${marks[check.status] ?? "?"}`).join(", ")}`);
+  }
+  const seconds = activity.idle_secs;
+  const age = seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
+  const idle = seconds >= 600;
+  parts.push(idle ? `no activity for ${age}` : `active ${age} ago`);
+  if (activity.note) parts.push(`'${activity.note}'`);
+  return el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
+}
+
 function taskNode(t) {
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
@@ -979,6 +996,7 @@ function taskNode(t) {
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if (t.status === "running" && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
+    if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
   }
   // A team step: its lead's team, live, then as the team run ended.
   const team = t.status === "running" ? t.progress?.steps : t.team?.steps;

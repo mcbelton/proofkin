@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use proofkin::audit::{AuditLog, Outcome};
+use proofkin::llm::ActivityReporter;
 use proofkin::mcp::McpServer;
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
-use proofkin::protocol::{Phase, Progress};
+use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
 use proofkin::runs::{RunRecord, Verdict};
 use proofkin::shares::{DATA_SHARE, ShareInfo, ShareStore, parse_checks, parse_task_limit};
@@ -64,6 +65,44 @@ impl Executor for FakeExecutor {
         Ok(Ran::new(self.answer(task, ctx).await?, model)
             .with_effort(task.effort.clone())
             .with_usage(usage))
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        if task.prompt.ends_with("stops-once")
+            && !task.prompt.contains("stopped before you finished")
+            && let Some(activity) = activity
+        {
+            for note in [
+                "Old note",
+                "Found the bug\nExtra detail",
+                "Fixed the parser",
+                "Finish the test",
+            ] {
+                activity.record(Some(note), |_| {});
+            }
+            activity.record(None, |summary| {
+                summary.checks = vec![
+                    ActivityCheck {
+                        name: "fmt".into(),
+                        status: ActivityCheckStatus::Passed,
+                    },
+                    ActivityCheck {
+                        name: "clippy".into(),
+                        status: ActivityCheckStatus::Failed,
+                    },
+                    ActivityCheck {
+                        name: "claims".into(),
+                        status: ActivityCheckStatus::Running,
+                    },
+                ];
+            });
+        }
+        self.execute(task, ctx).await
     }
 
     /// Copilot lists three models: one with reasoning efforts, one without, and one
@@ -168,7 +207,10 @@ impl FakeExecutor {
                 let earlier =
                     std::fs::read_to_string(ctx.workspace.join("started.txt")).unwrap_or_default();
                 std::fs::write(ctx.workspace.join("finished.txt"), "finished\n")?;
-                return Ok(format!("finished it; the last run had left {earlier:?}"));
+                return Ok(format!(
+                    "finished it; the last run had left {earlier:?}. Retry prompt: {}",
+                    task.prompt
+                ));
             }
             std::fs::write(ctx.workspace.join("started.txt"), "started\n")?;
             anyhow::bail!("Copilot task failed: timed out after 1200s");
@@ -2563,6 +2605,88 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
     );
 }
 
+struct ActivityModel(Arc<Notify>);
+
+#[async_trait]
+impl Executor for ActivityModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Claude, Provider::Codex]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        Ok(Ran::new("done", None))
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        assert_eq!(task.provider, Provider::Copilot);
+        activity
+            .unwrap()
+            .record(Some("Reading the workspace"), |summary| {
+                summary.tool_calls = 2;
+            });
+        self.0.notified().await;
+        self.execute(task, ctx).await
+    }
+}
+
+#[tokio::test]
+async fn copilot_activity_reaches_the_requester_as_part_of_running_progress() {
+    let release = Arc::new(Notify::new());
+    let mut worker = Node::new("worker");
+    worker.executor = Some(Arc::new(ActivityModel(release.clone())));
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let mut activity_progress = Vec::new();
+    let done = timeout(
+        Duration::from_secs(10),
+        boss.send_task(
+            worker.id(),
+            LlmTask::new(Provider::Copilot, "read it"),
+            None,
+        )
+        .unwrap()
+        .finish(|progress| {
+            if progress.activity.is_some() {
+                activity_progress.push(progress);
+                release.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(done.ok, "{}", done.output);
+    let [progress] = activity_progress.as_slice() else {
+        panic!("expected one live progress summary, got {activity_progress:?}");
+    };
+    assert_eq!(progress.phase, Phase::Running);
+    assert_eq!(progress.text, "the model is working");
+    assert_eq!(progress.attempt, Some(1));
+    let summary = progress.activity.as_ref().unwrap();
+    assert_eq!(summary.tool_calls, 2);
+    assert_eq!(summary.note.as_deref(), Some("Reading the workspace"));
+
+    for provider in [Provider::Claude, Provider::Codex] {
+        let done = boss
+            .send_task(worker.id(), LlmTask::new(provider, "read it"), None)
+            .unwrap()
+            .finish(|progress| assert!(progress.activity.is_none()))
+            .await
+            .unwrap();
+        assert!(done.ok, "{}", done.output);
+    }
+}
+
 #[tokio::test]
 async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
     let repo = git_repo();
@@ -2608,6 +2732,25 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
         "{}",
         done.output
     );
+    for told in [
+        "Files changed in the worktree so far:",
+        "started.txt",
+        "fmt: passed",
+        "clippy: failed",
+        "claims: was still running when the attempt stopped",
+        "Found the bug",
+        "Fixed the parser",
+        "Finish the test",
+        "Inspect only what you need to finish the task",
+    ] {
+        assert!(
+            done.output.contains(told),
+            "missing {told}: {}",
+            done.output
+        );
+    }
+    assert!(!done.output.contains("Old note"));
+    assert!(!done.output.contains("Extra detail"));
     assert!(
         seen.iter().any(|t| t
             == "attempt 2 of 2: the model is working, going on from where its last run stopped"),

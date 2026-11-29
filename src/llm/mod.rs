@@ -1,6 +1,7 @@
 //! LLM agent backends: GitHub Copilot (official Rust SDK), Claude Agent SDK and
 //! OpenAI Codex SDK (official TypeScript SDKs, reached through the Node bridge).
 
+mod activity;
 pub mod bridge;
 pub mod changes;
 pub mod copilot;
@@ -14,6 +15,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub use activity::ActivityReporter;
 pub use bridge::Bridge;
 pub use copilot::CopilotBackend;
 
@@ -472,6 +474,16 @@ fn thousands(n: u64) -> String {
 pub trait Executor: Send + Sync {
     fn providers(&self) -> Vec<Provider>;
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran>;
+    /// Runs a task, recording activity if the provider reports it.
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        _activity: Option<&ActivityReporter>,
+    ) -> Result<Ran> {
+        self.execute(task, ctx).await
+    }
+
     /// Runs tasks with these models from now on (see [`crate::models`]).
     fn set_models(&self, _models: crate::models::Models) {}
     /// The models `provider` offers this agent's account, if it lists them.
@@ -591,6 +603,15 @@ impl Executor for SdkExecutor {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        self.execute_with_activity(task, ctx, None).await
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> Result<Ran> {
         if !self.providers.contains(&task.provider) {
             bail!("provider {} is not enabled on this agent", task.provider);
         }
@@ -637,7 +658,14 @@ impl Executor for SdkExecutor {
                     self.copilot
                         .as_ref()
                         .expect("enabled")
-                        .run(task, ctx.access, &ctx.workspace, &ctx.mcp, &choice.allowed)
+                        .run(
+                            task,
+                            ctx.access,
+                            &ctx.workspace,
+                            &ctx.mcp,
+                            &choice.allowed,
+                            activity,
+                        )
                         .await
                 }
                 Provider::Claude | Provider::Codex => {
