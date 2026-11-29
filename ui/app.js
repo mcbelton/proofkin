@@ -966,10 +966,10 @@ function taskActivityNode(activity) {
     parts.push(`checks: ${activity.checks.map((check) => `${check.name} ${marks[check.status] ?? "?"}`).join(", ")}`);
   }
   const seconds = activity.idle_secs;
-  const age = seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
+  const age = seconds < 60 ? `${seconds}\u00a0s` : `${Math.floor(seconds / 60)}\u00a0min`;
   const idle = seconds >= 600;
   parts.push(idle ? `no activity for ${age}` : `active ${age} ago`);
-  if (activity.note) parts.push(`'${activity.note}'`);
+  if (activity.note) parts.push(`“${activity.note}”`);
   return el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
 }
 
@@ -3241,7 +3241,10 @@ function showPlanLessons(report, lessons) {
   const list = el("ul", {}, lessons.map((lesson) => {
     const date = Date.parse(lesson.date.replace(" ", "T") + "Z");
     const source = `Run ${lesson.run}${Number.isFinite(date) ? ` · ${stamp(date)}` : ""}`;
-    const remove = el("button", { type: "button", class: "btn small", text: "Delete lesson" });
+    const about = lesson.text.length > 60 ? `${lesson.text.slice(0, 60)}…` : lesson.text;
+    const remove = el("button", {
+      type: "button", class: "btn small", text: "Delete lesson", "aria-label": `Delete lesson: ${about}`,
+    });
     const row = el("li", {}, el("p", { text: lesson.text }),
       el("p", { class: "muted small", text: source }), remove);
     remove.onclick = async () => {
@@ -4794,7 +4797,9 @@ async function loadInvites() {
     list.replaceChildren(...(invites.length ? invites.map((invite) => el("li", {},
       el("div", { class: "who" },
         el("span", { class: "name", title: invite.name, text: invite.name }),
-        el("span", { class: "sub" }, "Expires ", el("time", { text: stamp(invite.expires_at * 1000) }))),
+        el("span", { class: "sub" }, "Expires ", el("time", {
+          datetime: new Date(invite.expires_at * 1000).toISOString(), text: stamp(invite.expires_at * 1000),
+        }))),
       el("button", {
         class: "btn small danger", type: "button", "data-invite": invite.name,
         "aria-label": `Revoke invite for ${invite.name}`,
