@@ -407,6 +407,14 @@ proofkin --name worker2 --providers copilot,claude --serve
 Several agents can share one identity by passing the same `--profile`. Each still runs its
 own provider processes.
 
+Workers on one machine that use the same Proofkin home share a limit on running folder
+check commands, even across profiles. By default it is a quarter of the logical processors
+(rounded down, at least one: three on a 12-core machine). Set `PROOFKIN_CHECK_SLOTS` to the
+same positive whole number in each worker's environment; `1` runs one check at a time.
+The locks live in `check-slots/slot-N.lock` in the Proofkin home (`PROOFKIN_HOME` if set).
+The oldest waiting check takes the next free slot. Built-in checks, such as `spec:trace`,
+don't take a slot.
+
 `proofkin profile delete --profile P` removes a profile: its identity key, stored
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
 runs in one agent at a time).
@@ -1622,12 +1630,17 @@ review @alice:app verify=test Check the change:
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
   (outside the model's sandbox, with your rights), and
   says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
-  minutes, the runtime's limit. The model's MCP client is told to wait that long, with an
-  extra minute. The time the model waits for them doesn't count toward a Copilot run's hour.
+  minutes, the runtime's limit. The tool shares the workers' check slots. The 30 minutes
+  start when the check runs, not when it starts waiting for a slot. The tool reports the
+  wait separately from the time the command ran. It sends progress to clients that ask for
+  it so they can keep waiting. A provider's transport deadline is separate from the check
+  limit. The time the model waits for checks doesn't count toward a Copilot run's hour.
   A call the client cancels stops its check and still counts toward the limit;
   a cancelled call that hasn't started never runs or counts. Closing the server's input also
   stops a running check. These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
+  While a runtime check is queued, the step says, for example, **waiting for a check slot on
+  this machine (3 checks running)**. A step's own `timeout=` still covers the whole step.
 - **Approvals**: the approver sees the request in their web UI (**Waiting for your
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
@@ -3626,7 +3639,11 @@ integration tests, and checks from the live internet test. For example:
 ```
 
 [scripts/evidence.py](scripts/evidence.py) runs the gates and the tests, matches each result
-to the claims and writes a report:
+to the claims and writes a report. It gives the tests a temporary Proofkin home so they can
+run their own checks even when the harness holds a check slot. If you run `cargo test`
+directly as a share check for this repository, give the tests a separate `PROOFKIN_HOME`.
+
+Run the harness with:
 
 ```powershell
 .\scripts\p2p.ps1 evidence         # fmt, clippy, tests -> claims (no credentials; what CI runs)

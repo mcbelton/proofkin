@@ -17,8 +17,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use crate::audit::{AuditEntry, AuditLog, Outcome, QuestionFailure};
 use crate::chat_context as context;
 use crate::evidence::{
-    CHECK_TIMEOUT, CheckResult, Evidence, EvidenceKind, MAX_ATTEMPTS, retry_prompt, run_built_in,
-    run_check, sha256_hex,
+    CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, MAX_ATTEMPTS, retry_prompt,
+    run_built_in, run_check_reporting, sha256_hex,
 };
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
@@ -4573,18 +4573,32 @@ impl Inner {
                     .collect();
                 text += &format!("; {}", earlier.join(", "));
             }
-            self.send_progress(
-                id,
-                task_id,
-                Progress {
-                    attempt: Some(used),
-                    attempts: Some(attempts),
-                    ..Progress::new(Phase::Checking, text)
-                },
-            );
+            let report = |text| {
+                self.send_progress(
+                    id,
+                    task_id,
+                    Progress {
+                        attempt: Some(used),
+                        attempts: Some(attempts),
+                        ..Progress::new(Phase::Checking, text)
+                    },
+                );
+            };
             results.push(match command {
-                Some(command) => run_check(name, command, workspace, CHECK_TIMEOUT).await,
-                None => run_built_in(name, workspace).await,
+                Some(command) => {
+                    run_check_reporting(name, command, workspace, CHECK_TIMEOUT, |state| {
+                        report(match state {
+                            CheckProgress::Waiting(n) => crate::check_slots::waiting_text(n),
+                            CheckProgress::Starting => text.clone(),
+                        });
+                    })
+                    .await
+                    .0
+                }
+                None => {
+                    report(text);
+                    run_built_in(name, workspace).await
+                }
             });
         }
         results
@@ -4617,7 +4631,7 @@ impl Inner {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let branch = format!("p2p/{}/{task_id}-{stamp}", branch_part(from));
-            let mut wt = Worktree::create(&share.path, &self.worktrees_dir, &branch)
+            let mut wt = Worktree::create_unique(&share.path, &self.worktrees_dir, &branch)
                 .await
                 .context("creating the task's worktree")?;
             // If the task stops before its work is committed (it is cancelled, or this agent
@@ -4663,7 +4677,7 @@ impl Inner {
         {
             ctx.mcp.insert(
                 crate::checks_mcp::SERVER.to_owned(),
-                crate::checks_mcp::server(program, &ctx.workspace, &commands),
+                crate::checks_mcp::server(program, &ctx.workspace, &commands)?,
             );
         }
         // A Work IQ server becomes this task's own address on this machine, with a bearer

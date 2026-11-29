@@ -250,6 +250,7 @@ export function claudeEffort(effort) {
 async function runClaude({ prompt, cwd, model, effort, access, mcp, question_only }, abortController) {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
   const servers = claudeMcp(mcp);
+  const checkTransportTimeout = mcp?.["proofkin-checks"]?.timeout;
   const level = claudeEffort(effort);
   const guard = async (input) => {
     const reason = question_only ? "Tools are disabled for chat questions."
@@ -291,6 +292,12 @@ async function runClaude({ prompt, cwd, model, effort, access, mcp, question_onl
       settingSources: [],
       // Only the owner's servers for this task; never a project's .mcp.json.
       mcpServers: servers.servers,
+      // Claude Code's tool timer is session-wide. With checks, use the transport
+      // backstop; task-checks itself times only the command after getting a slot.
+      env: checkTransportTimeout === undefined ? undefined : {
+        ...process.env,
+        MCP_TOOL_TIMEOUT: String(checkTransportTimeout),
+      },
       strictMcpConfig: true,
       sandbox: claudeSandbox(access),
       abortController,

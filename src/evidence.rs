@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::check_slots::CheckSlots;
 use crate::llm::Provider;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
@@ -465,8 +466,66 @@ pub async fn run_built_in(name: &str, dir: &Path) -> CheckResult {
 
 /// Runs `command` (an owner-defined check) in `dir` with the shell, without the
 /// inherited credential variables and at below-normal priority, for at most `timeout`.
-/// If it times out or the task is cancelled, the whole process tree is killed.
+/// Slot wait is not part of `timeout`. On timeout or cancellation the process tree is killed.
 pub async fn run_check(name: &str, command: &str, dir: &Path, timeout: Duration) -> CheckResult {
+    run_check_reporting(name, command, dir, timeout, |_| {})
+        .await
+        .0
+}
+
+pub(crate) enum CheckProgress {
+    Waiting(usize),
+    Starting,
+}
+
+pub(crate) async fn run_check_reporting(
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    progress: impl FnMut(CheckProgress),
+) -> (CheckResult, Option<Duration>) {
+    let slots = CheckSlots::for_user();
+    run_check_in(slots.as_ref(), name, command, dir, timeout, progress).await
+}
+
+pub(crate) async fn run_check_in(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    mut progress: impl FnMut(CheckProgress),
+) -> (CheckResult, Option<Duration>) {
+    let slot = match slots.map_err(|e| anyhow!("{:#}", e)) {
+        Ok(slots) => slots.acquire(|n| progress(CheckProgress::Waiting(n))).await,
+        Err(e) => Err(e),
+    };
+    match slot {
+        Ok(slot) => {
+            progress(CheckProgress::Starting);
+            let result = run_check_command(name, command, dir, timeout).await;
+            (result, slot.waited)
+        }
+        Err(e) => (
+            check_result(
+                name,
+                command,
+                None,
+                0,
+                &format!("could not take a check slot: {:#}", e),
+            ),
+            None,
+        ),
+    }
+}
+
+async fn run_check_command(
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+) -> CheckResult {
     let started = Instant::now();
     let mut cmd = shell(command);
     cmd.current_dir(dir)
@@ -510,6 +569,22 @@ pub async fn run_check(name: &str, command: &str, dir: &Path, timeout: Duration)
             }
         }
     };
+    check_result(
+        name,
+        command,
+        exit_code,
+        started.elapsed().as_millis() as u64,
+        &output,
+    )
+}
+
+fn check_result(
+    name: &str,
+    command: &str,
+    exit_code: Option<i32>,
+    millis: u64,
+    output: &str,
+) -> CheckResult {
     // Results leave this machine: redact the whole output before keeping its end,
     // so a secret cut in half (e.g. a key block's BEGIN line) can't slip through.
     CheckResult {
@@ -517,8 +592,8 @@ pub async fn run_check(name: &str, command: &str, dir: &Path, timeout: Duration)
         command: crate::redact::redact(command).0,
         exit_code,
         passed: exit_code == Some(0),
-        millis: started.elapsed().as_millis() as u64,
-        output: tail(&crate::redact::redact(&output).0, OUTPUT_TAIL),
+        millis,
+        output: tail(&crate::redact::redact(output).0, OUTPUT_TAIL),
     }
 }
 

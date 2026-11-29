@@ -8,8 +8,10 @@ use proofkin::profile::SecretStore;
 fn file_secret_store_keeps_identity_and_tokens_in_the_profile() {
     let home = tempfile::tempdir().unwrap();
     // SAFETY: this binary has a single test, so nothing reads the environment concurrently.
-    // The settings' names from before the rename still apply.
+    // The settings' names from before the rename still apply, when the new names are unset.
     unsafe {
+        std::env::remove_var("PROOFKIN_HOME");
+        std::env::remove_var("PROOFKIN_SECRET_STORE");
         std::env::set_var("P2PAGENTS_HOME", home.path());
         std::env::set_var("P2PAGENTS_SECRET_STORE", "file");
     }

@@ -2427,6 +2427,102 @@ async fn built_in_spec_checks_prove_a_spec_package_with_read_only_access() {
 }
 
 #[tokio::test]
+async fn a_worker_reports_check_slot_waits_and_built_in_checks_dont_wait() {
+    const TEST_HOME: &str = "PROOFKIN_TEST_CHECK_SLOT_WORKER_HOME";
+    let Some(home) = std::env::var_os(TEST_HOME) else {
+        // Give the worker its own home and limit without changing other tests' environment.
+        let home = tempfile::tempdir().unwrap();
+        let output = timeout(
+            Duration::from_secs(120),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "a_worker_reports_check_slot_waits_and_built_in_checks_dont_wait",
+                ])
+                .envs([
+                    (TEST_HOME, home.path().as_os_str()),
+                    ("PROOFKIN_HOME", home.path().as_os_str()),
+                    ("PROOFKIN_CHECK_SLOTS", std::ffi::OsStr::new("1")),
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the worker test finishes in time")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let slots = std::path::Path::new(&home).join("check-slots");
+    std::fs::create_dir_all(&slots).unwrap();
+    let slot = std::fs::File::create(slots.join("slot-1.lock")).unwrap();
+    slot.try_lock().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    proofkin::spec::init(dir.path(), "Wishlist", false).unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            dir.path(),
+            Access::Full,
+            [("test".into(), "echo checked>runtime.txt".into())].into(),
+            false,
+        )
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let task = |check: &str| {
+        LlmTask::new(Provider::Copilot, "review the spec")
+            .in_share("app")
+            .with_checks(vec![check.to_owned()], None)
+    };
+    let deadline = Duration::from_secs(30);
+    let built_in = timeout(
+        deadline,
+        boss.delegate_verified(worker.id(), task("spec:trace")),
+    )
+    .await
+    .expect("a built-in check does not need the occupied slot")
+    .unwrap();
+    assert!(built_in.ok && built_in.verified, "{built_in:?}");
+
+    let (progress, mut seen) = mpsc::unbounded_channel();
+    let task = boss.send_task(worker.id(), task("test"), None).unwrap();
+    let done = tokio::spawn(task.finish(move |p| {
+        if p.phase == Phase::Checking {
+            let _ = progress.send(p.text);
+        }
+    }));
+    assert_eq!(
+        timeout(deadline, seen.recv()).await.unwrap().as_deref(),
+        Some("waiting for a check slot on this machine (1 check running)")
+    );
+    let marker = dir.path().join("runtime.txt");
+    assert!(!marker.exists());
+    drop(slot);
+    assert_eq!(
+        timeout(deadline, seen.recv()).await.unwrap().as_deref(),
+        Some("running check test")
+    );
+    let done = timeout(deadline, done).await.unwrap().unwrap().unwrap();
+    assert!(done.ok && done.verified && marker.exists(), "{done:?}");
+}
+
+#[tokio::test]
 async fn worktree_tasks_commit_on_a_branch_and_another_peer_verifies_the_patch() {
     let dev_repo = git_repo();
     let review_repo = tempfile::tempdir().unwrap();
@@ -7719,6 +7815,7 @@ async fn delegated_tasks_report_each_attempt_and_check() {
         "{}",
         delivered.output
     );
+    seen.retain(|(_, text)| !text.starts_with("waiting for a check slot on this machine"));
     assert_eq!(
         seen,
         [

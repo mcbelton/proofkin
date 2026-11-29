@@ -29,6 +29,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLAIMS = os.path.join(REPO, "evidence", "claims.json")
@@ -156,15 +157,18 @@ def main():
     if not args.no_gates:
         gates.append(("fmt", *run("fmt", ["cargo", "fmt", "--check"])[:1]))
         gates.append(("clippy", *run("clippy", ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"])[:1]))
-    test_env = None
+    test_env = {}
     if os.name == "nt" and "CARGO_TARGET_DIR" not in os.environ:
         # A running debug agent can hold proofkin.exe open on Windows. Separate
         # test executables from it without moving Cargo's cached intermediates.
-        test_env = {
+        test_env.update({
             "CARGO_TARGET_DIR": os.path.join(OUT, "cargo-target"),
             "CARGO_BUILD_BUILD_DIR": os.environ.get("CARGO_BUILD_BUILD_DIR", os.path.dirname(OUT)),
-        }
-    tests_ok, test_out = run("test", ["cargo", "test", "--locked", "--no-fail-fast", "--color", "never"], env=test_env)
+        })
+    # When `claims` is itself a check, tests of workers must not wait on its slot.
+    with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
+        test_env["PROOFKIN_HOME"] = home
+        tests_ok, test_out = run("test", ["cargo", "test", "--locked", "--no-fail-fast", "--color", "never"], env=test_env)
     gates.append(("tests", tests_ok))
     tests = parse_tests(test_out)
     sections = failed_output(test_out)
