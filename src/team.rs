@@ -576,6 +576,7 @@ impl TeamRunner {
             work_context: crate::plan::work_context(&self.profile, &plan)?,
             work_log: crate::plan::WorkLog::default(),
             notices: crate::plan::notices(&self.profile, &plan),
+            retro: crate::retro::Trace::new(&plan),
             ..RunContext::default()
         };
         let finals = crate::plan::run_plan_with(agent, &squads, &ready, &ctx, |id, state| {
@@ -600,11 +601,21 @@ impl TeamRunner {
         record.id = run_id;
         record.peer_ids = crate::runs::peer_ids(agent);
         record.workiq = ctx.work_log.records();
+        crate::retro::finish(
+            agent.local_executor(),
+            &self.profile,
+            &ready,
+            &ctx.retro,
+            &mut record,
+            |line| eprintln!("{line}"),
+        )
+        .await;
         if let Err(e) = record.save(&self.profile.runs_dir()) {
             eprintln!("could not save team run {}: {e:#}", record.id);
         }
-        // What Work IQ found stays on this machine: the record goes to the requester.
+        // Work IQ and the retrospective stay local: the record goes to the requester.
         record.workiq.clear();
+        record.lessons = None;
         crate::plan::save_knowledge(
             &kb,
             &crate::plan::with_actual_labels(&plan, &ctx.work_log),

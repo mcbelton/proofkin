@@ -1344,6 +1344,8 @@ async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offl
 #[tokio::test]
 async fn ui_requires_token_and_local_host_and_runs_tasks() {
     let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let link_path = profile.dir.join("ui-link");
     let mut config = AgentConfig::new("solo", SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -1351,7 +1353,7 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     config.executor = Some(executor.clone());
     let (agent, events) = Agent::bind(config).await.unwrap();
     let info = UiInfo {
-        profile: Profile::open_in(home.path(), "solo").unwrap(),
+        profile,
         network: Network::Local,
         serving: false,
         access: Access::ReadOnly,
@@ -1369,6 +1371,14 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     )
     .await
     .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&link_path).unwrap(), server.url);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&link_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
     let (port, token) = rest.split_once("/#t=").unwrap();
@@ -1433,6 +1443,8 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     // The task names the model that did the work, as its provider said.
     assert_eq!(done["model"], "echo-model-1");
     agent.shutdown().await;
+    server.stopped().await.unwrap();
+    assert!(!link_path.exists());
 }
 
 #[tokio::test]
@@ -3632,10 +3644,20 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             })
             .unwrap();
     }
-    profile
-        .knowledge()
-        .write("architecture", "Two services.", "test")
-        .unwrap();
+    let kb = profile.knowledge();
+    kb.write("architecture", "Two services.", "test").unwrap();
+    kb.write(
+        proofkin::retro::TOPIC,
+        &proofkin::knowledge::with_mark(
+            concat!(
+                "- Keep checks small. (run `r1`, 2026-11-28 00:00:00 UTC) <!-- lesson:id -->\n",
+                "- Check earlier. (run `r2`, 2026-11-28 01:00:00 UTC) <!-- lesson:id -->\n",
+            ),
+            &["Restricted".into()],
+        ),
+        "",
+    )
+    .unwrap();
     // Like the rest of the card, evidence runs count for the last 24 hours only.
     let plan = proofkin::plan::Plan::parse("a @x Do it").unwrap();
     for (id, started) in [("old-run", now - 3 * 86_400), ("new-run", now - 60)] {
@@ -3727,6 +3749,42 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
     let topic = get("/api/kb/architecture").await.json();
     assert!(topic["text"].as_str().unwrap().contains("Two services."));
     assert_eq!(get("/api/kb/missing").await.status, 404);
+    assert!(
+        ops["knowledge"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == proofkin::retro::TOPIC)
+    );
+    let topic = get("/api/kb/plan-lessons").await.json();
+    assert_eq!(topic["lessons"][0]["text"], "Keep checks small.");
+    let id = topic["lessons"][0]["id"].as_str().unwrap();
+    let path = format!("/api/kb/plan-lessons/{id}");
+    assert_eq!(
+        request(port, "DELETE", &path, &host, None, None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        request(port, "DELETE", &path, &host, Some(token), None)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        request(port, "DELETE", &path, &host, Some(token), None)
+            .await
+            .status,
+        404
+    );
+    let topic = get("/api/kb/plan-lessons").await.json();
+    assert_eq!(topic["lessons"].as_array().unwrap().len(), 1);
+    assert_eq!(topic["lessons"][0]["text"], "Check earlier.");
+    assert_eq!(
+        proofkin::knowledge::parse_mark(topic["text"].as_str().unwrap()),
+        Some(vec!["Restricted".into()])
+    );
 
     let books = get("/api/playbooks").await.json();
     let names: Vec<&str> = books["playbooks"]
@@ -4116,7 +4174,6 @@ impl TrackerFixture {
 
     async fn start_ui(&self, settle_secs: &str) -> (tokio::process::Child, u16, String) {
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, BufReader};
 
         let mut child = self
             .command(&[
@@ -4135,22 +4192,106 @@ impl TrackerFixture {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let (port, token) = tokio::time::timeout(Duration::from_secs(30), async {
-            while let Some(line) = lines.next_line().await.unwrap() {
-                if let Some(rest) = line.strip_prefix("web UI: http://127.0.0.1:") {
-                    let (port, token) = rest.split_once("/#t=").unwrap();
-                    return (port.parse().unwrap(), token.to_owned());
-                }
-            }
-            panic!("the agent exited before the web UI started");
-        })
-        .await
-        .expect("the web UI started");
+        web_ui_ready(&mut lines).await;
+        let link = std::fs::read_to_string(self.profile.ui_link_path()).unwrap();
+        let (port, token) = link
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .split_once("/#t=")
+            .unwrap();
         tokio::spawn(
             async move { while lines.next_line().await.is_ok_and(|line| line.is_some()) {} },
         );
-        (child, port, token)
+        (child, port.parse().unwrap(), token.to_owned())
     }
+}
+
+async fn web_ui_ready(lines: &mut Lines<BufReader<tokio::process::ChildStdout>>) -> String {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut startup = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            startup.push_str(&line);
+            startup.push(' ');
+            if line == "Press Ctrl+C to stop the agent." {
+                return startup;
+            }
+        }
+        panic!("the agent exited before the web UI started");
+    })
+    .await
+    .expect("the web UI started")
+}
+
+#[tokio::test]
+async fn ui_link_open_prints_only_a_running_agents_link() {
+    use std::process::Stdio;
+
+    let fixture = TrackerFixture::new();
+    let link_path = fixture.profile.dir.join("ui-link");
+    let open_print = || async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            fixture
+                .command(&["open", "--profile", "boss", "--print"])
+                .output(),
+        )
+        .await
+        .expect("proofkin open finished")
+        .unwrap()
+    };
+    let not_running = |out: std::process::Output| {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains("no agent for profile 'boss' is running with --ui"),
+            "{error}"
+        );
+        assert!(error.contains("proofkin --name boss --ui"), "{error}");
+        assert!(!error.contains("/#t="), "the private link was logged");
+    };
+    not_running(open_print().await);
+
+    let mut child = fixture
+        .command(&[
+            "--name",
+            "display-name",
+            "--profile",
+            "boss",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+            "--ui",
+            "--no-open",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let startup = web_ui_ready(&mut lines).await;
+    assert!(startup.contains("proofkin open --profile boss"));
+    assert!(!startup.contains("/#t="), "the private link was logged");
+    let saved = std::fs::read_to_string(&link_path).unwrap();
+    let out = open_print().await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), saved);
+
+    let (address, token) = saved.split_once("/#t=").unwrap();
+    let wrong = if token.starts_with('0') { '1' } else { '0' };
+    let wrong = wrong.to_string().repeat(32);
+    std::fs::write(&link_path, format!("{address}/#t={wrong}")).unwrap();
+    not_running(open_print().await);
+
+    std::fs::write(&link_path, &saved).unwrap();
+    child.kill().await.unwrap(); // A crash leaves the link but nothing answering there.
+    assert_eq!(std::fs::read_to_string(&link_path).unwrap(), saved);
+    not_running(open_print().await);
 }
 
 #[tokio::test]
@@ -5228,6 +5369,21 @@ async fn the_page_follows_the_ux_guidelines() {
     agent.shutdown().await;
 }
 
+#[test]
+fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("task_activity.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the task card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The plan editor (ui/plan-text.js) keeps plans valid: its palette puts each part
 /// where the plan syntax expects it, the plan check's fixes change the text as they
 /// say, and the builder's model writes back the plan it read, each edit changing only
@@ -5529,10 +5685,12 @@ async fn a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_
     );
     for part in [
         r#"<h2 id="session-h">This page's link stopped working</h2>"#,
-        "<p>The agent restarted, and each start makes a new link. Open the new link from the \
-         terminal where the agent runs (it ends with #t=…), or paste it here.</p>",
+        "The agent restarted, and each start makes a new link.",
+        "or run <code>proofkin open --profile solo</code>.",
+        "You can also paste the link here.",
         r#"<label for="session-link">New link</label>"#,
-        r#"<input type="text" id="session-link""#,
+        r#"<input type="text" id="session-link" inputmode="url""#,
+        r#"placeholder="http://127.0.0.1:7420/#t=…""#,
         r#"<button type="submit" class="btn primary" id="session-open">Open</button>"#,
         r#"<p class="form-error" id="session-error" role="alert"></p>"#,
     ] {

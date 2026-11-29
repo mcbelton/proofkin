@@ -4,6 +4,7 @@
 //! half-written file; read-modify-write updates hold a lock file, so nobody's change
 //! is lost.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -14,6 +15,26 @@ const STALE: Duration = Duration::from_secs(30);
 
 /// Writes `bytes` to `path` atomically (a temporary file renamed over it).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_with(
+        path,
+        bytes,
+        std::fs::OpenOptions::new().write(true).create_new(true),
+    )
+}
+
+/// Like [`write_atomic`], but owner-only from creation (0600 on Unix).
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    write_atomic_with(path, bytes, &options)
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], options: &std::fs::OpenOptions) -> Result<()> {
     let dir = path.parent().context("the file has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -21,7 +42,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         ".{name}.{}.tmp",
         data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..6])
     ));
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    drop(file);
     let mut tries = 0;
     loop {
         match std::fs::rename(&tmp, path) {

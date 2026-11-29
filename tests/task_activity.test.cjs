@@ -1,0 +1,62 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
+const eol = String.fromCharCode(10);
+const declarations = ["el", "progressParts", "taskActivityNode", "taskNode"].map((name) => {
+  const start = `function ${name}(`;
+  const body = app.split(start)[1];
+  assert.ok(body, `app.js defines ${name}`);
+  return start + body.split(eol + "}")[0] + eol + "}";
+});
+
+class Node {
+  constructor(tag, textContent) {
+    this.tag = tag;
+    this.textContent = textContent;
+    this.children = [];
+  }
+  append(...children) { this.children.push(...children); }
+  setAttribute() {}
+}
+const card = vm.runInNewContext(`${declarations.join(eol)}; taskNode`, {
+  Node,
+  document: {
+    createElement: (tag) => new Node(tag),
+    createTextNode: (text) => new Node(null, text),
+  },
+  stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot",
+  promptNode: () => null, statusNode: () => null,
+});
+
+const step = { id: 1, step: "build", plan: "plan", provider: "copilot", target: "worker",
+  started_ms: 1, status: "running", progress: { text: "attempt 1 of 3: the model is working" } };
+const activity = {
+  tool_calls: 50, files: Array(9).fill("file"), edits: 41, idle_secs: 20,
+  checks: [{ name: "fmt", status: "passed" }, { name: "clippy", status: "failed" },
+    { name: "claims", status: "running" }],
+  note: "Working with <markup> stays text",
+};
+const render = (summary, status = "running") => card({ ...step, status,
+  progress: { ...step.progress, activity: summary } }).children;
+const activityLine = (nodes) => nodes.find((node) => node.className?.startsWith("task-activity"));
+
+const nodes = render(activity);
+const line = activityLine(nodes);
+assert.equal(line.tag, "p");
+assert.equal(line.className, "task-activity");
+assert.equal(nodes[nodes.indexOf(line) - 1].className.trim(), "task-progress");
+assert.equal(line.textContent,
+  "9 files changed (41 edits) · checks: fmt ✓, clippy ✗, claims … · active 20 s ago · 'Working with <markup> stays text'");
+assert.equal(line.children.length, 0);
+
+assert.equal(activityLine(render({ ...activity, idle_secs: 599 })).className, "task-activity");
+assert.equal(activityLine(render({ ...activity, idle_secs: 600 })).className, "task-activity idle");
+const idle = activityLine(render({ tool_calls: 162, files: [], edits: 0, idle_secs: 720 }));
+assert.equal(idle.textContent, "162 tool calls · no activity for 12 min");
+assert.equal(idle.className, "task-activity idle");
+assert.equal(activityLine(render(undefined)), undefined);
+assert.equal(activityLine(render(activity, "done")), undefined);
+console.log("ok: live activity and idle warning appear only on running cards with activity");

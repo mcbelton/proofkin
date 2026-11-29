@@ -40,6 +40,7 @@ mod connect;
 mod factory;
 mod models;
 mod releases;
+mod retro;
 mod sharing;
 mod tools;
 mod workers;
@@ -824,6 +825,51 @@ fn keep_tasks(shared: &AppState) {
 /// A running UI server.
 pub struct UiServer {
     pub url: String,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl UiServer {
+    /// Waits for the UI to stop and remove its link after the agent shuts down.
+    pub async fn stopped(self) -> Result<()> {
+        self.task.await?
+    }
+}
+
+/// Reads the private link and checks that its token still opens this agent's UI.
+pub async fn running_link(profile: &Profile) -> Result<Option<String>> {
+    let path = profile.ui_link_path();
+    let saved = match tokio::fs::read_to_string(&path).await {
+        Ok(saved) => saved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let Some((port, token)) = saved
+        .trim()
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split_once("/#t="))
+    else {
+        return Ok(None);
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return Ok(None);
+    };
+    if port == 0 || !is_capability(token) {
+        return Ok(None);
+    }
+    // Keep the token on the same loopback address, even with proxies configured.
+    let host = format!("127.0.0.1:{port}");
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(2))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let live = client
+        .get(format!("http://{host}/api/state"))
+        .header(header::HOST, host.as_str())
+        .bearer_auth(token)
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::OK);
+    Ok(live.then(|| format!("http://{host}/#t={token}")))
 }
 
 /// Starts the UI on `bind` (use 127.0.0.1). Consumes the agent's event stream.
@@ -850,6 +896,8 @@ pub async fn start_with_work(
     if !bind.ip().is_loopback() {
         bail!("The web UI must listen on a loopback address.");
     }
+    // The profile name is inserted as plain text in the expired-link banner.
+    validate_name(&info.profile.name)?;
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
@@ -1114,6 +1162,7 @@ pub async fn start_with_work(
         .route("/api/playbooks/{name}", post(render_playbook))
         .route("/api/kb/import/workiq", post(import_workiq))
         .route("/api/kb/{topic}", get(kb_topic))
+        .route("/api/kb/plan-lessons/{id}", delete(retro::delete_lesson))
         .route("/api/plans/check", post(check_plan))
         .route(
             "/api/plans/draft",
@@ -1285,10 +1334,7 @@ pub async fn start_with_work(
             connect::require_integration_token,
         ));
     let app = Router::new()
-        .route(
-            "/",
-            get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }),
-        )
+        .route("/", get(ui_page))
         .route(
             "/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
@@ -1373,15 +1419,26 @@ pub async fn start_with_work(
         .context("binding the UI server")?;
     let port = listener.local_addr()?.port();
     shared.port.store(port, Ordering::Relaxed);
+    let url = format!("http://127.0.0.1:{port}/#t={token}");
+    let link_path = shared.info.profile.ui_link_path();
+    crate::store::write_atomic_private(&link_path, url.as_bytes())?;
     // Tells `proofkin connect` where other agents reach this agent.
     let _ = std::fs::write(shared.info.profile.ui_port_path(), port.to_string());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let agent = shared.agent.clone();
+    let task = tokio::spawn(async move {
+        let served = tokio::select! {
+            result = async { axum::serve(listener, app).await } => result.context("serving the web UI"),
+            _ = agent.wait_stopped() => Ok(()),
+        };
+        let removed = match std::fs::remove_file(&link_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("removing {}", link_path.display())),
+        };
+        served.and(removed)
     });
     shared.system("info", "Agent started");
-    Ok(UiServer {
-        url: format!("http://127.0.0.1:{port}/#t={token}"),
-    })
+    Ok(UiServer { url, task })
 }
 
 /// Tells the page when a digital worker's process starts or ends, and the feed when
@@ -1416,7 +1473,14 @@ fn watch_workers(shared: &AppState) {
     });
 }
 
-fn asset(content_type: &'static str, body: &'static str) -> Response {
+async fn ui_page(State(s): State<AppState>) -> Response {
+    asset(
+        "text/html; charset=utf-8",
+        INDEX_HTML.replace("{{profile}}", &s.info.profile.name),
+    )
+}
+
+fn asset(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type),
@@ -2814,6 +2878,7 @@ async fn run_plan_here(
                 None => plan.clone(),
             },
         ),
+        retro: crate::retro::Trace::new(&plan),
     };
     let agent = shared.agent.clone();
     let states = crate::plan::run_plan_with(&agent, &squads, &ready, &ctx, |step, state| {
@@ -2865,6 +2930,15 @@ async fn run_plan_here(
             ..Default::default()
         });
     }
+    crate::retro::finish(
+        shared.executor.as_deref().or(agent.local_executor()),
+        &shared.info.profile,
+        &ready,
+        &ctx.retro,
+        &mut run,
+        |line| shared.system("info", line),
+    )
+    .await;
     let saved_run = match run.save(&shared.info.profile.runs_dir()) {
         Ok(_) => {
             shared.system(
@@ -4515,7 +4589,7 @@ async fn kb_topic(
             Json(json!({ "error": format!("{e:#}") })),
         )
     })?;
-    Ok(Json(json!({ "topic": topic, "text": text })))
+    Ok(Json(retro::topic_json(&topic, &text)))
 }
 
 #[derive(Deserialize)]

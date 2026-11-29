@@ -76,6 +76,9 @@ pub struct RunRecord {
     /// reused as they ended, and the run starts when that one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumes: Option<String>,
+    /// New planning lessons saved for this run. Local only (not team evidence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lessons: Option<Vec<String>>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -222,12 +225,23 @@ impl RunRecord {
             tracked: None,
             workiq: BTreeMap::new(),
             resumes: None,
+            lessons: None,
             steps: plan
                 .steps
                 .iter()
-                .map(|s| StepRecord {
-                    step: s.clone(),
-                    state: states.get(&s.id).cloned().unwrap_or(StepState::Waiting),
+                .map(|s| {
+                    let mut state = states.get(&s.id).cloned().unwrap_or(StepState::Waiting);
+                    if let StepState::Running {
+                        progress: Some(progress),
+                        ..
+                    } = &mut state
+                    {
+                        progress.activity = None;
+                    }
+                    StepRecord {
+                        step: s.clone(),
+                        state,
+                    }
                 })
                 .collect(),
         }
@@ -417,6 +431,7 @@ impl RunRecord {
             claims,
             steps: vec![step.clone()],
             track: None,
+            retro_off: false,
             model: None,
             effort: None,
             kind: None,
@@ -626,6 +641,15 @@ impl RunRecord {
             md += &self.render_step(s);
         }
         md += &format!("\n## Plan\n\n```text\n{}\n```\n", self.plan_text.trim_end());
+        if let Some(lessons) = &self.lessons {
+            md += "\n## Lessons\n\n";
+            if lessons.is_empty() {
+                md += "No new lessons.\n";
+            }
+            for lesson in lessons {
+                md += &format!("- {lesson}\n");
+            }
+        }
         md
     }
 

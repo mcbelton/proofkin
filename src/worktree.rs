@@ -5,8 +5,10 @@
 //! branches, and another peer can apply the patch to check the work independently.
 //! Git hooks never run (an empty hooks folder is used).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
@@ -27,11 +29,33 @@ pub const NOTES_REF: &str = "proofkin";
 // Local bookkeeping for resuming a PR step. Not part of its signed proof or pushed notes.
 pub(crate) const PR_UPDATES_REF: &str = "proofkin-pr-updates";
 
-/// `git worktree add/remove` on one repository must not run concurrently.
-static GIT_LOCK: Mutex<()> = Mutex::const_new(());
+type GitLock = Mutex<()>;
+
+/// Worktree creation and notes share a lock only when they use the same Git directory.
+fn repo_lock(common: PathBuf) -> Arc<GitLock> {
+    static LOCKS: StdMutex<BTreeMap<PathBuf, Weak<GitLock>>> = StdMutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap();
+    if let Some(lock) = locks.get(&common).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(GitLock::new(()));
+    locks.insert(common, Arc::downgrade(&lock));
+    lock
+}
+
+/// The lock of `repo`'s Git directory, from `common` as `git rev-parse --git-common-dir`
+/// printed it in `repo`.
+fn lock_of(repo: &Path, common: &str) -> Result<Arc<GitLock>> {
+    let common = repo.join(common);
+    Ok(repo_lock(common.canonicalize().with_context(|| {
+        format!("resolving {}", common.display())
+    })?))
+}
 
 pub struct Worktree {
     repo: PathBuf,
+    git_lock: Arc<GitLock>,
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
@@ -260,26 +284,30 @@ pub fn markers_named(found: &[Markers]) -> String {
 impl Worktree {
     /// Adds a worktree of `repo`'s current commit on new branch `branch`, under `root`.
     pub async fn create(repo: &Path, root: &Path, branch: &str) -> Result<Self> {
-        let _lock = GIT_LOCK.lock().await;
         let hooks = root.join(".no-hooks");
         std::fs::create_dir_all(&hooks).with_context(|| format!("creating {}", hooks.display()))?;
-        let base = git(repo, &hooks, &["rev-parse", "HEAD"])
-            .await?
-            .trim()
-            .to_owned();
+        let revision = git(repo, &hooks, &["rev-parse", "--git-common-dir", "HEAD"]).await?;
+        let mut lines = revision.lines();
+        let (Some(common), Some(base), None) = (lines.next(), lines.next(), lines.next()) else {
+            bail!("git did not report its common directory and base commit");
+        };
+        let git_lock = lock_of(repo, common)?;
+        let guard = git_lock.lock().await;
         let path = root.join(branch.replace('/', "-"));
         let path_arg = path.to_string_lossy().into_owned();
         git(
             repo,
             &hooks,
-            &["worktree", "add", "-b", branch, &path_arg, &base],
+            &["worktree", "add", "-b", branch, &path_arg, base],
         )
         .await?;
+        drop(guard);
         Ok(Self {
             repo: repo.to_owned(),
+            git_lock,
             path,
             branch: branch.to_owned(),
-            base,
+            base: base.to_owned(),
             hooks,
             unfinished: None,
         })
@@ -292,9 +320,11 @@ impl Worktree {
         branch: &str,
         head: &str,
     ) -> Result<Self> {
-        let _lock = GIT_LOCK.lock().await;
         let hooks = root.join(".no-hooks");
         std::fs::create_dir_all(&hooks)?;
+        let common = git(repo, &hooks, &["rev-parse", "--git-common-dir"]).await?;
+        let git_lock = lock_of(repo, common.trim())?;
+        let guard = git_lock.lock().await;
         let path = root.join(format!("pr-{}", uuid::Uuid::new_v4().simple()));
         let path_arg = path.to_string_lossy();
         let branch_ref = format!("refs/heads/{branch}");
@@ -308,8 +338,10 @@ impl Worktree {
             &["worktree", "add", "--detach", &path_arg, head],
         )
         .await?;
+        drop(guard);
         Ok(Self {
             repo: repo.to_owned(),
+            git_lock,
             path,
             branch: branch.to_owned(),
             base: head.to_owned(),
@@ -556,6 +588,41 @@ impl Worktree {
         result
     }
 
+    /// Up to 30 changed paths since the task's base, including untracked files.
+    pub async fn diff_stat(&self) -> Result<String> {
+        let index = self.copy_index().await?;
+        // Mark new files intent-to-add, without putting their contents in Git's object store.
+        index.git(&["add", "-N", "-A"]).await?;
+        index
+            .git(&[
+                "diff",
+                "--stat=160",
+                "--stat-count=30",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                &self.base,
+                "--",
+            ])
+            .await
+    }
+
+    async fn copy_index(&self) -> Result<IndexCopy<'_>> {
+        let own = git(
+            &self.path,
+            &self.hooks,
+            &["rev-parse", "--git-path", "index"],
+        )
+        .await?;
+        let index = IndexCopy {
+            worktree: self,
+            path: std::path::absolute(self.path.with_extension("index-copy"))?,
+        };
+        std::fs::copy(self.path.join(own.trim()), &index.path)
+            .context("copying the worktree's index")?;
+        Ok(index)
+    }
+
     /// The conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in what the task changed since
     /// the worktree's commit, committed or not and new files too, as `git diff --check` finds
     /// them, by file; empty if there are none. New files of build and tool caches don't
@@ -563,25 +630,9 @@ impl Worktree {
     pub async fn conflict_markers(&self) -> Result<Vec<Markers>> {
         // Everything is staged in a copy of the worktree's index, so new files count too
         // and its own index stays as it is.
-        let own = git(
-            &self.path,
-            &self.hooks,
-            &["rev-parse", "--git-path", "index"],
-        )
-        .await?;
-        let index = std::path::absolute(self.path.with_extension("markers-index"))?;
-        std::fs::copy(self.path.join(own.trim()), &index)
-            .context("copying the worktree's index")?;
-        let result = async {
-            let args = ["add", "-A"];
-            let mut add = Command::from(git_command(&self.path, &self.hooks, &args));
-            add.env("GIT_INDEX_FILE", &index).kill_on_drop(true);
-            git_output(&args, add.output().await)?;
-            self.index_markers(Some(&index)).await
-        }
-        .await;
-        let _ = std::fs::remove_file(&index);
-        let mut found = result?;
+        let index = self.copy_index().await?;
+        index.git(&["add", "-A"]).await?;
+        let mut found = self.index_markers(Some(&index.path)).await?;
         // The base commit's files and folders, read only if a file is named like a cache: one
         // it doesn't have is left out of the commit.
         if found
@@ -714,7 +765,7 @@ impl Worktree {
     }
 
     pub(crate) async fn note_under(&self, reference: &str, commit: &str, text: &str) -> Result<()> {
-        let _lock = GIT_LOCK.lock().await;
+        let _lock = self.git_lock.lock().await;
         let file = self.path.with_extension("note");
         std::fs::write(&file, text)?;
         let file_arg = file.to_string_lossy().into_owned();
@@ -739,6 +790,31 @@ impl Worktree {
         .await;
         let _ = std::fs::remove_file(&file);
         result.map(drop)
+    }
+}
+
+/// A disposable copy of a worktree's index, so inspecting work never stages it for real.
+struct IndexCopy<'a> {
+    worktree: &'a Worktree,
+    path: PathBuf,
+}
+
+impl IndexCopy<'_> {
+    fn command(&self, args: &[&str]) -> Command {
+        let wt = self.worktree;
+        let mut cmd = Command::from(git_command(&wt.path, &wt.hooks, args));
+        cmd.env("GIT_INDEX_FILE", &self.path).kill_on_drop(true);
+        cmd
+    }
+
+    async fn git(&self, args: &[&str]) -> Result<String> {
+        git_output(args, self.command(args).output().await)
+    }
+}
+
+impl Drop for IndexCopy<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -857,6 +933,59 @@ impl Drop for Worktree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn linked_worktrees_share_a_git_lock_but_separate_repositories_do_not() {
+        let first = repo().await;
+        let second = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let main = Worktree::create(first.path(), trees.path(), "test/main")
+            .await
+            .unwrap();
+        let linked = Worktree::create(&main.path, trees.path(), "test/linked")
+            .await
+            .unwrap();
+
+        let _guard = main.git_lock.lock().await;
+        assert!(linked.git_lock.try_lock().is_err());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Worktree::create(second.path(), trees.path(), "test/second"),
+        )
+        .await
+        .expect("an unrelated repository doesn't wait for the first one's lock")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_worktree_stat_names_at_most_30_files_without_staging_them() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), trees.path(), "test/stat")
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("a.txt"), "changed").unwrap();
+        std::fs::write(wt.path.join("b.txt"), "staged").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "b.txt"]).await.unwrap();
+        for number in 0..31 {
+            std::fs::write(wt.path.join(format!("new{number:02}.txt")), "new").unwrap();
+        }
+
+        let stat = wt.diff_stat().await.unwrap();
+        assert_eq!(
+            stat.lines().filter(|line| line.contains('|')).count(),
+            30,
+            "{stat}"
+        );
+        for path in ["a.txt", "b.txt", "new00.txt"] {
+            assert!(stat.contains(path), "{stat}");
+        }
+        assert!(stat.contains("33 files changed"), "{stat}");
+        let staged = git(&wt.path, &wt.hooks, &["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert_eq!(staged.trim(), "b.txt");
+    }
 
     async fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

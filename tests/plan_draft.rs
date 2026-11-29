@@ -192,3 +192,46 @@ fn plan_draft_passes_the_model_and_effort_flags_to_the_bridge_and_refuses_bad_va
         assert!(refused.stderr.contains(message), "{}", refused.stderr);
     }
 }
+
+#[test]
+fn plans_retro_toggles_the_profile_and_kb_remove_can_delete_one_lesson() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "planner").unwrap();
+    profile.save().unwrap();
+    let command = |args: &[&str]| {
+        let output = Command::new(EXE)
+            .envs([("PROOFKIN_HOME", home.path())])
+            .args(args)
+            .args(["--profile", "planner"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for (setting, off) in [("off", true), ("on", false)] {
+        command(&["plans", "retro", setting]);
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(profile.dir.join("plan-retro.json")).unwrap())
+                .unwrap();
+        assert_eq!(settings["off"], off);
+    }
+    let kb = profile.knowledge();
+    let lines = concat!(
+        "- Split large work. (run `r1`, 2026-11-28 00:00:00 UTC) <!-- lesson:id -->\n",
+        "- Use quick checks. (run `r2`, 2026-11-28 01:00:00 UTC) <!-- lesson:id -->\n",
+    );
+    kb.write(proofkin::retro::TOPIC, lines, "").unwrap();
+    let id = proofkin::retro::lessons(lines).next().unwrap().id;
+    command(&["kb", "remove", proofkin::retro::TOPIC, "--lesson", &id]);
+    let text = kb.read(proofkin::retro::TOPIC).unwrap();
+    assert_eq!(
+        proofkin::retro::lessons(&text)
+            .map(|row| row.text)
+            .collect::<Vec<_>>(),
+        ["Use quick checks."]
+    );
+}

@@ -939,6 +939,23 @@ function usageText(u) {
   return parts.join(", ");
 }
 
+function taskActivityNode(activity) {
+  const count = (value, word) => `${value} ${word}${value === 1 ? "" : "s"}`;
+  const parts = [activity.edits
+    ? `${count(activity.files.length, "file")} changed (${count(activity.edits, "edit")})`
+    : count(activity.tool_calls, "tool call")];
+  if (activity.checks?.length) {
+    const marks = { passed: "✓", failed: "✗", running: "…" };
+    parts.push(`checks: ${activity.checks.map((check) => `${check.name} ${marks[check.status] ?? "?"}`).join(", ")}`);
+  }
+  const seconds = activity.idle_secs;
+  const age = seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`;
+  const idle = seconds >= 600;
+  parts.push(idle ? `no activity for ${age}` : `active ${age} ago`);
+  if (activity.note) parts.push(`'${activity.note}'`);
+  return el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
+}
+
 function taskNode(t) {
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
@@ -979,6 +996,7 @@ function taskNode(t) {
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if (t.status === "running" && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
+    if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
   }
   // A team step: its lead's team, live, then as the team run ended.
   const team = t.status === "running" ? t.progress?.steps : t.team?.steps;
@@ -3199,11 +3217,51 @@ async function openSkill(name) {
   }
 }
 
+function showPlanLessons(report, lessons) {
+  const empty = el("p", { class: "muted small", text: "No planning lessons kept." });
+  empty.hidden = lessons.length > 0;
+  const error = el("p", { class: "form-error", role: "alert" });
+  const list = el("ul", {}, lessons.map((lesson) => {
+    const date = Date.parse(lesson.date.replace(" ", "T") + "Z");
+    const source = `Run ${lesson.run}${Number.isFinite(date) ? ` · ${stamp(date)}` : ""}`;
+    const remove = el("button", { type: "button", class: "btn small", text: "Delete lesson" });
+    const row = el("li", {}, el("p", { text: lesson.text }),
+      el("p", { class: "muted small", text: source }), remove);
+    remove.onclick = async () => {
+      if (!(await confirmDialog({
+        title: "Delete this lesson?", body: "The drafter will no longer read it. The original run report stays as it was.",
+        confirm: "Delete lesson", danger: true,
+      }))) return;
+      error.textContent = "";
+      remove.disabled = true;
+      remove.textContent = "Deleting…";
+      try {
+        await api(`/api/kb/plan-lessons/${encodeURIComponent(lesson.id)}`, { method: "DELETE" });
+        if (report.contains(row)) {
+          row.remove();
+          empty.hidden = list.childElementCount > 0;
+          $("#run-close").focus();
+        }
+      } catch (err) {
+        error.textContent = err.message;
+        if (report.contains(remove)) {
+          remove.disabled = false;
+          remove.textContent = "Delete lesson";
+          remove.focus();
+        }
+      }
+    };
+    return row;
+  }));
+  report.replaceChildren(empty, list, error);
+}
+
 async function openTopic(topic) {
   try {
     const res = await api(`/api/kb/${encodeURIComponent(topic)}`);
     runDialogFor(`Knowledge: ${topic}`);
-    $("#run-report").replaceChildren(renderMarkdown(res.text.replace(/^<!--.*-->\n/, "")));
+    if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
+    else $("#run-report").replaceChildren(renderMarkdown(res.text.replace(/^<!--.*-->\n/, "")));
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
