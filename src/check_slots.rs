@@ -449,8 +449,18 @@ mod tests {
         assert!(becomes_free(&path).await);
 
         let mut cancelled = Box::pin(check(Duration::from_secs(30)));
-        assert!(futures_util::poll!(&mut cancelled).is_pending());
-        assert!(try_lock(&path).unwrap().is_none());
+        // Its first poll can find the queue's lock held for a moment (see becomes_free), so
+        // taking the slot can take a few polls.
+        let mut held = false;
+        for _ in 0..200 {
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+            if try_lock(&path).unwrap().is_none() {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(held, "the running check holds its slot");
         drop(cancelled);
         assert!(becomes_free(&path).await);
     }
