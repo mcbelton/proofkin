@@ -72,6 +72,10 @@ pub struct RunRecord {
     /// stays on this machine: it is left out of a team run that goes in signed evidence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workiq: BTreeMap<String, crate::plan::WorkRecord>,
+    /// The run this one resumes (see [`crate::resume`]): its finished steps are that run's,
+    /// reused as they ended, and the run starts when that one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes: Option<String>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -96,6 +100,11 @@ pub struct RunSummary {
     pub claims: usize,
     pub steps: usize,
     pub steps_done: usize,
+    /// The run it resumes, and the runs that resume it (see [`crate::resume`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resumed_by: Vec<String>,
 }
 
 pub fn unix_now() -> u64 {
@@ -212,6 +221,7 @@ impl RunRecord {
             peer_ids: BTreeMap::new(),
             tracked: None,
             workiq: BTreeMap::new(),
+            resumes: None,
             steps: plan
                 .steps
                 .iter()
@@ -277,6 +287,8 @@ impl RunRecord {
                 .iter()
                 .filter(|s| matches!(s.state, StepState::Done { .. }))
                 .count(),
+            resumes: self.resumes.clone(),
+            resumed_by: Vec::new(),
         }
     }
 
@@ -582,6 +594,11 @@ impl RunRecord {
             utc(self.started_unix),
             utc(self.finished_unix)
         );
+        if let Some(earlier) = &self.resumes {
+            md += &format!(
+                "It resumes evidence run {earlier}: the steps that finished there are reused as they ended.\n\n"
+            );
+        }
         md += "## Claims\n\n";
         let results = self.claim_results();
         if results.is_empty() {
@@ -748,6 +765,9 @@ impl RunRecord {
                     }
                     None => md += &format!("- No changes committed (branch `{}`)\n", git.branch),
                 }
+                if let Some(merged) = &git.merged {
+                    md += &format!("- {}\n", merged.sentence());
+                }
             }
             for c in e.checks.iter().filter(|c| !c.passed) {
                 md += &format!(
@@ -815,6 +835,17 @@ impl RunRecord {
             }
         }
         runs.sort_by(|a, b| b.id.cmp(&a.id));
+        let resumed: Vec<(String, String)> = runs
+            .iter()
+            .filter_map(|r| Some((r.resumes.clone()?, r.id.clone())))
+            .collect();
+        for run in &mut runs {
+            run.resumed_by = resumed
+                .iter()
+                .filter(|(earlier, _)| earlier == &run.id)
+                .map(|(_, by)| by.clone())
+                .collect();
+        }
         Ok(runs)
     }
 
@@ -848,7 +879,7 @@ impl RunRecord {
 }
 
 /// Where a saved run keeps the Work IQ context step `step` was sent.
-fn context_path(dir: &Path, step: &str) -> PathBuf {
+pub(crate) fn context_path(dir: &Path, step: &str) -> PathBuf {
     dir.join(format!("{step}.workiq.md"))
 }
 

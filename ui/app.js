@@ -127,20 +127,48 @@ if (hashToken) {
   history.replaceState(null, "", location.pathname);
 }
 const token = sessionStorage.getItem("p2pagents-token") || "";
+/** Takes the token of the agent's new link: the page loads again with it, without the link
+ * in its address. */
+function useToken(t) {
+  sessionStorage.setItem("p2pagents-token", t);
+  location.replace(location.pathname);
+}
 // Opening a new link (#t=…) in an existing tab only changes the hash: adopt it.
 window.addEventListener("hashchange", () => {
   const t = new URLSearchParams(location.hash.slice(1)).get("t");
-  if (t) {
-    sessionStorage.setItem("p2pagents-token", t);
-    location.replace(location.pathname);
-  }
+  if (t) useToken(t);
 });
 
+const SESSION_ENDED = "Session ended: open the new link printed by Proofkin";
 let authLost = false;
+// The page's timers: the health panel's refresh, and the running tasks' elapsed times.
+let opsRefresh = null;
+let elapsedTicker = null;
+/** The agent restarted (each start makes a new link), so it refuses this page's token. The
+ * banner at the top says so and takes the new link; the rest of the page keeps what it last
+ * showed, dimmed and inert under it, and sends no more requests. */
 function showAuthError() {
   if (authLost) return;
   authLost = true;
   events?.close();
+  clearInterval(opsRefresh);
+  clearInterval(elapsedTicker);
+  clearTimeout(ghFlowTimer);
+  endPrivateChat();
+  const pill = $("#net-status");
+  pill.dataset.state = "offline";
+  pill.querySelector(".label").textContent = "Session ended";
+  for (const c of document.querySelectorAll("#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn")) c.disabled = true;
+  // Inert before the dialogs close, so their openers don't take the focus back.
+  for (const part of document.querySelectorAll("body > :not(#session-banner):not(dialog):not(#toasts)")) part.inert = true;
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  document.body.classList.add("session-ended");
+  $("#session-banner").hidden = false;
+}
+
+/** Private chat is for the owner token alone: once the session has ended, the page forgets
+ * it (history, drafts, picks and lookups) and shows the public feed as it last was. */
+function endPrivateChat() {
   chat.source?.close();
   chat.history.clear();
   chat.drafts.clear();
@@ -155,23 +183,36 @@ function showAuthError() {
   $("#private-feed").hidden = true;
   $("#feed").hidden = false;
   $("#chat-input").value = "";
-  const pill = $("#net-status");
-  pill.dataset.state = "offline";
-  pill.querySelector(".label").textContent = "Session ended";
-  $("#feed").replaceChildren(el("div", { class: "feed-empty" },
-    el("h2", { text: "This page's session has ended" }),
-    el("p", { text: "The agent was restarted, so its access link changed. Open the new link Proofkin printed (it ends with #t=…)." })));
-  for (const c of document.querySelectorAll("#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn")) c.disabled = true;
+}
+
+/** The banner's New link: its token opens the page again, as opening the link in this tab
+ * does; a link for another agent, or text without a token, is refused under the field. */
+function openNewLink(e) {
+  e.preventDefault();
+  const input = $("#session-link");
+  const link = linkToken(input.value, location.href);
+  $("#session-error").textContent = link.error ?? "";
+  if (link.error) {
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  const open = $("#session-open");
+  open.disabled = true;
+  open.textContent = "Opening…";
+  useToken(link.token);
 }
 
 async function api(path, options = {}) {
+  // Once the session has ended nothing more goes out: the agent refuses the token.
+  if (authLost) throw new Error(SESSION_ENDED);
   const res = await fetch(path, {
     ...options,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
   });
   if (res.status === 401) {
     showAuthError();
-    throw new Error("Session ended: open the new link printed by Proofkin");
+    throw new Error(SESSION_ENDED);
   }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -183,7 +224,7 @@ async function api(path, options = {}) {
 }
 
 // ---------- state ----------
-const state = { me: null, peers: [], trusted: [], feed: [], tasks: [], mode: "chat", playbook: null };
+const state = { me: null, peers: [], trusted: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
 
 function hue(text) {
   let h = 0;
@@ -744,6 +785,7 @@ function rememberPrivate(items, live = false) {
 }
 
 function connectPrivateChat() {
+  if (authLost) return;
   const source = new EventSource(`${PRIVATE_CHAT}/events?token=${encodeURIComponent(token)}`);
   chat.source = source;
   const catchUp = () => api(PRIVATE_CHAT).then(rememberPrivate).catch((err) => toast(err.message, "error"));
@@ -1051,11 +1093,14 @@ function planNode(planId, steps) {
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
   const runId = steps.find((s) => s.run)?.run;
   const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
+  // A run that stopped is resumed from here; the runs it resumes and that resume it link.
+  const resume = resumeOffer(steps, state.tasks, state.runs);
   const head = el("div", { class: "plan-head" },
     el("span", { class: "task-title", text: lead ? `Team run for ${lead}'s team step` : `Plan · started ${stamp(steps[0].started_ms)}` }),
     el("span", { class: "head-actions" },
       planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
+      resume.offer ? resumeButton(runId) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
@@ -1066,7 +1111,7 @@ function planNode(planId, steps) {
   details.addEventListener("toggle", () => openPlans.set(planId, details.open));
   return el("li", { class: `plan-group${ended ? " ended" : ""}`, "data-plan": planId },
     head, el("p", { class: "task-meta", text: lead ? `${words}. Your team runs it; ${lead} sees each step as it goes.` : words }),
-    bar, graph, details);
+    resumeCardLine(resume), bar, graph, details);
 }
 
 function renderTasks() {
@@ -1502,6 +1547,11 @@ function renderApprovals() {
 async function loadRuns() {
   const res = await api("/api/runs");
   const list = $("#runs-list");
+  // A plan's card says which run resumes its run, also when the terminal resumed it.
+  const resumed = (runs) => JSON.stringify(runs.map((r) => r.resumed_by ?? []));
+  const changed = resumed(res.runs) !== resumed(state.runs);
+  state.runs = res.runs;
+  if (changed) renderTasks();
   $("#runs-count").textContent = res.runs.length;
   list.replaceChildren();
   if (!res.runs.length) {
@@ -1510,11 +1560,12 @@ async function loadRuns() {
   }
   for (const r of res.runs.slice(0, 20)) {
     const verdict = r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
+    const links = [r.resumes ? ` · resumes ${r.resumes}` : "", r.resumed_by?.length ? ` · resumed by ${r.resumed_by.join(", ")}` : ""].join("");
     list.append(el("li", { class: "run-item" },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
         el("span", { class: "task-title", text: r.title || r.id }),
         el("span", { class: `status ${r.passed ? "done" : r.claims ? "failed" : "skipped"}`, text: verdict })),
-      el("div", { class: "task-meta", text: `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done` })));
+      el("div", { class: "task-meta", text: `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done${links}` })));
   }
 }
 
@@ -1837,13 +1888,15 @@ async function openRun(id) {
     ] : []));
     $("#run-signatures").replaceChildren(...run.signatures.map((s) => el("li", { class: s.ok ? "ok" : "bad" },
       el("strong", { text: `${s.ok ? "✓" : "✗"} ${s.step}: ` }), s.text)));
+    renderRunResume(id, run);
     $("#run-prototypes").replaceChildren(...(run.previews ?? []).map((p) =>
       el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ run: id, step: p.step }, e.currentTarget) },
         `${previewText(p.label)} of step ${p.step}`)));
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
-    $("#run-dialog").showModal();
+    // Already open when another run is opened from it (the run it resumes, or resumes it).
+    if (!$("#run-dialog").open) $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
     toast(err.message, "error");
@@ -1855,10 +1908,11 @@ async function openRun(id) {
 async function downloadRun(id, button) {
   button.disabled = true;
   try {
+    if (authLost) throw new Error(SESSION_ENDED);
     const res = await fetch(`/api/runs/${encodeURIComponent(id)}/file`, { headers: { Authorization: `Bearer ${token}` } });
     if (res.status === 401) {
       showAuthError();
-      throw new Error("Session ended: open the new link printed by Proofkin");
+      throw new Error(SESSION_ENDED);
     }
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `${res.status} ${res.statusText}`);
     const url = URL.createObjectURL(await res.blob());
@@ -3124,6 +3178,8 @@ async function loadSkills() {
 function runDialogFor(title) {
   $("#run-h").textContent = title;
   $("#run-verdict").textContent = "";
+  $("#run-resume").hidden = true;
+  $("#run-resume").replaceChildren();
   $("#run-signatures").replaceChildren();
   $("#run-prototypes").replaceChildren();
   $("#run-workiq").hidden = true;
@@ -3390,6 +3446,7 @@ function setGhFlowStatus(flow) {
 
 function pollGhFlow() {
   clearTimeout(ghFlowTimer);
+  if (authLost) return;
   ghFlowTimer = setTimeout(async () => {
     let flow;
     try {
@@ -4659,6 +4716,7 @@ async function loadState() {
 
 let events = null;
 function connectEvents() {
+  if (authLost) return;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
   source.onopen = () => loadState().catch((err) => toast(err.message, "error"));
@@ -4723,6 +4781,8 @@ function connectEvents() {
 // ---------- wiring ----------
 function init() {
   applyTheme();
+  $("#session-form").addEventListener("submit", openNewLink);
+  $("#session-link").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   radioGroup($(".theme-switch"), (btn) => {
     localStorage.setItem(THEME_KEY, btn.dataset.themeChoice);
     applyTheme();
@@ -4848,7 +4908,7 @@ function init() {
   $("#pr-form").addEventListener("submit", submitPr);
   $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
   // Monitors run in the background: refresh the health panel now and then.
-  setInterval(() => { if (!document.hidden) loadOps().catch(() => {}); }, 20000);
+  opsRefresh = setInterval(() => { if (!document.hidden) loadOps().catch(() => {}); }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
   $("#pull-form").addEventListener("submit", submitPull);
@@ -4924,10 +4984,11 @@ function init() {
     "#github-dialog", "#repo-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
-    "#branch-dialog", "#pull-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
+    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog"]) guardDialog($(id));
   initModelsDialog();
   initBranchReview();
+  initResumeDialog();
   $("#provider").addEventListener("change", renderTaskOptions);
   $("#target").addEventListener("change", () => { renderShareOptions(); renderModelOptions(); updateComposer(); });
   $("#share").addEventListener("change", () => { renderMcpOptions(); renderCheckOptions(); });
@@ -4946,7 +5007,7 @@ function init() {
   $("#add-delegate").addEventListener("change", syncDelegateFields);
   $("#add-access").addEventListener("change", syncDelegateFields);
   $("#add-m365").addEventListener("change", syncM365Fields);
-  setInterval(() => {
+  elapsedTicker = setInterval(() => {
     for (const span of document.querySelectorAll(".elapsed[data-start]")) {
       span.textContent = `running ${duration(Date.now() - Number(span.dataset.start))}`;
     }

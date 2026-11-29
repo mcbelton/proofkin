@@ -147,6 +147,8 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .card { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .count { min-width: 22px; text-align: center; padding: 0 7px; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-size: 12px; font-weight: 600; }
+/* A count shows once its list has loaded: never a 0 that isn't data. */
+.count:empty { display: none; }
 .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .list li { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: var(--radius-sm); }
 .list li:hover { background: var(--surface-2); }
@@ -762,12 +764,42 @@ dialog form > .dialog-footer {
   position: sticky; bottom: 0; z-index: 1; display: flex; flex-direction: column; gap: 12px;
   margin: -10px -20px -20px; padding: 10px 20px 20px; background: var(--surface);
 }
+/* Resume…: what it reuses and what runs, side by side when they fit, each step with why it runs;
+   then each failed step's choice, its place under Run it again. */
+.resume-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px 16px; }
+.resume-lists[hidden] { display: none; }
+.resume-part h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.resume-part p { margin: 0; }
+.resume-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; overflow-wrap: anywhere; }
+.resume-failed { display: flex; flex-direction: column; gap: 12px; }
+.resume-failed[hidden] { display: none; }
+.resume-step { display: flex; flex-direction: column; gap: 6px; }
+.resume-step .check { font-weight: 400; }
+.resume-step p { margin: 0; }
+.run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
+.run-resume[hidden] { display: none; }
 
 /* Toasts */
 .toasts { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 20; }
 .toast { background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; box-shadow: var(--shadow-lg); font-size: 13px; animation: toast-in .18s ease-out; }
 .toast.error { background: var(--danger); color: #fff; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
+
+/* A page whose link stopped working (the agent restarted): the banner stays at the top while
+   the page scrolls, over the rest of the page, dimmed and inert under it. */
+.session-banner {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 30; max-height: 100vh; overflow: auto;
+  background: var(--warn-soft); color: var(--text); border-bottom: 2px solid var(--warn); box-shadow: var(--shadow-lg);
+}
+.session-banner-body { max-width: 760px; margin: 0 auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 8px; }
+.session-banner h2 { font-size: 16px; }
+.session-banner p { margin: 0; }
+.session-form { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.session-form label { font-weight: 600; }
+.session-row { display: flex; gap: 8px; }
+.session-row input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+.session-row [aria-invalid="true"] { border-color: var(--danger); }
+.session-ended > [inert] { opacity: .4; }
 
 /* Responsive: from 1180 px down the panels move below and the page scrolls, so no
    region is squeezed. The conversation keeps the window's height and stays in view

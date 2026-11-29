@@ -1520,45 +1520,54 @@ impl Agent {
     }
 
     /// Peers that can answer a chat question without exposing a workspace to its model.
+    /// Like chat, this follows the saved allowlist without a restart.
     pub(crate) fn chat_context_peers(&self) -> HashSet<EndpointId> {
-        let trust = self.inner.trust.lock().unwrap();
-        self.inner
-            .peers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, peer)| trust.get(id).is_some() && live_context(peer))
-            .map(|(id, _)| *id)
-            .collect()
+        self.inner.with_chat_allowlist(|allowed| {
+            self.inner
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, peer)| allowed(id) && live_context(peer))
+                .map(|(id, _)| *id)
+                .collect()
+        })
     }
 
     /// Candidate sources only; previewing does not open a stream to any peer.
     pub(crate) fn chat_context_sources(&self, responder: Option<EndpointId>) -> Vec<EndpointId> {
-        self.chat_context_routes(responder)
+        self.chat_context_routes(responder, None)
             .map_or_else(Vec::new, |routes| {
                 routes.sources.into_iter().map(|(id, _, _)| id).collect()
             })
     }
 
-    fn chat_context_routes(&self, responder: Option<EndpointId>) -> Option<ContextRoutes> {
-        let trust = self.inner.trust.lock().unwrap();
-        let peers = self.inner.peers.lock().unwrap();
-        let expected = if let Some(id) = responder {
-            let peer = peers
-                .get(&id)
-                .filter(|p| trust.get(&id).is_some() && live_context(p))?;
-            Some((id, peer.conn_id))
-        } else {
-            None
-        };
-        let mut sources = peers
-            .iter()
-            .filter(|(id, peer)| trust.get(id).is_some() && live_context(peer))
-            .filter_map(|(id, peer)| Some((*id, peer.conn_id, peer.context_conn.clone()?)))
-            .collect::<Vec<_>>();
-        sources.sort_unstable_by_key(|(id, _, _)| *id);
-        sources.truncate(context::MAX_SOURCES);
-        Some(ContextRoutes { expected, sources })
+    /// The responder's route and the sources to ask, among the peers `previewed` (all
+    /// when `None`): picked before the limit, so a peer that connected after the preview
+    /// can't take the place of one it showed.
+    fn chat_context_routes(
+        &self,
+        responder: Option<EndpointId>,
+        previewed: Option<&[EndpointId]>,
+    ) -> Option<ContextRoutes> {
+        self.inner.with_chat_allowlist(|allowed| {
+            let peers = self.inner.peers.lock().unwrap();
+            let expected = if let Some(id) = responder {
+                let peer = peers.get(&id).filter(|p| allowed(&id) && live_context(p))?;
+                Some((id, peer.conn_id))
+            } else {
+                None
+            };
+            let mut sources = peers
+                .iter()
+                .filter(|(id, peer)| allowed(id) && live_context(peer))
+                .filter(|(id, _)| previewed.is_none_or(|shown| shown.contains(id)))
+                .filter_map(|(id, peer)| Some((*id, peer.conn_id, peer.context_conn.clone()?)))
+                .collect::<Vec<_>>();
+            sources.sort_unstable_by_key(|(id, _, _)| *id);
+            sources.truncate(context::MAX_SOURCES);
+            Some(ContextRoutes { expected, sources })
+        })
     }
 
     /// One-shot context only: never sent to the responder, an executor, or a task's store.
@@ -1571,15 +1580,13 @@ impl Agent {
         let Some(query) = context::Query::new(question) else {
             return Vec::new();
         };
-        let Some(ContextRoutes { expected, sources }) = self.chat_context_routes(responder) else {
+        let Some(ContextRoutes { expected, sources }) =
+            self.chat_context_routes(responder, previewed)
+        else {
             return Vec::new();
         };
         let mut lookups = tokio::task::JoinSet::new();
         for (id, conn_id, conn) in sources {
-            // A newly connected peer may not have been shown in the page's preview.
-            if previewed.is_some_and(|peers| !peers.contains(&id)) {
-                continue;
-            }
             let inner = self.inner.clone();
             let query = query.clone();
             lookups.spawn(async move {
@@ -1677,6 +1684,11 @@ impl Agent {
         let task_id = self.inner.new_task_id();
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
+        // A question follows the saved allowlist too, as chat does; the live one stays
+        // locked through the send.
+        if task.question_only && !self.inner.with_chat_allowlist(|allowed| allowed(&peer)) {
+            bail!("That responder is unavailable. Context is unavailable.");
+        }
         let trust = task.question_only.then(|| self.inner.trust.lock().unwrap());
         if trust
             .as_ref()
@@ -2241,15 +2253,16 @@ impl Inner {
         source: (EndpointId, u64),
         responder: Option<(EndpointId, u64)>,
     ) -> bool {
-        let trust = self.trust.lock().unwrap();
-        let peers = self.peers.lock().unwrap();
-        let live = |(id, seq)| {
-            trust.get(&id).is_some()
-                && peers
-                    .get(&id)
-                    .is_some_and(|peer| peer.conn_id == seq && live_context(peer))
-        };
-        live(source) && responder.is_none_or(live)
+        self.with_chat_allowlist(|allowed| {
+            let peers = self.peers.lock().unwrap();
+            let live = |(id, seq): (EndpointId, u64)| {
+                allowed(&id)
+                    && peers
+                        .get(&id)
+                        .is_some_and(|peer| peer.conn_id == seq && live_context(peer))
+            };
+            live(source) && responder.is_none_or(live)
+        })
     }
 
     /// Holds the live grants and connection stable through `use_roots`, which may
@@ -4199,9 +4212,12 @@ impl Inner {
         } else {
             None
         };
-        if let (Some(patch), Some(wt)) = (&task.patch, &worktree) {
-            wt.apply(patch).await?;
-        }
+        // Earlier work that no longer applies as it is (the repository moved on since it was
+        // made) is merged onto the worktree's commit, its conflicts left for the model.
+        let applied = match (&task.patch, &worktree) {
+            (Some(patch), Some(wt)) => wt.apply(patch).await?,
+            _ => crate::worktree::Applied::default(),
+        };
         // (name, owner command); built-in checks have no command.
         let checks: Vec<(&String, Option<&String>)> = task
             .checks
@@ -4253,6 +4269,16 @@ impl Inner {
         }
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
+        // Conflicts merging the earlier work left come first: the model resolves them, then
+        // does the task.
+        let task_prompt = if applied.conflicts.is_empty() {
+            task.prompt.clone()
+        } else {
+            crate::evidence::merge_prompt(
+                &task.prompt,
+                &crate::worktree::conflicts_named(&applied.conflicts),
+            )
+        };
         // What its memory knows goes in front of the task, for a requester who may have
         // it; every attempt gets it.
         let (recall, pinned) = if task.question_only {
@@ -4263,7 +4289,7 @@ impl Inner {
                 self.deployed.as_ref().and_then(|d| d.current().ok()),
             )
         };
-        let asked = recall.prompt(&task.prompt);
+        let asked = recall.prompt(&task_prompt);
         let asked = match &pinned {
             Some(pinned) => pinned.prompt(&asked),
             None => asked,
@@ -4346,21 +4372,15 @@ impl Inner {
                     let mut why = format!("{e:#}");
                     // What the model changed stays on the task's branch, to look at or go on from.
                     if let Some(wt) = &worktree {
-                        let (subject, own) = commit_subject(task);
-                        let message = format!(
-                            "{subject} (unfinished)\n\n{}Task {task_id} from {from}: the model's run stopped before it finished. Kept by {} with Proofkin.",
-                            own.map(|o| format!("{o}\n\n")).unwrap_or_default(),
-                            self.name
-                        );
-                        if let Ok((record, _)) = wt.commit(&message).await
-                            && let Some(commit) = record.commit
-                        {
-                            why += &format!(
-                                " (what it changed is on branch {}, commit {})",
-                                wt.branch,
-                                commit.chars().take(12).collect::<String>()
-                            );
-                        }
+                        why += &keep_unfinished_work(
+                            wt,
+                            task,
+                            task_id,
+                            from,
+                            &self.name,
+                            "the model's run stopped before it finished",
+                        )
+                        .await;
                     }
                     // The Microsoft 365 changes it made are named, however the run ended.
                     let made = changes_made(&workiq_sessions);
@@ -4374,6 +4394,43 @@ impl Inner {
             effort = ran.effort.or(effort);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
             reports.push(ran.output);
+            // Nothing is committed with conflict markers: an attempt that leaves any fails, and
+            // the next one is told where they are.
+            if let Some(wt) = &worktree {
+                let found = wt
+                    .conflict_markers()
+                    .await
+                    .context("looking for conflict markers")?;
+                if !found.is_empty() {
+                    let named = crate::worktree::markers_named(&found);
+                    failed_before = vec!["conflict markers".to_owned()];
+                    stopped_before = false;
+                    if used < attempts {
+                        reports.push(format!(
+                            "Attempt {} of {attempts}, after conflict markers were left in \
+                             {named}",
+                            used + 1
+                        ));
+                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named);
+                        continue;
+                    }
+                    let mut why = format!("conflict markers are left in {named}");
+                    why += &keep_unfinished_work(
+                        wt,
+                        task,
+                        task_id,
+                        from,
+                        &self.name,
+                        "conflict markers were left in it",
+                    )
+                    .await;
+                    let made = changes_made(&workiq_sessions);
+                    if !made.is_empty() {
+                        why += &format!("\n\n{made}");
+                    }
+                    bail!("{why}");
+                }
+            }
             results.clear();
             for (i, (name, command)) in checks.iter().enumerate() {
                 let mut text = match attempts {
@@ -4537,7 +4594,11 @@ impl Inner {
                     message += &format!("\nRefs: {r}");
                 }
             }
-            let (commit, text) = wt.commit(&message).await?;
+            let (mut commit, text) = wt.commit(&message).await?;
+            // It says when the earlier work it started from was merged onto the repository.
+            commit.merged = applied.merged.then_some(crate::evidence::Merged {
+                conflicts: applied.conflicts,
+            });
             evidence.git = Some(commit);
             patch = text;
         }
@@ -4593,6 +4654,35 @@ impl Inner {
 fn changes_made(sessions: &[crate::workiq::gateway::SessionGuard]) -> String {
     let made: Vec<String> = sessions.iter().flat_map(|s| s.changes()).collect();
     crate::workiq::changes::made_section(&made)
+}
+
+/// Commits what is left of `task`'s work in `wt` when the task fails before it is done (`why`),
+/// so it can be looked at or gone on from: where it is, for the task's result (empty if
+/// nothing was left). `name` is the agent's.
+async fn keep_unfinished_work(
+    wt: &Worktree,
+    task: &LlmTask,
+    task_id: u64,
+    from: &str,
+    name: &str,
+    why: &str,
+) -> String {
+    let (subject, own) = commit_subject(task);
+    let message = format!(
+        "{subject} (unfinished)\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
+         Proofkin.",
+        own.map(|o| format!("{o}\n\n")).unwrap_or_default()
+    );
+    if let Ok((record, _)) = wt.commit(&message).await
+        && let Some(commit) = record.commit
+    {
+        return format!(
+            " (what it changed is on branch {}, commit {})",
+            wt.branch,
+            commit.chars().take(12).collect::<String>()
+        );
+    }
+    String::new()
 }
 
 /// The subject of the commit of `task`'s work, and the line under it, if any: the title of
@@ -5413,6 +5503,93 @@ mod tests {
             .await
             .unwrap();
         }
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_removed_from_the_saved_allowlist_gets_no_questions_or_lookups() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(home.path(), "alice").unwrap();
+        let bob_profile = crate::profile::Profile::open_in(home.path(), "bob").unwrap();
+        let mut alice = local_peer("alice");
+        let mut bob = local_peer("bob");
+        let alice_id = alice.secret_key.public();
+        let bob_id = bob.secret_key.public();
+        (_, alice.trust) = profile
+            .update_trust(|trust| {
+                trust.allow(grant("bob", bob_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        alice.chat_context_profile = Some(profile.clone());
+        // Bob shares a note Alice's lookup finds while he is on her allowlist.
+        (_, bob.trust) = bob_profile
+            .update_trust(|trust| {
+                trust.allow(grant("alice", alice_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        let notes = bob_profile.data_folder().join("chat-context");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("flight.txt"), "Osprey release notes").unwrap();
+        (_, bob.shares) = bob_profile.update_shares(|_| Ok(())).unwrap();
+        bob.chat_context_profile = Some(bob_profile);
+        let (alice, _alice_events) = Agent::bind(alice).await.unwrap();
+        let (bob, _bob_events) = Agent::bind(bob).await.unwrap();
+        bob.connect(alice.addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !alice.chat_context_peers().contains(&bob_id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(alice.chat_context_sources(Some(bob_id)), [bob_id]);
+        assert_eq!(
+            alice.lookup_chat_context("Osprey", None, None).await.len(),
+            1,
+            "bob's note is found while he is allowlisted"
+        );
+
+        profile
+            .update_trust(|trust| {
+                assert!(trust.remove("bob"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            alice.trusted().get(&bob_id).is_some(),
+            "live allowlist is unchanged"
+        );
+        assert!(
+            !alice.chat_context_peers().contains(&bob_id),
+            "not offered to answer questions"
+        );
+        assert!(
+            alice.chat_context_sources(None).is_empty(),
+            "not previewed as a context source"
+        );
+        assert!(
+            alice.chat_context_routes(Some(bob_id), None).is_none(),
+            "no route to it as a responder"
+        );
+        assert!(
+            alice
+                .lookup_chat_context("Osprey", None, None)
+                .await
+                .is_empty(),
+            "no lookup goes to it"
+        );
+        let mut question = LlmTask::new(Provider::Copilot, "What changed in Osprey?");
+        question.question_only = true;
+        let Err(error) = alice.send_task(bob_id, question, None) else {
+            panic!("a question went to a peer removed from the saved allowlist");
+        };
+        assert_eq!(
+            error.to_string(),
+            "That responder is unavailable. Context is unavailable."
+        );
         alice.shutdown().await;
         bob.shutdown().await;
     }

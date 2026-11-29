@@ -16,9 +16,11 @@ use github_copilot_sdk::subscription::RecvErrorKind;
 use github_copilot_sdk::types::{
     McpHttpServerConfig, McpServerConfig, McpStdioServerConfig, MessageOptions,
     PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionId,
+    SystemMessageConfig,
 };
 use github_copilot_sdk::{Client, ClientOptions};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use super::policy::{Workspace, home_secret_paths};
 use super::{Access, LlmTask, Ran, Usage};
@@ -27,8 +29,9 @@ use crate::profile::{
     CopilotCredentials, DEFAULT_GITHUB_HOST, INHERITED_CREDENTIAL_VARS, github_login,
 };
 
-/// The longest one Copilot model run may take, in awake time (a task with attempts left
-/// goes on in another attempt; a step's `timeout=` stops it sooner).
+/// The longest one Copilot model run may take, in awake time, not counting the time its
+/// model waits for its own checks ([`CheckCalls`]). A task with attempts left goes on in
+/// another attempt; a step's `timeout=` stops it sooner.
 const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// The SDK's own limit on a run, which counts the time the machine sleeps: long enough that
@@ -62,6 +65,27 @@ pub(crate) fn available_tools(access: Access) -> Vec<&'static str> {
         tools.extend(SHELL_TOOLS);
     }
     tools
+}
+
+/// What a chat question's model is told instead of the CLI's own system message, which
+/// describes tools a question doesn't have (so some models wrote tool calls as their answer)
+/// and the responder's machine (its folders and session files).
+const QUESTION_SYSTEM: &str = "You answer one question a person asked in a chat. You have no \
+tools, files, workspace or memory here, so don't try to use any or write tool calls: answer \
+directly, in plain text or Markdown, from what you know. If you can't answer without more \
+information, say briefly what you would need.";
+
+/// `config` for a chat question (`question_only`) with [`QUESTION_SYSTEM`] in place of the
+/// CLI's system message; an ordinary task's as it is.
+fn with_question_rules(config: SessionConfig, question_only: bool) -> SessionConfig {
+    if !question_only {
+        return config;
+    }
+    config.with_system_message(
+        SystemMessageConfig::new()
+            .with_mode("replace")
+            .with_content(QUESTION_SYSTEM),
+    )
 }
 
 /// Whether this host can run the Copilot CLI's OS sandbox for shell commands.
@@ -286,6 +310,7 @@ impl CopilotBackend {
             .with_permission_handler(Arc::new(policy))
             // A shared repository's own hooks (.github/hooks/) never run for tasks.
             .with_enable_file_hooks(false);
+        config = with_question_rules(config, task.question_only);
         if !mcp.is_empty() {
             config = config
                 .with_mcp_servers(mcp_servers(mcp))
@@ -337,12 +362,14 @@ impl CopilotBackend {
         };
         let session = Arc::new(session);
         // Which models answer, and at what effort: the CLI says in a usage event after
-        // each model call.
+        // each model call. And which of the model's checks it waits for, which the run's
+        // hour doesn't count.
         let models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let efforts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let checks = Arc::new(std::sync::Mutex::new(CheckCalls::default()));
         let mut events = session.subscribe();
         let _watcher = AbortTaskOnDrop(tokio::spawn({
-            let (models, efforts) = (models.clone(), efforts.clone());
+            let (models, efforts, checks) = (models.clone(), efforts.clone(), checks.clone());
             async move {
                 loop {
                     match events.recv().await {
@@ -360,6 +387,11 @@ impl CopilotBackend {
                                 sub_agent,
                                 &event.data,
                             );
+                            checks.lock().unwrap().note(
+                                &event.event_type,
+                                &event.data,
+                                Instant::now(),
+                            );
                         }
                         Err(e) if matches!(e.kind(), RecvErrorKind::Lagged(_)) => {}
                         Err(_) => break,
@@ -371,7 +403,8 @@ impl CopilotBackend {
         let mut guard = AbortOnDrop(Some(session.clone()));
         let wait = session
             .send_and_wait(MessageOptions::new(task.prompt.clone()).with_wait_timeout(SDK_WAIT));
-        let reply = match crate::awake::timeout(TASK_TIMEOUT, wait).await {
+        let checking = || checks.lock().unwrap().waiting(Instant::now());
+        let reply = match crate::awake::timeout_except(TASK_TIMEOUT, checking, wait).await {
             Some(reply) => reply.map_err(anyhow::Error::from),
             None => {
                 let _ = session.abort().await;
@@ -505,6 +538,43 @@ fn add_usage_model(models: &mut Vec<String>, kind: &str, sub_agent: bool, data: 
         && !models.iter().any(|m| m == model)
     {
         models.push(model.to_owned());
+    }
+}
+
+/// The model's `run_check` calls in progress (by `toolCallId`) and when each started, from
+/// the session's events: a run's hour doesn't count the time its model waits for its own
+/// checks (#385).
+#[derive(Default)]
+struct CheckCalls(BTreeMap<String, Instant>);
+
+impl CheckCalls {
+    /// Notes a session event of type `kind` with `data`, seen at `now`: a call of the checks
+    /// server's `run_check` starts, or a tool call ends.
+    fn note(&mut self, kind: &str, data: &Value, now: Instant) {
+        let Some(id) = data["toolCallId"].as_str() else {
+            return;
+        };
+        let run_check = data["mcpServerName"] == session_server(crate::checks_mcp::SERVER)
+            && data["mcpToolName"] == crate::checks_mcp::TOOL;
+        match kind {
+            "tool.execution_start" if run_check => {
+                self.0.insert(id.to_owned(), now);
+            }
+            "tool.execution_complete" => {
+                self.0.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the model waits for one of its checks at `now`: a call is in progress that
+    /// started less than the longest its MCP client waits for one ago. So a call whose end
+    /// the watcher missed (its subscription lagged) can't pause the hour for longer.
+    fn waiting(&self, now: Instant) -> bool {
+        let longest = crate::checks_mcp::CALL_TIMEOUT;
+        self.0
+            .values()
+            .any(|&started| now.saturating_duration_since(started) < longest)
     }
 }
 
@@ -1307,6 +1377,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_questions_model_is_told_it_has_no_tools_instead_of_the_clis_system_message() {
+        let question = with_question_rules(SessionConfig::default(), true);
+        let system = question
+            .system_message
+            .expect("a question's own system message");
+        assert_eq!(system.mode.as_deref(), Some("replace"));
+        let text = system.content.unwrap_or_default();
+        assert!(
+            text.contains("no tools") && text.contains("tool calls"),
+            "{text}"
+        );
+        // An ordinary task keeps the CLI's system message, with its tools.
+        let task = with_question_rules(SessionConfig::default(), false);
+        assert!(task.system_message.is_none());
+    }
+
+    #[test]
     fn a_servers_timeout_goes_in_copilots_config_and_a_server_without_one_has_none() {
         let docs = McpServer::remote("http://127.0.0.1:1234/mcp", false);
         let mut workiq = docs.clone();
@@ -1428,6 +1515,46 @@ mod tests {
                 .effort,
             None
         );
+    }
+
+    #[test]
+    fn a_run_check_call_in_progress_pauses_the_runs_hour_for_at_most_a_calls_limit() {
+        const START: &str = "tool.execution_start";
+        const END: &str = "tool.execution_complete";
+        // An MCP tool call's start as the CLI says it, and one of the checks' run_check.
+        let mcp = |id: &str, server: &str, tool: &str| {
+            json!({ "toolCallId": id, "toolName": format!("{server}-{tool}"),
+                "mcpServerName": server, "mcpToolName": tool, "arguments": { "name": "claims" } })
+        };
+        let run_check = |id: &str| mcp(id, "mcp-proofkin-checks", "run_check");
+        let ended = |id: &str| json!({ "toolCallId": id, "success": true });
+        let shell = json!({ "toolCallId": "c", "toolName": "powershell", "arguments": {} });
+        let started = Instant::now();
+        let mut calls = CheckCalls::default();
+
+        // Another MCP server's tool, another tool of the checks' server, or a built-in tool
+        // isn't one of the model's checks.
+        calls.note(START, &mcp("a", "mcp-docs", "run_check"), started);
+        calls.note(START, &mcp("b", "mcp-proofkin-checks", "other"), started);
+        calls.note(START, &shell, started);
+        assert!(!calls.waiting(started));
+
+        // A run_check call is in progress until the complete event with its toolCallId.
+        calls.note(START, &run_check("d"), started);
+        let later = started + Duration::from_secs(20 * 60);
+        assert!(calls.waiting(later));
+        calls.note(END, &ended("c"), later);
+        let progress = json!({ "toolCallId": "d", "progressMessage": "running claims" });
+        calls.note("tool.execution_progress", &progress, later);
+        assert!(calls.waiting(later));
+        calls.note(END, &ended("d"), later);
+        assert!(!calls.waiting(later));
+
+        // One whose end the watcher missed pauses the hour no longer than a call can take.
+        calls.note(START, &run_check("e"), started);
+        let longest = crate::checks_mcp::CALL_TIMEOUT;
+        assert!(calls.waiting(started + longest - Duration::from_secs(1)));
+        assert!(!calls.waiting(started + longest));
     }
 
     #[test]

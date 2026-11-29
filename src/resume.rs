@@ -1,0 +1,1145 @@
+//! Resuming a plan run that stopped (`proofkin runs resume`, `POST /api/runs/{id}/resume`):
+//! a new run of the same plan text. The steps that finished there keep their signed results
+//! and work, read from the stopped run's record as a run that goes on after its agent
+//! restarts does (see [`crate::plan::Resume`]), and get no task. Its failed, cancelled and
+//! skipped steps run, in plan order, and so do the steps after any step done again, sign-offs
+//! included: their results were about the old work.
+//!
+//! Each failed step goes on as its owner picks ([`GoOn`]): it runs again, where the plan put
+//! it or on another peer or folder the plan check accepts; or it sends the work it built on
+//! back with its result: the model steps that made that work ([`send_back_to`]) are done
+//! again first, each from its own earlier work and told what the failed step found, as a
+//! sign-off's Ask for changes does (see [`Rework`]), then it runs again with the new work.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::agent::{Agent, Network, PeerInfo};
+use crate::knowledge::{KnowledgeBase, union_labels};
+use crate::plan::{
+    self, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework, RunContext, SquadStore,
+    Step, StepState, Target, WorkLog, WorkRecord, cut_text, result_labels,
+};
+use crate::profile::{InstanceLock, Profile, name_ok};
+use crate::runs::{RunRecord, context_path};
+use crate::tracker::TrackedRun;
+use crate::workiq::context::WorkContext;
+use crate::workiq::notice::Notifier;
+
+/// The longest note the owner may add for the steps a failed step's work goes back to, in
+/// characters.
+pub const MAX_NOTE: usize = 4_000;
+
+/// How a failed step goes on in the run that resumes its run (see [`Ask`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "how", rename_all = "snake_case")]
+pub enum GoOn {
+    /// It runs again: where the plan put it, or `on` (`@peer:folder`, `@peer`, `#squad:folder`
+    /// or `#squad`; see [`parse_on`]), which the plan check must accept.
+    Again {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+    },
+    /// It sends the work it built on back with its result: the model steps that made that
+    /// work are done again with what it found (see [`send_back_to`]), then it runs again.
+    SendBack,
+}
+
+/// What the owner asks of the run that resumes a stopped one: how each failed step goes on
+/// (one it doesn't name runs again where the plan put it), and a note for the steps whose
+/// work is sent back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    #[serde(default)]
+    pub steps: BTreeMap<String, GoOn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Ask {
+    /// What `proofkin runs resume` asks with `--send-back STEP`, `--on STEP=@peer:folder` and
+    /// `--note TEXT`.
+    pub fn of_cli(send_back: &[String], on: &[String], note: Option<String>) -> Result<Self> {
+        let mut steps = BTreeMap::new();
+        for step in send_back {
+            if steps.insert(step.clone(), GoOn::SendBack).is_some() {
+                bail!("--send-back {step} is given twice");
+            }
+        }
+        for given in on {
+            let (step, place) = given.split_once('=').with_context(|| {
+                format!("--on {given}: say which step runs where: STEP=@peer:folder")
+            })?;
+            let again = GoOn::Again {
+                on: Some(place.to_owned()),
+            };
+            if steps.insert(step.to_owned(), again).is_some() {
+                bail!("step {step} is given more than one way to go on: --send-back or one --on");
+            }
+        }
+        Ok(Self { steps, note })
+    }
+
+    /// The note, checked.
+    fn note(&self) -> Result<String> {
+        let note = self.note.as_deref().unwrap_or_default().trim();
+        if note.chars().count() > MAX_NOTE {
+            bail!("the note has more than {MAX_NOTE} characters");
+        }
+        Ok(note.to_owned())
+    }
+}
+
+/// Where a step that runs again goes instead of where the plan put it: `@peer` or `#squad`,
+/// with `:folder` for another folder (without, the plan's).
+pub fn parse_on(text: &str) -> Result<(Target, Option<String>)> {
+    let bad = || {
+        anyhow!(
+            "{text:?} isn't a peer or squad to run it on: write @peer:folder, @peer, #squad:folder or #squad"
+        )
+    };
+    let (squad, rest) = match (text.strip_prefix('@'), text.strip_prefix('#')) {
+        (Some(rest), _) => (false, rest),
+        (None, Some(rest)) => (true, rest),
+        (None, None) => return Err(bad()),
+    };
+    let (name, folder) = match rest.split_once(':') {
+        Some((name, folder)) => (name, Some(folder)),
+        None => (rest, None),
+    };
+    if !name_ok(name) || folder.is_some_and(|f| !name_ok(f)) {
+        return Err(bad());
+    }
+    if !squad && (name == plan::WORKIQ_TARGET || name == "me") {
+        bail!("@{name} runs no model steps: name the peer or squad to run it on");
+    }
+    let target = if squad {
+        Target::Squad(name.to_owned())
+    } else {
+        Target::Peer(name.to_owned())
+    };
+    Ok((target, folder.map(str::to_owned)))
+}
+
+/// Why run `id` can't be resumed now, if it is still going, or a run that resumes it is
+/// (`progress_dir` keeps the runs going, see [`crate::profile::Profile::runs_in_progress_dir`]).
+pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
+    for entry in std::fs::read_dir(progress_dir).ok()?.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(progress) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if progress["run_id"] == id {
+            return Some(format!(
+                "run {id} is still going: it can be resumed once it has stopped"
+            ));
+        }
+        if progress["resumes"]["run"] == id {
+            let by = progress["run_id"].as_str().unwrap_or("another run");
+            return Some(format!(
+                "run {id} is being resumed by run {by}, which is still going"
+            ));
+        }
+    }
+    None
+}
+
+/// What a run that resumes another is kept with while it goes (so that after its agent
+/// restarts it goes on as it started): the run it resumes, the steps it reuses from it, the
+/// steps it runs elsewhere than the plan put them, and those it does again first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Resuming {
+    pub run: String,
+    #[serde(default)]
+    pub reused: Vec<String>,
+    #[serde(default)]
+    pub moved: BTreeMap<String, String>,
+    #[serde(default)]
+    pub redo: BTreeMap<String, Rework>,
+}
+
+/// Puts the steps of `plan` that `moved` names where it says they run now (`@peer:folder`,
+/// see [`parse_on`]).
+pub fn move_steps(plan: &mut Plan, moved: &BTreeMap<String, String>) -> Result<()> {
+    for step in &mut plan.steps {
+        let Some(place) = moved.get(&step.id) else {
+            continue;
+        };
+        let (target, folder) = parse_on(place).with_context(|| format!("step {}", step.id))?;
+        step.target = target;
+        if folder.is_some() {
+            step.share = folder;
+        }
+    }
+    Ok(())
+}
+
+/// `plan` without the steps `reused`: what the steps that run need set up (Work IQ's
+/// account, the notices of sign-offs) is set up for those only.
+pub fn running_plan(plan: &Plan, reused: &[String]) -> Plan {
+    let mut plan = plan.clone();
+    plan.steps.retain(|s| !reused.contains(&s.id));
+    plan
+}
+
+/// `plan` with the steps `reused` saving no knowledge: theirs was saved when they ran.
+pub fn knowledge_plan(plan: &Plan, reused: &[String]) -> Plan {
+    let mut plan = plan.clone();
+    for step in &mut plan.steps {
+        if reused.contains(&step.id) {
+            step.save = None;
+        }
+    }
+    plan
+}
+
+/// What the steps `reused` of run `earlier` (of `runs_dir`) found with `workiq=`, with the
+/// text that run kept for them: the steps after them are given it as they were then.
+pub fn reused_workiq(
+    runs_dir: &Path,
+    earlier: &RunRecord,
+    reused: &[String],
+) -> BTreeMap<String, WorkRecord> {
+    let dir = runs_dir.join(&earlier.id);
+    reused
+        .iter()
+        .filter_map(|s| {
+            let mut record = earlier.workiq.get(s)?.clone();
+            if let Ok(text) = std::fs::read_to_string(context_path(&dir, s)) {
+                record.text = text;
+            }
+            Some((s.clone(), record))
+        })
+        .collect()
+}
+
+/// A stopped run made ready to resume (see [`prepare`]).
+#[derive(Debug, Clone)]
+pub struct Resumed {
+    /// The run it resumes, as it was saved.
+    pub earlier: RunRecord,
+    /// The plan that runs: that run's, with the steps the owner moved where they go now.
+    pub plan: Plan,
+    /// The steps reused as they ended, and those that run, in plan order.
+    pub reused: Vec<String>,
+    pub runs: Vec<String>,
+    /// The steps that run elsewhere than the plan put them, and where (`@peer:folder`).
+    pub moved: BTreeMap<String, String>,
+    /// The steps done again from their earlier work first, with what failed steps found in it.
+    pub redo: BTreeMap<String, Rework>,
+    /// The reused steps' results, as re-checked now (a done step with its patch).
+    pub finished: BTreeMap<String, StepState>,
+    /// What the reused steps with `workiq=` found, with the text that run kept for them.
+    pub workiq: BTreeMap<String, WorkRecord>,
+    /// Each failed step, and the steps its work would be sent back to (none: it can only run
+    /// again).
+    pub send_back: BTreeMap<String, Vec<String>>,
+}
+
+/// Run `id` of `runs_dir` made ready to resume as `ask` asks, for the agent whose endpoint id
+/// is `boss_id`. Refused if that agent didn't run it, if every step of it is done, if `ask`
+/// names a step it hasn't or one that is done, sends back the work of a step that didn't
+/// fail or before which no model step made work, or if a record it reuses doesn't check out
+/// now (its signature, or its patch's hash), saying which step and why.
+pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
+    let earlier = RunRecord::load(runs_dir, id)?;
+    if earlier.boss_id != boss_id {
+        bail!("run {id} is another agent's: only the agent that ran it resumes it");
+    }
+    let written = Plan::parse(&earlier.plan_text)
+        .with_context(|| format!("run {id}'s plan doesn't parse now"))?;
+    let mut plan = written.clone();
+    // As it ran: a step an earlier resume moved stays where it went.
+    for step in &mut plan.steps {
+        if let Some(ran) = earlier.steps.iter().find(|s| s.step.id == step.id) {
+            step.target = ran.step.target.clone();
+            step.share = ran.step.share.clone();
+        }
+    }
+    let dir = runs_dir.join(&earlier.id);
+    let patch_of = |step: &str| std::fs::read_to_string(dir.join(format!("{step}.patch"))).ok();
+    let (checked, checks) = earlier.reverified(Some(&dir));
+    let mut states: BTreeMap<String, StepState> = BTreeMap::new();
+    for record in &checked.steps {
+        let mut state = record.state.clone();
+        if let StepState::Done { patch, .. } = &mut state {
+            *patch = patch_of(&record.step.id);
+        }
+        states.insert(record.step.id.clone(), state);
+    }
+    let done = |step: &str| matches!(states.get(step), Some(StepState::Done { .. }));
+    if plan.steps.iter().all(|s| done(&s.id)) {
+        bail!("every step of run {id} is done: there is nothing to resume");
+    }
+    let doesnt_check_out = |step: &str| {
+        checks
+            .iter()
+            .find(|(s, _)| s == step)
+            .and_then(|(_, check)| check.as_ref().err())
+            .map(|e| anyhow!("step {step} of run {id} doesn't check out: {e:#}"))
+    };
+
+    let note = ask.note()?;
+    for (name, how) in &ask.steps {
+        let Some(step) = plan.steps.iter().find(|s| &s.id == name) else {
+            bail!("run {id} has no step {name}");
+        };
+        if done(name) {
+            bail!(
+                "step {name} of run {id} is done: only a step that didn't finish runs elsewhere or sends its work back"
+            );
+        }
+        match how {
+            GoOn::Again { on: Some(place) } => {
+                if !step.runs_model() && step.team.is_none() {
+                    bail!(
+                        "step {name} runs where the plan puts it: only a model or team step runs on another peer or folder"
+                    );
+                }
+                parse_on(place).with_context(|| format!("step {name}"))?;
+            }
+            GoOn::SendBack if !matches!(states.get(name), Some(StepState::Failed { .. })) => {
+                bail!(
+                    "step {name} of run {id} didn't fail: only a failed step sends its work back, with what it found"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let send_back: BTreeMap<String, Vec<String>> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(states.get(&s.id), Some(StepState::Failed { .. })))
+        .map(|s| (s.id.clone(), send_back_to(&plan, s, &states)))
+        .collect();
+    let mut redo: BTreeMap<String, Rework> = BTreeMap::new();
+    for step in &plan.steps {
+        if ask.steps.get(&step.id) != Some(&GoOn::SendBack) {
+            continue;
+        }
+        let name = &step.id;
+        let targets = send_back.get(name).cloned().unwrap_or_default();
+        if targets.is_empty() {
+            bail!(
+                "step {name} can't send its work back: no model step before it made any work (run it again instead)"
+            );
+        }
+        let Some(StepState::Failed { peer, error, .. }) = states.get(name) else {
+            continue;
+        };
+        let Some(peer) = peer else {
+            bail!(
+                "step {name} of run {id} never reached a peer, so it found nothing in the work before it (run it again instead)"
+            );
+        };
+        if let Some(e) = doesnt_check_out(name) {
+            return Err(e);
+        }
+        let found_labels = result_labels(&states[name]).unwrap_or_default();
+        for target in targets {
+            let Some(made) = patch_of(&target) else {
+                bail!(
+                    "step {target} of run {id} doesn't check out: run {id} kept no patch of its work"
+                );
+            };
+            let labels = union_labels(
+                &result_labels(&states[&target]).unwrap_or_default(),
+                &found_labels,
+            );
+            let rework = redo.entry(target).or_insert_with(|| Rework {
+                signoff: name.clone(),
+                by: peer.clone(),
+                note: note.clone(),
+                patch: Some(made),
+                labels: Vec::new(),
+                previous_answer: None,
+                found: Vec::new(),
+            });
+            rework.labels = union_labels(&rework.labels, &labels);
+            rework.found.push(Found {
+                step: name.clone(),
+                peer: peer.clone(),
+                result: cut_text(error, MAX_DEP_CHARS),
+            });
+        }
+    }
+
+    // What didn't finish runs, and what is done again; then every step after one that runs.
+    let mut running: BTreeSet<String> = plan
+        .steps
+        .iter()
+        .filter(|s| !done(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+    running.extend(redo.keys().cloned());
+    with_steps_after(&plan, &mut running);
+    for step in &plan.steps {
+        let reused = !running.contains(&step.id);
+        if (reused || redo.contains_key(&step.id))
+            && let Some(e) = doesnt_check_out(&step.id)
+        {
+            return Err(e);
+        }
+        // A step that runs applies the work of a reused one: that run must have kept it.
+        if let Some(source) = &step.apply
+            && !reused
+            && !running.contains(source)
+            && committed(states.get(source))
+            && patch_of(source).is_none()
+        {
+            bail!(
+                "step {source} of run {id} doesn't check out: run {id} kept no patch of its work, which step {} applies",
+                step.id
+            );
+        }
+    }
+
+    let (reused, runs): (Vec<&Step>, Vec<&Step>) =
+        plan.steps.iter().partition(|s| !running.contains(&s.id));
+    let reused: Vec<String> = reused.into_iter().map(|s| s.id.clone()).collect();
+    let runs: Vec<String> = runs.into_iter().map(|s| s.id.clone()).collect();
+    let finished: BTreeMap<String, StepState> = reused
+        .iter()
+        .filter_map(|s| Some((s.clone(), states.get(s)?.clone())))
+        .collect();
+    let workiq = reused_workiq(runs_dir, &earlier, &reused);
+    for step in &mut plan.steps {
+        let Some(GoOn::Again { on: Some(place) }) = ask.steps.get(&step.id) else {
+            continue;
+        };
+        let (target, folder) = parse_on(place)?;
+        step.target = target;
+        if folder.is_some() {
+            step.share = folder;
+        }
+    }
+    // Moved now, or by an earlier resume of the run.
+    let moved: BTreeMap<String, String> = plan
+        .steps
+        .iter()
+        .zip(&written.steps)
+        .filter(|(now, then)| place_of(now) != place_of(then))
+        .map(|(now, _)| (now.id.clone(), place_of(now)))
+        .collect();
+    Ok(Resumed {
+        earlier,
+        plan,
+        reused,
+        runs,
+        moved,
+        redo,
+        finished,
+        workiq,
+        send_back,
+    })
+}
+
+/// Whether `state` is a done step's that committed work.
+fn committed(state: Option<&StepState>) -> bool {
+    matches!(
+        state,
+        Some(StepState::Done { evidence: Some(e), .. })
+            if e.git.as_ref().is_some_and(|g| g.commit.is_some())
+    )
+}
+
+/// Adds to `running` the steps of `plan` after one in it, and the steps after those, and so
+/// on: what they found was about the work of steps that run again.
+fn with_steps_after(plan: &Plan, running: &mut BTreeSet<String>) {
+    loop {
+        let more: Vec<String> = plan
+            .steps
+            .iter()
+            .filter(|s| !running.contains(&s.id) && s.after.iter().any(|d| running.contains(d)))
+            .map(|s| s.id.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        running.extend(more);
+    }
+}
+
+/// Where `step` runs: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`.
+fn place_of(step: &Step) -> String {
+    let folder = step
+        .share
+        .as_deref()
+        .map(|f| format!(":{f}"))
+        .unwrap_or_default();
+    format!("{}{folder}", step.target)
+}
+
+/// The steps failed step `failed` sends its work back to, with `states` as its run ended:
+/// the step it applies (`apply=`), or the one whose work that step only applied, if that is
+/// a model step that made work; else the model steps it runs after that committed work, the
+/// nearest on each line of steps before it. In plan order; none: it can only run again.
+pub fn send_back_to(
+    plan: &Plan,
+    failed: &Step,
+    states: &BTreeMap<String, StepState>,
+) -> Vec<String> {
+    let made_work = |s: &Step| s.runs_model() && committed(states.get(&s.id));
+    if let Some(applied) = &failed.apply {
+        let Some(mut source) = plan.steps.iter().find(|s| &s.id == applied) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        while let Some(made) = plan::applied_only(plan, source, states) {
+            if !seen.insert(made.id.as_str()) {
+                break;
+            }
+            source = made;
+        }
+        return if made_work(source) {
+            vec![source.id.clone()]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut found = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<&str> = failed.after.iter().map(String::as_str).collect();
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(step) = plan.steps.iter().find(|s| s.id == id) else {
+            continue;
+        };
+        if made_work(step) {
+            found.insert(id);
+        } else {
+            todo.extend(step.after.iter().map(String::as_str));
+        }
+    }
+    plan.steps
+        .iter()
+        .filter(|s| found.contains(s.id.as_str()))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+impl Resumed {
+    /// What the new run starts from: the reused steps as they ended, and the steps done
+    /// again from their earlier work.
+    pub fn resume(&self) -> Resume {
+        Resume {
+            finished: self.finished.clone(),
+            sent: BTreeMap::new(),
+            redo: self.redo.clone(),
+        }
+    }
+
+    /// The plan check's errors that stop it, from `problems`: those of the steps that run,
+    /// and of the plan as a whole (a reused step needn't be able to run now).
+    pub fn errors(&self, problems: &[Problem]) -> Vec<String> {
+        problems
+            .iter()
+            .filter(|p| p.error && p.step.as_ref().is_none_or(|s| self.runs.contains(s)))
+            .map(|p| match &p.step {
+                Some(step) => format!("step {step}: {}", p.message),
+                None => p.message.clone(),
+            })
+            .collect()
+    }
+
+    /// The plan of the steps that run, for what they need set up (Work IQ's account, the
+    /// notices of sign-offs).
+    pub fn running_plan(&self) -> Plan {
+        running_plan(&self.plan, &self.reused)
+    }
+
+    /// What the new run is kept with while it goes (see [`Resuming`]).
+    pub fn resuming(&self) -> Resuming {
+        Resuming {
+            run: self.earlier.id.clone(),
+            reused: self.reused.clone(),
+            moved: self.moved.clone(),
+            redo: self.redo.clone(),
+        }
+    }
+
+    /// The GitHub issues of the run it resumes, if it was tracked on some.
+    pub fn tracked(&self) -> Option<&TrackedRun> {
+        self.earlier.tracked.as_ref().filter(|t| t.issue.is_some())
+    }
+
+    /// Marks `run`, the new run's record, as resuming this one (see [`mark`]).
+    pub fn mark(&self, run: &mut RunRecord) {
+        mark(run, &self.earlier);
+    }
+
+    /// What resuming it reuses and runs when each failed step runs again where it ran, for the
+    /// Resume… dialog: each step in plan order with how it ended there and the steps it runs
+    /// after, and each failed step with where it ran, the steps its work would be sent back
+    /// to (none: it can only run again) and every step that would run then, and, for a model
+    /// or team step, the other places of `peers` and `squads` it could run on that `check`,
+    /// the plan check, accepts (see [`Resumed::places`]).
+    pub fn preview(
+        &self,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        check: impl Fn(&Plan) -> Vec<Problem>,
+    ) -> Value {
+        let ended = |id: &str| {
+            self.earlier
+                .steps
+                .iter()
+                .find(|s| s.step.id == id)
+                .map(|s| &s.state)
+        };
+        let steps: Vec<Value> = self
+            .plan
+            .steps
+            .iter()
+            .map(|s| {
+                let status = match ended(&s.id) {
+                    Some(StepState::Done { .. }) => "done",
+                    Some(StepState::Failed { .. }) => "failed",
+                    Some(StepState::Skipped { .. }) => "skipped",
+                    _ => "unfinished",
+                };
+                json!({ "step": s.id, "status": status, "after": s.after })
+            })
+            .collect();
+        let base = self.errors(&check(&self.plan));
+        let failed: Vec<Value> = self
+            .plan
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let Some(StepState::Failed { peer, .. }) = ended(&step.id) else {
+                    return None;
+                };
+                // A step that never reached a peer found nothing in the work to send back.
+                let send_back = match peer {
+                    Some(_) => self.send_back.get(&step.id).cloned().unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let mut running: BTreeSet<String> = self.runs.iter().cloned().collect();
+                running.extend(send_back.iter().cloned());
+                with_steps_after(&self.plan, &mut running);
+                let then: Vec<&String> = if send_back.is_empty() {
+                    Vec::new()
+                } else {
+                    self.plan
+                        .steps
+                        .iter()
+                        .map(|s| &s.id)
+                        .filter(|id| running.contains(*id))
+                        .collect()
+                };
+                let movable = step.runs_model() || step.team.is_some();
+                let places = if movable {
+                    self.places(step, peers, squads, &check, &base)
+                } else {
+                    Vec::new()
+                };
+                Some(json!({
+                    "step": step.id,
+                    "peer": peer,
+                    "on": place_of(step),
+                    "send_back": send_back,
+                    "runs_if_sent_back": then,
+                    "movable": movable,
+                    "places": places,
+                }))
+            })
+            .collect();
+        json!({ "steps": steps, "reused": self.reused, "runs": self.runs, "failed": failed })
+    }
+
+    /// The other places failed step `step` could run on again: each folder of `peers`
+    /// (`@peer:folder`) and of the members of `squads` (`#squad:folder`), or for a step that
+    /// names no folder, each peer and squad (`@peer`, `#squad`); those where `check`, the plan
+    /// check, finds no error in it, and none in the steps that run or the plan but `base`,
+    /// the errors they have where it is now. Peers first, each list sorted.
+    fn places(
+        &self,
+        step: &Step,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        check: &impl Fn(&Plan) -> Vec<Problem>,
+        base: &[String],
+    ) -> Vec<String> {
+        let mut on_peers = BTreeSet::new();
+        for peer in peers {
+            if step.share.is_some() {
+                on_peers.extend(
+                    peer.shares
+                        .iter()
+                        .map(|f| format!("@{}:{}", peer.name, f.name)),
+                );
+            } else {
+                on_peers.insert(format!("@{}", peer.name));
+            }
+        }
+        let mut on_squads = BTreeSet::new();
+        for squad in &squads.squads {
+            if step.share.is_none() {
+                on_squads.insert(format!("#{}", squad.name));
+                continue;
+            }
+            for peer in peers.iter().filter(|p| squad.members.contains(&p.name)) {
+                on_squads.extend(
+                    peer.shares
+                        .iter()
+                        .map(|f| format!("#{}:{}", squad.name, f.name)),
+                );
+            }
+        }
+        let here = place_of(step);
+        on_peers
+            .into_iter()
+            .chain(on_squads)
+            .filter(|place| place != &here)
+            .filter(|place| {
+                let Ok((target, folder)) = parse_on(place) else {
+                    return false;
+                };
+                let mut plan = self.plan.clone();
+                if let Some(moved) = plan.steps.iter_mut().find(|s| s.id == step.id) {
+                    moved.target = target;
+                    if folder.is_some() {
+                        moved.share = folder;
+                    }
+                }
+                let problems = check(&plan);
+                !problems
+                    .iter()
+                    .any(|p| p.error && p.step.as_ref() == Some(&step.id))
+                    && self.errors(&problems).iter().all(|e| base.contains(e))
+            })
+            .collect()
+    }
+}
+
+/// Marks `run` as the run that resumes `earlier`: it says so, it starts when that one did (so
+/// the reused steps' evidence falls within it), and it knows the keys of the peers that did
+/// the reused steps, as that run knew them.
+pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
+    run.resumes = Some(earlier.id.clone());
+    run.started_unix = earlier.started_unix;
+    let reused: BTreeSet<&str> = earlier
+        .steps
+        .iter()
+        .filter_map(|s| match &s.state {
+            StepState::Done {
+                evidence: Some(e), ..
+            } => Some(e.signature.as_str()),
+            _ => None,
+        })
+        .collect();
+    for record in &run.steps {
+        if let StepState::Done {
+            peer,
+            evidence: Some(e),
+            ..
+        } = &record.state
+            && reused.contains(e.signature.as_str())
+            && let Some(id) = earlier.peer_ids.get(peer)
+        {
+            run.peer_ids.insert(peer.clone(), id.clone());
+        }
+    }
+}
+
+/// The profile's agent with its peers connected within `wait` over `network`, to resume a
+/// run when the profile's own agent doesn't run (`proofkin runs resume`).
+pub async fn connect(
+    profile: &Profile,
+    wait: Duration,
+    network: Network,
+) -> Result<(Agent, InstanceLock)> {
+    let (agent, instance) = crate::factory::manage::peer_agent(
+        profile,
+        network,
+        "resume the run",
+        "Tasks › the run's card › Resume…",
+    )
+    .await?;
+    let trust = profile.trust()?;
+    for peer in &trust.peers {
+        let (agent, addr) = (agent.clone(), peer.addr());
+        tokio::spawn(async move {
+            let _ = agent.connect(addr).await;
+        });
+    }
+    let deadline = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < deadline && agent.peers().len() < trust.peers.len() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The folders each shares come with its hello: a moment for the last ones.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    agent.settle_peers().await;
+    // A resumed run may take hours: peers that drop are dialed again.
+    agent.keep_connected(Duration::from_secs(30));
+    Ok((agent, instance))
+}
+
+/// A stopped run checked and ready to resume as `profile`'s agent (see [`start`]).
+pub struct ReadyResume {
+    pub resumed: Resumed,
+    /// Its plan prepared to run (knowledge and skills put in).
+    pub ready: Plan,
+    pub squads: SquadStore,
+    pub kb: KnowledgeBase,
+    pub recipients: Recipients,
+    pub profile: Profile,
+    pub work: Option<Arc<dyn WorkContext>>,
+    pub notices: Option<Arc<Notifier>>,
+}
+
+/// Run `id` of `profile`, made ready to resume as `ask` asks (see [`prepare`]) and checked as
+/// a new run is, against the peers connected to `agent`: the steps that run must be able to
+/// (a reused step needn't). Refused while it, or a run resuming it, is still going.
+pub fn start(agent: &Agent, profile: &Profile, id: &str, ask: &Ask) -> Result<ReadyResume> {
+    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    start_with(agent, profile, squads, id, ask)
+}
+
+/// [`start`], with the profile's squads as `squads` has them.
+pub fn start_with(
+    agent: &Agent,
+    profile: &Profile,
+    squads: SquadStore,
+    id: &str,
+    ask: &Ask,
+) -> Result<ReadyResume> {
+    if let Some(why) = still_going(&profile.runs_in_progress_dir(), id) {
+        bail!("{why}");
+    }
+    let resumed = prepare(&profile.runs_dir(), id, &agent.id().to_string(), ask)?;
+    let kb = profile.knowledge();
+    let skills = profile.skills();
+    let recipients = Recipients::of(agent, profile);
+    let problems = plan::preflight(
+        &resumed.plan,
+        &agent.peers(),
+        &squads,
+        &kb,
+        &skills,
+        &recipients,
+    );
+    let errors = resumed.errors(&problems);
+    if !errors.is_empty() {
+        bail!("run {id} was not resumed: {}", errors.join("; "));
+    }
+    let ready = resumed.plan.prepare(&kb, &skills)?;
+    let running = resumed.running_plan();
+    let work = plan::work_context(profile, &running)?;
+    let notices = plan::notices(profile, &running);
+    Ok(ReadyResume {
+        resumed,
+        ready,
+        squads,
+        kb,
+        recipients,
+        profile: profile.clone(),
+        work,
+        notices,
+    })
+}
+
+impl ReadyResume {
+    /// Runs it: on the GitHub issues of the run it resumes, if that run was tracked; then
+    /// saves its evidence record, which says which run it resumes, and the knowledge the
+    /// steps that ran produced. Returns the run (saved unless saving failed, which is
+    /// printed, like tracking problems).
+    pub async fn run(
+        self,
+        agent: &Agent,
+        mut on_update: impl FnMut(&str, &StepState),
+    ) -> RunRecord {
+        let resumed = &self.resumed;
+        let run_id = crate::runs::new_run_id();
+        let tracking = match resumed.tracked() {
+            None => None,
+            Some(tracked) => {
+                let plan = plan::with_result_labels(&resumed.plan, &resumed.finished);
+                let earlier = &resumed.earlier.id;
+                match crate::tracker::take_up(
+                    &self.profile,
+                    &plan,
+                    &run_id,
+                    agent.name(),
+                    tracked,
+                    earlier,
+                )
+                .await
+                {
+                    Ok(tracking) => tracking,
+                    Err(e) => {
+                        eprintln!("the run's issues on GitHub aren't taken up: {e:#}");
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(t) = &tracking {
+            for line in t.tracked.describe() {
+                eprintln!("{line}");
+            }
+        }
+        let ctx = RunContext {
+            run_id: Some(run_id.clone()),
+            issues: tracking
+                .as_ref()
+                .map(|t| t.refs.clone())
+                .unwrap_or_default(),
+            issue_texts: tracking
+                .as_ref()
+                .map(|t| t.texts.clone())
+                .unwrap_or_default(),
+            recipients: self.recipients.clone(),
+            work_context: self.work.clone(),
+            work_log: WorkLog::with(resumed.workiq.clone()),
+            resume: resumed.resume(),
+            notices: self.notices.clone(),
+            ..RunContext::default()
+        };
+        // The reused steps' issues ended with the run they ran in, unless a sign-off has one
+        // done again.
+        let mut ended_before: BTreeSet<String> = resumed.reused.iter().cloned().collect();
+        let states = plan::run_plan_with(agent, &self.squads, &self.ready, &ctx, |step, state| {
+            if ended_before.contains(step) && !state.finished() {
+                ended_before.remove(step);
+            }
+            if let Some(t) = &tracking
+                && !ended_before.contains(step)
+            {
+                t.update(step, state);
+            }
+            on_update(step, state);
+        })
+        .await;
+        let mut run = RunRecord::new(
+            agent.name(),
+            &agent.id().to_string(),
+            &resumed.earlier.plan_text,
+            &resumed.plan,
+            &states,
+            resumed.earlier.started_unix,
+        );
+        run.id = run_id;
+        run.peer_ids = crate::runs::peer_ids(agent);
+        run.workiq = ctx.work_log.records();
+        resumed.mark(&mut run);
+        if let Some(t) = tracking {
+            let known = t.tracked.problems.len();
+            let tracked = t.finish(&run).await;
+            for problem in tracked.problems.iter().skip(known) {
+                eprintln!("tracker: {problem}");
+            }
+            run.tracked = Some(tracked);
+        }
+        if let Err(e) = run.save(&self.profile.runs_dir()) {
+            eprintln!("could not save the run: {e:#}");
+        }
+        plan::save_knowledge(
+            &self.kb,
+            &knowledge_plan(
+                &plan::with_actual_labels(&resumed.plan, &ctx.work_log),
+                &resumed.reused,
+            ),
+            &states,
+            &run.id,
+        );
+        run
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_runs_again_on_another_peer_or_squad_and_folder() {
+        assert_eq!(
+            parse_on("@fast:app").unwrap(),
+            (Target::Peer("fast".into()), Some("app".into()))
+        );
+        assert_eq!(
+            parse_on("@fast").unwrap(),
+            (Target::Peer("fast".into()), None)
+        );
+        assert_eq!(
+            parse_on("#qa:shop").unwrap(),
+            (Target::Squad("qa".into()), Some("shop".into()))
+        );
+        for bad in [
+            "fast", "@", "@fast:", "@fa st", "#qa:a/b", "@workiq", "@me", "@.x",
+        ] {
+            assert!(parse_on(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_cli_asks_what_the_api_asks_and_each_step_goes_on_one_way() {
+        let cli = Ask::of_cli(
+            &["review".into()],
+            &["test=@fast:app".into()],
+            Some("mind the docs".into()),
+        )
+        .unwrap();
+        let api: Ask = serde_json::from_value(json!({
+            "steps": {
+                "review": { "how": "send_back" },
+                "test": { "how": "again", "on": "@fast:app" },
+            },
+            "note": "mind the docs",
+        }))
+        .unwrap();
+        assert_eq!(cli, api);
+        let plain: Ask =
+            serde_json::from_value(json!({ "steps": { "x": { "how": "again" } } })).unwrap();
+        assert_eq!(plain.steps["x"], GoOn::Again { on: None });
+        assert!(Ask::of_cli(&["review".into()], &["review=@fast".into()], None).is_err());
+        assert!(Ask::of_cli(&["a".into(), "a".into()], &[], None).is_err());
+        assert!(Ask::of_cli(&[], &["review".into()], None).is_err());
+        for bad in [
+            json!({ "steps": { "review": { "how": "later" } } }),
+            json!({ "stpes": {} }),
+        ] {
+            assert!(serde_json::from_value::<Ask>(bad.clone()).is_err(), "{bad}");
+        }
+        let long = Ask {
+            note: Some("x".repeat(MAX_NOTE + 1)),
+            ..Ask::default()
+        };
+        assert!(long.note().is_err());
+    }
+
+    #[test]
+    fn a_run_still_going_or_being_resumed_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(still_going(dir.path(), "run-1"), None);
+        let file = dir.path().join("7.json");
+        std::fs::write(&file, json!({ "run_id": "run-1" }).to_string()).unwrap();
+        assert_eq!(
+            still_going(dir.path(), "run-1").as_deref(),
+            Some("run run-1 is still going: it can be resumed once it has stopped")
+        );
+        std::fs::write(
+            &file,
+            json!({ "run_id": "run-2", "resumes": { "run": "run-1" } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            still_going(dir.path(), "run-1").as_deref(),
+            Some("run run-1 is being resumed by run run-2, which is still going")
+        );
+        assert_eq!(still_going(dir.path(), "run-3"), None);
+    }
+
+    /// A run of `text` whose steps ended as `states` says, saved as run-1 of the boss `boss`
+    /// in `runs`.
+    fn saved(runs: &Path, boss: &str, text: &str, states: &[(&str, StepState)]) {
+        let plan = Plan::parse(text).unwrap();
+        let states: BTreeMap<String, StepState> = states
+            .iter()
+            .map(|(step, state)| ((*step).to_owned(), state.clone()))
+            .collect();
+        let mut run = RunRecord::new("boss", boss, text, &plan, &states, 0);
+        run.id = "run-1".into();
+        run.save(runs).unwrap();
+    }
+
+    #[test]
+    fn what_cant_be_resumed_is_refused_saying_why() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "a @w:app one\nb after a @w:app two\nok after b approve @me Sign it";
+        let done = StepState::Done {
+            peer: "w".into(),
+            output: "did one".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+        };
+        let failed = StepState::failed(Some("w".into()), "broke".into());
+        let skipped = StepState::Skipped {
+            reason: "step b did not succeed".into(),
+        };
+        saved(
+            runs.path(),
+            "boss-id",
+            text,
+            &[("a", done.clone()), ("b", failed), ("ok", skipped)],
+        );
+        let refused = |boss: &str, ask: Value| {
+            let ask: Ask = serde_json::from_value(ask).unwrap();
+            format!(
+                "{:#}",
+                prepare(runs.path(), "run-1", boss, &ask).unwrap_err()
+            )
+        };
+        assert_eq!(
+            refused("other", json!({})),
+            "run run-1 is another agent's: only the agent that ran it resumes it"
+        );
+        assert_eq!(
+            refused("boss-id", json!({ "steps": { "zz": { "how": "again" } } })),
+            "run run-1 has no step zz"
+        );
+        assert!(
+            refused("boss-id", json!({ "steps": { "a": { "how": "again" } } }))
+                .starts_with("step a of run run-1 is done")
+        );
+        assert!(
+            refused(
+                "boss-id",
+                json!({ "steps": { "ok": { "how": "send_back" } } })
+            )
+            .starts_with("step ok of run run-1 didn't fail")
+        );
+        assert!(
+            refused(
+                "boss-id",
+                json!({ "steps": { "ok": { "how": "again", "on": "@w" } } })
+            )
+            .starts_with("step ok runs where the plan puts it")
+        );
+        // Step a made no work it signed for: there is nothing to send back.
+        assert_eq!(
+            refused(
+                "boss-id",
+                json!({ "steps": { "b": { "how": "send_back" } } })
+            ),
+            "step b can't send its work back: no model step before it made any work (run it again instead)"
+        );
+
+        // By default, what didn't finish runs; what did is reused as it ended.
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+        assert_eq!(resumed.reused, ["a"]);
+        assert_eq!(resumed.runs, ["b", "ok"]);
+        assert_eq!(resumed.finished["a"], done);
+        assert_eq!(resumed.send_back["b"], Vec::<String>::new());
+        let moved = prepare(
+            runs.path(),
+            "run-1",
+            "boss-id",
+            &Ask::of_cli(&[], &["b=@fast".into()], None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(moved.moved["b"], "@fast:app");
+        assert_eq!(moved.plan.steps[1].target, Target::Peer("fast".into()));
+
+        saved(runs.path(), "boss-id", "a @w:app one", &[("a", done)]);
+        assert_eq!(
+            refused("boss-id", json!({})),
+            "every step of run run-1 is done: there is nothing to resume"
+        );
+    }
+}

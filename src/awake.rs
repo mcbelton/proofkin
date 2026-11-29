@@ -2,7 +2,8 @@
 //! so tokio's timers, go on while the machine is in standby: a wait that should have ended
 //! while it slept ends the moment it wakes, before its peers have reconnected or its model
 //! has gone on. These waits go in short ticks, and a tick that ends much later than asked
-//! for (the machine was suspended) doesn't count.
+//! for (the machine was suspended) doesn't count. A wait may also leave out the time a
+//! condition holds (#385): a tick that ends while it holds doesn't count either.
 
 use std::future::Future;
 use std::time::Duration;
@@ -27,20 +28,39 @@ fn counted(asked: Duration, took: Duration) -> Duration {
 
 /// Waits until `wait` of awake time has passed.
 pub async fn sleep(wait: Duration) {
+    sleep_except(wait, || false).await;
+}
+
+/// Waits until `wait` of awake time has passed, not counting the time `paused()` holds: a
+/// tick that ends while it holds counts nothing, as a suspended tick does.
+pub async fn sleep_except(wait: Duration, paused: impl Fn() -> bool) {
     let mut left = wait;
     while !left.is_zero() {
-        let asked = left.min(TICK);
+        // A whole tick while paused, so a wait with little left doesn't wake every moment.
+        let asked = if paused() { TICK } else { left.min(TICK) };
         let start = Instant::now();
         tokio::time::sleep(asked).await;
-        left = left.saturating_sub(counted(asked, start.elapsed()));
+        if !paused() {
+            left = left.saturating_sub(counted(asked, start.elapsed()));
+        }
     }
 }
 
 /// What `work` gives, or None (and `work` is dropped) if `limit` of awake time passes first.
 pub async fn timeout<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    timeout_except(limit, || false, work).await
+}
+
+/// What `work` gives, or None (and `work` is dropped) if `limit` of awake time passes first,
+/// not counting the time `paused()` holds (see [`sleep_except`]).
+pub async fn timeout_except<T>(
+    limit: Duration,
+    paused: impl Fn() -> bool,
+    work: impl Future<Output = T>,
+) -> Option<T> {
     tokio::select! {
         out = work => Some(out),
-        () = sleep(limit) => None,
+        () = sleep_except(limit, paused) => None,
     }
 }
 
@@ -88,5 +108,46 @@ mod tests {
             7
         };
         assert_eq!(timeout(Duration::from_secs(30), quick).await, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_leaves_out_the_time_its_condition_holds_and_work_that_ends_first_wins() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let limit = minutes(30);
+        let never = std::future::pending::<()>;
+        // Holds for 20 minutes, from 5 to 25 minutes after `start` (5 s off the ticks' ends).
+        let held_20_minutes = |start: Instant| {
+            let off = Duration::from_secs(5);
+            let during = minutes(5) + off..minutes(25) + off;
+            move || during.contains(&start.elapsed())
+        };
+
+        let start = Instant::now();
+        assert_eq!(timeout(limit, never()).await, None);
+        let without = start.elapsed();
+        assert_eq!(without, limit);
+        // A condition that never holds changes nothing.
+        let start = Instant::now();
+        assert_eq!(timeout_except(limit, || false, never()).await, None);
+        assert_eq!(start.elapsed(), without);
+
+        let start = Instant::now();
+        assert_eq!(
+            timeout_except(limit, held_20_minutes(start), never()).await,
+            None
+        );
+        assert_eq!(start.elapsed(), without + minutes(20));
+
+        // Work that ends first wins: 45 minutes of it, before the held limit ends at 50.
+        let start = Instant::now();
+        let work = async {
+            tokio::time::sleep(minutes(45)).await;
+            7
+        };
+        assert_eq!(
+            timeout_except(limit, held_20_minutes(start), work).await,
+            Some(7)
+        );
+        assert_eq!(start.elapsed(), minutes(45));
     }
 }

@@ -27,6 +27,9 @@ pub const MAX_RUNS: u32 = 10;
 pub const RUN_TIMEOUT: Duration = crate::evidence::CHECK_TIMEOUT;
 /// Extra time for the client to wait for the check to start and the server to reply.
 const CALL_MARGIN: Duration = Duration::from_secs(60);
+/// The longest the model's MCP client waits for one call (the server's `timeout_secs`): a
+/// run and the margin.
+pub const CALL_TIMEOUT: Duration = RUN_TIMEOUT.saturating_add(CALL_MARGIN);
 /// The MCP versions it speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -44,7 +47,7 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> McpSer
     }
     let mut server = McpServer::local(program.display().to_string(), args);
     server.tools = vec![TOOL.to_owned()];
-    server.timeout_secs = Some((RUN_TIMEOUT + CALL_MARGIN).as_secs());
+    server.timeout_secs = Some(CALL_TIMEOUT.as_secs());
     server
 }
 
@@ -365,6 +368,13 @@ mod tests {
         );
     }
 
+    /// How long the slow check waits, in seconds, once it has started.
+    const SLOW_CHECK_SECS: u64 = 300;
+    /// How long a slow-check test may take. It stays well below [`SLOW_CHECK_SECS`], so a
+    /// server that waited for the slow check fails it, and leaves a busy machine time to start
+    /// the checks' shells (#389).
+    const SLOW_TEST_LIMIT: Duration = Duration::from_secs(60);
+
     async fn with_slow_check(
         client: impl AsyncFnOnce(DuplexStream, Lines<BufReader<DuplexStream>>),
     ) {
@@ -372,11 +382,11 @@ mod tests {
         let started = dir.path().join("started.txt");
         let mut server = checks(dir.path());
         let slow = if cfg!(windows) {
-            "echo started>started.txt & ping -n 60 127.0.0.1 >nul"
+            format!("echo started>started.txt & ping -n {SLOW_CHECK_SECS} 127.0.0.1 >nul")
         } else {
-            "echo started >started.txt; sleep 60"
+            format!("echo started >started.txt; sleep {SLOW_CHECK_SECS}")
         };
-        server.checks.insert("slow".into(), slow.into());
+        server.checks.insert("slow".into(), slow);
         let (mut input, reader) = tokio::io::duplex(4096);
         let (writer, output) = tokio::io::duplex(4096);
         let client = async move {
@@ -386,7 +396,7 @@ mod tests {
             }
             client(input, BufReader::new(output).lines()).await;
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::time::timeout(SLOW_TEST_LIMIT, async {
             tokio::join!(serve_on(reader, writer, server), client)
         })
         .await
