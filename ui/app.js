@@ -127,6 +127,21 @@ function takeHashToken() {
   if (link) history.replaceState(null, "", location.pathname);
   return link;
 }
+// A link the page opened with (or an older page's, in its old storage key) is exchanged for a
+// session at once. Calls made meanwhile wait for it (see api) instead of failing, and an expired
+// link ends the session before they go on.
+const signIn = (() => {
+  const link = takeHashToken() || sessionStorage.getItem("p2pagents-token");
+  sessionStorage.removeItem("p2pagents-token");
+  if (!link) return Promise.resolve(null);
+  return exchangeLink(link).then((session) => {
+    token = session;
+    return null;
+  }, (err) => {
+    if (!token && err.status === 401) showAuthError();
+    return err;
+  });
+})();
 
 // Opening a new link in this tab changes only the hash.
 window.addEventListener("hashchange", async () => {
@@ -216,6 +231,7 @@ async function openNewLink(e) {
 }
 
 async function api(path, options = {}) {
+  await signIn;
   // Once the session has ended nothing more goes out: the agent refuses the token.
   if (authLost) throw new Error(SESSION_ENDED);
   if (!token) throw new Error("Open the agent's link to sign in.");
@@ -5155,22 +5171,12 @@ function connectEvents() {
 
 // ---------- wiring ----------
 async function startSession() {
-  // An older page can paste a new link and reload with it in the old storage key.
-  const link = takeHashToken() || sessionStorage.getItem("p2pagents-token");
-  sessionStorage.removeItem("p2pagents-token");
-  let error;
-  if (link) {
-    try {
-      token = await exchangeLink(link);
-    } catch (err) {
-      if (!token && err.status === 401) {
-        showAuthError();
-        $("#session-error").textContent = err.message;
-        return;
-      }
-      error = err.message;
-    }
+  const failed = await signIn;
+  if (authLost) {
+    if (failed) $("#session-error").textContent = failed.message;
+    return;
   }
+  const error = failed?.message;
   if (!token) {
     $("#feed").replaceChildren(el("div", { class: "feed-empty" },
       el("h2", { text: error ? "Could not sign in" : "Access token missing" }),
