@@ -42,6 +42,9 @@ pub struct PullRequestAsk {
     /// [`crate::plan::Step::reviewers`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewers: Vec<String>,
+    /// Whether to leave the branch as it is when GitHub reports a conflict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_off: bool,
 }
 
 /// A reviewer a pull request step asked for, and whether GitHub was asked to request its
@@ -153,6 +156,23 @@ pub struct Opened {
     pub proof: bool,
 }
 
+/// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
+#[derive(Debug)]
+pub struct Status {
+    pub state: String,
+    pub conflict: Option<Conflict>,
+}
+
+/// The two tips of an open, conflicting pull request from this repository.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub id: String,
+    pub base: String,
+    pub base_commit: String,
+    pub branch: String,
+    pub head_commit: String,
+}
+
 /// Who asks for a pull request, as its description names them (see [`description`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
@@ -194,9 +214,18 @@ pub trait PullRequests: Send + Sync {
     /// The pull request an earlier try opened from `ask`'s branch as it is, if there is one.
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>>;
 
-    /// Where pull request `number` of folder `share`'s repository is: `OPEN`, `MERGED` or
-    /// `CLOSED`.
-    async fn state(&self, share: &str, number: u64) -> Result<String>;
+    /// State and mergeability of pull request `number` of folder `share`'s repository.
+    async fn status(&self, share: &str, number: u64) -> Result<Status>;
+
+    /// The linked clone and the account that fetched and pushed the pull request's work.
+    async fn merge_repository(&self, _share: &str) -> Result<(Repo, GithubCredentials)> {
+        bail!("this agent doesn't update pull requests")
+    }
+
+    /// Posts a maintenance comment on the pull request with this GitHub node ID.
+    async fn comment(&self, _share: &str, _id: &str, _body: &str) -> Result<()> {
+        bail!("this agent doesn't comment on pull requests")
+    }
 
     /// Asks GitHub accounts `logins` to review pull request `number` of folder `share`'s
     /// repository (one it just opened), one at a time, since GitHub refuses the whole
@@ -236,16 +265,27 @@ pub fn task_branch_ok(branch: &str) -> bool {
         && !branch.contains("..")
 }
 
-/// Checks that `ask` is work this agent (`me`) did for `requester` in the clone at `repo`:
-/// its branch is a task branch whose head is `ask.commit`, and the commit's signed record
-/// (its git note) verifies, is this agent's, and was made for `requester`. A peer opens
-/// pull requests only for work it asked for, as it was done.
-pub async fn check_own_work(
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Updated {
+    pub branch: String,
+    pub signed: String,
+    pub number: u64,
+}
+
+/// The verified original work and, on a resume only, the PR whose head this agent updated.
+pub(crate) struct CheckedWork {
+    pub signed: Evidence,
+    pub resume: Option<(String, u64)>,
+}
+
+/// Only work signed for the requester may open a PR, and only at its original commit.
+/// A maintenance merge may only resume the existing PR, never open a new one.
+pub(crate) async fn check_own_work(
     repo: &Path,
     ask: &PullRequestAsk,
     requester: &str,
     me: &str,
-) -> Result<()> {
+) -> Result<CheckedWork> {
     if !task_branch_ok(&ask.branch) {
         bail!("{:?} isn't a branch a task made (p2p/...)", ask.branch);
     }
@@ -262,16 +302,28 @@ pub async fn check_own_work(
         bail!("there is no branch {} in this folder any more", ask.branch);
     }
     let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if head != ask.commit {
-        bail!(
-            "branch {} moved on from the step's commit {}: its pull request would carry other work",
-            ask.branch,
-            ask.commit.chars().take(12).collect::<String>()
-        );
-    }
-    let note = crate::worktree::read_note(repo, &head)
+    let resume = if head == ask.commit {
+        None
+    } else {
+        let maintained =
+            crate::worktree::read_note_under(repo, crate::worktree::PR_UPDATES_REF, &head)
+                .await?
+                .map(|note| serde_json::from_str::<Updated>(&note))
+                .transpose()
+                .context("reading the pull request update's record")?;
+        let Some(update) = maintained.filter(|u| u.branch == ask.branch && u.signed == ask.commit)
+        else {
+            bail!(
+                "branch {} moved on from the step's commit {}: its pull request would carry other work",
+                ask.branch,
+                ask.commit.chars().take(12).collect::<String>()
+            );
+        };
+        Some((head, update.number))
+    };
+    let note = crate::worktree::read_note(repo, &ask.commit)
         .await?
-        .with_context(|| format!("the head commit of {} has no signed record", ask.branch))?;
+        .with_context(|| format!("the step's commit on {} has no signed record", ask.branch))?;
     let record: Evidence =
         serde_json::from_str(&note).context("reading the commit's signed record")?;
     record
@@ -280,7 +332,7 @@ pub async fn check_own_work(
     if record.signer_id != me {
         bail!("the commit's signed record isn't this agent's");
     }
-    if record.git.as_ref().and_then(|g| g.commit.as_deref()) != Some(head.as_str()) {
+    if record.git.as_ref().and_then(|g| g.commit.as_deref()) != Some(ask.commit.as_str()) {
         bail!("the commit's signed record is for another commit");
     }
     if record.requester_id != requester {
@@ -289,7 +341,10 @@ pub async fn check_own_work(
             ask.branch
         );
     }
-    Ok(())
+    Ok(CheckedWork {
+        signed: record,
+        resume,
+    })
 }
 
 /// The number of the pull request at `url` (`.../pull/12`).
@@ -445,7 +500,7 @@ impl PullRequests for ProfilePulls {
         opened_from(&crate::tracker::GhApi::new(creds), &repo, ask).await
     }
 
-    async fn state(&self, share: &str, number: u64) -> Result<String> {
+    async fn status(&self, share: &str, number: u64) -> Result<Status> {
         let (repo, creds) = self.linked(share)?;
         let (owner, name) = repo
             .slug
@@ -453,22 +508,57 @@ impl PullRequests for ProfilePulls {
             .with_context(|| format!("{} isn't owner/name", repo.slug))?;
         let reply = crate::tracker::GhApi::new(creds)
             .graphql(
-                "query PullRequestState($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state } } }",
+                "query PullRequestState($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable baseRefName baseRefOid headRefName headRefOid isCrossRepository } } }",
                 json!({ "owner": owner, "name": name, "number": number }),
             )
             .await?;
-        reply.data["repository"]["pullRequest"]["state"]
-            .as_str()
-            .map(str::to_owned)
-            .with_context(|| {
-                reply
-                    .errors
-                    .first()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| {
-                        format!("GitHub has no pull request #{number} in {}", repo.slug)
-                    })
+        let pr = &reply.data["repository"]["pullRequest"];
+        let state = pr["state"].as_str().with_context(|| {
+            reply.errors.first().map_or_else(
+                || format!("GitHub has no pull request #{number} in {}", repo.slug),
+                |e| e.message.clone(),
+            )
+        })?;
+        let conflict = || {
+            if state != "OPEN"
+                || pr["mergeable"].as_str() != Some("CONFLICTING")
+                || pr["isCrossRepository"].as_bool() != Some(false)
+            {
+                return None;
+            }
+            Some(Conflict {
+                id: pr["id"].as_str()?.to_owned(),
+                base: pr["baseRefName"].as_str()?.to_owned(),
+                base_commit: pr["baseRefOid"].as_str()?.to_owned(),
+                branch: pr["headRefName"].as_str()?.to_owned(),
+                head_commit: pr["headRefOid"].as_str()?.to_owned(),
             })
+        };
+        Ok(Status {
+            state: state.to_owned(),
+            conflict: conflict(),
+        })
+    }
+
+    async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
+        self.linked(share)
+    }
+
+    async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
+        let (_, creds) = self.linked(share)?;
+        let reply = crate::tracker::GhApi::new(creds)
+            .graphql(
+                "mutation PullRequestUpdateComment($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }",
+                json!({ "id": id, "body": body }),
+            )
+            .await?;
+        if let Some(error) = reply.errors.first() {
+            bail!("{}", error.message);
+        }
+        if !reply.data["addComment"].is_object() {
+            bail!("GitHub didn't confirm that it added the comment");
+        }
+        Ok(())
     }
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
@@ -577,6 +667,7 @@ mod tests {
             commit: "c".into(),
             title: "t".into(),
             signoffs: Vec::new(),
+            update_off: false,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

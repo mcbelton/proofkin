@@ -2873,8 +2873,11 @@ impl PullRequests for FakePulls {
         }))
     }
 
-    async fn state(&self, _share: &str, number: u64) -> anyhow::Result<String> {
-        Ok(self.states.lock().unwrap()[&number].clone())
+    async fn status(&self, _share: &str, number: u64) -> anyhow::Result<proofkin::pulls::Status> {
+        Ok(proofkin::pulls::Status {
+            state: self.states.lock().unwrap()[&number].clone(),
+            conflict: None,
+        })
     }
 
     async fn request_reviews(&self, _share: &str, number: u64, logins: &[String]) -> Vec<Review> {

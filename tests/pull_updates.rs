@@ -1,0 +1,688 @@
+//! Pull request maintenance against fake `gh` and a real local git remote.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
+use proofkin::github::{GithubCredentials, Repo, RepoStore};
+use proofkin::profile::GithubAuth;
+use proofkin::protocol::{Origin, Phase};
+use proofkin::pulls::{Asked, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, Status};
+use proofkin::worktree::{Worktree, read_note};
+use proofkin::{
+    Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
+    TaskContext, TrustedPeer,
+};
+use serde_json::{Value, json};
+use tokio::time::{sleep, timeout};
+
+const BRANCH: &str = "p2p/boss/1";
+const CHECK: &str = "both-intents";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    Clean,
+    Resolved,
+    Markers,
+    CheckFailure,
+    Off,
+    NoModel,
+    Retargeted,
+}
+
+struct Resolver {
+    case: Case,
+    gh: PathBuf,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for Resolver {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(task.attempts, Some(2));
+        assert_eq!(task.checks, [CHECK]);
+        assert!(
+            task.prompt
+                .contains("## Merge conflicts with the repository")
+        );
+        assert!(task.prompt.contains("`README.md`"));
+        assert!(task.prompt.contains("keeping both sides' intent"));
+        assert!(task.prompt.contains("Change nothing else"));
+        let readme = ctx.workspace.join("README.md");
+        if n.is_multiple_of(2) {
+            let text = fs::read_to_string(&readme)?;
+            assert!(text.contains("<<<<<<<"), "not in the conflicting worktree");
+        }
+        match self.case {
+            Case::Resolved | Case::Retargeted => {
+                fs::write(readme, readme_with("both intents", "last"))?;
+                if self.case == Case::Retargeted {
+                    let path = self.gh.join("answer.json");
+                    let mut reply: Value = serde_json::from_slice(&fs::read(&path)?)?;
+                    reply["data"]["repository"]["pullRequest"]["baseRefName"] = json!("release");
+                    fs::write(path, reply.to_string())?;
+                }
+            }
+            Case::CheckFailure => {
+                if n == 1 {
+                    assert!(task.prompt.contains("both-intents"));
+                }
+                fs::write(readme, readme_with("not fixed", "last"))?;
+            }
+            Case::Markers => {
+                if !n.is_multiple_of(2) {
+                    assert!(task.prompt.contains("left conflict markers"));
+                }
+            }
+            case => panic!("the model shouldn't run for {case:?}"),
+        }
+        Ok(Ran::new(
+            "Tried to resolve the conflict",
+            Some("fake-model".into()),
+        ))
+    }
+}
+
+// Real GitHub adapter with short polls and counters so the test doesn't need fixed sleeps.
+struct FastPulls {
+    inner: ProfilePulls,
+    polled: AtomicUsize,
+    commented: AtomicUsize,
+}
+
+#[async_trait]
+impl PullRequests for FastPulls {
+    async fn open(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+    ) -> Result<Opened> {
+        self.inner.open(share, ask, issues, asked).await
+    }
+
+    async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>> {
+        self.inner.find(share, ask).await
+    }
+
+    async fn status(&self, share: &str, number: u64) -> Result<Status> {
+        let status = self.inner.status(share, number).await?;
+        self.polled.fetch_add(1, Ordering::SeqCst);
+        Ok(status)
+    }
+
+    async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
+        self.inner.merge_repository(share).await
+    }
+
+    async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
+        self.inner.comment(share, id, body).await?;
+        self.commented.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
+        self.inner.request_reviews(share, number, logins).await
+    }
+
+    fn poll(&self) -> Duration {
+        Duration::from_millis(50)
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    git_at("-C", dir, args)
+}
+
+fn bare_git(dir: &Path, args: &[&str]) -> String {
+    git_at("--git-dir", dir, args)
+}
+
+fn git_at(location_flag: &str, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg(location_flag)
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn commit(dir: &Path, path: &str, text: &str, subject: &str) {
+    fs::write(dir.join(path), text).unwrap();
+    git(dir, &["add", "--", path]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@test",
+            "commit",
+            "-qm",
+            subject,
+        ],
+    );
+}
+
+fn readme_with(first: &str, last: &str) -> String {
+    format!("{first}\nline two\nline three\n{last}\n")
+}
+
+fn reply(gh: &Path, state: &str, mergeable: &str, base: &str, head: &str) {
+    let nodes = json!([{
+        "number": 7, "state": state, "headRefOid": head,
+        "url": "https://github.com/acme/app/pull/7"
+    }]);
+    let answer = json!({"data": {
+        "repository": {
+            "pullRequests": {"nodes": nodes},
+            "pullRequest": {
+                "id": "PR_7", "state": state, "mergeable": mergeable, "baseRefName": "main",
+                "baseRefOid": base, "headRefName": BRANCH, "headRefOid": head,
+                "isCrossRepository": false
+            }
+        },
+        "addComment": {"clientMutationId": null}
+    }});
+    fs::write(gh.join("answer.json"), answer.to_string()).unwrap();
+}
+
+fn comments(gh: &Path) -> Vec<String> {
+    let calls = fs::read_to_string(gh.join("calls.jsonl")).unwrap();
+    assert!(
+        calls.contains("state mergeable"),
+        "didn't ask for mergeability: {calls}"
+    );
+    calls
+        .lines()
+        .filter_map(|line| {
+            let call: Value = serde_json::from_str(line).ok()?;
+            if !call["query"].as_str()?.contains("addComment") {
+                return None;
+            }
+            assert_eq!(call["variables"]["id"], "PR_7");
+            Some(call["variables"]["body"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+async fn wait_for(case: Case, what: &str, ready: impl Fn() -> bool) {
+    timeout(Duration::from_secs(30), async {
+        while !ready() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case:?}: timed out waiting for {what}"));
+}
+
+#[test]
+fn pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = tmp.path();
+    let fake = gh.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
+    let script = if cfg!(windows) {
+        r#"@echo off
+if "%~1"=="auth" (
+  echo fake-token
+  exit /b 0
+)
+findstr "^" >> "%~dp0calls.jsonl"
+echo. >> "%~dp0calls.jsonl"
+type "%~dp0answer.json"
+"#
+    } else {
+        r#"#!/bin/sh
+case "$1" in
+  auth) echo fake-token; exit 0 ;;
+esac
+cd "$(dirname "$0")" || exit 1
+cat >> calls.jsonl
+echo >> calls.jsonl
+cat answer.json
+"#
+    };
+    fs::write(
+        &fake,
+        if cfg!(windows) {
+            script.replace('\n', "\r\n")
+        } else {
+            script.to_owned()
+        },
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // SAFETY: this binary has one test and the runtime is not started yet.
+    unsafe { std::env::set_var("PROOFKIN_GH", fake) };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for case in [
+                Case::Clean,
+                Case::Resolved,
+                Case::Markers,
+                Case::CheckFailure,
+                Case::Off,
+                Case::NoModel,
+                Case::Retargeted,
+            ] {
+                run_case(gh, case).await;
+            }
+        });
+}
+
+async fn run_case(gh: &Path, case: Case) {
+    let temp = tempfile::tempdir().unwrap();
+    let origin = temp.path().join("origin");
+    let seed = temp.path().join("seed");
+    let clone = temp.path().join("clone");
+    git(
+        temp.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--initial-branch=main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            seed.to_str().unwrap(),
+        ],
+    );
+    git(&seed, &["config", "core.autocrlf", "false"]);
+    commit(
+        &seed,
+        "README.md",
+        &readme_with("original", "last"),
+        "initial",
+    );
+    git(&seed, &["push", "-q", "origin", "main"]);
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git(&clone, &["config", "core.autocrlf", "false"]);
+    let initial = git(&clone, &["rev-parse", "HEAD"]);
+    let check = if cfg!(windows) {
+        r#"findstr /c:"both intents" README.md"#
+    } else {
+        "grep -F 'both intents' README.md"
+    };
+    let wt = Worktree::create(&clone, &temp.path().join("worktrees"), BRANCH)
+        .await
+        .unwrap();
+    fs::write(wt.path.join("README.md"), readme_with("ours", "last")).unwrap();
+    let (worked, _) = wt.commit("Signed work").await.unwrap();
+    // The branch has an open PR before GitHub starts reporting conflicts. Start from it,
+    // so the fake GitHub CLI only needs to accept stdin JSON, not multiline argv on Windows.
+    git(&clone, &["push", "-q", "origin", BRANCH]);
+    let signed = worked.commit.as_ref().unwrap().clone();
+    let boss_key = SecretKey::generate();
+    let worker_key = SecretKey::generate();
+    let mut record = Evidence::new(
+        EvidenceKind::Task,
+        "worker",
+        worker_key.public(),
+        boss_key.public(),
+        1,
+    );
+    record.git = Some(worked);
+    record.provider = Some(Provider::Copilot);
+    record.checks.push(CheckResult {
+        name: CHECK.into(),
+        command: check.into(),
+        exit_code: Some(0),
+        passed: true,
+        millis: 1,
+        output: String::new(),
+    });
+    let record = record.sign("Signed work", &worker_key);
+    let note = serde_json::to_string(&record).unwrap();
+    wt.note(&signed, &note).await.unwrap();
+    drop(wt);
+
+    let mut profile = Profile::open_in(&temp.path().join("home"), "worker").unwrap();
+    profile.config.github = Some(GithubAuth::Gh {
+        user: "worker".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let pulls = Arc::new(FastPulls {
+        inner: ProfilePulls::new(profile),
+        polled: AtomicUsize::new(0),
+        commented: AtomicUsize::new(0),
+    });
+    let resolver = Arc::new(Resolver {
+        case,
+        gh: gh.to_owned(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut worker = AgentConfig::new("worker", worker_key);
+    worker.network = Network::Local;
+    worker.worktrees_dir = temp.path().join("maintenance");
+    worker.pulls = Some(pulls.clone());
+    if !matches!(case, Case::NoModel | Case::Clean) {
+        worker.executor = Some(resolver.clone());
+    }
+    worker
+        .shares
+        .add_with(
+            "app",
+            &clone,
+            Access::Full,
+            [(CHECK.to_owned(), check.to_owned())].into(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.trust.allow(TrustedPeer {
+        name: "boss".into(),
+        id: boss_key.public(),
+        addrs: Default::default(),
+        can_delegate: true,
+        tasks_per_hour: 10,
+        access: Access::Full,
+        shares: vec!["app".into()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    let mut boss = AgentConfig::new("boss", boss_key);
+    boss.network = Network::Local;
+    boss.trust.allow(TrustedPeer {
+        name: "worker".into(),
+        id: worker.secret_key.public(),
+        addrs: Default::default(),
+        can_delegate: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+
+    fs::write(gh.join("calls.jsonl"), "").unwrap();
+    reply(gh, "OPEN", "UNKNOWN", &initial, &signed);
+    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
+    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for(case, "the peer handshake", || {
+        !boss.peers().is_empty() && !worker.peers().is_empty()
+    })
+    .await;
+    let mut task = LlmTask::new(Provider::Copilot, "Open the pull request").in_share("app");
+    task.pull_request = Some(Box::new(PullRequestAsk {
+        branch: BRANCH.into(),
+        commit: signed.clone(),
+        title: "Signed work".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: case == Case::Off,
+    }));
+    let original_ask = task.clone();
+    let wait = boss
+        .send_task(
+            worker.id(),
+            task,
+            Some(Origin {
+                run: None,
+                step: Some("ship".into()),
+                task: None,
+            }),
+        )
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let mut progress = Vec::new();
+        let done = wait.finish(|p| progress.push(p)).await.unwrap();
+        (done, progress)
+    });
+    let polled = || pulls.polled.load(Ordering::SeqCst);
+    let commented = || pulls.commented.load(Ordering::SeqCst);
+    wait_for(case, "the open PR to be polled", || {
+        polled() >= 2 || task.is_finished()
+    })
+    .await;
+    if task.is_finished() {
+        let (done, _) = task.await.unwrap();
+        panic!(
+            "{case:?}: the PR step stopped before polling: {}",
+            done.output
+        );
+    }
+    assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
+    assert_eq!(commented(), 0, "UNKNOWN is not CONFLICTING");
+
+    let main = if case == Case::Clean {
+        readme_with("original", "new last")
+    } else {
+        readme_with("theirs", "last")
+    };
+    commit(&seed, "README.md", &main, "Base moves");
+    git(&seed, &["push", "-q", "origin", "main"]);
+    if case == Case::Retargeted {
+        git(&seed, &["push", "-q", "origin", "main:refs/heads/release"]);
+    }
+    let base = git(&seed, &["rev-parse", "HEAD"]);
+    reply(gh, "OPEN", "CONFLICTING", &base, &signed);
+    let should_comment = !matches!(case, Case::Off | Case::Retargeted);
+    if should_comment {
+        wait_for(case, "the maintenance comment", || commented() > 0).await;
+    } else if case == Case::Retargeted {
+        wait_for(case, "the model to start resolving", || {
+            resolver.calls.load(Ordering::SeqCst) > 0
+        })
+        .await;
+    }
+    let after = polled();
+    wait_for(case, "three more polls on the same base", || {
+        polled() >= after + 3
+    })
+    .await;
+    assert_eq!(
+        commented(),
+        usize::from(should_comment),
+        "{case:?}: repeated the same base"
+    );
+    assert!(
+        !task.is_finished(),
+        "the PR step must keep waiting for a person"
+    );
+
+    let head = bare_git(&origin, &["rev-parse", BRANCH]);
+    let posted = comments(gh);
+    if matches!(case, Case::Clean | Case::Resolved) {
+        assert_ne!(head, signed, "{posted:?}");
+        assert_eq!(git(&clone, &["rev-parse", BRANCH]), head);
+        assert_eq!(
+            bare_git(&origin, &["show", "-s", "--format=%P", &head]),
+            format!("{signed} {base}")
+        );
+        assert_eq!(
+            bare_git(&origin, &["show", "-s", "--format=%s", &head]),
+            format!("Merge main into {BRANCH}")
+        );
+        let file = bare_git(&origin, &["show", &format!("{head}:README.md")]);
+        if case == Case::Clean {
+            assert!(
+                file.starts_with("ours") && file.ends_with("new last"),
+                "{file}"
+            );
+            assert!(posted[0].contains("cleanly and pushed"), "{posted:?}");
+        } else {
+            assert!(
+                file.starts_with("both intents") && !file.contains("<<<<<<<"),
+                "{file}"
+            );
+            for want in [
+                "after resolving `README.md`",
+                "`fake-model`",
+                "Checks passed: `both-intents`",
+            ] {
+                assert!(posted[0].contains(want), "missing {want:?} in {posted:?}");
+            }
+        }
+        assert!(
+            posted[0].contains(&format!("signed work is the earlier commit `{signed}`")),
+            "{posted:?}"
+        );
+        assert!(
+            posted[0].contains("came after the sign-offs")
+                && posted[0].contains("A person still merges"),
+            "{posted:?}"
+        );
+        assert!(read_note(&clone, &head).await.unwrap().is_none());
+    } else {
+        assert_eq!(head, signed, "{case:?}");
+        assert_eq!(git(&clone, &["rev-parse", BRANCH]), signed, "{case:?}");
+        if should_comment {
+            assert!(
+                posted[0]
+                    .contains("conflicts with main in `README.md`: they need resolving by hand"),
+                "{posted:?}"
+            );
+        }
+    }
+    assert_eq!(
+        read_note(&clone, &signed).await.unwrap().unwrap().trim(),
+        note
+    );
+    assert_eq!(
+        git(&clone, &["rev-parse", "HEAD"]),
+        initial,
+        "the shared checkout didn't move"
+    );
+    assert_eq!(
+        resolver.calls.load(Ordering::SeqCst),
+        match case {
+            Case::Resolved | Case::Retargeted => 1,
+            Case::Markers | Case::CheckFailure => 2,
+            _ => 0,
+        },
+        "{case:?}"
+    );
+
+    if case == Case::Markers {
+        commit(&seed, "unrelated.txt", "new base\n", "Another base commit");
+        git(&seed, &["push", "-q", "origin", "main"]);
+        reply(
+            gh,
+            "OPEN",
+            "CONFLICTING",
+            &git(&seed, &["rev-parse", "HEAD"]),
+            &signed,
+        );
+        wait_for(case, "a comment on the new base", || commented() == 2).await;
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
+    }
+
+    reply(gh, "MERGED", "UNKNOWN", &base, &head);
+    let (done, progress) = timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(done.ok, "{case:?}: {}", done.output);
+    let updates: Vec<_> = progress
+        .iter()
+        .filter(|p| p.phase == Phase::PullRequest)
+        .map(|p| p.text.as_str())
+        .collect();
+    if case == Case::Off {
+        assert!(posted.is_empty());
+        assert!(!updates.iter().any(|text| text.contains("merging main")));
+    } else if case == Case::Retargeted {
+        assert!(posted.is_empty());
+        assert!(
+            updates
+                .iter()
+                .any(|text| text.contains("the reported conflict is out of date")),
+            "{updates:?}"
+        );
+    } else if matches!(case, Case::Clean | Case::Resolved) {
+        assert!(
+            updates.iter().any(|text| text.contains("and pushed")),
+            "{updates:?}"
+        );
+    } else {
+        assert!(
+            updates
+                .iter()
+                .any(|text| text.contains("they need resolving by hand")),
+            "{updates:?}"
+        );
+    }
+    let checks = progress
+        .iter()
+        .filter(|p| p.phase == Phase::Checking)
+        .count();
+    assert_eq!(
+        checks,
+        match case {
+            Case::Resolved | Case::Retargeted => 1,
+            Case::CheckFailure => 2,
+            _ => 0,
+        },
+        "{case:?}"
+    );
+    if case == Case::Clean {
+        let again = boss
+            .delegate_verified(worker.id(), original_ask)
+            .await
+            .unwrap();
+        assert!(
+            again.ok && again.output.contains("Pull request #7 was merged"),
+            "{}",
+            again.output
+        );
+        assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), head);
+    }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
