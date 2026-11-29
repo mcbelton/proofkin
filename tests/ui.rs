@@ -2815,6 +2815,247 @@ impl Executor for Builder {
     }
 }
 
+const SIGNOFF_PLAN: &str = "impl @worker:app build it
+ok after impl approve @me Sign it";
+
+fn signoff_peer(name: &str, id: iroh::EndpointId) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: true,
+        tasks_per_hour: 100,
+        access: Access::WorkspaceWrite,
+        shares: vec!["app".into()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+async fn signoff_worker(profile: &Profile, repo: &std::path::Path) -> Agent {
+    let mut config = AgentConfig::new("worker", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config
+        .trust
+        .allow(signoff_peer("boss", profile.identity().unwrap().public()));
+    config.executor = Some(Arc::new(Builder(Arc::new(Semaphore::new(0)))));
+    config.worktrees_dir = profile.dir.join("worktrees");
+    config
+        .shares
+        .add_with(
+            "app",
+            repo,
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    Agent::bind(config).await.unwrap().0
+}
+
+async fn signoff_page(profile: Profile, worker: Option<&Agent>) -> (ChatPage, ui::UiServer) {
+    let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.task_ids = Some(profile.task_ids_path());
+    if let Some(worker) = worker {
+        config.trust.allow(signoff_peer("worker", worker.id()));
+    }
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        workspace: profile.dir.clone(),
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    if let Some(worker) = worker {
+        agent.connect(worker.addr()).await.unwrap();
+        tokio::time::timeout(wait(), async {
+            while agent.peers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let (address, token) = server.url.split_once("/#t=").unwrap();
+    let port = address.rsplit_once(':').unwrap().1;
+    let page = ChatPage {
+        agent,
+        port: port.parse().unwrap(),
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+    (page, server)
+}
+
+async fn open_signoff(page: &ChatPage) -> String {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            if let Some(a) = state["approvals"].as_array().and_then(|a| a.first()) {
+                assert_eq!(a["plan_signoff"], true, "{a}");
+                assert!(a["patch"].is_null(), "state does not carry patches: {a}");
+                return format!("/api/approvals/{}", a["id"]);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an open owner sign-off")
+}
+
+async fn start_signoff(page: &ChatPage, text: &str) -> String {
+    let run = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(run.status, 200, "{}", run.body);
+    open_signoff(page).await
+}
+
+async fn get_signoff_changes(page: &ChatPage, approval: &str) -> Value {
+    let changes = page.call("GET", &format!("{approval}/changes"), None).await;
+    assert_eq!(changes.status, 200, "{}", changes.body);
+    changes.json()
+}
+
+#[tokio::test]
+async fn an_owner_signoff_shows_the_workers_signed_patch_and_file_counts() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    std::fs::write(repo.path().join("feature.txt"), b"old").unwrap();
+    std::fs::write(repo.path().join("changes.txt"), b"changelog").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    );
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let worker = signoff_worker(&profile, repo.path()).await;
+    let (page, server) = signoff_page(profile, Some(&worker)).await;
+    let plan = format!(
+        "{SIGNOFF_PLAN}
+review after ok,impl @worker:app apply=impl review it
+final after review approve @me Sign off the review"
+    );
+    let approval = start_signoff(&page, &plan).await;
+    let changes = get_signoff_changes(&page, &approval).await;
+    let steps = changes["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{changes}");
+    let step = &steps[0];
+    assert_eq!(step["step"], "impl");
+    assert_eq!(step["peer"], "worker");
+    assert_eq!(
+        step["files"],
+        json!([{ "path": "feature.txt", "added": 1, "removed": 1 }])
+    );
+    assert_eq!(step["verified"], true);
+    let patch = step["patch"].as_str().unwrap();
+    assert!(
+        patch.contains("-old") && patch.contains("+built"),
+        "{patch}"
+    );
+
+    let answer = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(
+        page.call("GET", &format!("{approval}/changes"), None)
+            .await
+            .status,
+        404
+    );
+    // The next sign-off is after the review, not impl. It still covers the work applied.
+    let approval = open_signoff(&page).await;
+    let changes = get_signoff_changes(&page, &approval).await;
+    let steps = changes["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["step"], "impl", "{changes}");
+    assert_eq!(steps[0]["patch"], patch);
+    assert!(steps.iter().all(|s| s["verified"] == true), "{changes}");
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_signoff_withholds_a_patch_altered_after_signing() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let worker = signoff_worker(&profile, repo.path()).await;
+    let (page, server) = signoff_page(profile.clone(), Some(&worker)).await;
+    let approval = start_signoff(&page, SIGNOFF_PLAN).await;
+    assert_eq!(
+        get_signoff_changes(&page, &approval).await["steps"][0]["verified"],
+        true
+    );
+
+    // Alter the patch the waiting run kept for a restart, leaving the signed evidence alone.
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    let progress = std::fs::read_dir(profile.runs_in_progress_dir())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
+    let patch = kept["patches"]["impl"].as_str().unwrap();
+    kept["patches"]["impl"] = json!(patch.replace("+built", "+altered"));
+    std::fs::write(progress, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+    let (page, server) = signoff_page(profile, None).await;
+    let approval = open_signoff(&page).await;
+    let changes = get_signoff_changes(&page, &approval).await;
+    assert_eq!(
+        changes,
+        json!({ "steps": [{
+        "step": "impl", "peer": "worker",
+        "files": [{ "path": "feature.txt", "added": null, "removed": null }],
+        "verified": false, "patch": null, "reason": "the patch isn't the one its peer signed"
+    }] })
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_signoff_with_no_earlier_work_lists_no_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page(profile, None).await;
+    let approval = start_signoff(&page, "ok approve @me Decide").await;
+    assert_eq!(
+        get_signoff_changes(&page, &approval).await,
+        json!({ "steps": [] })
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// A run that stopped resumes through the API: its details say what resuming it reuses and
 /// runs, each step as it ended and the steps it runs after, which step its failed review can
 /// send its work back to and what would run then, and the other folders the plan check
@@ -6018,6 +6259,22 @@ fn task_branches_say_whether_deleting_them_loses_work() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the task branch tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn the_signoff_card_lists_work_and_renders_the_patch_as_text() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/signoff_changes.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the sign-off changes tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

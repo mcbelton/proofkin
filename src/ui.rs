@@ -44,6 +44,7 @@ mod releases;
 mod retro;
 mod sessions;
 mod sharing;
+mod signoff_changes;
 mod tools;
 mod workers;
 mod workiq;
@@ -1205,6 +1206,7 @@ async fn start_inner(
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/previews", post(create_preview))
         .route("/api/approvals/{id}", post(answer_approval))
+        .route("/api/approvals/{id}/changes", get(signoff_changes::changes))
         .route("/api/ops", get(ops_state))
         .route("/api/monitors", post(add_monitor))
         .route("/api/monitors/{name}", delete(delete_monitor))

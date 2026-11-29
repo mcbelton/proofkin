@@ -407,10 +407,16 @@ pub struct ApprovalInfo {
     /// [`Agent::approval_preview`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<&'static str>,
+    /// The owner's own plan sign-off can show the work it was asked to approve.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_signoff: bool,
     /// It may also be answered by asking for changes (see [`Answer::Changes`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub changes: bool,
 }
+
+/// A local sign-off's snapshot of the steps that made the work it covers, in plan order.
+pub(crate) type ApprovalSteps = Arc<[(String, crate::plan::StepState)]>;
 
 /// How a person answers an approval request (see [`Agent::answer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +522,7 @@ struct IncomingApproval {
     requester: EndpointId,
     task_id: u64,
     preview: crate::preview::Sources,
+    steps: Option<ApprovalSteps>,
 }
 
 /// Most open approval requests one peer may have with this agent.
@@ -1875,7 +1882,7 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, false).await
+        self.ask_approval(peer, task_id, ask, false, None).await
     }
 
     /// Waits again for approval request `task_id`, which a plan run of this agent sent
@@ -1888,15 +1895,16 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, true).await
+        self.ask_approval(peer, task_id, ask, true, None).await
     }
 
-    async fn ask_approval(
+    pub(crate) async fn ask_approval(
         &self,
         peer: Option<EndpointId>,
         task_id: u64,
         ask: &ApprovalAsk,
         rejoin: bool,
+        steps: Option<ApprovalSteps>,
     ) -> Result<Delivered> {
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
@@ -1921,7 +1929,7 @@ impl Agent {
         );
         if target == me {
             self.inner
-                .add_approval(me, self.inner.name.clone(), task_id, ask.clone());
+                .add_approval(me, self.inner.name.clone(), task_id, ask.clone(), steps);
         } else {
             let sent = self
                 .inner
@@ -2029,6 +2037,16 @@ impl Agent {
             .get(&id)
             .map(|a| a.preview.clone())?;
         crate::preview::label(&sources).map(|_| crate::preview::site(&sources))
+    }
+
+    /// The earlier work shown only for an open, local plan sign-off.
+    pub(crate) fn approval_steps(&self, id: u64) -> Option<ApprovalSteps> {
+        self.inner
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|a| a.steps.clone())
     }
 
     /// Approves or rejects request `id`; the answer is signed with this agent's key.
@@ -3019,6 +3037,7 @@ impl Inner {
         from: String,
         task_id: u64,
         ask: ApprovalAsk,
+        steps: Option<ApprovalSteps>,
     ) -> bool {
         let ApprovalAsk {
             title,
@@ -3064,11 +3083,13 @@ impl Inner {
                         title: title.chars().take(200).collect(),
                         text: text.chars().take(MAX_APPROVAL_TEXT).collect(),
                         preview: crate::preview::label(&preview),
+                        plan_signoff: steps.is_some(),
                         changes,
                     },
                     requester,
                     task_id,
                     preview,
+                    steps,
                 },
             );
         }
@@ -3572,7 +3593,7 @@ impl Inner {
                 progress: None,
             },
         );
-        self.add_approval(me, self.name.clone(), task_id, ask);
+        self.add_approval(me, self.name.clone(), task_id, ask, None);
         let mut guard = CancelOnDrop {
             inner: self.clone(),
             peer: me,
@@ -6129,7 +6150,7 @@ async fn run_connection(
                         preview,
                         changes,
                     };
-                    if !inner.add_approval(peer_id, name.clone(), task_id, ask) {
+                    if !inner.add_approval(peer_id, name.clone(), task_id, ask, None) {
                         let msg = Message::TaskResult {
                             task_id,
                             ok: false,
