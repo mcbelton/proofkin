@@ -88,12 +88,23 @@ def failed_output(output):
     """{test id: its lines of `cargo test` output} for each failed test.
 
     A section runs from the `---- name stdout ----` line to the next such line, the
-    `failures:` list or the next test target. A test that runs itself as a child process
-    prints the child's own `failures:` and sections inside its panic message: a `failures:`
-    line followed by a section header belongs to that report and is kept.
+    target's `failures:` list of names or the next test target. A test that runs itself as
+    a child process prints the child's whole report inside its panic message: its sections,
+    its own `failures:` lists and, if the child doesn't capture output, the child's panic
+    after them. So only the last list of names before the next target ends a section.
     """
-    sections, target, current = {}, "?", None
     lines = output.splitlines()
+    ends, last = set(), None
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*(?:Running |Doc-tests )", line):
+            ends.add(last)
+            last = None
+        elif re.match(r"^failures:\s*$", line):
+            following = next((rest for rest in lines[i + 1:] if rest.strip()), "")
+            if not re.match(r"^---- \S+ stdout ----$", following):
+                last = i
+    ends.add(last)
+    sections, target, current = {}, "?", None
     for i, line in enumerate(lines):
         running = re.match(r"^\s*Running (?:unittests )?(\S+)", line)
         if running:
@@ -107,10 +118,8 @@ def failed_output(output):
             current = sections.setdefault(f"{target}::{short_name(header.group(1))}", [])
             current.append(line)
             continue
-        if re.match(r"^failures:\s*$", line):
-            following = next((rest for rest in lines[i + 1:] if rest.strip()), "")
-            if not re.match(r"^---- \S+ stdout ----$", following):
-                current = None
+        if i in ends:
+            current = None
         if current is not None:
             current.append(line)
     return sections
