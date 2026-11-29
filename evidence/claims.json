@@ -66,9 +66,10 @@
     {
       "id": "JOIN-1",
       "area": "network",
-      "claim": "A worker reviews a signed machine invite and its local check commands before provisioning. Missing tools or sign-ins leave its setup untouched. An accepted invite configures models, repositories, checks and folder limits, grants the boss full access to the invited folders only, and can start the worker to run verified steps. A replay grants no access.",
+      "claim": "A worker reviews a signed machine invite and its local check commands before provisioning. Missing tools or sign-ins leave its setup untouched. An accepted invite configures models, repositories, checks and folder limits, grants the boss full access to the invited folders only, and can start the worker to run verified steps. If the boss is unreachable after preparation, the same join command reuses and fast-forwards the prepared folders and presents the secret again. A different invite, extra peers, and other or moved folders cannot use that pending setup. A replay of an accepted invite grants no access.",
       "tests": [
         "agents::join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check",
+        "agents::join_retries_the_same_invite_and_fast_forwards_the_prepared_folders",
         "agents::join_lists_the_boss_folders_and_commands_before_asking_and_declining_changes_nothing",
         "agents::join_yes_skips_the_prompt_but_still_checks_the_provider_sign_in",
         "agents::join_with_a_missing_tool_leaves_the_profile_and_folders_untouched"
