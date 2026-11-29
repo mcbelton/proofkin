@@ -1,25 +1,51 @@
 //! The user's machine-wide queue for running a share's check commands.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::future::Future;
+use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const HISTORY_LEN: usize = 5;
+const DEFAULT_QUICK_SECS: u64 = 30;
+const QUICK_OVERRUN: Duration = Duration::from_secs(60);
 pub(crate) const SLOTS_ENV: &str = "PROOFKIN_CHECK_SLOTS";
+pub(crate) const QUICK_SECS_ENV: &str = "PROOFKIN_CHECK_SLOTS_QUICK_SECS";
 
 pub(crate) struct CheckSlots {
     pub home: PathBuf,
     pub limit: NonZeroUsize,
+    pub quick_secs: u64,
 }
 
 pub(crate) struct Slot {
     pub waited: Option<Duration>,
     _lock: File,
 }
+
+pub(crate) struct CheckHistory {
+    dir: PathBuf,
+    check_id: String,
+    quick_limit: Duration,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RunDuration {
+    millis: u64,
+    finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overrun: Option<String>,
+}
+
+type Durations = BTreeMap<String, Vec<RunDuration>>;
 
 struct Ticket {
     number: u64,
@@ -46,7 +72,26 @@ impl CheckSlots {
             }
             Err(e) => return Err(e).with_context(|| format!("reading {SLOTS_ENV}")),
         };
-        Ok(Self { home, limit })
+        let quick_secs = match std::env::var(QUICK_SECS_ENV) {
+            Ok(value) => value
+                .parse()
+                .with_context(|| format!("{QUICK_SECS_ENV} must be a non-negative whole number"))?,
+            Err(std::env::VarError::NotPresent) => DEFAULT_QUICK_SECS,
+            Err(e) => return Err(e).with_context(|| format!("reading {QUICK_SECS_ENV}")),
+        };
+        Ok(Self {
+            home,
+            limit,
+            quick_secs,
+        })
+    }
+
+    pub fn history(&self, name: &str, command: &str) -> CheckHistory {
+        CheckHistory {
+            dir: self.home.join("check-slots"),
+            check_id: format!("{name}:{}", crate::evidence::sha256_hex(command.as_bytes())),
+            quick_limit: Duration::from_secs(self.quick_secs),
+        }
     }
 
     /// Dropping this future leaves at most an unlocked ticket for the next waiter to reap.
@@ -84,7 +129,7 @@ impl CheckSlots {
         // The queue and slot files stay in place: deleting a locked file could let two
         // processes lock different files by the same name. The queue lock is never held
         // across an await and orders new tickets with respect to admissions.
-        let Some(_queue) = try_lock(&dir.join("queue.lock"))? else {
+        let Some(_queue) = try_lock_queue(dir)? else {
             return Ok(Admission::Retry);
         };
         let mut tickets = Vec::new();
@@ -147,6 +192,95 @@ impl CheckSlots {
     }
 }
 
+impl CheckHistory {
+    pub fn is_quick(&self) -> bool {
+        if self.quick_limit.is_zero() {
+            return false;
+        }
+        // Writers replace the file atomically, so a quick check need not take the queue lock.
+        match read_durations(&self.dir.join("durations.json")) {
+            Ok(durations) => durations.get(&self.check_id).is_some_and(|runs| {
+                runs.len() == HISTORY_LEN
+                    && runs.iter().all(|run| {
+                        run.finished
+                            && run.overrun.is_none()
+                            && Duration::from_millis(run.millis) < self.quick_limit
+                    })
+            }),
+            Err(error) => {
+                eprintln!("could not read check durations: {error:#}");
+                false
+            }
+        }
+    }
+
+    pub async fn watch_quick<T>(&self, work: impl Future<Output = T>) -> (T, Option<String>) {
+        let deadline = Instant::now() + QUICK_OVERRUN;
+        tokio::pin!(work);
+        let overrun_id = || Uuid::new_v4().to_string();
+        tokio::select! {
+            biased;
+            result = &mut work => (result, (Instant::now() >= deadline).then(overrun_id)),
+            () = tokio::time::sleep_until(deadline) => {
+                // Publish a lower bound while the command is still running, even if it is
+                // later cancelled. Its final timing replaces this sample, not another run's.
+                let overrun = Some(overrun_id());
+                let (result, ()) = tokio::join!(
+                    work,
+                    self.record(QUICK_OVERRUN.as_millis() as u64, false, overrun.clone()),
+                );
+                (result, overrun)
+            }
+        }
+    }
+
+    pub async fn record(&self, millis: u64, finished: bool, overrun: Option<String>) {
+        let sample = RunDuration {
+            millis,
+            finished,
+            overrun,
+        };
+        if let Err(error) = self.save(sample).await {
+            eprintln!("could not record check duration: {error:#}");
+        }
+    }
+
+    async fn save(&self, sample: RunDuration) -> Result<()> {
+        let _queue = loop {
+            if let Some(lock) = try_lock_queue(&self.dir)? {
+                break lock;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        let path = self.dir.join("durations.json");
+        let mut durations = read_durations(&path)?;
+        let runs = durations.entry(self.check_id.clone()).or_default();
+        if sample.overrun.is_some() {
+            runs.retain(|run| run.overrun != sample.overrun);
+        }
+        runs.push(sample);
+        drop(runs.drain(..runs.len().saturating_sub(HISTORY_LEN)));
+        crate::store::write_atomic(&path, &serde_json::to_vec(&durations)?)
+    }
+}
+
+fn read_durations(path: &Path) -> Result<Durations> {
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(durations) => Ok(durations),
+            Err(e) => {
+                eprintln!(
+                    "ignoring invalid check durations at {}: {e}",
+                    path.display()
+                );
+                Ok(Durations::new())
+            }
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Durations::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 pub(crate) fn waiting_text(running: usize) -> String {
     let checks = if running == 1 { "check" } else { "checks" };
     format!("waiting for a check slot on this machine ({running} {checks} running)")
@@ -166,6 +300,10 @@ fn ticket_number(name: &str) -> Option<u64> {
         return None;
     }
     number.parse().ok()
+}
+
+fn try_lock_queue(dir: &Path) -> Result<Option<File>> {
+    try_lock(&dir.join("queue.lock"))
 }
 
 fn try_lock(path: &Path) -> Result<Option<File>> {
@@ -199,6 +337,7 @@ mod tests {
         CheckSlots {
             home: home.to_path_buf(),
             limit: NonZeroUsize::MIN,
+            quick_secs: DEFAULT_QUICK_SECS,
         }
     }
 
@@ -326,5 +465,126 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         false
+    }
+
+    async fn record_runs(history: &CheckHistory, millis: [u64; HISTORY_LEN]) {
+        for millis in millis {
+            history.record(millis, true, None).await;
+        }
+    }
+
+    async fn assert_waits(queue: &CheckSlots, name: &str, command: &str) {
+        let (report, waiting) = tokio::sync::oneshot::channel();
+        let mut report = Some(report);
+        let check = run_check_in(
+            Ok(queue),
+            name,
+            command,
+            &queue.home,
+            Duration::from_secs(5),
+            |state| {
+                assert!(matches!(state, CheckProgress::Waiting(1)));
+                report.take().unwrap().send(()).unwrap();
+            },
+        );
+        tokio::select! {
+            _ = check => panic!("the check should wait for the occupied slot"),
+            reported = tokio::time::timeout(Duration::from_secs(5), waiting) => {
+                reported.expect("the check reports its wait").unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_with_a_slow_run_in_its_last_five_waits() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = one_slot(home.path());
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let history = slots.history("test", "echo ready");
+        record_runs(&history, [30_000, 1_000, 1_000, 1_000, 1_000]).await;
+        assert_waits(&slots, "test", "echo ready").await;
+
+        history.record(29_999, true, None).await;
+        assert!(history.is_quick(), "the slow run has aged out");
+    }
+
+    #[tokio::test]
+    async fn a_check_without_five_runs_of_history_waits() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = one_slot(home.path());
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        assert_waits(&slots, "test", "echo ready").await;
+
+        let history = slots.history("test", "echo ready");
+        for _ in 0..4 {
+            history.record(1_000, true, None).await;
+        }
+        assert_waits(&slots, "test", "echo ready").await;
+    }
+
+    #[tokio::test]
+    async fn changing_a_checks_command_starts_a_new_history() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = one_slot(home.path());
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let history = slots.history("test", "echo ready");
+        record_runs(&history, [1_000; 5]).await;
+        assert!(history.is_quick());
+
+        assert_waits(&slots, "test", "echo changed").await;
+        assert_waits(&slots, "different name", "echo ready").await;
+    }
+
+    #[tokio::test]
+    async fn a_zero_quick_cutoff_makes_a_quick_check_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let mut slots = one_slot(home.path());
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let history = slots.history("test", "echo ready");
+        record_runs(&history, [1_000; 5]).await;
+        assert!(history.is_quick());
+
+        slots.quick_secs = 0;
+        assert_waits(&slots, "test", "echo ready").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overrunning_quick_check_makes_the_next_run_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = CheckSlots {
+            quick_secs: 120,
+            ..one_slot(home.path())
+        };
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let history = slots.history("test", "simulated check");
+        record_runs(&history, [90_000; 5]).await;
+        assert!(history.is_quick());
+
+        let first = history.watch_quick(tokio::time::sleep(Duration::from_secs(70)));
+        tokio::pin!(first);
+        tokio::select! {
+            _ = &mut first => panic!("the check is still running"),
+            () = tokio::time::sleep(Duration::from_secs(59)) => {}
+        }
+        assert!(history.is_quick());
+        tokio::select! {
+            _ = &mut first => panic!("the check is still running after the overrun"),
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        assert_waits(&slots, "test", "simulated check").await;
+
+        let ((), overrun) = first.await;
+        assert!(overrun.is_some());
+        history.record(70_000, true, overrun).await;
+        let durations = read_durations(&history.dir.join("durations.json")).unwrap();
+        let runs = &durations[&history.check_id];
+        assert_eq!(
+            runs.iter().map(|run| run.millis).collect::<Vec<_>>(),
+            [90_000, 90_000, 90_000, 90_000, 70_000],
+        );
+        assert!(
+            !history.is_quick(),
+            "the overrun stays slow even after it finishes"
+        );
     }
 }
