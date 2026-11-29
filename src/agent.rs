@@ -841,6 +841,7 @@ struct Inner {
     events: mpsc::UnboundedSender<Event>,
     private_chat: bool,
     chat_context_profile: Option<crate::profile::Profile>,
+    context_serve_timeout: Duration,
     context_slots: Arc<Semaphore>,
     #[cfg(test)]
     context_before_release: Mutex<Option<ContextReleasePause>>,
@@ -918,7 +919,7 @@ type Bound = (Agent, mpsc::UnboundedReceiver<Event>);
 
 impl Agent {
     pub async fn bind(config: AgentConfig) -> Result<Bound> {
-        Self::bind_accepting(config, None).await
+        Self::bind_accepting(config, None, context::TIMEOUT).await
     }
 
     /// Also listens for single-use machine invites, apart from ordinary peer connections.
@@ -926,12 +927,13 @@ impl Agent {
         config: AgentConfig,
         invites: crate::invite::Acceptor,
     ) -> Result<Bound> {
-        Self::bind_accepting(config, Some(invites)).await
+        Self::bind_accepting(config, Some(invites), context::TIMEOUT).await
     }
 
     async fn bind_accepting(
         config: AgentConfig,
         invites: Option<crate::invite::Acceptor>,
+        context_serve_timeout: Duration,
     ) -> Result<Bound> {
         let builder = match config.network {
             Network::Internet => Endpoint::builder(presets::N0),
@@ -959,6 +961,7 @@ impl Agent {
             events,
             private_chat: config.private_chat,
             chat_context_profile: config.chat_context_profile,
+            context_serve_timeout,
             context_slots: Arc::new(Semaphore::new(8)),
             #[cfg(test)]
             context_before_release: Mutex::new(None),
@@ -5430,7 +5433,8 @@ async fn run_connection(
                         tokio::spawn(async move {
                             // No stream error, query, excerpt, or citation goes to any log or event.
                             let _ = tokio::time::timeout(
-                                context::TIMEOUT, inner.serve_context(peer_id, conn_id, send, recv, slot),
+                                inner.context_serve_timeout,
+                                inner.serve_context(peer_id, conn_id, send, recv, slot),
                             ).await;
                         });
                     }
@@ -5783,10 +5787,11 @@ mod tests {
             })
             .unwrap();
         source.chat_context_profile = Some(profile.clone());
-        let (source, _events) = Agent::bind(source).await.unwrap();
+        // The reply is deliberately paused for a profile edit, not a test of the wire timeout.
+        let deadline = Duration::from_secs(300);
+        let (source, _events) = Agent::bind_accepting(source, None, deadline).await.unwrap();
         let (boss, _events) = Agent::bind(boss).await.unwrap();
         boss.connect(source.addr()).await.unwrap();
-        let deadline = Duration::from_secs(10);
         let conn = tokio::time::timeout(deadline, async {
             loop {
                 let conn = boss

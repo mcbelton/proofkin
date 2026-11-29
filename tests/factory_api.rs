@@ -6,10 +6,13 @@
 //! status code its contract lists and a body that fits its schema. Its own test binary
 //! because it sets this process's environment (profiles home, secrets in files).
 
+mod common;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::wait;
 use proofkin::evidence::{Evidence, EvidenceKind};
 use proofkin::factory::FactoryStore;
 use proofkin::factory::adversarial::{self, Seeds};
@@ -394,7 +397,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     .await;
 
     // The owner signs it off under Waiting for your approval.
-    let asked = tokio::time::timeout(Duration::from_secs(20), async {
+    let asked = tokio::time::timeout(wait(), async {
         loop {
             if let Some(a) = agent.approvals().into_iter().next() {
                 return a;
@@ -597,7 +600,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         )
         .await;
     assert_eq!(made["version"], "1.0.1");
-    let asked = tokio::time::timeout(Duration::from_secs(20), async {
+    let asked = tokio::time::timeout(wait(), async {
         loop {
             if let Some(a) = agent.approvals().into_iter().next() {
                 return a;
@@ -917,7 +920,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     config.trust = alice_trust;
     config.publisher = Some(publisher.clone());
     let (alice, _alice_events) = Agent::bind(config).await.unwrap();
-    let listed = tokio::time::timeout(Duration::from_secs(20), async {
+    let listed = tokio::time::timeout(wait(), async {
         // Establish the connection explicitly instead of polling after allow's background
         // dial, which doesn't report connection failures to the test.
         alice

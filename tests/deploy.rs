@@ -4,12 +4,15 @@
 //! delegates, keeps to its budgets, and takes only its owner's canary tasks until its canary
 //! passes (docs/agent-factory.md, sections 9 and 11).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::factory::blueprint::Budgets;
 use proofkin::factory::deploy::{Deployed, Pinned};
@@ -152,7 +155,7 @@ async fn world(deployed: Arc<Deployed>) -> World {
     for a in [&owner, &bob] {
         a.connect(worker.addr()).await.unwrap();
     }
-    wait(|| owner.peers().len() == 1 && bob.peers().len() == 1).await;
+    wait_until(|| owner.peers().len() == 1 && bob.peers().len() == 1).await;
     World {
         _tmp: tmp,
         model,
@@ -163,8 +166,8 @@ async fn world(deployed: Arc<Deployed>) -> World {
     }
 }
 
-async fn wait(done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+async fn wait_until(done: impl Fn() -> bool) {
+    tokio::time::timeout(wait(), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

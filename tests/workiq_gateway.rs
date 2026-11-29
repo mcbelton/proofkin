@@ -5,6 +5,8 @@
 //! for the changes the owner signs off. Its own test binary because the tests use the file
 //! secret store, chosen through the environment.
 
+mod common;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +18,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use common::wait;
 use proofkin::agent::Answer;
 use proofkin::evidence::sha256_hex;
 use proofkin::mcp::McpServer;
@@ -979,12 +982,13 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     for agent in [&boss, &partner] {
         agent.connect(helper.addr()).await.unwrap();
     }
-    for _ in 0..500 {
-        if [&boss, &partner].iter().all(|a| a.peers().len() == 1) {
-            break;
+    tokio::time::timeout(wait(), async {
+        while ![&boss, &partner].iter().all(|a| a.peers().len() == 1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .expect("boss and partner connected to the helper");
     let mut task = LlmTask::new(Provider::Copilot, "find the launch budget");
     task.share = Some("app".into());
     task.mcp = vec!["workiq".into()];
@@ -1109,8 +1113,8 @@ struct Team {
 }
 
 impl Team {
-    /// With each change waiting `wait` for its sign-off (none: the profile's 5 minutes).
-    async fn start(wait: Option<Duration>) -> Team {
+    /// With each change waiting `change_wait` for its sign-off (none: the profile's 5 minutes).
+    async fn start(change_wait: Option<Duration>) -> Team {
         let (fake, endpoints) = start().await;
         let dir = tempfile::tempdir().unwrap();
         let profiles = dir.path().join("profiles");
@@ -1121,7 +1125,7 @@ impl Team {
         worker.config.owner = Some("boss".into());
         worker.config.workiq_from_owner = true;
         worker.save().unwrap();
-        let gateway = match wait {
+        let gateway = match change_wait {
             Some(wait) => Gateway::with_change_wait(worker, endpoints, wait),
             None => Gateway::with_endpoints(worker, endpoints),
         };
@@ -1157,12 +1161,13 @@ impl Team {
         config.trust = trusts_helper;
         let (boss, events) = Agent::bind(config).await.unwrap();
         boss.connect(helper.addr()).await.unwrap();
-        for _ in 0..500 {
-            if boss.peers().len() == 1 && helper.peers().len() == 1 {
-                break;
+        tokio::time::timeout(wait(), async {
+            while boss.peers().len() != 1 || helper.peers().len() != 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        })
+        .await
+        .expect("boss and helper connected");
         Team {
             dir,
             fake,
@@ -1189,20 +1194,37 @@ impl Team {
 
     /// The first approval request waiting for boss.
     async fn asked(&self) -> ApprovalInfo {
-        for _ in 0..3000 {
-            if let Some(asked) = self.boss.approvals().into_iter().next() {
-                return asked;
+        tokio::time::timeout(wait(), async {
+            loop {
+                if let Some(asked) = self.boss.approvals().into_iter().next() {
+                    return asked;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("boss was never asked to sign off a change");
+        })
+        .await
+        .expect("boss was never asked to sign off a change")
+    }
+
+    async fn wait_for_calls(&self) -> Vec<(String, Value)> {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let calls = self.fake.calls.lock().unwrap().clone();
+                if !calls.is_empty() {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Work IQ received the notice")
     }
 
     /// What boss's agent tells its user next.
     async fn next_event(&mut self) -> Event {
-        tokio::time::timeout(Duration::from_secs(60), self.events.recv())
+        tokio::time::timeout(wait(), self.events.recv())
             .await
-            .expect("an event within a minute")
+            .expect("boss's agent sent an event")
             .expect("boss's agent is running")
     }
 
@@ -1492,14 +1514,7 @@ async fn a_held_change_is_told_in_the_owners_teams_chat_once_and_waits_no_longer
 
     // One notice, in the chat: who waits for which sign-off, for which task, and how to
     // answer it; nothing of the change or the task's prompt.
-    let mut calls = Vec::new();
-    for _ in 0..1500 {
-        calls = team.fake.calls.lock().unwrap().clone();
-        if !calls.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let calls = team.wait_for_calls().await;
     assert_eq!(calls.len(), 1, "{calls:?}");
     let text = "helper waits for your sign-off of \"Microsoft 365 change from helper\" (task \
                 #12). Answer it in Proofkin's web UI or with /approve in the agent's terminal. \
@@ -1516,18 +1531,21 @@ async fn a_held_change_is_told_in_the_owners_teams_chat_once_and_waits_no_longer
     );
     // Audited as a notice, for the worker, once Work IQ sent it.
     let audit = profiles.join("helper").join("workiq-audit.jsonl");
-    let mut notices = Vec::new();
-    for _ in 0..1500 {
-        notices = read(&audit)
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.purpose == "notice")
-            .collect();
-        if !notices.is_empty() {
-            break;
+    let notices = tokio::time::timeout(wait(), async {
+        loop {
+            let notices: Vec<_> = read(&audit)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.purpose == "notice")
+                .collect();
+            if !notices.is_empty() {
+                return notices;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .expect("the notice was audited");
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(
         (notices[0].tool.as_str(), notices[0].outcome.as_str()),
@@ -1556,14 +1574,7 @@ async fn a_workers_notice_goes_with_its_owners_account_where_its_owner_chose() {
     let running = team.task(None, vec![("create_entity", booking())]);
 
     let asked = team.asked().await;
-    let mut calls = Vec::new();
-    for _ in 0..1500 {
-        calls = team.fake.calls.lock().unwrap().clone();
-        if !calls.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let calls = team.wait_for_calls().await;
     assert_eq!(calls.len(), 1, "{calls:?}");
     let (tool, arguments) = &calls[0];
     assert_eq!(tool, "do_action");

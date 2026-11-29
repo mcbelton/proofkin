@@ -3,12 +3,15 @@
 //! folder it shares for evaluations, and grades what comes back (docs/agent-factory.md,
 //! section 7).
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::wait;
 use proofkin::factory::blueprint::{Blueprint, SCHEMA, from_value};
 use proofkin::factory::build::Build;
 use proofkin::factory::deploy::{self, Deployed, Pinned};
@@ -406,7 +409,7 @@ impl Pair {
         worker_agent.learn_offers(model.as_ref()).await;
         let (boss_agent, boss_events) = boss.start().await;
         boss_agent.connect(worker_agent.addr()).await.unwrap();
-        wait(|| boss_agent.peers().iter().any(|p| p.id == worker_agent.id())).await;
+        wait_until(|| boss_agent.peers().iter().any(|p| p.id == worker_agent.id())).await;
         let reports = tmp.path().join("reports");
         std::fs::create_dir_all(&reports).unwrap();
         let mut folders = ShareStore::with_data(tmp.path().join("data").join("boss"));
@@ -485,7 +488,7 @@ impl Pair {
             worker: self.worker.id(),
             store: self.store.clone(),
             judges,
-            ready_wait: Duration::from_secs(20),
+            ready_wait: wait(),
         }
     }
 
@@ -494,8 +497,8 @@ impl Pair {
     }
 }
 
-async fn wait(done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+async fn wait_until(done: impl Fn() -> bool) {
+    tokio::time::timeout(wait(), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -714,7 +717,7 @@ async fn the_report_recommends_the_cheapest_candidate_that_meets_every_threshold
     model.once = Mutex::new(vec![("fake-small", "I couldn't find a risk.")]);
     let model = Arc::new(model);
     let pair = Pair::new(model.clone(), Duration::from_secs(2)).await;
-    wait(|| {
+    wait_until(|| {
         pair.boss_agent.peers().iter().any(|p| {
             p.offers
                 .get(&Provider::Copilot)
@@ -852,9 +855,7 @@ async fn an_evaluation_goes_on_after_its_agent_restarts_and_runs_no_case_twice()
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(20), sent.notified())
-        .await
-        .unwrap();
+    tokio::time::timeout(wait(), sent.notified()).await.unwrap();
     // The agent stops: what it sent is left running on the worker.
     pair.boss_agent.shutdown().await;
     running.abort();
@@ -871,7 +872,7 @@ async fn an_evaluation_goes_on_after_its_agent_restarts_and_runs_no_case_twice()
     // It starts again, with the same key, and the evaluation goes on.
     let (boss, _events) = pair.boss.start().await;
     boss.connect(pair.worker.addr()).await.unwrap();
-    wait(|| boss.peers().iter().any(|p| p.id == pair.worker.id())).await;
+    wait_until(|| boss.peers().iter().any(|p| p.id == pair.worker.id())).await;
     let unfinished = runner::unfinished(&pair.store, "notes", &journal.build)
         .unwrap()
         .unwrap();
@@ -982,7 +983,7 @@ async fn a_plan_step_proves_an_agent_kept_as_code_with_the_built_in_checks() {
     helper.set_shares(shares);
     let (boss, _be) = boss.start().await;
     boss.connect(helper.addr()).await.unwrap();
-    wait(|| {
+    wait_until(|| {
         boss.peers()
             .iter()
             .any(|p| p.shares.iter().any(|s| s.name == "repo"))

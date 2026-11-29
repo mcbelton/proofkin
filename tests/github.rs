@@ -6,11 +6,12 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use proofkin::audit::{AuditEntry, AuditLog, Outcome};
 use proofkin::evidence::{Evidence, EvidenceKind};
 use proofkin::github::{
-    CloneUpdate, ClosingPr, FETCH_AGE, FileChange, GithubCredentials, RepoStore, branch_changes,
+    CloneUpdate, ClosingPr, FileChange, GithubCredentials, RepoStore, branch_changes,
     branch_states, link_url, task_branches, unlink,
 };
 use proofkin::worktree::Worktree;
@@ -521,7 +522,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
 
     // Before a task starts in it, the clone gets the repository's latest commit, fetching
     // it unless it fetched a moment ago (so tasks starting together fetch once)...
-    let now = std::time::Duration::ZERO;
+    let now = Duration::ZERO;
     let short = |dir: &Path| git(dir, &["rev-parse", "--short", "HEAD"]);
     assert_eq!(
         creds.update_clone(&repo, now).await.unwrap(),
@@ -532,8 +533,9 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
     commit(&seed, "a.txt", "a\n", "a");
     commit(&seed, "b.txt", "b\n", "b");
     git(&seed, &["push", "-q", "origin", "main"]);
+    // Treat any previous fetch as fresh, regardless of how long the commits and push took.
     assert!(matches!(
-        creds.update_clone(&repo, FETCH_AGE).await.unwrap(),
+        creds.update_clone(&repo, Duration::MAX).await.unwrap(),
         CloneUpdate::Current { .. }
     ));
     assert_eq!(

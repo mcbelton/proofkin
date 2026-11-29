@@ -1,5 +1,7 @@
 //! Pull request maintenance against fake `gh` and a real local git remote.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use common::wait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::profile::GithubAuth;
@@ -225,7 +228,7 @@ fn comments(gh: &Path) -> Vec<String> {
 }
 
 async fn wait_for(case: Case, what: &str, ready: impl Fn() -> bool) {
-    timeout(Duration::from_secs(30), async {
+    timeout(wait(), async {
         while !ready() {
             sleep(Duration::from_millis(20)).await;
         }
@@ -467,7 +470,7 @@ async fn run_case(gh: &Path, case: Case) {
         update_off: case == Case::Off,
     }));
     let original_ask = task.clone();
-    let wait = boss
+    let pending = boss
         .send_task(
             worker.id(),
             task,
@@ -480,7 +483,7 @@ async fn run_case(gh: &Path, case: Case) {
         .unwrap();
     let task = tokio::spawn(async move {
         let mut progress = Vec::new();
-        let done = wait.finish(|p| progress.push(p)).await.unwrap();
+        let done = pending.finish(|p| progress.push(p)).await.unwrap();
         (done, progress)
     });
     let polled = || pulls.polled.load(Ordering::SeqCst);
@@ -624,10 +627,7 @@ async fn run_case(gh: &Path, case: Case) {
     }
 
     reply(gh, "MERGED", "UNKNOWN", &base, &head);
-    let (done, progress) = timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap();
+    let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
     assert!(done.ok, "{case:?}: {}", done.output);
     let updates: Vec<_> = progress
         .iter()

@@ -3610,6 +3610,11 @@ so they need Node.js but no LLM credentials. The multi-agent tests run real iroh
 endpoints on localhost in local mode, so they need no internet.
 `.\scripts\p2p.ps1 live-test` runs the end-to-end test over the internet.
 
+Use the shared `wait()` helper only for integration test timeouts that bound waiting for
+an expected result. The limit defaults to 300 seconds; set `PROOFKIN_TEST_WAIT_SECS` to
+override it in nonnegative whole seconds. A passing test continues as soon as the result
+arrives. Keep timeouts that check absence or timing fixed, with a comment explaining why.
+
 ## Evidence-driven development
 
 This section is about how Proofkin itself is built. To run EDD on your own projects with
