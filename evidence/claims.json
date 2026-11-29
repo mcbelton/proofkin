@@ -1305,13 +1305,17 @@
     {
       "id": "TRK-1",
       "area": "tracking",
-      "claim": "With a tracker linked (a repository and, optionally, a GitHub Project), each plan run is tracked on GitHub: the run gets an issue (or works on an existing one with track: #N; track: <title> names a new one and track: off leaves the run untracked) and each step a sub-issue of it (or an existing issue named with issue=#N, made a sub-issue of the run's), assigned to the profile's GitHub account and blocked by the issues of the steps it runs after. On the board each item says which agent does it (an Agent field, added if the board has none).       A later run on the same issue takes up its steps' open sub-issues again, unless a run at the same time works on them: then it makes its own. A sub-issue it takes up gets its step's title and text in that run, and a comment that the run took it over. A plan can't give two steps one issue, or a step the run's own.",
+      "claim": "With a tracker linked (a repository and, optionally, a GitHub Project), each plan run is tracked on GitHub: the run gets an issue (or works on an existing one with track: #N; track: <title> names a new one and track: off leaves the run untracked) and each step a sub-issue of it (or an existing issue named with issue=#N, made a sub-issue of the run's), assigned to the profile's GitHub account and blocked by the issues of the steps it runs after. On the board each item says which agent does it (an Agent field, added if the board has none).       A later run on the same issue takes up its steps' open sub-issues again, unless a run at the same time works on them: then it makes its own. A sub-issue it takes up gets its step's title and text in that run, and a comment that the run took it over. A plan can't give two steps one issue, or a step the run's own. An issue GitHub refuses to make (it answers no issue) is none: the run's problems say why, in GitHub's words (step <id> has no issue: GitHub refused it: ...), and nothing else is done with it. GitHub allows an issue 100 sub-issues: when the run's issue has that many, the run continues it in the issue a comment on it names with the marker <!-- proofkin:continued-in #M --> (written by the account or by someone who can push to the repository), and in that one's continuation while it is full too. If there is none, it makes a new one titled <title> (continued), with the full issue's labels, issue type and board status, whose text says it continues it (with the marker <!-- proofkin:continues #N -->), and comments the marker on the full issue. The step issues GitHub refused go under the continuation, the run is tracked there (Tracking the run on GitHub: issue #M, which continues #N (full)), and like a named issue it stays open. A later run on the issue finds the continuation before it makes any issue and makes no new one.",
       "tests": [
         "lib::tracker::a_tracked_run_has_an_issue_with_a_sub_issue_per_step_and_the_board_follows_it",
         "lib::tracker::a_run_on_an_issue_uses_its_steps_issues_and_a_failure_sends_them_back_to_do",
               "lib::tracker::runs_at_the_same_time_on_an_issue_dont_share_a_steps_sub_issue",
         "lib::tracker::a_run_that_takes_over_an_earlier_runs_sub_issue_gives_it_its_steps_title_and_text",
-        "lib::plan::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues"
+        "lib::plan::a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues",
+        "lib::tracker::a_step_issue_github_refuses_is_a_problem_saying_why_and_nothing_uses_it",
+        "lib::tracker::a_full_run_issue_is_continued_once_and_the_refused_step_issues_go_there",
+        "lib::tracker::a_later_run_finds_the_continuation_by_its_comment_and_makes_none",
+        "lib::tracker::a_full_continuation_is_followed_to_the_next_one"
       ]
     },
     {
