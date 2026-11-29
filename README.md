@@ -2541,7 +2541,8 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--bridge <PATH>` | `bridge/index.mjs` in this repo (env `PROOFKIN_BRIDGE`) | Node bridge script |
 | `--ui` | off | Open the [web UI](#web-ui) instead of the terminal prompt |
 | `--ui-port <PORT>` | random | Port for the web UI on 127.0.0.1 (needs `--ui`) |
-| `--no-open` | off | Print the web UI link without opening a browser (needs `--ui`) |
+| `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
+| `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its link |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
@@ -2566,6 +2567,17 @@ Add `--ui` to any agent to drive it from a browser instead of the terminal promp
 proofkin --name me --providers copilot --serve --ui
 # web UI: http://127.0.0.1:53817/#t=3f9c…   (opens in your default browser)
 ```
+
+From another terminal, open the running agent's UI by profile (the name passed to
+`--profile`, or `--name` if you left `--profile` out). This also works when the agent was
+started with `--no-open` or runs in the background:
+
+```powershell
+proofkin open --profile me
+proofkin open --profile me --print   # prints the private link instead
+```
+
+If the agent isn't running with `--ui`, `proofkin open` tells you how to start it.
 
 - **Connected peers** with the providers they serve and how busy they are ("idle",
   "1/2 busy", "2/2 busy · 1 waiting"; hover for how many of those tasks are yours), live.
@@ -2856,12 +2868,16 @@ layout, tokens, components, states, forms, microcopy, accessibility and a defini
 done for UI changes).
 
 Security: the UI listens on `127.0.0.1` only. Each run creates a new random access token,
-passed in the link's `#t=` fragment (never sent in requests or logged; the page moves it to
-session storage and removes it from the address bar). API calls without it get `401`.
+passed in the link's `#t=` fragment (not sent in the URL of the page request; the page moves
+it to session storage and removes it from the address bar). API calls without the token get
+`401`. The link is kept in the profile's `ui-link` file, next to `ui-port`, readable only by
+the profile's user, like its keys (0600 on Unix). It is not logged or printed to redirected
+startup output. The agent removes `ui-link` when it stops normally; if a crash leaves it
+behind, `proofkin open` checks the link with the agent before opening or printing it.
 Requests whose `Host` isn't `127.0.0.1`/`localhost` are refused (DNS-rebinding defense).
 Pages are served with a strict Content-Security-Policy and all peer text is rendered as
 text, never HTML. Restarting the agent invalidates old links: a page still open says so at
-its top and takes the new link pasted there.
+its top, shows the `proofkin open` command for its profile, and takes the new link pasted there.
 Press Ctrl+C in the terminal to stop the agent.
 
 ## Connect other agents (MCP and A2A)

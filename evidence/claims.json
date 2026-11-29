@@ -282,9 +282,10 @@
     {
       "id": "UI-1",
       "area": "web ui",
-      "claim": "The web UI is reachable only from this machine with the per-run token (DNS rebinding refused), sets a strict CSP, and runs tasks. A page whose link stopped working (the agent restarted, and each start makes a new link) says so at its top, takes the new link pasted there, shows no counts as data and sends no more requests.",
+      "claim": "The web UI is reachable only from this machine with the per-run token (DNS rebinding refused), sets a strict CSP, and runs tasks. The agent keeps its current link in its profile's private ui-link file, not in redirected startup output, and removes it on normal shutdown. proofkin open --profile P opens the link (--print prints it) only after the token works on the running UI's state endpoint; a missing or stale link is reported with the command to start the agent. A page whose link stopped working (the agent restarted, and each start makes a new link) says so at its top, shows its profile's proofkin open command, takes the new link pasted in a URL input, shows no counts as data and sends no more requests.",
       "tests": [
         "ui::ui_requires_token_and_local_host_and_runs_tasks",
+        "ui::ui_link_open_prints_only_a_running_agents_link",
         "ui::a_pasted_new_link_gives_its_token_only_for_this_agent",
         "ui::a_page_whose_link_stopped_working_says_so_at_its_top_and_sends_nothing_more",
         "ui::no_count_shows_a_number_before_its_list_loads"

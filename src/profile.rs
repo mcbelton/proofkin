@@ -715,6 +715,11 @@ impl Profile {
         self.dir.join("ui-port")
     }
 
+    /// The running agent's private web UI link, including its access token.
+    pub fn ui_link_path(&self) -> PathBuf {
+        self.dir.join("ui-link")
+    }
+
     /// Allowlist of peers this profile's agents talk to.
     pub fn trust_path(&self) -> PathBuf {
         self.dir.join("peers.json")

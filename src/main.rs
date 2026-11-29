@@ -1,5 +1,7 @@
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,6 +159,15 @@ enum Command {
     /// Operations: health report and incidents.
     #[command(subcommand)]
     Ops(OpsCommand),
+    /// Open a running agent's web UI in the default browser.
+    Open {
+        /// Profile of the running agent.
+        #[arg(long)]
+        profile: String,
+        /// Print the private link instead of opening a browser.
+        #[arg(long)]
+        print: bool,
+    },
     /// Let other agents (VS Code, Claude Code, any MCP or A2A client on this computer)
     /// hand work to this profile's peers: turns it on and shows the token and how to
     /// set up clients. They run tasks and plans on peers, never on this computer.
@@ -1820,7 +1831,7 @@ struct RunArgs {
     /// Port for the web UI (default: any free port).
     #[arg(long, default_value_t = 0, requires = "ui")]
     ui_port: u16,
-    /// Don't open the web UI in the browser automatically; just print its link.
+    /// Don't open the web UI in the browser automatically.
     #[arg(long, requires = "ui")]
     no_open: bool,
     #[command(flatten)]
@@ -1828,20 +1839,39 @@ struct RunArgs {
 }
 
 /// Opens `url` in the default browser.
-fn open_browser(url: &str) {
-    let result = if cfg!(windows) {
+fn open_browser(url: &str) -> std::io::Result<()> {
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
         // `start` treats the first quoted argument as a window title.
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
+        ("cmd", &["/C", "start", ""])
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
+        ("open", &[])
     } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
+        ("xdg-open", &[])
     };
-    if result.is_err() {
-        eprintln!("could not open a browser; open the link above manually");
+    // Some browser launchers echo their arguments on failure.
+    std::process::Command::new(program)
+        .args(args)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+async fn run_open(name: &str, print: bool) -> Result<()> {
+    let profile = Profile::open(name)?;
+    let Some(link) = proofkin::ui::running_link(&profile).await? else {
+        let start = format!("proofkin --name {name} --ui");
+        bail!("no agent for profile '{name}' is running with --ui; start one with: {start}");
+    };
+    if print {
+        println!("{link}");
+    } else {
+        open_browser(&link).with_context(|| {
+            format!("could not open a browser; run: proofkin open --profile {name} --print")
+        })?;
     }
+    Ok(())
 }
 
 #[tokio::main]
@@ -1875,6 +1905,7 @@ async fn main() -> Result<()> {
         Some(Command::Monitor(command)) => run_monitor(command),
         Some(Command::Schedule(command)) => run_schedule(command),
         Some(Command::Ops(command)) => run_ops(command),
+        Some(Command::Open { profile, print }) => run_open(&profile, print).await,
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
@@ -5643,16 +5674,28 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         let local = executor.clone().map(|e| e as Arc<dyn Executor>);
         let bind = SocketAddr::from(([127, 0, 0, 1], args.ui_port));
         let server = proofkin::ui::start(agent.clone(), events, info, local, bind).await?;
-        println!("web UI: {}", server.url);
-        println!("(the link includes a private access token; press Ctrl+C to stop the agent)");
-        if !args.no_open {
-            open_browser(&server.url);
+        let open = format!("proofkin open --profile {}", profile.name);
+        if std::io::stdout().is_terminal() {
+            println!("web UI: {}", server.url);
+            println!("(the link includes a private access token)");
+        } else {
+            let (address, _) = server.url.split_once('#').expect("UI link has a fragment");
+            println!("web UI: {address}");
+            println!("Run {open} to open it.");
         }
-        tokio::signal::ctrl_c().await?;
+        println!("Press Ctrl+C to stop the agent.");
+        if !args.no_open
+            && let Err(e) = open_browser(&server.url)
+        {
+            eprintln!("could not open a browser: {e}; run {open} --print to get the link");
+        }
+        let interrupted = tokio::signal::ctrl_c().await;
         if let Some(workers) = &workers {
             workers.stop_all().await;
         }
         agent.shutdown().await;
+        server.stopped().await?;
+        interrupted?;
         return Ok(());
     }
     start_schedules(&profile, &agent)?;
