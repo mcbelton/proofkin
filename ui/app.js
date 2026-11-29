@@ -3199,11 +3199,51 @@ async function openSkill(name) {
   }
 }
 
+function showPlanLessons(report, lessons) {
+  const empty = el("p", { class: "muted small", text: "No planning lessons kept." });
+  empty.hidden = lessons.length > 0;
+  const error = el("p", { class: "form-error", role: "alert" });
+  const list = el("ul", {}, lessons.map((lesson) => {
+    const date = Date.parse(lesson.date.replace(" ", "T") + "Z");
+    const source = `Run ${lesson.run}${Number.isFinite(date) ? ` · ${stamp(date)}` : ""}`;
+    const remove = el("button", { type: "button", class: "btn small", text: "Delete lesson" });
+    const row = el("li", {}, el("p", { text: lesson.text }),
+      el("p", { class: "muted small", text: source }), remove);
+    remove.onclick = async () => {
+      if (!(await confirmDialog({
+        title: "Delete this lesson?", body: "The drafter will no longer read it. The original run report stays as it was.",
+        confirm: "Delete lesson", danger: true,
+      }))) return;
+      error.textContent = "";
+      remove.disabled = true;
+      remove.textContent = "Deleting...";
+      try {
+        await api(`/api/kb/plan-lessons/${encodeURIComponent(lesson.id)}`, { method: "DELETE" });
+        if (report.contains(row)) {
+          row.remove();
+          empty.hidden = list.childElementCount > 0;
+          $("#run-close").focus();
+        }
+      } catch (err) {
+        error.textContent = err.message;
+        if (report.contains(remove)) {
+          remove.disabled = false;
+          remove.textContent = "Delete lesson";
+          remove.focus();
+        }
+      }
+    };
+    return row;
+  }));
+  report.replaceChildren(empty, list, error);
+}
+
 async function openTopic(topic) {
   try {
     const res = await api(`/api/kb/${encodeURIComponent(topic)}`);
     runDialogFor(`Knowledge: ${topic}`);
-    $("#run-report").replaceChildren(renderMarkdown(res.text.replace(/^<!--.*-->\n/, "")));
+    if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
+    else $("#run-report").replaceChildren(renderMarkdown(res.text.replace(/^<!--.*-->\n/, "")));
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {

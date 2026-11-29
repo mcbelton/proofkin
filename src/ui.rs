@@ -40,6 +40,7 @@ mod connect;
 mod factory;
 mod models;
 mod releases;
+mod retro;
 mod sharing;
 mod tools;
 mod workers;
@@ -1161,6 +1162,7 @@ pub async fn start_with_work(
         .route("/api/playbooks/{name}", post(render_playbook))
         .route("/api/kb/import/workiq", post(import_workiq))
         .route("/api/kb/{topic}", get(kb_topic))
+        .route("/api/kb/plan-lessons/{id}", delete(retro::delete_lesson))
         .route("/api/plans/check", post(check_plan))
         .route(
             "/api/plans/draft",
@@ -2876,6 +2878,7 @@ async fn run_plan_here(
                 None => plan.clone(),
             },
         ),
+        retro: crate::retro::Trace::new(&plan),
     };
     let agent = shared.agent.clone();
     let states = crate::plan::run_plan_with(&agent, &squads, &ready, &ctx, |step, state| {
@@ -2927,6 +2930,15 @@ async fn run_plan_here(
             ..Default::default()
         });
     }
+    crate::retro::finish(
+        shared.executor.as_deref().or(agent.local_executor()),
+        &shared.info.profile,
+        &ready,
+        &ctx.retro,
+        &mut run,
+        |line| shared.system("info", line),
+    )
+    .await;
     let saved_run = match run.save(&shared.info.profile.runs_dir()) {
         Ok(_) => {
             shared.system(
@@ -4577,7 +4589,7 @@ async fn kb_topic(
             Json(json!({ "error": format!("{e:#}") })),
         )
     })?;
-    Ok(Json(json!({ "topic": topic, "text": text })))
+    Ok(Json(retro::topic_json(&topic, &text)))
 }
 
 #[derive(Deserialize)]

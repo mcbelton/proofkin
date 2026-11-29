@@ -113,7 +113,7 @@ const planText = (() => {
   function kindOf(line) {
     const t = line.trim();
     return !t ? "empty" : t.startsWith("//") ? "comment" : t.startsWith("claim:") ? "claim"
-      : t.startsWith("track:") ? "track" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
+      : t.startsWith("track:") ? "track" : t.startsWith("retro:") ? "retro" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
         : MODEL_HEADERS.find((key) => t.startsWith(`${key}:`)) ?? "step";
   }
 
@@ -423,7 +423,7 @@ const planText = (() => {
   /// and steps, with their comments. Lenient, like the palette: a half-written line is
   /// a step with parts missing.
   function parsePlan(text) {
-    const plan = { notes: [], track: null, modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
+    const plan = { notes: [], track: null, retroLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
     let comments = [];
     const all = linesOf(text);
     for (const [index, { line, kind: lineKind }] of all.entries()) {
@@ -435,9 +435,10 @@ const planText = (() => {
         comments.push(t.replace(/^\/\/ ?/, ""));
         continue;
       }
-      if (kind === "track" || kind === "kind" || kind === "about" || MODEL_HEADERS.includes(kind)) {
+      if (["track", "retro", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
         if (kind === "track") plan.track = t.slice("track:".length).trim();
         // Keep invalid lines, too, so unrelated Builder changes don't silently fix them.
+        else if (kind === "retro") plan.retroLines.push(t);
         else if (kind === "kind") plan.kindLines.push(t);
         else if (kind === "about") plan.aboutLines.push(t, ...indented(continuedOf(all, index)));
         else plan.modelLines.push(t);
@@ -477,6 +478,7 @@ const planText = (() => {
     const gap = () => lines.length && lines.at(-1) !== "" && add("");
     plan.notes.forEach((n) => note(n));
     if (plan.track) add(`track: ${plan.track}`);
+    for (const line of plan.retroLines ?? []) add(line);
     for (const key of MODEL_HEADERS) {
       for (const line of plan.modelLines ?? []) if (line.startsWith(`${key}:`)) add(line);
     }

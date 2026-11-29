@@ -196,6 +196,13 @@ impl DraftModel {
             effort: choice.pick_effort(effort)?,
         })
     }
+
+    pub(crate) fn task(self, prompt: String) -> LlmTask {
+        let mut task = LlmTask::new(self.provider, prompt);
+        task.model = self.model;
+        task.effort = self.effort;
+        task
+    }
 }
 
 /// Asks `executor` at the chosen model and effort for `what` (a draft, a proposal, a plan)
@@ -212,9 +219,7 @@ pub(crate) async fn ask_until<T: Send>(
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Tried<T>> {
     let provider = model.provider;
-    let mut ask = LlmTask::new(provider, base.to_owned());
-    ask.model = model.model;
-    ask.effort = model.effort;
+    let mut ask = model.task(base.to_owned());
     let folder = EmptyFolder::new()?;
     let ctx = TaskContext::new(Access::ReadOnly, folder.path());
     let (mut written, mut model, mut effort) = (None, None, None);

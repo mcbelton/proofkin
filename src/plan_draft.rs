@@ -5,9 +5,9 @@
 //! The plan is checked with the check Run plan makes ([`crate::plan::preflight`]); while it
 //! has errors the model gets them and writes it again, at most [`TRIES`] tries in all, in
 //! the factory's drafting loop ([`crate::factory::draft`]): read-only, in an empty folder,
-//! with no tools. It sees no file, knowledge text, token, Microsoft 365 content or past
-//! result; secrets are redacted from the goal, and an issue's text comes as external
-//! content. A draft is data: drafting runs, grants, sends and changes nothing.
+//! with no tools. It sees no file, token, Microsoft 365 content or past step result;
+//! secrets are redacted from the goal, and the issue's text and earlier runs' planning
+//! lessons come as external content. A draft runs, grants, sends and changes nothing.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -452,6 +452,7 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     } else {
         text += "\n\nNo tracker is linked, so write neither `track:` nor `issue=`.";
     }
+    text += &crate::retro::drafting_section(&available.knowledge);
     text += "\n\n## Examples\n\nThe playbooks: ready-made plans, each with what it is for. In \
              them, {{name}} stands for a value you write from what you may use; the first \
              lines say which ones.\n";

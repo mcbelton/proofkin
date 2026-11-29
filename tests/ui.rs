@@ -3644,10 +3644,20 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             })
             .unwrap();
     }
-    profile
-        .knowledge()
-        .write("architecture", "Two services.", "test")
-        .unwrap();
+    let kb = profile.knowledge();
+    kb.write("architecture", "Two services.", "test").unwrap();
+    kb.write(
+        proofkin::retro::TOPIC,
+        &proofkin::knowledge::with_mark(
+            concat!(
+                "- Keep checks small. (run `r1`, 2026-11-28 00:00:00 UTC) <!-- lesson:id -->\n",
+                "- Check earlier. (run `r2`, 2026-11-28 01:00:00 UTC) <!-- lesson:id -->\n",
+            ),
+            &["Restricted".into()],
+        ),
+        "",
+    )
+    .unwrap();
     // Like the rest of the card, evidence runs count for the last 24 hours only.
     let plan = proofkin::plan::Plan::parse("a @x Do it").unwrap();
     for (id, started) in [("old-run", now - 3 * 86_400), ("new-run", now - 60)] {
@@ -3739,6 +3749,42 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
     let topic = get("/api/kb/architecture").await.json();
     assert!(topic["text"].as_str().unwrap().contains("Two services."));
     assert_eq!(get("/api/kb/missing").await.status, 404);
+    assert!(
+        ops["knowledge"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == proofkin::retro::TOPIC)
+    );
+    let topic = get("/api/kb/plan-lessons").await.json();
+    assert_eq!(topic["lessons"][0]["text"], "Keep checks small.");
+    let id = topic["lessons"][0]["id"].as_str().unwrap();
+    let path = format!("/api/kb/plan-lessons/{id}");
+    assert_eq!(
+        request(port, "DELETE", &path, &host, None, None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        request(port, "DELETE", &path, &host, Some(token), None)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        request(port, "DELETE", &path, &host, Some(token), None)
+            .await
+            .status,
+        404
+    );
+    let topic = get("/api/kb/plan-lessons").await.json();
+    assert_eq!(topic["lessons"].as_array().unwrap().len(), 1);
+    assert_eq!(topic["lessons"][0]["text"], "Check earlier.");
+    assert_eq!(
+        proofkin::knowledge::parse_mark(topic["text"].as_str().unwrap()),
+        Some(vec!["Restricted".into()])
+    );
 
     let books = get("/api/playbooks").await.json();
     let names: Vec<&str> = books["playbooks"]
