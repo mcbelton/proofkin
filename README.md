@@ -2673,6 +2673,8 @@ proofkin --name me --providers copilot --serve --ui
   is withdrawn after you ask, the question fails rather than substituting another choice.
   Update peers before choosing them as chat responders. Only the typed question goes
   to the chosen model provider, in an empty workspace without peer memory or task tools.
+  A Copilot question's model gets its own short instructions instead of the CLI's: it is
+  told it has no tools and is told nothing about the responder's machine.
   Its reply is kept under **Tasks**, not in a chat feed. For a failed question, the
   responder's audit log records a fixed reason, not the provider's error text.
   Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.

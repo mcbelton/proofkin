@@ -16,6 +16,7 @@ use github_copilot_sdk::subscription::RecvErrorKind;
 use github_copilot_sdk::types::{
     McpHttpServerConfig, McpServerConfig, McpStdioServerConfig, MessageOptions,
     PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionId,
+    SystemMessageConfig,
 };
 use github_copilot_sdk::{Client, ClientOptions};
 use serde_json::{Value, json};
@@ -64,6 +65,27 @@ pub(crate) fn available_tools(access: Access) -> Vec<&'static str> {
         tools.extend(SHELL_TOOLS);
     }
     tools
+}
+
+/// What a chat question's model is told instead of the CLI's own system message, which
+/// describes tools a question doesn't have (so some models wrote tool calls as their answer)
+/// and the responder's machine (its folders and session files).
+const QUESTION_SYSTEM: &str = "You answer one question a person asked in a chat. You have no \
+tools, files, workspace or memory here, so don't try to use any or write tool calls: answer \
+directly, in plain text or Markdown, from what you know. If you can't answer without more \
+information, say briefly what you would need.";
+
+/// `config` for a chat question (`question_only`) with [`QUESTION_SYSTEM`] in place of the
+/// CLI's system message; an ordinary task's as it is.
+fn with_question_rules(config: SessionConfig, question_only: bool) -> SessionConfig {
+    if !question_only {
+        return config;
+    }
+    config.with_system_message(
+        SystemMessageConfig::new()
+            .with_mode("replace")
+            .with_content(QUESTION_SYSTEM),
+    )
 }
 
 /// Whether this host can run the Copilot CLI's OS sandbox for shell commands.
@@ -288,6 +310,7 @@ impl CopilotBackend {
             .with_permission_handler(Arc::new(policy))
             // A shared repository's own hooks (.github/hooks/) never run for tasks.
             .with_enable_file_hooks(false);
+        config = with_question_rules(config, task.question_only);
         if !mcp.is_empty() {
             config = config
                 .with_mcp_servers(mcp_servers(mcp))
@@ -1351,6 +1374,23 @@ mod tests {
         assert_eq!(config["mcp-browser"]["env"]["TOKEN"], "t");
         assert_eq!(config["mcp-docs"]["type"], "sse");
         assert_eq!(config["mcp-docs"]["tools"], json!(["*"]));
+    }
+
+    #[test]
+    fn a_chat_questions_model_is_told_it_has_no_tools_instead_of_the_clis_system_message() {
+        let question = with_question_rules(SessionConfig::default(), true);
+        let system = question
+            .system_message
+            .expect("a question's own system message");
+        assert_eq!(system.mode.as_deref(), Some("replace"));
+        let text = system.content.unwrap_or_default();
+        assert!(
+            text.contains("no tools") && text.contains("tool calls"),
+            "{text}"
+        );
+        // An ordinary task keeps the CLI's system message, with its tools.
+        let task = with_question_rules(SessionConfig::default(), false);
+        assert!(task.system_message.is_none());
     }
 
     #[test]
