@@ -796,7 +796,7 @@ dialog form > .dialog-footer {
 .toast.error { background: var(--danger); color: #fff; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
 
-/* A page whose link stopped working (the agent restarted): the banner stays at the top while
+/* A signed-out tab: the banner stays at the top while
    the page scrolls, over the rest of the page, dimmed and inert under it. */
 .session-banner {
   position: fixed; top: 0; left: 0; right: 0; z-index: 30; max-height: 100vh; overflow: auto;

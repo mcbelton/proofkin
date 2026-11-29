@@ -1,4 +1,4 @@
-// Cases for the link pasted in the banner of a page whose link stopped working (ui/link.js):
+// Cases for the agent link read by a signed-out tab (ui/link.js):
 // the whole link or its #t=… part, spaces around it ignored, gives its token; a link for
 // another agent, and text without a token, are refused in words. tests/ui.rs runs this with
 // node.
@@ -41,4 +41,32 @@ assert.deepStrictEqual(linkToken("", here), notALink);
 assert.deepStrictEqual(linkToken(token, here), notALink);
 assert.deepStrictEqual(linkToken(`javascript:alert(1)//#t=${token}`, here), notALink);
 
-console.log("ok: pasted links");
+// Run the same exchange that the startup and the banner use, with a stub browser.
+async function sessionCases() {
+  const stored = new Map();
+  const session = "a1".repeat(32);
+  const calls = [];
+  let reply = { ok: true, json: async () => ({ session }) };
+  const exchangeLink = vm.runInNewContext(`${code}; exchangeLink`, {
+    sessionStorage: {
+      setItem: (key, value) => stored.set(key, value),
+    },
+    fetch: async (target, options) => {
+      calls.push([target, options.method, options.headers.Authorization]);
+      assert.strictEqual(options.redirect, "error");
+      return reply;
+    },
+  });
+  assert.strictEqual(await exchangeLink(token), session);
+  assert.deepStrictEqual(calls, [["/api/session", "POST", `Bearer ${token}`]]);
+  assert.deepStrictEqual([...stored], [["proofkin-ui-session", session]]);
+
+  reply = { ok: false, status: 401, json: async () => ({ error: "Link expired" }) };
+  await assert.rejects(() => exchangeLink(token), { status: 401, message: "Link expired" });
+  assert.deepStrictEqual([...stored], [["proofkin-ui-session", session]], "keep a prior sign-in");
+  console.log("ok: pasted links and session exchange");
+}
+sessionCases().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

@@ -121,43 +121,46 @@ function radioGroup(container, onSelect) {
 // Markdown rendering (renderMarkdown, inlineMd) lives in ui/markdown.js.
 
 // ---------- API ----------
-const hashToken = new URLSearchParams(location.hash.slice(1)).get("t");
-if (hashToken) {
-  sessionStorage.setItem("p2pagents-token", hashToken);
-  history.replaceState(null, "", location.pathname);
+let token = sessionStorage.getItem(UI_SESSION_KEY) || "";
+function takeHashToken() {
+  const link = new URLSearchParams(location.hash.slice(1)).get("t");
+  if (link) history.replaceState(null, "", location.pathname);
+  return link;
 }
-const token = sessionStorage.getItem("p2pagents-token") || "";
-/** Takes the token of the agent's new link: the page loads again with it, without the link
- * in its address. */
-function useToken(t) {
-  sessionStorage.setItem("p2pagents-token", t);
-  location.replace(location.pathname);
-}
-// Opening a new link (#t=…) in an existing tab only changes the hash: adopt it.
-window.addEventListener("hashchange", () => {
-  const t = new URLSearchParams(location.hash.slice(1)).get("t");
-  if (t) useToken(t);
+
+// Opening a new link in this tab changes only the hash.
+window.addEventListener("hashchange", async () => {
+  const link = takeHashToken();
+  if (!link) return;
+  try {
+    await exchangeLink(link);
+    location.replace(location.pathname);
+  } catch (err) {
+    if (!token && err.status === 401) showAuthError();
+    if (authLost) $("#session-error").textContent = err.message;
+    else toast(err.message, "error");
+  }
 });
 
-const SESSION_ENDED = "Session ended: open the new link printed by Proofkin";
+const SESSION_ENDED = "This tab is signed out";
 let authLost = false;
 // The page's timers: the health panel's refresh, and the running tasks' elapsed times.
 let opsRefresh = null;
 let elapsedTicker = null;
-/** The agent restarted (each start makes a new link), so it refuses this page's token. The
- * banner at the top says so and takes the new link; the rest of the page keeps what it last
- * showed, dimmed and inert under it, and sends no more requests. */
 function showAuthError() {
   if (authLost) return;
   authLost = true;
+  if (sessionStorage.getItem(UI_SESSION_KEY) === token) sessionStorage.removeItem(UI_SESSION_KEY);
+  token = "";
   events?.close();
+  clearTimeout(eventsRetry);
   clearInterval(opsRefresh);
   clearInterval(elapsedTicker);
   clearTimeout(ghFlowTimer);
   endPrivateChat();
   const pill = $("#net-status");
   pill.dataset.state = "offline";
-  pill.querySelector(".label").textContent = "Session ended";
+  pill.querySelector(".label").textContent = "Signed out";
   for (const c of document.querySelectorAll("#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn")) c.disabled = true;
   // Inert before the dialogs close, so their openers don't take the focus back.
   for (const part of document.querySelectorAll("body > :not(#session-banner):not(dialog):not(#toasts)")) part.inert = true;
@@ -166,7 +169,7 @@ function showAuthError() {
   $("#session-banner").hidden = false;
 }
 
-/** Private chat is for the owner token alone: once the session has ended, the page forgets
+/** Private chat is for the owner alone: once the session has ended, the page forgets
  * it (history, drafts, picks and lookups) and shows the public feed as it last was. */
 function endPrivateChat() {
   chat.source?.close();
@@ -187,7 +190,7 @@ function endPrivateChat() {
 
 /** The banner's New link: its token opens the page again, as opening the link in this tab
  * does; a link for another agent, or text without a token, is refused under the field. */
-function openNewLink(e) {
+async function openNewLink(e) {
   e.preventDefault();
   const input = $("#session-link");
   const link = linkToken(input.value, location.href);
@@ -200,12 +203,22 @@ function openNewLink(e) {
   const open = $("#session-open");
   open.disabled = true;
   open.textContent = "Opening…";
-  useToken(link.token);
+  try {
+    await exchangeLink(link.token);
+    location.replace(location.pathname);
+  } catch (err) {
+    $("#session-error").textContent = err.message;
+    if (err.status === 401) input.setAttribute("aria-invalid", "true");
+  } finally {
+    open.disabled = false;
+    open.textContent = "Open";
+  }
 }
 
 async function api(path, options = {}) {
   // Once the session has ended nothing more goes out: the agent refuses the token.
   if (authLost) throw new Error(SESSION_ENDED);
+  if (!token) throw new Error("Open the agent's link to sign in.");
   const res = await fetch(path, {
     ...options,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
@@ -789,7 +802,11 @@ function connectPrivateChat() {
   const source = new EventSource(`${PRIVATE_CHAT}/events?token=${encodeURIComponent(token)}`);
   chat.source = source;
   const catchUp = () => api(PRIVATE_CHAT).then(rememberPrivate).catch((err) => toast(err.message, "error"));
-  source.onopen = catchUp;
+  source.onopen = () => {
+    // Private history and its message IDs are not kept across agent starts.
+    chat.history.clear();
+    catchUp();
+  };
   source.addEventListener("refresh", catchUp);
   source.onmessage = (update) => rememberPrivate([JSON.parse(update.data)], true);
 }
@@ -4967,11 +4984,15 @@ async function loadState() {
 }
 
 let events = null;
+let eventsRetry = null;
 function connectEvents() {
   if (authLost) return;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
-  source.onopen = () => loadState().catch((err) => toast(err.message, "error"));
+  source.onopen = () => {
+    if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
+    loadState().catch((err) => toast(err.message, "error"));
+  };
   source.onmessage = (e) => {
     const msg = JSON.parse(e.data);
     if (msg.type === "feed") appendFeed(msg.item);
@@ -5025,13 +5046,43 @@ function connectEvents() {
     pill.dataset.state = "offline";
     pill.querySelector(".label").textContent = "Reconnecting…";
     // EventSource can't see status codes; probe once to tell "agent down" from "token rejected".
-    fetch("/api/state", { headers: { Authorization: `Bearer ${token}` } })
+    fetch("/api/state", { cache: "no-store", headers: { Authorization: `Bearer ${token}` } })
       .then((res) => { if (res.status === 401) showAuthError(); })
       .catch(() => {});
+    // Some browsers stop retrying if no server answers. Reopen until it comes back.
+    if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, 3000);
   };
 }
 
 // ---------- wiring ----------
+async function startSession() {
+  // An older page can paste a new link and reload with it in the old storage key.
+  const link = takeHashToken() || sessionStorage.getItem("p2pagents-token");
+  sessionStorage.removeItem("p2pagents-token");
+  let error;
+  if (link) {
+    try {
+      token = await exchangeLink(link);
+    } catch (err) {
+      if (!token && err.status === 401) {
+        showAuthError();
+        $("#session-error").textContent = err.message;
+        return;
+      }
+      error = err.message;
+    }
+  }
+  if (!token) {
+    $("#feed").replaceChildren(el("div", { class: "feed-empty" },
+      el("h2", { text: error ? "Could not sign in" : "Access token missing" }),
+      el("p", { text: error || "Open the full link that Proofkin printed when it started (it ends with #t=…)." })));
+    return;
+  }
+  if (error) toast(error, "error");
+  connectEvents();
+  connectPrivateChat();
+}
+
 function init() {
   applyTheme();
   $("#session-form").addEventListener("submit", openNewLink);
@@ -5164,8 +5215,9 @@ function init() {
   }
   $("#pr-form").addEventListener("submit", submitPr);
   $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
+  // Monitors run in the background: refresh the health panel now and then.
   opsRefresh = setInterval(() => {
-    if (document.hidden) return;
+    if (!token || document.hidden) return;
     loadOps().catch(() => {});
     loadInvites(); // Expiries and invites changed through the CLI.
   }, 20000);
@@ -5289,16 +5341,7 @@ function init() {
     }
   }, 1000);
 
-  if (!token) {
-    $("#feed").replaceChildren(el("div", { class: "feed-empty" },
-      el("h2", { text: "Access token missing" }),
-      el("p", { text: "Open the full link that Proofkin printed when it started (it ends with #t=…)." })));
-    return;
-  }
-  loadState().then(() => {
-    connectEvents();
-    connectPrivateChat();
-  }).catch((err) => toast(err.message, "error"));
+  startSession();
 }
 
 init();
