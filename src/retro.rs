@@ -864,6 +864,7 @@ mod tests {
                     verified: false,
                     patch: None,
                     model: None,
+                    note: None,
                 },
             ),
             (

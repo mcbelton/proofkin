@@ -1,0 +1,104 @@
+// Cases for how the web UI lists squads with the built-in #any among them: the Squads card
+// (renderSquads in ui/app.js) shows #any first, as every peer on your allowlist, with no
+// Change… or Remove, and under each member how long its checks typically take, by folder,
+// once an evidence run says; Run task's Run on and the plan builder (ui/models.js) offer it,
+// the plan builder in each folder a worker shares too. A squad of your own named any, saved
+// before #any was built in, hides it: the card says so and offers only Remove. tests/ui.rs
+// runs this with node.
+const assert = require("node:assert");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const ui = path.join(__dirname, "..", "ui");
+const models = fs.readFileSync(path.join(ui, "models.js"), "utf8");
+const app = fs.readFileSync(path.join(ui, "app.js"), "utf8").replace(/\r\n/g, "\n");
+const start = app.indexOf("function renderSquads() {");
+const card = app.slice(start, app.indexOf("\n}\n", start) + 3);
+assert(start > 0 && card.endsWith("\n}\n"), "app.js renders the Squads card in renderSquads");
+
+// The page as renderSquads sees it: the list it fills, elements as plain objects.
+const list = {
+  rows: [],
+  replaceChildren() { this.rows = []; },
+  append(...rows) { this.rows.push(...rows); },
+};
+Object.assign(globalThis, {
+  state: { peers: [], tasks: [], squads: [] },
+  $: (selector) => (selector === "#squad-list" ? list : null),
+  el: (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat().filter((c) => c != null && c !== false) }),
+  icon: () => ({ tag: "svg", attrs: {}, children: [] }),
+  ICONS: { trash: [] },
+  providerLabel: (p) => p,
+  openSquadDialog() {},
+  removeSquad() {},
+});
+const { renderSquads, squadOnline, squadTargets } =
+  vm.runInThisContext(`${models}\n${card}\n;({ renderSquads, squadOnline, squadTargets })`);
+
+// What a node reads as, and the buttons in a row's actions by what they say they do.
+const text = (n) => (typeof n === "string" ? n : `${n.attrs.text ?? ""}${n.children.map(text).join("")}`);
+const find = (n, f) => (typeof n === "string" ? [] : [...(f(n) ? [n] : []), ...n.children.flatMap((c) => find(c, f))]);
+const actions = (row) => find(row, (n) => n.attrs.class === "row-actions")[0];
+const buttons = (row) => find(actions(row), (n) => n.tag === "button").map((b) => b.attrs["aria-label"]);
+const named = (row) => find(row, (n) => n.attrs.class === "name")[0].attrs.text;
+const sub = (row) => find(row, (n) => n.attrs.class === "sub")[0].attrs.text;
+
+// As GET /api/state sends them: #any first, with every peer on the allowlist as members.
+const any = { name: "any", built_in: true, members: [{ name: "w1", online: true }, { name: "w2", online: false }] };
+const devs = { name: "devs", members: [{ name: "w1", online: true }] };
+const w1 = { name: "w1", capabilities: ["copilot"], shares: [{ name: "data" }, { name: "web" }, { name: "app" }] };
+const w3 = { name: "w3", capabilities: ["claude"], shares: [{ name: "app" }] };
+state.peers = [w1];
+
+// The Squads card: #any first, every peer on your allowlist, built in: nothing to change.
+state.squads = [any, devs];
+renderSquads();
+assert.deepStrictEqual(list.rows.map(named), ["#any", "#devs"]);
+assert.strictEqual(sub(list.rows[0]), "every peer on your allowlist · 1/2 online");
+assert.deepStrictEqual(buttons(list.rows[0]), [], "#any has no Change… or Remove");
+assert.strictEqual(text(actions(list.rows[0])), "Built in");
+assert.match(text(list.rows[0]), /w1 · idle · copilot.*w2 · offline/);
+assert.strictEqual(sub(list.rows[1]), "1/1 online");
+assert.deepStrictEqual(buttons(list.rows[1]), ["Change squad devs", "Remove squad devs"]);
+assert.deepStrictEqual(find(list.rows[0], (n) => n.attrs.class === "squad-times muted small"), [], "no run says yet");
+
+// A member's typical check times, by folder, as the evidence runs say, on a line under it;
+// one no run says anything about has none.
+const timed = { name: "devs", members: [{ name: "w1", online: true, checks: "in app: test 12 s" }, { name: "w2", online: false }] };
+state.squads = [timed];
+renderSquads();
+const times = find(list.rows[0], (n) => n.attrs.class === "squad-times muted small");
+assert.deepStrictEqual(times.map(text), ["Typical check times in app: test 12 s"]);
+
+// No squad of your own yet: #any, and how to make one.
+state.squads = [any];
+renderSquads();
+assert.deepStrictEqual(list.rows.map((r) => r.attrs.class), ["squad", "empty"]);
+assert.strictEqual(text(list.rows[1]), "Group peers into squads of your own, then give a squad steps in a Plan.");
+
+// A squad named any, saved before #any was built in, is sent instead of it: it says it hides
+// #any, and can only be removed (any is no name a squad can be saved under now).
+const old = { name: "any", members: [{ name: "w1", online: true }] };
+state.squads = [old];
+renderSquads();
+assert.deepStrictEqual(list.rows.map(named), ["#any"]);
+assert.match(text(list.rows[0]), /Saved before #any was built in: it hides the built-in #any/);
+assert.deepStrictEqual(buttons(list.rows[0]), ["Remove squad any"]);
+
+// Run task's Run on says how many members are online, and what #any is.
+assert.strictEqual(squadOnline(any), "every peer on your allowlist · 1/2 online");
+assert.strictEqual(squadOnline(devs), "1/1 online");
+
+// The plan builder: a squad of yours as it is; #any in its data folder and in each other
+// folder a worker shares with you, once each and in order.
+assert.deepStrictEqual(squadTargets([any, devs], [w1, w3]), [
+  ["#any", "#any: any peer on your allowlist, in its data folder"],
+  ["#any:app", "#any:app: any peer on your allowlist that shares app"],
+  ["#any:web", "#any:web: any peer on your allowlist that shares web"],
+  ["#devs", "#devs: any online member"],
+]);
+assert.deepStrictEqual(squadTargets([any], []), [["#any", "#any: any peer on your allowlist, in its data folder"]]);
+assert.deepStrictEqual(squadTargets([old], [w1]), [["#any", "#any: any online member"]]);
+
+console.log("ok: squads and the built-in #any");

@@ -337,9 +337,14 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
     assert!(helper.data_folder().join("notes.md").is_file());
     assert!(agent.trusted().get_by_name("helper").is_none());
     let (_, state) = ui.call("GET", "/api/state", Value::Null).await;
+    // The built-in #any, every peer on the allowlist, lost it too.
+    let alice = json!([{ "name": "alice", "online": false }]);
     assert_eq!(
         state["squads"],
-        json!([{ "name": "mixed", "members": [{ "name": "alice", "online": false }] }])
+        json!([
+            { "name": "any", "built_in": true, "members": alice },
+            { "name": "mixed", "members": alice },
+        ])
     );
 
     // One that runs outside this agent isn't deleted from here until it stops.

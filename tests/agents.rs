@@ -4828,6 +4828,7 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
         output,
         peer,
         patch,
+        ..
     } = state
     else {
         panic!("the worker's step did not pass: {state:?}");
@@ -6574,6 +6575,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
         peer: _,
         evidence: _,
         model: _,
+        note: _,
     } = &states["ok"]
     else {
         panic!("{:?}", states["ok"]);
@@ -8020,6 +8022,431 @@ async fn squad_steps_go_to_the_member_least_busy_with_everyones_tasks() {
         matches!(&states["work"], StepState::Done { peer, .. } if peer == "m2"),
         "m1 (first by name) is busy with another peer's task: {:?}",
         states["work"]
+    );
+}
+
+/// A squad step that checks another step's work (`apply=`) goes to a member other than the
+/// one that made it, though that one is the least busy when it starts: w2 is busy with
+/// another peer's task, so impl goes to w1, and the review then runs on w2, on impl's work.
+/// On a squad where only w1 can run it, it runs on w1, and its result says so.
+#[tokio::test]
+async fn a_squad_step_that_checks_work_goes_to_a_member_other_than_the_one_that_made_it() {
+    let (repo1, repo2) = (git_repo(), git_repo());
+    let mut boss = Node::new("boss");
+    let mut other = Node::new("other");
+    let w1 = checked_worker("w1", repo1.path(), "ok.txt", &mut boss);
+    let mut w2 = checked_worker("w2", repo2.path(), "ok.txt", &mut boss);
+    mutual(&mut w2, &mut other);
+    let (w1, _e1) = w1.start().await;
+    let (w2, _e2) = w2.start().await;
+    let (boss, _be) = boss.start().await;
+    let (other, _oe) = other.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    boss.connect(w2.addr()).await.unwrap();
+    other.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    wait_for_peers(&other, 1).await;
+    let _busy = other
+        .send_task(w2.id(), LlmTask::new(Provider::Copilot, "hang"), None)
+        .unwrap();
+    wait_until(|| {
+        boss.peers()
+            .iter()
+            .any(|p| p.name == "w2" && p.load.is_some_and(|l| l.running == 1 && l.yours == 0))
+    })
+    .await;
+    let mut squads = SquadStore::default();
+    squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+    squads.set("solo", vec!["w1".into()]).unwrap();
+
+    let plan = Plan::parse(
+        "impl #dev:app create feature.txt\n\
+         review after impl #dev:app apply=impl show feature.txt",
+    )
+    .unwrap();
+    let states = timeout(
+        Duration::from_secs(120),
+        run_plan(&boss, &squads, &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let done = |id: &str| match &states[id] {
+        StepState::Done { peer, output, .. } => (peer.clone(), output.clone()),
+        state => panic!("{id}: {state:?}"),
+    };
+    assert_eq!(done("impl").0, "w1", "w2 is busy");
+    let (peer, output) = done("review");
+    assert_eq!(peer, "w2", "w1 is less busy, but it made the work");
+    assert!(
+        output.starts_with("feature.txt says: made by the model"),
+        "{output}"
+    );
+    assert_eq!(states["review"].note(), None);
+
+    // Only w1 is in #solo: the review runs where impl did, saying so.
+    let text = "impl #solo:app create feature.txt\n\
+                review after impl #solo:app apply=impl show feature.txt";
+    let plan = Plan::parse(text).unwrap();
+    let states = timeout(
+        Duration::from_secs(120),
+        run_plan(&boss, &squads, &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["review"], StepState::Done { peer, .. } if peer == "w1"),
+        "{:?}",
+        states["review"]
+    );
+    let note = "checked by the same peer that made the work (w1): no other member could run it";
+    assert_eq!(states["review"].note(), Some(note));
+    let report = RunRecord::new("boss", "id", text, &plan, &states, 0).render_markdown();
+    assert!(report.contains(&format!("- Note: {note}\n")), "{report}");
+}
+
+/// A squad step that checks another step's work and moves to another member when its own
+/// turns it down (here w2: the boss is over its hourly limit there) still avoids the member
+/// that made that work while another can take it: the review goes to w2, then w3, never w1.
+#[tokio::test]
+async fn a_squad_step_that_checks_work_moves_to_a_member_other_than_the_one_that_made_it() {
+    let repos = [git_repo(), git_repo(), git_repo()];
+    let mut boss = Node::new("boss");
+    let w1 = checked_worker("w1", repos[0].path(), "ok.txt", &mut boss);
+    let mut w2 = checked_worker("w2", repos[1].path(), "ok.txt", &mut boss);
+    let w3 = checked_worker("w3", repos[2].path(), "ok.txt", &mut boss);
+    w2.trusts(&boss, Some(0));
+    w2.grant("boss", Access::Full, &["app"]);
+    let mut workers = Vec::new();
+    for worker in [w1, w2, w3] {
+        workers.push(worker.start().await);
+    }
+    let (boss, _be) = boss.start().await;
+    for (worker, _) in &workers {
+        boss.connect(worker.addr()).await.unwrap();
+    }
+    wait_for_peers(&boss, 3).await;
+    let mut squads = SquadStore::default();
+    squads
+        .set("dev", vec!["w1".into(), "w2".into(), "w3".into()])
+        .unwrap();
+    let plan = Plan::parse(
+        "impl #dev:app create feature.txt\n\
+         review after impl #dev:app apply=impl show feature.txt",
+    )
+    .unwrap();
+
+    let mut ran_on: Vec<String> = Vec::new();
+    let states = timeout(
+        Duration::from_secs(120),
+        run_plan(&boss, &squads, &plan, |id, state| {
+            if let StepState::Running { peer, .. } = state
+                && id == "review"
+                && ran_on.last() != Some(peer)
+            {
+                ran_on.push(peer.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["impl"], StepState::Done { peer, .. } if peer == "w1"),
+        "{:?}",
+        states["impl"]
+    );
+    assert_eq!(ran_on, ["w2", "w3"], "w1 made impl's work");
+    match &states["review"] {
+        StepState::Done { peer, output, .. } => {
+            assert_eq!(peer, "w3");
+            assert!(
+                output.starts_with("feature.txt says: made by the model"),
+                "{output}"
+            );
+        }
+        state => panic!("{state:?}"),
+    }
+}
+
+/// Saves in `runs` an evidence run (one for each peer) whose step `peer` ran an hour ago in
+/// its folder app, with `checks` as (name, seconds, exit code; none: it ran past the
+/// runtime's limit), in evidence it signed: done if they all passed, failed otherwise.
+fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Option<i32>)]) {
+    use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
+    let key = SecretKey::generate();
+    let mut evidence = Evidence::new(EvidenceKind::Task, peer, key.public(), key.public(), 1);
+    evidence.share = Some("app".into());
+    evidence.finished_unix -= 3600;
+    evidence.checks = checks
+        .iter()
+        .map(|&(name, secs, exit_code)| CheckResult {
+            name: name.into(),
+            command: exists_check("ok.txt"),
+            exit_code,
+            passed: exit_code == Some(0),
+            millis: secs * 1000,
+            output: String::new(),
+        })
+        .collect();
+    let evidence = Some(evidence.sign("", &key));
+    let state = if checks.iter().all(|&(.., code)| code == Some(0)) {
+        StepState::Done {
+            peer: peer.into(),
+            output: String::new(),
+            evidence,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        }
+    } else {
+        StepState::Failed {
+            peer: Some(peer.into()),
+            error: "a check failed".into(),
+            evidence,
+            verified: true,
+            model: None,
+            note: None,
+        }
+    };
+    let names: Vec<&str> = checks.iter().map(|&(name, ..)| name).collect();
+    let text = format!("fix #dev:app verify={} create ok.txt", names.join(","));
+    let plan = Plan::parse(&text).unwrap();
+    let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
+    let mut run = RunRecord::new("boss", "boss-id", &text, &plan, &states, 0);
+    run.id = format!("run-{peer}");
+    run.save(runs).unwrap();
+}
+
+/// Plan `text` run by `boss` with `squads`, which learn from the evidence runs saved in
+/// `runs`: each step's state, and the progress text it started running with.
+async fn run_learning(
+    boss: &Agent,
+    squads: &SquadStore,
+    runs: &std::path::Path,
+    text: &str,
+) -> (
+    std::collections::BTreeMap<String, StepState>,
+    std::collections::BTreeMap<String, Option<String>>,
+) {
+    let ctx = RunContext {
+        recipients: proofkin::plan::Recipients {
+            runs_dir: Some(runs.to_path_buf()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plan = Plan::parse(text).unwrap();
+    let mut started = std::collections::BTreeMap::new();
+    let states = timeout(
+        wait(),
+        run_plan_with(boss, squads, &plan, &ctx, |id, state| {
+            if let StepState::Running { progress, .. } = state {
+                started
+                    .entry(id.to_owned())
+                    .or_insert_with(|| progress.as_ref().map(|p| p.text.clone()));
+            }
+        }),
+    )
+    .await
+    .expect("the run finished");
+    (states, started)
+}
+
+/// A squad learns who finishes from the boss's evidence runs: w1's last test check in app ran
+/// past the runtime's limit in a run the boss saved, so the next step with that check goes to
+/// w2, though w1 is as busy and first by name, and its progress says why. A step of a run
+/// counts as it ends: once w1's test check passes on a step pinned to it, the run's next
+/// squad step with that check goes to w1 again.
+#[tokio::test]
+async fn a_squad_step_skips_the_member_whose_last_run_of_its_check_timed_out() {
+    let (runs, repo1, repo2) = (tempfile::tempdir().unwrap(), git_repo(), git_repo());
+    let mut boss = Node::new("boss");
+    let w1 = checked_worker("w1", repo1.path(), "ok.txt", &mut boss);
+    let w2 = checked_worker("w2", repo2.path(), "ok.txt", &mut boss);
+    let (w1, _e1) = w1.start().await;
+    let (w2, _e2) = w2.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let mut squads = SquadStore::default();
+    squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+    save_checked_run(runs.path(), "w1", &[("test", 1800, None)]);
+
+    let text = "fix #dev:app verify=test create ok.txt";
+    let (states, started) = run_learning(&boss, &squads, runs.path(), text).await;
+    assert!(
+        matches!(&states["fix"], StepState::Done { peer, .. } if peer == "w2"),
+        "{:?}",
+        states["fix"]
+    );
+    assert_eq!(
+        started["fix"].as_deref(),
+        Some("on w2: w1's last test check timed out")
+    );
+
+    let text = "pinned @w1:app verify=test create ok.txt\n\
+                next after pinned #dev:app verify=test create ok.txt";
+    let (states, started) = run_learning(&boss, &squads, runs.path(), text).await;
+    for id in ["pinned", "next"] {
+        assert!(
+            matches!(&states[id], StepState::Done { peer, .. } if peer == "w1"),
+            "{id}: {:?}",
+            states[id]
+        );
+    }
+    assert_eq!(
+        started["next"], None,
+        "the least busy, first by name: nothing to say"
+    );
+}
+
+/// `proofkin squad list` ends with how long each member's checks typically take, by folder,
+/// as the evidence runs saved in the profile say, and which last ran past the limit: here
+/// w1's test check passed in 12 s, w2's timed out, and w3 has no run.
+#[test]
+fn the_cli_squad_list_says_how_long_members_checks_typically_take() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let mut squads = SquadStore::default();
+    let members = vec!["w1".into(), "w2".into(), "w3".into()];
+    squads.set("dev", members).unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    save_checked_run(&profile.runs_dir(), "w1", &[("test", 12, Some(0))]);
+    save_checked_run(&profile.runs_dir(), "w2", &[("test", 1800, None)]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["squad", "list", "--profile", "boss"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    assert!(out.status.success(), "{}", said(&out.stderr));
+    assert_eq!(
+        said(&out.stdout),
+        format!(
+            "  #any (built in): every peer on your allowlist (0)\n  {:<12} w1, w2, w3\n\
+             Typical check times by folder (the median of a member's last 5 passing runs in \
+             14 days):\n  {:<12} in app: test 12 s\n  {:<12} in app: test (last run timed \
+             out)\n",
+            "dev", "w1", "w2"
+        )
+    );
+}
+
+/// Steps on the built-in `#any:folder` need no squad set up: each goes to the least busy
+/// connected peer that shares the folder. Of a plan's two steps, the second goes to the
+/// other worker while one is busy with the first, and runs in that worker's folder.
+#[tokio::test]
+async fn any_steps_go_to_a_free_worker_while_another_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let mut workers = Vec::new();
+    for name in ["w1", "w2"] {
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+        worker
+            .shares
+            .add("proj", &folder, Access::WorkspaceWrite)
+            .unwrap();
+        mutual(&mut worker, &mut boss);
+        worker.grant("boss", Access::WorkspaceWrite, &[DATA_SHARE, "proj"]);
+        workers.push(worker.start().await);
+    }
+    let (boss, _be) = boss.start().await;
+    for (worker, _) in &workers {
+        boss.connect(worker.addr()).await.unwrap();
+    }
+    wait_for_peers(&boss, 2).await;
+
+    let plan = Plan::parse("first #any:proj slow\nsecond #any:proj where").unwrap();
+    let states = run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await;
+    let done = |id: &str| match &states[id] {
+        StepState::Done { peer, output, .. } => (peer.clone(), output.clone()),
+        other => panic!("{id}: {other:?}"),
+    };
+    let ((first, slow), (second, folder)) = (done("first"), done("second"));
+    assert_eq!(slow, "slow done");
+    assert_ne!(first, second, "the second went to the free worker");
+    assert_eq!(
+        std::fs::canonicalize(&folder).unwrap(),
+        std::fs::canonicalize(dir.path().join(&second)).unwrap(),
+        "it ran in proj, as {second} shares it"
+    );
+}
+
+/// `any` is the built-in squad of every peer on your allowlist: `proofkin squad create any`
+/// is refused, saying so, and `proofkin squad list` shows `#any` first, with how many peers
+/// it has, then the squads of your own. A squad saved as `any` before it was built in is
+/// listed as it was, saying it hides the built-in one.
+#[test]
+fn the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let mut trust = TrustStore::default();
+    for name in ["alice", "bob"] {
+        trust.allow(TrustedPeer {
+            name: name.into(),
+            id: SecretKey::generate().public(),
+            addrs: BTreeSet::new(),
+            can_delegate: false,
+            tasks_per_hour: 0,
+            access: Access::ReadOnly,
+            shares: vec![DATA_SHARE.to_owned()],
+            m365: None,
+            github: None,
+            agents: Vec::new(),
+        });
+    }
+    trust.save(&profile.trust_path()).unwrap();
+    let cli = |args: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args.split_whitespace())
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (out.status.success(), said(&out.stdout), said(&out.stderr))
+    };
+
+    let (ok, _, error) = cli("squad create any --member alice --profile boss");
+    assert!(!ok, "{error}");
+    assert!(
+        error.contains("any is built in: every peer on your allowlist"),
+        "{error}"
+    );
+    assert!(!profile.squads_path().exists(), "nothing was saved");
+    let (ok, _, error) = cli("squad create qa --member bob --profile boss");
+    assert!(ok, "{error}");
+    let (ok, listed, error) = cli("squad list --profile boss");
+    assert!(ok, "{error}");
+    assert_eq!(
+        listed,
+        format!(
+            "  #any (built in): every peer on your allowlist (2)\n  {:<12} bob\n",
+            "qa"
+        )
+    );
+
+    std::fs::write(
+        profile.squads_path(),
+        r#"{"squads":[{"name":"any","members":["alice"]}]}"#,
+    )
+    .unwrap();
+    let (ok, listed, error) = cli("squad list --profile boss");
+    assert!(ok, "{error}");
+    assert_eq!(
+        listed,
+        format!(
+            "  {:<12} alice (saved before #any was built in: it hides the built-in one)\n",
+            "any"
+        )
     );
 }
 

@@ -1,0 +1,625 @@
+//! What squads learn about their members from the boss's evidence runs (issue #403): a
+//! member whose last run of a step's check timed out is left out while another member can
+//! run it, and of equally busy members the one whose checks typically finish sooner goes
+//! first (see [`crate::plan::choose_peer`]). It reads the runs saved in the last
+//! [`HISTORY_DAYS`] days (`runs/<id>/run.json`), each step's checks as its peer's signed
+//! evidence says, and the run going on.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use crate::plan::{Step, StepState};
+use crate::runs::RunRecord;
+use crate::shares::DATA_SHARE;
+
+/// How far back squads look: the evidence runs of the last 14 days.
+pub const HISTORY_DAYS: u64 = 14;
+/// A member's typical time is the median of its last this many passing runs.
+pub const TYPICAL_OF: usize = 5;
+
+/// One check a member ran, as its evidence says.
+#[derive(Debug, Clone)]
+struct Check {
+    name: String,
+    passed: bool,
+    /// It has no exit code: it ran past the runtime's limit (or couldn't start).
+    timed_out: bool,
+    millis: u64,
+}
+
+/// The checks a member ran for a step.
+#[derive(Debug, Clone)]
+struct Ran {
+    /// The member, by the boss's name for it.
+    peer: String,
+    folder: String,
+    /// When it finished (Unix seconds), as its evidence says.
+    at: u64,
+    signature: String,
+    checks: Vec<Check>,
+}
+
+impl Ran {
+    /// What the checks of `step` did, as its state says: only evidence its peer signed, with
+    /// checks in it, counts.
+    fn of(step: &Step, state: &StepState) -> Option<Self> {
+        let (peer, evidence) = match state {
+            StepState::Done {
+                peer,
+                evidence: Some(evidence),
+                verified: true,
+                ..
+            }
+            | StepState::Failed {
+                peer: Some(peer),
+                evidence: Some(evidence),
+                verified: true,
+                ..
+            } => (peer, evidence),
+            _ => return None,
+        };
+        if evidence.checks.is_empty() {
+            return None;
+        }
+        Some(Self {
+            peer: peer.clone(),
+            folder: evidence
+                .share
+                .clone()
+                .or_else(|| step.share.clone())
+                .unwrap_or_else(|| DATA_SHARE.to_owned()),
+            at: evidence.finished_unix,
+            signature: evidence.signature.clone(),
+            checks: evidence
+                .checks
+                .iter()
+                .map(|c| Check {
+                    name: c.name.clone(),
+                    passed: c.passed,
+                    timed_out: c.exit_code.is_none(),
+                    millis: c.millis,
+                })
+                .collect(),
+        })
+    }
+
+    /// Its run of check `name`.
+    fn check(&self, name: &str) -> Option<&Check> {
+        self.checks.iter().rfind(|c| c.name == name)
+    }
+
+    /// The time checks `names` took in all, if each of them ran and passed.
+    fn passed_in(&self, names: &[&str]) -> Option<u64> {
+        names
+            .iter()
+            .map(|name| self.check(name).filter(|c| c.passed).map(|c| c.millis))
+            .sum()
+    }
+}
+
+/// The steps of `run` that ran checks.
+fn ran_in(run: &RunRecord) -> Vec<Ran> {
+    run.steps
+        .iter()
+        .filter_map(|s| Ran::of(&s.step, &s.state))
+        .collect()
+}
+
+/// A saved run's steps that ran checks, as its `run.json` was when it was read.
+#[derive(Debug, Clone, Default)]
+struct Saved {
+    changed: Option<SystemTime>,
+    len: u64,
+    steps: Vec<Ran>,
+}
+
+/// A check's recent runs by one member in one folder, for [`CheckHistory::summary`].
+#[derive(Default)]
+struct Times {
+    /// Its passing runs' times, newest first.
+    passed: Vec<u64>,
+    /// Whether its last run timed out.
+    last_timed_out: Option<bool>,
+}
+
+/// What the boss's evidence runs of the last [`HISTORY_DAYS`] days, and the run going on, say
+/// about the members' checks, by member and folder (see [`CheckHistory::timed_out`] and
+/// [`CheckHistory::typical`]).
+#[derive(Debug, Clone, Default)]
+pub struct CheckHistory {
+    /// The saved runs, by their folder's name: one is read again only when its `run.json`
+    /// changes.
+    saved: HashMap<String, Saved>,
+    /// The steps of the run going on.
+    current: Vec<Ran>,
+    /// All of them in the window, each once (a resumed run keeps the evidence of the steps
+    /// it reuses), newest first.
+    recent: Vec<Ran>,
+    /// The window's start (Unix seconds).
+    since: u64,
+}
+
+impl CheckHistory {
+    /// The history the runs saved in `runs_dir` make, as of `now` (Unix seconds).
+    pub fn load(runs_dir: &Path, now: u64) -> Self {
+        let mut history = Self::default();
+        history.refresh(runs_dir, now);
+        history
+    }
+
+    /// Reads the runs in `runs_dir` again, as of `now`: only those whose `run.json` changed
+    /// since the last read (one that doesn't parse counts for nothing). Runs removed since,
+    /// or last written before the window, are left out.
+    pub fn refresh(&mut self, runs_dir: &Path, now: u64) {
+        self.since = now.saturating_sub(HISTORY_DAYS * 86_400);
+        let window = SystemTime::UNIX_EPOCH + Duration::from_secs(self.since);
+        let mut saved = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(runs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path().join("run.json");
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                let changed = meta.modified().ok();
+                // Written before the window: none of its steps ended in it.
+                if changed.is_some_and(|at| at < window) {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let same = self.saved.remove(&id).filter(|was| {
+                    changed.is_some() && was.changed == changed && was.len == meta.len()
+                });
+                let run = same.unwrap_or_else(|| Saved {
+                    changed,
+                    len: meta.len(),
+                    steps: std::fs::read(&path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<RunRecord>(&bytes).ok())
+                        .map(|run| ran_in(&run))
+                        .unwrap_or_default(),
+                });
+                saved.insert(id, run);
+            }
+        }
+        self.saved = saved;
+        self.merge();
+    }
+
+    /// The history of `runs` as of `now`, as if they were saved.
+    #[cfg(test)]
+    pub(crate) fn of_runs(runs: &[RunRecord], now: u64) -> Self {
+        let mut history = Self {
+            since: now.saturating_sub(HISTORY_DAYS * 86_400),
+            ..Self::default()
+        };
+        for (i, run) in runs.iter().enumerate() {
+            let steps = ran_in(run);
+            history.saved.insert(
+                i.to_string(),
+                Saved {
+                    steps,
+                    ..Saved::default()
+                },
+            );
+        }
+        history.merge();
+        history
+    }
+
+    /// The run going on counts too: its steps' states in `states`, by step id.
+    pub fn with_run(&mut self, steps: &[Step], states: &BTreeMap<String, StepState>) {
+        self.current = steps
+            .iter()
+            .filter_map(|s| Ran::of(s, states.get(&s.id)?))
+            .collect();
+        self.merge();
+    }
+
+    fn merge(&mut self) {
+        let mut seen = HashSet::new();
+        let mut recent: Vec<Ran> = self
+            .saved
+            .values()
+            .flat_map(|run| &run.steps)
+            .chain(&self.current)
+            .filter(|ran| ran.at >= self.since && seen.insert(ran.signature.clone()))
+            .cloned()
+            .collect();
+        recent.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.signature.cmp(&b.signature)));
+        self.recent = recent;
+    }
+
+    /// `peer`'s steps in `folder`, newest first.
+    fn runs<'a>(&'a self, peer: &'a str, folder: &'a str) -> impl Iterator<Item = &'a Ran> {
+        self.recent
+            .iter()
+            .filter(move |ran| ran.peer == peer && ran.folder == folder)
+    }
+
+    /// The checks of `step` whose last run by `peer`, in the step's folder, timed out.
+    pub fn timed_out<'s>(&self, peer: &str, step: &'s Step) -> Vec<&'s str> {
+        let folder = folder_of(step);
+        names(step)
+            .into_iter()
+            .filter(|name| {
+                self.runs(peer, folder)
+                    .find_map(|ran| ran.check(name))
+                    .is_some_and(|check| check.timed_out)
+            })
+            .collect()
+    }
+
+    /// How long `step`'s checks typically take `peer` in the step's folder, in milliseconds:
+    /// the median, over its last [`TYPICAL_OF`] steps where they all ran and passed, of the
+    /// time they took in all. None for a step without checks, or a member without such a run.
+    pub fn typical(&self, peer: &str, step: &Step) -> Option<u64> {
+        let names = names(step);
+        if names.is_empty() {
+            return None;
+        }
+        let totals: Vec<u64> = self
+            .runs(peer, folder_of(step))
+            .filter_map(|ran| ran.passed_in(&names))
+            .take(TYPICAL_OF)
+            .collect();
+        median(&totals)
+    }
+
+    /// How long `peer`'s checks typically take, by folder: for each check, the median of its
+    /// last [`TYPICAL_OF`] passing runs, and whether its last run timed out, as in `in app:
+    /// lint 3.1 s, test 4 min (last run timed out)`. None when no run says.
+    pub fn summary(&self, peer: &str) -> Option<String> {
+        let mut folders: BTreeMap<&str, BTreeMap<&str, Times>> = BTreeMap::new();
+        for ran in self.recent.iter().filter(|ran| ran.peer == peer) {
+            let checks = folders.entry(ran.folder.as_str()).or_default();
+            for check in &ran.checks {
+                let times = checks.entry(check.name.as_str()).or_default();
+                if times.last_timed_out.is_none() {
+                    times.last_timed_out = Some(check.timed_out);
+                }
+                if check.passed && times.passed.len() < TYPICAL_OF {
+                    times.passed.push(check.millis);
+                }
+            }
+        }
+        let parts: Vec<String> = folders
+            .into_iter()
+            .filter_map(|(folder, checks)| {
+                let said: Vec<String> = checks
+                    .into_iter()
+                    .filter_map(|(name, times)| {
+                        let timed_out = if times.last_timed_out == Some(true) {
+                            " (last run timed out)"
+                        } else {
+                            ""
+                        };
+                        match median(&times.passed) {
+                            Some(ms) => Some(format!("{name} {}{timed_out}", span(ms))),
+                            None if !timed_out.is_empty() => Some(format!("{name}{timed_out}")),
+                            None => None,
+                        }
+                    })
+                    .collect();
+                (!said.is_empty()).then(|| format!("in {folder}: {}", said.join(", ")))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// The checks `step` asks for, each once.
+fn names(step: &Step) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in &step.checks {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn folder_of(step: &Step) -> &str {
+    step.share.as_deref().unwrap_or(DATA_SHARE)
+}
+
+fn median(values: &[u64]) -> Option<u64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        n if n.is_multiple_of(2) => Some((sorted[mid - 1] + sorted[mid]) / 2),
+        _ => Some(sorted[mid]),
+    }
+}
+
+/// `ms` milliseconds in words: `3.1 s`, `12 s`, `4 min 5 s`, `12 min`, `1 h 5 min`.
+pub fn span(ms: u64) -> String {
+    if ms < 9_950 {
+        return format!("{:.1} s", ms as f64 / 1000.0);
+    }
+    let secs = (ms + 500) / 1000;
+    if secs < 60 {
+        return format!("{secs} s");
+    }
+    if secs < 600 {
+        return match secs % 60 {
+            0 => format!("{} min", secs / 60),
+            s => format!("{} min {s} s", secs / 60),
+        };
+    }
+    let mins = (secs + 30) / 60;
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// [`span`] to the second (to the tenth under a minute), for two spans that read the same.
+fn to_the_second(ms: u64) -> String {
+    let secs = (ms + 500) / 1000;
+    match (secs / 3600, secs % 3600 / 60, secs % 60) {
+        (0, 0, _) => format!("{:.1} s", ms as f64 / 1000.0),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, s) => format!("{h} h {m} min {s} s"),
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why a squad step didn't go to `peer`, the member it would have gone to: its last runs of
+/// `checks` timed out, as in `w1's last test check timed out`.
+pub(crate) fn timed_out_text(peer: &str, checks: &[&str]) -> String {
+    let noun = if checks.len() == 1 { "check" } else { "checks" };
+    format!("{peer}'s last {} {noun} timed out", and_list(checks))
+}
+
+/// Why `step` went to a member whose checks typically take `mine` milliseconds rather than to
+/// `other`, as busy, whose take `theirs` (None: it has no recent passing run of them), as in
+/// `its test checks take 4 min, w1's 9 min`.
+pub(crate) fn sooner_text(step: &Step, mine: u64, other: &str, theirs: Option<u64>) -> String {
+    let checks = and_list(&names(step));
+    match theirs {
+        Some(theirs) if span(mine) == span(theirs) => format!(
+            "its {checks} checks take {}, {other}'s {}",
+            to_the_second(mine),
+            to_the_second(theirs)
+        ),
+        Some(theirs) => format!(
+            "its {checks} checks take {}, {other}'s {}",
+            span(mine),
+            span(theirs)
+        ),
+        None => format!(
+            "its {checks} checks take {}, and {other} has no recent passing run of them",
+            span(mine)
+        ),
+    }
+}
+
+/// Run records built for tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use crate::evidence::{CheckResult, Evidence, EvidenceKind};
+    use crate::plan::{Plan, StepState};
+    use crate::runs::{RunRecord, StepRecord};
+
+    /// A step `peer` ran in `folder`, finished at `at` (Unix seconds), with `checks` as
+    /// (name, seconds, exit code; None: it timed out), in evidence it signed: done if they
+    /// all passed, failed otherwise.
+    pub(crate) fn step(
+        peer: &str,
+        folder: &str,
+        at: u64,
+        checks: &[(&str, u64, Option<i32>)],
+    ) -> StepRecord {
+        let names: Vec<&str> = checks.iter().map(|(name, ..)| *name).collect();
+        let text = format!("s #dev:{folder} verify={} do it", names.join(","));
+        let step = Plan::parse(&text).unwrap().steps.remove(0);
+        let key = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, peer, key, key, 1);
+        evidence.share = Some(folder.to_owned());
+        evidence.finished_unix = at;
+        evidence.signature = key.to_string();
+        evidence.checks = checks
+            .iter()
+            .map(|&(name, secs, exit_code)| CheckResult {
+                name: name.to_owned(),
+                command: format!("run {name}"),
+                exit_code,
+                passed: exit_code == Some(0),
+                millis: secs * 1000,
+                output: String::new(),
+            })
+            .collect();
+        let state = if evidence.checks.iter().all(|c| c.passed) {
+            StepState::Done {
+                peer: peer.to_owned(),
+                output: "done".into(),
+                evidence: Some(evidence),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            }
+        } else {
+            StepState::Failed {
+                peer: Some(peer.to_owned()),
+                error: "a check failed".into(),
+                evidence: Some(evidence),
+                verified: true,
+                model: None,
+                note: None,
+            }
+        };
+        StepRecord { step, state }
+    }
+
+    /// A run of `steps`.
+    pub(crate) fn run(steps: Vec<StepRecord>) -> RunRecord {
+        let text = "s @x do it";
+        let plan = Plan::parse(text).unwrap();
+        let mut run = RunRecord::new("boss", "boss-id", text, &plan, &Default::default(), 0);
+        run.steps = steps;
+        run
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{run, step};
+    use super::*;
+    use crate::plan::Plan;
+
+    const HOUR: u64 = 3600;
+
+    fn verify(text: &str) -> Step {
+        Plan::parse(&format!("s #dev:app verify={text} do it"))
+            .unwrap()
+            .steps
+            .remove(0)
+    }
+
+    /// A member's typical time for a step's checks is the median, over its last five steps
+    /// where they all ran and passed in the step's folder, of the time they took in all; the
+    /// summary says each check's by folder, and which last timed out, in words.
+    #[test]
+    fn typical_times_are_the_median_of_the_last_five_passing_runs() {
+        let now = crate::runs::unix_now();
+        let both = |secs: u64| [("test", secs, Some(0)), ("lint", 3, Some(0))];
+        // Newest first: a failed run, five passing ones, then an older, slow one.
+        let mut steps = vec![step("w1", "app", now - HOUR, &[("test", 5, Some(1))])];
+        for (i, secs) in [50, 10, 40, 20, 30].into_iter().enumerate() {
+            steps.push(step("w1", "app", now - HOUR * (2 + i as u64), &both(secs)));
+        }
+        steps.extend([
+            step("w1", "app", now - HOUR * 9, &[("test", 1000, Some(0))]),
+            step("w1", "web", now - HOUR, &[("lint", 1, Some(0))]),
+            step("w2", "app", now - HOUR, &[("test", 240, Some(0))]),
+            step("w2", "app", now - HOUR * 2, &[("test", 360, Some(0))]),
+            // w3's last test run timed out, after one that passed.
+            step("w3", "app", now - HOUR, &[("test", 1800, None)]),
+            step("w3", "app", now - HOUR * 2, &[("test", 540, Some(0))]),
+            step("w4", "app", now - HOUR, &[("test", 1800, None)]),
+        ]);
+        let history = CheckHistory::of_runs(&[run(steps)], now);
+
+        assert_eq!(history.typical("w1", &verify("test")), Some(30_000));
+        assert_eq!(history.typical("w1", &verify("test,lint")), Some(33_000));
+        assert_eq!(
+            history.typical("w2", &verify("test")),
+            Some(300_000),
+            "even: the mean of the middle two"
+        );
+        assert_eq!(history.typical("w1", &verify("fmt")), None, "never ran");
+        assert_eq!(history.typical("w5", &verify("test")), None);
+        assert_eq!(history.typical("w3", &verify("test")), Some(540_000));
+        assert_eq!(history.timed_out("w3", &verify("lint,test")), ["test"]);
+        assert!(
+            history.timed_out("w1", &verify("test")).is_empty(),
+            "its last one failed"
+        );
+        assert_eq!(
+            history.summary("w1").as_deref(),
+            Some("in app: lint 3.0 s, test 30 s; in web: lint 1.0 s")
+        );
+        assert_eq!(
+            history.summary("w3").as_deref(),
+            Some("in app: test 9 min (last run timed out)")
+        );
+        assert_eq!(
+            history.summary("w4").as_deref(),
+            Some("in app: test (last run timed out)")
+        );
+        assert_eq!(history.summary("w5"), None);
+
+        let spans = [
+            (3_140, "3.1 s"),
+            (12_400, "12 s"),
+            (59_600, "1 min"),
+            (245_000, "4 min 5 s"),
+            (600_000, "10 min"),
+            (720_000, "12 min"),
+            (3_600_000, "1 h"),
+            (3_900_000, "1 h 5 min"),
+        ];
+        for (ms, words) in spans {
+            assert_eq!(span(ms), words);
+        }
+        let checked = verify("lint,test");
+        assert_eq!(
+            sooner_text(&checked, 730_000, "w1", Some(740_000)),
+            "its lint and test checks take 12 min 10 s, w1's 12 min 20 s"
+        );
+        assert_eq!(
+            sooner_text(&checked, 3_000, "w1", None),
+            "its lint and test checks take 3.0 s, and w1 has no recent passing run of them"
+        );
+        assert_eq!(
+            timed_out_text("w1", &["lint", "test"]),
+            "w1's last lint and test checks timed out"
+        );
+    }
+
+    /// The history reads the runs saved in the runs folder once, and again only those whose
+    /// record changed (one that doesn't parse counts for nothing); a resumed run's reused
+    /// steps count once, a removed run no more, and the run going on counts too.
+    #[test]
+    fn the_history_reads_saved_runs_again_only_when_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::runs::unix_now();
+        let first = step("w1", "app", now - HOUR * 3, &[("test", 10, Some(0))]);
+        let mut earlier = run(vec![first.clone()]);
+        earlier.id = "run-1".into();
+        earlier.save(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("run-2")).unwrap();
+        std::fs::write(dir.path().join("run-2").join("run.json"), "{ not a run").unwrap();
+        let mut history = CheckHistory::load(dir.path(), now);
+        let test = verify("test");
+        assert_eq!(history.typical("w1", &test), Some(10_000));
+
+        // run-3 resumes run-1: its step from there is the same one.
+        let second = step("w1", "app", now - HOUR * 2, &[("test", 20, Some(0))]);
+        let mut resumed = run(vec![first, second]);
+        resumed.id = "run-3".into();
+        resumed.save(dir.path()).unwrap();
+        history.refresh(dir.path(), now);
+        assert_eq!(
+            history.typical("w1", &test),
+            Some(15_000),
+            "10 s and 20 s, once each"
+        );
+
+        let latest = step("w1", "app", now - HOUR, &[("test", 60, Some(0))]);
+        let mut fixed = run(vec![latest]);
+        fixed.id = "run-2".into();
+        fixed.save(dir.path()).unwrap();
+        history.refresh(dir.path(), now);
+        assert_eq!(
+            history.typical("w1", &test),
+            Some(20_000),
+            "run-2 is read again"
+        );
+
+        std::fs::remove_dir_all(dir.path().join("run-1")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("run-3")).unwrap();
+        history.refresh(dir.path(), now);
+        assert_eq!(history.typical("w1", &test), Some(60_000));
+
+        // The run going on: w1's test just timed out.
+        let ongoing = step("w1", "app", now, &[("test", 1800, None)]);
+        let states = BTreeMap::from([(ongoing.step.id.clone(), ongoing.state.clone())]);
+        history.with_run(&[ongoing.step], &states);
+        assert_eq!(history.timed_out("w1", &test), ["test"]);
+        assert_eq!(history.typical("w1", &test), Some(60_000));
+    }
+}

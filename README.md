@@ -665,11 +665,11 @@ In terminal 2, once `+ worker` appears:
 | --- | --- |
 | `<text>` | Broadcast a chat message |
 | `/ask <provider> [--model <name>] [--effort <level>] <prompt>` | Run a task locally (needs `--providers`), on that model and [reasoning effort](#models) if given |
-| `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down |
-| `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`), in dependency order |
+| `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
+| `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
-| `/squads` | List your squads and which members are online |
+| `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
 | `/approve <n> [note]`, `/reject <n> <why>`, `/changes <n> <what>` | Answer approval request `n` (signed with your key); `/changes` asks for changes, where the request offers it |
@@ -858,19 +858,67 @@ A plan is a text file with one step per line (`//` starts a comment):
 // id [after a,b] @peer[:folder] | #squad[:folder] [using provider] prompt
 api @alice:repo Summarize the public API of src/agent.rs
 tests after api #qa:repo using claude Write test ideas for this API
+docs after api #any:repo Update the API section of the README
 report after api,tests @helper Write a one-paragraph status report
 ```
 
 - `@peer` runs on that peer; `#squad` runs on the least busy online member that serves the
   provider (and shares the folder, if one is named): the one with the fewest tasks, counting
   what each member says it runs and queues for all its peers, plus your own tasks waiting
-  on it. `:folder` defaults to the peer's `data` folder and `using` to `copilot`.
+  on it (a step with checks also goes by how each member's checks did: see **Squads learn
+  who finishes** below). `:folder` defaults to the peer's `data` folder and `using` to
+  `copilot`.
   A member that runs no providers (an agent that only delegates) never gets a squad's
   steps, except team steps when a folder it shares has a team plan; sign-offs
-  (`approve`) need a person (`@name` or `@me`), not a squad.
+  (`approve`) need a person (`@name` or `@me`), not a squad (`#any` included).
+- **`#any`** is a squad that is built in: every peer on your allowlist, so a plan needs no
+  squad set up, and a peer you allow later is in it at once. A step on `#any:folder` (or
+  `#any`, for the `data` folder) goes where a step on a squad of all of them would: the
+  least busy connected peer that can run it in that folder (its provider, folder, checks,
+  access and MCP servers). It moves to another peer as squad steps do, and `timeout=`,
+  **Run it again** on another place and the card saying which peer took it work as for any
+  squad. The plan check says when no peer can run it, and why. `proofkin squad list` shows
+  it first: `#any (built in): every peer on your allowlist (N)`.
+- The name `any` is reserved: `proofkin squad create any` and the web UI's **New squad**
+  refuse it (*any is built in: every peer on your allowlist*). A squad named `any` in a
+  `squads.json` from before keeps working as written; the plan check warns that it hides
+  the built-in one, so remove it (`proofkin squad remove any`) to use `#any`.
 - If a squad member turns a step down (it is over your hourly limit, or stopping) or goes
   away for good, the step moves to another member that can take it, and its task says
   **moved here** and why. A step on a named `@peer` fails instead.
+- **A step that checks another step's work goes to another member.** A squad step (`#any`
+  included) with `apply=X` goes to a member other than the peer that did X when another
+  member can run it, even a busier one, so the check is independent; when it moves after a
+  refusal, the next member it goes to isn't that peer either. When only that peer can run
+  it, it runs there, and its card and result (`runs show`, the run's report and, on a
+  tracked run, its issue's comment) say *checked by the same peer that made the work
+  (worker): no other member could run it*. The plan check warns when a step checks
+  its own work: when both steps name the same `@peer` (*step review checks the work of impl
+  on the same peer (worker): name another peer, or use a squad*), or when only one member
+  of the squad can run the step and it can make that work too (*… only worker in #dev can
+  run it*). It's a warning, not an error: a plan may mean it.
+- **Squads learn who finishes, with nothing to set up.** When a plan's squad step (`#any`
+  included) has checks (`verify=`), the squad looks at the evidence runs you saved in the
+  last 14 days (`runs\<id>\run.json`, failed steps included): for each member that can run
+  the step, that member's runs of those checks in the step's folder. It picks:
+  1. not a member whose most recent run of one of those checks **timed out** (it has no
+     exit code: it ran past the runtime's 30-minute limit), while another member's didn't;
+  2. the least busy of the rest, as above;
+  3. of those equally busy, the one whose checks **typically take the least time**: the
+     median, over its last 5 steps where those checks ran and passed, of the time they took
+     in all. A member with no such run comes after those with one;
+  4. then the first by name.
+
+  A step without `verify=`, and a task you run on a squad on its own (**Run task**,
+  `/delegate @#squad`), go by load alone; the tasks members get don't change. When the
+  pick isn't the least busy member first by name, the step's progress says why: *on worker:
+  belton-devbox's last claims check timed out*, or *on worker: its claims checks take 4 min,
+  worker3's 9 min*. A plan run reads the saved runs once, and again only when a step ends
+  (then only the records that changed; one that doesn't parse is skipped); its own steps
+  count as they end. Once a saved run says something, `proofkin squad list` ends with each
+  member's typical check times by folder, as in `w1  in app: lint 3.1 s, test 4 min (last
+  run timed out)`, and the web UI's **Squads** card shows the same under each member
+  (*Typical check times in app: …*).
 - `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that takes longer, on
   every peer working on it; it fails with the reason. Time the machine sleeps doesn't count.
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
@@ -933,8 +981,10 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
 - **What runs**: the failed, cancelled and skipped steps, in plan order, and the steps after
   any step done again, sign-offs included, since their results were about the old work.
 - **Run it again** (the default): a failed step runs again where the plan put it, or on
-  another peer or folder the plan check accepts (`--on STEP=@peer:folder`), for example a
-  faster worker for a review that ran out of time.
+  another peer or folder the plan check accepts (`--on STEP=@peer:folder`, or
+  `#any:folder` for the least busy peer that can run it), for example a faster worker for
+  a review that ran out of time. For a step that checks another step's work (`apply=`),
+  the places on peers other than the one that made that work are listed first.
 - **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
   step's work: the step it applies (`apply=`), else the model steps it runs after that
   committed work. Those are done again first, each from its own earlier work (merged onto
@@ -984,8 +1034,11 @@ rewrite the report of the run that added it.
 #### Drafting a plan with a model
 
 Your profile's own model can write a plan for you, from a goal in your words or from a
-GitHub issue, knowing the peers, folders, checks and skills you may use. You review the
-plan, then run it yourself.
+GitHub issue, knowing the peers, folders, checks, squads and skills you may use. You review the
+plan, then run it yourself. The model puts a step any peer sharing the folder can do on the
+built-in [`#any:folder`](#squads-and-plans), unless your goal names a peer or a squad, so a
+profile with no squads gets plans that wait for no one peer. Sign-offs still go to a person
+(`@me` or `@name`), never to `#any`.
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
@@ -1519,7 +1572,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. |
 | `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
-| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, so a *different* peer can verify the work independently. If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
+| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, so a *different* peer can verify the work independently. On a squad (`#any` included), the step goes to a member other than the peer that made that work when another member can run it; when none can, it runs there and its card and result say so. The plan check warns when a step checks the work on the peer that made it (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt. See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
@@ -1724,7 +1777,13 @@ proofkin playbook show sdlc --set peer=alice --set change="Add CSV export" --set
 proofkin playbook show learn --set peer=alice > learn.plan                           # learn from operations
 proofkin playbook show spec --set peer=alice --set change="Wishlist" --set change_id=wish > wish.plan  # spec first
 proofkin playbook show design --set peer=alice --set change="Wishlist" --set change_id=wish > design.plan  # then design and reviews
+proofkin playbook explain sdlc --set reviewers=any                                   # what it does and needs
 ```
+
+`playbook explain` says what a playbook is for, its steps, what it proves and what it
+needs, with `--set` values as `show` takes them. It names the squads the plan's steps use;
+for the built-in `#any` (every peer on your allowlist, e.g. `--set reviewers=any`) it says
+there is no squad to create.
 
 In the web UI: **Plan** mode, **Start from a playbook…**: each playbook with what it is
 for, the steps it runs, what it proves and what it needs; then pick who does the work and
@@ -1762,7 +1821,8 @@ results stay in the run, but plan text and sign-off notes can go on tracked issu
 Checks the playbooks name (`build`, `test`, `lint`, `secscan`, `licenses`, `secrets`) are
 your folder's checks (`share add --check ...`); rename them with `--set test=unit` etc.
 In the web UI the playbook dialog only offers what exists: peers that run tasks, the
-folders they share with you, those folders' checks, your squads and approvers.
+folders they share with you, those folders' checks, your squads (the built-in `#any` first)
+and approvers.
 
 **Skills.** Every playbook step names a **skill** (`skill=security-review`). A skill is a
 set of instructions the agent follows: the procedure, rules and output format. It is
@@ -2066,13 +2126,16 @@ with you.
 
 - connected peers, and the folders they share with you (each folder's checks, your access
   there, worktrees);
-- your squads;
+- your squads, and for a step on the built-in `#any`, whether a connected peer can run it
+  (a squad of your own named `any` hides `#any`, and the check warns);
 - knowledge topics, skills and agents.
 
 `verify=` with the folder's own checks needs full access (the built-in `spec:`, `design:`,
 `review:` and `agent:` checks need only read access), `apply=` a `--worktrees` folder, and approvers must be
-connected. A plan with errors is not started, and every reason is listed. The web UI
-checks plans as you type and shows the problems under the editor.
+connected. A step that checks another step's work (`apply=`) on the peer that made it gets
+a warning ([squads and plans](#squads-and-plans)). A plan with errors is not started, and
+every reason is listed. The web UI checks plans as you type and shows the problems under
+the editor.
 
 <a id="github-repositories"></a>
 
@@ -2853,7 +2916,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   search shares.
 - **Run task**: pick a provider and where to run it (*This agent*, a named peer, *Any peer*
   when several serve it, or a squad: its least busy member that can run it, moving to another
-  member if that one turns it down), and the peer's folder. **Model** and **Reasoning** list
+  member if that one turns it down; the built-in **#any** is every peer on your allowlist), and the peer's folder. **Model** and **Reasoning** list
   what that peer lets you pick (its defaults selected; see [Models](#models)). If that folder offers MCP servers, tick
   the ones the task may use (each shows what its owner says it is for). Where you have
   full access to the folder, tick the checks its runtime runs after the model
@@ -2878,7 +2941,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   - **Builder** (forms, no syntax to learn): what must be true (claims), then a card per
     step, an agent task, a team task (handed to a peer's [team](#team-steps-handing-work-down-a-level);
     only folders that take team steps are offered) or a sign-off: who does it (connected peers, their folders and
-    squads, or [Microsoft 365 Copilot](#asking-microsoft-365-in-a-step-workiq)), what to do, the [agent](#agents) it acts as (with what that agent brings),
+    squads, `#any` too in each folder a peer shares with you, or [Microsoft 365 Copilot](#asking-microsoft-365-in-a-step-workiq)), what to do, the [agent](#agents) it acts as (with what that agent brings),
     skills (picked from a list with what each is for), the checks
     the folder offers (and the built-in ones), the claims it proves, the steps it waits
     for, and more options (tries, model, knowledge,
@@ -2955,6 +3018,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   it shares with you, marked when they have a team plan), or why no step can go to it: an
   agent that only delegates (no providers, no team plan) takes none, and the card marks it
   **takes no steps**. A squad whose members all take none isn't saved.
+  The built-in **#any** comes first: every peer on your allowlist, with who is online. It
+  has no **Change…** or **Remove**, and **New squad** refuses the name `any`. A squad named
+  `any` saved before `#any` was built in says that it hides it, and offers only **Remove**.
+  Under each member, once an evidence run says, a short line says how long its checks
+  typically take by folder, and which last timed out (see
+  [Squads and plans](#squads-and-plans)).
   Digital workers show their owner and role in the peer list.
 - **Waiting for your approval**: approval requests from plans (yours or teammates'), with
   what you're approving and Approve / Reject (a rejection needs a reason), and **Ask for
@@ -2976,7 +3045,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   cancelled or didn't run) has **Resume…** on its card in **Tasks** and in its evidence
   run ([resuming a run](#run-resume)). Its dialog lists the steps it reuses and those that
   run, each with why, and for each failed step how it goes on: **Run it again** (the
-  default), where it ran or on another peer or folder the plan check accepts, or **Send its
+  default), where it ran or on another peer or folder the plan check accepts (`#any:folder`
+  among them; for a step that checks another step's work, the peers other than the one
+  that made it first), or **Send its
   work back with its result**, offered only when the step builds on a model step's work.
   Then the steps that made that work are done again first, and the steps after them run
   too; the lists follow your choice. While work is sent back, an optional note goes with
@@ -3048,7 +3119,7 @@ proofkin --name boss --ui --ui-port 7420
 | A2A agents | Agent card at `http://127.0.0.1:7420/.well-known/agent-card.json`; headers `Authorization: Bearer <token>` and `A2A-Version: 1.0` |
 
 **MCP tools:** `list_peers` (who can take work: providers, shared folders and their
-checks, squads), `delegate` (a task on a peer, in a folder it shares), `get_task` (waits for
+checks, squads with the built-in `#any`), `delegate` (a task on a peer, in a folder it shares), `get_task` (waits for
 the result, up to `wait_seconds`), `cancel_task`, `check_plan`, `draft_plan` (the
 profile's model writes a plan from a goal, an issue, or a plan and a note, and answers it
 with its problems; it runs nothing: see [Drafting a plan with a

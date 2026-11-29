@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use crate::agent::{Agent, Network, PeerInfo};
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::plan::{
-    self, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework, RunContext, SquadStore,
-    Step, StepState, Target, WorkLog, WorkRecord, cut_text, result_labels,
+    self, ANY_SQUAD, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework, RunContext,
+    SquadStore, Step, StepState, Target, WorkLog, WorkRecord, cut_text, result_labels,
 };
 use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::runs::{RunRecord, context_path};
@@ -661,10 +661,12 @@ impl Resumed {
     }
 
     /// The other places failed step `step` could run on again: each folder of `peers`
-    /// (`@peer:folder`) and of the members of `squads` (`#squad:folder`), or for a step that
-    /// names no folder, each peer and squad (`@peer`, `#squad`); those where `check`, the plan
-    /// check, finds no error in it, and none in the steps that run or the plan but `base`,
-    /// the errors they have where it is now. Peers first, each list sorted.
+    /// (`@peer:folder`) and of the members of `squads` (`#squad:folder`; `#any`: of every
+    /// peer), or for a step that names no folder, each peer and squad (`@peer`, `#squad`);
+    /// those where `check`, the plan check, finds no error in it, and none in the steps that
+    /// run or the plan but `base`, the errors they have where it is now. Peers first, each
+    /// list sorted; for a step that checks the work of a reused step (`apply=`), the peers
+    /// other than the one that made that work come before it.
     fn places(
         &self,
         step: &Step,
@@ -673,35 +675,43 @@ impl Resumed {
         check: &impl Fn(&Plan) -> Vec<Problem>,
         base: &[String],
     ) -> Vec<String> {
-        let mut on_peers = BTreeSet::new();
+        let maker = plan::made_by(step, &self.finished);
+        let (mut on_peers, mut on_maker) = (BTreeSet::new(), BTreeSet::new());
         for peer in peers {
+            let places = if maker == Some(peer.name.as_str()) {
+                &mut on_maker
+            } else {
+                &mut on_peers
+            };
             if step.share.is_some() {
-                on_peers.extend(
+                places.extend(
                     peer.shares
                         .iter()
                         .map(|f| format!("@{}:{}", peer.name, f.name)),
                 );
             } else {
-                on_peers.insert(format!("@{}", peer.name));
+                places.insert(format!("@{}", peer.name));
             }
         }
+        let mut names: Vec<&str> = Vec::new();
+        if squads.is_any(ANY_SQUAD) {
+            names.push(ANY_SQUAD);
+        }
+        names.extend(squads.squads.iter().map(|s| s.name.as_str()));
         let mut on_squads = BTreeSet::new();
-        for squad in &squads.squads {
+        for name in names {
             if step.share.is_none() {
-                on_squads.insert(format!("#{}", squad.name));
+                on_squads.insert(format!("#{name}"));
                 continue;
             }
-            for peer in peers.iter().filter(|p| squad.members.contains(&p.name)) {
-                on_squads.extend(
-                    peer.shares
-                        .iter()
-                        .map(|f| format!("#{}:{}", squad.name, f.name)),
-                );
+            for peer in squads.online(name, peers).unwrap_or_default() {
+                on_squads.extend(peer.shares.iter().map(|f| format!("#{name}:{}", f.name)));
             }
         }
         let here = place_of(step);
         on_peers
             .into_iter()
+            .chain(on_maker)
             .chain(on_squads)
             .filter(|place| place != &here)
             .filter(|place| {
@@ -1077,6 +1087,7 @@ mod tests {
             verified: false,
             patch: None,
             model: None,
+            note: None,
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
         let skipped = StepState::Skipped {
@@ -1150,6 +1161,54 @@ mod tests {
         assert_eq!(
             refused("boss-id", json!({})),
             "every step of run run-1 is done: there is nothing to resume"
+        );
+    }
+
+    /// Of the places a failed step that checks a reused step's work (`apply=`) can run again
+    /// on, those on peers other than the one that made that work come first.
+    #[test]
+    fn a_step_that_checks_work_lists_the_other_peers_first_to_run_again_on() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "impl #any:app make it\nreview after impl #any:app apply=impl check it";
+        let made = StepState::Done {
+            peer: "w2".into(),
+            output: "made it".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let failed = StepState::failed(Some("w3".into()), "broke".into());
+        saved(
+            runs.path(),
+            "boss-id",
+            text,
+            &[("impl", made), ("review", failed)],
+        );
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+        let app = crate::shares::ShareInfo {
+            name: "app".into(),
+            ..Default::default()
+        };
+        let peer = |name: &str| PeerInfo {
+            name: name.into(),
+            id: iroh::SecretKey::generate().public(),
+            capabilities: Vec::new(),
+            shares: vec![app.clone()],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let peers = [peer("w1"), peer("w2"), peer("w3")];
+        let preview = resumed.preview(&peers, &SquadStore::default(), |_| Vec::new());
+        assert_eq!(
+            preview["failed"][0]["places"],
+            json!(["@w1:app", "@w3:app", "@w2:app"]),
+            "w2 made impl's work: {preview}"
         );
     }
 }

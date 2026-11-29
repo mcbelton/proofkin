@@ -24,7 +24,7 @@ use crate::agent::{Agent, PeerInfo};
 use crate::evidence::GitCommit;
 use crate::knowledge::{KnowledgeBase, labels_of_mark, union_labels};
 use crate::llm::LlmTask;
-use crate::plan::{Plan, Recipients, RunContext, SquadStore, Step, StepState};
+use crate::plan::{ANY_SQUAD, Plan, Recipients, RunContext, SquadStore, Step, StepState};
 use crate::profile::Profile;
 use crate::protocol::{Phase, Progress, SubStep};
 use crate::runs::RunRecord;
@@ -228,14 +228,15 @@ pub(crate) fn peers_text<'a>(
     text
 }
 
-/// `squads` as a prompt that asks for a plan lists them: each with its members.
+/// `squads` as a prompt that asks for a plan lists them: the built-in `#any` (unless a squad
+/// saved under its name hides it), then each with its members.
 pub(crate) fn squads_text(squads: &SquadStore) -> String {
     let mut text = String::new();
+    if squads.is_any(ANY_SQUAD) {
+        text += &format!("- #{ANY_SQUAD}: every peer on your allowlist (built in)\n");
+    }
     for squad in &squads.squads {
         text += &format!("- #{}: {}\n", squad.name, squad.members.join(", "));
-    }
-    if squads.squads.is_empty() {
-        text += "- none\n";
     }
     text
 }

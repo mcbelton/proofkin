@@ -35,6 +35,7 @@ use super::{
     run_details, start_plan, start_task,
 };
 use crate::llm::Provider;
+use crate::plan::ANY_SQUAD;
 
 /// MCP revisions served statelessly (the version in each request's `_meta`).
 const MCP_MODERN: &[&str] = &["2026-07-28"];
@@ -702,7 +703,7 @@ fn tools() -> Value {
             "Run a task on a peer's agent, in a folder it shares with this agent; the result is signed by that peer. Without a peer, any connected peer that runs tasks (with the provider, if given) takes it. With a progress token (_meta.progressToken) and Accept listing text/event-stream, it streams notifications/progress while the task runs, then the result.",
             json!({
                 "prompt": text("What to do"),
-                "peer": text("The peer's name (see list_peers), or #squad: the squad's least busy member that can run it"),
+                "peer": text("The peer's name (see list_peers), or #squad: the squad's least busy member that can run it (#any: of every peer on your allowlist)"),
                 "folder": text("A folder the peer shares (default: its data folder)"),
                 "provider": { "type": "string", "enum": ["copilot", "claude", "codex"], "description": "Which provider runs it (default: the peer's first)" },
                 "model": text("The model it runs on (list_peers says which ones each peer allows; default: the peer's default)"),
@@ -1197,19 +1198,22 @@ fn peers(s: &Shared) -> Value {
             })
         })
         .collect();
-    let squads: Vec<Value> = s
-        .squads
-        .lock()
-        .unwrap()
-        .squads
-        .iter()
-        .map(|q| json!({ "name": q.name, "members": q.members }))
-        .collect();
+    let saved = s.squads.lock().unwrap().clone();
+    let mut squads: Vec<Value> = Vec::new();
+    // The built-in `#any` first: every peer on the allowlist.
+    if saved.is_any(ANY_SQUAD) {
+        let trusted = s.agent.trusted();
+        let members: Vec<&str> = trusted.peers.iter().map(|t| t.name.as_str()).collect();
+        squads.push(json!({ "name": ANY_SQUAD, "built_in": true, "members": members }));
+    }
+    for q in &saved.squads {
+        squads.push(json!({ "name": q.name, "members": q.members }));
+    }
     json!({
         "agent": s.agent.name(),
         "peers": peers,
         "squads": squads,
-        "about": "Peers without providers run no tasks. A folder's checks (verify=check in a plan step) are what prove claims.",
+        "about": "Peers without providers run no tasks. A folder's checks (verify=check in a plan step) are what prove claims. Squad #any is built in: every peer on your allowlist.",
     })
 }
 
