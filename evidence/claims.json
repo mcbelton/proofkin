@@ -650,6 +650,25 @@
       ]
     },
     {
+      "id": "PLAN-6",
+      "area": "plans",
+      "claim": "A run that stopped (a step failed, was cancelled or didn't run) can be resumed by the agent that ran it (proofkin runs resume RUN [--send-back STEP] [--on STEP=@peer:folder] [--note TEXT], or POST /api/runs/{id}/resume with each failed step's choice and a note, answering as POST /api/plans does; a run's details say what resuming it would reuse and run, how each step ended and the steps it runs after, and for each failed step the steps its work could be sent back to, what would run then and the other peers and folders the plan check accepts for it): a new run of the same plan text that records the run it resumes (resumes: RUN). Its finished steps keep their signed results and work, as after a restart, and get no task; its failed, cancelled and skipped steps run in plan order, and so do the steps after any step done again, sign-offs included. Each failed step runs again (the default), where the plan put it or on another peer or folder the plan check accepts, or sends its work back with its result: the step it applies (apply=), else the model steps it runs after that committed work, are done again first, each from its own earlier work merged onto the repository as it is now, told as external content that step S on PEER found these problems in their work, with its result and the owner's note; then it runs again on the new work. A run still going or being resumed, another agent's run, a step it doesn't have or one that finished, a reused step whose record doesn't check out (signatures, the patches' hashes; naming the step and why) and Send back with no model work before it are refused before anything runs. A tracked run goes on on its run issue, taking up its steps' open sub-issues; an untracked one resumes untracked. In the web UI a stopped run's plan card in Tasks and its evidence run offer Resume…, whose dialog lists the steps reused and those that run, each with why, and each failed step's choice: Run it again, where it ran or on another place the plan check accepts, or Send its work back, offered only when it builds on a model step's work, the lists following the choice; with a note while work is sent back. It starts the run through the API and shows a refusal in the server's words. The runs link each other: the run it resumes, and the run that resumes it, which a resumed run shows instead of Resume….",
+      "tests": [
+        "agents::a_stopped_run_resumes_reusing_its_done_steps_and_running_its_failed_one_again",
+        "agents::a_failed_step_runs_again_on_another_peer_than_the_plan_named",
+        "agents::a_failed_review_sends_its_work_back_and_the_step_that_made_it_is_done_again_first",
+        "agents::the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back",
+        "lib::resume::a_step_runs_again_on_another_peer_or_squad_and_folder",
+        "lib::resume::the_cli_asks_what_the_api_asks_and_each_step_goes_on_one_way",
+        "lib::resume::a_run_still_going_or_being_resumed_is_not_resumed",
+        "lib::resume::what_cant_be_resumed_is_refused_saying_why",
+        "lib::tracker::a_resumed_run_takes_up_the_stopped_runs_issue_and_its_steps_sub_issues",
+        "ui::a_stopped_run_resumes_through_the_api",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on",
+        "ui::a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dialog"
+      ]
+    },
+    {
       "id": "LRN-1",
       "area": "knowledge",
       "claim": "The system keeps learning: the ops summary (health, incidents, usage) is written into the knowledge base (kb learn, and hourly by agents with monitors) for context=all and the learn playbook, and learned TSGs fix repeats without the model.",
@@ -1858,9 +1877,10 @@
     {
       "id": "EDD-9",
       "area": "evidence",
-      "claim": "A sign-off's approver can ask for changes instead of approving or rejecting (web UI Ask for changes, terminal /changes N WHAT, POST /api/approvals/ID with changes and a note; signed as not approved, saying so) while the sign-off allows another round (changes=N on it, 0 to 5, default 2; only sign-offs take it): the steps a model did that it waits for directly are done again, each from its own earlier commit with the note, their cards saying so, then the sign-off asks again with the new results and the note it answered. A request that doesn't offer it refuses it, and asking for changes needs a note.",
+      "claim": "A sign-off's approver can ask for changes instead of approving or rejecting (web UI Ask for changes, terminal /changes N WHAT, POST /api/approvals/ID with changes and a note; signed as not approved, saying so) while the sign-off allows another round (changes=N on it, 0 to 5, default 2; only sign-offs take it): the steps a model did that it waits for directly are done again, each from its own earlier commit with the note, their cards saying so; a step it waits for that only applied another step's work (apply=, making none of its own, as a review does) has that step done again with the note first, then runs again on the new work. Then the sign-off asks again with the new results and the note it answered. A request that doesn't offer it refuses it, and asking for changes needs a note.",
       "tests": [
         "agents::a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_was",
+        "agents::asking_for_changes_after_a_review_step_reaches_the_work_it_reviewed",
         "lib::plan::sign_offs_say_how_often_their_approver_may_ask_for_changes",
         "ui::ui_previews_prototypes_and_review_packs_in_a_sandbox_by_capability",
         "ui::the_plan_editor_keeps_plans_valid"

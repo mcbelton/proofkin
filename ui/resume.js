@@ -1,0 +1,334 @@
+// Proofkin web UI: resuming a plan run that stopped (src/resume.rs). What resuming it reuses
+// and runs as each failed step goes on, the request that asks for it, and what a plan's card
+// in Tasks and the evidence run dialog say of it: the run it resumes, the run that resumes
+// it, and Resume… while it can be resumed. And the Resume… dialog. The pure helpers at the
+// top are tested in node (tests/resume.test.cjs); the rest uses app.js helpers ($, el, api,
+// toast, openRun) when it runs.
+"use strict";
+
+const resumeCount = (n) => `${n} step${n === 1 ? "" : "s"}`;
+
+/** Words as "a", "a and b" or "a, b and c". */
+function resumeAnd(words) {
+  return words.length < 3 ? words.join(" and ") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** How failed step `step` goes on, from `choices` (by step): { how: "again" | "send_back",
+ * on }, `on` empty where it ran. Unchosen, it runs again where it ran. */
+function resumeChoice(choices, step) {
+  return { how: "again", on: "", ...(choices?.[step] ?? {}) };
+}
+
+/** The failed steps of `preview` that `choices` send their work back from (one with no
+ * model work before it to send back runs again). */
+function resumeSentBack(preview, choices) {
+  return preview.failed.filter((f) => f.send_back.length && resumeChoice(choices, f.step).how === "send_back");
+}
+
+/** Why step `s` (of `preview.steps`) runs, with `sent` the failed steps sending their work
+ * back and `running` every step that runs. */
+function resumeWhy(preview, s, choices, sent, running) {
+  const finders = sent.filter((f) => f.send_back.includes(s.step)).map((f) => f.step);
+  if (finders.length) return `done again from its earlier work, told what ${resumeAnd(finders)} found`;
+  const failed = preview.failed.find((f) => f.step === s.step);
+  if (failed) {
+    const choice = resumeChoice(choices, s.step);
+    if (sent.includes(failed)) return "failed: runs again on the new work";
+    return failed.movable && choice.on && choice.on !== failed.on ? `failed: runs again on ${choice.on}` : "failed: runs again";
+  }
+  if (s.status === "skipped") return "didn't run";
+  if (s.status !== "done") return "didn't finish";
+  const after = (s.after ?? []).filter((d) => running.has(d));
+  return after.length ? `runs again after ${resumeAnd(after)}` : "runs again";
+}
+
+/** What resuming reuses and runs, from `preview` (a run's details' `resume`, see
+ * src/resume.rs Resumed::preview) when each failed step goes on as `choices` say: the steps
+ * reused and those that run, in plan order, each with why it runs. A step whose work is
+ * sent back runs, and so do the steps after it. */
+function resumeLists(preview, choices = {}) {
+  const sent = resumeSentBack(preview, choices);
+  const running = new Set([...preview.runs, ...sent.flatMap((f) => f.runs_if_sent_back)]);
+  const reused = [];
+  const runs = [];
+  for (const s of preview.steps) {
+    if (running.has(s.step)) runs.push({ step: s.step, why: resumeWhy(preview, s, choices, sent, running) });
+    else reused.push(s.step);
+  }
+  return { reused, runs };
+}
+
+/** Whether `choices` send some failed step's work back: the note is for the steps done
+ * again then. */
+function resumeSendsBack(preview, choices = {}) {
+  return resumeSentBack(preview, choices).length > 0;
+}
+
+/** The body of POST /api/runs/ID/resume for `choices`: each failed step that sends its work
+ * back, or that runs again on another peer or folder than where it ran (one that runs again
+ * where it ran isn't named), and `note` while some step sends its work back. */
+function resumeAsk(preview, choices = {}, note = "") {
+  const steps = {};
+  for (const f of preview.failed) {
+    const choice = resumeChoice(choices, f.step);
+    if (choice.how === "send_back" && f.send_back.length) steps[f.step] = { how: "send_back" };
+    else if (f.movable && choice.on && choice.on !== f.on) steps[f.step] = { how: "again", on: choice.on };
+  }
+  const text = note.trim();
+  return text && resumeSendsBack(preview, choices) ? { steps, note: text } : { steps };
+}
+
+/** What Send its work back does for failed step `f` (of `preview.failed`): the steps done
+ * again first, and those that run after them. */
+function resumeSendBackText(preview, f) {
+  const one = f.send_back.length === 1;
+  const then = [...f.runs_if_sent_back.filter((s) =>
+    s !== f.step && !f.send_back.includes(s) && !preview.runs.includes(s)), f.step];
+  return `${one ? "Step" : "Steps"} ${resumeAnd(f.send_back)} ${one ? "is" : "are"} done again first, `
+    + `${one ? "from its" : "each from its own"} earlier work, told what ${f.step} found, with your note if you add one; `
+    + `then ${resumeAnd(then)} ${then.length === 1 ? "runs" : "run"} again on the new work.`;
+}
+
+/** Why failed step `f` can only run again. */
+function resumeOnlyAgainText(f) {
+  return f.peer
+    ? "It runs again: no model step before it made work it could send back."
+    : "It runs again: it never reached a peer, so it found nothing in the work before it.";
+}
+
+/** Where failed step `f` can run again, when it can't run elsewhere: why. */
+function resumeStaysText(f) {
+  return f.movable
+    ? `It runs on ${f.on} again: no other peer or folder passes the plan check for it now.`
+    : `It runs on ${f.on} again: only a model or team step runs elsewhere.`;
+}
+
+/** What a plan's card in Tasks says of resuming its run, from its steps' tasks (`steps`),
+ * all tasks (`tasks`) and the evidence runs listed (`runs`): its run (`runId`), the run it
+ * resumes (`resumes`), the run that resumes it (`resumedBy`), whether that one is still
+ * going (`going`), and whether it offers Resume… (`offer`): it ended with a step failed,
+ * cancelled or not run, its run was saved and no run resumes it. A team run this agent
+ * leads for a peer is the peer's to resume. */
+function resumeOffer(steps, tasks, runs = []) {
+  const runId = steps.find((s) => s.run)?.run ?? null;
+  const plan = steps[0]?.plan;
+  const going = (t) => t.status === "running" || t.status === "waiting";
+  const resumers = runId ? tasks.filter((t) => t.resumes === runId && t.plan !== plan) : [];
+  const resumedBy = resumers.find((t) => t.run)?.run ?? runs.find((r) => r.id === runId)?.resumed_by?.[0] ?? null;
+  const stopped = steps.some((s) => ["failed", "cancelled", "skipped"].includes(s.status));
+  const isGoing = resumers.some(going);
+  const offer = Boolean(runId) && stopped && !steps.some(going) && !steps.some((s) => s.for_peer)
+    && !isGoing && !resumedBy;
+  return { runId, resumes: steps.find((s) => s.resumes)?.resumes ?? null, resumedBy, going: isGoing, offer };
+}
+
+/** What the evidence run dialog says of resuming run `run` (GET /api/runs/ID), with all tasks
+ * (`tasks`): the run it resumes, the runs that resume it, whether it offers Resume… (not once
+ * a run resumes it: that one goes on from it), and why it can't be resumed, unless every
+ * step is done. A team run this agent led for a peer's team step is that peer's to resume,
+ * with the plan the step is in. */
+function resumeRunState(run, tasks = []) {
+  const refused = run.resume?.refused ?? null;
+  const resumedBy = run.summary?.resumed_by ?? [];
+  const lead = tasks.find((t) => t.for_peer && t.run && t.run === run.summary?.id)?.for_peer ?? null;
+  const nothing = Boolean(refused?.endsWith("there is nothing to resume"));
+  return {
+    resumes: run.summary?.resumes ?? null,
+    resumedBy,
+    offer: Boolean(run.resume?.runs) && !refused && !resumedBy.length && !lead,
+    why: nothing ? null : lead ? `it ran ${lead}'s team step, so ${lead} resumes the plan that step is in` : refused,
+  };
+}
+
+// ---------- the links, the Resume… buttons and the dialog ----------
+/** The Resume… dialog: the run, what resuming it would do (null: it can't be resumed), how
+ * each failed step goes on, and what opened it. */
+const resumeDialog = { run: null, preview: null, choices: {}, opener: null };
+
+/** A button opening evidence run `id`, read as its id. */
+function resumeRunLink(id) {
+  return el("button", {
+    type: "button", class: "btn link small", "aria-label": `Open evidence run ${id}`, onclick: () => openRun(id),
+  }, id);
+}
+
+/** A plan card's line on its run's resuming (`r`, see resumeOffer), or null. */
+function resumeCardLine(r) {
+  const parts = [];
+  if (r.resumes) parts.push("Resumes evidence run ", resumeRunLink(r.resumes));
+  if (r.going) parts.push(parts.length ? " · " : "", "Being resumed now: its new run is going");
+  else if (r.resumedBy) parts.push(parts.length ? " · " : "", "Resumed by run ", resumeRunLink(r.resumedBy));
+  return parts.length ? el("p", { class: "task-meta plan-resume" }, ...parts) : null;
+}
+
+/** The Resume… button of a stopped run (`runId`); `details`, its run's details if known. */
+function resumeButton(runId, details = null) {
+  return el("button", {
+    type: "button", class: "btn small", "aria-label": `Resume evidence run ${runId}`,
+    title: "A new run of the same plan: what finished is reused, the rest runs",
+    onclick: (e) => openResumeDialog(runId, e.currentTarget, details),
+  }, "Resume…");
+}
+
+/** The evidence run dialog's line on resuming run `id` (`run`: GET /api/runs/ID): the run it
+ * resumes and the runs that resume it, and Resume… while it can be resumed, else why not. */
+function renderRunResume(id, run) {
+  const st = resumeRunState(run, state.tasks);
+  const parts = [];
+  if (st.resumes) parts.push(el("span", {}, "Resumes evidence run ", resumeRunLink(st.resumes)));
+  if (st.resumedBy.length) {
+    parts.push(el("span", {}, "Resumed by run ", ...st.resumedBy.flatMap((r, i) => [i ? ", " : null, resumeRunLink(r)])));
+  }
+  if (st.offer) {
+    const { reused, runs } = run.resume;
+    parts.push(resumeButton(id, run), el("span", {
+      class: "muted small", text: `Resuming it reuses ${resumeCount(reused.length)} and runs ${runs.length}.`,
+    }));
+  }
+  if (st.why) parts.push(el("span", { class: "muted small", text: `It can't be resumed: ${st.why.replace(/\.$/, "")}.` }));
+  $("#run-resume").replaceChildren(...parts);
+  $("#run-resume").hidden = !parts.length;
+}
+
+/** Opens the Resume… dialog for run `runId`, from `opener`, with its run's details
+ * (`details`, read again if not given). */
+async function openResumeDialog(runId, opener, details = null) {
+  let run = details;
+  if (!run) {
+    try {
+      run = await api(`/api/runs/${encodeURIComponent(runId)}`);
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+  }
+  const refused = run.resume?.refused ?? null;
+  Object.assign(resumeDialog, { run: runId, preview: refused ? null : run.resume, choices: {}, opener });
+  $("#resume-form").reset();
+  $("#resume-h").textContent = `Resume run ${runId}`;
+  $("#resume-error").textContent = refused ?? "";
+  const submit = $("#resume-submit");
+  submit.disabled = Boolean(refused);
+  submit.textContent = "Resume run";
+  renderResumeSteps();
+  renderResumeLists();
+  $("#resume-dialog").showModal();
+  ($("#resume-failed input, #resume-failed select") ?? (refused ? $("#resume-cancel") : submit)).focus();
+}
+
+/** Each failed step's choice: Run it again, on where it ran or another place the plan check
+ * accepts, or Send its work back when a model step before it made work. */
+function renderResumeSteps() {
+  const preview = resumeDialog.preview;
+  const box = $("#resume-failed");
+  box.replaceChildren(...(preview?.failed ?? []).map((f) => {
+    const name = `resume-how-${f.step}`;
+    const where = f.places.length ? el("label", { class: "field" },
+      el("span", { text: "Runs on" }),
+      el("select", {
+        id: `resume-on-${f.step}`, "data-step": f.step, "aria-describedby": `resume-on-${f.step}-hint`,
+      }, el("option", { value: "", text: `${f.on} (where it ran)` }), ...f.places.map((p) => el("option", { value: p, text: p }))),
+      el("span", {
+        class: "muted small", id: `resume-on-${f.step}-hint`, text: "Another peer or folder the plan check accepts for it, or where it ran.",
+      }))
+      : el("p", { class: "muted small", text: resumeStaysText(f) });
+    const legend = el("legend", { text: `Step ${f.step} failed${f.peer ? ` on ${f.peer}` : ""}` });
+    if (!f.send_back.length) {
+      return el("fieldset", { class: "field resume-step" }, legend,
+        el("p", { class: "muted small", text: resumeOnlyAgainText(f) }), where);
+    }
+    return el("fieldset", { class: "field resume-step" }, legend,
+      el("label", { class: "check" },
+        el("input", { type: "radio", name, value: "again", "data-step": f.step, checked: true }),
+        el("span", { text: "Run it again" })),
+      el("div", { class: "team-sub" }, where),
+      el("label", { class: "check" },
+        el("input", {
+          type: "radio", name, value: "send_back", "data-step": f.step, "aria-describedby": `resume-back-${f.step}-hint`,
+        }),
+        el("span", { text: "Send its work back with its result" })),
+      el("span", { class: "muted small team-sub", id: `resume-back-${f.step}-hint`, text: resumeSendBackText(preview, f) }));
+  }));
+  box.hidden = !box.childElementCount;
+}
+
+/** The steps reused and those that run, as the choices are now, and the note while some
+ * step sends its work back. */
+function renderResumeLists() {
+  const { preview, choices } = resumeDialog;
+  const box = $("#resume-lists");
+  box.hidden = !preview;
+  $("#resume-intro").hidden = !preview;
+  $("#resume-note-field").hidden = !preview || !resumeSendsBack(preview, choices);
+  if (!preview) {
+    box.replaceChildren();
+    return;
+  }
+  const lists = resumeLists(preview, choices);
+  box.replaceChildren(
+    el("section", { class: "resume-part", "aria-labelledby": "resume-reused-h" },
+      el("h3", { id: "resume-reused-h", text: `Reused (${lists.reused.length})` }),
+      lists.reused.length
+        ? el("ul", { class: "resume-list" }, ...lists.reused.map((s) => el("li", {}, el("span", { class: "mono", text: s }))))
+        : el("p", { class: "muted small", text: "None: every step runs." })),
+    el("section", { class: "resume-part", "aria-labelledby": "resume-runs-h" },
+      el("h3", { id: "resume-runs-h", text: `Runs (${lists.runs.length})` }),
+      el("ul", { class: "resume-list" }, ...lists.runs.map((r) => el("li", {},
+        el("span", { class: "mono", text: r.step }), el("span", { class: "muted", text: ` · ${r.why}` }))))));
+}
+
+/** A failed step's choice changed: its place is picked only while it runs again, and the
+ * lists follow. */
+function onResumeChoice(e) {
+  const step = e.target.dataset.step;
+  if (!step || !resumeDialog.preview) return;
+  const choice = resumeChoice(resumeDialog.choices, step);
+  if (e.target.type === "radio") choice.how = e.target.value;
+  else if (e.target.tagName === "SELECT") choice.on = e.target.value;
+  resumeDialog.choices[step] = choice;
+  const where = document.getElementById(`resume-on-${step}`);
+  if (where) where.disabled = choice.how === "send_back";
+  renderResumeLists();
+}
+
+/** Starts the run that resumes the dialog's run, as the choices and the note say. */
+async function submitResume(e) {
+  e.preventDefault();
+  const { run, preview, choices } = resumeDialog;
+  if (!preview) return;
+  const body = resumeAsk(preview, choices, $("#resume-note").value);
+  const lists = resumeLists(preview, choices);
+  const button = $("#resume-submit");
+  button.disabled = true;
+  button.textContent = "Resuming…";
+  $("#resume-error").textContent = "";
+  try {
+    await api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) });
+    // The new run shows under Tasks, and the button that opened this goes away.
+    resumeDialog.opener = null;
+    $("#resume-dialog").close();
+    if ($("#run-dialog").open) $("#run-dialog").close();
+    toast(`Resuming run ${run}: ${resumeCount(lists.reused.length)} reused, ${lists.runs.length} to run. Follow it under Tasks.`);
+  } catch (err) {
+    $("#resume-error").textContent = err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Resume run";
+  }
+}
+
+function initResumeDialog() {
+  const dialog = $("#resume-dialog");
+  $("#resume-cancel").addEventListener("click", () => dialog.close());
+  $("#resume-form").addEventListener("submit", submitResume);
+  $("#resume-failed").addEventListener("change", onResumeChoice);
+  // Back to the button that opened it: rebuilt by then (found by its label), or the tasks.
+  dialog.addEventListener("close", () => {
+    const opener = resumeDialog.opener;
+    const label = opener?.getAttribute("aria-label");
+    const shown = (b) => b?.isConnected && !b.closest("dialog:not([open])");
+    const back = shown(opener) ? opener
+      : label ? [...document.querySelectorAll("#task-list button[aria-label]")].find((b) => b.getAttribute("aria-label") === label) : null;
+    (back ?? $("#tasks-h")).focus();
+  });
+}

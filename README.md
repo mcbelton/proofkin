@@ -848,6 +848,47 @@ So a plan's steps aren't cancelled when the agent stops: its peers keep working 
 minute, waiting for it to come back. Task ids go on after a restart (`next-task-id`), so
 a peer never takes a new task for one it is still running. A cancelled run doesn't go on.
 
+<a id="run-resume"></a>
+
+**A run that stopped can be resumed.** A run that ended with a step failed, cancelled or
+not run is resumed as a new run of the same plan, which records the run it resumes
+(`resumes:` in its `run.json`; its report, `runs show`, says so):
+
+```powershell
+proofkin runs resume <id> --profile boss                        # each failed step runs again
+proofkin runs resume <id> --on review=@fast:app --profile boss  # ... on another peer or folder
+proofkin runs resume <id> --send-back review --note "keep the API as it is" --profile boss
+```
+
+- **What is reused**: the steps that finished keep their signed results and their work (their
+  patches), as after a restart, and get no task. Their records must check out (signatures
+  and patch hashes); if one doesn't, resuming is refused, naming the step and why.
+- **What runs**: the failed, cancelled and skipped steps, in plan order, and the steps after
+  any step done again, sign-offs included, since their results were about the old work.
+- **Run it again** (the default): a failed step runs again where the plan put it, or on
+  another peer or folder the plan check accepts (`--on STEP=@peer:folder`), for example a
+  faster worker for a review that ran out of time.
+- **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
+  step's work: the step it applies (`apply=`), else the model steps it runs after that
+  committed work. Those are done again first, each from its own earlier work (merged onto
+  the repository as it is now), told as external content what the failed step found
+  (*Step review on worker found these problems in your work:* and its result) and your
+  `--note`. Then the failed step runs again, on the new work. It is the rework a sign-off's
+  **Ask for changes** does, with the failed step's result as the note. A step with no model
+  work before it can't send its work back: run it again instead.
+- Only the agent that ran it resumes a run, and not while the run, or a run resuming it, is
+  still going. A tracked run goes on on its run issue on GitHub, taking up its steps' open
+  sub-issues; an untracked one resumes untracked.
+- `proofkin runs resume` runs the profile's agent, so that agent must not be running; it
+  asks you for your sign-offs on the terminal. In the web UI, [**Resume…**](#web-ui-resume) on
+  the run's plan card or in its evidence run does it. The web UI resumes a run with
+  `POST /api/runs/{id}/resume` and `{"steps": {"review": {"how": "send_back"}}, "note": "…"}`
+  (or `{"how": "again", "on": "@fast:app"}` for a step), answering as `POST /api/plans`
+  does. A run's details (`GET /api/runs/{id}`, `resume`) say what resuming it would reuse
+  and run, how each step ended and the steps it runs after, and for each failed step the
+  steps its work could be sent back to, what would run then and the other peers and
+  folders the plan check accepts for it; or why it can't be resumed (`refused`).
+
 #### Drafting a plan with a model
 
 Your profile's own model can write a plan for you, from a goal in your words or from a
@@ -1483,7 +1524,10 @@ review @alice:app verify=test Check the change:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
   applied in its new worktree, merged onto the repository as it is now if it moved on since)
-  and gets the note, and its card says it is done again. Then
+  and gets the note, and its card says it is done again. A step that only reviewed another
+  step's work (it applied it with `apply=` and made none of its own) can't change that work:
+  the step whose work it applied is done again with the note instead, then the reviewing
+  step runs again on the new work. Then
   the sign-off asks again, showing the new results and the note it answered. A sign-off
   allows 2 rounds of changes unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
   approve or reject only); once they are used, the approver can only approve or reject. An
@@ -1516,6 +1560,7 @@ proofkin runs show <id> --profile boss       # the report
 proofkin runs verify <id> --profile boss     # re-check every signature and patch hash
 proofkin runs verify --dir \\share\runs\<id> # ... from a run folder anyone sent you
 proofkin runs verify --file <id>.json        # ... from a run.json saved from the web UI
+proofkin runs resume <id> --profile boss     # go on from a run that stopped (see above)
 ```
 
 Share a run folder with your team as the evidence for a change (or just its `run.json`:
@@ -2501,7 +2546,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
-`proofkin squad create|list|remove`, `proofkin runs list|show|verify`, `proofkin kb list|show|add|remove|search|learn`,
+`proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout`, `proofkin models list|default|allow|effort`,
 `proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
@@ -2666,7 +2711,8 @@ proofkin --name me --providers copilot --serve --ui
   ([live status](#live-status)), renders results as Markdown, can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
   and each task kept as evidence, to its **Evidence run**. A plan is one card with a bar of
-  its steps, its steps in the order they run, **Cancel plan** and **Evidence run**; a
+  its steps, its steps in the order they run, **Cancel plan** and **Evidence run**, and
+  **Resume…** once its run stopped (see [Resume…](#web-ui-resume) below); a
   [team step](#team-steps-handing-work-down-a-level) shows its lead's team steps under it,
   live. The latest 200 tasks are kept
   in the profile (`tasks.json`, long results cut at 32,000 characters) and come back
@@ -2774,6 +2820,21 @@ proofkin --name me --providers copilot --serve --ui
   results were kept, with their labels (*no label information* for those Work IQ gave
   none, such as an answer without citations), and withheld, and each source's title, kind,
   label and link, never what it said.
+- <a id="web-ui-resume"></a>**Resume…**: a plan whose run stopped (a step failed, was
+  cancelled or didn't run) has **Resume…** on its card in **Tasks** and in its evidence
+  run ([resuming a run](#run-resume)). Its dialog lists the steps it reuses and those that
+  run, each with why, and for each failed step how it goes on: **Run it again** (the
+  default), where it ran or on another peer or folder the plan check accepts, or **Send its
+  work back with its result**, offered only when the step builds on a model step's work.
+  Then the steps that made that work are done again first, and the steps after them run
+  too; the lists follow your choice. While work is sent back, an optional note goes with
+  it. **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
+  refused (the run is being resumed already, say, or a record it would reuse doesn't check
+  out), the dialog says why in the agent's words, naming the step. A run's plan card and
+  evidence run link the run it resumes and the run that resumes it, and the **Evidence
+  runs** list says so too. A run that another run resumed shows that link instead of
+  **Resume…**, so you go on from the newest run. A team run you led for a peer's team step
+  is that peer's to resume, with the plan the step is in.
 - **Peer task log** (agents with `--serve`): the [audit log](#audit-log), updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in
   place of the empty conversation: share your ticket, add a teammate's, or create a

@@ -69,7 +69,7 @@ use crate::workiq::context::{
 use crate::workiq::notice::{Notifier, SignOff};
 
 /// Longest prerequisite result passed on to a dependent step.
-const MAX_DEP_CHARS: usize = 8_000;
+pub(crate) const MAX_DEP_CHARS: usize = 8_000;
 /// Longest prerequisite task passed on with its result.
 const MAX_DEP_TASK_CHARS: usize = 1_000;
 
@@ -332,7 +332,7 @@ pub const WORKIQ_QUERY_CHARS: usize = 1000;
 
 impl Step {
     /// Whether this step sends a model task.
-    fn runs_model(&self) -> bool {
+    pub(crate) fn runs_model(&self) -> bool {
         !self.approve && !self.pr && self.team.is_none() && !self.is_workiq()
     }
 
@@ -2868,7 +2868,7 @@ pub struct Earlier<'a> {
 }
 
 /// `text` cut to `max` characters, saying so.
-fn cut_text(text: &str, max: usize) -> String {
+pub(crate) fn cut_text(text: &str, max: usize) -> String {
     let mut cut: String = text.chars().take(max).collect();
     if text.chars().count() > max {
         cut += "\n[... truncated]";
@@ -3645,6 +3645,9 @@ pub enum SentWork {
 pub struct Resume {
     pub finished: BTreeMap<String, StepState>,
     pub sent: BTreeMap<String, SentStep>,
+    /// Steps done again from their earlier work when they start (see [`Rework`]): a resumed
+    /// run's steps whose work a failed step sent back (see [`crate::resume`]).
+    pub redo: BTreeMap<String, Rework>,
 }
 
 /// Told a step's id and its work as it is sent (see [`Journal`]).
@@ -3697,6 +3700,11 @@ impl WorkRecord {
 pub struct WorkLog(Arc<Mutex<BTreeMap<String, WorkRecord>>>);
 
 impl WorkLog {
+    /// A log that starts with `records`: those of the steps a resumed run reuses.
+    pub fn with(records: BTreeMap<String, WorkRecord>) -> Self {
+        Self(Arc::new(Mutex::new(records)))
+    }
+
     fn put(&self, step: &str, record: WorkRecord) {
         self.0
             .lock()
@@ -4344,7 +4352,13 @@ pub async fn run_plan_with(
     // one, and the steps to do again for them (see [`Step::changes`]).
     let mut rounds: HashMap<String, u32> = HashMap::new();
     let mut asked: HashMap<String, String> = HashMap::new();
-    let mut reworks: HashMap<String, Rework> = HashMap::new();
+    let mut reworks: HashMap<String, Rework> = ctx
+        .resume
+        .redo
+        .iter()
+        .filter(|(step, _)| !states.get(*step).is_some_and(StepState::finished))
+        .map(|(step, rework)| (step.clone(), rework.clone()))
+        .collect();
     // The request each sign-off was asked with: an apply step makes the Microsoft 365
     // changes only if your signed answer is for a request that showed exactly them (see
     // [`signed_changes`]).
@@ -4722,17 +4736,19 @@ pub async fn run_plan_with(
                             }
                         }
                     }
-                    // Done again for the changes a sign-off's approver asked for: from its
-                    // earlier work, with their note.
+                    // Done again for the changes a sign-off's approver asked for, or for what a
+                    // failed step found in its work: from its earlier work, with their note.
                     if let Some(rework) = reworks.remove(&step.id) {
                         task.patch = rework.patch.clone().or(task.patch.take());
                         task.prompt = format!("{}\n\n{}", task.prompt, rework_text(&rework));
-                        again = Some(format!(
-                            "done again: {} asked for changes at {}: {}",
-                            rework.by,
-                            rework.signoff,
-                            crate::runs::one_line(&rework.note)
-                        ));
+                        // What a failed step found is external content.
+                        let guarded = crate::boundary::guard(&task.prompt);
+                        let shift = guarded.len() - task.prompt.len();
+                        for context in &mut task.context {
+                            context.start += shift;
+                        }
+                        task.prompt = guarded;
+                        again = Some(rework_progress(&rework));
                     }
                     if let Some(levels) = step.team {
                         task.team = Some(crate::team::TeamRequest {
@@ -4850,7 +4866,10 @@ pub async fn run_plan_with(
                         let redo = redoable(plan, step, &states);
                         if used < allowed && !redo.is_empty() {
                             // The work it is on is done again with their note, then they
-                            // are asked again; its card says so meanwhile.
+                            // are asked again; its card says so meanwhile. A review's note
+                            // goes to the step whose work it reviewed, then the review runs
+                            // again.
+                            let (fixers, again) = rework_targets(plan, step, redo, &states);
                             rounds.insert(id.clone(), used + 1);
                             asked.insert(id.clone(), note.clone());
                             let waiting = StepState::Running {
@@ -4861,32 +4880,29 @@ pub async fn run_plan_with(
                                         "{by} asked for changes (round {} of {allowed}): {}; asks again once {} {} done again",
                                         used + 1,
                                         crate::runs::one_line(&note),
-                                        redo.iter().map(|step| step.id.as_str()).collect::<Vec<_>>().join(", "),
-                                        if redo.len() == 1 { "is" } else { "are" }
+                                        again.iter().map(|step| step.id.as_str()).collect::<Vec<_>>().join(", "),
+                                        if again.len() == 1 { "is" } else { "are" }
                                     ),
                                 )),
                             };
-                            for source in redo {
+                            for source in again {
                                 let step_id = &source.id;
-                                let (patch, labels, previous_answer) = match &states[step_id] {
-                                    StepState::Done { output, patch, .. } => (
-                                        patch.clone(),
-                                        result_labels(&states[step_id]).unwrap_or_default(),
-                                        source.is_workiq().then(|| output.clone()),
-                                    ),
-                                    _ => (None, Vec::new(), None),
-                                };
-                                reworks.insert(
-                                    step_id.clone(),
-                                    Rework {
+                                if fixers.iter().any(|f| f.id == source.id)
+                                    && let StepState::Done { output, patch, .. } = &states[step_id]
+                                {
+                                    let labels = result_labels(&states[step_id]);
+                                    let answer = source.is_workiq().then(|| output.clone());
+                                    let rework = Rework {
                                         signoff: id.clone(),
                                         by: by.clone(),
                                         note: note.clone(),
-                                        patch,
-                                        labels,
-                                        previous_answer,
-                                    },
-                                );
+                                        patch: patch.clone(),
+                                        labels: labels.unwrap_or_default(),
+                                        previous_answer: answer,
+                                        found: Vec::new(),
+                                    };
+                                    reworks.insert(step_id.clone(), rework);
+                                }
                                 on_update(step_id, &StepState::Waiting);
                                 states.insert(step_id.clone(), StepState::Waiting);
                             }
@@ -4926,29 +4942,159 @@ pub async fn run_plan_with(
     debug_assert!(states.values().all(StepState::finished));
     states
 }
+
 /// A step done again because a sign-off's approver asked for changes (see
-/// [`Step::changes`]).
-struct Rework {
-    /// The sign-off, and who answered it.
-    signoff: String,
-    by: String,
-    /// What they asked to change.
-    note: String,
+/// [`Step::changes`]), or because a resumed run's failed step sent its work back with what
+/// it found (see [`crate::resume`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rework {
+    /// The sign-off (or the step that found problems), and who answered it.
+    pub signoff: String,
+    pub by: String,
+    /// What they asked to change: the owner's note when the work was sent back (may be
+    /// empty).
+    pub note: String,
     /// The step's earlier work, applied first so its model changes it rather than starting
     /// over (none: it changed no files).
-    patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
     /// The Microsoft 365 labels that work held (see [`result_labels`]): it goes to the peer
     /// that does the step again, so that peer must be allowed them.
-    labels: Vec<String>,
-    previous_answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_answer: Option<String>,
+    /// The failed steps that sent the work back, with what they found in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<Found>,
+}
+
+/// What a failed step found in the work it built on (see [`Rework::found`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    pub step: String,
+    pub peer: String,
+    /// Its result: external content for the model that is told it.
+    pub result: String,
 }
 
 /// What the model doing a step again is told about the changes asked for.
 fn rework_text(rework: &Rework) -> String {
+    let done = "Your earlier work on this step is applied in your workspace already: change it as asked, and say what you changed.";
+    if rework.found.is_empty() {
+        return format!(
+            "## Changes asked for\n\n{} reviewed the result of this step at sign-off {} and asked for changes:\n\n{}\n\n{done}",
+            rework.by, rework.signoff, rework.note
+        );
+    }
+    let found: Vec<String> = rework
+        .found
+        .iter()
+        .map(|f| {
+            format!(
+                "Step {} on {} found these problems in your work:\n\n{}",
+                f.step,
+                f.peer,
+                crate::boundary::wrap(&format!("step:{} peer:{}", f.step, f.peer), &f.result)
+            )
+        })
+        .collect();
+    let note = match rework.note.trim() {
+        "" => String::new(),
+        note => format!("\n\nThe plan's owner adds:\n\n{note}"),
+    };
     format!(
-        "## Changes asked for\n\n{} reviewed the result of this step at sign-off {} and asked for changes:\n\n{}\n\nYour earlier work on this step is applied in your workspace already: change it as asked, and say what you changed.",
-        rework.by, rework.signoff, rework.note
+        "## Changes asked for\n\n{}{note}\n\n{done}",
+        found.join("\n\n")
     )
+}
+
+/// What a step done again shows on its card while it runs.
+fn rework_progress(rework: &Rework) -> String {
+    if rework.found.is_empty() {
+        return format!(
+            "done again: {} asked for changes at {}: {}",
+            rework.by,
+            rework.signoff,
+            crate::runs::one_line(&rework.note)
+        );
+    }
+    let found: Vec<String> = rework
+        .found
+        .iter()
+        .map(|f| format!("step {} on {}", f.step, f.peer))
+        .collect();
+    let note = match rework.note.trim() {
+        "" => String::new(),
+        note => format!(": {}", crate::runs::one_line(note)),
+    };
+    format!(
+        "done again with what {} found in its work{note}",
+        found.join(" and ")
+    )
+}
+
+/// The step whose work `step` applied (`apply=`), if `step` made no work of its own (a
+/// review): its patch is that step's, or it has none.
+pub(crate) fn applied_only<'a>(
+    plan: &'a Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+) -> Option<&'a Step> {
+    let source = plan
+        .steps
+        .iter()
+        .find(|s| Some(&s.id) == step.apply.as_ref())?;
+    let (
+        Some(StepState::Done { patch: own, .. }),
+        Some(StepState::Done {
+            patch: Some(made), ..
+        }),
+    ) = (states.get(&step.id), states.get(&source.id))
+    else {
+        return None;
+    };
+    (step.runs_model() && source.runs_model() && own.as_ref().is_none_or(|own| own == made))
+        .then_some(source)
+}
+
+/// Where the changes a sign-off's approver asked for are made: in each step of `redo`,
+/// or, for one that only applied another step's work (see [`applied_only`]), in the step
+/// that made that work. Those get the note (the first list); they and the steps between
+/// them and the sign-off run again (the second, in plan order).
+fn rework_targets<'a>(
+    plan: &'a Plan,
+    signoff: &Step,
+    redo: Vec<&'a Step>,
+    states: &BTreeMap<String, StepState>,
+) -> (Vec<&'a Step>, Vec<&'a Step>) {
+    let mut fixers: Vec<&Step> = Vec::new();
+    for source in redo {
+        let mut step = source;
+        let mut seen = HashSet::new();
+        while let Some(made) = applied_only(plan, step, states) {
+            if !seen.insert(made.id.as_str()) {
+                break;
+            }
+            step = made;
+        }
+        if !fixers.iter().any(|s| s.id == step.id) {
+            fixers.push(step);
+        }
+    }
+    let before = ancestors(plan, &signoff.id);
+    let again = plan
+        .steps
+        .iter()
+        .filter(|s| {
+            fixers.iter().any(|f| f.id == s.id)
+                || (before.contains(&s.id)
+                    && ancestors(plan, &s.id)
+                        .iter()
+                        .any(|a| fixers.iter().any(|f| &f.id == a)))
+        })
+        .collect();
+    (fixers, again)
 }
 
 /// Finished steps the sign-off waits for directly can be done again if a model ran them.
