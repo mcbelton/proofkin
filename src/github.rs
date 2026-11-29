@@ -95,6 +95,20 @@ pub enum CloneUpdate {
     Kept { head: String, why: String },
 }
 
+/// A GitHub `owner/repo` without a host, URL or other decoration.
+pub fn valid_repo_slug(slug: &str) -> bool {
+    slug.split_once('/').is_some_and(|(owner, repo)| {
+        !owner.is_empty()
+            && owner
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && !matches!(repo.as_bytes(), [] | [b'.'] | [b'.', b'.'])
+            && repo
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    })
+}
+
 /// `(host, owner/repo)` from `owner/repo`, `host/owner/repo` or an https URL.
 pub fn parse_repo(input: &str, default_host: &str) -> Result<(String, String)> {
     let trimmed = input

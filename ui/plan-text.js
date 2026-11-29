@@ -119,7 +119,7 @@ const planText = (() => {
   function kindOf(line) {
     const t = line.trim();
     return !t ? "empty" : t.startsWith("//") ? "comment" : t.startsWith("claim:") ? "claim"
-      : t.startsWith("track:") ? "track" : t.startsWith("retro:") ? "retro" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
+      : t.startsWith("tracker:") ? "tracker" : t.startsWith("track:") ? "track" : t.startsWith("retro:") ? "retro" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
         : MODEL_HEADERS.find((key) => t.startsWith(`${key}:`)) ?? "step";
   }
 
@@ -325,9 +325,13 @@ const planText = (() => {
   }
 
   /// Makes a plan check fix's edits (Fix in src/plan.rs) on `text`: add or remove a
-  /// step's option, add a line after a step's, remove a claim. Returns the new text.
+  /// step's option, add a line after a step's, remove a claim, or set a header.
   function applyFix(text, edits) {
     for (const edit of edits) {
+      if (edit.do === "set_header") {
+        text = setHeader(text, edit.header, edit.value);
+        continue;
+      }
       const lines = linesOf(text);
       if (edit.do === "remove_claim") {
         const at = lines.find((l) => l.kind === "claim" && claimIds(l.line)[0] === edit.claim);
@@ -434,7 +438,7 @@ const planText = (() => {
   /// and steps, with their comments. Lenient, like the palette: a half-written line is
   /// a step with parts missing.
   function parsePlan(text) {
-    const plan = { notes: [], track: null, retroLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
+    const plan = { notes: [], track: null, trackerLines: [], retroLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
     let comments = [];
     const all = linesOf(text);
     for (const [index, { line, kind: lineKind }] of all.entries()) {
@@ -446,9 +450,10 @@ const planText = (() => {
         comments.push(t.replace(/^\/\/ ?/, ""));
         continue;
       }
-      if (["track", "retro", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
+      if (["tracker", "track", "retro", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
         if (kind === "track") plan.track = t.slice("track:".length).trim();
         // Keep invalid lines, too, so unrelated Builder changes don't silently fix them.
+        else if (kind === "tracker") plan.trackerLines.push(t);
         else if (kind === "retro") plan.retroLines.push(t);
         else if (kind === "kind") plan.kindLines.push(t);
         else if (kind === "about") plan.aboutLines.push(t, ...indented(continuedOf(all, index)));
@@ -488,6 +493,7 @@ const planText = (() => {
     const note = (n, item) => add(`// ${n}`.trimEnd(), item);
     const gap = () => lines.length && lines.at(-1) !== "" && add("");
     plan.notes.forEach((n) => note(n));
+    for (const line of plan.trackerLines ?? []) add(line);
     if (plan.track) add(`track: ${plan.track}`);
     for (const line of plan.retroLines ?? []) add(line);
     for (const key of MODEL_HEADERS) {
@@ -598,22 +604,45 @@ const planText = (() => {
   /// How the plan's run is tracked, from its `track:` line (as src/plan.rs reads it):
   /// { kind: "new", title } (no line: title "", or the new issue's title), { kind:
   /// "issue", number }, or { kind: "off" }.
-  function trackOf(text) {
-    const line = linesOf(text).find((l) => l.kind === "track");
-    const value = line ? line.line.trim().slice("track:".length).trim() : "";
-    if (/^off$/i.test(value)) return { kind: "off" };
-    const n = value.match(/^#?(\d+)$/);
-    if (n && Number(n[1]) > 0) return { kind: "issue", number: Number(n[1]) };
-    return { kind: "new", title: value };
+  const TRACKER_REPO = new RegExp("^[a-z0-9-]+/[a-z0-9._-]+$", "i");
+  const validTrackerRepo = (name) => TRACKER_REPO.test(name) && !/[/][.]{1,2}$/.test(name);
+  const sameTrackerRepo = (a, b) => Boolean(a && b && a.toLowerCase() === b.toLowerCase());
+
+  function namedIssue(value) {
+    const bare = value.match(/^#?[+]?([0-9]+)$/);
+    const qualified = !bare && value.match(/^([^#]+)#([0-9]+)$/);
+    const number = Number(bare?.[1] ?? qualified?.[2]);
+    if (!Number.isSafeInteger(number) || number <= 0) return null;
+    if (bare) return { kind: "issue", number };
+    if (validTrackerRepo(qualified[1])) return { kind: "issue", number, repo: qualified[1] };
+    return null;
   }
 
-  /// `text` with its `track:` line set to `value` (`track: value`), put first if it has
-  /// none; `value` null takes the line out.
-  function setTrack(text, value) {
-    const have = linesOf(text).find((l) => l.kind === "track");
-    if (!have) return value == null ? text : `track: ${value}\n${text}`;
-    if (value != null) return text.slice(0, have.start) + `track: ${value}` + text.slice(have.end);
+  function trackOf(text) {
+    const value = headerOf(text, "track") ?? "";
+    if (value.toLowerCase() === "off") return { kind: "off" };
+    return namedIssue(value) ?? { kind: "new", title: value };
+  }
+
+  function headerOf(text, key) {
+    const line = linesOf(text).find((l) => l.kind === key);
+    return line ? line.line.trim().slice(key.length + 1).trim() : null;
+  }
+
+  function setHeader(text, key, value) {
+    const have = linesOf(text).find((l) => l.kind === key);
+    if (!have) return value == null ? text : `${key}: ${value}${text ? `\n${text}` : ""}`;
+    if (value != null) return text.slice(0, have.start) + `${key}: ${value}` + text.slice(have.end);
     return removeLine(text, have);
+  }
+
+  const setTrack = (text, value) => setHeader(text, "track", value);
+  const trackerOf = (text) => headerOf(text, "tracker");
+  const setTracker = (text, value) => setHeader(text, "tracker", value);
+  const issueRef = ({ repo, number }) => `${repo ?? ""}#${number}`;
+
+  function setTrackingRepo(text, value, linked) {
+    return setTracker(text, !value || sameTrackerRepo(value, linked) ? null : value);
   }
 
   function removeLine(text, have) {
@@ -647,7 +676,7 @@ const planText = (() => {
       } else if (value) {
         const body = lines.find((l) => l.kind === "claim" || l.kind === "step");
         const before = lines.filter((l) => !body || l.start < body.start);
-        const prior = before.filter((l) => l.kind === "track" || (key === "effort" && l.kind === "model")).at(-1);
+        const prior = before.filter((l) => l.kind === "tracker" || l.kind === "track" || (key === "effort" && l.kind === "model")).at(-1);
         if (prior) {
           text = text.slice(0, prior.end) + `\n${key}: ${value}` + text.slice(prior.end);
         } else {
@@ -678,7 +707,7 @@ const planText = (() => {
     if (first) return value ? text.slice(0, first.start) + `kind: ${value}` + text.slice(first.end) : removeLine(text, first);
     if (!value) return text;
     const body = lines.find((l) => l.kind === "claim" || l.kind === "step" || l.kind === "about");
-    const prior = lines.filter((l) => (!body || l.start < body.start) && (l.kind === "track" || MODEL_HEADERS.includes(l.kind))).at(-1);
+    const prior = lines.filter((l) => (!body || l.start < body.start) && (l.kind === "tracker" || l.kind === "track" || MODEL_HEADERS.includes(l.kind))).at(-1);
     return prior ? `${text.slice(0, prior.end)}\nkind: ${value}${text.slice(prior.end)}` : `kind: ${value}${text ? `\n${text}` : ""}`;
   }
 
@@ -691,14 +720,21 @@ const planText = (() => {
     if (!kind || track.kind === "off") return [];
     if (track.kind === "issue" && track.number) {
       return ["The issues the run makes for its steps are labelled ", { code: kind.label },
-        ` (and typed Task where the repository has issue types); #${track.number} keeps its labels and type.`];
+        ` (and typed Task where the repository has issue types); ${issueRef(track)} keeps its labels and type.`];
     }
     return ["The run's issue is labelled ", { code: kind.label }, ` (and typed ${kind.type} where the repository has issue types).`];
   }
 
-  function trackerForPlan(text, state) {
+  function defaultTrackerForPlan(text, state) {
     if (planKind(text) === "task" && state?.tasks) return state.tasks;
     return state?.tracker ?? null;
+  }
+
+  function trackerForPlan(text, state) {
+    const chosen = trackerOf(text) ?? trackOf(text).repo;
+    const linked = defaultTrackerForPlan(text, state);
+    if (chosen == null) return linked;
+    return [linked, state?.tracker, state?.tasks].find((t) => sameTrackerRepo(t?.repo, chosen)) ?? { repo: chosen };
   }
 
   /// What running the plan does on GitHub, for the line under the tracking choice:
@@ -708,7 +744,9 @@ const planText = (() => {
   /// { error }, or nothing yet. Parts are text or links ({ text, href, label }); `warn`
   /// marks a note to read before running.
   function trackNote(track, tracker, found = null) {
-    // A tracker GitHub can't be reached for has only its settings.
+    const note = (parts, warn = false) => ({ parts, warn });
+    if (track.kind === "off") return note(["Nothing goes to GitHub: the run is kept under Evidence runs only."]);
+    if (!tracker) return note(["The run isn't tracked until you give a repository."]);
     const base = tracker.repo_url || `https://${tracker.host || "github.com"}/${tracker.repo}`;
     const repo = { text: tracker.repo, href: `${base}/issues`, label: `${tracker.repo} issues on GitHub` };
     const board = tracker.board
@@ -722,8 +760,6 @@ const planText = (() => {
         : tracker.visibility === "internal" ? [" The repository is internal: everyone in its enterprise can read them."]
           : tracker.visibility === "private" ? [" The repository is private."] : []),
     ];
-    const note = (parts, warn = false) => ({ parts, warn });
-    if (track.kind === "off") return note(["Nothing goes to GitHub: the run is kept under Evidence runs only."]);
     if (track.kind === "new") {
       const which = track.title ? `the issue “${track.title}”` : "an issue";
       return note([`Running it opens ${which} in `, repo, `, with a sub-issue per step${who}.`, ...after]);
@@ -747,7 +783,8 @@ const planText = (() => {
     parsePlan, formatPlan, valuesOf, setValues, renameStep, removeStep, renameClaim, removeClaim,
     dependents, needs, isTodo: (text) => blank(text, TODO), isTodoClaim: (text) => blank(text, TODO_CLAIM),
     taskOf, setTask, lineKinds: (text) => linesOf(text).map((l) => ({ kind: l.kind, head: l.head })),
-    trackOf, setTrack, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
+    trackOf, setTrack, namedIssue, issueRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
+    defaultTrackerForPlan, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
     modelsOf, setModels, modelSteps, KINDS, planKind, setKind, kindNote,
   };
 })();

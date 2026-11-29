@@ -2338,7 +2338,7 @@ function renderPlaybookVars(name) {
     const shares = peerShares();
     const want = fields.folder.value || p.vars.find((v) => v.name === "folder")?.default;
     fields.folder.replaceChildren(...(shares.length
-      ? shares.map((s) => el("option", { value: s.name, text: `${s.name} (${ACCESS_SHORT[s.access] ?? s.access}${s.worktrees ? ", worktrees" : ""}${s.checks?.length ? `, checks: ${s.checks.join(", ")}` : ""}${s.mcp?.length ? `, MCP: ${s.mcp.join(", ")}` : ""})` }))
+      ? shares.map((s) => el("option", { value: s.name, text: folderChoiceLabel(s, { details: true }) }))
       : [el("option", { value: "", text: "(this peer shares no folder with you)" })]));
     if (shares.some((s) => s.name === want)) fields.folder.value = want;
     refreshChecks();
@@ -2513,115 +2513,135 @@ function schedulePlanCheck() {
 }
 
 // ---------- how a plan's run is tracked ----------
-/// Issues looked up for the "Existing issue" choice, by repository and number, with when: shared by the
-/// composer's and the plan editor's choice, and looked up again after a minute.
 const trackLookups = new Map();
+const trackRepoLookups = new Map();
 const TRACK_LOOKUP_KEPT_MS = 60_000;
 
-/// The choice beside Run plan (in the composer and the plan editor) of how a run is
-/// tracked on GitHub, when a tracker is linked: a new issue, an issue it works on, or
-/// not at all, with a line under it saying what running the plan does there (it looks
-/// the issue up as you type its number). It reads and writes the plan's track: line in
-/// `input`, then `changed()`; `shown()` says when it applies. Returns `sync`, which
-/// brings it up to date with the text, and `ready`, which says whether the plan can run
-/// as chosen (an existing issue needs its number) and, if not, goes to the number.
+function trackLookup(cache, refresh) {
+  let pending = null;
+  let timer = null;
+  return (key, url) => {
+    if (pending !== key) {
+      clearTimeout(timer);
+      pending = null;
+    }
+    if (!key) return null;
+    const cached = cache.get(key);
+    if (cached && Date.now() - cached.at < (cached.error ? 10_000 : TRACK_LOOKUP_KEPT_MS)) return cached;
+    if (pending === key) return null;
+    pending = key;
+    timer = setTimeout(async () => {
+      try {
+        cache.set(key, { data: await api(url), at: Date.now() });
+      } catch (err) {
+        cache.set(key, { error: err.message, at: Date.now() });
+      }
+      if (pending === key) pending = null;
+      refresh();
+    }, 400);
+    return null;
+  };
+}
+
 function trackChoice(box, input, changed, shown) {
   const noteId = `${box.id}-note`;
   const kind = el("select", { id: `${box.id}-kind`, "aria-describedby": noteId },
     el("option", { value: "new", text: "New issue" }),
     el("option", { value: "issue", text: "Existing issue…" }),
     el("option", { value: "off", text: "Don't track" }));
-  const number = el("input", {
-    type: "text", inputmode: "numeric", placeholder: "#12", size: "6", spellcheck: "false", autocomplete: "off",
-    "aria-label": "Issue number", "aria-describedby": noteId,
+  const repo = el("input", {
+    type: "text", id: `${box.id}-repo`, placeholder: "owner/repo", size: "20", spellcheck: "false", autocomplete: "off",
+    "aria-describedby": noteId,
   });
+  const number = el("input", {
+    type: "text", id: `${box.id}-issue`, placeholder: "#12 or owner/repo#12", size: "20", spellcheck: "false", autocomplete: "off",
+    "aria-describedby": noteId,
+  });
+  const numberField = el("label", { class: "track-field small" }, "Issue", number);
   const note = el("p", { id: noteId, class: "plan-track-note", "aria-live": "polite" });
-  box.replaceChildren(el("label", { class: "small", for: kind.id }, "Track on GitHub"), kind, number, note);
-  // "Existing issue" picked, its number not typed yet: the text has no line for it.
+  box.replaceChildren(el("label", { class: "track-field small" }, "Track on GitHub", kind),
+    el("label", { class: "track-field small" }, "Repository", repo), numberField, note);
   let picking = false;
-  // The plan was run (or scheduled) without the number: the note says it's needed.
   let asked = false;
-  // The number being looked up, and the last lookup that failed: { lookup, error }.
-  let pending = null;
-  let failed = null;
-  let timer = null;
-  // What the note says now.
   let said = "";
   const write = (value) => {
-    input.value = planText.setTrack(input.value, value);
+    input.value = value;
     changed();
   };
-  const lookUp = (n, lookup, tasks) => {
-    pending = lookup;
-    clearTimeout(timer);
-    timer = setTimeout(async () => {
-      try {
-        const { issue } = await api(`/api/tracker/issues/${n}${tasks ? "?for=tasks" : ""}`);
-        trackLookups.set(lookup, { issue, at: Date.now() });
-        if (failed?.lookup === lookup) failed = null;
-      } catch (err) {
-        if (pending === lookup) failed = { lookup, error: err.message, at: Date.now() };
-      }
-      if (pending === lookup) pending = null;
-      sync();
-    }, 400);
+  const writeIssue = (issue) => {
+    picking = !issue;
+    let text = planText.setTrack(input.value, issue ? planText.issueRef(issue) : null);
+    const override = planText.trackerOf(text);
+    if (issue?.repo && override != null && !planText.sameTrackerRepo(issue.repo, override)) {
+      const linked = planText.defaultTrackerForPlan(text, tracker)?.repo;
+      text = planText.setTrackingRepo(text, issue.repo, linked);
+    }
+    write(text);
   };
   kind.addEventListener("change", () => {
     picking = kind.value === "issue";
     asked = false;
-    if (kind.value === "off") write("off");
-    else if (kind.value === "new") write(null);
-    else {
-      number.hidden = false;
+    if (picking) {
+      number.value = "";
+      writeIssue(null);
       number.focus();
-      const n = Number(number.value.trim().replace(/^#/, ""));
-      if (Number.isInteger(n) && n > 0) write(`#${n}`);
-      else sync();
-    }
+    } else write(planText.setTrack(input.value, kind.value === "off" ? "off" : null));
   });
-  number.addEventListener("input", () => {
-    const n = Number(number.value.trim().replace(/^#/, ""));
-    const ok = Boolean(number.value.trim()) && Number.isInteger(n) && n > 0;
-    picking = !ok;
-    failed = null;
-    write(ok ? `#${n}` : null);
+  repo.addEventListener("input", () => {
+    const linked = planText.defaultTrackerForPlan(input.value, tracker)?.repo;
+    write(planText.setTrackingRepo(input.value, repo.value.trim(), linked));
   });
+  repo.addEventListener("blur", () => sync());
+  number.addEventListener("input", () => writeIssue(planText.namedIssue(number.value.trim())));
+  const lookupRepo = trackLookup(trackRepoLookups, () => sync());
+  const lookupIssue = trackLookup(trackLookups, () => sync());
   const sync = () => {
-    const destination = planText.trackerForPlan(input.value, tracker);
-    box.hidden = !destination || !shown();
-    if (box.hidden) return;
-    const now = planText.trackOf(input.value);
-    const track = picking && now.kind === "new" ? { kind: "issue", number: null } : now;
+    box.hidden = !tracker?.signed_in || !shown();
+    const text = input.value;
+    const now = planText.trackOf(text);
+    const track = picking && now.kind === "new" ? { kind: "issue" } : now;
     kind.value = track.kind;
-    number.hidden = track.kind !== "issue";
-    if (track.number && document.activeElement !== number) number.value = `#${track.number}`;
-    const n = track.kind === "issue" ? track.number : null;
-    const tasks = destination === tracker.tasks;
-    const lookup = n ? `${tasks}:${destination.host}/${destination.repo}#${n}` : null;
-    const seen = lookup ? trackLookups.get(lookup) : null;
-    const found = !n ? null
-      // A failed lookup is tried again a little later.
-      : failed?.lookup === lookup && Date.now() - failed.at < 10_000 ? { error: failed.error }
-        : seen && Date.now() - seen.at < TRACK_LOOKUP_KEPT_MS ? (seen.issue ? { issue: seen.issue } : { missing: true })
-          : null;
-    if (lookup && !found && pending !== lookup) lookUp(n, lookup, tasks);
-    const { parts, warn } = planText.trackNote(track, destination, found);
-    // Only a change is drawn (and so read out): typing in the plan redraws nothing.
+    numberField.hidden = track.kind !== "issue";
+    if (track.number && document.activeElement !== number) number.value = planText.issueRef(track);
+    const destination = planText.trackerForPlan(text, tracker);
+    const name = destination?.repo ?? "";
+    if (document.activeElement !== repo) repo.value = name;
+    const slot = planText.planKind(text) === "task" ? "&for=tasks" : "";
+    const active = !box.hidden && track.kind !== "off";
+    const valid = planText.validTrackerRepo(name);
+    const linked = destination && (destination === tracker?.tracker || destination === tracker?.tasks);
+    const details = active && valid && !linked;
+    const checked = lookupRepo(details ? `${name}${slot}` : null,
+      `/api/tracker/repo?name=${encodeURIComponent(name)}${slot}`);
+    const conflict = track.repo && !planText.sameTrackerRepo(track.repo, name);
+    const lookup = active && valid && !conflict && track.number ? `${name}#${track.number}${slot}` : null;
+    const found = lookupIssue(lookup,
+      `/api/tracker/issues/${track.number}?repo=${encodeURIComponent(name)}${slot}`);
+    if (box.hidden) return;
+    const needed = asked && track.kind === "issue" && (!track.number || !name);
+    const { parts, warn } = !active ? planText.trackNote(track, destination)
+      : conflict ? { parts: [`The issue is in ${track.repo}, not ${name}. Use the same repository in both fields.`], warn: true }
+        : name && !valid ? { parts: ["Enter a GitHub repository as owner/repo."], warn: true }
+          : checked?.error ? { parts: [`Couldn't look up ${name}: ${checked.error}`], warn: true }
+            : details && !checked ? { parts: [`Looking up ${name}…`] }
+              : planText.trackNote(track, checked?.data ?? destination, found?.error ? found : found?.data);
     const next = JSON.stringify(parts);
     if (said !== next) {
       said = next;
       note.replaceChildren(...parts.map((p) => (typeof p === "string" ? p : externalLink(p.href, p.text, p.label))));
     }
-    const needed = asked && track.kind === "issue" && !track.number;
-    note.classList.toggle("warn", warn || needed);
-    number.setAttribute("aria-invalid", String(Boolean(found?.missing) || needed));
+    note.classList.toggle("warn", Boolean(warn || needed));
+    repo.setAttribute("aria-invalid", String(Boolean(active && ((name && !valid) || checked?.error || (needed && !name)))));
+    number.setAttribute("aria-invalid", String(Boolean(found?.data && !found.data.issue) || needed));
   };
   input.addEventListener("input", sync);
   const ready = () => {
-    if (box.hidden || !picking || planText.trackOf(input.value).kind !== "new") return true;
+    const track = planText.trackOf(input.value);
+    const destination = planText.trackerForPlan(input.value, tracker);
+    if (box.hidden || !(picking && track.kind === "new" || track.kind === "issue" && !destination?.repo)) return true;
     asked = true;
     sync();
-    number.focus();
+    (repo.value ? number : repo).focus();
     return false;
   };
   return { sync, ready };
@@ -2823,10 +2843,10 @@ async function showPlanDescribe({ focus = true } = {}) {
     $("#plan-draft-error").textContent = "Your profile isn't signed in to a provider whose model could write the plan: sign it in to Copilot, Claude or Codex first (proofkin auth login).";
   }
   const issue = $("#plan-draft-issue");
-  issue.disabled = !options.tracker;
+  issue.disabled = !options.github_signed_in;
   $("#plan-draft-issue-hint").textContent = options.tracker
-    ? `#N of ${options.tracker}: the model gets the issue's text, as content it doesn't take orders from.`
-    : "Link a tracker repository (GitHub card) to name one of its issues.";
+    ? `Use #N in ${options.tracker}, or owner/repo#N for another repository. The model gets the issue's text.`
+    : options.github_signed_in ? "Use owner/repo#N. The model gets the issue's text." : "Sign in to GitHub to name an issue.";
 }
 
 /// What the model says it is doing while it drafts (see `POST /api/plans/draft`).
@@ -2847,10 +2867,11 @@ async function submitPlanDraft(e) {
   const note = $("#plan-draft-note-field").hidden ? "" : $("#plan-draft-note").value.trim();
   const goal = $("#plan-draft-goal").value.trim();
   const issueInput = $("#plan-draft-issue");
-  const issue = issueInput.disabled ? "" : issueInput.value.trim().replace(/^#/, "");
-  if (issue && !/^[1-9]\d*$/.test(issue)) {
+  const issue = issueInput.disabled ? "" : issueInput.value.trim();
+  const reference = planText.namedIssue(issue);
+  if (issue && !reference) {
     issueInput.setAttribute("aria-invalid", "true");
-    error.textContent = "Name the issue by its number, e.g. #42.";
+    error.textContent = "Name the issue as #N or owner/repo#N.";
     issueInput.focus();
     return;
   }
@@ -2874,7 +2895,7 @@ async function submitPlanDraft(e) {
     model: model ?? undefined,
     effort: effort ?? undefined,
   };
-  if (issue) body.issue = Number(issue);
+  if (reference) body.issue = planText.issueRef(reference);
   if (note) Object.assign(body, { plan, note });
   planDrafting = true;
   button.disabled = true;
@@ -2936,7 +2957,7 @@ function renderPalette() {
     type: "button", class: "insert", title, onclick: () => applyPlanEdit(edit(editor.value, editor.selectionStart)),
   }, label);
   const line = (label, what, title) => chip(label, title, (t, pos) => planText.addLine(t, pos, what, defaults));
-  const part = (value, title) => chip(value, title, (t, pos) => planText.addPart(t, pos, value, defaults));
+  const part = (value, title, label = value) => chip(label, title, (t, pos) => planText.addPart(t, pos, value, defaults));
   const section = (title, hint, items) => items.length
     ? el("section", { class: "palette-section" }, el("h4", { text: title }),
       hint ? el("p", { class: "muted small", text: hint }) : null,
@@ -2955,8 +2976,10 @@ function renderPalette() {
     section("Who runs it", "Peers, the folders they share with you, and squads", [
       ...workers.flatMap((p) => [
         part(`@${p.name}`, `${p.name}, in its data folder`),
-        ...(p.shares ?? []).filter((s) => s.name !== "data").map((s) =>
-          part(`@${p.name}:${s.name}`, `${p.name}'s ${s.name} folder (${ACCESS_SHORT[s.access] ?? s.access})`)),
+        ...(p.shares ?? []).filter((s) => s.name !== "data").map((s) => {
+          const target = `@${p.name}:${s.name}`;
+          return part(target, `${p.name}'s folder ${folderChoiceLabel(s)}`, s.repo ? `${target} (${s.repo})` : target);
+        }),
       ]),
       ...squadTargets(state.squads ?? [], workers).map(([value, label]) => part(value, label)),
       part("@workiq", "Your agent asks Microsoft 365 (Work IQ) itself: the answer is context, never proof"),
@@ -4116,6 +4139,7 @@ async function signOutWorkiq() {
 let tracker = null;
 async function loadTracker() {
   tracker = await api("/api/tracker");
+  trackRepoLookups.clear();
   planTrack.sync();
   editorTrack.sync();
   syncPlanKind();
@@ -4128,12 +4152,18 @@ async function loadTracker() {
   btn.textContent = linked ? "Change" : "Link";
   btn.setAttribute("aria-label", linked ? "Change the tracker" : "Link a tracker");
   if (!tracker.linked) {
-    box.append(el("p", { class: "muted small", text: "Track each plan run as a GitHub issue with a sub-issue per step, on your project's board: their status follows the run, and pull requests from the steps' branches close them." }));
+    box.append(el("p", { class: "muted small", text: "Choose a repository in a plan, or link a tracker to use its repository by default. A tracked run gets an issue with a sub-issue per step." }));
     if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "Sign in to GitHub first (above)." }));
   } else {
     renderTracker(box, tracker.tracker, tracker);
   }
   if (tracker.tasks) renderTracker(box, tracker.tasks, tracker.tasks, true);
+  const other = tracker.other ?? [];
+  for (const repo of other.filter((r) => r.error)) {
+    box.append(el("p", { class: "warn-text small", text: `Couldn't read open runs in ${repo.repo}: ${repo.error}` }));
+  }
+  const waiting = other.flatMap((repo) => repo.waiting.map((run) => ({ ...run, repo: repo.repo })));
+  if (waiting.length) box.append(waitingRuns(waiting));
   renderGithubScopes();
 }
 
@@ -4169,7 +4199,7 @@ function waitingRuns(runs) {
     el("ul", { class: "tracker-waiting-list" }, ...runs.map((run) => {
       const open = run.sub_issues.filter((s) => s.open);
       return el("li", {},
-        externalLink(run.url, `#${run.number} ${run.title}`),
+        externalLink(run.url, `${run.repo ?? ""}#${run.number} ${run.title}`),
         `: ${run.sub_issues.length - open.length} of ${nOf(run.sub_issues.length, "sub-issue")} closed`,
         open.length ? el("ul", {}, ...open.map((s) => el("li", {},
           externalLink(s.url, `#${s.number} ${s.title}`),
@@ -4301,12 +4331,14 @@ async function unlinkTracker(tasks) {
 
 async function syncTracker(button) {
   button.disabled = true;
+  button.textContent = "Checking…";
   try {
     const res = await api("/api/tracker/sync", { method: "POST" });
-    const waiting = [...res.waiting, ...(res.tasks?.waiting ?? [])];
+    const waiting = [...res.waiting, ...(res.tasks?.waiting ?? []), ...res.other.flatMap((r) => r.waiting)];
     const stillOpen = waiting.reduce((n, run) => n + run.sub_issues.filter((s) => s.open).length, 0);
     const closed = [...res.closed.map((n) => `${tracker.tracker?.repo ?? ""}#${n}`),
-      ...(res.tasks?.closed ?? []).map((n) => `${tracker.tasks?.repo ?? ""}#${n}`)];
+      ...(res.tasks?.closed ?? []).map((n) => `${tracker.tasks?.repo ?? ""}#${n}`),
+      ...res.other.flatMap((r) => r.closed.map((n) => `${r.repo}#${n}`))];
     toast(closed.length
       ? `Closed ${closed.join(", ")}: all their sub-issues are closed`
       : `Nothing could be closed yet: ${nOf(stillOpen, "sub-issue")} still open`);
@@ -4315,6 +4347,7 @@ async function syncTracker(button) {
     toast(err.message, "error");
   } finally {
     button.disabled = false;
+    button.textContent = "Check now";
   }
 }
 
@@ -4487,6 +4520,17 @@ function renderModelOptions() {
   $("#effort-field").hidden = !target;
 }
 
+function folderChoiceLabel(share, { details = false, lowerAccess = false } = {}) {
+  const access = ACCESS_SHORT[share.access] ?? share.access;
+  const parts = [lowerAccess ? access.toLowerCase() : access, share.repo];
+  if (details) {
+    if (share.worktrees) parts.push("worktrees");
+    if (share.checks?.length) parts.push(`checks: ${share.checks.join(", ")}`);
+    if (share.mcp?.length) parts.push(`MCP: ${share.mcp.join(", ")}`);
+  }
+  return `${share.name} (${parts.filter(Boolean).join(", ")})`;
+}
+
 /** Folder picker for a peer target: the folders that peer shares with this agent; for
  * a squad, those its members that serve the provider share (the task goes to one that
  * shares the folder). */
@@ -4506,7 +4550,7 @@ function renderShareOptions() {
   }
   $("#share-field").hidden = !(peer || squad) || !shares.length;
   sel.replaceChildren(...shares.map((s) =>
-    el("option", { value: s.name, text: s.label ?? `${s.name} (${(ACCESS_SHORT[s.access] ?? s.access).toLowerCase()})` })));
+    el("option", { value: s.name, text: s.label ?? folderChoiceLabel(s, { lowerAccess: true }) })));
   if (shares.some((s) => s.name === prev)) sel.value = prev;
   renderMcpOptions();
   renderCheckOptions();

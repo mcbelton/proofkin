@@ -1041,6 +1041,7 @@ mod tests {
             recipients: Recipients::default(),
             tracker: None,
             tasks_tracker: None,
+            profile: None,
         };
         let prompt = prompt(
             &Request {

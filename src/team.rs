@@ -210,6 +210,9 @@ pub(crate) fn peers_text<'a>(
         text += &format!("- @{}{role}{worker}: runs {runs}\n", peer.name);
         for share in &peer.shares {
             text += &format!("  - folder {}: {} access", share.name, share.access);
+            if detailed && let Some(repo) = &share.repo {
+                text += &format!("; repository {repo}");
+            }
             if !share.checks.is_empty() {
                 text += &format!("; checks {}", share.checks.join(", "));
             }

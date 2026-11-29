@@ -122,6 +122,8 @@ pub struct AgentConfig {
     pub audit: Option<Arc<AuditLog>>,
     /// Folders peers' tasks may run in (each peer only in those granted to it).
     pub shares: ShareStore,
+    /// The profile's repository links, if any, to describe those folders to peers.
+    pub repos_path: Option<PathBuf>,
     /// For a digital worker: the owner profile, shown to peers.
     pub owner: Option<String>,
     /// What this agent is for, shown to peers.
@@ -176,6 +178,7 @@ impl AgentConfig {
             executor: None,
             audit: None,
             shares: ShareStore::default(),
+            repos_path: None,
             owner: None,
             role: None,
             models: crate::models::Models::new(),
@@ -903,6 +906,7 @@ struct Inner {
     executor: Option<Arc<dyn Executor>>,
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
+    repos_path: Option<PathBuf>,
     owner: Option<String>,
     role: Option<String>,
     /// Its providers' models, as now set (see [`Agent::set_models`]).
@@ -1023,6 +1027,7 @@ impl Agent {
             executor: config.executor,
             audit: config.audit,
             shares: Mutex::new(config.shares),
+            repos_path: config.repos_path,
             owner: config.owner,
             role: config.role,
             models: Mutex::new(config.models),
@@ -1235,34 +1240,39 @@ impl Agent {
     }
 
     /// Reloads the shared folders from `path` (the built-in data folder is at `data`)
-    /// whenever the file changes, checking every `every`; e.g. `proofkin mcp remove`
-    /// or `share remove` run while the agent runs take effect for peers right away.
+    /// when the shares or repository links change, checking every `every`.
     pub fn watch_shares(&self, path: PathBuf, data: PathBuf, every: Duration) {
         let agent = self.clone();
         tokio::spawn(async move {
             let mut shutdown = agent.inner.shutdown.subscribe();
             let modified =
                 |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            let (mut seen, mut reported) = (modified(&path), None);
+            let versions = || {
+                (
+                    modified(&path),
+                    agent.inner.repos_path.as_deref().and_then(modified),
+                )
+            };
+            let (mut seen, mut reported) = (versions(), None);
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(every) => {}
                     _ = shutdown.wait_for(|stopped| *stopped) => return,
                 }
-                let now = modified(&path);
+                let now = versions();
                 if now == seen {
                     continue;
                 }
                 match ShareStore::load(&path, data.clone()) {
                     Ok(shares) => {
-                        seen = now;
-                        if shares != agent.shares() {
+                        if now.1 != seen.1 || shares != agent.shares() {
                             agent.set_shares(shares);
                         }
+                        seen = now;
                     }
                     // Tried again next time (a writer may hold the file for a moment).
-                    Err(e) if reported != now => {
-                        reported = now;
+                    Err(e) if reported != Some(now) => {
+                        reported = Some(now);
                         eprintln!("could not reload the shared folders: {e:#}");
                     }
                     Err(_) => {}
@@ -2598,10 +2608,26 @@ impl Inner {
             return Vec::new();
         }
         let trust = self.trust.lock().unwrap();
-        match trust.get(peer) {
-            Some(p) if p.can_delegate => self.shares.lock().unwrap().visible(&p.shares, p.access),
-            _ => Vec::new(),
-        }
+        let Some(p) = trust
+            .get(peer)
+            .filter(|p| p.can_delegate && !p.shares.is_empty())
+        else {
+            return Vec::new();
+        };
+        let repos = self
+            .repos_path
+            .as_deref()
+            .map(crate::github::RepoStore::load)
+            .transpose()
+            .unwrap_or_else(|err| {
+                eprintln!("could not read the repository links for shared folders: {err:#}");
+                None
+            })
+            .unwrap_or_default();
+        self.shares
+            .lock()
+            .unwrap()
+            .visible_with_repos(&p.shares, p.access, &repos.repos)
     }
 
     fn capabilities(&self) -> Vec<Provider> {

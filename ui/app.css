@@ -992,7 +992,9 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 }
 .insert:hover { border-color: var(--accent); color: var(--accent); }
 .editor-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-start; gap: 8px; }
-.plan-track { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--muted); }
+.plan-track { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--muted); }
+.plan-track .track-field { display: grid; gap: 3px; max-width: 100%; }
+.plan-track .track-field[hidden] { display: none; }
 .plan-track select, .plan-track input { font-size: 12.5px; padding: 3px 6px; }
 /* What running the plan does on GitHub, under the choice. */
 .plan-track-note { flex-basis: 100%; margin: 0; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
