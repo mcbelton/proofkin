@@ -1,12 +1,15 @@
 //! Multi-agent tests over real iroh QUIC endpoints on localhost (`Network::Local`:
 //! direct IPs only, no relays or lookup services, so no internet is needed).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::llm::ActivityReporter;
 use proofkin::mcp::McpServer;
@@ -526,8 +529,7 @@ async fn next_matching(
     events: &mut UnboundedReceiver<Event>,
     pred: impl Fn(&Event) -> bool,
 ) -> Event {
-    // Generous: with the whole suite running, a step's git work waits for other tests'.
-    timeout(Duration::from_secs(30), async {
+    timeout(wait(), async {
         loop {
             let event = events.recv().await.expect("event channel closed");
             if pred(&event) {
@@ -540,7 +542,7 @@ async fn next_matching(
 }
 
 async fn wait_for_peers(agent: &Agent, count: usize) {
-    timeout(Duration::from_secs(10), async {
+    timeout(wait(), async {
         while agent.peers().len() != count {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -769,7 +771,7 @@ async fn a_peer_being_dialed_is_not_dialed_again_until_its_handshake_ends() {
     let (a, _ae) = a.start().await;
 
     a.connect(silent.addr()).await.unwrap();
-    timeout(Duration::from_secs(10), async {
+    timeout(wait(), async {
         while accepted() == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -784,7 +786,7 @@ async fn a_peer_being_dialed_is_not_dialed_again_until_its_handshake_ends() {
     for conn in held.lock().unwrap().iter() {
         conn.close(0u32.into(), b"bye");
     }
-    timeout(Duration::from_secs(10), async {
+    timeout(wait(), async {
         while accepted() < 2 {
             a.connect(silent.addr()).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1520,6 +1522,7 @@ async fn delegated_task_fails_at_once_when_the_worker_stops() {
     .await;
     worker.shutdown().await;
 
+    // Must fail before the 60 s reconnection grace runs out.
     let delivered = timeout(Duration::from_secs(10), pending)
         .await
         .expect("no waiting for the grace")
@@ -1559,7 +1562,7 @@ async fn delegated_task_fails_when_peer_disconnects() {
     .await;
     assert!(boss.disconnect(worker.id()));
 
-    let err = timeout(Duration::from_secs(10), pending)
+    let err = timeout(wait(), pending)
         .await
         .unwrap()
         .unwrap()
@@ -1571,7 +1574,7 @@ async fn delegated_task_fails_when_peer_disconnects() {
 
 /// Waits until `count` hanging runs on the worker have been stopped.
 async fn wait_stopped(stopped: &AtomicUsize, count: usize) {
-    timeout(Duration::from_secs(10), async {
+    timeout(wait(), async {
         while stopped.load(Ordering::SeqCst) < count {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1625,7 +1628,7 @@ async fn a_requester_gone_past_the_task_grace_stops_its_tasks_with_a_reason() {
     wait_stopped(&stopped, 1).await;
 
     boss.connect(worker.addr()).await.unwrap();
-    let result = timeout(Duration::from_secs(10), pending.finish(|_| {}))
+    let result = timeout(wait(), pending.finish(|_| {}))
         .await
         .unwrap()
         .unwrap();
@@ -1686,7 +1689,7 @@ async fn cancelling_a_delegated_task_stops_it_on_the_worker() {
     // Dropping the waits sent TaskCancel. The worker keeps that result for replays.
     for task_id in task_ids {
         let delegation = boss.rejoin_task(worker.id(), task_id, request.clone(), None);
-        let result = timeout(Duration::from_secs(10), delegation.finish(|_| {}))
+        let result = timeout(wait(), delegation.finish(|_| {}))
             .await
             .unwrap()
             .unwrap();
@@ -1696,7 +1699,7 @@ async fn cancelling_a_delegated_task_stops_it_on_the_worker() {
 
     // The slots are free again: a new task runs right away.
     let out = timeout(
-        Duration::from_secs(10),
+        wait(),
         boss.delegate(worker.id(), LlmTask::new(Provider::Copilot, "after")),
     )
     .await
@@ -1860,7 +1863,7 @@ async fn peers_reach_only_folders_shared_with_them() {
     let mut grant = worker.trusted().get(&boss.id()).unwrap().clone();
     grant.shares = vec![DATA_SHARE.into()];
     worker.allow(grant);
-    timeout(Duration::from_secs(10), async {
+    timeout(wait(), async {
         while boss.peers()[0].shares.len() != 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1986,9 +1989,9 @@ async fn peers_use_only_the_mcp_servers_a_folder_offers_them() {
     );
 }
 
-/// Waits up to 10 s for `done`.
+/// Waits until `done` holds.
 async fn wait_until(done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -2209,11 +2212,7 @@ async fn a_served_task_runs_once_through_replacement_and_repeated_disconnects() 
     }
 
     run.finish.notify_one();
-    let delivered = timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let delivered = timeout(wait(), task).await.unwrap().unwrap().unwrap();
     assert!(delivered.ok && delivered.verified, "{delivered:?}");
     assert_eq!(delivered.output, "finished the original run");
     assert_eq!(
@@ -2254,10 +2253,7 @@ async fn delegated_tasks_survive_a_connection_being_replaced() {
     // A second connection wins the tie-break while the task runs; the first closes.
     low.reconnect(high.id()).await.unwrap();
 
-    let out = timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap();
+    let out = timeout(wait(), task).await.unwrap().unwrap();
     assert_eq!(
         out.unwrap(),
         "slow done",
@@ -2744,7 +2740,7 @@ async fn copilot_activity_reaches_the_requester_as_part_of_running_progress() {
 
     let mut activity_progress = Vec::new();
     let done = timeout(
-        Duration::from_secs(10),
+        wait(),
         boss.send_task(
             worker.id(),
             LlmTask::new(Provider::Copilot, "read it"),
@@ -3218,12 +3214,9 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     };
 
     // Its owner doesn't let peers open pull requests there yet: the step isn't sent.
-    let states = timeout(
-        Duration::from_secs(60),
-        run_plan(&boss, &squads, &plan, |_, _| {}),
-    )
-    .await
-    .unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}))
+        .await
+        .unwrap();
     assert!(
         matches!(states["check"], StepState::Done { .. }),
         "{states:?}"
@@ -3239,7 +3232,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     // named after the work, asks the reviewers the step names (you are boss-gh on GitHub)
     // and waits until it is merged.
     worker.set_shares(allowed);
-    timeout(Duration::from_secs(10), async {
+    timeout(wait(), async {
         while !boss.peers()[0].shares.iter().any(|s| s.pull_requests) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3262,7 +3255,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     .unwrap();
     let states = {
         let run = timeout(
-            Duration::from_secs(60),
+            wait(),
             run_plan_with(&boss, &squads, &named, &ctx, |id, state| {
                 if let (
                     "ship",
@@ -3364,7 +3357,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
         ..Default::default()
     };
     let states = timeout(
-        Duration::from_secs(60),
+        wait(),
         run_plan_with(&boss, &squads, &plan, &ctx, |id, state| {
             if id == "ship"
                 && let StepState::Running {
@@ -3491,7 +3484,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
     let answer = |approve: bool, note: &'static str| {
         let worker = worker.clone();
         tokio::spawn(async move {
-            let request = timeout(Duration::from_secs(30), async {
+            let request = timeout(wait(), async {
                 loop {
                     if let Some(a) = worker.approvals().pop() {
                         return a;
@@ -3518,7 +3511,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
         ..Default::default()
     };
     let states = timeout(
-        Duration::from_secs(60),
+        wait(),
         run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}),
     )
     .await
@@ -3572,7 +3565,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
     };
     let yes = answer(true, "fine");
     let done = timeout(
-        Duration::from_secs(60),
+        wait(),
         boss.send_task(worker.id(), task.clone(), Some(origin.clone()))
             .unwrap()
             .finish(|p| pulls.finish_when_waiting(1, "MERGED", &p)),
@@ -3602,7 +3595,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
 
     // Asked again (say after a restart), it follows the one it opened: no new request.
     let again = timeout(
-        Duration::from_secs(60),
+        wait(),
         boss.send_task(worker.id(), task, Some(origin))
             .unwrap()
             .finish(|_| {}),
@@ -3684,7 +3677,7 @@ async fn a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_wa
     let states = {
         let said = said.clone();
         timeout(
-            Duration::from_secs(60),
+            wait(),
             run_plan_with(
                 &boss,
                 &SquadStore::default(),
@@ -3703,10 +3696,7 @@ async fn a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_wa
         .await
         .unwrap()
     };
-    let seen = timeout(Duration::from_secs(10), answers)
-        .await
-        .unwrap()
-        .unwrap();
+    let seen = timeout(wait(), answers).await.unwrap().unwrap();
     assert!(seen[0].changes && !seen[1].changes, "{seen:?}");
     assert!(
         seen[1]
@@ -3772,12 +3762,9 @@ async fn a_step_starts_from_an_earlier_runs_unmerged_commit() {
     // A run whose work isn't merged: its commit is on a task branch only.
     let text = "impl @worker:app create feature.txt";
     let first = Plan::parse(text).unwrap();
-    let states = timeout(
-        Duration::from_secs(60),
-        run_plan(&boss, &squads, &first, |_, _| {}),
-    )
-    .await
-    .unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &first, |_, _| {}))
+        .await
+        .unwrap();
     let runs = tempfile::tempdir().unwrap();
     let mut record = RunRecord::new("boss", &boss.id().to_string(), text, &first, &states, 0);
     record.id = "run-1".into();
@@ -3799,7 +3786,7 @@ async fn a_step_starts_from_an_earlier_runs_unmerged_commit() {
     let text = "next @worker:app base=run-1:impl show feature.txt";
     let next = Plan::parse(text).unwrap();
     let states = timeout(
-        Duration::from_secs(60),
+        wait(),
         run_plan_with(&boss, &squads, &next, &ctx, |_, _| {}),
     )
     .await
@@ -3832,7 +3819,7 @@ async fn a_step_starts_from_an_earlier_runs_unmerged_commit() {
         "{problems:?}"
     );
     let states = timeout(
-        Duration::from_secs(60),
+        wait(),
         run_plan_with(&boss, &squads, &missing, &ctx, |_, _| {}),
     )
     .await
@@ -3852,12 +3839,9 @@ async fn a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_
     // A run's work changed README.md's line; since, the repository changed it too.
     let text = "impl @worker:app create README.md";
     let first = Plan::parse(text).unwrap();
-    let states = timeout(
-        Duration::from_secs(60),
-        run_plan(&boss, &squads, &first, |_, _| {}),
-    )
-    .await
-    .unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &first, |_, _| {}))
+        .await
+        .unwrap();
     let runs = tempfile::tempdir().unwrap();
     let mut record = RunRecord::new("boss", &boss.id().to_string(), text, &first, &states, 0);
     record.id = "run-1".into();
@@ -3879,7 +3863,7 @@ async fn a_base_step_on_a_repository_that_moved_on_merges_its_work_and_resolves_
     let text = "next @worker:app base=run-1:impl show README.md";
     let next = Plan::parse(text).unwrap();
     let states = timeout(
-        Duration::from_secs(60),
+        wait(),
         run_plan_with(&boss, &squads, &next, &ctx, |_, _| {}),
     )
     .await
@@ -3918,7 +3902,7 @@ fn checked_worker(name: &'static str, repo: &std::path::Path, file: &str, boss: 
 /// Plan `text` run by `boss` as `profile`'s agent: its evidence record, saved.
 async fn run_saved(boss: &Agent, profile: &Profile, text: &str) -> RunRecord {
     let ready = proofkin::plan::start(boss, profile, text).expect("the plan checks out");
-    timeout(Duration::from_secs(120), ready.run(boss, |_, _| {}))
+    timeout(wait(), ready.run(boss, |_, _| {}))
         .await
         .expect("the run finished")
 }
@@ -4044,7 +4028,7 @@ async fn resume_saved(
     let ready = proofkin::resume::start(boss, profile, id, ask).expect("it resumes");
     let mut said = Vec::new();
     let run = timeout(
-        Duration::from_secs(120),
+        wait(),
         ready.run(boss, |step, state| {
             if let StepState::Running {
                 progress: Some(p), ..
@@ -4347,7 +4331,7 @@ async fn asking_for_changes_after_a_review_step_reaches_the_work_it_reviewed() {
     };
     let mut said = Vec::new();
     let states = timeout(
-        Duration::from_secs(120),
+        wait(),
         run_plan_with(
             &boss,
             &SquadStore::default(),
@@ -4365,10 +4349,7 @@ async fn asking_for_changes_after_a_review_step_reaches_the_work_it_reviewed() {
     )
     .await
     .unwrap();
-    timeout(Duration::from_secs(10), answers)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(wait(), answers).await.unwrap().unwrap();
     let StepState::Done { output, .. } = &states["impl"] else {
         panic!("{:?}", states["impl"]);
     };
@@ -4455,7 +4436,7 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         async move {
-            timeout(Duration::from_secs(120), command.output())
+            timeout(wait(), command.output())
                 .await
                 .expect("the program finished")
                 .unwrap()
@@ -4537,7 +4518,7 @@ fn join_command(home: &std::path::Path, args: &[&str]) -> tokio::process::Comman
 }
 
 async fn join_output(mut command: tokio::process::Command) -> std::process::Output {
-    timeout(Duration::from_secs(60), command.output())
+    timeout(wait(), command.output())
         .await
         .expect("the command finished")
         .unwrap()
@@ -4652,7 +4633,7 @@ async fn start_join_boss(
     .spawn()
     .unwrap();
     let mut boss_lines = BufReader::new(boss.stdout.take().unwrap()).lines();
-    timeout(Duration::from_secs(60), async {
+    timeout(wait(), async {
         while let Some(line) = boss_lines.next_line().await.unwrap() {
             if line.starts_with("ticket: ") {
                 return;
@@ -4668,7 +4649,7 @@ async fn start_join_boss(
 async fn stop_join_agent(agent: &mut tokio::process::Child) {
     drop(agent.stdin.take());
     assert!(
-        timeout(Duration::from_secs(15), agent.wait())
+        timeout(wait(), agent.wait())
             .await
             .unwrap()
             .unwrap()
@@ -4749,7 +4730,7 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     .spawn()
     .unwrap();
     // A connection also proves that the boss added the worker to its live allowlist.
-    timeout(Duration::from_secs(60), async {
+    timeout(wait(), async {
         let mut joined = false;
         let mut connected = false;
         while let Some(line) = boss_lines.next_line().await.unwrap() {
@@ -4828,7 +4809,7 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
         .write_all(&input)
         .await
         .unwrap();
-    let run = timeout(Duration::from_secs(60), async {
+    let run = timeout(wait(), async {
         let runs = boss_profile.runs_dir();
         loop {
             if let Some(run) = RunRecord::list(&runs).unwrap().first() {
@@ -5214,7 +5195,7 @@ async fn approvers_preview_the_prototype_and_review_pack_earlier_steps_created()
         })
     };
     let states = timeout(
-        Duration::from_secs(60),
+        wait(),
         run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
     )
     .await
@@ -5282,12 +5263,9 @@ async fn plans_prove_claims_with_checks_and_a_team_members_approval() {
             alice_events
         })
     };
-    let states = timeout(
-        Duration::from_secs(60),
-        run_plan(&boss, &squads, &plan, |_, _| {}),
-    )
-    .await
-    .expect("the plan finished (the reviewer answered)");
+    let states = timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}))
+        .await
+        .expect("the plan finished (the reviewer answered)");
     let mut alice_events = reviewer.await.unwrap();
     match &states["signoff"] {
         StepState::Done {
@@ -5319,12 +5297,9 @@ async fn plans_prove_claims_with_checks_and_a_team_members_approval() {
             alice_events
         })
     };
-    let states = timeout(
-        Duration::from_secs(60),
-        run_plan(&boss, &squads, &plan, |_, _| {}),
-    )
-    .await
-    .expect("the plan finished (the reviewer answered)");
+    let states = timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}))
+        .await
+        .expect("the plan finished (the reviewer answered)");
     let mut alice_events = rejecting.await.unwrap();
     let run = RunRecord::new("boss", "b", text, &plan, &states, 0);
     assert!(!run.passed());
@@ -6560,10 +6535,9 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
         request
     };
     let run = run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {});
-    let (mut states, request) =
-        timeout(Duration::from_secs(30), async { tokio::join!(run, review) })
-            .await
-            .unwrap();
+    let (mut states, request) = timeout(wait(), async { tokio::join!(run, review) })
+        .await
+        .unwrap();
     assert_eq!(done_output(&states, "ok"), "Approved by alice: Looks good");
 
     // A sign-off sent before the rule changed could still offer changes.
@@ -6591,7 +6565,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
             .unwrap();
     };
     let run = run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {});
-    let (states, ()) = timeout(Duration::from_secs(30), async { tokio::join!(run, review) })
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, review) })
         .await
         .unwrap();
     let StepState::Failed {
@@ -6655,7 +6629,7 @@ async fn brief_reworks_the_draft_and_gets_owner_signoff_without_making_m365_chan
             boss.answer(ask.id, decision, note).await.unwrap();
         }
     };
-    let (states, ()) = timeout(Duration::from_secs(30), async { tokio::join!(run, review) })
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, review) })
         .await
         .unwrap();
     let questions = work.questions();
@@ -6724,7 +6698,7 @@ async fn a_plan_makes_the_microsoft_365_changes_you_sign_off_once_and_in_order()
         async move {
             let ctx = ctx(&work);
             timeout(
-                Duration::from_secs(30),
+                wait(),
                 run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}),
             )
             .await
@@ -6861,7 +6835,7 @@ async fn a_plans_sign_off_is_also_told_by_mail_once_and_never_what_it_signs_off(
     let audit_lines = |n: usize| {
         let path = audit_path.clone();
         async move {
-            timeout(Duration::from_secs(10), async {
+            timeout(wait(), async {
                 loop {
                     let entries = read(&path).unwrap();
                     if entries.len() >= n {
@@ -6897,7 +6871,7 @@ async fn a_plans_sign_off_is_also_told_by_mail_once_and_never_what_it_signs_off(
                 ..RunContext::default()
             };
             let states = timeout(
-                Duration::from_secs(30),
+                wait(),
                 run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}),
             )
             .await
@@ -7306,10 +7280,7 @@ async fn requests_are_resent_on_a_new_connection_and_run_only_once() {
     .await;
     // A new connection: the boss sends its pending request again over it.
     low.reconnect(high.id()).await.unwrap();
-    let out = timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap();
+    let out = timeout(wait(), task).await.unwrap().unwrap();
     assert_eq!(out.unwrap(), "slow done");
     // The worker ran it once: no second TaskReceived for the re-sent request.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -7335,7 +7306,7 @@ async fn tasks_delegated_while_peers_dial_each_other_are_not_lost() {
         // the two connections are still converging on one.
         let (a, b) = tokio::join!(boss.connect(worker.addr()), worker.connect(boss.addr()));
         let _ = (a, b);
-        timeout(Duration::from_secs(10), async {
+        timeout(wait(), async {
             while boss.peers().is_empty() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -7356,7 +7327,7 @@ async fn tasks_delegated_while_peers_dial_each_other_are_not_lost() {
         pending.push((round, job, boss, worker));
     }
     for (round, job, _boss, _worker) in pending {
-        let out = timeout(Duration::from_secs(15), job)
+        let out = timeout(wait(), job)
             .await
             .unwrap_or_else(|_| panic!("round {round}: the task was lost"))
             .unwrap()
@@ -7494,9 +7465,8 @@ async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_runni
 
     worker.set_offers(Provider::Copilot, vec![offered("kite", "low")]);
     executor.finish.add_permits(MAX_CONCURRENT_TASKS);
-    let deadline = Duration::from_secs(10);
     for (question, why) in questions {
-        let result = timeout(deadline, question.finish(|_| {}))
+        let result = timeout(wait(), question.finish(|_| {}))
             .await
             .unwrap()
             .unwrap();
@@ -7504,7 +7474,7 @@ async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_runni
         assert_eq!(result.output, why);
     }
     for blocker in blockers {
-        let result = timeout(deadline, blocker.finish(|_| {}))
+        let result = timeout(wait(), blocker.finish(|_| {}))
             .await
             .unwrap()
             .unwrap();
@@ -7541,10 +7511,7 @@ async fn failed_chat_questions_audit_a_fixed_reason_instead_of_provider_text() {
     for task in [question, normal] {
         let detail = format!("provider error for: {}", task.prompt);
         let sent = boss.send_task(worker.id(), task, None).unwrap();
-        let result = timeout(Duration::from_secs(10), sent.finish(|_| {}))
-            .await
-            .unwrap()
-            .unwrap();
+        let result = timeout(wait(), sent.finish(|_| {})).await.unwrap().unwrap();
         assert!(!result.ok);
         assert_eq!(result.output, detail, "the requester still gets the error");
     }
@@ -7622,7 +7589,6 @@ async fn a_folder_limit_queues_edits_but_leaves_the_other_slot_free() {
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
 
-    let deadline = Duration::from_secs(30);
     let send = |share, text| {
         boss.send_task(
             worker.id(),
@@ -7632,7 +7598,7 @@ async fn a_folder_limit_queues_edits_but_leaves_the_other_slot_free() {
         .unwrap()
     };
     let first = send("app", "hold edit");
-    let edit = timeout(deadline, edits.recv()).await.unwrap().unwrap();
+    let edit = timeout(wait(), edits.recv()).await.unwrap().unwrap();
     assert!(edit.workspace.join(".git").is_file(), "edits in a worktree");
     let second = send("app", "edit next");
     let (progress, mut live) = mpsc::unbounded_channel();
@@ -7643,7 +7609,7 @@ async fn a_folder_limit_queues_edits_but_leaves_the_other_slot_free() {
             })
             .await
     });
-    let queued = timeout(deadline, live.recv()).await.unwrap().unwrap();
+    let queued = timeout(wait(), live.recv()).await.unwrap().unwrap();
     assert_eq!(queued.phase, Phase::Queued);
     assert_eq!(
         queued.text,
@@ -7674,7 +7640,7 @@ async fn a_folder_limit_queues_edits_but_leaves_the_other_slot_free() {
     drop(abandoned);
     wait_until(|| load(1)).await;
 
-    let parallel = timeout(deadline, send("other", "edit elsewhere").finish(|_| {}))
+    let parallel = timeout(wait(), send("other", "edit elsewhere").finish(|_| {}))
         .await
         .unwrap()
         .unwrap();
@@ -7684,7 +7650,7 @@ async fn a_folder_limit_queues_edits_but_leaves_the_other_slot_free() {
     let mut grant = worker.trusted().get_by_name("boss").unwrap().clone();
     grant.access = Access::ReadOnly;
     worker.allow(grant);
-    let reader = timeout(deadline, send("app", "read now").finish(|_| {}))
+    let reader = timeout(wait(), send("app", "read now").finish(|_| {}))
         .await
         .unwrap()
         .unwrap();
@@ -7693,13 +7659,13 @@ async fn a_folder_limit_queues_edits_but_leaves_the_other_slot_free() {
 
     edit.finish.send(()).unwrap();
     assert!(
-        timeout(deadline, first.finish(|_| {}))
+        timeout(wait(), first.finish(|_| {}))
             .await
             .unwrap()
             .unwrap()
             .ok
     );
-    let second = timeout(deadline, second).await.unwrap().unwrap().unwrap();
+    let second = timeout(wait(), second).await.unwrap().unwrap().unwrap();
     assert!(second.ok && second.output.starts_with("full"));
 }
 
@@ -7721,15 +7687,14 @@ async fn edits_overlap_by_default_and_the_queue_uses_the_current_folder_limit() 
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
 
-    let deadline = Duration::from_secs(30);
     let send = || {
         let task = LlmTask::new(Provider::Copilot, "hold edit").in_share("app");
         boss.send_task(worker.id(), task, None).unwrap()
     };
     let first = send();
-    let first_edit = timeout(deadline, edits.recv()).await.unwrap().unwrap();
+    let first_edit = timeout(wait(), edits.recv()).await.unwrap().unwrap();
     let second = send();
-    let second_edit = timeout(deadline, edits.recv()).await.unwrap().unwrap();
+    let second_edit = timeout(wait(), edits.recv()).await.unwrap().unwrap();
     assert_ne!(first_edit.workspace, second_edit.workspace);
 
     let set = |limit| {
@@ -7743,7 +7708,7 @@ async fn edits_overlap_by_default_and_the_queue_uses_the_current_folder_limit() 
     let third = send();
     first_edit.finish.send(()).unwrap();
     assert!(
-        timeout(deadline, first.finish(|_| {}))
+        timeout(wait(), first.finish(|_| {}))
             .await
             .unwrap()
             .unwrap()
@@ -7756,11 +7721,11 @@ async fn edits_overlap_by_default_and_the_queue_uses_the_current_folder_limit() 
     })
     .await;
     set("2");
-    let third_edit = timeout(deadline, edits.recv()).await.unwrap().unwrap();
+    let third_edit = timeout(wait(), edits.recv()).await.unwrap().unwrap();
     for (task, edit) in [(second, second_edit), (third, third_edit)] {
         edit.finish.send(()).unwrap();
         assert!(
-            timeout(deadline, task.finish(|_| {}))
+            timeout(wait(), task.finish(|_| {}))
                 .await
                 .unwrap()
                 .unwrap()
@@ -7964,7 +7929,7 @@ async fn tasks_survive_a_dropped_connection_when_the_peer_comes_back_in_time() {
     .await;
     wait_until(|| seen.lock().unwrap().contains(&Phase::Reconnecting)).await;
     boss.connect(worker.addr()).await.unwrap();
-    let delivered = timeout(Duration::from_secs(15), result)
+    let delivered = timeout(wait(), result)
         .await
         .expect("the result arrives once it is back")
         .unwrap()
@@ -8070,7 +8035,7 @@ async fn steps_that_take_longer_than_their_timeout_are_cancelled() {
     )
     .unwrap();
     let states = timeout(
-        Duration::from_secs(10),
+        wait(),
         run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
     )
     .await
@@ -8322,7 +8287,7 @@ async fn a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_appr
         tokio::spawn(async move {
             let mut seen = Vec::new();
             for (how, note) in answers {
-                let request = timeout(Duration::from_secs(30), async {
+                let request = timeout(wait(), async {
                     loop {
                         if let Some(a) = lead.approvals().pop() {
                             return a;

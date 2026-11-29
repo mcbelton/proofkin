@@ -2,11 +2,14 @@
 //! integration token (never the web UI's), and get the results and their evidence;
 //! the spec import fills in plans from Spec Kit features in the UI and over MCP.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::wait;
 use proofkin::shares::ShareStore;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
@@ -114,7 +117,7 @@ async fn follow_stream(
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while !String::from_utf8_lossy(&raw)
             .split_once("statusUpdate")
             .is_some_and(|(_, update)| update.contains(until))
@@ -127,7 +130,7 @@ async fn follow_stream(
     .await
     .unwrap_or_else(|_| panic!("no {until:?} in {}", String::from_utf8_lossy(&raw)));
     GATE.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+    tokio::time::timeout(wait(), stream.read_to_end(&mut raw))
         .await
         .expect("the stream closes when the task ends")
         .unwrap();
@@ -261,7 +264,7 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
     config.trust.allow(trust("worker", &worker_key, false));
     let (boss, events) = Agent::bind(config).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while boss.peers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -423,7 +426,14 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
         vec![],
         rpc(
             "tools/call",
-            json!({ "name": "delegate", "arguments": { "prompt": "hello", "peer": "worker", "wait_seconds": 20 } }),
+            json!({
+                "name": "delegate",
+                "arguments": {
+                    "prompt": "hello",
+                    "peer": "worker",
+                    "wait_seconds": wait().as_secs(),
+                },
+            }),
         ),
     )
     .await
@@ -442,7 +452,15 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
         vec![],
         rpc(
             "tools/call",
-            json!({ "name": "delegate", "arguments": { "prompt": "pick one", "peer": "worker", "model": "echo-big", "wait_seconds": 20 } }),
+            json!({
+                "name": "delegate",
+                "arguments": {
+                    "prompt": "pick one",
+                    "peer": "worker",
+                    "model": "echo-big",
+                    "wait_seconds": wait().as_secs(),
+                },
+            }),
         ),
     )
     .await
@@ -543,7 +561,10 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
         headers("tools/call", Some("=?base64?cnVuX3BsYW4=?=")),
         modern(
             "tools/call",
-            json!({ "name": "run_plan", "arguments": { "plan": plan, "wait_seconds": 30 } }),
+            json!({
+                "name": "run_plan",
+                "arguments": { "plan": plan, "wait_seconds": wait().as_secs() },
+            }),
         ),
     )
     .await
@@ -838,7 +859,7 @@ async fn post_mcp(port: u16, headers: &[(&str, &str)], body: &str) -> (String, V
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw))
+    tokio::time::timeout(wait(), stream.read_to_end(&mut raw))
         .await
         .expect("the response ends")
         .unwrap();
@@ -879,7 +900,7 @@ async fn mcp_clients_follow_a_task_with_progress_notifications() {
     config.trust.allow(trust("slowworker", &worker_key, false));
     let (boss, events) = Agent::bind(config).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while boss.peers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -921,7 +942,11 @@ async fn mcp_clients_follow_a_task_with_progress_notifications() {
     let call = |prompt: &str, token: Option<Value>| {
         let mut params = json!({
             "name": "delegate",
-            "arguments": { "prompt": prompt, "peer": "slowworker", "wait_seconds": 30 },
+            "arguments": {
+                "prompt": prompt,
+                "peer": "slowworker",
+                "wait_seconds": wait().as_secs(),
+            },
         });
         if let Some(token) = token {
             params["_meta"] = json!({ "progressToken": token });
@@ -1178,6 +1203,7 @@ async fn editor_agents_design_agents_over_mcp_and_the_lifecycle_stays_with_the_o
         estimate["structuredContent"]["runs"], 10,
         "estimated, nothing ran"
     );
+    // Missing evaluation prerequisites must be reported without waiting for a worker.
     let confirmed = call(
         "factory_evaluate",
         json!({ "name": "ask", "confirm": true, "wait_seconds": 0 }),
@@ -1191,6 +1217,7 @@ async fn editor_agents_design_agents_over_mcp_and_the_lifecycle_stays_with_the_o
             .contains("can't run your evaluation worker"),
         "{confirmed}"
     );
+    // An unknown evaluation ID is rejected without waiting for a result.
     let unknown = call(
         "factory_status",
         json!({ "id": "ev-20261124-091500-ask", "wait_seconds": 0 }),

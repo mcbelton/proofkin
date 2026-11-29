@@ -5,11 +5,14 @@
 //! set this process's environment (profiles home, secrets in files) once, which the
 //! workers they start inherit.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use common::wait;
 use proofkin::trust::{DEFAULT_TASKS_PER_HOUR, TrustedPeer};
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{Launch, Supervisor};
@@ -50,20 +53,23 @@ impl Ui {
     /// Worker `name` as `GET /api/workers` shows it, once `done` holds for it.
     async fn until(&self, name: &str, what: &str, done: impl Fn(&Value) -> bool) -> Value {
         let mut last = Value::Null;
-        for _ in 0..300 {
-            let (_, list) = self.call("GET", "/api/workers", Value::Null).await;
-            if let Some(w) = list["workers"]
-                .as_array()
-                .and_then(|ws| ws.iter().find(|w| w["name"] == name))
-            {
-                if done(w) {
-                    return w.clone();
+        tokio::time::timeout(wait(), async {
+            loop {
+                let (_, list) = self.call("GET", "/api/workers", Value::Null).await;
+                if let Some(w) = list["workers"]
+                    .as_array()
+                    .and_then(|ws| ws.iter().find(|w| w["name"] == name))
+                {
+                    if done(w) {
+                        return w.clone();
+                    }
+                    last = w.clone();
                 }
-                last = w.clone();
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        panic!("{name} never got {what}: {last}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} never got {what}: {last}"))
     }
 }
 

@@ -5,17 +5,19 @@
 //! this test runs. Each run of the program gets its settings in its own environment; this
 //! process's environment is never changed.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use common::wait;
 use proofkin::shares::{DATA_SHARE, ShareStore};
 use proofkin::workiq::audit::read;
 use proofkin::workiq::doctor::PROBE_QUERY;
@@ -36,8 +38,6 @@ const SCRIPT: &str = concat!(
 const TENANT_ID: &str = "11111111-2222-3333-4444-555555555555";
 /// The spec document on SharePoint that `fetch_blob` gives: Markdown, labelled General.
 const SPEC_DOC: &str = "# Albums\n\nFR-001: Users can share an album.\n";
-/// How long a running agent has to print what a test waits for.
-const WAIT: Duration = Duration::from_secs(120);
 /// The Teams chat the signed-in account is a member of, in the fake's answers.
 const CREW_CHAT: &str = "19:crew@thread.v2";
 
@@ -411,7 +411,8 @@ impl Repl {
 
     /// Waits for a line with `text`, and returns it.
     async fn until(&mut self, text: &str) -> String {
-        let deadline = tokio::time::Instant::now() + WAIT;
+        let budget = wait();
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
             match tokio::time::timeout_at(deadline, self.lines.recv()).await {
                 Ok(Some(line)) => {
@@ -424,7 +425,7 @@ impl Repl {
                     "the agent ended without {text:?}:\n{}",
                     self.seen.join("\n")
                 ),
-                Err(_) => panic!("no {text:?} in {WAIT:?}:\n{}", self.seen.join("\n")),
+                Err(_) => panic!("no {text:?} in {budget:?}:\n{}", self.seen.join("\n")),
             }
         }
     }
@@ -439,7 +440,7 @@ impl Repl {
 
     async fn quit(mut self) {
         self.send("/quit").await;
-        let stopped = tokio::time::timeout(WAIT, self.child.wait()).await;
+        let stopped = tokio::time::timeout(wait(), self.child.wait()).await;
         assert!(stopped.is_ok(), "the agent did not stop on /quit");
     }
 }

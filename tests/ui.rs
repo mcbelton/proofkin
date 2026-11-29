@@ -1,11 +1,14 @@
 //! Web UI server: access token, Host check, security headers and the task API.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use common::wait;
 use iroh::{Endpoint, endpoint::presets};
 use proofkin::audit::{AuditEntry, AuditLog};
 use proofkin::invite::{self, Invite};
@@ -149,7 +152,7 @@ impl ChatPage {
 }
 
 async fn ui_events(port: u16, path: &str, token: &str) -> Lines<BufReader<TcpStream>> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let crlf = String::from_iter([char::from(13), char::from(10)]);
         let get = format!(
@@ -167,7 +170,7 @@ async fn ui_events(port: u16, path: &str, token: &str) -> Lines<BufReader<TcpStr
 }
 
 async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         loop {
             let line = events.next_line().await.unwrap().expect("stream closed");
             // SSE data is a JSON line; HTTP chunk lengths and keepalives are not.
@@ -261,7 +264,7 @@ async fn chat_pages<const COUNT: usize>(
 
 async fn connect_chat(left: &ChatPage, right: &ChatPage) {
     left.agent.connect(right.agent.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         for (from, to) in [(left, right), (right, left)] {
             while !from
                 .agent
@@ -290,7 +293,7 @@ fn chat_reply(item: &Value, by: &ChatPage) -> Vec<String> {
 }
 
 async fn wait_for_chat_listing(events: &mut Lines<BufReader<TcpStream>>, id: &str, offered: bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         loop {
             let line = events.next_line().await.unwrap().expect("stream closed");
             if let Some(data) = line.strip_prefix("data: ") {
@@ -581,6 +584,7 @@ async fn private_chat_requires_the_owner_and_refuses_unavailable_recipients() {
             ("GET", "/api/private-chat/events", None),
             ("POST", "/api/private-chat", Some(body.as_str())),
         ] {
+            // An unauthorized SSE request must close promptly, not stay open as a stream.
             let denied = tokio::time::timeout(
                 Duration::from_secs(10),
                 request(boss.port, method, path, &boss.host, token, body),
@@ -851,7 +855,7 @@ async fn chat_asks_the_selected_responder_with_exact_choices_or_its_defaults() {
             }))).await;
             assert_eq!(res.status, 200, "{}", res.body);
         }
-        let got = tokio::time::timeout(Duration::from_secs(10), async {
+        let got = tokio::time::timeout(wait(), async {
             loop {
                 if calls.lock().unwrap().len() >= 2 {
                     break calls.lock().unwrap().clone();
@@ -1000,7 +1004,7 @@ async fn chat_question_without_lookup_sends_no_context_query() {
     )
     .await;
     // Observe the request at the peer, not just the absence of excerpts in the UI.
-    let (conn, _send, _recv) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (conn, _send, _recv) = tokio::time::timeout(wait(), async {
         let addr = source.addr();
         let (dial, conn) = tokio::join!(boss.agent.connect(addr.clone()), async {
             source.accept().await.unwrap().await.unwrap()
@@ -1044,7 +1048,7 @@ async fn chat_question_without_lookup_sends_no_context_query() {
         skipped.json()["context"],
         json!({ "status": "skipped", "excerpts": [] })
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while calls.calls.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1064,6 +1068,7 @@ async fn chat_question_without_lookup_sends_no_context_query() {
         .await;
     assert_eq!(unpreviewed.status, 200, "{}", unpreviewed.body);
     assert_eq!(unpreviewed.json()["context"]["status"], "unavailable");
+    // When lookup is skipped, a short observation window must elapse without a stream.
     assert!(
         tokio::time::timeout(Duration::from_millis(200), conn.accept_bi())
             .await
@@ -1096,11 +1101,9 @@ async fn chat_question_without_lookup_sends_no_context_query() {
             "context_peers": preview["peers"],
         })),
     );
-    let (answer, query) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(request, observe)
-    })
-    .await
-    .expect("enabled lookup sent a query");
+    let (answer, query) = tokio::time::timeout(wait(), async { tokio::join!(request, observe) })
+        .await
+        .expect("enabled lookup sent a query");
     assert_eq!(answer.status, 200, "{}", answer.body);
     let terms = ["osprey", "launch"]
         .map(|word| proofkin::evidence::sha256_hex(word.as_bytes()))
@@ -1159,7 +1162,7 @@ async fn chat_context_is_relevant_and_stays_out_of_dispatch_and_history() {
         );
         assert!(!answer.body.contains("source-share"));
         assert!(!answer.body.contains(private));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(wait(), async {
             while calls.calls.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1194,7 +1197,7 @@ async fn chat_context_is_relevant_and_stays_out_of_dispatch_and_history() {
         Some(json!({ "text": "activity marker" })),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         loop {
             let line = events.next_line().await.unwrap().expect("stream closed");
             assert!(!line.contains(CONTEXT_TEXT) && !line.contains(CONTEXT_FILE));
@@ -1214,7 +1217,7 @@ async fn chat_context_is_relevant_and_stays_out_of_dispatch_and_history() {
     let audit = Profile::open_in(home.path(), "source")
         .unwrap()
         .audit_path();
-    let log = tokio::time::timeout(Duration::from_secs(10), async {
+    let log = tokio::time::timeout(wait(), async {
         loop {
             if let Ok(log) = std::fs::read_to_string(&audit)
                 && !log.trim().is_empty()
@@ -1286,7 +1289,7 @@ async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offl
     boss.agent.allow(grant("responder", &responder, true));
     connect_chat(&boss, &responder).await;
     boss.agent.connect(source.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while !boss.agent.peers().iter().any(|peer| peer.id == source.id())
             || !source.peers().iter().any(|peer| peer.id == boss.agent.id())
         {
@@ -1430,7 +1433,7 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     let created = request(port, "POST", "/api/tasks", &host, Some(token), Some(task)).await;
     assert_eq!(created.status, 200, "{}", created.body);
 
-    let done = tokio::time::timeout(Duration::from_secs(10), async {
+    let done = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -1497,7 +1500,7 @@ async fn invite_page(profile: Profile) -> ChatPage {
 }
 
 async fn redeem_machine_invite(endpoint: &Endpoint, invite: &Invite) -> Vec<u8> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         let conn = endpoint
             .connect(invite.boss.addr.clone(), invite::ALPN)
             .await
@@ -1575,7 +1578,7 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
         redeem_machine_invite(&endpoint, &invite).await,
         [invite::ACCEPTED]
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         loop {
             let event = next_chat_event(&mut events, false).await;
             assert!(
@@ -1632,6 +1635,7 @@ async fn the_open_invite_list_omits_revoked_and_expired_invites() {
         )
         .await;
     assert_eq!(created.status, 200);
+    // Allow a little slack for the 1 s expiry without masking a late expiry.
     tokio::time::timeout(Duration::from_secs(5), async {
         while open_machine_invites(&page).await != json!([]) {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1746,7 +1750,7 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     });
     let (stranger, _stranger_events) = Agent::bind(stranger).await.unwrap();
     let _ = stranger.connect(agent.addr()).await;
-    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+    let refused = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -2321,13 +2325,13 @@ async fn wait_kept(path: &std::path::Path, want: &str) {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    for _ in 0..200 {
-        if kept() == want {
-            return;
+    tokio::time::timeout(wait(), async {
+        while kept() != want {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("tasks.json keeps {:?}, not {want:?}", kept());
+    })
+    .await
+    .unwrap_or_else(|_| panic!("tasks.json keeps {:?}, not {want:?}", kept()));
 }
 
 /// The task list outlives a restart: finished tasks come back as they were (long
@@ -2530,7 +2534,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
             .json()
     };
     let until = |what: &'static str, mut done: Box<dyn FnMut() -> bool + Send>| async move {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(wait(), async {
             while !done() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2567,7 +2571,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     let ran = worked.clone();
     let (p, t) = (port, token.clone());
     // Two run at once on the worker: `late` waits for a slot.
-    if tokio::time::timeout(Duration::from_secs(20), async {
+    if tokio::time::timeout(wait(), async {
         while ran.started.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2584,7 +2588,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     // `early` ends: `late` gets its slot, and the sign-off after it is asked for.
     early.add_permits(1);
     let (p, t, ran) = (port, token.clone(), worked.clone());
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(wait(), async {
         while state(p, t.clone()).await["approvals"]
             .as_array()
             .is_none_or(|a| a.is_empty())
@@ -2644,7 +2648,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     assert_ne!(status(&now, "late"), "cancelled", "{now}");
     // The sign-off is asked for again.
     let (p, t) = (port, token.clone());
-    let approval = tokio::time::timeout(Duration::from_secs(20), async {
+    let approval = tokio::time::timeout(wait(), async {
         loop {
             if let Some(a) = state(p, t.clone()).await["approvals"]
                 .as_array()
@@ -2669,7 +2673,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     assert_eq!(answer.status, 200, "{}", answer.body);
     late.add_permits(1);
     let (p, t) = (port, token.clone());
-    let done = tokio::time::timeout(Duration::from_secs(20), async {
+    let done = tokio::time::timeout(wait(), async {
         loop {
             let now = state(p, t.clone()).await;
             let tasks = now["tasks"].as_array().unwrap().clone();
@@ -2766,7 +2770,7 @@ fn git_repo() -> tempfile::TempDir {
 /// The evidence runs the web UI lists, once it lists `count`.
 async fn runs_listed(port: u16, token: &str, count: usize) -> Vec<Value> {
     let host = format!("127.0.0.1:{port}");
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(wait(), async {
         loop {
             let runs = request(port, "GET", "/api/runs", &host, Some(token), None)
                 .await
@@ -2881,7 +2885,7 @@ async fn a_stopped_run_resumes_through_the_api() {
     config.trust.allow(worker_peer);
     let (boss, events) = Agent::bind(config).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while boss.peers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3110,7 +3114,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     for (member, _) in &members {
         boss.connect(member.addr()).await.unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while boss.peers().len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3160,7 +3164,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         (&Value::from("m1"), &Value::from("devs")),
         "both are idle: the tie goes by name"
     );
-    let task = tokio::time::timeout(Duration::from_secs(20), async {
+    let task = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -3232,7 +3236,7 @@ fn delegating(name: &str, id: iroh::EndpointId) -> TrustedPeer {
 }
 
 async fn wait_until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3470,7 +3474,7 @@ async fn ui_runs_plans_and_shows_squads() {
     config.trust.allow(trust("worker", &worker_key, false));
     let (boss, events) = Agent::bind(config).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while boss.peers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3541,7 +3545,7 @@ async fn ui_runs_plans_and_shows_squads() {
     let started = post("/api/plans", text.to_string()).await;
     assert_eq!(started.status, 200, "{}", started.body);
 
-    let tasks = tokio::time::timeout(Duration::from_secs(10), async {
+    let tasks = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -3585,7 +3589,7 @@ async fn ui_runs_plans_and_shows_squads() {
         "text": "claim: C-1 the facts are reviewed\nfind @worker find the facts\nok after find approve @me claims=C-1 Approve the facts"
     });
     assert_eq!(post("/api/plans", text.to_string()).await.status, 200);
-    let approval = tokio::time::timeout(Duration::from_secs(10), async {
+    let approval = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -3610,7 +3614,7 @@ async fn ui_runs_plans_and_shows_squads() {
     assert_eq!(no_reason.status, 400, "a rejection needs a reason");
     let approved = post(path, r#"{"approved":true,"note":"checked"}"#.into()).await;
     assert_eq!(approved.status, 200, "{}", approved.body);
-    let run = tokio::time::timeout(Duration::from_secs(10), async {
+    let run = tokio::time::timeout(wait(), async {
         loop {
             let runs = runs().await;
             if runs.len() == 2 {
@@ -3706,7 +3710,7 @@ async fn ui_runs_plans_and_shows_squads() {
     assert_eq!(edit(r#"{"plan":"not a plan"}"#).await.status, 400);
     let ran = post("/api/schedules/nightly/run", String::new()).await;
     assert_eq!(ran.status, 200, "{}", ran.body);
-    let last = tokio::time::timeout(Duration::from_secs(10), async {
+    let last = tokio::time::timeout(wait(), async {
         loop {
             let listed = request(port, "GET", "/api/schedules", &host, Some(token), None)
                 .await
@@ -3767,7 +3771,7 @@ async fn ui_runs_plans_and_shows_squads() {
     let started = post("/api/tasks", task(&worker_id, 2)).await;
     assert_eq!(started.status, 200, "{}", started.body);
     let id = started.json()["id"].clone();
-    let done = tokio::time::timeout(Duration::from_secs(10), async {
+    let done = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -3873,7 +3877,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
     config.trust.allow(trust("worker", &worker_key, false));
     let (boss, events) = Agent::bind(config).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while boss.peers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3901,7 +3905,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
     let text = serde_json::json!({ "text": "hold @worker:docs hang" }).to_string();
     let started = request(port, "POST", "/api/plans", &host, Some(token), Some(&text)).await;
     assert_eq!(started.status, 200, "{}", started.body);
-    let target = tokio::time::timeout(Duration::from_secs(10), async {
+    let target = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -3925,7 +3929,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
     let text = serde_json::json!({ "text": "fin @worker:docs hello" }).to_string();
     let started = request(port, "POST", "/api/plans", &host, Some(token), Some(&text)).await;
     assert_eq!(started.status, 200, "{}", started.body);
-    let target = tokio::time::timeout(Duration::from_secs(10), async {
+    let target = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -4591,7 +4595,7 @@ impl TrackerFixture {
 }
 
 async fn web_ui_ready(lines: &mut Lines<BufReader<tokio::process::ChildStdout>>) -> String {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(wait(), async {
         let mut startup = String::new();
         while let Some(line) = lines.next_line().await.unwrap() {
             startup.push_str(&line);
@@ -4614,7 +4618,7 @@ async fn ui_link_open_prints_only_a_running_agents_link() {
     let link_path = fixture.profile.dir.join("ui-link");
     let open_print = || async {
         tokio::time::timeout(
-            Duration::from_secs(30),
+            wait(),
             fixture
                 .command(&["open", "--profile", "boss", "--print"])
                 .output(),
@@ -4724,7 +4728,7 @@ async fn open_sign_out_and_file_removal_revoke_live_ui_sessions() {
 
     let sign_out = || async {
         let out = tokio::time::timeout(
-            Duration::from_secs(30),
+            wait(),
             fixture
                 .command(&["open", "--sign-out", "--profile", "boss"])
                 .output(),
@@ -4750,7 +4754,7 @@ async fn open_sign_out_and_file_removal_revoke_live_ui_sessions() {
     let chat = r#"{"text":"after sign-out"}"#;
     let sent = request(port, "POST", "/api/chat", &host, Some(&link), Some(chat)).await;
     assert_eq!(sent.status, 200);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while let Some(line) = events.next_line().await.unwrap() {
             assert!(
                 !line.contains("after sign-out"),
@@ -4882,7 +4886,7 @@ async fn periodic_settle_closes_runs_on_both_trackers() {
     let fixture = TrackerFixture::new();
     fixture.seed_open_runs();
     let (mut child, _, _) = fixture.start_ui("1").await;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(wait(), async {
         while !fixture.all_runs_settled() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -5091,7 +5095,7 @@ async fn ui_previews_prototypes_and_review_packs_in_a_sandbox_by_capability() {
             .request_approval_with(None, "Plan step product-ok", "Accept the prototype", files)
             .await
     });
-    let approval = tokio::time::timeout(Duration::from_secs(10), async {
+    let approval = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -5160,7 +5164,7 @@ async fn ui_previews_prototypes_and_review_packs_in_a_sandbox_by_capability() {
         let id = asker.new_task_id();
         asker.request_approval_as(None, id, &ask).await
     });
-    let approval = tokio::time::timeout(Duration::from_secs(10), async {
+    let approval = tokio::time::timeout(wait(), async {
         loop {
             let state = request(port, "GET", "/api/state", &host, Some(token), None)
                 .await
@@ -6401,6 +6405,7 @@ async fn plan_draft_ui(
 
 async fn plan_ui_get(port: u16, token: &str, path: &str) -> Value {
     let host = format!("127.0.0.1:{port}");
+    // The UI must answer promptly even when the test holds model listing open.
     let response = tokio::time::timeout(
         Duration::from_secs(5),
         request(port, "GET", path, &host, Some(token), None),
@@ -6412,7 +6417,7 @@ async fn plan_ui_get(port: u16, token: &str, path: &str) -> Value {
 }
 
 async fn wait_for_draft_me(port: u16, token: &str, ready: impl Fn(&Value) -> bool) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(wait(), async {
         loop {
             let me = plan_ui_get(port, token, "/api/state").await["me"].clone();
             if ready(&me) {
@@ -7166,7 +7171,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
     let (boss, boss_events) = Agent::bind(boss).await.unwrap();
     lead.connect(member.addr()).await.unwrap();
     boss.connect(lead.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(wait(), async {
         while lead.peers().len() < 2 || boss.peers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -7232,7 +7237,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
     )
     .await;
     assert_eq!(started.status, 200, "{}", started.body);
-    let step = tokio::time::timeout(Duration::from_secs(20), async {
+    let step = tokio::time::timeout(wait(), async {
         loop {
             let s = state(boss_port, boss_token.clone()).await;
             if let Some(t) = s["tasks"]
@@ -7268,7 +7273,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
     let run = step["team"]["run"].as_str().unwrap().to_owned();
 
     // The lead's page has the team run as a plan of its own, for the boss.
-    let ran = tokio::time::timeout(Duration::from_secs(10), async {
+    let ran = tokio::time::timeout(wait(), async {
         loop {
             let s = state(lead_port, lead_token.clone()).await;
             if let Some(t) = s["tasks"]
@@ -8121,7 +8126,7 @@ async fn a_workiq_steps_task_and_report_say_work_iq_answered_it() {
     let body = serde_json::json!({ "text": "ask @workiq agent=sales:1 What changed?" });
     let started = call("POST", "/api/plans", body).await;
     assert_eq!(started.status, 200, "{}", started.body);
-    let task = tokio::time::timeout(Duration::from_secs(60), async {
+    let task = tokio::time::timeout(wait(), async {
         loop {
             let state = call("GET", "/api/state", Value::Null).await.json();
             let ended = state["tasks"]
@@ -8145,7 +8150,7 @@ async fn a_workiq_steps_task_and_report_say_work_iq_answered_it() {
     let answer = task["output"].as_str().unwrap();
     assert!(answer.contains("the launch moved to May"), "{answer}");
 
-    let id = tokio::time::timeout(Duration::from_secs(30), async {
+    let id = tokio::time::timeout(wait(), async {
         loop {
             let runs = call("GET", "/api/runs", Value::Null).await.json();
             if let Some(id) = runs["runs"][0]["id"].as_str() {

@@ -119,6 +119,7 @@ async fn surfaces_provider_errors_and_bridge_exit() {
 async fn cancelling_a_request_tells_the_bridge_to_abort() {
     let bridge = fake_bridge();
     let hang = LlmTask::new(Provider::Claude, "hang");
+    // Expiring this short timeout drops the request and triggers cancellation.
     let dropped = tokio::time::timeout(
         std::time::Duration::from_millis(200),
         bridge.run(&hang, Path::new("."), Access::ReadOnly),
