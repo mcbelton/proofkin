@@ -17,6 +17,8 @@ pub mod evidence;
 pub mod factory;
 pub mod gh_auth;
 pub mod github;
+pub mod invite;
+pub mod join;
 pub mod knowledge;
 pub mod llm;
 pub mod mcp;

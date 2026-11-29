@@ -38,6 +38,7 @@ use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
 mod chat;
 mod connect;
 mod factory;
+mod invites;
 mod models;
 mod releases;
 mod retro;
@@ -369,6 +370,7 @@ struct Shared {
     agent: Agent,
     trust_edits: Mutex<()>,
     listed_chat_peers: Mutex<HashSet<iroh::EndpointId>>,
+    can_invite: bool,
     info: UiInfo,
     executor: Option<Arc<dyn Executor>>,
     token: String,
@@ -566,6 +568,7 @@ impl Shared {
             "name": self.agent.name(),
             "id": self.agent.id().to_string(),
             "boss": self.agent.owner_id().map(|id| id.to_string()),
+            "can_invite": self.can_invite,
             "short": self.agent.id().fmt_short().to_string(),
             "profile": self.info.profile.name,
             "network": match self.info.network { Network::Internet => "internet", Network::Local => "local" },
@@ -883,15 +886,39 @@ pub async fn start(
     start_with_work(agent, events, info, executor, bind, None).await
 }
 
+/// [`start`], also showing the boss's invite activity in its feed.
+pub async fn start_with_invites(
+    agent: Agent,
+    events: mpsc::UnboundedReceiver<Event>,
+    info: UiInfo,
+    executor: Option<Arc<dyn Executor>>,
+    bind: SocketAddr,
+    invites: Option<mpsc::Receiver<crate::invite::Activity>>,
+) -> Result<UiServer> {
+    start_inner(agent, events, info, executor, bind, None, invites).await
+}
+
 /// [`start`], with `work` as the Work IQ the UI's imports search (none: Work IQ's hosted
 /// service with the profile's account).
 pub async fn start_with_work(
+    agent: Agent,
+    events: mpsc::UnboundedReceiver<Event>,
+    info: UiInfo,
+    executor: Option<Arc<dyn Executor>>,
+    bind: SocketAddr,
+    work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
+) -> Result<UiServer> {
+    start_inner(agent, events, info, executor, bind, work, None).await
+}
+
+async fn start_inner(
     agent: Agent,
     mut events: mpsc::UnboundedReceiver<Event>,
     info: UiInfo,
     executor: Option<Arc<dyn Executor>>,
     bind: SocketAddr,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
+    mut invites: Option<mpsc::Receiver<crate::invite::Activity>>,
 ) -> Result<UiServer> {
     if !bind.ip().is_loopback() {
         bail!("The web UI must listen on a loopback address.");
@@ -914,6 +941,7 @@ pub async fn start_with_work(
         agent,
         trust_edits: Mutex::new(()),
         listed_chat_peers: Mutex::default(),
+        can_invite: invites.is_some() && info.profile.config.owner.is_none(),
         info,
         executor,
         token: token.clone(),
@@ -974,6 +1002,24 @@ pub async fn start_with_work(
         loop {
             let event = tokio::select! {
                 event = events.recv() => event,
+                invite = async {
+                    match &mut invites {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(invite) = invite {
+                        let joined = matches!(invite, crate::invite::Activity::Joined(_));
+                        pump.system(if joined { "join" } else { "warn" }, invite.text());
+                        if joined {
+                            pump.send(json!({ "type": "invites" }));
+                            pump.broadcast_peers();
+                        }
+                    } else {
+                        invites = None;
+                    }
+                    continue;
+                }
                 _ = chat_grants.tick() => {
                     pump.publish_peers(true);
                     continue;
@@ -1257,6 +1303,8 @@ pub async fn start_with_work(
         )
         .route("/api/trust", post(allow_peer))
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
+        .route("/api/invites", get(invites::list).post(invites::create))
+        .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
         .route("/api/factory/drafts", post(factory::create_draft))
         .route(

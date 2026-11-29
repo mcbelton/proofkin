@@ -917,13 +917,30 @@ type Bound = (Agent, mpsc::UnboundedReceiver<Event>);
 
 impl Agent {
     pub async fn bind(config: AgentConfig) -> Result<Bound> {
+        Self::bind_accepting(config, None).await
+    }
+
+    /// Also listens for single-use machine invites, apart from ordinary peer connections.
+    pub async fn bind_with_invites(
+        config: AgentConfig,
+        invites: crate::invite::Acceptor,
+    ) -> Result<Bound> {
+        Self::bind_accepting(config, Some(invites)).await
+    }
+
+    async fn bind_accepting(
+        config: AgentConfig,
+        invites: Option<crate::invite::Acceptor>,
+    ) -> Result<Bound> {
         let builder = match config.network {
             Network::Internet => Endpoint::builder(presets::N0),
             Network::Local => Endpoint::builder(presets::Minimal),
         };
-        let mut builder = builder
-            .secret_key(config.secret_key)
-            .alpns(vec![ALPN.to_vec()]);
+        let mut alpns = vec![ALPN.to_vec()];
+        if invites.is_some() {
+            alpns.push(crate::invite::ALPN.to_vec());
+        }
+        let mut builder = builder.secret_key(config.secret_key).alpns(alpns);
         if let Some(addr) = config.bind {
             builder = builder
                 .bind_addr(addr)
@@ -981,7 +998,7 @@ impl Agent {
             catalogs: Mutex::new(BTreeMap::new()),
             bundles: Mutex::new(HashMap::new()),
         });
-        tokio::spawn(accept_loop(inner.clone()));
+        tokio::spawn(accept_loop(inner.clone(), invites));
         Ok((Self { inner }, rx))
     }
 
@@ -2173,7 +2190,7 @@ impl Agent {
     }
 }
 
-async fn accept_loop(inner: Arc<Inner>) {
+async fn accept_loop(inner: Arc<Inner>, invites: Option<crate::invite::Acceptor>) {
     let mut shutdown = inner.shutdown.subscribe();
     loop {
         let incoming = tokio::select! {
@@ -2182,8 +2199,19 @@ async fn accept_loop(inner: Arc<Inner>) {
         };
         let Some(incoming) = incoming else { return };
         let inner = inner.clone();
+        let invites = invites.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
+            if conn.alpn() == crate::invite::ALPN {
+                if let Some(invites) = invites {
+                    invites
+                        .accept(conn, move |profile, id, secret| {
+                            crate::invite::redeem(profile, &inner.trust, id, secret)
+                        })
+                        .await;
+                }
+                return;
+            }
             let id = conn.remote_id();
             if !inner.is_trusted(&id) {
                 let _ = inner.events.send(Event::PeerRejected { id });

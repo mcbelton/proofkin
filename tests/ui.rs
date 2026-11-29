@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
+use iroh::{Endpoint, endpoint::presets};
 use proofkin::audit::{AuditEntry, AuditLog};
+use proofkin::invite::{self, Invite};
 use proofkin::models::Offered;
 use proofkin::shares::ShareStore;
 use proofkin::ui::{self, UiInfo};
@@ -1445,6 +1448,233 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     agent.shutdown().await;
     server.stopped().await.unwrap();
     assert!(!link_path.exists());
+}
+
+async fn invite_page(profile: Profile) -> ChatPage {
+    let mut config = AgentConfig::new(&profile.name, profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.owner = profile.config.owner.clone();
+    let (agent, events, activity) = if config.owner.is_none() {
+        let (acceptor, activity) = invite::Acceptor::new(profile.clone());
+        let (agent, events) = Agent::bind_with_invites(config, acceptor).await.unwrap();
+        (agent, events, Some(activity))
+    } else {
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        (agent, events, None)
+    };
+    let info = UiInfo {
+        workspace: profile.dir.clone(),
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start_with_invites(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+        activity,
+    )
+    .await
+    .unwrap();
+    let (address, token) = server.url.split_once("/#t=").unwrap();
+    let port = address.rsplit_once(':').unwrap().1;
+    ChatPage {
+        agent,
+        port: port.parse().unwrap(),
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    }
+}
+
+async fn redeem_machine_invite(endpoint: &Endpoint, invite: &Invite) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let conn = endpoint
+            .connect(invite.boss.addr.clone(), invite::ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(invite.secret()).await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(1).await.unwrap();
+        let _ = conn.closed().await;
+        reply
+    })
+    .await
+    .expect("invite exchange completed")
+}
+
+async fn open_machine_invites(page: &ChatPage) -> Value {
+    let open = page.call("GET", "/api/invites", None).await;
+    assert_eq!(open.status, 200, "{}", open.body);
+    open.json()
+}
+
+#[tokio::test]
+async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity() {
+    let home = tempfile::tempdir().unwrap();
+    let page = invite_page(Profile::open_in(home.path(), "boss").unwrap()).await;
+    let mut events = page.events("/api/events").await;
+    let setup = json!({
+        "name": "laptop", "shares": ["shop=acme/shop", "notes"],
+        "checks": ["test=npm test", "smoke=echo status=ready"],
+        "model": "gpt-5.4", "effort": "high", "expires": "30m"
+    });
+    let issued_at = Utc::now().timestamp();
+    let created = page.call("POST", "/api/invites", Some(setup.clone())).await;
+    assert_eq!(created.status, 200);
+    assert!(created.headers.contains("cache-control: no-store"));
+    let body = created.json();
+    let code = body["code"].as_str().unwrap();
+    let invite = Invite::parse(code).unwrap();
+    assert_eq!(invite.boss.name, "boss");
+    assert_eq!(invite.boss.addr.id, page.agent.id());
+    assert_eq!(invite.name, "laptop");
+    let valid_until = issued_at + 1800..=Utc::now().timestamp() + 1800;
+    assert!(valid_until.contains(&invite.expires_at));
+    assert_eq!(
+        serde_json::to_value(&invite.setup).unwrap(),
+        json!({
+            "shares": [{ "name": "shop", "repo": "acme/shop" }, { "name": "notes", "repo": null }],
+            "checks": { "test": "npm test", "smoke": "echo status=ready" },
+            "model": "gpt-5.4", "effort": "high"
+        })
+    );
+    assert_eq!(
+        open_machine_invites(&page).await,
+        json!([{ "name": "laptop", "expires_at": invite.expires_at }])
+    );
+    let duplicate = page.call("POST", "/api/invites", Some(setup)).await;
+    assert_eq!(duplicate.status, 400);
+    assert!(
+        duplicate.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("pending invite")
+    );
+    assert!(!duplicate.body.contains(code));
+    let state = page.call("GET", "/api/state", None).await;
+    assert_eq!(state.json()["me"]["can_invite"], true);
+    assert!(
+        !state.body.contains(code),
+        "state exposed a pending invite code"
+    );
+
+    // The address in the code actually works on a LAN, and joining reports only the name.
+    let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+    assert_eq!(
+        redeem_machine_invite(&endpoint, &invite).await,
+        [invite::ACCEPTED]
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = next_chat_event(&mut events, false).await;
+            assert!(
+                !event.to_string().contains(code),
+                "a live event exposed the invite code"
+            );
+            if event["type"] == "feed" && event["item"]["text"] == "laptop joined with an invite" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the activity feed reported the join");
+    let state = page.call("GET", "/api/state", None).await;
+    assert!(
+        !state.body.contains(code),
+        "state exposed a used invite code"
+    );
+    let snapshot = state.json();
+    assert!(
+        snapshot["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "laptop joined with an invite")
+    );
+    assert_eq!(open_machine_invites(&page).await, json!([]));
+    endpoint.close().await;
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_open_invite_list_omits_revoked_and_expired_invites() {
+    let home = tempfile::tempdir().unwrap();
+    let page = invite_page(Profile::open_in(home.path(), "boss").unwrap()).await;
+    let created = page.call("POST", "/api/invites", Some(json!({}))).await;
+    assert_eq!(created.status, 200);
+    let invite = Invite::parse(created.json()["code"].as_str().unwrap()).unwrap();
+    assert!(invite.name.starts_with("worker-"));
+    let path = format!("/api/invites/{}", invite.name);
+    let revoked = page.call("DELETE", &path, None).await;
+    assert_eq!(revoked.status, 200);
+    assert_eq!(revoked.json(), json!({ "ok": true }));
+    assert_eq!(open_machine_invites(&page).await, json!([]));
+    let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+    assert_eq!(redeem_machine_invite(&endpoint, &invite).await, [0]);
+    endpoint.close().await;
+
+    let created = page
+        .call(
+            "POST",
+            "/api/invites",
+            Some(json!({ "name": "brief", "expires": "1s" })),
+        )
+        .await;
+    assert_eq!(created.status, 200);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while open_machine_invites(&page).await != json!([]) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the invite closed at its expiry");
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setup() {
+    let home = tempfile::tempdir().unwrap();
+    let page = invite_page(Profile::open_in(home.path(), "boss").unwrap()).await;
+    let mut worker = Profile::open_in(home.path(), "worker").unwrap();
+    worker.config.owner = Some("boss".to_owned());
+    let worker_page = invite_page(worker).await;
+    let state = worker_page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["me"]["can_invite"], false);
+
+    for (method, path, body) in [
+        ("GET", "/api/invites", None),
+        ("POST", "/api/invites", Some(json!({ "name": "laptop" }))),
+        ("DELETE", "/api/invites/laptop", None),
+    ] {
+        let input = body.as_ref().map(Value::to_string);
+        let denied = request(page.port, method, path, &page.host, None, input.as_deref()).await;
+        assert_eq!(denied.status, 401, "{method} {path}");
+        let denied = worker_page.call(method, path, body).await;
+        assert_eq!(denied.status, 400, "{method} {path}");
+        assert_eq!(
+            denied.json()["error"],
+            "This agent can't invite other machines."
+        );
+    }
+    for (body, message) in [
+        (json!({ "expires": "8d" }), "give an expiry"),
+        (json!({ "shares": ["work=repo"] }), "OWNER/REPO"),
+    ] {
+        let denied = page.call("POST", "/api/invites", Some(body)).await;
+        assert_eq!(denied.status, 400);
+        assert!(denied.json()["error"].as_str().unwrap().contains(message));
+    }
+    assert_eq!(open_machine_invites(&page).await, json!([]));
+    worker_page.agent.shutdown().await;
+    page.agent.shutdown().await;
 }
 
 #[tokio::test]
@@ -5244,8 +5474,16 @@ async fn the_page_follows_the_ux_guidelines() {
         "pr-changes",
         "resume-dialog",
         "run-resume",
+        "invite-dialog",
+        "invite-open",
+        "invite-list",
+        "invite-command",
+        "invite-copy",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
+    }
+    for id in ["invite-error", "invite-copy-error", "invite-list-error"] {
+        assert!(page.contains(&format!(r#"class="form-error" id="{id}" role="alert""#)));
     }
     // Playbooks need explaining, so they're picked from cards, not a native dropdown.
     assert!(!page.contains(r#"<select id="playbook""#));

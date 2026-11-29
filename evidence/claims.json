@@ -29,12 +29,50 @@
     {
       "id": "NET-1",
       "area": "network",
-      "claim": "Agents authenticate each other by public key and refuse every key that is not on the allowlist, including peers learned through gossip.",
+      "claim": "Agents authenticate each other by public key and refuse ordinary peer connections from every key that is not on the allowlist, including peers learned through gossip.",
       "tests": [
         "agents::rejects_peers_that_are_not_allowlisted",
         "agents::gossip_does_not_connect_peers_that_do_not_trust_each_other"
       ],
       "live": ["worker1 refused intruder", "intruder has no peers"]
+    },
+    {
+      "id": "INVITE-1",
+      "area": "network",
+      "claim": "A boss issues a signed, expiring, single-use machine invite with the setup and its ticket, keeps only the secret hash and invite status, and can revoke it. An isolated, rate-limited exchange reports acceptance or refusal to the boss and admits only the joining key, with chat but no delegation.",
+      "tests": [
+        "lib::invite::invite_code_round_trips_and_only_its_hash_and_status_are_saved",
+        "lib::invite::editing_the_signed_setup_refuses_the_invite_without_echoing_it",
+        "lib::invite::invite_expiry_is_checked_by_both_the_parser_and_boss",
+        "lib::invite::invite_lifetime_allows_up_to_seven_days",
+        "lib::invite::racing_to_redeem_an_invite_grants_only_one_key_chat_access",
+        "lib::invite::an_invite_does_not_replace_an_existing_allowlist_entry",
+        "lib::invite::revoking_an_invite_by_name_prevents_redemption",
+        "lib::invite::invite_answers_are_rate_limited_per_peer_and_the_window_resets",
+        "lib::invite::the_invite_alpn_only_redeems_and_the_peer_protocol_still_checks_the_allowlist"
+      ]
+    },
+    {
+      "id": "INVITE-UI-1",
+      "area": "ui",
+      "claim": "The boss's web UI creates, lists and revokes machine invites. Creation returns the join code once. Open invites show only names and expiry; neither dashboard state nor activity discloses a code.",
+      "tests": [
+        "ui::a_machine_invite_code_is_returned_once_and_never_in_state_or_activity",
+        "ui::the_open_invite_list_omits_revoked_and_expired_invites",
+        "ui::machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setup",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    },
+    {
+      "id": "JOIN-1",
+      "area": "network",
+      "claim": "A worker reviews a signed machine invite and its local check commands before provisioning. Missing tools or sign-ins leave its setup untouched. An accepted invite configures models, repositories, checks and folder limits, grants the boss full access to the invited folders only, and can start the worker to run verified steps. A replay grants no access.",
+      "tests": [
+        "agents::join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check",
+        "agents::join_lists_the_boss_folders_and_commands_before_asking_and_declining_changes_nothing",
+        "agents::join_yes_skips_the_prompt_but_still_checks_the_provider_sign_in",
+        "agents::join_with_a_missing_tool_leaves_the_profile_and_folders_untouched"
+      ]
     },
     {
       "id": "NET-2",

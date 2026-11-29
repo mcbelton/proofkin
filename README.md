@@ -481,9 +481,10 @@ Agents connect with [iroh](https://iroh.computer):
   punching; if that fails, traffic goes through public iroh relays over HTTPS (still
   end-to-end encrypted; the relay can't read it). Agents are found by endpoint id through
   iroh's DNS address lookup, so nobody needs a public IP or open ports.
-- **Allowlist (mutual):** an agent only accepts connections from, and only dials, keys on
+- **Allowlist (mutual):** an agent only opens ordinary peer connections to or from keys on
   its profile's allowlist (`<profile>\peers.json`). Unknown keys are refused
   (`! refused connection from <id>`). Both sides must allowlist each other.
+  The separate [invite exchange](#add-a-worker-on-another-machine) can add a new key.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
   you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20) per hour.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
@@ -542,6 +543,10 @@ with `/ticket`.
 | `proofkin peers list --profile P` | List allowlisted peers and their rights |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
+| `proofkin invite [NAME] --profile P [--share FOLDER[=OWNER/REPO]] [--check NAME=COMMAND] [--model MODEL] [--effort LEVEL] [--expires TIME]` | Make a single-use invite and print its `proofkin join` command |
+| `proofkin invite --list --profile P` | Show invite names, status, and expiry, not their codes |
+| `proofkin invite --revoke NAME --profile P` | Take back an invite without removing a peer that already joined |
+| `proofkin join <CODE> [--profile NAME] [--yes] [--start]` | Review a machine invite, set up a worker, and optionally start it |
 
 **LAN or VPN without internet services:** `--network local --listen <IP:PORT>` uses direct
 IP connections only (no relays, no DNS lookup); exchange tickets from running agents
@@ -549,6 +554,54 @@ IP connections only (no relays, no DNS lookup); exchange tickets from running ag
 
 Internet mode uses the public relay and DNS lookup services run by n0 (iroh's maintainers)
 for connection setup. They see endpoint ids and IP addresses, never message contents.
+
+### Add a worker on another machine
+
+On the boss, start the agent and run:
+
+```powershell
+proofkin invite laptop --profile boss --share shop=acme/shop --check 'test=npm test' --expires 24h
+```
+
+Send the printed `proofkin join` command privately to the new machine. Each `--share` names
+an empty folder to create there, or a repository to clone if you give `=OWNER/REPO`.
+Each `--check NAME=COMMAND` is for all invited folders. `--model` and `--effort` set the
+worker's defaults. Without a name, Proofkin generates one. Invites normally last 24 hours;
+the limit is 7 days. For a boss using `--network local`, issue the invite after the boss
+starts so it has its address.
+
+On the worker, install Git and sign a fresh profile in to a provider. For repositories,
+install the GitHub CLI and sign in. For example, to use Copilot:
+
+```powershell
+gh auth login
+proofkin auth login copilot --profile laptop --gh-user YOUR-LOGIN
+proofkin join <CODE>
+```
+
+The invite's name is the default profile; pass `--profile NAME` to use a different local
+profile. Sign in that profile first. Join uses the first provider signed in on it (Copilot,
+Claude, then Codex). For repositories it uses the profile's GitHub account if set, or the
+active GitHub CLI account on github.com. The worker uses its own accounts, not the boss's.
+
+Join shows the boss's name and endpoint id, folders, and check commands, then asks before
+setting up anything. Continue only if you trust the boss and the commands. `--yes` skips
+the prompt, not the review or prerequisite checks. If a required tool or sign-in is missing,
+no worker setup is saved. Repositories are linked like `proofkin repo link`, with a worktree
+per editing task and pull request steps enabled. Each invited folder gets the listed checks
+and allows one editing task at a time.
+
+The boss admits the worker for chat only. Once the boss accepts, the worker allows the
+boss to delegate tasks with full access in the invited folders only. Join prints the start
+command, or starts the worker in the terminal if you pass `--start`. If the boss refuses or
+can't be reached after preparation, the local setup can remain, but the boss gets no access.
+
+In the boss's web UI, use **Allowlist → Invite a machine…** to create an invite, copy
+its one-time join command, or revoke an open invite under **Open invites**.
+The boss's activity feed reports the join or refusal. Run `proofkin invite --list --profile boss`
+to see status, or `proofkin invite --revoke laptop --profile boss` to cancel an unused invite.
+Revoking a used invite doesn't change either allowlist. To stop the boss from delegating
+work, remove the boss from the worker's allowlist.
 
 ## Verify the setup
 
@@ -2587,6 +2640,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its link |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
+`proofkin invite`, `proofkin join`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
@@ -3132,7 +3186,16 @@ against call budgets.
   `--version` before swapping it in. Only the command line can start an upgrade, not
   the web UI, an MCP tool or a peer message.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
-  Only allowlisted keys can connect; everyone else is refused before any message is read.
+  Only allowlisted keys can use the peer protocol; everyone else is refused before any
+  peer message is read. The separate invite protocol answers one request and closes.
+- A machine invite is a single-use bearer secret: anyone who has the command can use it
+  before it expires or is revoked. Share it privately. The boss signs the setup, prints
+  the code once, and saves only the secret's hash and invite status. Verify the boss's endpoint
+  id with someone you trust before accepting: the signature verifies the key in the invite,
+  not the person who sent it. Joining gives that key full task access in the invited folders
+  and lets it request pull requests there if a repository was linked. Check commands run on
+  the worker with your rights, outside the model's sandbox. Review every command before
+  accepting. Use `--yes` only for an invite you've already reviewed.
 - An agent runs peer tasks **only** with `--serve`, only for the providers it enabled, only
   from peers allowlisted with `--delegate`, within their hourly limit, and at most 2 at a
   time (others queue).

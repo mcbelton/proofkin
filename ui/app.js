@@ -4755,6 +4755,200 @@ async function removePeer(t) {
   }
 }
 
+// ---------- machine invites ----------
+let listedInvites = null;
+let inviteRequest = 0;
+
+async function loadInvites() {
+  const panel = $("#machine-invites");
+  panel.hidden = !state.me?.can_invite;
+  if (panel.hidden || authLost) return;
+  const request = ++inviteRequest;
+  const list = $("#invite-list");
+  const error = $("#invite-list-error");
+  try {
+    const invites = await api("/api/invites");
+    if (request !== inviteRequest) return;
+    error.textContent = "";
+    const snapshot = JSON.stringify(invites);
+    if (snapshot === listedInvites) return;
+    listedInvites = snapshot;
+    const focused = document.activeElement?.dataset.invite;
+    list.replaceChildren(...(invites.length ? invites.map((invite) => el("li", {},
+      el("div", { class: "who" },
+        el("span", { class: "name", title: invite.name, text: invite.name }),
+        el("span", { class: "sub" }, "Expires ", el("time", { text: stamp(invite.expires_at * 1000) }))),
+      el("button", {
+        class: "btn small danger", type: "button", "data-invite": invite.name,
+        "aria-label": `Revoke invite for ${invite.name}`,
+        onclick: (e) => revokeInvite(invite.name, e.currentTarget),
+      }, "Revoke"))) : [el("li", { class: "empty", text: "No open invites. Invite a machine to add a worker." })]));
+    if (focused) {
+      const back = [...list.querySelectorAll("button")].find((b) => b.dataset.invite === focused);
+      (back ?? $("#invite-open")).focus();
+    }
+  } catch (err) {
+    if (request !== inviteRequest || authLost) return;
+    if (listedInvites === null) list.replaceChildren();
+    error.textContent = err.message;
+  }
+}
+
+async function revokeInvite(name, button) {
+  const ok = await confirmDialog({
+    title: `Revoke the invite for ${name}?`,
+    body: "The join command will stop working. If the machine has already joined, it stays on the allowlist.",
+    confirm: "Revoke invite",
+    danger: true,
+  });
+  if (!ok) {
+    if (!button.isConnected && focusLost()) $("#invite-open").focus();
+    return;
+  }
+  const error = $("#invite-list-error");
+  error.textContent = "";
+  button.disabled = true;
+  button.textContent = "Revoking…";
+  try {
+    await api(`/api/invites/${encodeURIComponent(name)}`, { method: "DELETE" });
+    await loadInvites();
+    toast(`Revoked the invite for ${name}`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Revoke";
+    if (focusLost()) (button.isConnected ? button : $("#invite-open")).focus();
+  }
+}
+
+function addInviteRow(kind, opener) {
+  const folder = kind === "folder";
+  const name = el("input", { type: "text", maxlength: 64, spellcheck: "false", autocomplete: "off",
+    autocapitalize: "off", placeholder: folder ? "e.g. shop…" : "e.g. test…" });
+  const detail = el("input", { type: "text", spellcheck: "false", autocomplete: "off",
+    autocapitalize: "off", class: "mono", placeholder: folder ? "acme/shop…" : "npm test…" });
+  const row = el("div", { class: "pair-row" },
+    el("label", { class: "field" }, el("span", { text: folder ? "Folder name" : "Check name" }), name),
+    el("label", { class: "field" }, el("span", { text: folder ? "Repository" : "Command" }), detail),
+    el("button", { type: "button", class: "btn small", "aria-label": `Remove ${kind} entry`, onclick: () => {
+      row.remove();
+      opener.focus();
+    } }, "Remove"));
+  $(folder ? "#invite-folders" : "#invite-checks").append(row);
+  name.focus();
+}
+
+function showInviteError(message, input) {
+  const error = $("#invite-error");
+  error.textContent = message;
+  input?.setAttribute("aria-invalid", "true");
+  (input ?? error).focus();
+  return null;
+}
+
+function inviteNameOk(name) {
+  return /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}$/.test(name);
+}
+
+const INVITE_NAME_HINT = "Use up to 64 letters, digits, hyphens, underscores or dots, without a leading dot.";
+
+function inviteDefinitions(list, kind) {
+  const defs = [];
+  const names = new Set();
+  for (const row of list.children) {
+    const [name, detail] = row.querySelectorAll("input");
+    const key = name.value.trim();
+    const value = detail.value.trim();
+    if (!key && !value) continue;
+    if (!key) return showInviteError(`Enter a name for this ${kind}.`, name);
+    if (!inviteNameOk(key)) return showInviteError(INVITE_NAME_HINT, name);
+    if (names.has(key)) return showInviteError(`The ${kind} '${key}' is listed twice.`, name);
+    if (kind === "check" && !value) return showInviteError("Enter a command for this check.", detail);
+    names.add(key);
+    defs.push(value ? `${key}=${value}` : key);
+  }
+  return defs;
+}
+
+function clearInviteCommand() {
+  $("#invite-command").value = "";
+  $("#invite-copy-error").textContent = "";
+  $("#invite-result").hidden = true;
+  $("#invite-form").hidden = false;
+  $("#invite-dialog").setAttribute("aria-labelledby", "invite-h");
+}
+
+async function submitInvite(e) {
+  e.preventDefault();
+  const button = $("#invite-submit");
+  if (button.disabled) return;
+  const dialog = $("#invite-dialog");
+  $("#invite-error").textContent = "";
+  for (const field of e.currentTarget.querySelectorAll("[aria-invalid]")) field.removeAttribute("aria-invalid");
+  const nameInput = $("#invite-name");
+  const name = nameInput.value.trim();
+  if (name && !inviteNameOk(name)) { showInviteError(INVITE_NAME_HINT, nameInput); return; }
+  const shares = inviteDefinitions($("#invite-folders"), "folder");
+  if (!shares) return;
+  const checks = inviteDefinitions($("#invite-checks"), "check");
+  if (!checks) return;
+  if (checks.length && !shares.length) {
+    showInviteError("Add a folder where the checks can run.", $("#invite-add-folder"));
+    return;
+  }
+  const form = e.currentTarget;
+  const body = {
+    name: name || null, shares, checks, model: $("#invite-model").value.trim() || null,
+    effort: $("#invite-effort").value || null, expires: $("#invite-expires").value.trim() || null,
+  };
+  button.disabled = true;
+  button.textContent = "Creating…";
+  try {
+    const { code } = await api("/api/invites", { method: "POST", body: JSON.stringify(body) });
+    form.reset();
+    $("#invite-folders").replaceChildren();
+    $("#invite-checks").replaceChildren();
+    if (dialog.open) {
+      $("#invite-command").value = `proofkin join ${code}`;
+      form.hidden = true;
+      $("#invite-result").hidden = false;
+      dialog.setAttribute("aria-labelledby", "invite-result-h");
+      $("#invite-copy").focus();
+    } else if (!authLost) {
+      toast("Invite created after you closed the dialog. Revoke it and create another to get a new join command.");
+    }
+    loadInvites();
+  } catch (err) {
+    if (dialog.open) showInviteError(err.message);
+    else if (!authLost) {
+      $("#invite-error").textContent = err.message;
+      toast(err.message, "error");
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = "Create invite";
+    if (dialog.open && !form.hidden && focusLost()) button.focus();
+  }
+}
+
+async function copyInviteCommand() {
+  const command = $("#invite-command");
+  const text = command.value;
+  if (!text) return;
+  const error = $("#invite-copy-error");
+  error.textContent = "";
+  try {
+    await navigator.clipboard.writeText(text);
+    if (command.value === text) toast("Join command copied");
+  } catch {
+    if (command.value !== text) return;
+    error.textContent = "Could not copy the command. Select and copy it by hand.";
+    command.focus();
+    command.select();
+  }
+}
+
 // ---------- live updates ----------
 async function loadState() {
   const s = await api("/api/state");
@@ -4768,7 +4962,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadTools(), loadWorkers(), loadConnect(), loadFactory(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
 }
 
@@ -4796,6 +4990,7 @@ function connectEvents() {
     }
     else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
     else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
+    else if (msg.type === "invites") loadInvites();
     else if (msg.type === "factory") onFactoryEvent(msg);
     else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
     else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
@@ -4861,6 +5056,10 @@ function init() {
   window.addEventListener("pagehide", () => {
     clearChatLookup();
     showChatContext();
+    if (!$("#invite-result").hidden) {
+      $("#invite-dialog").close();
+      clearInviteCommand();
+    }
   });
   window.addEventListener("pageshow", () => {
     if (!authLost && state.mode === "chat" && chat.active === "ask") renderChatAsk();
@@ -4965,8 +5164,11 @@ function init() {
   }
   $("#pr-form").addEventListener("submit", submitPr);
   $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
-  // Monitors run in the background: refresh the health panel now and then.
-  opsRefresh = setInterval(() => { if (!document.hidden) loadOps().catch(() => {}); }, 20000);
+  opsRefresh = setInterval(() => {
+    if (document.hidden) return;
+    loadOps().catch(() => {});
+    loadInvites(); // Expiries and invites changed through the CLI.
+  }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
   $("#pull-form").addEventListener("submit", submitPull);
@@ -5038,7 +5240,7 @@ function init() {
     $("#plan-editor").close();
     openScheduleDialog();
   });
-  for (const id of ["#add-dialog", "#squad-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
+  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
@@ -5065,6 +5267,22 @@ function init() {
   $("#add-delegate").addEventListener("change", syncDelegateFields);
   $("#add-access").addEventListener("change", syncDelegateFields);
   $("#add-m365").addEventListener("change", syncM365Fields);
+  $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
+  $("#invite-open").addEventListener("click", () => {
+    clearInviteCommand();
+    $("#invite-dialog").showModal();
+    $("#invite-name").focus();
+  });
+  $("#invite-cancel").addEventListener("click", () => $("#invite-dialog").close());
+  $("#invite-dialog").addEventListener("close", () => {
+    clearInviteCommand();
+    if (!authLost) $("#invite-open").focus();
+  });
+  $("#invite-add-folder").addEventListener("click", (e) => addInviteRow("folder", e.currentTarget));
+  $("#invite-add-check").addEventListener("click", (e) => addInviteRow("check", e.currentTarget));
+  $("#invite-form").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  $("#invite-form").addEventListener("submit", submitInvite);
+  $("#invite-copy").addEventListener("click", copyInviteCommand);
   elapsedTicker = setInterval(() => {
     for (const span of document.querySelectorAll(".elapsed[data-start]")) {
       span.textContent = `running ${duration(Date.now() - Number(span.dataset.start))}`;

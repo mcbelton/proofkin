@@ -1051,22 +1051,30 @@ pub async fn link_url(
     if repos.repos.iter().any(|r| r.name == name) {
         bail!("a repository named '{name}' is already linked");
     }
-    let mut shares = profile.shares()?;
-    if shares.get(&name).is_some() {
-        bail!(
-            "profile '{}' already shares a folder named '{name}'; pick another name",
-            profile.name
-        );
-    }
+    let available = |shares: &crate::shares::ShareStore| -> Result<()> {
+        if shares.get(&name).is_some() {
+            bail!(
+                "profile '{}' already shares a folder named '{name}'; pick another name",
+                profile.name
+            );
+        }
+        Ok(())
+    };
+    available(&profile.shares()?)?;
     let path = profile.repos_dir().join(&name);
     let branch = creds.clone_into(url, &path).await?;
-    shares.add_with(&name, &path, access, checks, true)?;
-    shares.save(&profile.shares_path())?;
+    let (path, shares) = profile.update_shares(|shares| {
+        available(shares)?;
+        Ok(shares
+            .add_with(&name, &path, access, checks, true)?
+            .path
+            .clone())
+    })?;
     let repo = Repo {
         name,
         slug: slug.to_owned(),
         host: host.to_owned(),
-        path: shares.shares.last().map(|s| s.path.clone()).unwrap_or(path),
+        path,
         branch,
     };
     repos.repos.push(repo.clone());
