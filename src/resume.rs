@@ -20,7 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Network};
+use crate::agent::{Agent, Network, PeerInfo};
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::plan::{
     self, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework, RunContext, SquadStore,
@@ -382,18 +382,7 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         .map(|s| s.id.clone())
         .collect();
     running.extend(redo.keys().cloned());
-    loop {
-        let more: Vec<String> = plan
-            .steps
-            .iter()
-            .filter(|s| !running.contains(&s.id) && s.after.iter().any(|d| running.contains(d)))
-            .map(|s| s.id.clone())
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        running.extend(more);
-    }
+    with_steps_after(&plan, &mut running);
     for step in &plan.steps {
         let reused = !running.contains(&step.id);
         if (reused || redo.contains_key(&step.id))
@@ -462,6 +451,23 @@ fn committed(state: Option<&StepState>) -> bool {
         Some(StepState::Done { evidence: Some(e), .. })
             if e.git.as_ref().is_some_and(|g| g.commit.is_some())
     )
+}
+
+/// Adds to `running` the steps of `plan` after one in it, and the steps after those, and so
+/// on: what they found was about the work of steps that run again.
+fn with_steps_after(plan: &Plan, running: &mut BTreeSet<String>) {
+    loop {
+        let more: Vec<String> = plan
+            .steps
+            .iter()
+            .filter(|s| !running.contains(&s.id) && s.after.iter().any(|d| running.contains(d)))
+            .map(|s| s.id.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        running.extend(more);
+    }
 }
 
 /// Where `step` runs: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`.
@@ -574,26 +580,148 @@ impl Resumed {
         mark(run, &self.earlier);
     }
 
-    /// What resuming it reuses and runs when each failed step runs again where the plan put
-    /// it, and where each failed step's work would be sent back to: for the Resume… dialog.
-    pub fn preview(&self) -> Value {
-        let failed: Vec<Value> = self
-            .earlier
+    /// What resuming it reuses and runs when each failed step runs again where it ran, for the
+    /// Resume… dialog: each step in plan order with how it ended there and the steps it runs
+    /// after, and each failed step with where it ran, the steps its work would be sent back
+    /// to (none: it can only run again) and every step that would run then, and, for a model
+    /// or team step, the other places of `peers` and `squads` it could run on that `check`,
+    /// the plan check, accepts (see [`Resumed::places`]).
+    pub fn preview(
+        &self,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        check: impl Fn(&Plan) -> Vec<Problem>,
+    ) -> Value {
+        let ended = |id: &str| {
+            self.earlier
+                .steps
+                .iter()
+                .find(|s| s.step.id == id)
+                .map(|s| &s.state)
+        };
+        let steps: Vec<Value> = self
+            .plan
             .steps
             .iter()
-            .filter_map(|s| {
-                let StepState::Failed { peer, .. } = &s.state else {
+            .map(|s| {
+                let status = match ended(&s.id) {
+                    Some(StepState::Done { .. }) => "done",
+                    Some(StepState::Failed { .. }) => "failed",
+                    Some(StepState::Skipped { .. }) => "skipped",
+                    _ => "unfinished",
+                };
+                json!({ "step": s.id, "status": status, "after": s.after })
+            })
+            .collect();
+        let base = self.errors(&check(&self.plan));
+        let failed: Vec<Value> = self
+            .plan
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let Some(StepState::Failed { peer, .. }) = ended(&step.id) else {
                     return None;
                 };
+                // A step that never reached a peer found nothing in the work to send back.
+                let send_back = match peer {
+                    Some(_) => self.send_back.get(&step.id).cloned().unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let mut running: BTreeSet<String> = self.runs.iter().cloned().collect();
+                running.extend(send_back.iter().cloned());
+                with_steps_after(&self.plan, &mut running);
+                let then: Vec<&String> = if send_back.is_empty() {
+                    Vec::new()
+                } else {
+                    self.plan
+                        .steps
+                        .iter()
+                        .map(|s| &s.id)
+                        .filter(|id| running.contains(*id))
+                        .collect()
+                };
+                let movable = step.runs_model() || step.team.is_some();
+                let places = if movable {
+                    self.places(step, peers, squads, &check, &base)
+                } else {
+                    Vec::new()
+                };
                 Some(json!({
-                    "step": s.step.id,
+                    "step": step.id,
                     "peer": peer,
-                    "on": place_of(&s.step),
-                    "send_back": self.send_back.get(&s.step.id).cloned().unwrap_or_default(),
+                    "on": place_of(step),
+                    "send_back": send_back,
+                    "runs_if_sent_back": then,
+                    "movable": movable,
+                    "places": places,
                 }))
             })
             .collect();
-        json!({ "reused": self.reused, "runs": self.runs, "failed": failed })
+        json!({ "steps": steps, "reused": self.reused, "runs": self.runs, "failed": failed })
+    }
+
+    /// The other places failed step `step` could run on again: each folder of `peers`
+    /// (`@peer:folder`) and of the members of `squads` (`#squad:folder`), or for a step that
+    /// names no folder, each peer and squad (`@peer`, `#squad`); those where `check`, the plan
+    /// check, finds no error in it, and none in the steps that run or the plan but `base`,
+    /// the errors they have where it is now. Peers first, each list sorted.
+    fn places(
+        &self,
+        step: &Step,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        check: &impl Fn(&Plan) -> Vec<Problem>,
+        base: &[String],
+    ) -> Vec<String> {
+        let mut on_peers = BTreeSet::new();
+        for peer in peers {
+            if step.share.is_some() {
+                on_peers.extend(
+                    peer.shares
+                        .iter()
+                        .map(|f| format!("@{}:{}", peer.name, f.name)),
+                );
+            } else {
+                on_peers.insert(format!("@{}", peer.name));
+            }
+        }
+        let mut on_squads = BTreeSet::new();
+        for squad in &squads.squads {
+            if step.share.is_none() {
+                on_squads.insert(format!("#{}", squad.name));
+                continue;
+            }
+            for peer in peers.iter().filter(|p| squad.members.contains(&p.name)) {
+                on_squads.extend(
+                    peer.shares
+                        .iter()
+                        .map(|f| format!("#{}:{}", squad.name, f.name)),
+                );
+            }
+        }
+        let here = place_of(step);
+        on_peers
+            .into_iter()
+            .chain(on_squads)
+            .filter(|place| place != &here)
+            .filter(|place| {
+                let Ok((target, folder)) = parse_on(place) else {
+                    return false;
+                };
+                let mut plan = self.plan.clone();
+                if let Some(moved) = plan.steps.iter_mut().find(|s| s.id == step.id) {
+                    moved.target = target;
+                    if folder.is_some() {
+                        moved.share = folder;
+                    }
+                }
+                let problems = check(&plan);
+                !problems
+                    .iter()
+                    .any(|p| p.error && p.step.as_ref() == Some(&step.id))
+                    && self.errors(&problems).iter().all(|e| base.contains(e))
+            })
+            .collect()
     }
 }
 

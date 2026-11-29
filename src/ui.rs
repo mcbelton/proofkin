@@ -52,6 +52,7 @@ const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MODELS_JS: &str = include_str!("../ui/models.js");
 const BRANCHES_JS: &str = include_str!("../ui/branches.js");
+const RESUME_JS: &str = include_str!("../ui/resume.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
@@ -1258,6 +1259,10 @@ pub async fn start_with_work(
             get(|| async { asset("text/javascript; charset=utf-8", BRANCHES_JS) }),
         )
         .route(
+            "/resume.js",
+            get(|| async { asset("text/javascript; charset=utf-8", RESUME_JS) }),
+        )
+        .route(
             "/m365.js",
             get(|| async { asset("text/javascript; charset=utf-8", M365_JS) }),
         )
@@ -2321,12 +2326,13 @@ async fn resume_run(
         )
     };
     crate::profile::validate_name(&id).map_err(|_| missing())?;
-    if !profile.runs_dir().join(&id).join("run.json").is_file() {
-        return Err(missing());
-    }
+    // A run still going has no record yet: it is saved when the run ends.
     let going = |why: String| (StatusCode::CONFLICT, Json(json!({ "error": why })));
     if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), &id) {
         return Err(going(why));
+    }
+    if !profile.runs_dir().join(&id).join("run.json").is_file() {
+        return Err(missing());
     }
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();
@@ -4458,8 +4464,16 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
             Some(json!({ "step": step, "label": label }))
         })
         .collect();
+    let mut summary = run.summary();
+    // Only the list sees the runs that resume this one.
+    summary.resumed_by = RunRecord::list(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.id == run.id)
+        .map(|r| r.resumed_by)
+        .unwrap_or_default();
     Ok(json!({
-        "summary": run.summary(),
+        "summary": summary,
         "verdict": run.verdict_line(),
         "report": run.render_markdown(),
         "signatures": checks,
@@ -4471,8 +4485,9 @@ fn run_details(s: &Shared, id: &str) -> Result<Value> {
     }))
 }
 
-/// What resuming run `id` would reuse and run, and where each failed step's work could be
-/// sent back to (see [`crate::resume::Resumed::preview`]), or why it can't be resumed.
+/// What resuming run `id` would reuse and run, where each failed step's work could be sent
+/// back to and the other peers and folders it could run on that the plan check accepts (see
+/// [`crate::resume::Resumed::preview`]), or why it can't be resumed.
 fn run_resume_json(s: &Shared, id: &str) -> Value {
     let profile = &s.info.profile;
     if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
@@ -4484,7 +4499,16 @@ fn run_resume_json(s: &Shared, id: &str) -> Value {
         &s.agent.id().to_string(),
         &crate::resume::Ask::default(),
     ) {
-        Ok(resumed) => resumed.preview(),
+        Ok(resumed) => {
+            let peers = s.agent.peers();
+            let squads = s.squads.lock().unwrap().clone();
+            let profile = s.profile_now();
+            let (kb, skills) = (profile.knowledge(), profile.skills());
+            let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+            resumed.preview(&peers, &squads, |plan| {
+                crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
+            })
+        }
         Err(e) => json!({ "refused": format!("{e:#}") }),
     }
 }

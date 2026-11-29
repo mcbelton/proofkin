@@ -1088,6 +1088,350 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+/// Runs git `args` in repository `dir`.
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A git repository with one commit.
+fn git_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "demo\n").unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+    dir
+}
+
+/// The evidence runs the web UI lists, once it lists `count`.
+async fn runs_listed(port: u16, token: &str, count: usize) -> Vec<Value> {
+    let host = format!("127.0.0.1:{port}");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let runs = request(port, "GET", "/api/runs", &host, Some(token), None)
+                .await
+                .json();
+            let runs = runs["runs"].as_array().cloned().unwrap_or_default();
+            if runs.len() >= count {
+                return runs;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the web UI didn't list {count} runs"))
+}
+
+/// Works in its task's folder: "build it" writes the feature; a step done again writes a
+/// changelog once its gate opens; anything else reviews the work, and fails while the work
+/// has no changelog.
+struct Builder(Arc<Semaphore>);
+
+#[async_trait]
+impl Executor for Builder {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.prompt.contains("## Changes asked for\n\n") {
+            self.0.acquire().await.unwrap().forget();
+            std::fs::write(ctx.workspace.join("changes.txt"), "a changelog line\n")?;
+            return Ok(Ran::new("changed it", None));
+        }
+        if task.prompt.ends_with("build it") {
+            std::fs::write(ctx.workspace.join("feature.txt"), "built\n")?;
+            return Ok(Ran::new("built it", None));
+        }
+        anyhow::ensure!(
+            ctx.workspace.join("changes.txt").is_file(),
+            "the review found no changelog"
+        );
+        Ok(Ran::new("reviewed it", None))
+    }
+}
+
+/// A run that stopped resumes through the API: its details say what resuming it reuses and
+/// runs, each step as it ended and the steps it runs after, which step its failed review can
+/// send its work back to and what would run then, and the other folders the plan check
+/// accepts for the review to run on again (one that can't take applied work isn't one); a
+/// record it would reuse that doesn't check out stops it, naming the step. POST
+/// /api/runs/{id}/resume sends that work back with a note and answers as POST /api/plans
+/// does, its steps showing as tasks of a run that resumes the stopped one. A run that isn't
+/// there, a done step sent back and a run being resumed already are refused, saying why.
+/// Once the new run ends, each run (listed, and its details) says which resumes which, and
+/// its signatures check out.
+#[tokio::test]
+async fn a_stopped_run_resumes_through_the_api() {
+    let (home, repo, web) = (tempfile::tempdir().unwrap(), git_repo(), git_repo());
+    let notes = tempfile::tempdir().unwrap();
+    let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+    let trust = |name: &str, key: &SecretKey, access: Access, shares: &[&str]| TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate: true,
+        tasks_per_hour: 100,
+        access,
+        shares: shares.iter().map(|&s| s.to_owned()).collect(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    };
+    let gate = Arc::new(Semaphore::new(0));
+    let mut worker = AgentConfig::new("worker", worker_key.clone());
+    worker.network = Network::Local;
+    worker.bind = Some("127.0.0.1:0".parse().unwrap());
+    let boss_peer = trust(
+        "boss",
+        &boss_key,
+        Access::WorkspaceWrite,
+        &["app", "web", "notes"],
+    );
+    worker.trust.allow(boss_peer);
+    worker.executor = Some(Arc::new(Builder(gate.clone())));
+    worker.shares = ShareStore::with_data(home.path().join("data"));
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    // Where else the review could run: a folder that takes applied work, and one that can't.
+    for (name, dir, access, worktrees) in [
+        ("web", web.path(), Access::WorkspaceWrite, true),
+        ("notes", notes.path(), Access::ReadOnly, false),
+    ] {
+        worker
+            .shares
+            .add_with(name, dir, access, Default::default(), worktrees)
+            .unwrap();
+    }
+    worker.worktrees_dir = home.path().join("worktrees");
+    let (worker, _we) = Agent::bind(worker).await.unwrap();
+
+    let mut config = AgentConfig::new("boss", boss_key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let worker_peer = trust("worker", &worker_key, Access::ReadOnly, &["data"]);
+    config.trust.allow(worker_peer);
+    let (boss, events) = Agent::bind(config).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while boss.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "boss").unwrap(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        boss.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let post = |path: String, body: Value| {
+        let host = host.clone();
+        async move {
+            let body = body.to_string();
+            request(port, "POST", &path, &host, Some(token), Some(&body)).await
+        }
+    };
+    let get = |path: String| {
+        let host = host.clone();
+        async move {
+            request(port, "GET", &path, &host, Some(token), None)
+                .await
+                .json()
+        }
+    };
+
+    // The review fails: the work it applied has no changelog.
+    let plan = serde_json::json!({
+        "text": "impl @worker:app build it\nreview after impl @worker:app apply=impl review it"
+    });
+    let started = post("/api/plans".into(), plan).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let runs = runs_listed(port, token, 1).await;
+    assert_eq!(runs[0]["steps_done"], 1, "{runs:?}");
+    let id = runs[0]["id"].as_str().unwrap().to_owned();
+    let details = get(format!("/api/runs/{id}")).await;
+    let resume = &details["resume"];
+    assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{details}");
+    assert_eq!(resume["runs"], serde_json::json!(["review"]), "{details}");
+    let failed = &resume["failed"][0];
+    assert_eq!(failed["step"], "review", "{details}");
+    assert_eq!(failed["peer"], "worker", "{details}");
+    assert_eq!(
+        failed["send_back"],
+        serde_json::json!(["impl"]),
+        "{details}"
+    );
+    assert_eq!(
+        resume["steps"],
+        serde_json::json!([
+            { "step": "impl", "status": "done", "after": [] },
+            { "step": "review", "status": "failed", "after": ["impl"] },
+        ]),
+        "{details}"
+    );
+    assert_eq!(
+        failed["runs_if_sent_back"],
+        serde_json::json!(["impl", "review"]),
+        "{details}"
+    );
+    assert_eq!(failed["on"], "@worker:app", "{details}");
+    assert_eq!(failed["movable"], true, "{details}");
+    assert_eq!(
+        failed["places"],
+        serde_json::json!(["@worker:web"]),
+        "{details}"
+    );
+
+    // impl's work no longer matches its signed record: its details and resuming it say so,
+    // naming the step.
+    let patch = Profile::open_in(home.path(), "boss")
+        .unwrap()
+        .runs_dir()
+        .join(&id)
+        .join("impl.patch");
+    let work = std::fs::read_to_string(&patch).unwrap();
+    std::fs::write(&patch, format!("{work}\n")).unwrap();
+    let tampered = format!("step impl of run {id} doesn't check out: ");
+    let details = get(format!("/api/runs/{id}")).await;
+    let why = details["resume"]["refused"].as_str().unwrap_or_default();
+    assert!(why.starts_with(&tampered), "{details}");
+    let refused = post(format!("/api/runs/{id}/resume"), serde_json::json!({})).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let why = refused.json()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(why.starts_with(&tampered), "{why}");
+    std::fs::write(&patch, work).unwrap();
+
+    // What can't be resumed is refused, saying why.
+    let refused = post("/api/runs/nope/resume".into(), serde_json::json!({})).await;
+    assert_eq!(refused.status, 404, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "there is no run nope");
+    let path = format!("/api/runs/{id}/resume");
+    let done = serde_json::json!({ "steps": { "impl": { "how": "send_back" } } });
+    let refused = post(path.clone(), done).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let why = refused.json()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        why.starts_with(&format!("step impl of run {id} is done")),
+        "{why}"
+    );
+
+    // The review's work sent back with a note: impl is done again first, once the gate
+    // opens; meanwhile the run can't be resumed again.
+    let ask = serde_json::json!({
+        "steps": { "review": { "how": "send_back" } },
+        "note": "Keep it short"
+    });
+    let started = post(path.clone(), ask.clone()).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert!(started["plan"].is_u64(), "{started}");
+    for step in ["impl", "review"] {
+        assert!(started["steps"][step].is_u64(), "{step}: {started}");
+    }
+    let again = post(path.clone(), ask).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let why = again.json()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        why.contains(&format!("run {id} is being resumed by run ")),
+        "{why}"
+    );
+    let state = get("/api/state".into()).await;
+    let resuming = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["resumes"] == id.as_str())
+        .count();
+    assert_eq!(resuming, 2, "{state}");
+
+    // impl writes the changelog; the review passes on its new work.
+    gate.add_permits(1);
+    let runs = runs_listed(port, token, 2).await;
+    let new = runs.iter().find(|r| r["id"] != id.as_str()).unwrap();
+    let old = runs.iter().find(|r| r["id"] == id.as_str()).unwrap();
+    assert_eq!(new["resumes"], id.as_str(), "{runs:?}");
+    assert_eq!(new["steps_done"], 2, "{runs:?}");
+    assert_eq!(
+        old["resumed_by"],
+        Value::Array(vec![new["id"].clone()]),
+        "{runs:?}"
+    );
+    let details = get(format!("/api/runs/{id}")).await;
+    assert_eq!(
+        details["summary"]["resumed_by"],
+        Value::Array(vec![new["id"].clone()]),
+        "{details}"
+    );
+    let details = get(format!("/api/runs/{}", new["id"].as_str().unwrap())).await;
+    assert_eq!(details["summary"]["resumes"], id.as_str(), "{details}");
+    let signatures = details["signatures"].as_array().unwrap();
+    assert!(
+        !signatures.is_empty() && signatures.iter().all(|s| s["ok"] == true),
+        "{details}"
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 /// A task on its own can go to a squad (`#name`): its least busy member that can run
 /// it, as a plan step would; it moves on to another member when that one refuses it,
 /// and its card names the squad and the member that ran it.
@@ -3470,6 +3814,7 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(r#"<script src="/markdown.js" defer>"#));
     assert!(page.contains(r#"<script src="/models.js" defer>"#));
     assert!(page.contains(r#"<script src="/branches.js" defer>"#));
+    assert!(page.contains(r#"<script src="/resume.js" defer>"#));
     assert!(page.contains(r#"<script src="/m365.js" defer>"#));
     assert!(page.contains(r#"<script src="/link.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-text.js" defer>"#));
@@ -3515,6 +3860,8 @@ async fn the_page_follows_the_ux_guidelines() {
         "models-dialog",
         "branch-dialog",
         "pr-changes",
+        "resume-dialog",
+        "run-resume",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
     }
@@ -3568,6 +3915,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/markdown.js",
         "/models.js",
         "/branches.js",
+        "/resume.js",
         "/m365.js",
         "/link.js",
         "/tools.js",
@@ -3719,6 +4067,120 @@ fn task_branches_say_whether_deleting_them_loses_work() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Resume… dialog lists what resuming a stopped run reuses and what runs, each with why,
+/// as each failed step goes on: run again where it ran or on another folder, or its work sent
+/// back, so that the steps it builds on and the steps after them run again. It asks for just
+/// that, with a note only when work is sent back. A plan's card offers Resume… once its run
+/// ended with a step failed, cancelled or not run. While a run resuming it goes, the card
+/// says so; then it links that run. The evidence run offers Resume…, or says why the run
+/// can't be resumed (a team run led for a peer's team step is that peer's to resume). The
+/// cases (tests/resume.test.cjs) run in node, which loads ui/resume.js as the page does.
+#[test]
+fn the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/resume.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Resume… dialog's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A stopped run offers Resume… on its plan's card in Tasks and in its evidence run, whose
+/// line also links the run it resumes and the runs that resume it. The dialog lists what
+/// resuming reuses and runs, then each failed step's choice and a note, labelled above and
+/// hinted below. It closes with Escape and Cancel, shows a refusal in the server's words, and
+/// starts the run through POST /api/runs/{id}/resume, its button saying so meanwhile.
+#[tokio::test]
+async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dialog() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    let at = |needle: &str| page.find(needle).expect(needle);
+    let start = at(r#"<dialog id="resume-dialog""#);
+    let dialog = &page[start..start + page[start..].find("</dialog>").unwrap()];
+    for words in [
+        r#"<div class="resume-lists" id="resume-lists" aria-live="polite"></div>"#,
+        r#"<div class="resume-failed" id="resume-failed"></div>"#,
+        r#"<span>Note <span class="muted">(optional)</span></span>"#,
+        r#"<textarea id="resume-note" rows="3" maxlength="4000""#,
+        r#"<span class="muted small" id="resume-note-hint">Told to the steps done again"#,
+        r#"<p class="form-error" id="resume-error" role="alert"></p>"#,
+        r#"<button type="button" class="btn" id="resume-cancel">Cancel</button>"#,
+        r#"<button type="submit" class="btn primary" id="resume-submit">Resume run</button>"#,
+    ] {
+        assert!(dialog.contains(words), "{words}: {dialog}");
+    }
+    let before = |a: &str, b: &str| dialog.find(a).unwrap() < dialog.find(b).unwrap();
+    assert!(before("<span>Note", "<textarea") && before("<textarea", r#"id="resume-note-hint""#));
+    assert!(before("resume-cancel", "resume-submit"));
+    let start = at(r#"<dialog id="run-dialog""#);
+    let run = &page[start..start + page[start..].find("</dialog>").unwrap()];
+    assert!(
+        run.contains(r#"<p id="run-resume" class="run-resume" hidden></p>"#),
+        "{run}"
+    );
+    // An element the script looks up that isn't on the page stops it: the dialog's are in
+    // it, the evidence run's line in that dialog.
+    let js = request(port, "GET", "/resume.js", &host, None, None)
+        .await
+        .body;
+    let ids = regex::Regex::new(r##""#([\w-]+)"##)
+        .unwrap()
+        .captures_iter(&js)
+        .map(|c| c[1].to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(ids.len() >= 12, "{ids:?}");
+    for id in &ids {
+        let there = match id.as_str() {
+            "run-resume" => run,
+            id if id.starts_with("resume-") => dialog,
+            _ => page.as_str(),
+        };
+        assert!(
+            there.contains(&format!(r#"id="{id}""#)),
+            "#{id} isn't where the script looks for it"
+        );
+    }
+    let app = request(port, "GET", "/app.js", &host, None, None)
+        .await
+        .body;
+    let guarded = regex::Regex::new(r"for \(const id of \[([^\]]+)\]\) guardDialog")
+        .unwrap()
+        .captures(&app)
+        .expect("app.js guards its dialogs")[1]
+        .to_owned();
+    assert!(guarded.contains("\"#resume-dialog\""), "{guarded}");
+    assert!(
+        js.contains(r##"$("#resume-cancel").addEventListener("click", () => dialog.close());"##),
+        "Cancel doesn't close the dialog"
+    );
+    // The card offers it and links the runs, the evidence run says it, and the page sets
+    // the dialog up.
+    for wired in [
+        "resume.offer ? resumeButton(runId) : null",
+        "resumeCardLine(resume)",
+        "renderRunResume(id, run);",
+        "initResumeDialog();",
+    ] {
+        assert!(app.contains(wired), "{wired}");
+    }
+    // It starts the run, saying so meanwhile; a refusal shows in the server's words.
+    for words in [
+        r#"api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST""#,
+        r#"button.textContent = "Resuming…";"#,
+        r##"$("#resume-error").textContent = err.message;"##,
+    ] {
+        assert!(js.contains(words), "{words}");
+    }
+    agent.shutdown().await;
 }
 
 /// The page words Microsoft 365 content plainly: a label Work IQ gave no information for
