@@ -2638,7 +2638,8 @@ If the agent isn't running with `--ui`, `proofkin open` tells you how to start i
 Each start makes a new link. A tab that opens it keeps its own sign-in across agent
 restarts, until the tab goes unused for 7 days or the profile forgets that sign-in.
 The agent reuses the profile's UI port after the first start unless you choose a
-new one with `--ui-port`. If you change ports, open the current link to use the new
+new one with `--ui-port`. If another program has taken that port, the agent uses a free
+one and says so. If the port changes, open the current link to use the new
 address. Tabs opened with an older version need the new link once.
 
 To sign out every tab, run `proofkin open --sign-out --profile me`, even if the agent

@@ -1875,6 +1875,37 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The web UI port the profile used last, kept so its tabs come back at the same origin.
+/// 0 (a free port) when there is none, it can't be read, or another program has it now:
+/// the agent still starts, and open tabs need the new link once.
+fn saved_ui_port(path: &std::path::Path) -> u16 {
+    let saved = match std::fs::read_to_string(path) {
+        Ok(saved) => saved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) => {
+            eprintln!(
+                "could not read the web UI port in {} ({e}); using a free port",
+                path.display()
+            );
+            return 0;
+        }
+    };
+    let Ok(port) = saved.trim().parse::<u16>() else {
+        eprintln!(
+            "{} doesn't hold a port; the web UI uses a free port",
+            path.display()
+        );
+        return 0;
+    };
+    if port != 0 && std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        eprintln!(
+            "the web UI's port {port} is taken; using a free port (open tabs need the new link once)"
+        );
+        return 0;
+    }
+    port
+}
+
 async fn run_open(name: &str, print: bool, sign_out: bool) -> Result<()> {
     let profile = Profile::open(name)?;
     if sign_out {
@@ -5720,20 +5751,9 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         };
         let local = executor.clone().map(|e| e as Arc<dyn Executor>);
         // A tab can reconnect only at its original origin. An explicit port still wins.
-        let port = if let Some(port) = args.ui_port {
-            port
-        } else {
-            let path = profile.ui_port_path();
-            match std::fs::read_to_string(&path) {
-                Ok(saved) => saved.trim().parse().with_context(|| {
-                    format!(
-                        "reading the UI port in {}; use --ui-port to choose a port",
-                        path.display()
-                    )
-                })?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
-            }
+        let port = match args.ui_port {
+            Some(port) => port,
+            None => saved_ui_port(&profile.ui_port_path()),
         };
         let bind = SocketAddr::from(([127, 0, 0, 1], port));
         let server = proofkin::ui::start(agent.clone(), events, info, local, bind)
@@ -6582,6 +6602,21 @@ mod tests {
         ]));
         assert!(!parse(&["runs", "verify", "20261115-1"]));
         assert!(!parse(&["runs", "verify"]));
+    }
+
+    #[test]
+    fn the_web_ui_reuses_its_saved_port_unless_it_is_missing_unreadable_or_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-port");
+        assert_eq!(saved_ui_port(&path), 0);
+        std::fs::write(&path, "not a port").unwrap();
+        assert_eq!(saved_ui_port(&path), 0);
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        std::fs::write(&path, port.to_string()).unwrap();
+        assert_eq!(saved_ui_port(&path), 0);
+        drop(taken);
+        assert_eq!(saved_ui_port(&path), port);
     }
 
     #[test]

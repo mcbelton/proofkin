@@ -4101,12 +4101,15 @@ fn report_closed(shared: &Shared, slot: Slot, numbers: &[u64]) {
     }
 }
 
-/// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`), closes the tracked run issues
-/// whose pull requests have all merged (see [`crate::tracker::settle`]).
+/// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`; 0: never), closes the tracked run
+/// issues whose pull requests have all merged (see [`crate::tracker::settle`]).
 fn settle_tracked_runs(shared: &AppState) {
     let secs = crate::profile::env_setting("TRACKER_SETTLE_SECS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(600);
+    if secs == 0 {
+        return;
+    }
     let weak = Arc::downgrade(shared);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(secs));
