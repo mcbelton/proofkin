@@ -373,9 +373,10 @@ pub async fn deploy(
         let id = profile.identity()?.public();
         let placed = deploy_as_asked(profile, id.into(), &profile.trust()?, name, &ask)?;
         if let Some(entry) = placed.entry {
-            let mut trust = profile.trust()?;
-            trust.allow(entry);
-            trust.save(&profile.trust_path())?;
+            profile.update_trust(|trust| {
+                trust.allow(entry);
+                Ok(())
+            })?;
         }
         println!(
             "{name} {}: deployed on worker {} in {} ({}); it starts when you start it with your agent (proofkin --name {} --ui){}",
@@ -402,10 +403,11 @@ pub async fn deploy(
             &ask,
         )?;
         if let Some(entry) = placed.entry.clone() {
-            host.agent.allow(entry.clone());
-            let mut trust = profile.trust()?;
-            trust.allow(entry);
-            trust.save(&profile.trust_path())?;
+            profile.update_trust(|trust| {
+                trust.allow(entry.clone());
+                Ok(())
+            })?;
+            host.agent.allow(entry);
         }
         let worker = placed.record.worker.clone();
         println!(
@@ -795,30 +797,30 @@ pub fn publish(
         );
     }
     let store = FactoryStore::of(profile);
-    let mut trust = profile.trust()?;
-    let now = catalog::publication(&store, &trust, name)?;
-    let (peers, versions) = if off {
-        (Vec::new(), Vec::new())
-    } else {
-        let peers = if to.is_empty() { now.peers } else { to };
-        let versions = if versions.is_empty() {
-            let active = store.state(name)?.and_then(|s| s.active_version);
-            match active {
-                Some(v) => vec![v],
-                None => bail!(
-                    "{name} has no active release to publish: release it first, or name --versions"
-                ),
-            }
+    let ((shared, _), _) = profile.update_trust(|trust| {
+        let now = catalog::publication(&store, trust, name)?;
+        let (peers, versions) = if off {
+            (Vec::new(), Vec::new())
         } else {
-            versions
+            let peers = if to.is_empty() { now.peers } else { to };
+            let versions = if versions.is_empty() {
+                let active = store.state(name)?.and_then(|s| s.active_version);
+                match active {
+                    Some(v) => vec![v],
+                    None => bail!(
+                        "{name} has no active release to publish: release it first, or name --versions"
+                    ),
+                }
+            } else {
+                versions
+            };
+            if peers.is_empty() {
+                bail!("say who to publish it to: --to PEER,... (names on your allowlist)");
+            }
+            (peers, versions)
         };
-        if peers.is_empty() {
-            bail!("say who to publish it to: --to PEER,... (names on your allowlist)");
-        }
-        (peers, versions)
-    };
-    let (shared, _) = catalog::publish(&store, &mut trust, name, &peers, &versions, &profile.name)?;
-    trust.save(&profile.trust_path())?;
+        catalog::publish(&store, trust, name, &peers, &versions, &profile.name)
+    })?;
     if shared.versions.is_empty() || shared.peers.is_empty() {
         println!("{name}: unpublished; no peer sees it in their catalog any more");
     } else {

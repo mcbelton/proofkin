@@ -175,25 +175,26 @@ fn finish(
     let id = worker.identity()?.public();
     let mut granted = vec![DATA_SHARE.to_owned()];
     granted.extend(folders.iter().map(|f| f.name.clone()));
-    let mut trust = worker.trust()?;
-    trust.allow(TrustedPeer {
-        name: owner.name.clone(),
-        id: owner_addr.id,
-        addrs: owner_addr.addrs.clone(),
-        can_delegate: true,
-        tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
-        // Each folder caps it at the most its owner allows there.
-        access: folders
-            .iter()
-            .map(|f| f.max_access)
-            .max()
-            .unwrap_or(Access::ReadOnly),
-        shares: granted,
-        m365: None,
-        github: None,
-        agents: Vec::new(),
-    });
-    trust.save(&worker.trust_path())?;
+    worker.update_trust(|trust| {
+        trust.allow(TrustedPeer {
+            name: owner.name.clone(),
+            id: owner_addr.id,
+            addrs: owner_addr.addrs.clone(),
+            can_delegate: true,
+            tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
+            // Each folder caps it at the most its owner allows there.
+            access: folders
+                .iter()
+                .map(|f| f.max_access)
+                .max()
+                .unwrap_or(Access::ReadOnly),
+            shares: granted,
+            m365: None,
+            github: None,
+            agents: Vec::new(),
+        });
+        Ok(())
+    })?;
     let entry = TrustedPeer {
         name: worker.name.clone(),
         id,
@@ -283,10 +284,7 @@ pub fn delete(owner: &Profile, name: &str) -> Result<Vec<String>> {
 /// squads (the web UI changes its running agent's instead). Returns the squads it
 /// was in.
 pub fn forget(owner: &Profile, name: &str) -> Result<Vec<String>> {
-    let mut trust = owner.trust()?;
-    if trust.remove(name) {
-        trust.save(&owner.trust_path())?;
-    }
+    owner.update_trust(|trust| Ok(trust.remove(name)))?;
     let mut squads = crate::plan::SquadStore::load(&owner.squads_path())?;
     let left = squads.remove_member(name);
     if !left.is_empty() {

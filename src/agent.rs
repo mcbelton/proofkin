@@ -1,18 +1,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
-use crate::audit::{AuditEntry, AuditLog, Outcome};
+use crate::audit::{AuditEntry, AuditLog, Outcome, QuestionFailure};
+use crate::chat_context as context;
 use crate::evidence::{
     CHECK_TIMEOUT, Evidence, EvidenceKind, MAX_ATTEMPTS, retry_prompt, run_built_in, run_check,
     sha256_hex,
@@ -37,6 +40,10 @@ const HELLO_WAIT: Duration = Duration::from_secs(30);
 /// to it) or stop (asked by it), by default.
 pub const TASK_GRACE: Duration = Duration::from_secs(60);
 
+/// Maximum number of recipients in a single private message.
+pub const MAX_PRIVATE_CHAT_PEERS: usize = 64;
+const MAX_PRIVATE_CHAT_BYTES: usize = 8_000;
+
 /// How the agent reaches peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Network {
@@ -58,6 +65,10 @@ pub struct AgentConfig {
     pub bind: Option<SocketAddr>,
     /// Peers this agent accepts connections from and dials.
     pub trust: TrustStore,
+    /// Advertise private chat only when the embedding application handles its owner events.
+    pub private_chat: bool,
+    /// Also consult saved grants for chat messages and context, so CLI revocations apply.
+    pub chat_context_profile: Option<crate::profile::Profile>,
     /// Runs LLM tasks that allowlisted peers delegate (none: serve nothing).
     pub executor: Option<Arc<dyn Executor>>,
     /// Where to record tasks peers ask this agent to run (none: no audit log).
@@ -113,6 +124,8 @@ impl AgentConfig {
             network: Network::Internet,
             bind: None,
             trust: TrustStore::default(),
+            private_chat: false,
+            chat_context_profile: None,
             executor: None,
             audit: None,
             shares: ShareStore::default(),
@@ -165,6 +178,8 @@ pub enum Event {
         from: String,
         text: String,
     },
+    /// An owner-only message; never part of public chat or terminal logs.
+    PrivateChat(PrivateChat),
     /// A peer delegated a task to this agent and it was accepted.
     TaskReceived {
         from: String,
@@ -231,6 +246,50 @@ pub enum Event {
         id: EndpointId,
         entries: usize,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateChat {
+    /// Set from the authenticated endpoint, never asserted by a peer's message.
+    pub from: EndpointId,
+    /// The fixed conversation identity: sorted endpoint ids, including the sender.
+    pub members: Vec<EndpointId>,
+    pub text: String,
+}
+
+impl PrivateChat {
+    fn new(from: EndpointId, mut recipients: Vec<EndpointId>, text: String) -> Self {
+        recipients.push(from);
+        recipients.sort_unstable();
+        Self {
+            from,
+            members: recipients,
+            text,
+        }
+    }
+}
+
+fn validate_private_chat(
+    sender: EndpointId,
+    recipients: &mut [EndpointId],
+    text: &str,
+) -> Result<()> {
+    if text.trim().is_empty() {
+        bail!("Write a message before sending.");
+    }
+    if text.len() > MAX_PRIVATE_CHAT_BYTES {
+        bail!("The message must be at most {MAX_PRIVATE_CHAT_BYTES} bytes.");
+    }
+    if recipients.is_empty() || recipients.len() > MAX_PRIVATE_CHAT_PEERS {
+        bail!("Choose between 1 and {MAX_PRIVATE_CHAT_PEERS} recipients for a private chat.");
+    }
+    recipients.sort_unstable();
+    if recipients.binary_search(&sender).is_ok()
+        || recipients.windows(2).any(|pair| pair[0] == pair[1])
+    {
+        bail!("Choose each recipient once, not including yourself.");
+    }
+    Ok(())
 }
 
 /// What a peer publishes to this agent from its factory, as it last said.
@@ -457,6 +516,9 @@ struct PeerHandle {
     load: Option<PeerLoad>,
     models: crate::models::Models,
     offers: crate::models::Offers,
+    private_chat: bool,
+    exact_effort: bool,
+    context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
     close: Arc<Notify>,
 }
@@ -771,6 +833,11 @@ struct Inner {
     /// registered in `peers`, refused or closed once it ends (see [`Handshake`]).
     handshaking: Mutex<HashMap<EndpointId, usize>>,
     events: mpsc::UnboundedSender<Event>,
+    private_chat: bool,
+    chat_context_profile: Option<crate::profile::Profile>,
+    context_slots: Arc<Semaphore>,
+    #[cfg(test)]
+    context_before_release: Mutex<Option<ContextReleasePause>>,
     next_conn_id: AtomicU64,
     shutdown: watch::Sender<bool>,
     executor: Option<Arc<dyn Executor>>,
@@ -867,6 +934,11 @@ impl Agent {
             dialing: Mutex::new(HashSet::new()),
             handshaking: Mutex::new(HashMap::new()),
             events,
+            private_chat: config.private_chat,
+            chat_context_profile: config.chat_context_profile,
+            context_slots: Arc::new(Semaphore::new(8)),
+            #[cfg(test)]
+            context_before_release: Mutex::new(None),
             next_conn_id: AtomicU64::new(0),
             shutdown: watch::Sender::new(false),
             executor: config.executor,
@@ -920,6 +992,11 @@ impl Agent {
     /// This agent's public key; how peers identify and allowlist it.
     pub fn id(&self) -> EndpointId {
         self.inner.endpoint.id()
+    }
+
+    /// A digital worker's boss, identified by configuration, not a peer's claimed name.
+    pub fn owner_id(&self) -> Option<EndpointId> {
+        self.inner.owner_id
     }
 
     /// Current addresses (relay URL and/or IPs) other agents can dial.
@@ -1331,19 +1408,77 @@ impl Agent {
         !ids.is_empty()
     }
 
-    /// Sends a chat message to every connected peer; returns how many it was sent to.
+    /// Queues a chat message for every connected, allowlisted peer.
     pub fn broadcast(&self, text: impl Into<String>) -> usize {
         let msg = Message::Chat {
             from: self.inner.name.clone(),
             text: text.into(),
         };
-        self.inner
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|p| p.tx.send(msg.clone()).is_ok())
-            .count()
+        self.inner.with_chat_allowlist(|allowed| {
+            self.inner
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, peer)| allowed(id) && peer.tx.send(msg.clone()).is_ok())
+                .count()
+        })
+    }
+
+    /// Connected, allowlisted peers that advertised private chat support.
+    pub fn private_chat_peers(&self) -> HashSet<EndpointId> {
+        self.inner.with_chat_allowlist(|allowed| {
+            self.inner
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, peer)| peer.private_chat && !peer.tx.is_closed() && allowed(id))
+                .map(|(id, _)| *id)
+                .collect()
+        })
+    }
+
+    /// Queues a private message directly to its explicit recipients. Validate the whole
+    /// audience before the first enqueue. This is not a delivery receipt and never retries
+    /// over another route, broadcasts, or holds messages for peers that connect later.
+    pub fn send_private_chat(
+        &self,
+        mut recipients: Vec<EndpointId>,
+        text: String,
+    ) -> Result<PrivateChat> {
+        if !self.inner.private_chat {
+            bail!("Private chat isn't enabled for this agent.");
+        }
+        validate_private_chat(self.id(), &mut recipients, &text)?;
+        self.inner.with_chat_allowlist(|allowed| {
+            let peers = self.inner.peers.lock().unwrap();
+            let mut targets = Vec::with_capacity(recipients.len());
+            for id in &recipients {
+                if !allowed(id) {
+                    bail!("A selected recipient is not on the allowlist.");
+                }
+                let Some(peer) = peers.get(id).filter(|peer| !peer.tx.is_closed()) else {
+                    bail!("A selected recipient is not connected.");
+                };
+                if !peer.private_chat {
+                    bail!("A selected recipient doesn't support private chat.");
+                }
+                targets.push(peer);
+            }
+            let message = Message::PrivateChat {
+                recipients: recipients.clone(),
+                text: text.clone(),
+            };
+            for peer in targets {
+                if peer.tx.send(message.clone()).is_err() {
+                    bail!(
+                        "A connection closed while sending. Some recipients may have received the message."
+                    );
+                }
+            }
+            Ok(PrivateChat::new(self.id(), recipients, text))
+        })
     }
 
     /// Sends an alert, a chat message the team must see, to every connected peer and
@@ -1384,6 +1519,139 @@ impl Agent {
         sent
     }
 
+    /// Peers that can answer a chat question without exposing a workspace to its model.
+    /// Like chat, this follows the saved allowlist without a restart.
+    pub(crate) fn chat_context_peers(&self) -> HashSet<EndpointId> {
+        self.inner.with_chat_allowlist(|allowed| {
+            self.inner
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, peer)| allowed(id) && live_context(peer))
+                .map(|(id, _)| *id)
+                .collect()
+        })
+    }
+
+    /// Candidate sources only; previewing does not open a stream to any peer.
+    pub(crate) fn chat_context_sources(&self, responder: Option<EndpointId>) -> Vec<EndpointId> {
+        self.chat_context_routes(responder, None)
+            .map_or_else(Vec::new, |routes| {
+                routes.sources.into_iter().map(|(id, _, _)| id).collect()
+            })
+    }
+
+    /// The responder's route and the sources to ask, among the peers `previewed` (all
+    /// when `None`): picked before the limit, so a peer that connected after the preview
+    /// can't take the place of one it showed.
+    fn chat_context_routes(
+        &self,
+        responder: Option<EndpointId>,
+        previewed: Option<&[EndpointId]>,
+    ) -> Option<ContextRoutes> {
+        self.inner.with_chat_allowlist(|allowed| {
+            let peers = self.inner.peers.lock().unwrap();
+            let expected = if let Some(id) = responder {
+                let peer = peers.get(&id).filter(|p| allowed(&id) && live_context(p))?;
+                Some((id, peer.conn_id))
+            } else {
+                None
+            };
+            let mut sources = peers
+                .iter()
+                .filter(|(id, peer)| allowed(id) && live_context(peer))
+                .filter(|(id, _)| previewed.is_none_or(|shown| shown.contains(id)))
+                .filter_map(|(id, peer)| Some((*id, peer.conn_id, peer.context_conn.clone()?)))
+                .collect::<Vec<_>>();
+            sources.sort_unstable_by_key(|(id, _, _)| *id);
+            sources.truncate(context::MAX_SOURCES);
+            Some(ContextRoutes { expected, sources })
+        })
+    }
+
+    /// One-shot context only: never sent to the responder, an executor, or a task's store.
+    pub(crate) async fn lookup_chat_context(
+        &self,
+        question: &str,
+        responder: Option<EndpointId>,
+        previewed: Option<&[EndpointId]>,
+    ) -> Vec<(EndpointId, context::Hit)> {
+        let Some(query) = context::Query::new(question) else {
+            return Vec::new();
+        };
+        let Some(ContextRoutes { expected, sources }) =
+            self.chat_context_routes(responder, previewed)
+        else {
+            return Vec::new();
+        };
+        let mut lookups = tokio::task::JoinSet::new();
+        for (id, conn_id, conn) in sources {
+            let inner = self.inner.clone();
+            let query = query.clone();
+            lookups.spawn(async move {
+                let hits = tokio::time::timeout(context::TIMEOUT, async {
+                    let (mut send, mut recv) = conn.open_bi().await?;
+                    context::send_frame(&mut send, &responder).await?;
+                    let ready: bool = context::read_frame(&mut recv).await?;
+                    if !ready || !inner.context_route_is_live((id, conn_id), expected) {
+                        return anyhow::Ok(Vec::new());
+                    }
+                    context::send_frame(&mut send, &query).await?;
+                    context::read_frame::<Vec<context::Hit>>(&mut recv).await
+                })
+                .await;
+                (
+                    id,
+                    conn_id,
+                    hits.ok().and_then(Result::ok).unwrap_or_default(),
+                )
+            });
+        }
+        let mut hits = Vec::new();
+        while let Some(joined) = lookups.join_next().await {
+            if let Ok((id, conn_id, found)) = joined {
+                hits.extend(
+                    found
+                        .into_iter()
+                        .take(context::MAX_EXCERPTS)
+                        .filter_map(|hit| {
+                            let score = hit.score(&query);
+                            (score > 0).then_some((score, id, conn_id, hit))
+                        }),
+                );
+            }
+        }
+        hits.sort_unstable_by(|(left, id, _, first), (right, peer, _, second)| {
+            right.cmp(left).then_with(|| {
+                (id, &first.share, &first.file, first.line).cmp(&(
+                    peer,
+                    &second.share,
+                    &second.file,
+                    second.line,
+                ))
+            })
+        });
+        hits.into_iter()
+            .filter(|(_, id, conn_id, _)| {
+                self.inner.context_route_is_live((*id, *conn_id), expected)
+            })
+            .take(context::MAX_EXCERPTS)
+            .map(|(_, id, _, hit)| (id, hit))
+            .collect()
+    }
+
+    /// Connected peers that can take a task without fitting an explicit effort.
+    pub(crate) fn exact_effort_peers(&self) -> HashSet<EndpointId> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, p)| p.exact_effort.then_some(*id))
+            .collect()
+    }
+
     /// Delegates an LLM task to a connected peer and waits for its result.
     /// Fails if the peer doesn't serve the provider, refuses the task, its checks
     /// fail, or it disconnects.
@@ -1416,12 +1684,33 @@ impl Agent {
         let task_id = self.inner.new_task_id();
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
+        // A question follows the saved allowlist too, as chat does; the live one stays
+        // locked through the send.
+        if task.question_only && !self.inner.with_chat_allowlist(|allowed| allowed(&peer)) {
+            bail!("That responder is unavailable. Context is unavailable.");
+        }
+        let trust = task.question_only.then(|| self.inner.trust.lock().unwrap());
+        if trust
+            .as_ref()
+            .is_some_and(|trust| trust.get(&peer).is_none())
+        {
+            bail!("That responder is unavailable. Context is unavailable.");
+        }
         let peers = self.inner.peers.lock().unwrap();
         let handle = peers
             .get(&peer)
             .ok_or_else(|| anyhow!("not connected to {}", peer.fmt_short()))?;
         if task.runs_model() && !handle.capabilities.contains(&task.provider) {
             bail!("{} does not serve {}", handle.name, task.provider);
+        }
+        if task.question_only && !live_context(handle) {
+            bail!("This responder cannot answer chat questions safely. Context is unavailable.");
+        }
+        if task.exact_effort && !handle.exact_effort {
+            bail!(
+                "{} can't take an exact reasoning effort. Use its default or update it.",
+                handle.name
+            );
         }
         let request = Message::TaskRequest {
             task_id,
@@ -1933,13 +2222,163 @@ fn dial_with(
     })
 }
 
+#[cfg(test)]
+struct ContextReleasePause {
+    searched: oneshot::Sender<usize>,
+    release: oneshot::Receiver<()>,
+}
+
 enum Registration {
     New,
     Replaced,
     Rejected,
 }
 
+struct ContextRoutes {
+    expected: Option<(EndpointId, u64)>,
+    sources: Vec<(EndpointId, u64, Connection)>,
+}
+
+fn live_context(peer: &PeerHandle) -> bool {
+    !peer.tx.is_closed()
+        && peer
+            .context_conn
+            .as_ref()
+            .is_some_and(|conn| conn.close_reason().is_none())
+}
+
 impl Inner {
+    fn context_route_is_live(
+        &self,
+        source: (EndpointId, u64),
+        responder: Option<(EndpointId, u64)>,
+    ) -> bool {
+        self.with_chat_allowlist(|allowed| {
+            let peers = self.peers.lock().unwrap();
+            let live = |(id, seq): (EndpointId, u64)| {
+                allowed(&id)
+                    && peers
+                        .get(&id)
+                        .is_some_and(|peer| peer.conn_id == seq && live_context(peer))
+            };
+            live(source) && responder.is_none_or(live)
+        })
+    }
+
+    /// Holds the live grants and connection stable through `use_roots`, which may
+    /// write a response. Saved grants are re-read on each check, including at release.
+    fn with_context_roots<T>(
+        &self,
+        requester: EndpointId,
+        responder: Option<EndpointId>,
+        conn_id: u64,
+        use_roots: impl FnOnce(context::Roots) -> T,
+    ) -> T {
+        let trust = self.trust.lock().unwrap();
+        let shares = self.shares.lock().unwrap();
+        let peers = self.peers.lock().unwrap();
+        if !peers
+            .get(&requester)
+            .is_some_and(|peer| peer.conn_id == conn_id && live_context(peer))
+        {
+            return use_roots(context::Roots::new());
+        }
+        let source = self.endpoint.id();
+        let mut roots = context::authorized_roots(&trust, &shares, source, requester, responder);
+        if !roots.is_empty()
+            && let Some(profile) = &self.chat_context_profile
+        {
+            let (Ok(trust), Ok(shares)) = (profile.trust(), profile.shares()) else {
+                return use_roots(context::Roots::new());
+            };
+            let saved = context::authorized_roots(&trust, &shares, source, requester, responder);
+            roots.retain(|name, path| saved.get(name) == Some(path));
+        }
+        use_roots(roots)
+    }
+
+    async fn serve_context(
+        self: Arc<Self>,
+        requester: EndpointId,
+        conn_id: u64,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let responder: Option<EndpointId> = context::read_frame(&mut recv).await?;
+        let inner = self.clone();
+        let (roots, slot) = tokio::task::spawn_blocking(move || {
+            let mut roots =
+                inner.with_context_roots(requester, responder, conn_id, std::convert::identity);
+            roots.retain(|_, path| context::publication_dir(path).is_some());
+            (roots, slot)
+        })
+        .await?;
+        context::send_frame(&mut send, &!roots.is_empty()).await?;
+        if roots.is_empty() {
+            send.finish()?;
+            return Ok(());
+        }
+        let query: context::Query = context::read_frame(&mut recv).await?;
+        anyhow::ensure!(query.valid(), "invalid context query");
+
+        let inner = self.clone();
+        let (roots, hits, current, _slot) = tokio::task::spawn_blocking(move || {
+            let mut allowed =
+                inner.with_context_roots(requester, responder, conn_id, std::convert::identity);
+            allowed.retain(|name, path| roots.get(name) == Some(path));
+            let hits = context::search(&allowed, &query);
+            let current =
+                inner.with_context_roots(requester, responder, conn_id, std::convert::identity);
+            (allowed, hits, current, slot)
+        })
+        .await?;
+        let hits: Vec<_> = hits
+            .into_iter()
+            .filter(|hit| {
+                current
+                    .get(&hit.share)
+                    .is_some_and(|path| roots.get(&hit.share) == Some(path))
+            })
+            .collect();
+        let bytes = context::frame(&hits)?;
+        #[cfg(test)]
+        {
+            let pause = self.context_before_release.lock().unwrap().take();
+            if let Some(pause) = pause {
+                let _ = pause.searched.send(hits.len());
+                let _ = pause.release.await;
+            }
+        }
+        let mut offset = 0;
+        let released = poll_fn(|cx| {
+            self.with_context_roots(requester, responder, conn_id, |latest| {
+                // If backpressured, validate again before writing any more of the frame.
+                if hits
+                    .iter()
+                    .any(|hit| latest.get(&hit.share) != roots.get(&hit.share))
+                {
+                    return Poll::Ready(anyhow::Ok(false));
+                }
+                while offset < bytes.len() {
+                    let wrote =
+                        std::task::ready!(Pin::new(&mut send).poll_write(cx, &bytes[offset..]))?;
+                    if wrote == 0 {
+                        return Poll::Ready(Err(anyhow!("context stream closed")));
+                    }
+                    offset += wrote;
+                }
+                Poll::Ready(Ok(true))
+            })
+        })
+        .await?;
+        if !released && offset == 0 {
+            context::send_frame(&mut send, &Vec::<context::Hit>::new()).await?;
+        }
+        send.finish()?;
+        Ok(())
+    }
+
     /// The catalog `peer` gets: what this agent's owner publishes to it (nothing if it
     /// publishes nothing, or the peer isn't on the allowlist).
     fn catalog_for(&self, peer: &EndpointId) -> Vec<crate::protocol::CatalogItem> {
@@ -2107,6 +2546,43 @@ impl Inner {
 
     fn is_trusted(&self, id: &EndpointId) -> bool {
         self.trust.lock().unwrap().get(id).is_some()
+    }
+
+    /// Chat requires membership in the live and saved allowlists. A read failure
+    /// denies chat; it does not change the live grants used for other peer work.
+    fn with_chat_allowlist<T>(
+        &self,
+        use_list: impl FnOnce(&dyn Fn(&EndpointId) -> bool) -> T,
+    ) -> T {
+        let live = self.trust.lock().unwrap();
+        let saved = self.chat_context_profile.as_ref().map(|p| p.trust());
+        use_list(&|id| {
+            live.get(id).is_some()
+                && saved
+                    .as_ref()
+                    .is_none_or(|saved| saved.as_ref().is_ok_and(|trust| trust.get(id).is_some()))
+        })
+    }
+
+    fn receive_private_chat(
+        &self,
+        from: EndpointId,
+        mut recipients: Vec<EndpointId>,
+        text: String,
+    ) {
+        if !self.private_chat
+            || validate_private_chat(from, &mut recipients, &text).is_err()
+            || recipients.binary_search(&self.endpoint.id()).is_err()
+        {
+            return;
+        }
+        self.with_chat_allowlist(|allowed| {
+            if allowed(&from) {
+                let _ = self
+                    .events
+                    .send(Event::PrivateChat(PrivateChat::new(from, recipients, text)));
+            }
+        });
     }
 
     fn known_addrs(&self) -> Vec<EndpointAddr> {
@@ -2728,11 +3204,15 @@ impl Inner {
         // reasoning effort it allows (team and pull request steps run no model).
         if task.runs_model() {
             let choice = crate::models::choice(&self.models.lock().unwrap(), task.provider);
-            if let Err(e) = choice
+            if let Err(error) = choice
                 .pick(task.model.as_deref())
                 .and_then(|_| choice.pick_effort(task.effort.as_deref()))
             {
-                bail!("{} refused the task: {e:#}", self.name);
+                let why = format!("{} refused the task: {error:#}", self.name);
+                if task.question_only {
+                    return Err(QuestionFailure::Selection.with_detail(why));
+                }
+                bail!("{why}");
             }
         }
         let now = Instant::now();
@@ -2797,35 +3277,42 @@ impl Inner {
                     Err(_) => "stopped: the worker lost its handle on the task".to_owned(),
                 };
                 let reason = crate::redact::redact(&reason).0;
-                let error = anyhow!("task {reason}");
+                let detail = format!("task {reason}");
                 stop = Some(reason);
-                Err(error)
+                Err(if task.question_only {
+                    QuestionFailure::Cancelled.with_detail(detail)
+                } else {
+                    anyhow!("{detail}")
+                })
             }
         };
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
         let refused = granted.is_none() && stop.is_none();
-        let audited = match &result {
-            Ok(served) if served.ok => Ok(String::new()),
-            Ok(served) if served.evidence.team.is_some() => {
-                Err(anyhow!("the team run did not pass"))
-            }
-            Ok(_) if task.pull_request.is_some() => {
-                Err(anyhow!("its pull request was closed without being merged"))
-            }
-            Ok(served) => Err(anyhow!(
-                "checks failed: {}",
-                served
-                    .evidence
-                    .checks
-                    .iter()
-                    .filter(|c| !c.passed)
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-            Err(e) => Err(anyhow!("{e:#}")),
+        let unsuccessful = match &result {
+            Ok(served) if !served.ok => Some(if served.evidence.team.is_some() {
+                anyhow!("the team run did not pass")
+            } else if task.pull_request.is_some() {
+                anyhow!("its pull request was closed without being merged")
+            } else {
+                anyhow!(
+                    "checks failed: {}",
+                    served
+                        .evidence
+                        .checks
+                        .iter()
+                        .filter(|check| !check.passed)
+                        .map(|check| check.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }),
+            _ => None,
         };
-        let mut entry = AuditEntry::new(from, id, task_id, &task, granted, &audited, clock);
+        let audited = result
+            .as_ref()
+            .map(|_| ())
+            .and(unsuccessful.as_ref().map_or(Ok(()), Err));
+        let mut entry = AuditEntry::from_result(from, id, task_id, &task, granted, audited, clock);
         if stop.is_some() {
             entry.outcome = Outcome::Cancelled;
         }
@@ -2879,6 +3366,19 @@ impl Inner {
         origin: Option<&Origin>,
         granted: &mut Option<Access>,
     ) -> Result<Served> {
+        if task.question_only
+            && (task.team.is_some()
+                || !task.mcp.is_empty()
+                || !task.checks.is_empty()
+                || task.attempts.is_some()
+                || task.patch.is_some()
+                || task.pull_request.is_some()
+                || !task.context.is_empty()
+                || !task.m365.is_empty()
+                || task.share.is_some())
+        {
+            bail!("Chat questions cannot use workspaces, tools, checks, or attached context.");
+        }
         if let Some(request) = &task.team {
             // A deployed agent whose release doesn't delegate hands work to nobody.
             if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok())
@@ -2909,7 +3409,14 @@ impl Inner {
         if !executor.providers().contains(&task.provider) {
             bail!("{} does not serve {}", self.name, task.provider);
         }
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (mut ctx, share) = self.admit_task(id, task)?;
+        let question_folder = task
+            .question_only
+            .then(crate::factory::draft::EmptyFolder::new)
+            .transpose()?;
+        if let Some(folder) = &question_folder {
+            ctx = TaskContext::new(Access::ReadOnly, folder.path());
+        }
         *granted = Some(ctx.access);
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
@@ -2945,10 +3452,15 @@ impl Inner {
             Some((label, secs)) => tokio::time::timeout(Duration::from_secs(secs), work)
                 .await
                 .unwrap_or_else(|_| {
-                    Err(anyhow!(
+                    let detail = format!(
                         "stopped after {} minutes: {label}'s budget allows no longer a task",
                         secs.div_ceil(60)
-                    ))
+                    );
+                    Err(if task.question_only {
+                        QuestionFailure::TimedOut.with_detail(detail)
+                    } else {
+                        anyhow!("{detail}")
+                    })
                 }),
             None => work.await,
         }
@@ -3673,7 +4185,11 @@ impl Inner {
         share: &Share,
     ) -> Result<Served> {
         // A linked repository's clone first gets the repository's latest commit.
-        let kept = self.update_folder(id, task_id, share).await;
+        let kept = if task.question_only {
+            None
+        } else {
+            self.update_folder(id, task_id, share).await
+        };
         let worktree = if share.worktrees && ctx.access >= Access::WorkspaceWrite {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3765,10 +4281,15 @@ impl Inner {
         };
         // What its memory knows goes in front of the task, for a requester who may have
         // it; every attempt gets it.
-        let recall = self.recall(id);
+        let (recall, pinned) = if task.question_only {
+            (Default::default(), None)
+        } else {
+            (
+                self.recall(id),
+                self.deployed.as_ref().and_then(|d| d.current().ok()),
+            )
+        };
         let asked = recall.prompt(&task_prompt);
-        // A deployed agent's release comes first: its instructions and skills.
-        let pinned = self.deployed.as_ref().and_then(|d| d.current().ok());
         let asked = match &pinned {
             Some(pinned) => pinned.prompt(&asked),
             None => asked,
@@ -3777,7 +4298,27 @@ impl Inner {
         // The model it asked for (allowed: checked when it was admitted), else the
         // default; the same for its reasoning effort. Settings changed since it was
         // admitted apply: it fails if they no longer allow what it asks for.
-        let choice = crate::models::choice(&self.models.lock().unwrap(), task.provider);
+        let choice = {
+            let models = self.models.lock().unwrap();
+            if task.question_only || task.exact_effort {
+                crate::models::check_chat_selection(
+                    &models,
+                    &self.offers.lock().unwrap(),
+                    task.provider,
+                    task.model.as_deref(),
+                    task.effort.as_deref(),
+                )
+                .map_err(|error| {
+                    if task.question_only {
+                        QuestionFailure::Selection.with_detail(format!("{error:#}"))
+                    } else {
+                        error
+                    }
+                })?;
+            }
+            crate::models::choice(&models, task.provider)
+        };
+        prompt.exact_effort |= task.question_only && task.effort.is_some();
         prompt.model = choice.pick(task.model.as_deref())?;
         prompt.effort = choice.pick_effort(task.effort.as_deref())?;
         let mut results = Vec::<crate::evidence::CheckResult>::new();
@@ -3812,6 +4353,8 @@ impl Inner {
             );
             let ran = match executor.execute(&prompt, &ctx).await {
                 Ok(ran) => ran,
+                // Questions never retry or make workspace changes. Keep the error type for audit.
+                Err(error) if task.question_only => return Err(error),
                 // The run stopped before the model finished (it ran out of time, or its
                 // provider failed): the next attempt goes on from what it changed.
                 Err(e) if used < attempts => {
@@ -4283,6 +4826,9 @@ async fn run_connection(
             .and_then(|d| d.current().ok())
             .map(|p| p.label()),
         catalog: inner.catalog_for(&peer_id),
+        private_chat: inner.private_chat,
+        exact_effort: inner.executor.is_some(),
+        chat_context: true,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -4307,9 +4853,12 @@ async fn run_connection(
         offers,
         agent,
         catalog,
+        private_chat,
+        exact_effort,
+        chat_context,
     } = serde_json::from_str(&first)?
     else {
-        bail!("expected hello, got {first}");
+        bail!("expected hello");
     };
     // Gossiped addresses must belong to the authenticated peer.
     let addr = EndpointAddr::from_parts(peer_id, addr.addrs);
@@ -4336,6 +4885,9 @@ async fn run_connection(
         agent: agent.filter(|a| a.len() <= 140 && !a.chars().any(char::is_control)),
         load: None,
         models: clean_models(models),
+        private_chat,
+        exact_effort,
+        context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
         close: close.clone(),
     };
@@ -4355,8 +4907,14 @@ async fn run_connection(
         close.notify_one();
     }
 
+    let writer = inner.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
+            if matches!(msg, Message::Chat { .. } | Message::PrivateChat { .. })
+                && !writer.with_chat_allowlist(|allowed| allowed(&peer_id))
+            {
+                continue;
+            }
             if write_message(&mut send, &msg).await.is_err() {
                 break;
             }
@@ -4369,27 +4927,52 @@ async fn run_connection(
     // Requests still waiting for this peer may have been queued on a connection that
     // was replaced: send them again (the peer ignores ones it already has).
     // Queue the replay before a concurrent CancelOnDrop can remove and cancel it.
-    for msg in inner
-        .pending
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|p| p.peer == peer_id)
-        .filter_map(|p| p.request.as_ref())
-    {
-        let _ = tx.send(msg.clone());
-    }
+    inner.pending.lock().unwrap().retain(|_, pending| {
+        if pending.peer == peer_id
+            && let Some(msg) = &pending.request
+        {
+            if matches!(msg, Message::TaskRequest { task, .. }
+                if (task.exact_effort && !exact_effort) || (task.question_only && !chat_context))
+            {
+                // Closing the reply fails the request rather than running it with
+                // different settings after a reconnect to an older version.
+                return false;
+            }
+            let _ = tx.send(msg.clone());
+        }
+        true
+    });
 
     let result = async {
         loop {
             let line = tokio::select! {
                 line = lines.next_line() => line?,
+                stream = conn.accept_bi() => {
+                    let Ok((send, recv)) = stream else { break };
+                    if chat_context && let Ok(slot) = inner.context_slots.clone().try_acquire_owned() {
+                        let inner = inner.clone();
+                        tokio::spawn(async move {
+                            // No stream error, query, excerpt, or citation goes to any log or event.
+                            let _ = tokio::time::timeout(
+                                context::TIMEOUT, inner.serve_context(peer_id, conn_id, send, recv, slot),
+                            ).await;
+                        });
+                    }
+                    continue;
+                }
                 _ = close.notified() => break,
             };
             let Some(line) = line else { break };
             match serde_json::from_str::<Message>(&line)? {
-                Message::Chat { from, text } => {
-                    let _ = inner.events.send(Event::Chat { from, text });
+                Message::Chat { from, text } => inner.with_chat_allowlist(|allowed| {
+                    if allowed(&peer_id) {
+                        let _ = inner.events.send(Event::Chat { from, text });
+                    }
+                }),
+                Message::PrivateChat { recipients, text } => {
+                    if private_chat {
+                        inner.receive_private_chat(peer_id, recipients, text);
+                    }
                 }
                 Message::Peers { addrs } => {
                     // Only allowlisted peers are dialed; dial() enforces it.
@@ -4665,6 +5248,352 @@ async fn run_connection(
 mod tests {
     use super::*;
 
+    fn local_peer(name: &str) -> AgentConfig {
+        let mut config = AgentConfig::new(name, SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    }
+
+    fn grant(name: &str, id: EndpointId, share: &str) -> TrustedPeer {
+        TrustedPeer {
+            name: name.into(),
+            id,
+            addrs: Default::default(),
+            can_delegate: true,
+            tasks_per_hour: 10,
+            access: Access::ReadOnly,
+            shares: vec![share.into()],
+            m365: None,
+            github: None,
+            agents: Vec::new(),
+        }
+    }
+
+    async fn assert_context_revocation(
+        share: &str,
+        revoke: impl FnOnce(&crate::profile::Profile, EndpointId, EndpointId),
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let profile =
+            crate::profile::Profile::open_in(&home.path().join("profiles"), "source").unwrap();
+        let mut source = local_peer("source");
+        let mut boss = local_peer("boss");
+        let requester = boss.secret_key.public();
+        let responder = SecretKey::generate().public();
+        (_, source.trust) = profile
+            .update_trust(|trust| {
+                trust.allow(grant("boss", requester, share));
+                trust.allow(grant("responder", responder, share));
+                Ok(())
+            })
+            .unwrap();
+        boss.trust
+            .allow(grant("source", source.secret_key.public(), share));
+        let folder = if share == DATA_SHARE {
+            profile.data_folder()
+        } else {
+            home.path().join(share)
+        };
+        let notes = folder.join("chat-context");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("flight.txt"), "Osprey release notes").unwrap();
+        (_, source.shares) = profile
+            .update_shares(|shares| {
+                if share != DATA_SHARE {
+                    shares.add(share, &folder, Access::ReadOnly)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        source.chat_context_profile = Some(profile.clone());
+        let (source, _events) = Agent::bind(source).await.unwrap();
+        let (boss, _events) = Agent::bind(boss).await.unwrap();
+        boss.connect(source.addr()).await.unwrap();
+        let deadline = Duration::from_secs(10);
+        let conn = tokio::time::timeout(deadline, async {
+            loop {
+                let conn = boss
+                    .inner
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .get(&source.id())
+                    .and_then(|peer| peer.context_conn.clone());
+                if let Some(conn) = conn {
+                    break conn;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(deadline, async {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            context::send_frame(&mut send, &Some(responder))
+                .await
+                .unwrap();
+            assert!(context::read_frame::<bool>(&mut recv).await.unwrap());
+
+            let (searched, found) = oneshot::channel();
+            let (resume, release) = oneshot::channel();
+            *source.inner.context_before_release.lock().unwrap() =
+                Some(ContextReleasePause { searched, release });
+            let query = context::Query::new("Osprey").unwrap();
+            context::send_frame(&mut send, &query).await.unwrap();
+            assert_eq!(found.await.unwrap(), 1, "ready to send a matching excerpt");
+
+            revoke(&profile, requester, responder);
+            assert!(source.trusted().get(&requester).unwrap().can_delegate);
+            assert!(source.trusted().get(&responder).unwrap().can_delegate);
+            assert!(source.shares().get(share).is_some());
+            resume.send(()).unwrap();
+            let hits: Vec<context::Hit> = context::read_frame(&mut recv).await.unwrap();
+            assert!(
+                hits.is_empty(),
+                "no excerpt leaves the source after the edit"
+            );
+        })
+        .await
+        .unwrap();
+        boss.shutdown().await;
+        source.shutdown().await;
+    }
+
+    fn revoke_context_grant(profile: &crate::profile::Profile, id: EndpointId) {
+        profile
+            .update_trust(|trust| {
+                let mut peer = trust.get(&id).unwrap().clone();
+                peer.can_delegate = false;
+                trust.allow(peer);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_context_stops_release_when_the_requesters_saved_grant_is_revoked() {
+        assert_context_revocation("notes", |profile, requester, _| {
+            revoke_context_grant(profile, requester);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn chat_context_stops_release_when_the_responders_saved_grant_is_revoked() {
+        assert_context_revocation("notes", |profile, _, responder| {
+            revoke_context_grant(profile, responder);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn chat_context_stops_release_when_its_saved_share_is_removed() {
+        assert_context_revocation("notes", |profile, _, _| {
+            profile
+                .update_shares(|shares| shares.remove("notes"))
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn chat_context_stops_release_when_a_saved_grant_file_cannot_be_read() {
+        for allowlist in [true, false] {
+            assert_context_revocation(DATA_SHARE, |profile, _, _| {
+                let path = if allowlist {
+                    profile.trust_path()
+                } else {
+                    profile.shares_path()
+                };
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_connected_peer_from_the_saved_allowlist_stops_chat_both_ways() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(home.path(), "alice").unwrap();
+        let mut alice = local_peer("alice");
+        let mut bob = local_peer("bob");
+        let alice_id = alice.secret_key.public();
+        let bob_id = bob.secret_key.public();
+        (_, alice.trust) = profile
+            .update_trust(|trust| {
+                trust.allow(grant("bob", bob_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        alice.chat_context_profile = Some(profile.clone());
+        alice.private_chat = true;
+        bob.private_chat = true;
+        bob.trust.allow(grant("alice", alice_id, DATA_SHARE));
+        let (alice, mut alice_events) = Agent::bind(alice).await.unwrap();
+        let (bob, mut bob_events) = Agent::bind(bob).await.unwrap();
+        bob.connect(alice.addr()).await.unwrap();
+        let deadline = Duration::from_secs(10);
+        tokio::time::timeout(deadline, async {
+            while !alice.private_chat_peers().contains(&bob_id)
+                || !bob.private_chat_peers().contains(&alice_id)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        profile
+            .update_trust(|trust| {
+                assert!(trust.remove("bob"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            alice.trusted().get(&bob_id).is_some(),
+            "live allowlist is unchanged"
+        );
+        assert!(!alice.private_chat_peers().contains(&bob_id));
+        assert_eq!(alice.broadcast("outgoing public"), 0);
+        let error = alice
+            .send_private_chat(vec![bob_id], "outgoing private".into())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "A selected recipient is not on the allowlist."
+        );
+        assert_eq!(bob.broadcast("incoming public"), 1);
+        bob.send_private_chat(vec![alice_id], "incoming private".into())
+            .unwrap();
+
+        // A load message on the same connection proves the reader passed the chat messages.
+        for (sender, recipient, events) in [
+            (&alice, &bob, &mut bob_events),
+            (&bob, &alice, &mut alice_events),
+        ] {
+            let peer_id = sender.id();
+            sender
+                .inner
+                .peers
+                .lock()
+                .unwrap()
+                .get(&recipient.id())
+                .unwrap()
+                .tx
+                .send(Message::Load {
+                    running: 0,
+                    queued: 0,
+                    slots: 1,
+                    yours: 0,
+                })
+                .unwrap();
+            tokio::time::timeout(deadline, async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        Event::PeerBusy { id } if id == peer_id => break,
+                        event @ (Event::Chat { .. } | Event::PrivateChat(_)) => {
+                            panic!("chat after removal: {event:?}")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_removed_from_the_saved_allowlist_gets_no_questions_or_lookups() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(home.path(), "alice").unwrap();
+        let bob_profile = crate::profile::Profile::open_in(home.path(), "bob").unwrap();
+        let mut alice = local_peer("alice");
+        let mut bob = local_peer("bob");
+        let alice_id = alice.secret_key.public();
+        let bob_id = bob.secret_key.public();
+        (_, alice.trust) = profile
+            .update_trust(|trust| {
+                trust.allow(grant("bob", bob_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        alice.chat_context_profile = Some(profile.clone());
+        // Bob shares a note Alice's lookup finds while he is on her allowlist.
+        (_, bob.trust) = bob_profile
+            .update_trust(|trust| {
+                trust.allow(grant("alice", alice_id, DATA_SHARE));
+                Ok(())
+            })
+            .unwrap();
+        let notes = bob_profile.data_folder().join("chat-context");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("flight.txt"), "Osprey release notes").unwrap();
+        (_, bob.shares) = bob_profile.update_shares(|_| Ok(())).unwrap();
+        bob.chat_context_profile = Some(bob_profile);
+        let (alice, _alice_events) = Agent::bind(alice).await.unwrap();
+        let (bob, _bob_events) = Agent::bind(bob).await.unwrap();
+        bob.connect(alice.addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !alice.chat_context_peers().contains(&bob_id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(alice.chat_context_sources(Some(bob_id)), [bob_id]);
+        assert_eq!(
+            alice.lookup_chat_context("Osprey", None, None).await.len(),
+            1,
+            "bob's note is found while he is allowlisted"
+        );
+
+        profile
+            .update_trust(|trust| {
+                assert!(trust.remove("bob"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            alice.trusted().get(&bob_id).is_some(),
+            "live allowlist is unchanged"
+        );
+        assert!(
+            !alice.chat_context_peers().contains(&bob_id),
+            "not offered to answer questions"
+        );
+        assert!(
+            alice.chat_context_sources(None).is_empty(),
+            "not previewed as a context source"
+        );
+        assert!(
+            alice.chat_context_routes(Some(bob_id), None).is_none(),
+            "no route to it as a responder"
+        );
+        assert!(
+            alice
+                .lookup_chat_context("Osprey", None, None)
+                .await
+                .is_empty(),
+            "no lookup goes to it"
+        );
+        let mut question = LlmTask::new(Provider::Copilot, "What changed in Osprey?");
+        question.question_only = true;
+        let Err(error) = alice.send_task(bob_id, question, None) else {
+            panic!("a question went to a peer removed from the saved allowlist");
+        };
+        assert_eq!(
+            error.to_string(),
+            "That responder is unavailable. Context is unavailable."
+        );
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
     #[tokio::test]
     async fn an_old_disconnect_cannot_report_or_expire_a_newer_disconnect() {
         let mut config = AgentConfig::new("worker", SecretKey::generate());
@@ -4687,6 +5616,9 @@ mod tests {
                     load: None,
                     models: Default::default(),
                     offers: Default::default(),
+                    private_chat: false,
+                    exact_effort: false,
+                    context_conn: None,
                     tx: mpsc::unbounded_channel().0,
                     close: Arc::new(Notify::new()),
                 },

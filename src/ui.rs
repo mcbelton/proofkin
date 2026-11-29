@@ -2,7 +2,7 @@
 //! 127.0.0.1 only, guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -33,8 +33,9 @@ use crate::plan::{Plan, SquadStore, StepState};
 use crate::profile::{Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
-use crate::trust::{M365Grant, Ticket, TrustedPeer};
+use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
 
+mod chat;
 mod connect;
 mod factory;
 mod models;
@@ -49,6 +50,7 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
+const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MODELS_JS: &str = include_str!("../ui/models.js");
 const BRANCHES_JS: &str = include_str!("../ui/branches.js");
@@ -364,12 +366,15 @@ fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
 
 struct Shared {
     agent: Agent,
+    trust_edits: Mutex<()>,
+    listed_chat_peers: Mutex<HashSet<iroh::EndpointId>>,
     info: UiInfo,
     executor: Option<Arc<dyn Executor>>,
     token: String,
     port: AtomicU16,
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
+    private_chat: Mutex<chat::History>,
     tasks: Mutex<Vec<TaskView>>,
     /// Abort handles of running tasks (a plan's steps share one), for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, AbortHandle>>,
@@ -453,8 +458,10 @@ impl Shared {
         self.push_feed(json!({ "kind": "system", "level": level, "text": text.into() }));
     }
 
-    fn peers_json(&self) -> Value {
+    fn peers_json(&self, private_chat: &HashSet<iroh::EndpointId>) -> Value {
         let peers = self.agent.peers();
+        let exact_effort = self.agent.exact_effort_peers();
+        let chat_context = self.agent.chat_context_peers();
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -462,6 +469,9 @@ impl Shared {
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
                     "name": p.name,
+                    "private_chat": private_chat.contains(&p.id),
+                    "exact_effort": exact_effort.contains(&p.id),
+                    "chat_context": chat_context.contains(&p.id),
                     "capabilities": p.capabilities,
                     "owner": p.owner,
                     "role": p.role,
@@ -517,9 +527,19 @@ impl Shared {
     }
 
     fn broadcast_peers(&self) {
-        let mut msg = self.peers_json();
+        self.publish_peers(false);
+    }
+
+    fn publish_peers(&self, chat_changes_only: bool) {
+        let mut listed = self.listed_chat_peers.lock().unwrap();
+        let private_chat = self.agent.private_chat_peers();
+        if chat_changes_only && *listed == private_chat {
+            return;
+        }
+        let mut msg = self.peers_json(&private_chat);
         msg["type"] = json!("peers");
         self.send(msg);
+        *listed = private_chat;
     }
 
     /// This agent changed (e.g. its models): pages show it again.
@@ -544,6 +564,7 @@ impl Shared {
         json!({
             "name": self.agent.name(),
             "id": self.agent.id().to_string(),
+            "boss": self.agent.owner_id().map(|id| id.to_string()),
             "short": self.agent.id().fmt_short().to_string(),
             "profile": self.info.profile.name,
             "network": match self.info.network { Network::Internet => "internet", Network::Local => "local" },
@@ -552,6 +573,7 @@ impl Shared {
             "access": self.info.access,
             "workspace": self.info.workspace.display().to_string(),
             "providers": self.info.providers,
+            "exact_effort": true,
             "accounts": accounts,
             // Its providers' default models and efforts and the models tasks may ask for,
             // as now set (a digital worker's include its owner's), and the models its
@@ -708,16 +730,28 @@ impl Shared {
         self.send(json!({ "type": "runs" }));
     }
 
-    fn save_trust(&self) -> Result<(), ApiError> {
-        self.agent
-            .trusted()
-            .save(&self.info.profile.trust_path())
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-            })
+    /// Saves only this edit, then applies it live in the same order as other UI edits.
+    fn edit_trust<T>(
+        &self,
+        change: impl FnOnce(&mut TrustStore) -> Result<T>,
+        apply: impl FnOnce(&Agent, &T),
+    ) -> Result<T> {
+        let _edit = self.trust_edits.lock().unwrap();
+        let (changed, _) = self.info.profile.update_trust(change)?;
+        apply(&self.agent, &changed);
+        Ok(changed)
+    }
+
+    fn allow_saved_peer(&self, peer: TrustedPeer) -> Result<(), ApiError> {
+        self.edit_trust(
+            |trust| {
+                trust.allow(peer.clone());
+                Ok(peer)
+            },
+            |agent, peer| agent.allow(peer.clone()),
+        )
+        .map(|_| ())
+        .map_err(trust_edit_error)
     }
 }
 
@@ -813,6 +847,9 @@ pub async fn start_with_work(
     bind: SocketAddr,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
 ) -> Result<UiServer> {
+    if !bind.ip().is_loopback() {
+        bail!("The web UI must listen on a loopback address.");
+    }
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
@@ -827,12 +864,15 @@ pub async fn start_with_work(
         + 1;
     let shared = Arc::new(Shared {
         agent,
+        trust_edits: Mutex::new(()),
+        listed_chat_peers: Mutex::default(),
         info,
         executor,
         token: token.clone(),
         port: AtomicU16::new(0),
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
+        private_chat: Mutex::default(),
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -879,7 +919,19 @@ pub async fn start_with_work(
         // When each key was last reported refused: one that keeps dialing (a teammate who
         // allowlisted this agent first) is reported again only after a while.
         let mut refused: HashMap<iroh::EndpointId, std::time::Instant> = HashMap::new();
-        while let Some(event) = events.recv().await {
+        // A CLI edit doesn't change connections or emit an agent event. Refresh the
+        // recipient list on already-open pages without reloading the live allowlist.
+        let mut chat_grants = tokio::time::interval(Duration::from_secs(1));
+        chat_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = chat_grants.tick() => {
+                    pump.publish_peers(true);
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
             match event {
                 Event::PeerConnected { name, .. } => {
                     pump.system("join", format!("{name} connected"));
@@ -912,6 +964,9 @@ pub async fn start_with_work(
                 Event::Chat { from, text } => pump.push_feed(
                     json!({ "kind": "chat", "from": from, "text": text, "self": false }),
                 ),
+                Event::PrivateChat(message) => {
+                    pump.private_chat.lock().unwrap().push(message);
+                }
                 Event::PeerBusy { .. } | Event::PeerModels { .. } => pump.broadcast_peers(),
                 Event::ModelsChanged => pump.broadcast_me(),
                 Event::Catalog { name, entries, .. } => {
@@ -1027,7 +1082,11 @@ pub async fn start_with_work(
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
-        .route("/api/chat", post(chat))
+        .route("/api/chat", post(chat::public))
+        .route("/api/chat/ask", post(chat::ask))
+        .route("/api/chat/context-preview", post(chat::context_preview))
+        .route("/api/private-chat", get(chat::history).post(chat::private))
+        .route("/api/private-chat/events", get(chat::events))
         .route("/api/tasks", post(create_task).delete(clear_tasks))
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/audit", get(audit))
@@ -1245,6 +1304,10 @@ pub async fn start_with_work(
         .route(
             "/plan-text.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
+        )
+        .route(
+            "/chat-audience.js",
+            get(|| async { asset("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
         )
         .route(
             "/markdown.js",
@@ -1519,7 +1582,7 @@ async fn require_token(
 }
 
 async fn state(State(s): State<AppState>) -> Json<Value> {
-    let mut v = s.peers_json();
+    let mut v = s.peers_json(&s.agent.private_chat_peers());
     v["me"] = s.me_json();
     v["feed"] = json!(s.feed.lock().unwrap().iter().cloned().collect::<Vec<_>>());
     v["tasks"] = json!(s.tasks.lock().unwrap().clone());
@@ -1538,24 +1601,6 @@ async fn events_stream(
         .filter_map(|msg| msg.ok())
         .map(|msg| Ok(SseEvent::default().data(msg)));
     Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-#[derive(Deserialize)]
-struct ChatBody {
-    text: String,
-}
-
-async fn chat(
-    State(s): State<AppState>,
-    Json(body): Json<ChatBody>,
-) -> Result<Json<Value>, ApiError> {
-    let text = body.text.trim();
-    if text.is_empty() {
-        return Err(bad_request("message is empty"));
-    }
-    let sent = s.agent.broadcast(text);
-    s.push_feed(json!({ "kind": "chat", "from": s.agent.name(), "text": text, "self": true }));
-    Ok(Json(json!({ "sent": sent })))
 }
 
 #[derive(Deserialize)]
@@ -1598,6 +1643,15 @@ fn start_task(
     body: TaskBody,
     via: Option<&'static str>,
 ) -> Result<TaskView, ApiError> {
+    start_task_with(s, body, via, false)
+}
+
+fn start_task_with(
+    s: &AppState,
+    body: TaskBody,
+    via: Option<&'static str>,
+    chat: bool,
+) -> Result<TaskView, ApiError> {
     let prompt = body.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err(bad_request("prompt is empty"));
@@ -1622,6 +1676,8 @@ fn start_task(
         crate::models::check_effort(effort).map_err(|e| bad_request(format!("{e:#}")))?;
         task.effort = Some(effort.to_ascii_lowercase());
     }
+    task.exact_effort = chat && task.effort.is_some();
+    task.question_only = chat;
     if body.target != "local" {
         task.mcp = body.mcp;
     }
@@ -1656,7 +1712,19 @@ fn start_task(
     }
     let route = match body.target.as_str() {
         "local" => match &s.executor {
-            Some(e) if e.providers().contains(&body.provider) => Route::Local(e.clone()),
+            Some(e) if e.providers().contains(&body.provider) => {
+                if chat {
+                    crate::models::check_chat_selection(
+                        &s.agent.models(),
+                        &s.agent.listed(),
+                        task.provider,
+                        task.model.as_deref(),
+                        task.effort.as_deref(),
+                    )
+                    .map_err(|error| bad_request(error.to_string()))?;
+                }
+                Route::Local(e.clone())
+            }
             _ => {
                 return Err(bad_request(format!(
                     "{} is not enabled on this agent",
@@ -1664,7 +1732,7 @@ fn start_task(
                 )));
             }
         },
-        "auto" => {
+        "auto" if !chat => {
             // A peer that allows the model and reasoning effort it asks for, if one does
             // (their hello says); else the first, which says why it refuses.
             let admits = |p: &PeerInfo| {
@@ -1682,7 +1750,7 @@ fn start_task(
                 })?;
             Route::Peer(peer.id, peer.name)
         }
-        squad if squad.starts_with('#') => {
+        squad if !chat && squad.starts_with('#') => {
             let squad = &squad[1..];
             let squads = SquadStore::load(&s.info.profile.squads_path()).map_err(internal)?;
             let peer = crate::plan::squad_member(
@@ -1701,7 +1769,39 @@ fn start_task(
                 .peers()
                 .into_iter()
                 .find(|p| p.id.to_string() == id)
-                .ok_or_else(|| bad_request("that peer is not connected"))?;
+                .ok_or_else(|| {
+                    bad_request(if chat {
+                        "That responder is unavailable. Context is unavailable."
+                    } else {
+                        "that peer is not connected"
+                    })
+                })?;
+            if chat {
+                if !s.agent.chat_context_peers().contains(&peer.id) {
+                    return Err(bad_request(
+                        "This responder can't answer chat questions safely. Context is unavailable.",
+                    ));
+                }
+                if !peer.capabilities.contains(&task.provider) {
+                    return Err(bad_request(format!(
+                        "{} does not serve {}",
+                        peer.name, task.provider
+                    )));
+                }
+                if task.exact_effort && !s.agent.exact_effort_peers().contains(&peer.id) {
+                    return Err(bad_request(
+                        "This responder can't take an exact reasoning effort. Use its default or update it.",
+                    ));
+                }
+                crate::models::check_chat_selection(
+                    &peer.models,
+                    &peer.offers,
+                    task.provider,
+                    task.model.as_deref(),
+                    task.effort.as_deref(),
+                )
+                .map_err(|error| bad_request(error.to_string()))?;
+            }
             Route::Peer(peer.id, peer.name)
         }
     };
@@ -1753,8 +1853,27 @@ fn start_task(
         let started = crate::runs::unix_now();
         let settled = match route {
             Route::Local(executor) => {
-                let ctx = TaskContext::new(shared.info.access, shared.info.workspace.clone());
-                match executor.execute(&task, &ctx).await {
+                let run = async {
+                    let folder = task
+                        .question_only
+                        .then(crate::factory::draft::EmptyFolder::new)
+                        .transpose()?;
+                    let ctx = match &folder {
+                        Some(folder) => TaskContext::new(Access::ReadOnly, folder.path()),
+                        None => TaskContext::new(shared.info.access, shared.info.workspace.clone()),
+                    };
+                    if task.question_only {
+                        crate::models::check_chat_selection(
+                            &shared.agent.models(),
+                            &shared.agent.listed(),
+                            task.provider,
+                            task.model.as_deref(),
+                            task.effort.as_deref(),
+                        )?;
+                    }
+                    executor.execute(&task, &ctx).await
+                };
+                match run.await {
                     Ok(ran) => Settled {
                         model: ran.shown_model(),
                         usage: ran.usage.clone(),
@@ -4002,16 +4121,32 @@ async fn link_repo(
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
     s.agent.set_shares(shares);
-    for peer in &body.grant {
-        let Some(mut entry) = s.agent.trusted().get_by_name(peer).cloned() else {
-            continue;
-        };
-        if !entry.shares.contains(&repo.name) {
-            entry.shares.push(repo.name.clone());
-        }
-        s.agent.allow(entry);
+    if !body.grant.is_empty() {
+        s.edit_trust(
+            |trust| {
+                let mut granted = Vec::new();
+                for peer in &mut trust.peers {
+                    if body.grant.contains(&peer.name) && !peer.shares.contains(&repo.name) {
+                        peer.shares.push(repo.name.clone());
+                        granted.push(peer.id);
+                    }
+                }
+                Ok(granted)
+            },
+            |agent, granted| {
+                let live = agent.trusted();
+                for id in granted {
+                    if let Some(mut peer) = live.get(id).cloned()
+                        && !peer.shares.contains(&repo.name)
+                    {
+                        peer.shares.push(repo.name.clone());
+                        agent.allow(peer);
+                    }
+                }
+            },
+        )
+        .map_err(trust_edit_error)?;
     }
-    s.save_trust()?;
     s.system(
         "info",
         format!(
@@ -4834,12 +4969,7 @@ fn m365_grant(given: Option<M365Body>) -> Result<Option<M365Grant>, ApiError> {
         .map_err(bad_request)
 }
 
-/// The GitHub account a peer's entry gets from `given` (see [`AllowBody::github`]), else
-/// the one it has (`kept`).
-fn github_account(given: Option<String>, kept: Option<String>) -> Result<Option<String>, ApiError> {
-    let Some(given) = given else {
-        return Ok(kept);
-    };
+fn github_account(given: &str) -> Result<Option<String>, ApiError> {
     let login = given.trim().trim_start_matches('@');
     if login.is_empty() {
         Ok(None)
@@ -4847,6 +4977,28 @@ fn github_account(given: Option<String>, kept: Option<String>) -> Result<Option<
         Ok(Some(login.to_owned()))
     } else {
         Err(bad_request(format!("{login:?} isn't a GitHub login")))
+    }
+}
+
+#[derive(Debug)]
+struct PeerNotAllowed;
+
+impl std::fmt::Display for PeerNotAllowed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("not on the allowlist")
+    }
+}
+
+impl std::error::Error for PeerNotAllowed {}
+
+fn trust_edit_error(error: anyhow::Error) -> ApiError {
+    if error.is::<PeerNotAllowed>() {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": error.to_string() })),
+        )
+    } else {
+        internal(format!("{error:#}"))
     }
 }
 
@@ -4867,35 +5019,36 @@ async fn allow_peer(
         return Err(bad_request("that is this agent's own ticket"));
     }
     let shares = granted_shares(&s, body.delegate, body.shares)?;
-    let m365 = match body.m365 {
-        Some(given) => m365_grant(given)?,
-        None => s.agent.trusted().m365_of(&ticket.addr.id, &name),
-    };
-    let github = github_account(
-        body.github,
-        s.agent.trusted().github_of(&ticket.addr.id, &name),
-    )?;
-    let peer = TrustedPeer {
-        name: name.clone(),
-        id: ticket.addr.id,
-        addrs: ticket.addr.addrs,
-        can_delegate: body.delegate,
-        tasks_per_hour: body
-            .tasks_per_hour
-            .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),
-        access: if body.delegate {
-            body.access
-        } else {
-            Access::ReadOnly
-        },
-        shares,
-        m365,
-        github,
-        agents: s.agent.trusted().agents_of(&ticket.addr.id, &name),
-    };
+    let m365 = body.m365.map(m365_grant).transpose()?;
+    let github = body.github.as_deref().map(github_account).transpose()?;
+    let peer = s
+        .edit_trust(
+            |trust| {
+                let peer = TrustedPeer {
+                    name: name.clone(),
+                    id: ticket.addr.id,
+                    addrs: ticket.addr.addrs,
+                    can_delegate: body.delegate,
+                    tasks_per_hour: body
+                        .tasks_per_hour
+                        .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),
+                    access: if body.delegate {
+                        body.access
+                    } else {
+                        Access::ReadOnly
+                    },
+                    shares,
+                    m365: m365.unwrap_or_else(|| trust.m365_of(&ticket.addr.id, &name)),
+                    github: github.unwrap_or_else(|| trust.github_of(&ticket.addr.id, &name)),
+                    agents: trust.agents_of(&ticket.addr.id, &name),
+                };
+                trust.allow(peer.clone());
+                Ok(peer)
+            },
+            |agent, peer| agent.allow(peer.clone()),
+        )
+        .map_err(trust_edit_error)?;
     let words = grant_words(&peer);
-    s.agent.allow(peer);
-    s.save_trust()?;
     s.system(
         "info",
         if words.is_empty() {
@@ -4975,40 +5128,43 @@ async fn change_peer(
     Path(id): Path<String>,
     Json(body): Json<PeerGrantBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some(mut peer) = s
-        .agent
-        .trusted()
-        .peers
-        .into_iter()
-        .find(|p| p.id.to_string() == id)
-    else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not on the allowlist" })),
-        ));
-    };
     let shares = granted_shares(&s, body.delegate, body.shares)?;
-    if let Some(given) = body.m365 {
-        peer.m365 = m365_grant(given)?;
-    }
-    peer.github = github_account(body.github, peer.github.take())?;
-    peer.can_delegate = body.delegate;
-    peer.tasks_per_hour = body
-        .tasks_per_hour
-        .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR);
-    peer.access = if body.delegate {
-        body.access
-    } else {
-        Access::ReadOnly
-    };
-    peer.shares = shares;
+    let m365 = body.m365.map(m365_grant).transpose()?;
+    let github = body.github.as_deref().map(github_account).transpose()?;
+    let peer = s
+        .edit_trust(
+            |trust| {
+                let peer = trust
+                    .peers
+                    .iter_mut()
+                    .find(|peer| peer.id.to_string() == id)
+                    .ok_or(PeerNotAllowed)?;
+                if let Some(given) = m365 {
+                    peer.m365 = given;
+                }
+                if let Some(given) = github {
+                    peer.github = given;
+                }
+                peer.can_delegate = body.delegate;
+                peer.tasks_per_hour = body
+                    .tasks_per_hour
+                    .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR);
+                peer.access = if body.delegate {
+                    body.access
+                } else {
+                    Access::ReadOnly
+                };
+                peer.shares = shares;
+                Ok(peer.clone())
+            },
+            |agent, peer| agent.allow(peer.clone()),
+        )
+        .map_err(trust_edit_error)?;
     let name = peer.name.clone();
     let mut words = grant_words(&peer);
     if !peer.can_delegate {
         words.insert(0, "chat only (it may not delegate tasks)".to_owned());
     }
-    s.agent.allow(peer);
-    s.save_trust()?;
     s.system(
         "info",
         format!("Changed what {name} may do: {}", words.join("; ")),
@@ -5021,24 +5177,28 @@ async fn remove_peer(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let matching = |trust: &TrustStore| {
+        trust
+            .peers
+            .iter()
+            .find(|peer| peer.id.to_string() == id || peer.name == id)
+            .map(|peer| peer.name.clone())
+    };
     let name = s
-        .agent
-        .trusted()
-        .peers
-        .iter()
-        .find(|p| p.id.to_string() == id)
-        .map(|p| p.name.clone());
-    if !s.agent.remove_trusted(&id) {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not on the allowlist" })),
-        ));
-    }
-    s.save_trust()?;
-    s.system(
-        "info",
-        format!("Removed {} from the allowlist", name.unwrap_or(id)),
-    );
+        .edit_trust(
+            |trust| {
+                let name = matching(trust)
+                    .or_else(|| matching(&s.agent.trusted()))
+                    .ok_or(PeerNotAllowed)?;
+                trust.remove(&id);
+                Ok(name)
+            },
+            |agent, _| {
+                agent.remove_trusted(&id);
+            },
+        )
+        .map_err(trust_edit_error)?;
+    s.system("info", format!("Removed {name} from the allowlist"));
     s.broadcast_peers();
     Ok(Json(json!({ "removed": true })))
 }

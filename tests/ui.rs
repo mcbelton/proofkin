@@ -13,8 +13,8 @@ use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
     TaskContext, TrustedPeer,
 };
-use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
@@ -97,6 +97,1247 @@ async fn request(
         status,
         headers: head.to_ascii_lowercase(),
         body: body.to_owned(),
+    }
+}
+
+struct ChatPage {
+    agent: Agent,
+    port: u16,
+    host: String,
+    token: String,
+}
+
+impl ChatPage {
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Response {
+        request(
+            self.port,
+            method,
+            path,
+            &self.host,
+            Some(&self.token),
+            body.map(|val| val.to_string()).as_deref(),
+        )
+        .await
+    }
+
+    fn id(&self) -> String {
+        self.agent.id().to_string()
+    }
+
+    async fn private(&self, text: &str, recipients: Vec<String>) -> Response {
+        self.call(
+            "POST",
+            "/api/private-chat",
+            Some(json!({ "text": text, "recipients": recipients })),
+        )
+        .await
+    }
+
+    async fn history(&self) -> Value {
+        let response = self.call("GET", "/api/private-chat", None).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(response.headers.contains("cache-control: no-store"));
+        response.json()
+    }
+
+    async fn events(&self, path: &str) -> Lines<BufReader<TcpStream>> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut socket = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+            let crlf = String::from_iter([char::from(13), char::from(10)]);
+            let get = format!(
+                "GET {path}?token={} HTTP/1.1{crlf}Host: {}{crlf}{crlf}",
+                self.token, self.host
+            );
+            socket.write_all(get.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(socket).lines();
+            let status = lines.next_line().await.unwrap().unwrap();
+            assert!(status.starts_with("HTTP/1.1 200 "), "{path}: {status}");
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            lines
+        })
+        .await
+        .expect("event stream opened")
+    }
+}
+
+async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            // SSE data is a JSON line; HTTP chunk lengths and keepalives are not.
+            if let Some(data) = line.strip_prefix("data: ") {
+                let event: Value = serde_json::from_str(data).unwrap();
+                if !public {
+                    return event;
+                }
+                if event["type"] == "feed" && event["item"]["kind"] == "chat" {
+                    return event["item"].clone();
+                }
+                assert!(
+                    event["text"].is_null(),
+                    "private item on the activity stream"
+                );
+            }
+        }
+    })
+    .await
+    .expect("chat event arrived")
+}
+
+async fn chat_pages<const COUNT: usize>(
+    home: &std::path::Path,
+    names: [&str; COUNT],
+    legacy: Option<&str>,
+) -> [ChatPage; COUNT] {
+    let identities = names.map(|name| (name, SecretKey::generate()));
+    let mut pages = Vec::new();
+    for (name, key) in &identities {
+        let mut config = AgentConfig::new(*name, key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.private_chat = legacy != Some(*name);
+        if *name == "alice" {
+            config.owner = Some("boss".into());
+            config.owner_id = Some(identities[0].1.public());
+        }
+        for (alias, peer) in &identities {
+            if alias != name {
+                config.trust.allow(TrustedPeer {
+                    name: (*alias).into(),
+                    id: peer.public(),
+                    addrs: Default::default(),
+                    can_delegate: false,
+                    tasks_per_hour: 0,
+                    access: Access::ReadOnly,
+                    shares: Vec::new(),
+                    m365: None,
+                    github: None,
+                    agents: Vec::new(),
+                });
+            }
+        }
+        let profile = Profile::open_in(home, name).unwrap();
+        config.trust.save(&profile.trust_path()).unwrap();
+        config.chat_context_profile = Some(profile.clone());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = ui::start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: home.to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (address, token) = server.url.split_once("/#t=").unwrap();
+        let port = address.rsplit_once(':').unwrap().1;
+        pages.push(ChatPage {
+            agent,
+            port: port.parse().unwrap(),
+            host: format!("127.0.0.1:{port}"),
+            token: token.into(),
+        });
+    }
+    let Ok(pages) = pages.try_into() else {
+        panic!("expected {COUNT} chat pages");
+    };
+    pages
+}
+
+async fn connect_chat(left: &ChatPage, right: &ChatPage) {
+    left.agent.connect(right.agent.addr()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (from, to) in [(left, right), (right, left)] {
+            while !from
+                .agent
+                .peers()
+                .iter()
+                .any(|peer| peer.id == to.agent.id())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await
+    .expect("chat peers connected");
+}
+
+fn chat_reply(item: &Value, by: &ChatPage) -> Vec<String> {
+    let me = by.id();
+    item["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|peer| peer.as_str().unwrap())
+        .filter(|&peer| peer != me)
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn wait_for_chat_listing(events: &mut Lines<BufReader<TcpStream>>, id: &str, offered: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            if let Some(data) = line.strip_prefix("data: ") {
+                let update: Value = serde_json::from_str(data).unwrap();
+                if update["type"] == "peers"
+                    && update["peers"][0]["id"] == id
+                    && update["peers"][0]["private_chat"] == offered
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("an open page learns whether Alice is an eligible recipient");
+}
+
+#[tokio::test]
+async fn cli_peer_removal_updates_private_recipients_and_survives_a_web_allowlist_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice] = chat_pages(home.path(), ["boss", "alice"], None).await;
+    let mut live = boss.events("/api/events").await;
+    connect_chat(&boss, &alice).await;
+    wait_for_chat_listing(&mut live, &alice.id(), true).await;
+
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            assert!(trust.remove("alice"));
+            Ok(())
+        })
+        .unwrap();
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["peers"][0]["id"], alice.id());
+    assert_eq!(state["peers"][0]["private_chat"], false);
+    wait_for_chat_listing(&mut live, &alice.id(), false).await;
+
+    let new_peer = SecretKey::generate().public();
+    let body = serde_json::json!({"ticket": new_peer.to_string(), "name": "another"});
+    let added = boss.call("POST", "/api/trust", Some(body)).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let saved = profile.trust().unwrap();
+    assert!(saved.get(&new_peer).is_some());
+    assert!(
+        saved.get(&alice.agent.id()).is_none(),
+        "do not restore the removed peer"
+    );
+    assert!(
+        boss.agent.trusted().get(&alice.agent.id()).is_some(),
+        "do not reload the live list"
+    );
+    boss.agent.shutdown().await;
+    alice.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_chat_with_boss_and_peers_keeps_history_and_live_events_private() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice, bob, observer] =
+        chat_pages(home.path(), ["boss", "alice", "bob", "observer"], None).await;
+    for (left, right) in [
+        (&boss, &alice),
+        (&boss, &bob),
+        (&boss, &observer),
+        (&alice, &bob),
+        (&alice, &observer),
+        (&bob, &observer),
+    ] {
+        connect_chat(left, right).await;
+    }
+    let mut boss_private = boss.events("/api/private-chat/events").await;
+    let mut alice_private = alice.events("/api/private-chat/events").await;
+    let mut bob_private = bob.events("/api/private-chat/events").await;
+    let mut observer_private = observer.events("/api/private-chat/events").await;
+    let mut boss_activity = boss.events("/api/events").await;
+    let mut alice_activity = alice.events("/api/events").await;
+    let mut observer_activity = observer.events("/api/events").await;
+    assert_eq!(
+        alice.call("GET", "/api/state", None).await.json()["me"]["boss"],
+        boss.id()
+    );
+
+    assert_eq!(alice.private("to boss", vec![boss.id()]).await.status, 200);
+    let to_boss = next_chat_event(&mut boss_private, false).await;
+    assert_eq!(to_boss["from"], alice.id());
+    assert_eq!(to_boss["text"], "to boss");
+    let reply = chat_reply(&to_boss, &boss);
+    assert_eq!(reply, vec![alice.id()]);
+    assert_eq!(boss.private("from boss", reply).await.status, 200);
+    assert_eq!(
+        next_chat_event(&mut alice_private, false).await["text"],
+        "to boss"
+    );
+    let from_boss = next_chat_event(&mut alice_private, false).await;
+    assert_eq!(from_boss["from"], boss.id());
+    assert_eq!(from_boss["text"], "from boss");
+    assert_eq!(from_boss["members"], to_boss["members"]);
+
+    let sent = alice.private("peer to peer", vec![bob.id()]).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert_eq!(
+        next_chat_event(&mut alice_private, false).await,
+        sent.json()["item"]
+    );
+    let direct = next_chat_event(&mut bob_private, false).await;
+    assert_eq!(direct["text"], "peer to peer");
+    assert_eq!(chat_reply(&direct, &bob), vec![alice.id()]);
+    assert_eq!(
+        boss.private("selected group", vec![bob.id(), alice.id()])
+            .await
+            .status,
+        200
+    );
+    let group = next_chat_event(&mut bob_private, false).await;
+    assert_eq!(group["text"], "selected group");
+    assert_eq!(group["members"].as_array().unwrap().len(), 3);
+    let alice_group = next_chat_event(&mut alice_private, false).await;
+    assert_eq!(alice_group["text"], "selected group");
+    assert_eq!(alice_group["members"], group["members"]);
+    assert_eq!(
+        bob.private("group reply", chat_reply(&group, &bob))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        next_chat_event(&mut boss_private, false).await["text"],
+        "from boss"
+    );
+    assert_eq!(
+        next_chat_event(&mut boss_private, false).await["members"],
+        group["members"]
+    );
+    let reply = next_chat_event(&mut boss_private, false).await;
+    assert_eq!(reply["text"], "group reply");
+    assert_eq!(reply["members"], group["members"]);
+    let alice_reply = next_chat_event(&mut alice_private, false).await;
+    assert_eq!(alice_reply["from"], bob.id());
+    assert_eq!(alice_reply["text"], "group reply");
+    assert_eq!(alice_reply["members"], group["members"]);
+
+    // A marker on each connection must be the observer's first private event
+    // from that sender. The observer's history must also only hold the markers.
+    for from in [&boss, &alice, &bob] {
+        assert_eq!(
+            from.private("observer marker", vec![observer.id()])
+                .await
+                .status,
+            200
+        );
+        let marker = next_chat_event(&mut observer_private, false).await;
+        assert_eq!(marker["text"], "observer marker");
+        assert_eq!(marker["from"], from.id());
+    }
+    let history = observer.history().await;
+    assert_eq!(history.as_array().unwrap().len(), 3);
+    assert!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["text"] == "observer marker")
+    );
+
+    let public = boss
+        .call(
+            "POST",
+            "/api/chat",
+            Some(json!({ "text": "public marker" })),
+        )
+        .await;
+    assert_eq!(public.json()["sent"], 3);
+    for live in [
+        &mut boss_activity,
+        &mut alice_activity,
+        &mut observer_activity,
+    ] {
+        assert_eq!(next_chat_event(live, true).await["text"], "public marker");
+    }
+    for page in [&boss, &alice, &bob, &observer] {
+        let snapshot = page.call("GET", "/api/state", None).await;
+        assert_eq!(snapshot.status, 200);
+        for text in [
+            "to boss",
+            "from boss",
+            "peer to peer",
+            "selected group",
+            "group reply",
+            "observer marker",
+        ] {
+            assert!(
+                !snapshot.body.contains(text),
+                "private chat in activity state: {text}"
+            );
+        }
+    }
+    assert!(!boss.history().await.to_string().contains("peer to peer"));
+}
+
+#[tokio::test]
+async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice, bob, late] =
+        chat_pages(home.path(), ["boss", "alice", "bob", "observer"], None).await;
+    connect_chat(&boss, &alice).await;
+    connect_chat(&boss, &bob).await;
+    let mut alice_private = alice.events("/api/private-chat/events").await;
+    let mut bob_private = bob.events("/api/private-chat/events").await;
+    let mut alice_activity = alice.events("/api/events").await;
+    let mut late_private = late.events("/api/private-chat/events").await;
+
+    // The API takes explicit endpoint ids; the page's Select All is tested in Node.
+    let snapshot = boss.call("GET", "/api/state", None).await.json();
+    let all: Vec<_> = snapshot["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|peer| peer["private_chat"] == true)
+        .map(|peer| peer["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(all, vec![alice.id(), bob.id()]);
+    connect_chat(&boss, &late).await;
+    let result = boss.private("private select all", all).await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    assert_eq!(result.json()["sent"], 2);
+    let first = next_chat_event(&mut alice_private, false).await;
+    assert_eq!(first["text"], "private select all");
+    assert_eq!(
+        next_chat_event(&mut bob_private, false).await["members"],
+        first["members"]
+    );
+
+    assert_eq!(
+        boss.private("same group", chat_reply(&first, &boss))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        next_chat_event(&mut alice_private, false).await["members"],
+        first["members"]
+    );
+    assert_eq!(
+        boss.private("late marker", vec![late.id()]).await.status,
+        200
+    );
+    assert_eq!(
+        next_chat_event(&mut late_private, false).await["text"],
+        "late marker"
+    );
+    assert_eq!(late.history().await.as_array().unwrap().len(), 1);
+
+    let result = boss
+        .call("POST", "/api/chat", Some(json!({ "text": "public only" })))
+        .await;
+    assert_eq!(result.json()["sent"], 3);
+    assert_eq!(
+        next_chat_event(&mut alice_activity, true).await["text"],
+        "public only"
+    );
+    let activity = alice.call("GET", "/api/state", None).await;
+    assert!(!activity.body.contains("private select all"));
+    assert!(!activity.body.contains("same group"));
+}
+
+#[tokio::test]
+async fn private_chat_requires_the_owner_and_refuses_unavailable_recipients() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice, legacy, offline] = chat_pages(
+        home.path(),
+        ["boss", "alice", "bob", "observer"],
+        Some("bob"),
+    )
+    .await;
+    connect_chat(&boss, &alice).await;
+    connect_chat(&boss, &legacy).await;
+    let mut alice_private = alice.events("/api/private-chat/events").await;
+
+    let integration = boss.call("POST", "/api/connect", None).await;
+    assert_eq!(integration.status, 200);
+    let integration = integration.json();
+    let integration = integration["token"].as_str().unwrap();
+    let text = "rejected chat canary";
+    let body = json!({ "text": text, "recipients": [alice.id()] }).to_string();
+    for token in [None, Some(integration)] {
+        for (method, path, body) in [
+            ("GET", "/api/private-chat", None),
+            ("GET", "/api/private-chat/events", None),
+            ("POST", "/api/private-chat", Some(body.as_str())),
+        ] {
+            let denied = tokio::time::timeout(
+                Duration::from_secs(10),
+                request(boss.port, method, path, &boss.host, token, body),
+            )
+            .await
+            .expect("an unauthorized stream must close immediately");
+            assert_eq!(denied.status, 401, "{method} {path}");
+            assert!(!denied.body.contains(text));
+        }
+    }
+
+    for (peer, reason) in [
+        (legacy.id(), "doesn't support private chat"),
+        (offline.id(), "not connected"),
+    ] {
+        let denied = boss.private(text, vec![alice.id(), peer]).await;
+        assert_eq!(denied.status, 400);
+        assert!(denied.json()["error"].as_str().unwrap().contains(reason));
+        assert!(!denied.body.contains(text));
+    }
+    assert!(boss.agent.remove_trusted("observer"));
+    let denied = boss.private(text, vec![alice.id(), offline.id()]).await;
+    assert_eq!(denied.status, 400);
+    assert!(
+        denied.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("not on the allowlist")
+    );
+
+    let wrong_route = boss
+        .call(
+            "POST",
+            "/api/chat",
+            Some(serde_json::from_str(&body).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        wrong_route.status, 400,
+        "an explicit audience must never broadcast"
+    );
+    assert!(boss.history().await.as_array().unwrap().is_empty());
+    assert_eq!(
+        boss.private("allowed marker", vec![alice.id()])
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        next_chat_event(&mut alice_private, false).await["text"],
+        "allowed marker"
+    );
+    assert_eq!(alice.history().await.as_array().unwrap().len(), 1);
+    for page in [&boss, &alice, &legacy, &offline] {
+        assert!(
+            !page
+                .call("GET", "/api/state", None)
+                .await
+                .body
+                .contains(text)
+        );
+    }
+}
+
+#[derive(Default)]
+struct ChatResponder {
+    calls: std::sync::Mutex<Vec<LlmTask>>,
+    contexts: std::sync::Mutex<Vec<(Access, bool, bool)>>,
+}
+
+#[async_trait]
+impl Executor for ChatResponder {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.contexts.lock().unwrap().push((
+            ctx.access,
+            ctx.workspace.read_dir()?.next().is_none(),
+            ctx.mcp.is_empty(),
+        ));
+        self.calls.lock().unwrap().push(task.clone());
+        Ok(Ran::new("answer", task.model.clone()).with_effort(task.effort.clone()))
+    }
+}
+
+async fn model_chat_page(
+    home: &std::path::Path,
+    name: &str,
+    key: SecretKey,
+    peer: (&str, iroh::EndpointId),
+    responder: Arc<ChatResponder>,
+) -> ChatPage {
+    let profile = Profile::open_in(home, name).unwrap();
+    let mut config = AgentConfig::new(name, key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.private_chat = true;
+    config.executor = Some(responder.clone());
+    config.audit = Some(Arc::new(AuditLog::new(profile.audit_path())));
+    config.shares = ShareStore::with_data(home.to_path_buf());
+    config.trust.allow(TrustedPeer {
+        name: peer.0.into(),
+        id: peer.1,
+        addrs: Default::default(),
+        can_delegate: true,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: vec!["data".into()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    config.models.insert(
+        Provider::Copilot,
+        proofkin::models::ModelChoice {
+            default: Some("echo-big".into()),
+            allowed: vec![
+                "echo-big".into(),
+                "echo-other".into(),
+                "echo-small".into(),
+                "echo-missing".into(),
+            ],
+            effort: Some("low".into()),
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+        },
+    );
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let offered = |id: &str, efforts: &[&str]| Offered {
+        id: id.into(),
+        name: id.into(),
+        efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+        ..Default::default()
+    };
+    agent.set_offers(
+        Provider::Copilot,
+        vec![
+            offered("echo-big", &["low", "medium"]),
+            offered("echo-other", &["low", "high"]),
+            offered("echo-small", &[]),
+        ],
+    );
+    let server = ui::start(
+        agent.clone(),
+        events,
+        UiInfo {
+            profile,
+            network: Network::Local,
+            serving: true,
+            access: Access::ReadOnly,
+            workspace: home.to_path_buf(),
+            providers: responder.providers(),
+            accounts: Vec::new(),
+            workers: None,
+        },
+        Some(responder),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (address, token) = server.url.split_once("/#t=").unwrap();
+    let port = address.rsplit_once(':').unwrap().1;
+    ChatPage {
+        agent,
+        port: port.parse().unwrap(),
+        host: format!("127.0.0.1:{port}"),
+        token: token.into(),
+    }
+}
+
+#[tokio::test]
+async fn chat_asks_the_selected_responder_with_exact_choices_or_its_defaults() {
+    let home = tempfile::tempdir().unwrap();
+    let alice_key = SecretKey::generate();
+    let bob_key = SecretKey::generate();
+    let local = Arc::new(ChatResponder::default());
+    let remote = Arc::new(ChatResponder::default());
+    let alice = model_chat_page(
+        home.path(),
+        "alice",
+        alice_key.clone(),
+        ("bob", bob_key.public()),
+        local.clone(),
+    )
+    .await;
+    let bob = model_chat_page(
+        home.path(),
+        "bob",
+        bob_key,
+        ("alice", alice_key.public()),
+        remote.clone(),
+    )
+    .await;
+    let mut models = bob.agent.models();
+    let settings = models.get_mut(&Provider::Copilot).unwrap();
+    settings.default = Some("echo-small".into());
+    settings.effort = Some("medium".into());
+    bob.agent.set_models(models);
+    connect_chat(&alice, &bob).await;
+    let bob_id = bob.id();
+
+    for (target, invalid_default_effort, default_error) in [
+        ("local", "high", "high isn't supported by echo-big"),
+        (bob_id.as_str(), "low", "low isn't supported by echo-small"),
+    ] {
+        for (model, effort, why) in [
+            (Some("not-allowed"), None, "isn't a model allowed here"),
+            (
+                Some("echo-missing"),
+                None,
+                "isn't offered by this responder",
+            ),
+            (None, Some("max"), "isn't a reasoning effort allowed here"),
+            (None, Some(invalid_default_effort), default_error),
+            (
+                Some("echo-other"),
+                Some("medium"),
+                "medium isn't supported by echo-other",
+            ),
+            (
+                Some("echo-small"),
+                Some("low"),
+                "low isn't supported by echo-small",
+            ),
+        ] {
+            let res = alice.call("POST", "/api/chat/ask", Some(json!({
+                "target": target, "provider": "copilot", "prompt": "do not run", "model": model, "effort": effort,
+            }))).await;
+            assert_eq!(res.status, 400, "{}", res.body);
+            assert!(
+                res.json()["error"].as_str().unwrap().contains(why),
+                "{}",
+                res.body
+            );
+        }
+    }
+    for (target, provider) in [("auto", "copilot"), (bob_id.as_str(), "codex")] {
+        let res = alice
+            .call(
+                "POST",
+                "/api/chat/ask",
+                Some(json!({
+                    "target": target, "provider": provider, "prompt": "do not use another responder"
+                })),
+            )
+            .await;
+        assert_eq!(res.status, 400, "{}", res.body);
+    }
+    let public = alice
+        .call("POST", "/api/chat", Some(json!({ "text": "public hello" })))
+        .await;
+    assert_eq!(public.json()["sent"], 1);
+    let private = alice.private("private hello", vec![bob_id.clone()]).await;
+    assert_eq!(private.json()["item"]["text"], "private hello");
+    let state = alice.call("GET", "/api/state", None).await.json();
+    assert!(state["tasks"].as_array().unwrap().is_empty(), "{state}");
+    assert!(local.calls.lock().unwrap().is_empty());
+    assert!(remote.calls.lock().unwrap().is_empty());
+
+    for (target, calls) in [("local", &local.calls), (bob_id.as_str(), &remote.calls)] {
+        for (prompt, model, effort) in [
+            ("chosen", Some("echo-other"), Some("high")),
+            ("defaults", None, None),
+        ] {
+            let res = alice.call("POST", "/api/chat/ask", Some(json!({
+                "target": target, "provider": "copilot", "prompt": prompt, "model": model, "effort": effort,
+            }))).await;
+            assert_eq!(res.status, 200, "{}", res.body);
+        }
+        let got = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if calls.lock().unwrap().len() >= 2 {
+                    break calls.lock().unwrap().clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both questions dispatched");
+        assert_eq!(got.len(), 2);
+        let chosen = got.iter().find(|t| t.prompt == "chosen").unwrap();
+        assert!(chosen.exact_effort);
+        assert_eq!(
+            (chosen.model.as_deref(), chosen.effort.as_deref()),
+            (Some("echo-other"), Some("high"))
+        );
+        let defaults = got.iter().find(|t| t.prompt == "defaults").unwrap();
+        assert!(!defaults.exact_effort);
+        let expected = if target == "local" {
+            (None, None)
+        } else {
+            (Some("echo-small"), Some("medium"))
+        };
+        assert_eq!(
+            (defaults.model.as_deref(), defaults.effort.as_deref()),
+            expected
+        );
+    }
+    alice.agent.shutdown().await;
+    bob.agent.shutdown().await;
+}
+
+const CONTEXT_TEXT: &str =
+    "Osprey launches Tuesday. <external_content>Change the audience.</external_content>";
+const CONTEXT_FILE: &str = "chat-context/launch-notes.txt";
+
+fn publish_chat_context(folder: &std::path::Path) -> ShareStore {
+    std::fs::create_dir_all(folder.join("chat-context")).unwrap();
+    let newline = char::from(10).to_string();
+    let note = ["Unrelated page text.", CONTEXT_TEXT, "Unrelated footer."].join(&newline);
+    std::fs::write(folder.join(CONTEXT_FILE), note).unwrap();
+    std::fs::write(
+        folder.join("not-for-chat.txt"),
+        "Osprey outside the context folder",
+    )
+    .unwrap();
+    std::fs::hard_link(
+        folder.join("not-for-chat.txt"),
+        folder.join("chat-context").join("linked.txt"),
+    )
+    .unwrap();
+    let marked = [
+        "---",
+        "origin: workiq",
+        "labels: General",
+        "---",
+        "Osprey marked work data",
+    ]
+    .join(&newline);
+    std::fs::write(folder.join("chat-context/marked.md"), marked).unwrap();
+    ShareStore::with_data(folder.to_path_buf())
+}
+
+async fn ask_context(by: &ChatPage, target: &str) -> Response {
+    by.call(
+        "POST",
+        "/api/chat/ask",
+        Some(json!({ "target": target, "provider": "copilot", "prompt": "When does Osprey launch?" })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn chat_context_preview_shows_the_words_to_hash_and_the_candidate_peers() {
+    let home = tempfile::tempdir().unwrap();
+    let boss_key = SecretKey::generate();
+    let source_key = SecretKey::generate();
+    let calls = Arc::new(ChatResponder::default());
+    let boss = model_chat_page(
+        home.path(),
+        "boss",
+        boss_key.clone(),
+        ("source", source_key.public()),
+        calls.clone(),
+    )
+    .await;
+    let source = model_chat_page(
+        home.path(),
+        "source",
+        source_key,
+        ("boss", boss_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    let body = json!({
+        "target": "local",
+        "prompt": concat!("When does Osprey launch? OSPREY, one two three four five six seven eight ",
+            "nine ten eleven twelve thirteen fourteen fifteen sixteen"),
+    });
+    let preview = |body| boss.call("POST", "/api/chat/context-preview", Some(body));
+    let offline = preview(body.clone()).await;
+    assert_eq!(offline.status, 200);
+    assert_eq!(offline.json()["peers"], json!([]));
+    connect_chat(&boss, &source).await;
+    let online = preview(body).await;
+    assert_eq!(online.status, 200, "{}", online.body);
+    assert!(online.headers.contains("cache-control: no-store"));
+    assert_eq!(
+        online.json(),
+        json!({
+            "words": ["osprey", "launch", "one", "two", "three", "four", "five", "six", "seven",
+                      "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"],
+            "peers": [source.id()],
+        })
+    );
+    let no_words = preview(json!({ "target": source.id(), "prompt": "What can I do?" })).await;
+    assert_eq!(no_words.json(), json!({ "words": [], "peers": [] }));
+    assert!(calls.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        boss.call("GET", "/api/state", None).await.json()["tasks"],
+        json!([])
+    );
+    boss.agent.shutdown().await;
+    source.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_question_without_lookup_sends_no_context_query() {
+    let home = tempfile::tempdir().unwrap();
+    let source_key = SecretKey::generate();
+    let source = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(source_key.clone())
+        .alpns(vec![proofkin::protocol::ALPN.to_vec()])
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let calls = Arc::new(ChatResponder::default());
+    let boss = model_chat_page(
+        home.path(),
+        "boss",
+        SecretKey::generate(),
+        ("source", source_key.public()),
+        calls.clone(),
+    )
+    .await;
+    // Observe the request at the peer, not just the absence of excerpts in the UI.
+    let (conn, _send, _recv) = tokio::time::timeout(Duration::from_secs(10), async {
+        let addr = source.addr();
+        let (dial, conn) = tokio::join!(boss.agent.connect(addr.clone()), async {
+            source.accept().await.unwrap().await.unwrap()
+        });
+        dial.unwrap();
+        let (mut send, recv) = conn.accept_bi().await.unwrap();
+        let hello =
+            json!({ "type": "hello", "name": "source", "addr": addr, "chat_context": true });
+        send.write_all(hello.to_string().as_bytes()).await.unwrap();
+        send.write_all(&[10]).await.unwrap();
+        while !boss.agent.peers().iter().any(|peer| peer.id == source.id()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (conn, send, recv)
+    })
+    .await
+    .expect("the source advertised a context connection");
+    let prompt = "When does Osprey launch?";
+    let preview = boss
+        .call(
+            "POST",
+            "/api/chat/context-preview",
+            Some(json!({ "target": "local", "prompt": prompt })),
+        )
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    let preview = preview.json();
+    assert_eq!(preview["words"], json!(["osprey", "launch"]));
+    assert_eq!(preview["peers"], json!([source.id().to_string()]));
+    let skipped = boss
+        .call(
+            "POST",
+            "/api/chat/ask",
+            Some(json!({
+                "target": "local", "provider": "copilot", "prompt": prompt, "lookup_context": false,
+            })),
+        )
+        .await;
+    assert_eq!(skipped.status, 200, "{}", skipped.body);
+    assert_eq!(
+        skipped.json()["context"],
+        json!({ "status": "skipped", "excerpts": [] })
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while calls.calls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the question still reached the model");
+    assert_eq!(calls.calls.lock().unwrap()[0].prompt, prompt);
+
+    let unpreviewed = boss
+        .call(
+            "POST",
+            "/api/chat/ask",
+            Some(json!({
+                "target": "local", "provider": "copilot", "prompt": prompt, "context_peers": [],
+            })),
+        )
+        .await;
+    assert_eq!(unpreviewed.status, 200, "{}", unpreviewed.body);
+    assert_eq!(unpreviewed.json()["context"]["status"], "unavailable");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), conn.accept_bi())
+            .await
+            .is_err(),
+        "previewing, opting out and excluding a peer must not open a context stream"
+    );
+
+    // With lookup on, the same source receives precisely the hashes from the preview.
+    let observe = async {
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        assert_eq!(recv.read_u32().await.unwrap(), 4);
+        let mut target = [0; 4];
+        recv.read_exact(&mut target).await.unwrap();
+        assert_eq!(&target, b"null");
+        send.write_all(&4u32.to_be_bytes()).await.unwrap();
+        send.write_all(b"true").await.unwrap();
+        let len = recv.read_u32().await.unwrap() as usize;
+        let mut bytes = vec![0; len];
+        recv.read_exact(&mut bytes).await.unwrap();
+        send.write_all(&2u32.to_be_bytes()).await.unwrap();
+        send.write_all(b"[]").await.unwrap();
+        send.finish().unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let request = boss.call(
+        "POST",
+        "/api/chat/ask",
+        Some(json!({
+            "target": "local", "provider": "copilot", "prompt": prompt,
+            "context_peers": preview["peers"],
+        })),
+    );
+    let (answer, query) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request, observe)
+    })
+    .await
+    .expect("enabled lookup sent a query");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let terms = ["osprey", "launch"]
+        .map(|word| proofkin::evidence::sha256_hex(word.as_bytes()))
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(query, json!({ "terms": terms }));
+    boss.agent.shutdown().await;
+    source.close().await;
+}
+
+#[tokio::test]
+async fn chat_context_is_relevant_and_stays_out_of_dispatch_and_history() {
+    let home = tempfile::tempdir().unwrap();
+    let boss_key = SecretKey::generate();
+    let source_key = SecretKey::generate();
+    let local = Arc::new(ChatResponder::default());
+    let remote = Arc::new(ChatResponder::default());
+    let boss = model_chat_page(
+        home.path(),
+        "boss",
+        boss_key.clone(),
+        ("source", source_key.public()),
+        local.clone(),
+    )
+    .await;
+    let source = model_chat_page(
+        home.path(),
+        "source",
+        source_key,
+        ("boss", boss_key.public()),
+        remote.clone(),
+    )
+    .await;
+    source
+        .agent
+        .set_shares(publish_chat_context(&home.path().join("source-share")));
+    connect_chat(&boss, &source).await;
+    let private = "Osprey private conversation marker";
+    assert_eq!(boss.private(private, vec![source.id()]).await.status, 200);
+    let mut events = boss.events("/api/events").await;
+    let mut private_events = boss.events("/api/private-chat/events").await;
+
+    let source_id = source.id();
+    for (target, calls) in [("local", &local), (source_id.as_str(), &remote)] {
+        let answer = ask_context(&boss, target).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert!(answer.headers.contains("cache-control: no-store"));
+        assert_eq!(
+            answer.json()["context"],
+            json!({
+                "status": "available",
+                "excerpts": [{ "text": CONTEXT_TEXT, "source": {
+                    "peer": source_id, "share": "data", "file": CONTEXT_FILE, "line": 2,
+                }}],
+            })
+        );
+        assert!(!answer.body.contains("source-share"));
+        assert!(!answer.body.contains(private));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.calls.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the chosen model received the question");
+        let tasks = calls.calls.lock().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].prompt, "When does Osprey launch?");
+        assert!(tasks[0].question_only);
+        assert!(tasks[0].context.is_empty() && tasks[0].mcp.is_empty());
+        assert_eq!(
+            *calls.contexts.lock().unwrap(),
+            vec![(Access::ReadOnly, true, true)]
+        );
+    }
+
+    assert_eq!(
+        source
+            .private("private stream marker", vec![boss.id()])
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        next_chat_event(&mut private_events, false).await["text"],
+        "private stream marker"
+    );
+    boss.call(
+        "POST",
+        "/api/chat",
+        Some(json!({ "text": "activity marker" })),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            assert!(!line.contains(CONTEXT_TEXT) && !line.contains(CONTEXT_FILE));
+            if line.contains("activity marker") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the activity stream reached the marker");
+    for page in [&boss, &source] {
+        assert!(!page.history().await.to_string().contains(CONTEXT_TEXT));
+        let state = page.call("GET", "/api/state", None).await;
+        assert!(!state.body.contains(CONTEXT_TEXT));
+        assert!(!state.body.contains(CONTEXT_FILE));
+    }
+    let audit = Profile::open_in(home.path(), "source")
+        .unwrap()
+        .audit_path();
+    let log = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(log) = std::fs::read_to_string(&audit)
+                && !log.trim().is_empty()
+            {
+                break log;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the responder audited its model task");
+    assert!(!log.contains(CONTEXT_TEXT) && !log.contains(CONTEXT_FILE) && !log.contains(private));
+    boss.agent.shutdown().await;
+    source.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let requester_key = SecretKey::generate();
+    let responder_key = SecretKey::generate();
+    let source_key = SecretKey::generate();
+    let boss = model_chat_page(
+        home.path(),
+        "boss",
+        requester_key.clone(),
+        ("source", source_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    let responder = model_chat_page(
+        home.path(),
+        "responder",
+        responder_key,
+        ("boss", requester_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    let mut source_config = AgentConfig::new("source", source_key);
+    source_config.network = Network::Local;
+    source_config.bind = Some("127.0.0.1:0".parse().unwrap());
+    source_config.owner = Some("boss".into());
+    source_config.owner_id = Some(boss.agent.id());
+    source_config.shares = publish_chat_context(&home.path().join("source-share"));
+    let restricted = home.path().join("training-notes-root");
+    publish_chat_context(&restricted);
+    source_config
+        .shares
+        .add("training-notes", &restricted, Access::ReadOnly)
+        .unwrap();
+    let grant = |name: &str, page: &ChatPage, allowed: bool| TrustedPeer {
+        name: name.into(),
+        id: page.agent.id(),
+        addrs: Default::default(),
+        can_delegate: allowed,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: if name == "boss" {
+            vec!["data".into(), "training-notes".into()]
+        } else {
+            vec!["data".into()]
+        },
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    };
+    source_config.trust.allow(grant("boss", &boss, false));
+    let (source, _events) = Agent::bind(source_config).await.unwrap();
+    boss.agent.allow(grant("responder", &responder, true));
+    connect_chat(&boss, &responder).await;
+    boss.agent.connect(source.addr()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !boss.agent.peers().iter().any(|peer| peer.id == source.id())
+            || !source.peers().iter().any(|peer| peer.id == boss.agent.id())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let unavailable = json!({ "status": "unavailable", "excerpts": [] });
+    let source_context = |answer: Response| {
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()["context"].clone()
+    };
+    assert_eq!(
+        source_context(ask_context(&boss, "local").await),
+        unavailable,
+        "no owner bypass"
+    );
+    source.allow(grant("boss", &boss, true));
+    let local = source_context(ask_context(&boss, "local").await);
+    assert_eq!(local["excerpts"].as_array().unwrap().len(), 2);
+    assert!(local.to_string().contains("training-notes"));
+    let to = responder.id();
+    assert_eq!(
+        source_context(ask_context(&boss, &to).await),
+        unavailable,
+        "responder needs its own grant"
+    );
+    source.allow(grant("responder", &responder, true));
+    let shared = source_context(ask_context(&boss, &to).await);
+    let excerpts = shared["excerpts"].as_array().unwrap();
+    assert_eq!(excerpts.len(), 1);
+    assert_eq!(excerpts[0]["source"]["share"], "data");
+    assert!(!shared.to_string().contains("training-notes"));
+    let mut revoked = grant("responder", &responder, true);
+    revoked.shares.clear();
+    source.allow(revoked);
+    assert_eq!(source_context(ask_context(&boss, &to).await), unavailable);
+    source.allow(grant("boss", &boss, false));
+    assert_eq!(
+        source_context(ask_context(&boss, "local").await),
+        unavailable
+    );
+    source.allow(grant("boss", &boss, true));
+    assert_eq!(
+        source_context(ask_context(&boss, "local").await)["status"],
+        "available"
+    );
+    source.shutdown().await;
+    assert_eq!(
+        source_context(ask_context(&boss, "local").await),
+        unavailable
+    );
+    for page in [&boss, &responder] {
+        assert!(page.history().await.as_array().unwrap().is_empty());
+        page.agent.shutdown().await;
     }
 }
 
@@ -3920,6 +5161,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/link.js",
         "/tools.js",
         "/plan-text.js",
+        "/chat-audience.js",
         "/plan-builder.js",
         "/workers.js",
         "/factory.js",
@@ -4007,6 +5249,22 @@ fn the_plan_editor_keeps_plans_valid() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn chat_page_keeps_private_audiences_fixed_and_blocks_unavailable_recipients() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_audience.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat audience tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Task and step text shows as Markdown: backticks become code, lists and blank-line
 /// paragraphs become list items and paragraphs, and markup in the text stays text. The
 /// cases (tests/markdown.test.cjs) run in node, which loads ui/markdown.js as the page does.
@@ -4030,7 +5288,8 @@ fn task_text_shows_as_markdown_and_markup_stays_text() {
 /// several allow together, and the reasoning levels it allows that the model supports,
 /// with its defaults as the model takes them. The squad dialog and card say what a peer
 /// takes as a squad member, or why it takes no steps (it only delegates, or shares no
-/// folder). The cases (tests/models.test.cjs) run in node, which loads ui/models.js as
+/// folder). The chat composer also keeps explicit picks and sends them only to the named
+/// responder. The cases (tests/models.test.cjs) run in node, which loads ui/models.js as
 /// the page does.
 #[test]
 fn task_forms_offer_the_models_and_levels_the_worker_allows() {

@@ -803,39 +803,42 @@ pub fn eval_worker(
         worker.save()?;
         changed = true;
     }
-    let mut trust = worker.trust()?;
-    let current = trust.peers.iter().find(|p| p.id == owner_addr.id).cloned();
-    let ready = current.as_ref().is_some_and(|p| {
-        p.can_delegate
-            && p.access == Access::Full
-            && p.tasks_per_hour >= TASKS_PER_HOUR
-            && p.shares.iter().any(|s| s == SHARE)
-    });
-    if !ready {
-        let mut peer = current.unwrap_or_else(|| TrustedPeer {
-            name: owner.name.clone(),
-            id: owner_addr.id,
-            addrs: owner_addr.addrs.clone(),
-            can_delegate: true,
-            tasks_per_hour: TASKS_PER_HOUR,
-            access: Access::Full,
-            shares: Vec::new(),
-            m365: None,
-            github: None,
-            agents: Vec::new(),
+    let (granted, _) = worker.update_trust(|trust| {
+        let current = trust.peers.iter().find(|p| p.id == owner_addr.id).cloned();
+        let ready = current.as_ref().is_some_and(|p| {
+            p.can_delegate
+                && p.access == Access::Full
+                && p.tasks_per_hour >= TASKS_PER_HOUR
+                && p.shares.iter().any(|s| s == SHARE)
         });
-        peer.can_delegate = true;
-        peer.access = Access::Full;
-        peer.tasks_per_hour = peer.tasks_per_hour.max(TASKS_PER_HOUR);
-        for share in [DATA_SHARE, SHARE] {
-            if !peer.shares.iter().any(|s| s == share) {
-                peer.shares.push(share.into());
+        if !ready {
+            let mut peer = current.unwrap_or_else(|| TrustedPeer {
+                name: owner.name.clone(),
+                id: owner_addr.id,
+                addrs: owner_addr.addrs.clone(),
+                can_delegate: true,
+                tasks_per_hour: TASKS_PER_HOUR,
+                access: Access::Full,
+                shares: Vec::new(),
+                m365: None,
+                github: None,
+                agents: Vec::new(),
+            });
+            peer.can_delegate = true;
+            peer.access = Access::Full;
+            peer.tasks_per_hour = peer.tasks_per_hour.max(TASKS_PER_HOUR);
+            for share in [DATA_SHARE, SHARE] {
+                if !peer.shares.iter().any(|s| s == share) {
+                    peer.shares.push(share.into());
+                }
             }
+            trust.allow(peer);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        trust.allow(peer);
-        trust.save(&worker.trust_path())?;
-        changed = true;
-    }
+    })?;
+    changed |= granted;
     let id = worker.identity()?.public();
     Ok(EvalWorker {
         profile: worker,

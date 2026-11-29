@@ -2644,9 +2644,63 @@ proofkin --name me --providers copilot --serve --ui
   [tracked work](#tracked-work)).
 - **Task cards** show up to four lines of the task; **Show all** / **Show less** expands a
   longer one.
-- **Activity feed**: chat with all connected peers, joins and leaves, refused connections
-  (with **Allowlist…** for a teammate who allowlisted you first: their endpoint id is
-  filled in; only add people you know), tasks peers delegate to you.
+- **Chat**: **All Peers** is public to you and your currently connected, allowlisted peers,
+  not to the internet. This conversation is the activity feed, which also shows joins,
+  leaves, refused connections (with **Allowlist…** for a teammate who allowlisted you first),
+  and tasks peers delegate to you. **New private chat** sends only to the peers you tick.
+  Choose one peer (your boss, a worker, or another teammate) or several for a group.
+  **Select All** ticks the peers currently connected that support
+  private chat; it does not switch to All Peers or add peers that connect later. The composer
+  shows exactly who can see the message before you send it. To reply, pick the private
+  conversation; a reply goes to the same members, not everyone online now.
+
+  Use the web UI (`--ui`) on each participant's agent. Private messages go directly to each
+  recipient, not through the boss. To reply to a group, all its other members must be
+  connected to you, on your allowlist, and able to use private chat. A missing or older
+  recipient blocks the send rather than changing the audience. A queued send is not a
+  delivery receipt. Private messages are text only (up to 8,000 UTF-8 bytes and 64 recipients);
+  only the local UI owner can read that agent's latest 200 private messages. They never enter
+  the activity feed, a model, or Proofkin's task history or logs. Restarting clears history;
+  removing a peer in the web UI or with `proofkin peers remove` stops sending and receiving
+  chat with that peer without restarting, but does not erase copies it already received.
+  The removed peer also stops being offered to answer questions and stops being asked for
+  context at once.
+
+  Choose **Ask an agent** to send a question to a model instead of a chat conversation.
+  Pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
+  folder). **Model** and **Reasoning** start at that responder's defaults and list the
+  other choices it allows and its model supports. If a model or reasoning level you selected
+  is withdrawn after you ask, the question fails rather than substituting another choice.
+  Update peers before choosing them as chat responders. Only the typed question goes
+  to the chosen model provider, in an empty workspace without peer memory or task tools.
+  A Copilot question's model gets its own short instructions instead of the CLI's: it is
+  told it has no tools and is told nothing about the responder's machine.
+  Its reply is kept under **Tasks**, not in a chat feed. For a failed question, the
+  responder's audit log records a fixed reason, not the provider's error text.
+  Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
+  A model provider configured there, such as Azure OpenAI, does not apply to questions.
+
+  **Look up context in peers' shared notes** is on by default. Before you send, the
+  composer lists the words it hashes and the peers it would ask. Eligible sources get
+  unsalted SHA-256 hashes of up to 16 topic words, not the full question or any chat
+  history. A peer can guess common words by hashing a word list. Untick the box to ask
+  without the lookup; no peer gets a context query.
+
+  To make notes searchable, put UTF-8 `.txt` or `.md` files directly in a `chat-context`
+  folder at the root of a share (including `data`). Publish only notes suitable for that
+  share's audience. Proofkin skips linked files, Work IQ marked files, and files with
+  recognized secrets.
+
+  The source requires a folder grant for you and for any peer you chose to answer.
+  Being the boss or owning a worker gives no automatic grant. The source checks the
+  live and saved grants and shares again before sending. At most four matching lines are
+  shown, each labeled with its peer, share, relative filename and line. If none can be
+  released, including when a source is offline or access was revoked, you see
+  **Context is unavailable**. The
+  excerpts are only in the current Ask response: never in chat or task history,
+  notifications, caches, logs, or model input. A revocation does not recall copies
+  already released to an authorized requester. All Peers and private messages do not
+  search shares.
 - **Run task**: pick a provider and where to run it (*This agent*, a named peer, *Any peer*
   when several serve it, or a squad: its least busy member that can run it, moving to another
   member if that one turns it down), and the peer's folder. **Model** and **Reasoning** list
@@ -3474,7 +3528,7 @@ Workflow for a change:
 
 ## Layout
 
-- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, `peers`, `chat`, `task_request`, `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN
+- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, `peers`, `chat`, `private_chat`, `task_request`, `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
 - [src/agent.rs](src/agent.rs): `Agent` node on an iroh endpoint: allowlist enforcement, dialing, gossip, auto-reconnect, broadcast, task delegation with permissions and hourly limits, task slots and queue, live progress and load reports, the task grace for dropped peers, shutdown (telling peers)
 - [src/awake.rs](src/awake.rs): waits that count only the time the machine is awake (the task grace, a model run's limit, `timeout=`)
 - [src/trust.rs](src/trust.rs): allowlist (`peers.json`) and `p2pa1...` tickets

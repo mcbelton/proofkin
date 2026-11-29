@@ -260,8 +260,7 @@ pub(super) async fn deploy_agent(
     )
     .map_err(refused)?;
     if let Some(entry) = &placed.entry {
-        s.agent.allow(entry.clone());
-        s.save_trust()?;
+        s.allow_saved_peer(entry.clone())?;
         s.broadcast_peers();
     }
     let worker = placed.record.worker.clone();

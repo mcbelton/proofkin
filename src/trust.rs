@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -181,20 +182,31 @@ pub struct TrustStore {
 
 impl TrustStore {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)? + "\n")
-            .with_context(|| format!("writing {}", path.display()))
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        writeln!(bytes)?;
+        crate::store::write_atomic(path, &bytes)
+    }
+
+    /// Loads, changes and saves the allowlist under its lock, so the CLI and web UI
+    /// do not overwrite each other's changes. Returns the result and the saved list.
+    pub fn update<T>(
+        path: &Path,
+        change: impl FnOnce(&mut TrustStore) -> Result<T>,
+    ) -> Result<(T, TrustStore)> {
+        let _lock = crate::store::FileLock::acquire(path)?;
+        let mut trust = Self::load(path)?;
+        let out = change(&mut trust)?;
+        trust.save(path)?;
+        Ok((out, trust))
     }
 
     pub fn get(&self, id: &EndpointId) -> Option<&TrustedPeer> {

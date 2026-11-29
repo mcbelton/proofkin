@@ -680,8 +680,7 @@ pub(super) async fn evaluate(
     let worker = runner::eval_worker(&profile, s.agent.addr(), &s.agent.trusted(), &providers)
         .map_err(|e| conflict(format!("{e:#}")))?;
     if let Some(entry) = &worker.entry {
-        s.agent.allow(entry.clone());
-        s.save_trust()?;
+        s.allow_saved_peer(entry.clone())?;
         s.broadcast_peers();
     }
     let folders = profile.shares().map_err(internal)?;

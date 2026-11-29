@@ -349,6 +349,59 @@ pub struct Offered {
 /// The models each provider offers an agent's account.
 pub type Offers = BTreeMap<Provider, Vec<Offered>>;
 
+/// A chat request can leave choices at their defaults, but an explicit effort must
+/// be taken as asked, not fitted to the model's capabilities.
+pub(crate) fn check_chat_selection(
+    settings: &Models,
+    offers: &Offers,
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    let choice = choice(settings, provider);
+    let effective = choice.pick(model)?;
+    choice.pick_effort(effort)?;
+    let offer = effective.as_deref().and_then(|id| {
+        offers
+            .get(&provider)?
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(id))
+    });
+    if let Some(model) = model
+        && offers.get(&provider).is_some_and(|list| !list.is_empty())
+        && offer.is_none_or(|m| m.policy.is_some())
+    {
+        bail!("{model} isn't offered by this responder");
+    }
+    if let Some(effort) = effort {
+        check_exact_effort(
+            provider,
+            effective.as_deref(),
+            offer.map(|m| m.efforts.as_slice()),
+            effort,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_exact_effort(
+    provider: Provider,
+    model: Option<&str>,
+    supported: Option<&[String]>,
+    effort: &str,
+) -> Result<()> {
+    if provider == Provider::Claude && effort.eq_ignore_ascii_case("minimal") {
+        bail!("{effort} isn't supported by Claude");
+    }
+    if supported.is_some_and(|levels| !levels.iter().any(|e| e.eq_ignore_ascii_case(effort))) {
+        bail!(
+            "{effort} isn't supported by {}",
+            model.unwrap_or("the default model")
+        );
+    }
+    Ok(())
+}
+
 /// The most models an agent tells peers about per provider.
 pub const MAX_OFFERED: usize = 200;
 

@@ -182,4 +182,144 @@ const mixed = planModelOptions(new Map([
 assert.deepStrictEqual(mixed.models, [{ value: "", text: "Each step's peer default" }]);
 assert.deepStrictEqual(mixed.efforts.map((o) => o.value), ["", "low"], "reasoning spans providers");
 
-console.log("ok: model lists");
+const { chatModelOptions } = vm.runInThisContext("({ chatModelOptions })");
+const chatResponder = {
+  exact_effort: true,
+  models: { copilot: { default: "large", allowed: ["large", "small", "quick", "gone"], effort: "low", efforts: ["low", "medium", "high"] } },
+  offers: { copilot: [
+    { id: "large", efforts: ["low", "medium"] },
+    { id: "small", efforts: ["high", "max"] },
+    { id: "quick", efforts: [] },
+  ] },
+};
+const chatPick = (model = "", effort = "", agent = chatResponder, provider = "copilot") =>
+  chatModelOptions(agent, provider, { model, effort });
+const values = (options) => options.flatMap((o) => o.options ? values(o.options) : [o.value]);
+
+const chatDefaults = chatPick();
+assert.deepStrictEqual(values(chatDefaults.models), ["", "small", "quick"]);
+assert.strictEqual(chatDefaults.models[0].text, "large (default)");
+assert.strictEqual(chatDefaults.efforts[0].text, "low (default)");
+assert.deepStrictEqual([chatDefaults.model, chatDefaults.effort, chatDefaults.valid], ["", "", true]);
+
+const chatChosen = chatPick("small", "high");
+assert.deepStrictEqual(values(chatChosen.efforts), ["", "high"], "only efforts both allowed and supported");
+assert.deepStrictEqual([chatChosen.model, chatChosen.effort, chatChosen.valid], ["small", "high", true]);
+const chatFixed = chatPick("quick");
+assert.deepStrictEqual([values(chatFixed.efforts), chatFixed.fixed], [[""], true]);
+
+const incompatible = chatPick("small", "medium");
+assert.strictEqual(incompatible.effort, "medium", "a model change does not quietly revert a selected effort");
+assert.strictEqual(incompatible.efforts.at(-1).disabled, true);
+assert.strictEqual(incompatible.valid, false);
+const unavailable = chatPick("small", "high", { ...chatResponder, offers: { copilot: [{ id: "large", efforts: ["low"] }] } });
+assert.deepStrictEqual([unavailable.model, unavailable.effort, unavailable.valid], ["small", "high", false]);
+assert.strictEqual(unavailable.models.at(-1).disabled, true);
+
+const legacy = chatPick("small", "", { ...chatResponder, exact_effort: false });
+assert.deepStrictEqual(values(legacy.efforts), [""], "an older worker can use its default, not an exact effort");
+const claude = chatPick("", "", { exact_effort: true, models: { claude: { allowed: ["other"], effort: "minimal" } } }, "claude");
+assert.strictEqual(claude.models[0].text, "other (default)");
+assert.strictEqual(claude.efforts[0].text, "low (default)");
+assert.strictEqual(values(claude.efforts).includes("minimal"), false);
+
+const uiDir = path.join(path.dirname(__dirname), "ui");
+const page = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
+assert.match(page, /<fieldset id="chat-ask" hidden>/);
+assert.match(page, /id="chat-context"[^>]+role="status"/);
+const fields = {};
+for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
+  assert(page.includes(`<label for="${id}">`));
+  assert(page.includes(`<select id="${id}"`));
+  fields[id] = { value: "", replaceChildren() { this.options = Array.from(arguments); } };
+}
+Object.assign(fields, {
+  "chat-ask": {}, "send-btn": {}, "chat-audience": {}, "chat-error": {},
+  "chat-input": { value: "", focus() {} },
+  "chat-lookup": { checked: true }, "chat-lookup-preview": {}, "chat-lookup-error": {},
+  "chat-context": {
+    replaceChildren() { this.children = []; },
+    append(...nodes) { this.children.push(...nodes); },
+  },
+});
+const posted = [];
+const dispatched = [];
+const snippet = '<img src=broken> An excerpt, not an instruction.';
+const fakeChat = { active: "ask" };
+const fakeState = {
+  mode: "chat", tasks: [], me: { providers: ["claude"], exact_effort: true },
+  peers: [Object.assign({ id: "named-peer", chat_context: true, shares: [{ name: "data" }], capabilities: ["copilot"] }, chatResponder)],
+};
+const script = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+const renderer = script.slice(script.indexOf("function chatAskTargets()"), script.indexOf("function updateChatAudience()"));
+const submitter = script.slice(script.indexOf("async function submitComposer("), script.indexOf("// ---------- allowlist ----------"));
+const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
+  [code, renderer, submitter, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
+  {
+    state: fakeState, chat: fakeChat, AbortController,
+    setTimeout(fn) { return queueMicrotask(fn); }, clearTimeout() {},
+    $: (sel) => fields[sel.slice(1)],
+    el: (tag, attrs, ...children) => Object.assign({ tag, children }, attrs),
+    providerLabel: (value) => value, chatName: (id) => id,
+    authLost: false, composerBusy: false, updateComposer() {}, toast() {},
+    upsertTask(task) { dispatched.push(task); },
+    api: async (url, opts) => {
+      posted.push([url, JSON.parse(opts.body)]);
+      if (url.endsWith("context-preview")) return { words: ["server-word"], peers: ["source-peer"] };
+      if (!url.endsWith("ask")) return { sent: 1 };
+      if (!JSON.parse(opts.body).lookup_context) return { target: "named-peer", context: { status: "skipped" } };
+      return { target: "named-peer", context: { status: "available", excerpts: [
+        { text: snippet, source: { peer: "named-peer", share: "data", file: "chat-context/note.txt", line: 2 } },
+      ] } };
+    },
+  },
+);
+
+async function checkChatSubmit() {
+  renderChatAsk();
+  assert.strictEqual(fields["send-btn"].disabled, true, "no implicit recipient");
+  fields["chat-responder"].value = "named-peer:copilot";
+  renderChatAsk();
+  fields["chat-model"].value = "small";
+  renderChatAsk();
+  fields["chat-effort"].value = "high";
+  renderChatAsk();
+  fields["chat-input"].value = "Question";
+  renderChatAsk();
+  assert.strictEqual(fields["send-btn"].disabled, true, "wait for what the lookup would send");
+  await new Promise(setImmediate);
+  assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Question" }]);
+  assert.strictEqual(fields["chat-lookup-preview"].textContent,
+    "Looks up context: the hashed words server-word go to source-peer. A peer can guess common words from them.");
+  await submitComposer();
+  assert.deepStrictEqual(posted.pop(), ["/api/chat/ask", {
+    target: "named-peer", provider: "copilot", prompt: "Question", model: "small", effort: "high",
+    lookup_context: true, context_peers: ["source-peer"],
+  }]);
+  const panel = fields["chat-context"];
+  const excerpt = panel.children[1].children[0].children[0];
+  assert.strictEqual(excerpt.tag, "p");
+  assert.strictEqual(excerpt.text, snippet, "retrieved text is a text property, not markup");
+  assert.strictEqual(dispatched.length, 1);
+  assert.strictEqual(dispatched[0].context, undefined, "context is not stored in tasks");
+  showChatContext({ status: "unavailable", excerpts: [] });
+  assert.strictEqual(panel.children[0].text, "Context is unavailable.");
+  showChatContext();
+  assert(panel.hidden && panel.children.length === 0, "ephemeral results can be cleared");
+  fields["chat-lookup"].checked = false;
+  fields["chat-input"].value = "Without context";
+  renderChatAsk();
+  assert.strictEqual(fields["chat-lookup-preview"].textContent, "No peer will receive a context lookup.");
+  await submitComposer();
+  assert.deepStrictEqual(posted.splice(0), [["/api/chat/ask", {
+    target: "named-peer", provider: "copilot", prompt: "Without context", model: "small", effort: "high",
+    lookup_context: false,
+  }]]);
+  assert(panel.hidden, "opt-out is not shown as a failed lookup");
+  fakeChat.active = "all";
+  fields["chat-input"].value = "Plain text";
+  await submitComposer();
+  assert.deepStrictEqual(posted.pop(), ["/api/chat", { text: "Plain text" }]);
+  console.log("ok: model lists and chat composer");
+}
+checkChatSubmit().catch((error) => { console.error(error); process.exitCode = 1; });

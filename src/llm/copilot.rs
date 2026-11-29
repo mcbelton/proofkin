@@ -16,6 +16,7 @@ use github_copilot_sdk::subscription::RecvErrorKind;
 use github_copilot_sdk::types::{
     McpHttpServerConfig, McpServerConfig, McpStdioServerConfig, MessageOptions,
     PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionId,
+    SystemMessageConfig,
 };
 use github_copilot_sdk::{Client, ClientOptions};
 use serde_json::{Value, json};
@@ -64,6 +65,27 @@ pub(crate) fn available_tools(access: Access) -> Vec<&'static str> {
         tools.extend(SHELL_TOOLS);
     }
     tools
+}
+
+/// What a chat question's model is told instead of the CLI's own system message, which
+/// describes tools a question doesn't have (so some models wrote tool calls as their answer)
+/// and the responder's machine (its folders and session files).
+const QUESTION_SYSTEM: &str = "You answer one question a person asked in a chat. You have no \
+tools, files, workspace or memory here, so don't try to use any or write tool calls: answer \
+directly, in plain text or Markdown, from what you know. If you can't answer without more \
+information, say briefly what you would need.";
+
+/// `config` for a chat question (`question_only`) with [`QUESTION_SYSTEM`] in place of the
+/// CLI's system message; an ordinary task's as it is.
+fn with_question_rules(config: SessionConfig, question_only: bool) -> SessionConfig {
+    if !question_only {
+        return config;
+    }
+    config.with_system_message(
+        SystemMessageConfig::new()
+            .with_mode("replace")
+            .with_content(QUESTION_SYSTEM),
+    )
 }
 
 /// Whether this host can run the Copilot CLI's OS sandbox for shell commands.
@@ -271,22 +293,24 @@ impl CopilotBackend {
             _ => access,
         };
         let policy = AccessPolicy {
+            question_only: task.question_only,
             access,
             workspace: Workspace::new(workspace)
                 .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
         };
-        let mut tools: Vec<String> = available_tools(access)
-            .into_iter()
-            .map(String::from)
-            .collect();
-        tools.extend(mcp_tool_allowlist(mcp));
+        let mut tools = Vec::new();
+        if !task.question_only {
+            tools.extend(available_tools(access).into_iter().map(String::from));
+            tools.extend(mcp_tool_allowlist(mcp));
+        }
         let mut config = SessionConfig::default()
             .with_working_directory(workspace.to_path_buf())
             .with_available_tools(tools)
             .with_permission_handler(Arc::new(policy))
             // A shared repository's own hooks (.github/hooks/) never run for tasks.
             .with_enable_file_hooks(false);
+        config = with_question_rules(config, task.question_only);
         if !mcp.is_empty() {
             config = config
                 .with_mcp_servers(mcp_servers(mcp))
@@ -302,14 +326,15 @@ impl CopilotBackend {
         if !allowed.is_empty() {
             config = config.with_allowed_models(allowed.iter().cloned());
         }
-        // The reasoning effort as the model takes it: one it supports (the nearest below
-        // the one asked for), none if it supports none. A model the list doesn't know
-        // gets it as asked, and if the CLI refuses that, the task runs at the model's own.
+        // Defaults and ordinary tasks still fit effort to the model. An explicit chat
+        // choice must be taken unchanged or refused, including by the CLI itself.
         let mut effort = match (&task.effort, &task.model) {
-            (Some(effort), Some(model)) => match self.efforts_of(model).await {
-                Some(supported) => crate::models::fit_effort(effort, &supported),
-                None => Some(effort.clone()),
-            },
+            (Some(effort), Some(model)) => session_effort(
+                effort,
+                model,
+                self.efforts_of(model).await.as_deref(),
+                task.exact_effort,
+            )?,
             (effort, _) => effort.clone(),
         };
         let without = config.clone();
@@ -319,7 +344,9 @@ impl CopilotBackend {
         let session = match self.client.create_session(config).await {
             Ok(session) => session,
             Err(e)
-                if effort.is_some() && format!("{e:#}").to_ascii_lowercase().contains("effort") =>
+                if !task.exact_effort
+                    && effort.is_some()
+                    && format!("{e:#}").to_ascii_lowercase().contains("effort") =>
             {
                 eprintln!(
                     "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
@@ -381,7 +408,12 @@ impl CopilotBackend {
             Some(reply) => reply.map_err(anyhow::Error::from),
             None => {
                 let _ = session.abort().await;
-                Err(anyhow!("timed out after {TASK_TIMEOUT:?}"))
+                let why = format!("timed out after {TASK_TIMEOUT:?}");
+                Err(if task.question_only {
+                    crate::audit::QuestionFailure::TimedOut.with_detail(why)
+                } else {
+                    anyhow!("{why}")
+                })
             }
         };
         guard.0 = None;
@@ -454,6 +486,25 @@ fn session_usage(metrics: &UsageGetMetricsResult) -> Option<Usage> {
             .filter(|n| n.is_finite() && *n >= 0.0),
         cost_usd: None,
     })
+}
+
+fn session_effort(
+    effort: &str,
+    model: &str,
+    supported: Option<&[String]>,
+    exact: bool,
+) -> Result<Option<String>> {
+    if exact {
+        crate::models::check_exact_effort(
+            crate::llm::Provider::Copilot,
+            Some(model),
+            supported,
+            effort,
+        )?;
+    } else if let Some(levels) = supported {
+        return Ok(crate::models::fit_effort(effort, levels));
+    }
+    Ok(Some(effort.to_owned()))
 }
 
 /// Adds the reasoning effort of a usage event of the session's own agent (not a
@@ -912,6 +963,7 @@ fn millis<T: TryFrom<u64>>(secs: u64) -> Option<T> {
 }
 
 struct AccessPolicy {
+    question_only: bool,
     access: Access,
     workspace: Workspace,
     mcp: BTreeMap<String, McpServer>,
@@ -1036,6 +1088,9 @@ impl PermissionHandler for AccessPolicy {
         _rid: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
+        if self.question_only {
+            return PermissionResult::reject(Some("Tools are disabled for chat questions.".into()));
+        }
         let req = Value::from(&data);
         if crate::profile::env_setting_os("DEBUG_PERMISSIONS").is_some() {
             eprintln!("  copilot: permission request {req}");
@@ -1073,6 +1128,32 @@ mod tests {
     use super::*;
     use PermissionRequestKind::*;
     use serde_json::json;
+
+    #[test]
+    fn an_explicit_chat_effort_is_not_fitted_to_a_copilot_model() {
+        let low = ["low".to_owned()];
+        assert_eq!(
+            session_effort("high", "model-a", Some(&low), true)
+                .unwrap_err()
+                .to_string(),
+            "high isn't supported by model-a"
+        );
+        assert!(session_effort("high", "model-b", Some(&[]), true).is_err());
+        assert_eq!(
+            session_effort("high", "model-a", Some(&low), false)
+                .unwrap()
+                .as_deref(),
+            Some("low"),
+            "default and task behavior is unchanged"
+        );
+        assert_eq!(
+            session_effort("high", "unlisted", None, true)
+                .unwrap()
+                .as_deref(),
+            Some("high"),
+            "let the CLI take or refuse the exact effort when support isn't known"
+        );
+    }
 
     /// A `node` in `dir` that prints `says`, as `node -p process.execPath` prints the
     /// executable it really is.
@@ -1293,6 +1374,23 @@ mod tests {
         assert_eq!(config["mcp-browser"]["env"]["TOKEN"], "t");
         assert_eq!(config["mcp-docs"]["type"], "sse");
         assert_eq!(config["mcp-docs"]["tools"], json!(["*"]));
+    }
+
+    #[test]
+    fn a_chat_questions_model_is_told_it_has_no_tools_instead_of_the_clis_system_message() {
+        let question = with_question_rules(SessionConfig::default(), true);
+        let system = question
+            .system_message
+            .expect("a question's own system message");
+        assert_eq!(system.mode.as_deref(), Some("replace"));
+        let text = system.content.unwrap_or_default();
+        assert!(
+            text.contains("no tools") && text.contains("tool calls"),
+            "{text}"
+        );
+        // An ordinary task keeps the CLI's system message, with its tools.
+        let task = with_question_rules(SessionConfig::default(), false);
+        assert!(task.system_message.is_none());
     }
 
     #[test]

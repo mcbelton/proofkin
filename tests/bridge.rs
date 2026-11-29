@@ -152,3 +152,18 @@ fn claude_tool_policy_confines_paths_and_tools() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn codex_questions_ignore_user_config_without_changing_tasks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_codex.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
