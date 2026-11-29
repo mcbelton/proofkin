@@ -1219,6 +1219,7 @@ async fn start_inner(
             get(plan_draft_options).post(draft_plan_route),
         )
         .route("/api/github", get(github_state))
+        .route("/api/github/copilot-review", put(github_copilot_review))
         .route("/api/github/login", post(github_sign_in))
         .route("/api/github/login/new", post(github_sign_in_new))
         .route("/api/github/grant", post(github_grant))
@@ -3728,9 +3729,21 @@ async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError
         "accounts": accounts,
         "repos": repos,
         "serving": s.info.serving,
+        "copilot_review": profile.config.copilot_review,
         // A sign-in that waits for its code to be entered on GitHub, or the last one.
         "flow": s.gh.current(),
     })))
+}
+
+async fn github_copilot_review(
+    State(s): State<AppState>,
+    Json(body): Json<ToggleBody>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_copilot_review(body.enabled)
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "copilot_review": body.enabled })))
 }
 
 #[derive(Deserialize)]

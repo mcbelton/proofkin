@@ -600,13 +600,13 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
     if cfg!(windows) {
         std::fs::write(
             &fake,
-            format!("@echo off\r\necho %* > \"{0}\"\r\necho token=%GH_TOKEN% host=%GH_HOST%>> \"{0}\"\r\necho https://github.com/acme/app/pull/7\r\n", record.display()),
+            format!("@echo off\r\necho %* > \"{0}\"\r\necho token=%GH_TOKEN% host=%GH_HOST%>> \"{0}\"\r\nfindstr \"^\" >> \"{0}\"\r\necho https://github.com/acme/app/pull/7\r\n", record.display()),
         )
         .unwrap();
     } else {
         std::fs::write(
             &fake,
-            format!("#!/bin/sh\necho \"$@\" > '{0}'\necho \"token=$GH_TOKEN host=$GH_HOST\" >> '{0}'\necho https://github.com/acme/app/pull/7\n", record.display()),
+            format!("#!/bin/sh\necho \"$@\" > '{0}'\necho \"token=$GH_TOKEN host=$GH_HOST\" >> '{0}'\ncat >> '{0}'\necho https://github.com/acme/app/pull/7\n", record.display()),
         )
         .unwrap();
         #[cfg(unix)]
@@ -617,8 +617,9 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
     }
     // SAFETY: this test binary has a single test, so nothing reads the environment concurrently.
     unsafe { std::env::set_var("PROOFKIN_GH", &fake) };
+    let body = "Made by agents.\n\nIncludes signed evidence.\n";
     let pr = creds
-        .create_pr(&repo, "p2p/boss/1-1", "Add the feature", "Made by agents.")
+        .create_pr(&repo, "p2p/boss/1-1", "Add the feature", body)
         .await
         .unwrap();
     assert_eq!(pr, "https://github.com/acme/app/pull/7");
@@ -628,10 +629,18 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
         "--repo github.com/acme/app",
         "--base main",
         "--head p2p/boss/1-1",
+        "--body-file -",
         "token=t0k3n-never-stored",
         "host=github.com",
     ] {
         assert!(call.contains(part), "{part:?} in {call}");
+    }
+
+    for line in ["Made by agents.", "Includes signed evidence."] {
+        assert!(
+            call.lines().any(|actual| actual == line),
+            "{line:?} in {call}"
+        );
     }
 
     // The tracker's GraphQL goes through gh too: the request on stdin, the token in

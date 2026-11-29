@@ -297,6 +297,9 @@ pub struct ProfileConfig {
     /// GitHub account for repositories (clone, sync, push branches, open PRs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubAuth>,
+    /// Ask GitHub Copilot to review the pull requests this profile's plan steps open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copilot_review: bool,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,10 +474,21 @@ impl Profile {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        self.write_config()
+    }
+
+    pub fn set_copilot_review(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.copilot_review = enabled;
+        profile.write_config()
+    }
+
+    fn write_config(&self) -> Result<()> {
         let file = self.dir.join("profile.json");
-        std::fs::write(&file, serde_json::to_string_pretty(&self.config)? + "\n")
-            .with_context(|| format!("writing {}", file.display()))
+        let text = serde_json::to_string_pretty(&self.config)? + "\n";
+        crate::store::write_atomic_private(&file, text.as_bytes())
     }
 
     /// This profile's private config/state directory for `provider` (created on demand).

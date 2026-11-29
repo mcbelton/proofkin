@@ -3299,7 +3299,8 @@ async function loadGithub() {
   $("#link-repo-btn").hidden = !signedIn;
   if (!signedIn) {
     box.append(el("p", { class: "muted small", text: "Sign in to clone your repositories, let agents work on them on their own branches, and open pull requests." }),
-      el("button", { type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"));
+      el("button", { type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
+      githubCopilotReview());
     return;
   }
   box.append(el("p", { class: "small" }, github.account.user
@@ -3308,6 +3309,7 @@ async function loadGithub() {
     : `Uses ${github.account.owner}'s GitHub account (digital worker)`));
   if (github.account.user) box.append(el("div", { id: "github-scopes" }));
   renderGithubScopes();
+  box.append(githubCopilotReview());
   // A sign-in still waits for its code (e.g. the page was reloaded): show it again, unless
   // it is the one just closed here (it reads as waiting until gh is switched back).
   if (github.flow?.state === "waiting" && !$("#gh-flow-dialog").open && github.flow.code !== ghFlow?.code) {
@@ -3335,6 +3337,33 @@ async function loadGithub() {
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
   }
+}
+
+function githubCopilotReview() {
+  const error = el("p", { class: "form-error", role: "alert" });
+  const saving = el("span", { class: "muted small", role: "status" });
+  const toggle = el("input", { type: "checkbox", role: "switch", "aria-describedby": "github-copilot-review-hint" });
+  toggle.checked = github.copilot_review;
+  toggle.addEventListener("change", async () => {
+    const enabled = toggle.checked;
+    error.textContent = "";
+    toggle.disabled = true;
+    saving.textContent = "Saving…";
+    try {
+      const saved = await api("/api/github/copilot-review", { method: "PUT", body: JSON.stringify({ enabled }) });
+      github.copilot_review = toggle.checked = saved.copilot_review;
+    } catch (err) {
+      toggle.checked = github.copilot_review;
+      error.textContent = err.message;
+    } finally {
+      toggle.disabled = false;
+      saving.textContent = "";
+    }
+  });
+  return el("div", {},
+    el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request"),
+    el("p", { class: "muted small", id: "github-copilot-review-hint", text: "For pull requests opened by this agent's plan steps. Your repository must support Copilot code review." }),
+    saving, error);
 }
 
 /// Says where each listed task branch's work is (a pull request open or merged, its

@@ -574,6 +574,13 @@ enum GithubCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Ask Copilot to review pull requests opened by this profile's plan steps (default: off).
+    CopilotReview {
+        #[arg(value_parser = ["on", "off"])]
+        setting: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     Logout {
         #[command(flatten)]
         profile: ProfileArg,
@@ -3128,6 +3135,14 @@ async fn run_github(command: GithubCommand) -> Result<()> {
                     a.scopes.join(", ")
                 );
             }
+        }
+        GithubCommand::CopilotReview { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            profile.set_copilot_review(setting == "on")?;
+            println!(
+                "profile '{}': automatic Copilot pull request review is {setting}",
+                profile.name
+            );
         }
         GithubCommand::Logout { profile } => {
             let mut profile = Profile::open(&profile.name)?;

@@ -453,7 +453,19 @@ const planBuilder = (() => {
     });
     items.push(field(`${k}-issue`, "Its issue", issue, "An issue of the tracker's repository it works on; without one, a tracked run gives it a sub-issue"));
     set += Boolean(issue.value);
-    if (s.pr) return details(`${k}-more`, `More options${set ? ` (${set} set)` : ""}`, items);
+    if (s.pr) {
+      const draft = planText.valuesOf(s, "draft")[0] === "on";
+      const toggle = el("input", { type: "checkbox", checked: draft, "aria-describedby": `${k}-draft-hint` });
+      toggle.addEventListener("change", () => {
+        planText.setValues(s, "draft", toggle.checked ? "on" : null);
+        changed(true);
+      });
+      items.push(el("div", {},
+        el("label", { class: "check" }, toggle, "Open as a draft"),
+        el("p", { class: "muted small", id: `${k}-draft-hint`, text: "The step marks it ready for review once it can." })));
+      set += Number(draft);
+      return details(`${k}-more`, `More options${set ? ` (${set} set)` : ""}`, items);
+    }
     // Microsoft 365 Copilot answers a @workiq step: no provider, model, folder or tools of its
     // own, but its answer can be kept as knowledge.
     if (!s.team && planText.isWorkiq(s.target)) {
@@ -626,16 +638,17 @@ const planBuilder = (() => {
     s.approve = kind === "signoff";
     s.team = kind === "team";
     s.pr = kind === "pr";
-    // Only a pull request step asks for reviews, and only a sign-off for changes.
-    if (kind !== "pr") planText.setValues(s, "reviewers", null);
+    const prOptions = ["reviewers", "update", "comments", "draft"];
+    if (kind !== "pr") {
+      for (const option of prOptions) planText.setValues(s, option, null);
+    }
     if (kind !== "signoff") planText.setValues(s, "changes", null);
     if (kind === "pr") {
-      // Opened from the work before it: only a time limit, an issue and its reviewers.
       s.target = null;
       s.using = null;
       for (const word of [...s.options]) {
         const option = word.slice(0, word.indexOf("="));
-        if (!["timeout", "issue", "reviewers", "reviewer"].includes(option)) planText.setValues(s, option, null);
+        if (!["timeout", "issue", "reviewer", ...prOptions].includes(option)) planText.setValues(s, option, null);
       }
     } else if (kind === "signoff") {
       // A person's decision: no folder, checks, retries, patch, saved result, tools, agent or search.
