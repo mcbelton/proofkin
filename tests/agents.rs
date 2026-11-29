@@ -3824,6 +3824,116 @@ async fn run_saved(boss: &Agent, profile: &Profile, text: &str) -> RunRecord {
         .expect("the run finished")
 }
 
+#[derive(Default)]
+struct RetroModel(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Executor for RetroModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        assert_eq!(ctx.access, Access::ReadOnly);
+        assert_eq!(std::fs::read_dir(&ctx.workspace)?.count(), 0);
+        self.0.lock().unwrap().push(task.prompt.clone());
+        Ok(Ran::new(
+            r#"["Run the quick checks before making dependent steps wait."]"#,
+            None,
+        ))
+    }
+}
+
+/// The boss learns from a failure even though the next step never ran. The earlier failed
+/// check attempt, not the worker's output, reaches its own model and informs the next draft.
+#[tokio::test]
+async fn a_failed_plan_teaches_the_boss_and_the_next_draft_reads_its_lesson() {
+    use proofkin::plan_draft::{Available, Request, prompt};
+    use proofkin::profile::CopilotAuth;
+
+    const LESSON: &str = "Run the quick checks before making dependent steps wait.";
+    const OUTPUT: &str = "private-step-result-marker";
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let mut profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.config.copilot = Some(CopilotAuth::Token {
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    let model = Arc::new(RetroModel::default());
+    let mut boss = Node::new("boss");
+    boss.executor = Some(model.clone());
+    let worker = checked_worker("worker", repo.path(), "missing.txt", &mut boss);
+    let (worker, mut events) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let run = run_saved(&boss, &profile, &format!(
+        "claim: tested The check passes\nverify @worker:app verify=test attempts=2 claims=tested {OUTPUT}\nship after verify @worker:app Ship it",
+    )).await;
+    assert!(!run.passed());
+    assert!(
+        matches!(state_in(&run, "verify"), StepState::Failed { error, .. } if error.contains(OUTPUT))
+    );
+    assert!(matches!(state_in(&run, "ship"), StepState::Skipped { .. }));
+    assert_eq!(tasked(&mut events), ["verify"]);
+    {
+        let asked = model.0.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        let facts: serde_json::Value = serde_json::from_str(
+            asked[0]
+                .split_once("<external_content source=\"plan run facts\">\n")
+                .unwrap()
+                .1
+                .split_once("\n</external_content>")
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let attempt = &facts["steps"][0]["executions"][0]["attempts"]["1"];
+        assert_eq!(attempt["reason"], "checks_failed");
+        assert_eq!(attempt["checks"][0]["name"], "test");
+        assert_eq!(attempt["checks"][0]["passed"], false);
+        assert!(attempt["checks"][0]["millis"].is_u64());
+        assert_eq!(
+            facts["steps"][0]["executions"][0]["attempts"]["2"]["reason"],
+            "checks_failed"
+        );
+        assert_eq!(facts["steps"][1]["status"], "skipped");
+        assert!(!asked[0].contains(OUTPUT));
+    }
+    let note = profile.knowledge().read(proofkin::retro::TOPIC).unwrap();
+    let lessons: Vec<_> = proofkin::retro::lessons(&note).collect();
+    assert_eq!(lessons.len(), 1);
+    assert_eq!(lessons[0].run, run.id);
+    assert_eq!(lessons[0].text, LESSON);
+    let saved = RunRecord::load(&profile.runs_dir(), &run.id).unwrap();
+    assert!(
+        saved
+            .render_markdown()
+            .ends_with(&format!("## Lessons\n\n- {LESSON}\n"))
+    );
+    let available = Available::of(
+        &profile,
+        boss.peers(),
+        SquadStore::default(),
+        proofkin::plan::Recipients::of(&boss, &profile),
+    )
+    .await;
+    let draft_prompt = prompt(
+        &Request {
+            goal: "Plan the next release".into(),
+            ..Default::default()
+        },
+        &available,
+    );
+    assert!(draft_prompt.contains(&format!(
+        "<external_content source=\"knowledge:plan-lessons\">\n- {LESSON}\n</external_content>"
+    )));
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 /// Run `id` of `profile` resumed by `boss` as `ask` asks: the new run, saved, and what its
 /// steps' cards said while they ran.
 async fn resume_saved(

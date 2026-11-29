@@ -1,5 +1,7 @@
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,7 +127,7 @@ enum Command {
     Spec(SpecCommand),
     /// Plans: have the profile's model draft one from a goal or an issue, for you to
     /// review and run.
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "plans")]
     Plan(PlanCommand),
     /// The design package (architecture, ADRs, diagrams, data dictionary, data flows,
     /// threat model, test and operations plans) and the review pack (decks per
@@ -157,6 +159,15 @@ enum Command {
     /// Operations: health report and incidents.
     #[command(subcommand)]
     Ops(OpsCommand),
+    /// Open a running agent's web UI in the default browser.
+    Open {
+        /// Profile of the running agent.
+        #[arg(long)]
+        profile: String,
+        /// Print the private link instead of opening a browser.
+        #[arg(long)]
+        print: bool,
+    },
     /// Let other agents (VS Code, Claude Code, any MCP or A2A client on this computer)
     /// hand work to this profile's peers: turns it on and shows the token and how to
     /// set up clients. They run tasks and plans on peers, never on this computer.
@@ -469,8 +480,12 @@ enum KbCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Remove a topic, or one lesson from plan-lessons.
     Remove {
         topic: String,
+        /// The id shown after lesson: in the output of kb show plan-lessons.
+        #[arg(long, value_name = "ID")]
+        lesson: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -996,60 +1011,70 @@ Open <out>/index.html in a browser. For PowerPoint, the decks are Marp Markdown:
 
 #[derive(Subcommand)]
 enum PlanCommand {
+    /// Turn plan retrospectives on or off for this profile.
+    Retro {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Have the profile's own model draft a plan: from a goal in your words, an issue of
     /// the tracker's repository, or a plan and a note that says what should change.
     #[command(after_help = "\
 The model gets how plans are written and what this agent may use, as the plan check sees
 it: the peers connected within --wait (their roles, providers, folders, access, checks and
 MCP servers, by name), squads, skills, agents, knowledge topic names, whether Work IQ is
-signed in and the tracker's repository; with --issue, the issue's text, as external
-content. Never file contents, knowledge text, tokens or Microsoft 365 content: it works
-read-only in an empty folder with no tools, and secrets in the goal are redacted. The plan
-is checked as /plan and Run plan check it; while it has errors the model is told them and
-writes it again, at most 3 tries in all. Drafting runs nothing: the plan goes to stdout
-(or --out), then its problems (to stderr); it exits 1 when errors remain. Review it, then
-run it with /plan <file>, or paste it in the web UI's Plan mode. Each draft is recorded in
-the audit (proofkin audit), with the goal's SHA-256, not its text.
+signed in and the tracker's repository. The newest planning lessons and, with --issue, the
+issue's text are external content. Never file contents, other knowledge text, tokens or
+Microsoft 365 content: it works read-only in an empty folder with no tools, and secrets in
+the goal are redacted. The plan is checked as /plan and Run plan check it; while it has
+errors the model is told them and writes it again, at most 3 tries in all. Drafting runs
+nothing: the plan goes to stdout (or --out), then its problems (to stderr); it exits 1 when
+errors remain. Review it, then run it with /plan <file>, or paste it in the web UI's Plan
+mode. The audit (proofkin audit) records each draft with the goal's SHA-256, not its text.
 examples:
   proofkin plan draft \"Add CSV export to the reports page, with tests\" --profile boss > csv.plan
   proofkin plan draft --issue 42 --using claude --profile boss --out issue-42.plan
   proofkin plan draft --from csv.plan --note \"add a review by #qa before the sign-off\" --profile boss --out csv.plan")]
-    Draft {
-        /// What the plan should do, in your words (at most 4000 characters).
-        goal: Option<String>,
-        /// The issue of the tracker's repository the plan is for (N of #N).
-        #[arg(long, value_name = "N")]
-        issue: Option<u64>,
-        /// The provider whose model writes it (default: the first the profile is signed
-        /// in to).
-        #[arg(long, value_enum)]
-        using: Option<Provider>,
-        /// The model that writes it (default: the profile's default for the provider).
-        #[arg(long, value_name = "NAME")]
-        model: Option<String>,
-        /// Its reasoning effort (default: the profile's default for the provider).
-        #[arg(long, value_name = "LEVEL")]
-        effort: Option<String>,
-        /// A plan file to change, as --note says.
-        #[arg(long, value_name = "FILE", requires = "note")]
-        from: Option<PathBuf>,
-        /// What should change in the plan --from gives.
-        #[arg(long, requires = "from")]
-        note: Option<String>,
-        /// Write the plan to this file instead of stdout.
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-        /// Seconds to wait for the profile's peers to connect.
-        #[arg(long, default_value_t = 10)]
-        wait: u64,
-        /// How to reach peers: over the internet or direct IPs only.
-        #[arg(long, value_enum, default_value_t = Network::Internet)]
-        network: Network,
-        #[command(flatten)]
-        profile: ProfileArg,
-        #[command(flatten)]
-        bridge: BridgeArg,
-    },
+    Draft(Box<PlanDraftArgs>),
+}
+
+#[derive(ClapArgs)]
+struct PlanDraftArgs {
+    /// What the plan should do, in your words (at most 4000 characters).
+    goal: Option<String>,
+    /// The issue of the tracker's repository the plan is for (N of #N).
+    #[arg(long, value_name = "N")]
+    issue: Option<u64>,
+    /// The provider whose model writes it (default: the first the profile is signed
+    /// in to).
+    #[arg(long, value_enum)]
+    using: Option<Provider>,
+    /// The model that writes it (default: the profile's default for the provider).
+    #[arg(long, value_name = "NAME")]
+    model: Option<String>,
+    /// Its reasoning effort (default: the profile's default for the provider).
+    #[arg(long, value_name = "LEVEL")]
+    effort: Option<String>,
+    /// A plan file to change, as --note says.
+    #[arg(long, value_name = "FILE", requires = "note")]
+    from: Option<PathBuf>,
+    /// What should change in the plan --from gives.
+    #[arg(long, requires = "from")]
+    note: Option<String>,
+    /// Write the plan to this file instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Seconds to wait for the profile's peers to connect.
+    #[arg(long, default_value_t = 10)]
+    wait: u64,
+    /// How to reach peers: over the internet or direct IPs only.
+    #[arg(long, value_enum, default_value_t = Network::Internet)]
+    network: Network,
+    #[command(flatten)]
+    profile: ProfileArg,
+    #[command(flatten)]
+    bridge: BridgeArg,
 }
 
 #[derive(Subcommand)]
@@ -1820,7 +1845,7 @@ struct RunArgs {
     /// Port for the web UI (default: any free port).
     #[arg(long, default_value_t = 0, requires = "ui")]
     ui_port: u16,
-    /// Don't open the web UI in the browser automatically; just print its link.
+    /// Don't open the web UI in the browser automatically.
     #[arg(long, requires = "ui")]
     no_open: bool,
     #[command(flatten)]
@@ -1828,20 +1853,39 @@ struct RunArgs {
 }
 
 /// Opens `url` in the default browser.
-fn open_browser(url: &str) {
-    let result = if cfg!(windows) {
+fn open_browser(url: &str) -> std::io::Result<()> {
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
         // `start` treats the first quoted argument as a window title.
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
+        ("cmd", &["/C", "start", ""])
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
+        ("open", &[])
     } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
+        ("xdg-open", &[])
     };
-    if result.is_err() {
-        eprintln!("could not open a browser; open the link above manually");
+    // Some browser launchers echo their arguments on failure.
+    std::process::Command::new(program)
+        .args(args)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+async fn run_open(name: &str, print: bool) -> Result<()> {
+    let profile = Profile::open(name)?;
+    let Some(link) = proofkin::ui::running_link(&profile).await? else {
+        let start = format!("proofkin --name {name} --ui");
+        bail!("no agent for profile '{name}' is running with --ui; start one with: {start}");
+    };
+    if print {
+        println!("{link}");
+    } else {
+        open_browser(&link).with_context(|| {
+            format!("could not open a browser; run: proofkin open --profile {name} --print")
+        })?;
     }
+    Ok(())
 }
 
 #[tokio::main]
@@ -1875,6 +1919,7 @@ async fn main() -> Result<()> {
         Some(Command::Monitor(command)) => run_monitor(command),
         Some(Command::Schedule(command)) => run_schedule(command),
         Some(Command::Ops(command)) => run_ops(command),
+        Some(Command::Open { profile, print }) => run_open(&profile, print).await,
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
@@ -2682,8 +2727,20 @@ async fn run_kb(command: KbCommand) -> Result<()> {
             profile.knowledge().write(&topic, &text, "added by hand")?;
             println!("profile '{}': saved topic {topic}", profile.name);
         }
-        KbCommand::Remove { topic, profile } => {
-            if !Profile::open(&profile.name)?.knowledge().remove(&topic)? {
+        KbCommand::Remove {
+            topic,
+            lesson,
+            profile,
+        } => {
+            let kb = Profile::open(&profile.name)?.knowledge();
+            if let Some(id) = lesson {
+                if topic != proofkin::retro::TOPIC {
+                    bail!("--lesson is for the plan-lessons topic");
+                }
+                if !proofkin::retro::remove(&kb, &id)? {
+                    bail!("there is no lesson '{id}' in plan-lessons");
+                }
+            } else if !kb.remove(&topic)? {
                 bail!("there is no topic '{topic}'");
             }
         }
@@ -3512,20 +3569,28 @@ fn run_connect(profile: &str, new: bool, off: bool) -> Result<()> {
 
 async fn run_plan_command(command: PlanCommand) -> Result<()> {
     match command {
-        PlanCommand::Draft {
-            goal,
-            issue,
-            using,
-            model,
-            effort,
-            from,
-            note,
-            out,
-            wait,
-            network,
-            profile,
-            bridge,
-        } => {
+        PlanCommand::Retro { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            proofkin::retro::set_enabled(&profile, enabled)?;
+            let state = if enabled { "on" } else { "off" };
+            println!("Plan retrospectives are {state} for '{}'.", profile.name);
+        }
+        PlanCommand::Draft(args) => {
+            let PlanDraftArgs {
+                goal,
+                issue,
+                using,
+                model,
+                effort,
+                from,
+                note,
+                out,
+                wait,
+                network,
+                profile,
+                bridge,
+            } = *args;
             let profile = Profile::open(&profile.name)?;
             let plan = match &from {
                 Some(file) => Some(
@@ -5643,16 +5708,28 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         let local = executor.clone().map(|e| e as Arc<dyn Executor>);
         let bind = SocketAddr::from(([127, 0, 0, 1], args.ui_port));
         let server = proofkin::ui::start(agent.clone(), events, info, local, bind).await?;
-        println!("web UI: {}", server.url);
-        println!("(the link includes a private access token; press Ctrl+C to stop the agent)");
-        if !args.no_open {
-            open_browser(&server.url);
+        let open = format!("proofkin open --profile {}", profile.name);
+        if std::io::stdout().is_terminal() {
+            println!("web UI: {}", server.url);
+            println!("(the link includes a private access token)");
+        } else {
+            let (address, _) = server.url.split_once('#').expect("UI link has a fragment");
+            println!("web UI: {address}");
+            println!("Run {open} to open it.");
         }
-        tokio::signal::ctrl_c().await?;
+        println!("Press Ctrl+C to stop the agent.");
+        if !args.no_open
+            && let Err(e) = open_browser(&server.url)
+        {
+            eprintln!("could not open a browser: {e}; run {open} --print to get the link");
+        }
+        let interrupted = tokio::signal::ctrl_c().await;
         if let Some(workers) = &workers {
             workers.stop_all().await;
         }
         agent.shutdown().await;
+        server.stopped().await?;
+        interrupted?;
         return Ok(());
     }
     start_schedules(&profile, &agent)?;
@@ -5929,6 +6006,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                             recipients,
                             work_context: work,
                             notices: proofkin::plan::notices(&profile, &plan),
+                            retro: proofkin::retro::Trace::new(&plan),
                             ..Default::default()
                         };
                         let n = tasks.spawn(
@@ -5957,6 +6035,15 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                         claim.claim.text
                                     );
                                 }
+                                proofkin::retro::finish(
+                                    agent.local_executor(),
+                                    &profile,
+                                    &ready,
+                                    &ctx.retro,
+                                    &mut run,
+                                    |line| eprintln!("{line}"),
+                                )
+                                .await;
                                 match run.save(&runs_dir) {
                                     Ok(report) => println!("  report: {}", report.display()),
                                     Err(e) => eprintln!("could not save the run: {e:#}"),

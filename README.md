@@ -602,6 +602,8 @@ In terminal 2, once `+ worker` appears:
 | `/ask <provider> [--model <name>] [--effort <level>] <prompt>` | Run a task locally (needs `--providers`), on that model and [reasoning effort](#models) if given |
 | `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down |
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`), in dependency order |
+| `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
+| `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `/squads` | List your squads and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -889,6 +891,31 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   steps its work could be sent back to, what would run then and the other peers and
   folders the plan check accepts for it; or why it can't be resumed (`refused`).
 
+#### Plans learn from their runs
+
+When a plan finishes, whatever its verdict, the boss's own model writes up to five
+one-line suggestions for future plans. It uses runtime facts: which peers ran the steps,
+how long they took, why attempts ended, check results and times, sign-off rounds and notes,
+and moves between squad members. It never sees step output, check output or Microsoft 365
+content. Failure reasons are redacted and limited to 300 characters; notes from sign-offs
+on marked work are left out.
+
+New lessons appear at the end of the run's report under **Lessons** and go into the
+**Knowledge** topic `plan-lessons`, with the run's id and date. A lesson already there
+(ignoring case and punctuation) isn't added twice. The topic keeps the newest 50 and
+retains Microsoft 365 sensitivity labels from the runs, so a step's `context=` only
+shares it with recipients who may have those labels, as with `save=`. The drafter
+reads the newest 20 as advice; they don't change the plan check.
+
+Add `retro: off` to a plan to skip that run's retrospective, or use
+`proofkin plans retro off --profile P` to stop writing lessons for that profile (`on`
+to start again). A profile with no model signed in skips retrospectives and says so once.
+Existing lessons remain. To remove an individual lesson, open `plan-lessons` in
+**Knowledge** and choose **Delete lesson**, or find its id after `lesson:` in
+`proofkin kb show plan-lessons --profile P` and run
+`proofkin kb remove plan-lessons --lesson ID --profile P`. Removing a lesson doesn't
+rewrite the report of the run that added it.
+
 #### Drafting a plan with a model
 
 Your profile's own model can write a plan for you, from a goal in your words or from a
@@ -968,7 +995,9 @@ plan, then run it yourself.
   - whether Work IQ is signed in and changes are on;
   - the main tracker and, if linked, the tasks tracker's repository and visibility;
   - the playbooks, including `brief` as an example of work outside a code repository.
-- Never file contents, knowledge text, tokens, Microsoft 365 content or past results. The
+- **Lessons from earlier runs:** the newest 20 planning lessons, as external content.
+  They advise the draft without granting access or changing the plan check.
+- Never file contents, other knowledge text, tokens, Microsoft 365 content or past step results. The
   model works read-only in an empty folder with no tools, as a [factory](#the-agent-factory)
   draft's does. Since it is the profile's own model, an agent that runs no tasks for
   peers (no `--providers`) can still draft.
@@ -1385,6 +1414,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
 | `track: #N`, `track: title` or `track: off` | Chooses how the run is [tracked on GitHub](#tracked-work). |
+| `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to the tracker's repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
@@ -2553,7 +2583,8 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--bridge <PATH>` | `bridge/index.mjs` in this repo (env `PROOFKIN_BRIDGE`) | Node bridge script |
 | `--ui` | off | Open the [web UI](#web-ui) instead of the terminal prompt |
 | `--ui-port <PORT>` | random | Port for the web UI on 127.0.0.1 (needs `--ui`) |
-| `--no-open` | off | Print the web UI link without opening a browser (needs `--ui`) |
+| `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
+| `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its link |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
@@ -2578,6 +2609,17 @@ Add `--ui` to any agent to drive it from a browser instead of the terminal promp
 proofkin --name me --providers copilot --serve --ui
 # web UI: http://127.0.0.1:53817/#t=3f9c…   (opens in your default browser)
 ```
+
+From another terminal, open the running agent's UI by profile (the name passed to
+`--profile`, or `--name` if you left `--profile` out). This also works when the agent was
+started with `--no-open` or runs in the background:
+
+```powershell
+proofkin open --profile me
+proofkin open --profile me --print   # prints the private link instead
+```
+
+If the agent isn't running with `--ui`, `proofkin open` tells you how to start it.
 
 - **Connected peers** with the providers they serve and how busy they are ("idle",
   "1/2 busy", "2/2 busy · 1 waiting"; hover for how many of those tasks are yours), live.
@@ -2868,12 +2910,16 @@ layout, tokens, components, states, forms, microcopy, accessibility and a defini
 done for UI changes).
 
 Security: the UI listens on `127.0.0.1` only. Each run creates a new random access token,
-passed in the link's `#t=` fragment (never sent in requests or logged; the page moves it to
-session storage and removes it from the address bar). API calls without it get `401`.
+passed in the link's `#t=` fragment (not sent in the URL of the page request; the page moves
+it to session storage and removes it from the address bar). API calls without the token get
+`401`. The link is kept in the profile's `ui-link` file, next to `ui-port`, readable only by
+the profile's user, like its keys (0600 on Unix). It is not logged or printed to redirected
+startup output. The agent removes `ui-link` when it stops normally; if a crash leaves it
+behind, `proofkin open` checks the link with the agent before opening or printing it.
 Requests whose `Host` isn't `127.0.0.1`/`localhost` are refused (DNS-rebinding defense).
 Pages are served with a strict Content-Security-Policy and all peer text is rendered as
 text, never HTML. Restarting the agent invalidates old links: a page still open says so at
-its top and takes the new link pasted there.
+its top, shows the `proofkin open` command for its profile, and takes the new link pasted there.
 Press Ctrl+C in the terminal to stop the agent.
 
 ## Connect other agents (MCP and A2A)
@@ -3124,8 +3170,9 @@ against call budgets.
   and every file matches ([The agent factory](#the-agent-factory)).
 - A plan your model drafts is data: the model works read-only in an empty folder with no
   tools, and sees names (peers, folders, checks, skills, topics), never file contents,
-  knowledge text, tokens or Microsoft 365 content. Secrets in the goal are redacted, and an
-  issue's text comes as external content. Drafting runs, grants and sends nothing: only your
+  knowledge text other than planning lessons, tokens or Microsoft 365 content. Secrets in the
+  goal are redacted; an issue's text and earlier runs' lessons come as external content.
+  Drafting runs, grants and sends nothing: only your
   **Run plan** (or `/plan`) starts it, through the plan check
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
 

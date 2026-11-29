@@ -583,6 +583,9 @@ pub struct Plan {
     /// has a tracker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
+    /// Don't write a retrospective for this run (`retro: off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retro_off: bool,
     /// The model for model steps that don't set `model=`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -609,6 +612,7 @@ impl Plan {
         let mut steps = Vec::new();
         let mut claims = Vec::new();
         let mut track = None;
+        let mut retro_off = false;
         let mut model = None;
         let mut effort = None;
         let mut kind = None;
@@ -632,6 +636,8 @@ impl Plan {
                 } else {
                     parse_track(rest).map(|t| track = Some(t))
                 }
+            } else if let Some(rest) = line.strip_prefix("retro:") {
+                crate::retro::parse_setting(rest, &mut retro_off)
             } else if let Some(rest) = line.strip_prefix("model:") {
                 if model.is_some() {
                     Err(anyhow!("model: is given twice; a plan has one"))
@@ -678,6 +684,7 @@ impl Plan {
             claims,
             steps,
             track,
+            retro_off,
             model,
             effort,
             kind,
@@ -1315,6 +1322,7 @@ const STEP_OPTIONS: &[&str] = &[
 pub const FORMAT: &str = "\
 One setting, claim, step or comment per line:
 - `// comment`: ignored.
+- `retro: off`: don't write planning lessons after this run; at most one.
 - `kind: bug|feature|enhancement|docs|task`: what kind of work the plan is, at most one, \
 before the claims and steps: `bug` (something that works wrong), `feature` (something new), \
 `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
@@ -3289,6 +3297,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         claims: Vec::new(),
         steps: run.steps.iter().map(|s| s.step.clone()).collect(),
         track: None,
+        retro_off: false,
         model: None,
         effort: None,
         kind: None,
@@ -3514,6 +3523,7 @@ impl ReadyRun {
             work_context: self.work.clone(),
             work_log: WorkLog::default(),
             notices: self.notices.clone(),
+            retro: crate::retro::Trace::new(&self.plan),
             ..RunContext::default()
         };
         let states = run_plan_with(agent, &self.squads, &self.ready, &ctx, |step, state| {
@@ -3542,6 +3552,15 @@ impl ReadyRun {
             }
             run.tracked = Some(tracked);
         }
+        crate::retro::finish(
+            agent.local_executor(),
+            &self.profile,
+            &self.ready,
+            &ctx.retro,
+            &mut run,
+            |line| eprintln!("{line}"),
+        )
+        .await;
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }
@@ -3597,6 +3616,8 @@ pub struct RunContext {
     /// Where each `approve @me` sign-off is also told in Microsoft 365, when the profile
     /// turned that on (see [`notices`]).
     pub notices: Option<Arc<Notifier>>,
+    /// Output-free facts for a retrospective once the run ends.
+    pub retro: crate::retro::Trace,
 }
 
 /// A step's work as it was sent: a run keeps it to go on after its agent restarts,
@@ -3712,6 +3733,15 @@ impl WorkLog {
             .insert(step.to_owned(), record);
     }
 
+    fn labels(&self, step: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(step)
+            .map(|r| r.labels.clone())
+            .unwrap_or_default()
+    }
+
     /// What was found so far, by step.
     pub fn records(&self) -> BTreeMap<String, WorkRecord> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -3791,6 +3821,7 @@ fn rejoin(
     agent: &Agent,
     sent: SentStep,
     progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
+    retro: &crate::retro::Trace,
     step: &str,
 ) -> (String, Work) {
     let peer = sent
@@ -3801,10 +3832,7 @@ fn rejoin(
     let work: Work = match (sent.work, peer) {
         (SentWork::Task { task, origin }, Some(peer)) => {
             let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
-            let (tx, id) = (progress.clone(), step.to_owned());
-            Box::pin(delegation.finish(move |p| {
-                let _ = tx.send((id.clone(), p));
-            }))
+            Box::pin(delegation.finish(retro.clone().reporting(step.to_owned(), progress.clone())))
         }
         (SentWork::Task { .. }, None) => {
             Box::pin(async { Err(anyhow!("it isn't known which peer has its task")) })
@@ -4397,7 +4425,7 @@ pub async fn run_plan_with(
                     if let SentWork::Approval { text, .. } = &sent.work {
                         asked_texts.insert(step.id.clone(), text.clone());
                     }
-                    let (peer_name, work) = rejoin(agent, sent, &progress_tx, &step.id);
+                    let (peer_name, work) = rejoin(agent, sent, &progress_tx, &ctx.retro, &step.id);
                     let state = StepState::Running {
                         peer: peer_name.clone(),
                         progress: Some(Progress::new(
@@ -4408,6 +4436,7 @@ pub async fn run_plan_with(
                     on_update(&step.id, &state);
                     states.insert(step.id.clone(), state);
                     let (id, timeout) = (step.id.clone(), step.timeout);
+                    ctx.retro.started(&id, &peer_name);
                     running.spawn(async move { (id, peer_name, within(timeout, work).await) });
                     continue;
                 }
@@ -4815,13 +4844,11 @@ pub async fn run_plan_with(
                             },
                         );
                     }
-                    let (tx, id) = (progress_tx.clone(), step.id.clone());
-                    (
-                        peer.name,
-                        Box::pin(delegation.finish(move |progress| {
-                            let _ = tx.send((id.clone(), progress));
-                        })),
-                    )
+                    let progress = ctx
+                        .retro
+                        .clone()
+                        .reporting(step.id.clone(), progress_tx.clone());
+                    (peer.name, Box::pin(delegation.finish(progress)))
                 };
                 let state = StepState::Running {
                     peer: peer_name.clone(),
@@ -4833,6 +4860,7 @@ pub async fn run_plan_with(
                 on_update(&step.id, &state);
                 states.insert(step.id.clone(), state);
                 let (id, timeout) = (step.id.clone(), step.timeout);
+                ctx.retro.started(&id, &peer_name);
                 running.spawn(async move { (id, peer_name, within(timeout, work).await) });
             }
         }
@@ -4845,6 +4873,7 @@ pub async fn run_plan_with(
                     continue;
                 };
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
+                ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
                 // A squad step its peer never ran (or lost) goes to another member.
                 if matches!(step.target, Target::Squad(_))
                     && let Some(why) = movable(&result)
@@ -4854,6 +4883,7 @@ pub async fn run_plan_with(
                     let seen = seen.clone();
                     if pick_peer(agent, step, squads, ctx, Some(&seen)).is_ok() {
                         moved.insert(id.clone(), format!("{peer}: {why}"));
+                        ctx.retro.moved(&id);
                         states.insert(id, StepState::Waiting);
                         continue;
                     }
@@ -4937,6 +4967,13 @@ pub async fn run_plan_with(
                     states.insert(id, state);
                 }
             }
+        }
+    }
+    for (id, state) in &states {
+        if let StepState::Failed { error, .. } = state
+            && !ctx.resume.finished.contains_key(id)
+        {
+            ctx.retro.unsent_failure(id, error);
         }
     }
     debug_assert!(states.values().all(StepState::finished));

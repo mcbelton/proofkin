@@ -643,6 +643,11 @@ impl Delegation {
                 Some(progress) = self.progress.recv() => on_progress(progress),
             }
         };
+        // The reply and progress use separate channels. Deliver facts already queued
+        // for this task even when the reply was selected first.
+        while let Ok(progress) = self.progress.try_recv() {
+            on_progress(progress);
+        }
         self.guard.armed = false;
         reply_result(result)
     }
@@ -1009,6 +1014,11 @@ impl Agent {
         tokio::time::timeout(timeout, self.inner.endpoint.online())
             .await
             .is_ok()
+    }
+
+    /// The local model executor, if the agent has one. This never delegates to a peer.
+    pub fn local_executor(&self) -> Option<&dyn Executor> {
+        self.inner.executor.as_deref()
     }
 
     /// Providers this agent serves to peers (empty without an executor).
@@ -2141,6 +2151,12 @@ impl Agent {
         });
     }
 
+    /// Resolves when this agent stops accepting work, including in its web UI.
+    pub(crate) async fn wait_stopped(&self) {
+        let mut shutdown = self.inner.shutdown.subscribe();
+        let _ = shutdown.wait_for(|stopped| *stopped).await;
+    }
+
     /// Stops accepting peers, closes every connection and the endpoint. Peers learn
     /// first: the tasks this agent gave them are cancelled, and those it was running
     /// for them stop (reported as not done here, so another worker may take them).
@@ -2892,13 +2908,14 @@ impl Inner {
         said
     }
 
-    /// Reports `progress` of served task `task_id` to `peer`, which asked for it (and
-    /// keeps it, to report again after a reconnect).
+    /// Reports progress to the requester and keeps the last live update for a reconnect.
     fn send_progress(&self, peer: &EndpointId, task_id: u64, progress: Progress) {
-        self.last_progress
-            .lock()
-            .unwrap()
-            .insert((*peer, task_id), progress.clone());
+        if progress.retro.is_none() {
+            self.last_progress
+                .lock()
+                .unwrap()
+                .insert((*peer, task_id), progress.clone());
+        }
         if let Some(handle) = self.peers.lock().unwrap().get(peer) {
             let _ = handle.tx.send(Message::TaskProgress { task_id, progress });
         }
@@ -4321,6 +4338,13 @@ impl Inner {
         prompt.exact_effort |= task.question_only && task.effort.is_some();
         prompt.model = choice.pick(task.model.as_deref())?;
         prompt.effort = choice.pick_effort(task.effort.as_deref())?;
+        use crate::retro::{AttemptEnd, Observation};
+
+        let report = |attempt, observation: Observation| {
+            if origin.is_some_and(|origin| origin.run.is_some()) {
+                self.send_progress(id, task_id, observation.progress(attempt, attempts));
+            }
+        };
         let mut results = Vec::<crate::evidence::CheckResult>::new();
         let (mut reports, mut used) = (Vec::<String>::new(), 0);
         let mut failed_before = Vec::<String>::new();
@@ -4376,6 +4400,12 @@ impl Inner {
                 // The run stopped before the model finished (it ran out of time, or its
                 // provider failed): the next attempt goes on from what it changed.
                 Err(e) if used < attempts => {
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::stopped(&e),
+                        },
+                    );
                     let why = format!("{e:#}");
                     reports.push(format!("The model's run stopped before it finished: {why}"));
                     reports.push(format!(
@@ -4410,6 +4440,12 @@ impl Inner {
                     continue;
                 }
                 Err(e) => {
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::stopped(&e),
+                        },
+                    );
                     let mut why = format!("{e:#}");
                     // What the model changed stays on the task's branch, to look at or go on from.
                     if let Some(wt) = &worktree {
@@ -4443,6 +4479,12 @@ impl Inner {
                     .await
                     .context("looking for conflict markers")?;
                 if !found.is_empty() {
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::ConflictMarkers,
+                        },
+                    );
                     let named = crate::worktree::markers_named(&found);
                     failed_before = vec!["conflict markers".to_owned()];
                     stopped_before = false;
@@ -4500,12 +4542,30 @@ impl Inner {
                         ..Progress::new(Phase::Checking, text)
                     },
                 );
-                results.push(match command {
+                let result = match command {
                     Some(command) => run_check(name, command, &ctx.workspace, CHECK_TIMEOUT).await,
                     None => run_built_in(name, &ctx.workspace).await,
-                });
+                };
+                report(
+                    used,
+                    Observation::Check {
+                        check: (&result).into(),
+                    },
+                );
+                results.push(result);
             }
-            if results.iter().all(|r| r.passed) {
+            let passed = results.iter().all(|r| r.passed);
+            report(
+                used,
+                Observation::AttemptEnded {
+                    reason: if passed {
+                        AttemptEnd::Finished
+                    } else {
+                        AttemptEnd::ChecksFailed
+                    },
+                },
+            );
+            if passed {
                 break;
             }
             failed_before = results

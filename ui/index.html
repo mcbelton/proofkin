@@ -27,11 +27,12 @@
   <section class="session-banner" id="session-banner" role="alert" aria-labelledby="session-h" hidden>
     <div class="session-banner-body">
       <h2 id="session-h">This page's link stopped working</h2>
-      <p>The agent restarted, and each start makes a new link. Open the new link from the terminal where the agent runs (it ends with #t=…), or paste it here.</p>
+      <p>The agent restarted, and each start makes a new link. Open the new link from the terminal where the agent runs (it ends with #t=…), or run <code>proofkin open --profile {{profile}}</code>. You can also paste the link here.</p>
       <form class="session-form" id="session-form" autocomplete="off" novalidate>
         <label for="session-link">New link</label>
         <div class="session-row">
-          <input type="text" id="session-link" spellcheck="false" autocapitalize="off" aria-describedby="session-error">
+          <input type="text" id="session-link" inputmode="url" placeholder="http://127.0.0.1:7420/#t=…"
+                 spellcheck="false" autocapitalize="off" aria-describedby="session-error">
           <button type="submit" class="btn primary" id="session-open">Open</button>
         </div>
         <p class="form-error" id="session-error" role="alert"></p>

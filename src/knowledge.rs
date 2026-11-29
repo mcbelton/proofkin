@@ -238,7 +238,7 @@ impl KnowledgeBase {
     /// redacted: knowledge goes into prompts that other peers' models read.
     pub fn write(&self, topic: &str, text: &str, source: &str) -> Result<()> {
         let path = self.path(topic)?;
-        std::fs::create_dir_all(&self.dir)?;
+        let _lock = crate::store::FileLock::acquire(&path)?;
         let (text, _) = crate::redact::redact(text);
         let text = if source.is_empty() {
             text
@@ -250,11 +250,34 @@ impl KnowledgeBase {
                 None => format!("{note}\n{}", text.trim()),
             }
         };
-        std::fs::write(&path, text + "\n").with_context(|| format!("writing {}", path.display()))
+        crate::store::write_atomic(&path, (text + "\n").as_bytes())
+    }
+
+    /// Change a topic under the same lock as write/remove. `None` for the new text
+    /// leaves the topic alone.
+    pub(crate) fn edit<T>(
+        &self,
+        topic: &str,
+        edit: impl FnOnce(Option<&str>) -> Result<(Option<String>, T)>,
+    ) -> Result<T> {
+        let path = self.path(topic)?;
+        let _lock = crate::store::FileLock::acquire(&path)?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let (new, result) = edit(text.as_deref())?;
+        if let Some(text) = new {
+            let (text, _) = crate::redact::redact(&text);
+            crate::store::write_atomic(&path, text.as_bytes())?;
+        }
+        Ok(result)
     }
 
     pub fn remove(&self, topic: &str) -> Result<bool> {
         let path = self.path(topic)?;
+        let _lock = crate::store::FileLock::acquire(&path)?;
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

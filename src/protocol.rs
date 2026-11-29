@@ -290,6 +290,9 @@ pub struct Progress {
     /// What the model did in this attempt, for workers that report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
+    /// A check result or the reason an attempt ended, without output or commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retro: Option<crate::retro::Observation>,
     /// For a team step: the lead's team run, and where each of its steps is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
