@@ -4607,6 +4607,59 @@ async fn web_ui_ready(lines: &mut Lines<BufReader<tokio::process::ChildStdout>>)
 }
 
 #[tokio::test]
+async fn the_github_card_switch_and_cli_save_the_same_profile_copilot_setting() {
+    let fixture = TrackerFixture::new();
+    let (mut child, port, token) = fixture.start_ui("60").await;
+    let host = format!("127.0.0.1:{port}");
+    let app = request(port, "GET", "/app.js", &host, None, None).await;
+    assert!(app.body.contains("Ask Copilot to review each pull request"));
+    assert!(app.body.contains(r#"role: "switch""#));
+    let state = || request(port, "GET", "/api/github", &host, Some(&token), None);
+    assert_eq!(state().await.json()["copilot_review"], false);
+
+    let path = "/api/github/copilot-review";
+    let enable = Some(r#"{"enabled":true}"#);
+    assert_eq!(
+        request(port, "PUT", path, &host, None, enable).await.status,
+        401
+    );
+    let put = |body| request(port, "PUT", path, &host, Some(&token), Some(body));
+    let enabled = put(r#"{"enabled":true}"#).await;
+    assert_eq!(enabled.status, 200, "{}", enabled.body);
+    assert_eq!(enabled.json()["copilot_review"], true);
+    assert_eq!(state().await.json()["copilot_review"], true);
+    assert!(fixture.profile.reload().unwrap().config.copilot_review);
+    let other = Profile::open_in(&fixture.home.path().join("profiles"), "other").unwrap();
+    assert!(!other.config.copilot_review);
+
+    let disabled = put(r#"{"enabled":false}"#).await;
+    assert_eq!(disabled.status, 200, "{}", disabled.body);
+    assert_eq!(disabled.json()["copilot_review"], false);
+    for (setting, expected) in [("on", true), ("off", false)] {
+        let out = fixture
+            .command(&["github", "copilot-review", setting, "--profile", "boss"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(state().await.json()["copilot_review"], expected);
+        assert_eq!(
+            fixture.profile.reload().unwrap().config.copilot_review,
+            expected
+        );
+    }
+    assert_eq!(
+        fixture.profile.reload().unwrap().github_user().as_deref(),
+        Some("alice")
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn ui_link_open_prints_only_a_running_agents_link() {
     use std::process::Stdio;
 

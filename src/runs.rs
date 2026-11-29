@@ -398,6 +398,8 @@ impl RunRecord {
             pr: false,
             reviewers: None,
             update_off: false,
+            comments_off: false,
+            draft: false,
             changes: None,
             base: None,
         };

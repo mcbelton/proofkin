@@ -465,6 +465,8 @@ async fn run_case(gh: &Path, case: Case) {
         signoffs: Vec::new(),
         reviewers: Vec::new(),
         update_off: case == Case::Off,
+        comments_off: true,
+        draft: false,
     }));
     let original_ask = task.clone();
     let wait = boss

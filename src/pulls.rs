@@ -21,6 +21,11 @@ use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::{CloneUpdate, GithubCredentials, Repo};
 use crate::tracker::Api;
 
+mod copilot;
+pub(crate) mod reviews;
+pub use copilot::CopilotReview;
+pub use reviews::ReviewThreads;
+
 /// How often an open pull request's state is asked of GitHub.
 pub const POLL: Duration = Duration::from_secs(60);
 
@@ -45,6 +50,12 @@ pub struct PullRequestAsk {
     /// Whether to leave the branch as it is when GitHub reports a conflict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_off: bool,
+    /// Whether to leave review comments for people to address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comments_off: bool,
+    /// Open as a draft and mark it ready for review once the draft's work is ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
 }
 
 /// A reviewer a pull request step asked for, and whether GitHub was asked to request its
@@ -157,10 +168,45 @@ pub struct Opened {
 }
 
 /// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Status {
     pub state: String,
     pub conflict: Option<Conflict>,
+    /// The head of an open pull request whose branch is in the linked repository.
+    pub head: Option<PullHead>,
+    pub merge_state: Option<String>,
+    pub is_draft: bool,
+    pub draft_mergeable: bool,
+}
+
+impl Status {
+    pub(crate) fn merge_wait(&self) -> Option<&'static str> {
+        match self.merge_state.as_deref() {
+            Some("CLEAN" | "DRAFT") if self.can_mark_ready() => {
+                Some("the draft to be marked ready for review")
+            }
+            Some("DRAFT") => Some("GitHub to confirm the draft's mergeability and checks"),
+            Some("CLEAN") => None,
+            Some("BEHIND") => Some("the branch to be brought up to date"),
+            Some("BLOCKED") => Some("GitHub's required reviews or checks"),
+            Some("DIRTY") => Some("merge conflicts to be resolved"),
+            Some("UNSTABLE") => Some("GitHub checks to pass"),
+            Some("HAS_HOOKS") => Some("GitHub's merge hooks"),
+            _ if self.conflict.is_some() => Some("merge conflicts to be resolved"),
+            _ => Some("GitHub to confirm it can be merged"),
+        }
+    }
+
+    pub(crate) fn can_mark_ready(&self) -> bool {
+        self.is_draft && (self.merge_state.as_deref() == Some("CLEAN") || self.draft_mergeable)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PullHead {
+    pub id: String,
+    pub branch: String,
+    pub commit: String,
 }
 
 /// The two tips of an open, conflicting pull request from this repository.
@@ -216,6 +262,48 @@ pub trait PullRequests: Send + Sync {
 
     /// State and mergeability of pull request `number` of folder `share`'s repository.
     async fn status(&self, share: &str, number: u64) -> Result<Status>;
+
+    /// The review threads and, when needed, the step's earlier comments on a pull request.
+    async fn review_threads(
+        &self,
+        _share: &str,
+        _id: &str,
+        _history: bool,
+    ) -> Result<Option<ReviewThreads>> {
+        Ok(None)
+    }
+
+    /// Restores the Copilot request across attempts. After a step's own push, `head`
+    /// also gives permission to ask on that commit, if this profile has opted in.
+    async fn copilot_review(
+        &self,
+        _share: &str,
+        _number: u64,
+        _head: Option<&str>,
+    ) -> Result<(CopilotReview, Option<String>)> {
+        Ok((CopilotReview::default(), None))
+    }
+
+    async fn copilot_reviewed(
+        &self,
+        _share: &str,
+        _id: &str,
+        _review: &CopilotReview,
+    ) -> Result<bool> {
+        bail!("this agent doesn't read Copilot reviews")
+    }
+
+    async fn mark_ready(&self, _share: &str, _id: &str) -> Result<()> {
+        bail!("this agent doesn't mark drafts ready for review")
+    }
+
+    async fn reply_to_review(&self, _share: &str, _thread: &str, _body: &str) -> Result<()> {
+        bail!("this agent doesn't reply to pull request reviews")
+    }
+
+    async fn resolve_review(&self, _share: &str, _thread: &str) -> Result<()> {
+        bail!("this agent doesn't resolve pull request reviews")
+    }
 
     /// The linked clone and the account that fetched and pushed the pull request's work.
     async fn merge_repository(&self, _share: &str) -> Result<(Repo, GithubCredentials)> {
@@ -436,13 +524,16 @@ impl ProfilePulls {
         Self { profile }
     }
 
+    fn repository(profile: &crate::Profile, share: &str) -> Result<Repo> {
+        crate::github::RepoStore::load(&profile.repos_path())?
+            .get(share)
+            .cloned()
+            .with_context(|| format!("folder '{share}' isn't a linked GitHub repository"))
+    }
+
     fn linked(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
         let profile = self.profile.reload()?;
-        let repo = crate::github::RepoStore::load(&profile.repos_path())?
-            .get(share)
-            .with_context(|| format!("folder '{share}' isn't a linked GitHub repository"))?
-            .clone();
-        Ok((repo, profile.github()?))
+        Ok((Self::repository(&profile, share)?, profile.github()?))
     }
 }
 
@@ -482,7 +573,7 @@ impl PullRequests for ProfilePulls {
             _ => false,
         };
         let url = creds
-            .create_pr(&repo, &ask.branch, &ask.title, &body)
+            .create_pr_with_draft(&repo, &ask.branch, &ask.title, &body, ask.draft)
             .await?;
         let number = number_of(&url)
             .with_context(|| format!("the GitHub CLI answered {url:?}, not a pull request"))?;
@@ -508,7 +599,12 @@ impl PullRequests for ProfilePulls {
             .with_context(|| format!("{} isn't owner/name", repo.slug))?;
         let reply = crate::tracker::GhApi::new(creds)
             .graphql(
-                "query PullRequestState($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id state mergeable baseRefName baseRefOid headRefName headRefOid isCrossRepository } } }",
+                "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                        id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+                    } }
+                }",
                 json!({ "owner": owner, "name": name, "number": number }),
             )
             .await?;
@@ -519,25 +615,102 @@ impl PullRequests for ProfilePulls {
                 |e| e.message.clone(),
             )
         })?;
-        let conflict = || {
-            if state != "OPEN"
-                || pr["mergeable"].as_str() != Some("CONFLICTING")
-                || pr["isCrossRepository"].as_bool() != Some(false)
-            {
+        let head = (|| {
+            if state != "OPEN" || pr["isCrossRepository"].as_bool() != Some(false) {
+                return None;
+            }
+            Some(PullHead {
+                id: pr["id"].as_str()?.to_owned(),
+                branch: pr["headRefName"].as_str()?.to_owned(),
+                commit: pr["headRefOid"].as_str()?.to_owned(),
+            })
+        })();
+        let conflict = (|| {
+            let head = head.as_ref()?;
+            if pr["mergeable"].as_str() != Some("CONFLICTING") {
                 return None;
             }
             Some(Conflict {
-                id: pr["id"].as_str()?.to_owned(),
+                id: head.id.clone(),
                 base: pr["baseRefName"].as_str()?.to_owned(),
                 base_commit: pr["baseRefOid"].as_str()?.to_owned(),
-                branch: pr["headRefName"].as_str()?.to_owned(),
-                head_commit: pr["headRefOid"].as_str()?.to_owned(),
+                branch: head.branch.clone(),
+                head_commit: head.commit.clone(),
             })
-        };
+        })();
+        let draft = pr["isDraft"].as_bool();
+        let merge_state = draft.and(pr["mergeStateStatus"].as_str());
+        // GitHub normally reports DRAFT, not CLEAN, while the draft flag is set.
+        // It can report the actual merge state only after the draft is promoted.
+        let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let draft_mergeable = merge_state == Some("DRAFT")
+            && pr["mergeable"].as_str() == Some("MERGEABLE")
+            && (checks.is_null() || checks["state"].as_str() == Some("SUCCESS"))
+            && reply.errors.is_empty();
         Ok(Status {
             state: state.to_owned(),
-            conflict: conflict(),
+            conflict,
+            head,
+            merge_state: merge_state.map(str::to_owned),
+            is_draft: draft == Some(true),
+            draft_mergeable,
         })
+    }
+
+    async fn review_threads(
+        &self,
+        share: &str,
+        id: &str,
+        history: bool,
+    ) -> Result<Option<ReviewThreads>> {
+        let (repo, creds) = self.linked(share)?;
+        Ok(Some(reviews::read(&repo, &creds, id, history).await?))
+    }
+
+    async fn copilot_review(
+        &self,
+        share: &str,
+        number: u64,
+        head: Option<&str>,
+    ) -> Result<(CopilotReview, Option<String>)> {
+        let profile = self.profile.reload()?;
+        let repo = Self::repository(&profile, share)?;
+        copilot::update(&profile, &repo, number, head).await
+    }
+
+    async fn copilot_reviewed(
+        &self,
+        share: &str,
+        id: &str,
+        review: &CopilotReview,
+    ) -> Result<bool> {
+        let (_, creds) = self.linked(share)?;
+        copilot::submitted(&crate::tracker::GhApi::new(creds), id, review).await
+    }
+
+    async fn mark_ready(&self, share: &str, id: &str) -> Result<()> {
+        let (_, creds) = self.linked(share)?;
+        let api = crate::tracker::GhApi::new(creds);
+        let reply = api.graphql(
+            "mutation MarkPullRequestReady($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
+            json!({ "id": id }),
+        ).await?;
+        let data = reviews::confirmed(reply)?;
+        if data["markPullRequestReadyForReview"]["pullRequest"]["isDraft"].as_bool() != Some(false)
+        {
+            bail!("GitHub didn't confirm that it marked the draft ready for review");
+        }
+        Ok(())
+    }
+
+    async fn reply_to_review(&self, share: &str, thread: &str, body: &str) -> Result<()> {
+        let (_, creds) = self.linked(share)?;
+        reviews::reply(&crate::tracker::GhApi::new(creds), thread, body).await
+    }
+
+    async fn resolve_review(&self, share: &str, thread: &str) -> Result<()> {
+        let (_, creds) = self.linked(share)?;
+        reviews::resolve(&crate::tracker::GhApi::new(creds), thread).await
     }
 
     async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
@@ -668,6 +841,8 @@ mod tests {
             title: "t".into(),
             signoffs: Vec::new(),
             update_off: false,
+            comments_off: false,
+            draft: false,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

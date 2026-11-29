@@ -1,0 +1,154 @@
+// Fake gh with paginated GraphQL and a bare git repository for the live PR head.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+
+const args = process.argv.slice(2);
+const log = path.join(__dirname, "calls.jsonl");
+const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
+const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
+const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
+const user = (login) => ({ login, __typename: "User" });
+
+if (args[0] === "pr") {
+  assert.equal(args[1], "create");
+  assert.ok(state.openNew);
+  assert.equal(args[args.indexOf("--body-file") + 1], "-");
+  assert.ok(fs.readFileSync(0, "utf8").startsWith(
+    "Opened by Proofkin for **boss**, who asked for it.\n",
+  ));
+  const draft = args.includes("--draft");
+  assert.equal(draft, state.expectDraft ?? false);
+  record({ op: "OpenPullRequest", variables: { draft } });
+  console.log(["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"));
+  process.exit(0);
+}
+assert.equal(args[0], "api");
+if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
+  assert.ok(prior.some((call) => call.op === "OpenPullRequest"));
+  assert.equal(args[args.indexOf("--method") + 1], "POST");
+  assert.ok(args.includes("--include"));
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const n = prior.filter((call) => call.op === "RequestCopilot").length;
+  const code = state.copilotResponses[n] ?? 201;
+  record({ op: "RequestCopilot", variables: { head: head(), code } });
+  fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
+  process.exit(code >= 400 ? 1 : 0);
+}
+if (args[1] !== "graphql") {
+  const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
+  assert.ok(match, args.join(" "));
+  record({ permission: match[1] });
+  console.log(JSON.stringify({ permission: state.permissions[match[1]] ?? "none" }));
+  process.exit(0);
+}
+
+const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));
+const op = query.split(/\s+/)[1].split("(")[0];
+const data = (body) => {
+  record({ op, variables });
+  console.log(JSON.stringify({ data: body }));
+};
+const page = (nodes, size = 2, after = variables.after) => {
+  const start = Number(after ?? 0);
+  const end = start + size;
+  return { nodes: nodes.slice(start, end), pageInfo: {
+    hasNextPage: end < nodes.length, endCursor: end < nodes.length ? String(end) : null,
+  } };
+};
+function head() {
+  if (state.headOverride) return state.headOverride;
+  const ref = path.join(state.origin, "refs", "heads", state.branch);
+  if (fs.existsSync(ref)) return fs.readFileSync(ref, "utf8").trim();
+  return execFileSync("git", ["--git-dir", state.origin, "rev-parse", state.branch], { encoding: "utf8" }).trim();
+}
+const comments = (thread) => {
+  const replies = prior.filter((c) => c.op === "ReplyToReviewThread" && c.variables.id === thread.id)
+    .map((c, i) => ({ id: `${thread.id}-own-${i}`, author: user("Worker"), body: c.variables.body, diffHunk: "" }));
+  return thread.followUp
+    ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
+    : [...thread.comments, ...replies];
+};
+const known = (id) => state.threads.find((thread) => thread.id === id);
+
+switch (op) {
+  case "OpenedFrom":
+    assert.equal(variables.branch, state.branch);
+    if (state.openNew && !prior.some((c) => c.op === "OpenPullRequest")) {
+      data({ repository: { pullRequests: { nodes: [] } } });
+      break;
+    }
+    data({ repository: { pullRequests: { nodes: [{ number: 7, state: state.state,
+      headRefOid: head(), url: "https://github.com/acme/app/pull/7" }] } } });
+    break;
+  case "PullRequestState": {
+    assert.ok(query.includes("state mergeable"));
+    assert.equal(variables.number, 7);
+    assert.ok(query.includes("mergeStateStatus isDraft"));
+    const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
+      && !prior.some((c) => c.op === "MarkPullRequestReady");
+    const conflict = state.conflict && state.conflict.head === head();
+    data({ repository: { pullRequest: { id: "PR_7", state: state.state,
+      mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
+      mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : state.mergeStateStatus,
+      isDraft, baseRefName: "main", baseRefOid: state.conflict?.base,
+      commits: { nodes: [{ commit: { statusCheckRollup: state.draftChecks ? { state: state.draftChecks } : null } }] },
+      headRefName: state.branch, headRefOid: head(), isCrossRepository: false } } });
+    break;
+  }
+  case "CopilotReviews": {
+    assert.equal(variables.id, "PR_7");
+    assert.ok(query.includes("commit { oid } submittedAt"));
+    const reviews = (state.copilotReviews ?? []).slice().reverse();
+    data({ node: { reviews: page(reviews, 2, variables.before) } });
+    break;
+  }
+  case "MarkPullRequestReady":
+    assert.equal(variables.id, "PR_7");
+    assert.ok(query.includes("markPullRequestReadyForReview"));
+    assert.ok(prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft));
+    assert.ok(!prior.some((c) => c.op === "MarkPullRequestReady"));
+    data({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
+    break;
+  case "ReviewThreads":
+    assert.equal(variables.id, "PR_7");
+    assert.ok(query.includes("id isResolved isOutdated path line"));
+    data({ node: { reviewThreads: page(state.threads.map((thread) => ({
+      ...thread, comments: page(comments(thread), 2, null), isResolved: thread.isResolved
+        || prior.some((c) => c.op === "ResolveReviewThread" && c.variables.id === thread.id),
+    })), 4) } });
+    break;
+  case "ReviewThreadComments":
+    data({ node: { comments: page(comments(known(variables.id))) } });
+    break;
+  case "ReviewRoundComments":
+    assert.equal(variables.id, "PR_7");
+    data({ node: { comments: page([
+      { author: user("worker"), body: "A regular pull request comment, not a round." },
+      { author: user("worker"), body: "<!-- proofkin-review-round: invalid -->" },
+      ...(state.conversation ?? []),
+      ...prior.filter((c) => c.op === "PullRequestUpdateComment")
+        .map((c) => ({ author: user("Worker"), body: c.variables.body })),
+    ]) } });
+    break;
+  case "ReplyToReviewThread":
+    assert.ok(query.includes("addPullRequestReviewThreadReply"));
+    assert.ok(known(variables.id));
+    if (variables.body.startsWith("Fixed in")) {
+      assert.ok(variables.body.startsWith("Fixed in `" + head().slice(0, 7) + "`: "));
+    }
+    data({ addPullRequestReviewThreadReply: { comment: { id: "reply" } } });
+    break;
+  case "ResolveReviewThread":
+    assert.ok(query.includes("resolveReviewThread"));
+    assert.ok(prior.some((c) => c.op === "ReplyToReviewThread" && c.variables.id === variables.id));
+    data({ resolveReviewThread: { thread: { isResolved: true } } });
+    break;
+  case "PullRequestUpdateComment":
+    assert.equal(variables.id, "PR_7");
+    data({ addComment: { clientMutationId: null } });
+    break;
+  default:
+    throw new Error(`Unexpected operation: ${op}`);
+}

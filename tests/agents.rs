@@ -3019,7 +3019,7 @@ impl PullRequests for FakePulls {
     async fn status(&self, _share: &str, number: u64) -> anyhow::Result<proofkin::pulls::Status> {
         Ok(proofkin::pulls::Status {
             state: self.states.lock().unwrap()[&number].clone(),
-            conflict: None,
+            ..Default::default()
         })
     }
 
@@ -3311,6 +3311,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
         refused.output
     );
     task.pull_request = Some(Box::new(PullRequestAsk {
+        draft: false,
         commit: "0".repeat(40),
         ..ask.clone()
     }));
@@ -3330,6 +3331,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
     };
     let mut again = LlmTask::new(Provider::Copilot, "open it").in_share("app");
     again.pull_request = Some(Box::new(PullRequestAsk {
+        draft: false,
         signoffs: vec![signed.clone(), forged],
         ..ask.clone()
     }));
