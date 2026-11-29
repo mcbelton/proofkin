@@ -283,6 +283,15 @@ async fn wait_for(what: &str, ready: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
+/// Checks the step ran: a wait for one of the machine's check slots, which other tests'
+/// checks can hold, is reported as checking too.
+fn check_runs(progress: &[Progress]) -> usize {
+    progress
+        .iter()
+        .filter(|p| p.phase == Phase::Checking && !p.text.starts_with("waiting for a check slot"))
+        .count()
+}
+
 type Run = JoinHandle<(bool, Vec<Progress>)>;
 
 struct Fixture {
@@ -786,13 +795,7 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             wait_for("the failed CI round", || f.ci_comments().len() == 1).await;
             f.wait_polls(3).await;
             let progress = f.finish(run, false).await;
-            assert_eq!(
-                progress
-                    .iter()
-                    .filter(|p| p.phase == Phase::Checking)
-                    .count(),
-                2
-            );
+            assert_eq!(check_runs(&progress), 2);
             let comments = f.ci_comments();
             assert!(comments[0].starts_with(&format!("CI needs a person: `{JOB}`")));
             assert!(comments[0].contains(&format!("checks failed: {CHECK}")));
@@ -1039,13 +1042,7 @@ async fn failing_checks_and_round_limit(gh: &Path) {
     f.wait_polls(2).await;
     assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
     let progress = f.finish(run, false).await;
-    assert_eq!(
-        progress
-            .iter()
-            .filter(|p| p.phase == Phase::Checking)
-            .count(),
-        2
-    );
+    assert_eq!(check_runs(&progress), 2);
     assert!(progress.iter().any(|p| {
         p.text
             .contains("review comments need a person: checks failed")

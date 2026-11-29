@@ -661,9 +661,10 @@ async fn run_case(gh: &Path, case: Case) {
             "{updates:?}"
         );
     }
+    // A wait for one of the machine's check slots, which other tests can hold, isn't a run.
     let checks = progress
         .iter()
-        .filter(|p| p.phase == Phase::Checking)
+        .filter(|p| p.phase == Phase::Checking && !p.text.starts_with("waiting for a check slot"))
         .count();
     assert_eq!(
         checks,
