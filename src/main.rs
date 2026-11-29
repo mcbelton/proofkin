@@ -159,14 +159,17 @@ enum Command {
     /// Operations: health report and incidents.
     #[command(subcommand)]
     Ops(OpsCommand),
-    /// Open a running agent's web UI in the default browser.
+    /// Open a running agent's web UI, or sign out its tabs.
     Open {
-        /// Profile of the running agent.
+        /// Profile of the agent.
         #[arg(long)]
         profile: String,
         /// Print the private link instead of opening a browser.
         #[arg(long)]
         print: bool,
+        /// Forget every tab's sign-in without opening a browser.
+        #[arg(long, conflicts_with = "print")]
+        sign_out: bool,
     },
     /// Let other agents (VS Code, Claude Code, any MCP or A2A client on this computer)
     /// hand work to this profile's peers: turns it on and shows the token and how to
@@ -1842,9 +1845,9 @@ struct RunArgs {
     /// Open the web UI (served on 127.0.0.1 only) instead of the terminal prompt.
     #[arg(long)]
     ui: bool,
-    /// Port for the web UI (default: any free port).
-    #[arg(long, default_value_t = 0, requires = "ui")]
-    ui_port: u16,
+    /// Port for the web UI (default: reuse the profile's port; 0 picks a free port).
+    #[arg(long, requires = "ui")]
+    ui_port: Option<u16>,
     /// Don't open the web UI in the browser automatically.
     #[arg(long, requires = "ui")]
     no_open: bool,
@@ -1872,8 +1875,14 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn run_open(name: &str, print: bool) -> Result<()> {
+async fn run_open(name: &str, print: bool, sign_out: bool) -> Result<()> {
     let profile = Profile::open(name)?;
+    if sign_out {
+        let count = proofkin::ui::sign_out_sessions(&profile)?;
+        let tabs = if count == 1 { "tab" } else { "tabs" };
+        println!("profile '{name}': signed out {count} {tabs}.");
+        return Ok(());
+    }
     let Some(link) = proofkin::ui::running_link(&profile).await? else {
         let start = format!("proofkin --name {name} --ui");
         bail!("no agent for profile '{name}' is running with --ui; start one with: {start}");
@@ -1919,7 +1928,11 @@ async fn main() -> Result<()> {
         Some(Command::Monitor(command)) => run_monitor(command),
         Some(Command::Schedule(command)) => run_schedule(command),
         Some(Command::Ops(command)) => run_ops(command),
-        Some(Command::Open { profile, print }) => run_open(&profile, print).await,
+        Some(Command::Open {
+            profile,
+            print,
+            sign_out,
+        }) => run_open(&profile, print, sign_out).await,
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
@@ -5706,8 +5719,26 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             workers: workers.clone(),
         };
         let local = executor.clone().map(|e| e as Arc<dyn Executor>);
-        let bind = SocketAddr::from(([127, 0, 0, 1], args.ui_port));
-        let server = proofkin::ui::start(agent.clone(), events, info, local, bind).await?;
+        // A tab can reconnect only at its original origin. An explicit port still wins.
+        let port = if let Some(port) = args.ui_port {
+            port
+        } else {
+            let path = profile.ui_port_path();
+            match std::fs::read_to_string(&path) {
+                Ok(saved) => saved.trim().parse().with_context(|| {
+                    format!(
+                        "reading the UI port in {}; use --ui-port to choose a port",
+                        path.display()
+                    )
+                })?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+            }
+        };
+        let bind = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = proofkin::ui::start(agent.clone(), events, info, local, bind)
+            .await
+            .context("starting the web UI (use --ui-port to choose a different port)")?;
         let open = format!("proofkin open --profile {}", profile.name);
         if std::io::stdout().is_terminal() {
             println!("web UI: {}", server.url);

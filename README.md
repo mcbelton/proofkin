@@ -2570,9 +2570,10 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--access <MODE>` | `read-only` | Most your own tasks may do there: `read-only`, `workspace-write` (edit files) or `full` (also shell). Peers' access is set per peer and folder ([Shared folders](#shared-folders)) |
 | `--bridge <PATH>` | `bridge/index.mjs` in this repo (env `PROOFKIN_BRIDGE`) | Node bridge script |
 | `--ui` | off | Open the [web UI](#web-ui) instead of the terminal prompt |
-| `--ui-port <PORT>` | random | Port for the web UI on 127.0.0.1 (needs `--ui`) |
+| `--ui-port <PORT>` | reuse the profile port | Port for the web UI on 127.0.0.1 (needs `--ui`); `0` picks a free port |
 | `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
-| `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its link |
+| `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its current link |
+| `proofkin open --sign-out --profile <NAME>` | | Sign out every tab for the profile and report how many sign-ins were forgotten |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
@@ -2608,6 +2609,16 @@ proofkin open --profile me --print   # prints the private link instead
 ```
 
 If the agent isn't running with `--ui`, `proofkin open` tells you how to start it.
+
+Each start makes a new link. A tab that opens it keeps its own sign-in across agent
+restarts, until the tab goes unused for 7 days or the profile forgets that sign-in.
+The agent reuses the profile's UI port after the first start unless you choose a
+new one with `--ui-port`. If you change ports, open the current link to use the new
+address. Tabs opened with an older version need the new link once.
+
+To sign out every tab, run `proofkin open --sign-out --profile me`, even if the agent
+is stopped. It says how many sign-ins it forgot. Removing the profile's
+`ui-sessions.json` also signs them out. Afterward, use the current link to sign in again.
 
 - **Connected peers** with the providers they serve and how busy they are ("idle",
   "1/2 busy", "2/2 busy · 1 waiting"; hover for how many of those tasks are yours), live.
@@ -2897,17 +2908,16 @@ The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (princi
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of
 done for UI changes).
 
-Security: the UI listens on `127.0.0.1` only. Each run creates a new random access token,
-passed in the link's `#t=` fragment (not sent in the URL of the page request; the page moves
-it to session storage and removes it from the address bar). API calls without the token get
-`401`. The link is kept in the profile's `ui-link` file, next to `ui-port`, readable only by
-the profile's user, like its keys (0600 on Unix). It is not logged or printed to redirected
-startup output. The agent removes `ui-link` when it stops normally; if a crash leaves it
-behind, `proofkin open` checks the link with the agent before opening or printing it.
-Requests whose `Host` isn't `127.0.0.1`/`localhost` are refused (DNS-rebinding defense).
-Pages are served with a strict Content-Security-Policy and all peer text is rendered as
-text, never HTML. Restarting the agent invalidates old links: a page still open says so at
-its top, shows the `proofkin open` command for its profile, and takes the new link pasted there.
+Security: the UI listens on `127.0.0.1` only. Each run creates a new random link token in
+its `#t=` fragment, which is not sent in the URL of the page request. The page removes
+it from the address bar and exchanges it for a session in the tab's session storage.
+API calls without the current link token or a live session get `401`. The link is kept in
+the profile's `ui-link` file, next to `ui-port`, readable only by the profile's user (0600
+on Unix). It is not logged or printed to redirected startup output. The agent removes
+`ui-link` on normal shutdown; if a crash leaves it behind, `proofkin open` checks the
+link with the agent before opening or printing it. Requests whose `Host` isn't
+`127.0.0.1`/`localhost` are refused (DNS-rebinding defense). Pages use a strict
+Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
 
 ## Connect other agents (MCP and A2A)
@@ -3113,6 +3123,13 @@ against call budgets.
 | `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |
 
 ## Security model
+
+- The web UI link token expires when the agent stops. A tab exchanges it for its own
+  32-byte random session token. The profile keeps only the SHA-256 hash and timestamps in
+  its private `ui-sessions.json` file (0600 on Unix), never in state, activity or audit
+  data. A session expires after 7 days unused; its last use is saved at most hourly. At
+  most 20 sessions are kept: a new one drops the least recently used if full.
+  `proofkin open --sign-out --profile <NAME>` forgets them without changing the current link.
 
 - `proofkin --upgrade` trusts the public GitHub releases of the repository that built
   the binary. It downloads over HTTPS and checks the archive against the release's
@@ -3619,7 +3636,7 @@ Workflow for a change:
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a page whose link stopped working reads the new link pasted in its banner
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
