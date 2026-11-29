@@ -6605,11 +6605,13 @@ async fn a_signed_out_tab_shows_the_banner_and_stops_its_requests() {
     let app = request(port, "GET", "/app.js", &host, None, None)
         .await
         .body;
+    // The page exchanges its link as it loads; requests made meanwhile wait for that.
+    let sign_in = body_of(&app, "const signIn = (() => {");
+    assert!(sign_in.contains("exchangeLink(link)"), "{sign_in}");
+    assert!(sign_in.contains("showAuthError();"), "{sign_in}");
+    assert!(body_of(&app, "async function api(path, options = {}) {").contains("await signIn;"));
     let start = body_of(&app, "async function startSession() {");
-    assert!(
-        start.find("token = await exchangeLink(link);").unwrap()
-            < start.find("connectEvents();").unwrap()
-    );
+    assert!(start.find("await signIn;").unwrap() < start.find("connectEvents();").unwrap());
     assert!(
         body_of(&app, "async function openNewLink(e) {")
             .contains("await exchangeLink(link.token);")
