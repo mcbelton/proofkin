@@ -1313,12 +1313,19 @@
     {
       "id": "SQD-4",
       "area": "squads",
-      "claim": "A squad step goes to the member least busy with everyone's tasks (as members report them, plus the boss's own tasks waiting on them, counted as they are sent). A step a member turns down (e.g. over the hourly limit) or loses moves to another member, saying why. A step that takes longer than its timeout= is cancelled on its peer and fails with the reason, and the steps that depend on it are skipped.",
+      "claim": "A squad step prefers the least loaded machine before its member's own tasks (issue #491). Peers using one Proofkin home share a persistent random machine ID (never a host name or address) and report the tasks running across its peers and the checks using or waiting for the home's check slots. Running tasks and waiting checks make up the machine load. After machine load, tasks the member runs or queues for others and the boss's own pending tasks count as before; an older peer without a machine report uses its own task count. The step says why machine load changes the pick, and a named peer is unchanged. The web UI's peers and /peers show which peers share a machine and its load. A step a member turns down (e.g. over the hourly limit) or loses moves to another member, saying why. A step that takes longer than its timeout= is cancelled on its peer and fails with the reason, and the steps that depend on it are skipped.",
       "tests": [
         "agents::squad_steps_go_to_the_member_least_busy_with_everyones_tasks",
+        "agents::a_squad_step_prefers_the_less_loaded_machine_and_says_why",
         "agents::squad_steps_move_to_another_member_when_theirs_refuses_them",
         "agents::steps_that_take_longer_than_their_timeout_are_cancelled",
-        "lib::plan::team_steps_and_timeouts_parse_and_are_checked"
+        "lib::plan::team_steps_and_timeouts_parse_and_are_checked",
+        "lib::plan::checks_waiting_for_a_machine_slot_count_against_its_members",
+        "lib::plan::peers_without_machine_reports_keep_the_task_count_order",
+        "lib::check_slots::machine_ids_are_random_and_scoped_to_the_proofkin_home",
+        "lib::check_slots::machine_load_counts_only_live_tasks_check_slots_and_waiters",
+        "lib::agent::peers_report_check_pressure_even_without_a_task_change",
+        "ui::peers_api_shows_which_peers_share_a_machine_and_its_load"
       ]
     },
     {
@@ -2122,10 +2129,14 @@
     {
       "id": "EDD-12",
       "area": "evidence",
-      "claim": "A model run that stops before it finishes (it runs out of time, a Copilot run being allowed up to an hour of awake time, not counting its own checks (NET-8, EDD-11), or its provider fails) is a failed attempt: with attempts left, the next one goes on in the same worktree, told why the last run stopped, its progress saying it goes on from where the last run stopped and the result listing the stopped attempt; when it was the last attempt, what the model changed is committed to the task's branch before the error goes back, naming the branch and commit. A step whose task failed shows its peer's error alone: only a result that says it succeeded without the record its checks or sign-off need is suspect. After a Copilot run stops, the next attempt gets the worktree diff stat against the task base (up to 30 changed files, including untracked work, without staging it), the checks the model ran and how they ended, and its last three short redacted first lines. It is told to go on from this work rather than read the code again.",
+      "claim": "A model run that stops before it finishes (it runs out of time, a Copilot run being allowed up to an hour of awake time, not counting its own checks (NET-8, EDD-11), or its provider fails) is a failed attempt: with attempts left, the next one goes on in the same worktree, told why the last run stopped, its progress saying it goes on from where the last run stopped and the result listing the stopped attempt. After the last attempt stops, the worker commits the kept work to the task's branch when possible, names the branch and commit, and marks the result stopped with a reason and the kept patch beside the signed evidence. A check timing out or reporting a known disk or memory failure stops the task without spending an attempt unless another check found a problem with the work. A retry addresses the failed work, not the machine error. A step whose task failed shows its peer's error alone: only a result that says it succeeded without the record its checks or sign-off need is suspect. After a Copilot run stops, the next attempt gets the worktree diff stat against the task base (up to 30 changed files, including untracked work, without staging it), the checks the model ran and how they ended, and its last three short redacted first lines. It is told to go on from this work rather than read the code again.",
       "tests": [
         "lib::worktree::a_retry_worktree_stat_names_at_most_30_files_without_staging_them",
         "agents::a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work",
+        "agents::a_machine_check_failure_stops_and_keeps_work_without_spending_an_attempt",
+        "lib::evidence::only_a_timeout_or_a_known_machine_error_stops_a_check",
+        "lib::evidence::a_retry_after_a_failed_assertion_does_not_ask_to_fix_machine_errors",
+        "lib::protocol::a_stopped_result_carries_its_patch_outside_the_signed_record",
         "lib::plan::a_failed_step_says_what_its_peer_said_and_only_a_success_needs_its_record"
       ]
     },

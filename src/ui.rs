@@ -558,6 +558,7 @@ impl Shared {
                     "shares": p.shares,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
+                    "machine": p.machine,
                     "mine": self.agent.pending_to(p.id),
                     // Its providers' default models and the ones tasks may ask for, and
                     // the models its accounts offer that they may (with their efforts).
@@ -1882,8 +1883,8 @@ fn start_task_with(
     enum Route {
         Local(Arc<dyn Executor>),
         Peer(iroh::EndpointId, String),
-        /// A squad (by name) and the member it goes to first.
-        Squad(String, Box<PeerInfo>),
+        /// A squad (by name) and where it goes first, including its reason.
+        Squad(String, Box<crate::plan::Choice>),
     }
     let route = match body.target.as_str() {
         "local" => match &s.executor {
@@ -1928,7 +1929,7 @@ fn start_task_with(
         squad if !chat && squad.starts_with('#') => {
             let squad = &squad[1..];
             let squads = SquadStore::load(&s.info.profile.squads_path()).map_err(internal)?;
-            let peer = crate::plan::squad_member(
+            let choice = crate::plan::squad_choice(
                 &s.agent,
                 &squads,
                 squad,
@@ -1936,7 +1937,7 @@ fn start_task_with(
                 &std::collections::HashSet::new(),
             )
             .map_err(|e| bad_request(format!("{e:#}")))?;
-            Route::Squad(squad.to_owned(), Box::new(peer))
+            Route::Squad(squad.to_owned(), Box::new(choice))
         }
         id => {
             let peer = s
@@ -1984,11 +1985,16 @@ fn start_task_with(
     let target = match &route {
         Route::Local(_) => "this agent".to_owned(),
         Route::Peer(_, name) => name.clone(),
-        Route::Squad(_, peer) => peer.name.clone(),
+        Route::Squad(_, choice) => choice.peer.name.clone(),
     };
     let mut view = standalone_task(id, body.provider, prompt, target, via);
-    if let Route::Squad(squad, _) = &route {
+    if let Route::Squad(squad, choice) = &route {
         view.squad = Some(squad.clone());
+        // Why the squad picked this member (machine load), until the member reports.
+        view.progress = choice
+            .why
+            .clone()
+            .map(|text| crate::protocol::Progress::new(crate::protocol::Phase::Running, text));
     }
     s.add_task(view.clone());
     s.send(json!({ "type": "task", "task": view }));
@@ -2031,8 +2037,9 @@ fn start_task_with(
                 let delivered = deliver(&shared, id, peer, &task).await;
                 settle(&shared, &name, &task, delivered, started)
             }
-            Route::Squad(squad, peer) => {
-                let (name, delivered) = deliver_to_squad(&shared, id, &squad, *peer, &task).await;
+            Route::Squad(squad, choice) => {
+                let (name, delivered) =
+                    deliver_to_squad(&shared, id, &squad, choice.peer, &task).await;
                 settle(&shared, &name, &task, delivered, started)
             }
         };
@@ -2184,17 +2191,21 @@ async fn deliver_to_squad(
         let delivered = deliver(shared, id, peer.id, task).await;
         if let Some(why) = crate::plan::movable(&delivered) {
             tried.insert(peer.name.clone());
-            if let Ok(next) = crate::plan::squad_member(&shared.agent, &squads, squad, task, &tried)
+            if let Ok(next) = crate::plan::squad_choice(&shared.agent, &squads, squad, task, &tried)
             {
-                let moved = format!("moved here: {}: {why}", peer.name);
+                let mut moved = format!("moved here: {}: {why}", peer.name);
+                if let Some(why) = next.why {
+                    moved.push_str("; ");
+                    moved.push_str(&why);
+                }
                 shared.update_task(id, |t| {
-                    t.target = next.name.clone();
+                    t.target = next.peer.name.clone();
                     t.progress = Some(crate::protocol::Progress::new(
                         crate::protocol::Phase::Running,
                         moved,
                     ));
                 });
-                peer = next;
+                peer = next.peer;
                 continue;
             }
         }

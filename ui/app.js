@@ -445,6 +445,20 @@ function loadBadge(p) {
     text: `${l.running}/${l.slots} busy${l.queued ? ` · ${l.queued} waiting` : ""}` });
 }
 
+function machineLine(peer) {
+  const m = peer.machine;
+  if (!m) return null;
+  const others = state.peers.filter((p) => p.id !== peer.id && p.machine?.id === m.id);
+  const group = others.length ? ` · shared with ${others.map((p) => p.name).join(", ")}` : "";
+  const count = (n, item) => `${n} ${item}${n === 1 ? "" : "s"}`;
+  return el("span", {
+    class: "role",
+    title: `Machine ${m.id}`,
+    text: `Machine ${m.id.slice(0, 8)}${group} · ${count(m.tasks_running, "task")} running, ` +
+      `${count(m.checks_running, "check")} running, ${count(m.checks_waiting, "check")} waiting for a slot`,
+  });
+}
+
 function renderPeers() {
   const list = $("#peer-list");
   list.replaceChildren();
@@ -469,7 +483,8 @@ function renderPeers() {
           p.capabilities.length
             ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
             : el("span", { class: "badge neutral", text: "no providers" }),
-          loadBadge(p)))));
+          loadBadge(p)),
+        machineLine(p))));
   }
 
   const trust = $("#trust-list");

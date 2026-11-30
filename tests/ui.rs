@@ -204,6 +204,7 @@ async fn chat_pages<const COUNT: usize>(
         let mut config = AgentConfig::new(*name, key.clone());
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.machine_home = Some(home.to_path_buf());
         config.private_chat = legacy != Some(*name);
         if *name == "alice" {
             config.owner = Some("boss".into());
@@ -278,6 +279,31 @@ async fn connect_chat(left: &ChatPage, right: &ChatPage) {
     })
     .await
     .expect("chat peers connected");
+}
+
+#[tokio::test]
+async fn peers_api_shows_which_peers_share_a_machine_and_its_load() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice, bob] = chat_pages(home.path(), ["boss", "alice", "bob"], None).await;
+    connect_chat(&boss, &alice).await;
+    connect_chat(&boss, &bob).await;
+    wait_until("the peers announce their machine", || {
+        let peers = boss.agent.peers();
+        peers.len() == 2 && peers.iter().all(|p| p.machine.is_some())
+    })
+    .await;
+    let response = boss.call("GET", "/api/state", None).await;
+    assert_eq!(response.status, 200);
+    let state = response.json();
+    let peers = state["peers"].as_array().unwrap();
+    assert_eq!(peers[0]["name"], "alice");
+    assert_eq!(peers[1]["name"], "bob");
+    let machine = &peers[0]["machine"];
+    assert_eq!(machine, &peers[1]["machine"]);
+    assert!(machine["id"].as_str().is_some_and(|id| id.len() == 36));
+    assert_eq!(machine["tasks_running"], 0);
+    assert_eq!(machine["checks_running"], 0);
+    assert_eq!(machine["checks_waiting"], 0);
 }
 
 fn chat_reply(item: &Value, by: &ChatPage) -> Vec<String> {
