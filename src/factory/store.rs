@@ -31,9 +31,19 @@ use crate::profile::{Profile, validate_name};
 use crate::store::{FileLock, write_atomic};
 
 /// The lock of the evaluation that runs (see [`FactoryStore::lock_evaluation`]).
+///
+/// Dropping it unlocks the file before closing it: a child process that another thread
+/// is starting has a copy of every open file until it runs its program, and on Unix that
+/// copy would keep the lock held after ours is closed.
 #[derive(Debug)]
 pub struct EvaluationLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for EvaluationLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// An agent's draft: its blueprint, which may still have problems, and how it was
@@ -522,7 +532,7 @@ impl FactoryStore {
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(EvaluationLock { _file: file }),
+            Ok(()) => Ok(EvaluationLock { file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("another evaluation is running; wait for it to end, or cancel it")
             }
@@ -534,8 +544,17 @@ impl FactoryStore {
 
     /// Whether an evaluation runs now, in any process.
     pub fn evaluation_running(&self) -> bool {
-        std::fs::File::open(self.evaluation_dir().join("lock"))
-            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        let Ok(file) = std::fs::File::open(self.evaluation_dir().join("lock")) else {
+            return false;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                drop(EvaluationLock { file });
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        }
     }
 
     pub fn evaluations_dir(&self, name: &str) -> PathBuf {
@@ -1129,5 +1148,18 @@ mod tests {
         assert!(store.delete("fin").unwrap());
         assert!(!store.delete("fin").unwrap());
         assert_eq!(store.names().unwrap(), ["old"]);
+    }
+
+    #[test]
+    fn an_evaluation_lock_is_released_on_drop_even_with_a_cloned_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path());
+        let lock = store.lock_evaluation().unwrap();
+        // Simulate the copy a child could hold on Unix before it runs its program.
+        let inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(!store.evaluation_running());
+        let _next = store.lock_evaluation().unwrap();
+        drop(inherited);
     }
 }
