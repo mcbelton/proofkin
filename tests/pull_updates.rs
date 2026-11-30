@@ -45,9 +45,11 @@ enum Case {
     ManualRetry,
     ResumeStopped,
     RetryOnNewBase,
+    RetryOnNewHead,
     Off,
     NoModel,
     Retargeted,
+    Rewritten,
 }
 
 struct Resolver {
@@ -116,7 +118,10 @@ impl Executor for Resolver {
                 };
                 fs::write(readme, readme_with(text, "last"))?;
             }
-            Case::Markers | Case::RetryOnNewBase => {
+            Case::RetryOnNewHead if n >= 2 => {
+                fs::write(readme, readme_with("both intents", "last"))?;
+            }
+            Case::Markers | Case::RetryOnNewBase | Case::RetryOnNewHead => {
                 if !n.is_multiple_of(2) {
                     assert!(task.prompt.contains("left conflict markers"));
                 }
@@ -460,6 +465,14 @@ fn failed_conflict_updates_retry_only_when_the_fetched_base_moves() {
 }
 
 #[test]
+fn a_conflict_update_tries_the_same_base_on_an_adopted_head() {
+    with_fake_gh(
+        "a_conflict_update_tries_the_same_base_on_an_adopted_head",
+        &[Case::RetryOnNewHead],
+    );
+}
+
+#[test]
 fn a_conflict_update_retries_the_same_base_after_a_check_timeout() {
     with_fake_gh(
         "a_conflict_update_retries_the_same_base_after_a_check_timeout",
@@ -480,6 +493,14 @@ fn pr_retry_resumes_the_stopped_run_that_opened_the_pull_request() {
     with_fake_gh(
         "pr_retry_resumes_the_stopped_run_that_opened_the_pull_request",
         &[Case::ResumeStopped],
+    );
+}
+
+#[test]
+fn a_pull_request_step_waits_when_the_branch_no_longer_contains_the_signed_work() {
+    with_fake_gh(
+        "a_pull_request_step_waits_when_the_branch_no_longer_contains_the_signed_work",
+        &[Case::Rewritten],
     );
 }
 
@@ -720,6 +741,54 @@ async fn run_case(gh: &Path, case: Case) {
         git(&seed, &["push", "-q", "origin", "main:refs/heads/release"]);
     }
     let base = git(&seed, &["rev-parse", "HEAD"]);
+    if case == Case::Rewritten {
+        git(&seed, &["switch", "-q", "--detach", &initial]);
+        commit(
+            &seed,
+            "README.md",
+            &readme_with("other work", "last"),
+            "Replace signed work",
+        );
+        git(
+            &seed,
+            &[
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("HEAD:refs/heads/{BRANCH}"),
+            ],
+        );
+        let rewritten = git(&seed, &["rev-parse", "HEAD"]);
+        reply(gh, "OPEN", "CONFLICTING", &base, &rewritten);
+        let after = polled();
+        wait_for(case, "the rewritten branch to be polled", || {
+            polled() >= after + 3
+        })
+        .await;
+        assert!(!task.is_finished());
+        assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), rewritten);
+        assert_eq!(
+            git(&clone, &["rev-parse", &format!("origin/{BRANCH}")]),
+            rewritten
+        );
+        assert_eq!(git(&clone, &["rev-parse", BRANCH]), signed);
+        assert!(comments(gh).is_empty());
+        assert!(status_calls(gh).is_empty());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+
+        reply(gh, "CLOSED", "UNKNOWN", &base, &rewritten);
+        let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
+        assert!(!done.ok && done.output.contains("closed without being merged"));
+        assert!(progress.iter().any(|p| {
+            p.phase == Phase::PullRequest
+                && p.text
+                    .contains("the branch no longer contains the signed work; waiting for a person")
+        }));
+        boss.shutdown().await;
+        worker.shutdown().await;
+        return;
+    }
     let reported_base = if case == Case::StaleBase {
         &initial
     } else {
@@ -788,7 +857,10 @@ async fn run_case(gh: &Path, case: Case) {
                     "{description}"
                 );
                 assert!(description.contains("README.md"), "{description}");
-                if matches!(case, Case::Markers | Case::RetryOnNewBase) {
+                if matches!(
+                    case,
+                    Case::Markers | Case::RetryOnNewBase | Case::RetryOnNewHead
+                ) {
                     assert!(description.contains("conflict markers"), "{description}");
                 }
             }
@@ -863,7 +935,8 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::CheckTimeout
             | Case::ManualRetry
             | Case::ResumeStopped
-            | Case::RetryOnNewBase => 2,
+            | Case::RetryOnNewBase
+            | Case::RetryOnNewHead => 2,
             _ => 0,
         },
         "{case:?}"
@@ -1027,6 +1100,39 @@ async fn run_case(gh: &Path, case: Case) {
             format!("{signed} {base}")
         );
         retried
+    } else if case == Case::RetryOnNewHead {
+        git(&seed, &["fetch", "-q", "origin", BRANCH]);
+        git(&seed, &["switch", "-q", "--detach", &signed]);
+        commit(
+            &seed,
+            "contributor.txt",
+            "Other work",
+            "A contributor's change",
+        );
+        git(
+            &seed,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
+        );
+        let adopted = git(&seed, &["rev-parse", "HEAD"]);
+        reply(gh, "OPEN", "CONFLICTING", &base, &adopted);
+        wait_for(case, "a conflict update on the adopted head", || {
+            commented() == 2
+        })
+        .await;
+        let pushed = bare_git(&origin, &["rev-parse", BRANCH]);
+        assert_eq!(
+            bare_git(&origin, &["show", "-s", "--format=%P", &pushed]),
+            format!("{adopted} {base}")
+        );
+        assert_eq!(git(&clone, &["rev-parse", BRANCH]), pushed);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        let posted = comments(gh);
+        assert!(
+            posted[1].contains(&format!("Based on commit `{adopted}`")),
+            "{posted:?}"
+        );
+        assert!(posted[1].contains("came after the sign-offs"), "{posted:?}");
+        pushed
     } else {
         head
     };
@@ -1069,7 +1175,7 @@ async fn run_case(gh: &Path, case: Case) {
         assert_eq!(
             updates.iter().filter(|text| text.contains(&start)).count(),
             match case {
-                Case::CheckTimeout | Case::ManualRetry => 2,
+                Case::CheckTimeout | Case::ManualRetry | Case::RetryOnNewHead => 2,
                 Case::Off => 0,
                 _ => 1,
             },
@@ -1120,7 +1226,11 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(
         checks,
         match case {
-            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
+            Case::Resolved
+            | Case::StaleBase
+            | Case::StatusRefused
+            | Case::Retargeted
+            | Case::RetryOnNewHead => 1,
             Case::CheckFailure | Case::CheckTimeout => 2,
             Case::ManualRetry => 3,
             _ => 0,
