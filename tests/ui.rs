@@ -1516,32 +1516,32 @@ async fn redeem_machine_invite(endpoint: &Endpoint, invite: &Invite) -> Vec<u8> 
     .expect("invite exchange completed")
 }
 
-async fn open_machine_invites(page: &ChatPage) -> Value {
-    let open = page.call("GET", "/api/invites", None).await;
+async fn open_machine_invites(port: u16, token: &str) -> Value {
+    let open = call_ui(port, Some(token), "GET", "/api/invites", Value::Null).await;
     assert_eq!(open.status, 200, "{}", open.body);
     open.json()
 }
 
 #[tokio::test]
 async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity() {
-    let home = tempfile::tempdir().unwrap();
-    let profile = Profile::open_in(home.path(), "boss").unwrap();
-    let page = invite_page(&profile).await;
-    let mut events = page.events("/api/events").await;
+    // The CLI fixture keeps the signing key in its temporary profile.
+    let fixture = TrackerFixture::new();
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let mut events = ui_events(port, "/api/events", &auth).await;
     let setup = json!({
         "name": "laptop", "shares": ["shop=acme/shop", "notes"],
         "checks": ["test=npm test", "smoke=echo status=ready"],
         "model": "gpt-5.4", "effort": "high", "expires": "30m"
     });
     let issued_at = Utc::now().timestamp();
-    let created = page.call("POST", "/api/invites", Some(setup.clone())).await;
+    let created = call("POST", "/api/invites", setup.clone()).await;
     assert_eq!(created.status, 200, "{}", created.body);
     assert!(created.headers.contains("cache-control: no-store"));
     let body = created.json();
     let code = body["code"].as_str().unwrap();
     let invite = Invite::parse(code).unwrap();
-    assert_eq!(invite.boss.name, profile.name);
-    assert_eq!(invite.boss.addr.id, page.agent.id());
+    assert_eq!(invite.boss.name, fixture.profile.name);
     assert_eq!(invite.name, "laptop");
     let valid_until = issued_at + 1800..=Utc::now().timestamp() + 1800;
     assert!(valid_until.contains(&invite.expires_at));
@@ -1554,10 +1554,10 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
         })
     );
     assert_eq!(
-        open_machine_invites(&page).await,
+        open_machine_invites(port, &auth).await,
         json!([{ "name": "laptop", "expires_at": invite.expires_at }])
     );
-    let duplicate = page.call("POST", "/api/invites", Some(setup)).await;
+    let duplicate = call("POST", "/api/invites", setup).await;
     assert_eq!(duplicate.status, 400);
     assert!(
         duplicate.json()["error"]
@@ -1566,8 +1566,10 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
             .contains("pending invite")
     );
     assert!(!duplicate.body.contains(code));
-    let state = page.call("GET", "/api/state", None).await;
-    assert_eq!(state.json()["me"]["can_invite"], true);
+    let state = call("GET", "/api/state", Value::Null).await;
+    let snapshot = state.json();
+    assert_eq!(snapshot["me"]["id"], invite.boss.addr.id.to_string());
+    assert_eq!(snapshot["me"]["can_invite"], true);
     assert!(
         !state.body.contains(code),
         "state exposed a pending invite code"
@@ -1593,7 +1595,7 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
     })
     .await
     .expect("the activity feed reported the join");
-    let state = page.call("GET", "/api/state", None).await;
+    let state = call("GET", "/api/state", Value::Null).await;
     assert!(
         !state.body.contains(code),
         "state exposed a used invite code"
@@ -1606,48 +1608,45 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
             .iter()
             .any(|item| item["text"] == "laptop joined with an invite")
     );
-    assert_eq!(open_machine_invites(&page).await, json!([]));
+    assert_eq!(open_machine_invites(port, &auth).await, json!([]));
     endpoint.close().await;
-    page.agent.shutdown().await;
-    profile.delete_identity().unwrap();
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]
 async fn the_open_invite_list_omits_revoked_and_expired_invites() {
-    let home = tempfile::tempdir().unwrap();
-    let profile = Profile::open_in(home.path(), "boss").unwrap();
-    let page = invite_page(&profile).await;
-    let created = page.call("POST", "/api/invites", Some(json!({}))).await;
+    let fixture = TrackerFixture::new();
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let created = call("POST", "/api/invites", json!({})).await;
     assert_eq!(created.status, 200, "{}", created.body);
     let invite = Invite::parse(created.json()["code"].as_str().unwrap()).unwrap();
     assert!(invite.name.starts_with("worker-"));
     let path = format!("/api/invites/{}", invite.name);
-    let revoked = page.call("DELETE", &path, None).await;
+    let revoked = call("DELETE", &path, Value::Null).await;
     assert_eq!(revoked.status, 200);
     assert_eq!(revoked.json(), json!({ "ok": true }));
-    assert_eq!(open_machine_invites(&page).await, json!([]));
+    assert_eq!(open_machine_invites(port, &auth).await, json!([]));
     let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
     assert_eq!(redeem_machine_invite(&endpoint, &invite).await, [0]);
     endpoint.close().await;
 
-    let created = page
-        .call(
-            "POST",
-            "/api/invites",
-            Some(json!({ "name": "brief", "expires": "1s" })),
-        )
-        .await;
+    let created = call(
+        "POST",
+        "/api/invites",
+        json!({ "name": "brief", "expires": "1s" }),
+    )
+    .await;
     assert_eq!(created.status, 200, "{}", created.body);
     // Allow a little slack for the 1 s expiry without masking a late expiry.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while open_machine_invites(&page).await != json!([]) {
+        while open_machine_invites(port, &auth).await != json!([]) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("the invite closed at its expiry");
-    page.agent.shutdown().await;
-    profile.delete_identity().unwrap();
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]
@@ -1684,7 +1683,10 @@ async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setu
         assert_eq!(denied.status, 400);
         assert!(denied.json()["error"].as_str().unwrap().contains(message));
     }
-    assert_eq!(open_machine_invites(&page).await, json!([]));
+    assert_eq!(
+        open_machine_invites(page.port, &page.token).await,
+        json!([])
+    );
     worker_page.agent.shutdown().await;
     page.agent.shutdown().await;
     worker.delete_identity().unwrap();
@@ -4113,6 +4115,145 @@ async fn ui_runs_plans_and_shows_squads() {
 }
 
 #[tokio::test]
+async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_the_work() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::tracker::TrackerConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    TrackerConfig {
+        repo: "acme/shop".into(),
+        host: "github.com".into(),
+        project: None,
+        open_runs: Vec::new(),
+    }
+    .save(&profile.tracker_path())
+    .unwrap();
+    let worker_profile = Profile::open_in(home.path(), "worker").unwrap();
+    let ((), shares) = worker_profile
+        .update_shares(|shares| {
+            for name in ["docs", "intranet", "hidden", "notes"] {
+                let path = home.path().join(name);
+                std::fs::create_dir(&path)?;
+                shares.add(name, &path, Access::Full)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    RepoStore {
+        repos: [
+            ("docs", "acme/docs", "github.com"),
+            ("intranet", "acme/intranet", "code.example.com"),
+            ("hidden", "acme/private", "github.com"),
+        ]
+        .into_iter()
+        .map(|(name, slug, host)| Repo {
+            name: name.into(),
+            path: shares.get(name).unwrap().path.clone(),
+            slug: slug.into(),
+            host: host.into(),
+            branch: "main".into(),
+        })
+        .collect(),
+    }
+    .save(&worker_profile.repos_path())
+    .unwrap();
+
+    let local = |name: &str| {
+        let mut config = AgentConfig::new(name, SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let (mut boss, mut worker) = (local("boss"), local("worker"));
+    let mut grant = signoff_peer("boss", boss.secret_key.public());
+    grant.can_delegate = true;
+    grant.access = Access::Full;
+    grant.shares = vec!["docs".into(), "intranet".into(), "notes".into()];
+    worker.trust.allow(grant);
+    worker.shares = shares;
+    worker.repos_path = Some(worker_profile.repos_path());
+    worker.executor = Some(Arc::new(Echo));
+    let (worker, _events) = Agent::bind(worker).await.unwrap();
+    boss.trust.allow(signoff_peer("worker", worker.id()));
+    let (boss, events) = Agent::bind(boss).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    tokio::time::timeout(wait(), async {
+        while boss.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker connected and advertised its folders");
+    let server = ui::start(
+        boss.clone(),
+        events,
+        UiInfo {
+            workspace: profile.dir.clone(),
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (address, token) = server.url.split_once("/#t=").unwrap();
+    let port = address.rsplit_once(':').unwrap().1.parse().unwrap();
+    let page = ChatPage {
+        agent: boss,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(
+        state["peers"][0]["shares"],
+        json!([
+            {"name": "docs", "access": "full", "repo": "acme/docs"},
+            {"name": "intranet", "access": "full", "repo": "code.example.com/acme/intranet"},
+            {"name": "notes", "access": "full"},
+        ]),
+        "only linked folders shared with the boss include repository names"
+    );
+    let checked = page
+        .call(
+            "POST",
+            "/api/plans/check",
+            Some(json!({"text": "doc @worker:docs Fix the docs"})),
+        )
+        .await
+        .json();
+    assert_eq!(checked["ok"], true, "{checked}");
+    let problems = checked["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{checked}");
+    let warning = &problems[0];
+    assert_eq!(warning["error"], false);
+    assert_eq!(
+        warning["message"],
+        concat!(
+            "this plan works in acme/docs but is tracked in acme/shop: ",
+            "add tracker: acme/docs to track it with its work"
+        )
+    );
+    assert_eq!(
+        warning["fixes"],
+        json!([{
+            "label": "Track in acme/docs",
+            "edits": [{"do": "set_header", "header": "tracker", "value": "acme/docs"}],
+        }])
+    );
+    page.agent.shutdown().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_running_plan_step_keeps_its_folder_in_its_target() {
     let home = tempfile::tempdir().unwrap();
     let docs = tempfile::tempdir().unwrap();
@@ -4818,6 +4959,19 @@ impl TrackerFixture {
         }
     }
 
+    fn seed_unlinked_run(&self) {
+        std::fs::write(
+            self.profile.tracker_runs_path(),
+            r#"[{"repo":"acme/docs","host":"github.com","open_runs":[30]}]"#,
+        )
+        .unwrap();
+    }
+
+    fn unlinked_run_settled(&self) -> bool {
+        let saved = std::fs::read_to_string(self.profile.tracker_runs_path()).unwrap();
+        serde_json::from_str::<Value>(&saved).unwrap() == serde_json::json!([])
+    }
+
     fn all_runs_settled(&self) -> bool {
         use proofkin::tracker::{Slot, TrackerConfig};
 
@@ -5147,7 +5301,7 @@ async fn tasks_tracker_settings_and_plan_checks_use_the_matching_repository() {
     assert_eq!(check["problems"][0]["error"], false);
     assert_eq!(
         check["problems"][0]["message"],
-        "this task's issues would be public in acme/app: link a private repository for tasks (proofkin tracker link <owner/repo> --for tasks), or add track: off"
+        "this task's issues would be public in acme/app: name a private repository with tracker: owner/repo, link one for tasks (proofkin tracker link <owner/repo> --for tasks), or add track: off"
     );
     let off = call(
         "POST",
@@ -5193,6 +5347,134 @@ async fn tasks_tracker_settings_and_plan_checks_use_the_matching_repository() {
 }
 
 #[tokio::test]
+async fn the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link() {
+    use serde_json::json;
+
+    let fixture = TrackerFixture::new();
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
+    let state = call("GET", "/api/tracker", Value::Null).await.json();
+    assert_eq!(state["signed_in"], true);
+    assert_eq!(state["linked"], false);
+    assert!(state["tracker"].is_null());
+
+    let repo_path = "/api/tracker/repo?name=acme%2Fdocs";
+    let repo = call("GET", repo_path, Value::Null).await;
+    assert_eq!(repo.status, 200, "{}", repo.body);
+    let repo = repo.json();
+    assert_eq!(repo["repo"], "acme/docs");
+    assert_eq!(repo["visibility"], "public");
+    assert_eq!(repo["login"], "alice");
+    assert!(repo["board"].is_null());
+    let invalid = call(
+        "GET",
+        "/api/tracker/repo?name=acme%2Fdocs%2Fmore",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert!(
+        invalid.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("owner/repo")
+    );
+
+    let issue = call(
+        "GET",
+        "/api/tracker/issues/12?repo=acme%2Fdocs",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(issue.status, 200, "{}", issue.body);
+    let issue = issue.json();
+    assert_eq!(issue["repo"], "acme/docs");
+    assert_eq!(issue["issue"]["title"], "acme/docs issue 12");
+
+    let step = "review approve @me Accept the brief";
+    let bare = call(
+        "POST",
+        "/api/plans/check",
+        json!({"text": format!("track: #12\n{step}")}),
+    )
+    .await
+    .json();
+    assert_eq!(bare["ok"], false);
+    assert!(bare["problems"].as_array().unwrap().iter().any(|problem| {
+        problem["error"] == true
+            && problem["message"]
+                .as_str()
+                .unwrap()
+                .contains("add tracker: owner/repo")
+    }));
+    let explicit = call(
+        "POST",
+        "/api/plans/check",
+        json!({"text": format!("tracker: acme/docs\ntrack: #12\nkind: task\n{step}")}),
+    )
+    .await
+    .json();
+    assert_eq!(explicit["ok"], true, "{explicit}");
+    assert!(explicit["problems"].as_array().unwrap().iter().any(|problem| {
+        problem["error"] == false && problem["message"].as_str().unwrap().contains("would be public in acme/docs: name a private repository with tracker: owner/repo")
+    }));
+    let qualified = call(
+        "POST",
+        "/api/plans/check",
+        json!({"text": format!("track: acme/docs#12\n{step}")}),
+    )
+    .await
+    .json();
+    assert_eq!(qualified["ok"], true, "{qualified}");
+
+    fixture
+        .tracker(&["link", "acme/app", "--project", "alice/4"])
+        .await;
+    let repo = call("GET", repo_path, Value::Null).await.json();
+    assert_eq!(repo["repo"], "acme/docs");
+    assert_eq!(repo["board"]["title"], "Board 4");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn tracker_status_and_sync_follow_open_runs_without_a_linked_tracker() {
+    let fixture = TrackerFixture::new();
+    fixture.seed_unlinked_run();
+    let status = fixture.tracker(&["status"]).await;
+    assert!(
+        status.contains("left open until their sub-issues close:"),
+        "{status}"
+    );
+    assert!(
+        status.contains("acme/docs#30 acme/docs issue 30: 1 of 1 sub-issues closed"),
+        "{status}"
+    );
+    let sync = fixture.tracker(&["sync"]).await;
+    assert!(sync.contains("closed run issue acme/docs#30"), "{sync}");
+    assert!(fixture.unlinked_run_settled());
+    assert!(!fixture.profile.tracker_path().exists());
+}
+
+#[tokio::test]
+async fn the_tracker_card_lists_and_checks_runs_without_a_linked_tracker() {
+    let fixture = TrackerFixture::new();
+    fixture.seed_unlinked_run();
+    let (mut child, port, auth) = fixture.start_ui("0").await;
+    let call = |method, path| call_ui(port, Some(&auth), method, path, Value::Null);
+    let state = call("GET", "/api/tracker").await.json();
+    assert_eq!(state["linked"], false);
+    assert_eq!(state["other"][0]["repo"], "acme/docs");
+    let waiting = &state["other"][0]["waiting"][0];
+    assert_eq!(waiting["number"], 30);
+    assert_eq!(waiting["sub_issues"][0]["open"], false);
+    let synced = call("POST", "/api/tracker/sync").await.json();
+    assert_eq!(synced["other"][0]["repo"], "acme/docs");
+    assert_eq!(synced["other"][0]["closed"], serde_json::json!([30]));
+    assert!(fixture.unlinked_run_settled());
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn tracker_sync_closes_runs_on_both_trackers() {
     let fixture = TrackerFixture::new();
     fixture.seed_open_runs();
@@ -5205,17 +5487,18 @@ async fn tracker_sync_closes_runs_on_both_trackers() {
 }
 
 #[tokio::test]
-async fn periodic_settle_closes_runs_on_both_trackers() {
+async fn periodic_settle_closes_runs_on_both_trackers_and_in_unlinked_repositories() {
     let fixture = TrackerFixture::new();
     fixture.seed_open_runs();
+    fixture.seed_unlinked_run();
     let (mut child, _, _) = fixture.start_ui("1").await;
     tokio::time::timeout(wait(), async {
-        while !fixture.all_runs_settled() {
+        while !(fixture.all_runs_settled() && fixture.unlinked_run_settled()) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("the agent settles issues on both trackers");
+    .expect("the agent settles issues in linked and unlinked repositories");
     child.kill().await.unwrap();
 }
 

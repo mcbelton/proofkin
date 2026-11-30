@@ -276,10 +276,9 @@ pub struct Step {
     /// cancelled, on every level below too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
-    /// The issue of the tracker's repository the step works on (`issue=#15`), instead
-    /// of a sub-issue made for it (see [`crate::tracker`]).
+    /// The existing issue the step works on (`issue=#15` or `issue=owner/repo#15`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issue: Option<u64>,
+    pub issue: Option<NamedIssue>,
     /// Set when the step gets Microsoft 365 (Work IQ) content: the union of its sensitivity
     /// labels (empty: not known). A marked `context=` topic sets it, so will the `workiq=`
     /// option and `@workiq` steps, and [`Plan::marked`] passes it on to the steps after.
@@ -505,12 +504,63 @@ pub struct ClaimDef {
     pub text: String,
 }
 
-/// How a plan's run is tracked when the profile has a tracker (`track:` line).
+/// An issue in the run's repository or an explicitly named GitHub repository.
+/// Bare numbers retain their representation in saved runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NamedIssue {
+    Local(u64),
+    Qualified { repo: String, number: u64 },
+}
+
+impl NamedIssue {
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Some(number) = issue_number(text) {
+            return Some(Self::Local(number));
+        }
+        let (repo, number) = text.split_once('#')?;
+        if !crate::github::valid_repo_slug(repo)
+            || !number.bytes().all(|digit| digit.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self::Qualified {
+            repo: repo.to_owned(),
+            number: issue_number(number)?,
+        })
+    }
+
+    pub fn repo(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Qualified { repo, number: _ } => Some(repo),
+        }
+    }
+
+    pub fn number(&self) -> u64 {
+        match self {
+            Self::Local(number) | Self::Qualified { repo: _, number } => *number,
+        }
+    }
+}
+
+impl std::fmt::Display for NamedIssue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}#{}",
+            self.repo().unwrap_or_default(),
+            self.number()
+        )
+    }
+}
+
+/// How a plan's run is tracked (`track:` line).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Track {
-    /// `track: #12`: the run works on issue 12.
-    Issue(u64),
+    /// `track: #12` or `track: owner/repo#12`: the run works on this issue.
+    Issue(NamedIssue),
     /// `track: <title>`: a new issue with this title tracks the run.
     New(String),
     /// `track: off`: the run isn't tracked.
@@ -532,13 +582,13 @@ pub fn issue_number(text: &str) -> Option<u64> {
 fn parse_track(rest: &str) -> Result<Track> {
     let rest = rest.trim();
     if rest.is_empty() {
-        bail!("track: needs #<issue number>, a title for a new issue, or off");
+        bail!("track: needs #<issue number>, owner/repo#N, a title for a new issue, or off");
     }
     if rest.eq_ignore_ascii_case("off") {
         return Ok(Track::Off);
     }
-    if let Some(n) = issue_number(rest) {
-        return Ok(Track::Issue(n));
+    if let Some(issue) = NamedIssue::parse(rest) {
+        return Ok(Track::Issue(issue));
     }
     if rest.starts_with('#') {
         bail!("track: #N needs an issue number, got {rest:?}");
@@ -562,7 +612,7 @@ pub enum Kind {
     Enhancement,
     /// Documentation only.
     Docs,
-    /// Work that isn't a change to the tracker's repository, such as a document,
+    /// Work that isn't a change to a repository, such as a document,
     /// research, a decision or an event.
     Task,
 }
@@ -625,8 +675,11 @@ pub struct Plan {
     #[serde(default)]
     pub claims: Vec<ClaimDef>,
     pub steps: Vec<Step>,
-    /// How its run is tracked (`track:`); by default, as a new issue when the profile
-    /// has a tracker.
+    /// Repository explicitly chosen by a `tracker:` line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker: Option<String>,
+    /// How its run is tracked (`track:`); by default, as a new issue when there is a
+    /// tracking repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
     /// Don't write a retrospective for this run (`retro: off`).
@@ -658,6 +711,7 @@ impl Plan {
         let mut steps = Vec::new();
         let mut claims = Vec::new();
         let mut track = None;
+        let mut tracker = None;
         let mut retro_off = false;
         let mut model = None;
         let mut effort = None;
@@ -676,6 +730,16 @@ impl Plan {
             }
             let parsed = if let Some(rest) = line.strip_prefix("claim:") {
                 parse_claim(rest).map(|c| claims.push(c))
+            } else if let Some(rest) = line.strip_prefix("tracker:") {
+                let repo = rest.trim();
+                if tracker.is_some() {
+                    Err(anyhow!("tracker: is given twice; a plan has one"))
+                } else if !crate::github::valid_repo_slug(repo) {
+                    Err(anyhow!("tracker: needs owner/repo, got {repo:?}"))
+                } else {
+                    tracker = Some(repo.to_owned());
+                    Ok(())
+                }
             } else if let Some(rest) = line.strip_prefix("track:") {
                 if track.is_some() {
                     Err(anyhow!("track: is given twice; a plan has one"))
@@ -729,6 +793,7 @@ impl Plan {
         let plan = Plan {
             claims,
             steps,
+            tracker,
             track,
             retro_off,
             model,
@@ -750,9 +815,62 @@ impl Plan {
         }
     }
 
-    /// Whether the plan names issues of a tracker (`track: #N` or `issue=`).
+    pub fn run_issue(&self) -> Option<&NamedIssue> {
+        match &self.track {
+            Some(Track::Issue(issue)) => Some(issue),
+            _ => None,
+        }
+    }
+
+    /// The repository a plan names for the run, before linked tracker defaults.
+    pub fn tracking_repo(&self) -> Option<&str> {
+        self.tracker.as_deref().or_else(|| self.run_issue()?.repo())
+    }
+
+    /// Whether the plan names existing issues in `track:` or `issue=`.
     pub fn names_issues(&self) -> bool {
-        matches!(self.track, Some(Track::Issue(_))) || self.steps.iter().any(|s| s.issue.is_some())
+        self.run_issue().is_some() || self.steps.iter().any(|s| s.issue.is_some())
+    }
+
+    /// With a profile's default repository, also catches bare and qualified references
+    /// to the same issue when the plan itself doesn't name their repository.
+    pub(crate) fn check_issues(&self, default_repo: Option<&str>) -> Result<()> {
+        let run = self.run_issue();
+        if let (Some(repo), Some(issue)) = (&self.tracker, run)
+            && issue
+                .repo()
+                .is_some_and(|name| !repo.eq_ignore_ascii_case(name))
+        {
+            bail!(
+                "tracker: {repo} conflicts with track: {issue}; they must name the same repository"
+            );
+        }
+        let repo = self.tracking_repo().or(default_repo);
+        let key = |issue: &NamedIssue| {
+            (
+                issue.repo().or(repo).map(str::to_ascii_lowercase),
+                issue.number(),
+            )
+        };
+        let run_key = run.map(key);
+        let mut issues = HashMap::new();
+        for step in &self.steps {
+            let Some(issue) = &step.issue else { continue };
+            let issue_key = key(issue);
+            if let Some(run) = run.filter(|_| run_key.as_ref() == Some(&issue_key)) {
+                bail!(
+                    "step '{}' works on {issue}, the run's own issue (track: {run}); its steps get sub-issues",
+                    step.id
+                );
+            }
+            if let Some(other) = issues.insert(issue_key, step.id.as_str()) {
+                bail!(
+                    "steps '{other}' and '{}' both work on issue {issue}; a step has its own issue",
+                    step.id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Unique ids, known dependencies and claims, sensible options and no cycles.
@@ -786,22 +904,7 @@ impl Plan {
                 bail!("step '{}' is defined twice", step.id);
             }
         }
-        let mut issues = HashMap::new();
-        for step in &self.steps {
-            let Some(n) = step.issue else { continue };
-            if self.track == Some(Track::Issue(n)) {
-                bail!(
-                    "step '{}' works on #{n}, the run's own issue (track: #{n}); its steps get sub-issues",
-                    step.id
-                );
-            }
-            if let Some(other) = issues.insert(n, step.id.as_str()) {
-                bail!(
-                    "steps '{other}' and '{}' both work on issue #{n}; a step has its own issue",
-                    step.id
-                );
-            }
-        }
+        self.check_issues(None)?;
         for step in &self.steps {
             if let Some(why) = step.workiq_refusal() {
                 bail!("{why}");
@@ -1373,7 +1476,7 @@ One setting, claim, step or comment per line:
 - `kind: bug|feature|enhancement|docs|task`: what kind of work the plan is, at most one, \
 before the claims and steps: `bug` (something that works wrong), `feature` (something new), \
 `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
-(work that isn't a change to the tracker's repository, such as a document, research, a \
+(work that isn't a change to a repository, such as a document, research, a \
 decision or an event). The issues a tracked run makes get its type and label.
 - `about: summary`: the plan's description in Markdown, at most one, before the claims and \
 steps. Lines indented under it continue it, kept as written; at most 6,000 characters in \
@@ -1387,11 +1490,15 @@ letters, digits and -._:/@+.
 - `claim: ID what must be true`: a claim the plan proves (ID: letters, digits, '-', '_' or \
 '.'). Only passing checks (`verify=` on a step with `claims=ID`) or a sign-off (`approve` \
 with `claims=ID`) prove it.
-- `track: #N` (the run works on issue N of the tracker's repository), `track: a title` (a \
-new issue with that title tracks the run) or `track: off` (the run isn't tracked): at most \
-one. Without it, a profile with a tracker tracks the run as a new issue. A step's `issue=` \
-can't be the run's own `track: #N` (its steps get sub-issues of N): name an issue one way, \
-not both.
+- `tracker: owner/repo`: the repository the run and its new step issues are tracked in, \
+at most one. A bare #N in `track:` or `issue=` refers to the run's repository. Without it, \
+the run uses the linked tracker (the tasks tracker for `kind: task` if linked), unless a \
+qualified `track:` names another repository. Neither explicit form needs a linked tracker.
+- `track: #N` (the run works on issue N), `track: owner/repo#N` (also chooses the run's \
+repository, which must match `tracker:` if given), `track: a title` (a new issue with that \
+title), or `track: off` (don't track the run): at most one. Without it, a run with a \
+tracking repository gets a new issue. A step's `issue=` can't be the run's own `track: #N` \
+or `track: owner/repo#N`: name the same issue one way, not both.
 - A step: `id [after a,b] [approve|team|pr] who [using provider] [options] what to do`.
 
 A step's id is letters, digits, '-', '_' or '.', and unique in the plan. `after a,b` runs it \
@@ -1432,8 +1539,8 @@ the agent's instructions first, its skills and MCP servers added.
 - `workiq=all` (or `workiq=email,meetings,files,teams,people,connectors`): its own words \
 are searched in Microsoft 365 with Work IQ first, and what is found goes in front of its \
 task (Work IQ must be signed in).
-- `issue=#N`: it works on issue N of the tracker's repository, and gets the issue's text. A \
-step's `issue=` can't be the run's own `track: #N` (its steps get sub-issues of N): name an \
+- `issue=#N` or `issue=owner/repo#N`: the step works on that issue and gets its text. A \
+step's `issue=` can't be the run's own `track: #N` or `track: owner/repo#N`: name the same \
 issue one way, not both.
 - `timeout=30m` (s, m, h or d; at most 7d): the longest it may take; then it is cancelled.
 
@@ -1776,8 +1883,8 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "timeout" => timeout = Some(parse_timeout(value)?),
                     "issue" => {
-                        issue = Some(issue_number(value).ok_or_else(|| {
-                            anyhow!("issue= needs an issue number, e.g. issue=#12, got {value:?}")
+                        issue = Some(NamedIssue::parse(value).ok_or_else(|| {
+                            anyhow!("issue= needs an issue number, e.g. issue=#12 or issue=owner/repo#12, got {value:?}")
                         })?);
                     }
                     "reviewers" | "reviewer" => {
@@ -2228,6 +2335,11 @@ pub enum Edit {
     Remove { step: String, option: String },
     /// Puts a new line after a step's line.
     AddLine { after: String, line: String },
+    /// Sets or removes a plan header.
+    SetHeader {
+        header: &'static str,
+        value: Option<String>,
+    },
     /// Removes a claim's line.
     RemoveClaim { claim: String },
 }
@@ -2469,6 +2581,47 @@ fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
         return Some("mcp= needs copilot or claude; Codex tasks can't use MCP servers".into());
     }
     None
+}
+
+/// The one repository reported for the plan's work folders, if there is one. A squad
+/// may run a step on any of its capable peers, so consider each of their folders.
+pub(crate) fn work_repo<'a>(
+    plan: &Plan,
+    peers: &'a [PeerInfo],
+    squads: &SquadStore,
+) -> Option<(&'a str, &'a str)> {
+    let mut repo: Option<(&str, &str)> = None;
+    for step in &plan.steps {
+        let Some(folder) = step.share.as_deref() else {
+            continue;
+        };
+        if step.approve || step.team.is_some() {
+            continue;
+        }
+        let candidates: Vec<&PeerInfo> = match &step.target {
+            Target::Peer(name) => peers.iter().filter(|p| &p.name == name).collect(),
+            Target::Squad(name) => squads
+                .online(name, peers)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| unable(step, p).is_none())
+                .collect(),
+            Target::Workiq => continue,
+        };
+        for (host, slug) in candidates
+            .into_iter()
+            .filter_map(|peer| peer.shares.iter().find(|s| s.name == folder)?.repo_parts())
+        {
+            match repo {
+                None => repo = Some((host, slug)),
+                Some((other_host, other_slug))
+                    if host.eq_ignore_ascii_case(other_host)
+                        && slug.eq_ignore_ascii_case(other_slug) => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    repo
 }
 
 /// Who `step` goes to, by name: the connected peer it names, or the members of its squad (also
@@ -3187,8 +3340,9 @@ pub fn step_prompt(step: &Step, deps: &[Earlier]) -> String {
 /// The issue a step works on, for its prompt (see [`step_prompt_with`]): its tracker's
 /// text of it, as external content (people wrote it).
 pub fn issue_section(step: &Step, text: &str) -> String {
-    let source = match step.issue {
-        Some(n) => format!("issue:{n}"),
+    let source = match &step.issue {
+        Some(NamedIssue::Local(n)) => format!("issue:{n}"),
+        Some(issue) => format!("issue:{issue}"),
         None => "issue".to_owned(),
     };
     format!(
@@ -3613,6 +3767,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
     Plan {
         claims: Vec::new(),
         steps: run.steps.iter().map(|s| s.step.clone()).collect(),
+        tracker: None,
         track: None,
         retro_off: false,
         model: None,
@@ -3775,6 +3930,7 @@ pub struct ReadyRun {
 /// it; fails with every problem if it can't run now.
 pub fn start(agent: &Agent, profile: &crate::profile::Profile, text: &str) -> Result<ReadyRun> {
     let plan = Plan::parse(text)?;
+    crate::tracker::check_plan(profile, &plan)?;
     let kb = profile.knowledge();
     let skills = profile.skills();
     let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
@@ -5768,9 +5924,9 @@ mod tests {
     fn a_plan_says_how_its_run_is_tracked_and_its_steps_name_their_issues() {
         let plan = Plan::parse("track: #12\na @x issue=#15 Do it\nb after a @y issue=16 Then this")
             .unwrap();
-        assert_eq!(plan.track, Some(Track::Issue(12)));
-        assert_eq!(plan.steps[0].issue, Some(15));
-        assert_eq!(plan.steps[1].issue, Some(16));
+        assert_eq!(plan.track, Some(Track::Issue(NamedIssue::Local(12))));
+        assert_eq!(plan.steps[0].issue, Some(NamedIssue::Local(15)));
+        assert_eq!(plan.steps[1].issue, Some(NamedIssue::Local(16)));
         assert_eq!(plan.steps[1].prompt, "Then this");
         assert!(plan.names_issues());
         let track = |text: &str| Plan::parse(text).unwrap().track;
@@ -5798,6 +5954,86 @@ mod tests {
             let err = Plan::parse(text).unwrap_err().to_string();
             assert!(err.contains(expected), "{text:?}: {err}");
         }
+    }
+
+    #[test]
+    fn tracker_headers_and_qualified_issues_are_read_without_changing_bare_issues() {
+        let plan = Plan::parse("tracker: Acme/tools._-\ntrack: acme/TOOLS._-#12\na @x issue=acme/docs#12 Do it\nb @x issue=#3 Test it").unwrap();
+        assert_eq!(plan.tracking_repo(), Some("Acme/tools._-"));
+        assert_eq!(plan.run_issue().unwrap().number(), 12);
+        assert_eq!(
+            plan.steps[0].issue.as_ref().unwrap().repo(),
+            Some("acme/docs")
+        );
+        let saved = serde_json::to_value(&plan).unwrap();
+        assert_eq!(saved["steps"][1]["issue"], 3);
+        assert_eq!(serde_json::from_value::<Plan>(saved).unwrap(), plan);
+        let old = Plan::parse("track: #4\na @x issue=#5 Do it").unwrap();
+        let saved = serde_json::to_value(old).unwrap();
+        assert_eq!(saved["track"]["issue"], 4);
+        assert!(saved.get("tracker").is_none());
+        assert_eq!(
+            Plan::parse("track: acme/tools#7\na @x Do it")
+                .unwrap()
+                .tracking_repo(),
+            Some("acme/tools")
+        );
+        for bad in [
+            "",
+            "acme",
+            "ac_me/tools",
+            "acme/tools/",
+            "host/acme/tools",
+            "acme/t ools",
+            "acme/",
+        ] {
+            let err = Plan::parse(&format!("tracker: {bad}\na @x Do it")).unwrap_err();
+            assert!(
+                err.to_string().contains("tracker: needs owner/repo"),
+                "{bad}: {err}"
+            );
+        }
+        let twice = Plan::parse("tracker: acme/app\ntracker: acme/app\na @x Do it").unwrap_err();
+        assert!(
+            twice
+                .to_string()
+                .contains("line 2: tracker: is given twice")
+        );
+        let bad = Plan::parse("a @x issue=acme/docs#0 Do it").unwrap_err();
+        assert!(bad.to_string().contains("issue= needs an issue number"));
+    }
+
+    #[test]
+    fn the_plan_check_compares_the_repository_and_number_of_named_issues() {
+        for (text, problem) in [
+            (
+                "tracker: acme/app\ntrack: acme/docs#4\na @x Do it",
+                "conflicts with track:",
+            ),
+            (
+                "tracker: acme/app\ntrack: #4\na @x issue=ACME/App#4 Do it",
+                "the run's own issue",
+            ),
+            (
+                "track: Acme/App#4\na @x issue=#4 Do it",
+                "the run's own issue",
+            ),
+            (
+                "track: Acme/App#4\na @x issue=acme/app#4 Do it",
+                "the run's own issue",
+            ),
+            (
+                "tracker: acme/app\na @x issue=#4 Do it\nb @x issue=ACME/APP#4 Test",
+                "both work on issue",
+            ),
+        ] {
+            let err = Plan::parse(text).unwrap_err();
+            assert!(err.to_string().contains(problem), "{text}: {err}");
+        }
+        let plan = Plan::parse("track: #4\na @x issue=ACME/App#4 Do it").unwrap();
+        assert!(plan.check_issues(Some("acme/app")).is_err());
+        assert!(plan.check_issues(Some("acme/other")).is_ok());
+        assert!(Plan::parse("track: acme/app#4\na @x issue=acme/docs#4 Do it").is_ok());
     }
 
     #[test]
@@ -6686,6 +6922,7 @@ send after ok @workiq apply=work",
         let share = |name: &str, access: Access, checks: &[&str], worktrees: bool| ShareInfo {
             name: name.into(),
             access,
+            repo: None,
             checks: checks.iter().map(|c| (*c).to_owned()).collect(),
             worktrees,
             mcp: if worktrees {
@@ -8774,6 +9011,7 @@ p after a pr @bob:app {option}"
             shares: vec![ShareInfo {
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
+                repo: None,
                 checks: Vec::new(),
                 worktrees: false,
                 mcp: Vec::new(),
@@ -8935,6 +9173,7 @@ p after a pr @bob:app {option}"
             shares: vec![ShareInfo {
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
+                repo: None,
                 checks: Vec::new(),
                 worktrees: false,
                 mcp: Vec::new(),
@@ -9063,6 +9302,7 @@ p after a pr @bob:app {option}"
             shares: vec![ShareInfo {
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
+                repo: None,
                 checks: Vec::new(),
                 worktrees: false,
                 mcp: Vec::new(),
@@ -9328,8 +9568,9 @@ p after a pr @bob:app {option}"
                 .find(|l| l.starts_with(entry))
                 .unwrap_or_else(|| panic!("the reference explains {entry}"));
             assert!(
-                line.contains("A step's `issue=` can't be the run's own `track: #N`")
-                    && line.contains("name an issue one way, not both"),
+                line.contains("step's `issue=` can't be the run's own `track: #N`")
+                    && line.contains("`track: owner/repo#N`")
+                    && line.contains("name the same issue one way, not both"),
                 "{line}"
             );
         }

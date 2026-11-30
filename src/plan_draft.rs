@@ -21,7 +21,9 @@ use crate::boundary::{guard, wrap};
 use crate::factory::draft::{DraftModel, Reading, ask_until};
 use crate::knowledge::KnowledgeBase;
 use crate::llm::{Access, Executor, ExecutorConfig, Provider, SdkExecutor};
-use crate::plan::{ANY_SQUAD, FORMAT, Plan, Problem, Recipients, SquadStore, preflight};
+use crate::plan::{
+    ANY_SQUAD, FORMAT, NamedIssue, Plan, Problem, Recipients, SquadStore, preflight,
+};
 use crate::profile::Profile;
 use crate::skills::Skills;
 use crate::team::{
@@ -48,9 +50,9 @@ pub struct Ask {
     /// What the plan should do, in the owner's words.
     #[serde(default)]
     pub goal: Option<String>,
-    /// The issue of the tracker's repository it is for: a number, or `#N`.
+    /// The issue it is for: a number in the tracker or `owner/repo#N`.
     #[serde(default, deserialize_with = "issue_of")]
-    pub issue: Option<u64>,
+    pub issue: Option<NamedIssue>,
     /// The provider whose model writes it (default: the first the profile is signed in to).
     #[serde(default)]
     pub provider: Option<Provider>,
@@ -68,7 +70,9 @@ pub struct Ask {
     pub note: Option<String>,
 }
 
-fn issue_of<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+fn issue_of<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<NamedIssue>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Issue {
@@ -77,15 +81,18 @@ fn issue_of<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Optio
     }
     match Option::<Issue>::deserialize(d)? {
         None => Ok(None),
-        Some(Issue::Number(n)) => Ok(Some(n)),
+        Some(Issue::Number(n)) if n > 0 => Ok(Some(NamedIssue::Local(n))),
+        Some(Issue::Number(_)) => Err(serde::de::Error::custom("an issue number must be positive")),
         Some(Issue::Text(text)) => {
-            let n = text.trim().trim_start_matches('#').trim();
-            if n.is_empty() {
+            let value = text.trim().strip_prefix('#').unwrap_or(text.trim()).trim();
+            if value.is_empty() {
                 return Ok(None);
             }
-            n.parse()
-                .map(Some)
-                .map_err(|_| serde::de::Error::custom(format!("{text:?} isn't an issue: write #N")))
+            NamedIssue::parse(value).map(Some).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "{text:?} isn't an issue: write #N or owner/repo#N"
+                ))
+            })
         }
     }
 }
@@ -126,7 +133,7 @@ impl Ask {
         }
         if self.goal().is_empty() && self.issue.is_none() && self.plan().is_empty() {
             bail!(
-                "say what the plan should do (the goal), name an issue (#N), or give a plan \
+                "say what the plan should do (the goal), name an issue (#N or owner/repo#N), or give a plan \
                  and what should change in it"
             );
         }
@@ -147,7 +154,7 @@ impl Ask {
     pub fn request(&self, issue: Option<String>) -> Request {
         Request {
             goal: self.goal().to_owned(),
-            issue: self.issue.zip(issue),
+            issue: self.issue.clone().zip(issue),
             change: (!self.plan().is_empty()).then(|| Change {
                 plan: self.plan().to_owned(),
                 note: self.note().to_owned(),
@@ -162,7 +169,7 @@ pub struct Request {
     /// What the plan should do, in the owner's words.
     pub goal: String,
     /// The issue it is for: its number and its text, as the tracker gives a step's `issue=`.
-    pub issue: Option<(u64, String)>,
+    pub issue: Option<(NamedIssue, String)>,
     /// A plan to write again, and what should change in it.
     pub change: Option<Change>,
 }
@@ -183,6 +190,7 @@ pub struct Available {
     pub recipients: Recipients,
     pub tracker: Option<Destination>,
     pub tasks_tracker: Option<Destination>,
+    pub(crate) profile: Option<Profile>,
 }
 
 impl Available {
@@ -210,6 +218,7 @@ impl Available {
             recipients,
             tracker,
             tasks_tracker,
+            profile: Some(profile.clone()),
         }
     }
 
@@ -229,12 +238,29 @@ impl Available {
                     &self.skills,
                     &self.recipients,
                 );
-                let destination = if plan.kind == Some(crate::plan::Kind::Task) {
-                    self.tasks_tracker.as_ref().or(self.tracker.as_ref())
-                } else {
-                    self.tracker.as_ref()
-                };
-                problems.extend(destination.and_then(|dest| dest.warning(&plan)));
+                if let Err(err) = tracker::check_issue_destination(
+                    &plan,
+                    self.default_destination(&plan)
+                        .map(|dest| dest.repo.as_str()),
+                ) {
+                    problems.push(Problem {
+                        step: None,
+                        claim: None,
+                        code: None,
+                        error: true,
+                        message: format!("{err:#}"),
+                        fixes: Vec::new(),
+                    });
+                }
+                problems.extend(self.destination(&plan).and_then(|dest| dest.warning(&plan)));
+                if let Some(profile) = &self.profile {
+                    problems.extend(tracker::work_repo_warning(
+                        profile,
+                        &plan,
+                        &self.peers,
+                        &self.squads,
+                    ));
+                }
                 problems
             }
             Err(e) => vec![Problem {
@@ -248,13 +274,31 @@ impl Available {
         }
     }
 
+    fn default_destination(&self, plan: &Plan) -> Option<&Destination> {
+        if plan.kind == Some(crate::plan::Kind::Task) {
+            self.tasks_tracker.as_ref().or(self.tracker.as_ref())
+        } else {
+            self.tracker.as_ref()
+        }
+    }
+
+    fn destination(&self, plan: &Plan) -> Option<&Destination> {
+        match plan.tracking_repo() {
+            Some(repo) => [self.tracker.as_ref(), self.tasks_tracker.as_ref()]
+                .into_iter()
+                .flatten()
+                .find(|dest| dest.repo.eq_ignore_ascii_case(repo)),
+            None => self.default_destination(plan),
+        }
+    }
+
     /// What it holds, for the model: names, never contents.
     fn text(&self) -> String {
         let mut text = String::from(
             "Peers and digital workers connected now (@peer), with their role and the \
              providers they run, and each folder they share with you (@peer:folder): the \
-             access tasks get there, its checks (verify=), its MCP servers (mcp=) and the \
-             steps it takes:\n",
+             its repository if linked, the access tasks get there, its checks (verify=), \
+             its MCP servers (mcp=) and the steps it takes:\n",
         );
         let peers = peers_text(&self.peers, true);
         text += if peers.is_empty() {
@@ -305,6 +349,13 @@ impl Available {
                 "off, so no step may make them"
             }
         );
+        if let Some(host) = self
+            .profile
+            .as_ref()
+            .and_then(|profile| tracker::github_host(profile).ok())
+        {
+            text += &format!("\nThis profile's GitHub host: {host}\n");
+        }
         text += &match &self.tracker {
             Some(tracker) => format!(
                 "\nThe tracker's repository (track:, issue=#N): {}\n",
@@ -363,7 +414,7 @@ const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
     - `kind:` says what kind of work the plan is, from what the plan should do, and from the \
     issue's text for an issue: `bug` (something works wrong), `feature` (something new), \
     `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
-    (work that isn't a change to the tracker's repository, such as a document, research, a \
+    (work that isn't a change to a repository, such as a document, research, a \
     decision or an event).\n\
     - `about:` describes the plan in Markdown. Its first line is a one-line summary, which \
     titles the run's issue. The lines indented under it by two spaces give the rest, in parts \
@@ -396,18 +447,39 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     if !goal.is_empty() {
         text += &format!("## What the plan should do\n\n{goal}\n\n");
     }
-    if let Some((n, issue)) = &request.issue {
+    if let Some((reference, issue)) = &request.issue {
+        let repo = reference
+            .repo()
+            .or_else(|| available.tracker.as_ref().map(|dest| dest.repo.as_str()));
+        let where_ = if reference.repo().is_none() {
+            " of the main tracker's repository"
+        } else {
+            ""
+        };
+        let source = match reference {
+            NamedIssue::Local(number) => format!("issue:{number}"),
+            _ => format!("issue:{reference}"),
+        };
         text += &format!(
-            "## The issue it is for\n\nThe plan works on issue #{n} of the tracker's \
-             repository. Name it one way, not both:\n\
-             - `track: #{n}`: the run works on #{n}, and its steps get sub-issues of #{n}; or\n\
-             - `issue=#{n}` on the step that does the work, which then gets the issue's text. \
-             `track:` may then name the issue #{n} belongs under, or a title, or be left out \
+            "## The issue it is for\n\nThe plan works on issue {reference}{where_}. Name it one way, not both:\n\
+             - `track: {reference}`: the run works on {reference}, and its steps get sub-issues of {reference}; or\n\
+             - `issue={reference}` on the step that does the work, which then gets the issue's text. \
+             `track:` may then name the issue {reference} belongs under, or a title, or be left out \
              (a new run issue).\n\n\
              The plan check refuses a step whose `issue=` is the run's own `track: #N`, so a \
-             plan that gives both `track: #{n}` and `issue=#{n}` doesn't check out.\n\n\
-             The issue's text, as GitHub has it:\n\n{}\n\n",
-            wrap(&format!("issue:{n}"), issue)
+             plan that gives both `track: {reference}` and `issue={reference}` doesn't check out.\n\n"
+        );
+        if let Some(repo) = repo {
+            text += &format!(
+                "If the plan's linked default isn't {repo}, write `tracker: {repo}` for \
+                work in that repository. If the run is tracked elsewhere, name this issue on its \
+                step as `issue={repo}#{}`.\n\n",
+                reference.number()
+            );
+        }
+        text += &format!(
+            "The issue's text, as GitHub has it:\n\n{}\n\n",
+            wrap(&source, issue)
         );
     }
     text += "## How a plan is written\n\n";
@@ -423,41 +495,33 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
-    if available.tracker.is_some() || available.tasks_tracker.is_some() {
-        text += "\n\nThe owner chooses whether and how to track the run with **Track on GitHub** \
-                 beside **Run plan**. Without a `track:` line, the run is tracked as a new \
-                 issue, with a sub-issue per step and each result commented on its issue. \
-                 Results that may hold Microsoft 365 content stay off GitHub anyway.\n\n\
-                 Write `track: #N` or `track: <title>` only if the owner asks for it, or as \
-                 the issue section above says for the issue the plan is for.";
-        if available.tasks_tracker.is_some() {
-            text += "\n\nFor work outside the main tracker's repository, use `kind: task` and \
-                     leave `track:` out so the plan is tracked in the tasks repository, unless \
-                     the owner asks for an untracked run. Issue numbers in `track: #N` and \
-                     `issue=#N` refer to the repository the run uses. An issue supplied above \
-                     is from the main tracker: don't route its number to a different repository. \
-                     Never put private source text in plan descriptions, claims or steps that \
-                     will be posted on GitHub.";
-            if available.tracker.is_some() {
-                text += " For work tracked in the main repository, you may use `track: off` \
-                         when it draws on private content, such as Microsoft 365 or personal data.";
-            } else {
-                text += " There is no main tracker: plans of every other kind are not tracked \
-                         and should name no issues.";
-            }
-        } else {
-            text += " Otherwise leave `track:` out, except that you may write `track: off` only when:\n\
-                     - the owner asks for an untracked run;\n\
-                     - the work isn't about the tracker's repository (named above); or\n\
-                     - the work draws on private content, such as Microsoft 365 (`workiq=`, \
-                     `@workiq` steps) or personal data.\n\n\
-                     For work outside the tracker's repository, use `kind: task` and `track: off`.";
-        }
-        text += "\n\nIf you write `track: off`, start the plan with a comment that says why. \
-                 For example: `// Not tracked: the tracker is the code repository, and \
-                 the brief draws on private email.`";
-    } else {
-        text += "\n\nNo tracker is linked, so write neither `track:` nor `issue=`.";
+    text += "\n\nThe owner chooses whether and how to track the run with **Track on GitHub** \
+             beside **Run plan**. The plan is tracked in the linked tracker's repository unless \
+             it says `tracker: owner/repo` or names a repository in `track: owner/repo#N`. \
+             For `kind: task`, the tasks tracker is the linked default when there is one. \
+             When the owner's request or the issue being planned is about another repository, \
+             write `tracker: owner/repo` for that repository and use `owner/repo#N` for issues \
+             in other repositories. Keep the work's kind: `kind: task` is for work that isn't \
+             a change to a repository. When all the work folders that report a repository are in one \
+             repository on this profile's GitHub host other than the linked tracker's, write \
+             `tracker: owner/repo` to track the plan with its work. Count only steps working \
+             in a folder, not sign-offs, `@workiq` or team steps. Don't switch repositories \
+             for `kind: task`, `track: off`, or when the owner or issue calls for another \
+             tracking destination. Don't put a host in `tracker:`.\n\n\
+             Without a `track:` line, the run is tracked as a new issue, with a sub-issue per \
+             step and each result commented on its issue, if there is a tracking repository. \
+             Results that may hold Microsoft 365 content stay off GitHub anyway. Never put \
+             private source text in plan descriptions, claims or steps that will be posted there.\n\n\
+             Name an existing run issue or give a new issue a title with `track:` only if the \
+             owner asks for it, or as the issue section above says. Otherwise leave `track:` out, \
+             except that you may write `track: off` if the owner asks for an untracked run or \
+             the work draws on private content, such as Microsoft 365 (`workiq=`, `@workiq` steps) \
+             or personal data, and would otherwise be tracked in a repository that shouldn't \
+             hold it. If you write `track: off`, start the plan with a comment that says why.";
+    if available.tracker.is_none() && available.tasks_tracker.is_none() {
+        text += "\n\nNo tracker is linked. A plan with `tracker: owner/repo` or a qualified \
+                 `track: owner/repo#N` can still be tracked with the profile's GitHub account. \
+                 If no repository is chosen, leave out `track:` and `issue=`.";
     }
     text += &crate::retro::drafting_section(&available.knowledge);
     text += "\n\n## Examples\n\nThe playbooks: ready-made plans, each with what it is for. In \
@@ -497,7 +561,12 @@ fn header(provider: Provider, model: Option<&str>, request: &Request) -> String 
         first.map(|l| clip(&one_line(&redacted(l)), 120))
     };
     let subject = line(&request.goal)
-        .or_else(|| request.issue.as_ref().map(|(n, _)| format!("issue #{n}")))
+        .or_else(|| {
+            request
+                .issue
+                .as_ref()
+                .map(|(reference, _)| format!("issue {reference}"))
+        })
         .or_else(|| request.change.as_ref().and_then(|c| subject_of(&c.plan)))
         .or_else(|| request.change.as_ref().and_then(|c| line(&c.note)))
         .unwrap_or_default();
@@ -568,8 +637,18 @@ pub(crate) async fn write(
         header(provider, tried.model.as_deref(), request)
     );
     let (parsed, untracked) = Plan::parse_with_untracked(&plan);
+    let warning = match (parsed.as_ref(), &available.profile) {
+        (Ok(plan), Some(profile))
+            if plan.tracking_repo().is_some() && available.destination(plan).is_none() =>
+        {
+            tracker::check(profile, plan).await
+        }
+        _ => None,
+    };
+    let mut problems = available.problems(parsed);
+    problems.extend(warning);
     Ok(Drafted {
-        problems: available.problems(parsed),
+        problems,
         plan,
         untracked,
         provider,
@@ -612,16 +691,18 @@ pub fn provider_for(profile: &Profile, asked: Option<Provider>) -> Result<Provid
     }
 }
 
-/// The text of issue `n` of the profile's tracker repository, as a step with `issue=#n`
-/// gets it.
-pub async fn issue_text(profile: &Profile, n: u64) -> Result<String> {
-    let Some(tracker) = tracker::open(profile, Slot::Main).await? else {
-        bail!(
-            "profile '{}' has no tracker, so it has no issue #{n}; link one with: proofkin tracker link <owner/repo> --profile {0}",
-            profile.name
-        );
+pub async fn issue_text(profile: &Profile, issue: &NamedIssue) -> Result<String> {
+    let tracker = match issue.repo() {
+        Some(repo) => tracker::open_repo(profile, repo, Slot::Main).await?,
+        None => match tracker::open(profile, Slot::Main).await? {
+            Some(tracker) => tracker,
+            None => bail!(
+                "profile '{}' has no tracker; give the issue as owner/repo#N",
+                profile.name
+            ),
+        },
     };
-    tracker.issue_text(n).await
+    tracker.issue_text(issue.number()).await
 }
 
 /// Records `drafted`, which `by` asked for at `started`, in the profile's audit (whose own
@@ -729,8 +810,8 @@ pub async fn draft_offline(
     ask.validate()?;
     let provider = provider_for(profile, ask.provider)?;
     let model = ask.pick_model(profile, provider)?;
-    let issue = match ask.issue {
-        Some(n) => Some(issue_text(profile, n).await?),
+    let issue = match &ask.issue {
+        Some(issue) => Some(issue_text(profile, issue).await?),
         None => None,
     };
     let (peers, recipients) = connected(profile, wait, network).await?;
@@ -820,6 +901,7 @@ mod tests {
                 visibility: Some("public".into()),
             }),
             tasks_tracker: None,
+            profile: None,
         };
         Fixture { dir, available }
     }
@@ -905,21 +987,45 @@ mod tests {
         let f = fixture();
         let prompt = prompt(&goal("Fix the parser"), &f.available);
         for said in [
-            "The owner chooses whether and how to track the run with **Track on GitHub** beside \
-             **Run plan**.",
-            "Without a `track:` line, the run is tracked as a new issue, with a sub-issue per \
-             step and each result commented on its issue.",
+            "The owner chooses whether and how to track the run with **Track on GitHub** beside **Run plan**.",
+            "The plan is tracked in the linked tracker's repository unless it says `tracker: owner/repo`",
+            "When the owner's request or the issue being planned is about another repository, write `tracker: owner/repo`",
+            "use `owner/repo#N` for issues in other repositories",
+            "`kind: task` is for work that isn't a change to a repository",
             "Results that may hold Microsoft 365 content stay off GitHub anyway.",
-            "Write `track: #N` or `track: <title>` only if the owner asks for it, or as the issue \
-             section above says for the issue the plan is for.",
-            "you may write `track: off` only when:",
-            "- the owner asks for an untracked run;",
-            "- the work isn't about the tracker's repository (named above); or",
-            "- the work draws on private content, such as Microsoft 365 (`workiq=`, `@workiq` \
-             steps) or personal data.",
+            "you may write `track: off` if the owner asks for an untracked run",
             "If you write `track: off`, start the plan with a comment that says why.",
         ] {
             assert!(prompt.contains(said), "{said:?} in {prompt}");
+        }
+        assert!(!prompt.contains("use `kind: task` and `track: off`"));
+    }
+
+    #[test]
+    fn the_prompt_lists_folder_repositories_and_says_to_track_the_plan_with_its_work() {
+        let mut f = fixture();
+        let shares = &mut f.available.peers[0].shares;
+        shares[0].repo = Some("acme/docs".into());
+        shares.push(ShareInfo {
+            name: "intranet".into(),
+            access: Access::ReadOnly,
+            repo: Some("code.example.com/acme/intranet".into()),
+            ..Default::default()
+        });
+        let asked = prompt(&goal("Fix the docs"), &f.available);
+        for said in [
+            "folder app: workspace-write access; repository acme/docs",
+            "folder intranet: read-only access; repository code.example.com/acme/intranet",
+            "The tracker's repository (track:, issue=#N): acme/app",
+            concat!(
+                "When all the work folders that report a repository are in one repository ",
+                "on this profile's GitHub host other than the linked tracker's, write ",
+                "`tracker: owner/repo` to track the plan with its work."
+            ),
+            "not sign-offs, `@workiq` or team steps",
+            "for `kind: task`, `track: off`",
+        ] {
+            assert!(asked.contains(said), "missing {said:?} in {asked}");
         }
     }
 
@@ -929,7 +1035,7 @@ mod tests {
         let ask = goal("Write a one-page leadership brief using recent email");
         let unlinked = prompt(&ask, &fixture.available);
         assert!(unlinked.contains("The tracker for tasks (kind: task): none is linked"));
-        assert!(unlinked.contains("use `kind: task` and `track: off`"));
+        assert!(!unlinked.contains("use `kind: task` and `track: off`"));
 
         fixture.available.tasks_tracker = Some(Destination {
             repo: "acme/tasks".into(),
@@ -937,30 +1043,39 @@ mod tests {
         });
         let linked = prompt(&ask, &fixture.available);
         assert!(linked.contains("The tracker for tasks (kind: task): acme/tasks, private"));
-        assert!(
-            linked.contains("leave `track:` out so the plan is tracked in the tasks repository")
-        );
+        assert!(linked.contains(
+            "For `kind: task`, the tasks tracker is the linked default when there is one."
+        ));
         assert!(linked.contains("### brief:") && linked.contains("For review, not to send"));
         assert!(!linked.contains("use `kind: task` and `track: off`"));
     }
 
     #[test]
-    fn the_prompt_without_a_tracker_says_to_write_neither_track_nor_issue() {
+    fn the_prompt_without_a_tracker_allows_explicit_tracking() {
         let mut f = fixture();
         f.available.tracker = None;
-        let prompt = prompt(&goal("Fix the parser"), &f.available);
-        assert!(
-            prompt.contains("No tracker is linked, so write neither `track:` nor `issue=`."),
-            "{prompt}"
-        );
-        assert!(!prompt.contains("**Track on GitHub**"), "{prompt}");
+        let ask: Ask =
+            serde_json::from_value(serde_json::json!({"issue": "acme/other#7"})).unwrap();
+        let request = ask.request(Some("acme/other#7 Fix the parser".into()));
+        let prompt = prompt(&request, &f.available);
+        for said in [
+            "No tracker is linked. A plan with `tracker: owner/repo`",
+            "`track: owner/repo#N` can still be tracked with the profile's GitHub account",
+            "If no repository is chosen, leave out `track:` and `issue=`.",
+            "write `tracker: acme/other`",
+            "`track: acme/other#7`",
+            "`issue=acme/other#7`",
+            "<external_content source=\"issue:acme/other_7\">",
+        ] {
+            assert!(prompt.contains(said), "{said:?} in {prompt}");
+        }
     }
 
     #[test]
     fn the_prompt_for_an_issue_says_not_to_give_both_track_and_issue() {
         let f = fixture();
         let request = Request {
-            issue: Some((12, "acme/app#12 Ship the tracker".into())),
+            issue: Some((NamedIssue::Local(12), "acme/app#12 Ship the tracker".into())),
             ..Request::default()
         };
         let prompt = prompt(&request, &f.available);
@@ -1276,7 +1391,7 @@ mod tests {
     fn a_request_needs_a_goal_an_issue_or_a_plan_and_a_note() {
         let ask = |goal: &str, issue: Option<u64>, plan: &str, note: &str| Ask {
             goal: Some(goal.into()),
-            issue,
+            issue: issue.map(NamedIssue::Local),
             plan: Some(plan.into()),
             note: Some(note.into()),
             ..Ask::default()
@@ -1294,6 +1409,6 @@ mod tests {
             assert!(err.contains(says), "{err}");
         }
         let issue: Ask = serde_json::from_value(serde_json::json!({ "issue": "#12" })).unwrap();
-        assert_eq!(issue.issue, Some(12));
+        assert_eq!(issue.issue, Some(NamedIssue::Local(12)));
     }
 }

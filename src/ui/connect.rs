@@ -728,7 +728,7 @@ fn tools() -> Value {
             "Have the owner's model write a plan, from a goal in plain words, an issue of the tracker's repository, or a plan and a note that says what should change. The model knows how plans are written and the peers, folders, checks, squads, skills and agents this agent may use (never files, knowledge text or tokens); it works read-only in an empty folder. The plan is checked as run_plan checks it, and written again while it has errors, at most 3 tries. Drafting runs nothing: returns the plan and its problems; show it to your user, then run it with run_plan.",
             json!({
                 "goal": text("What the plan should do, in plain words (at most 4000 characters)"),
-                "issue": { "type": "integer", "minimum": 1, "description": "The issue of the tracker's repository the plan is for (N of #N); the model gets its text" },
+                "issue": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }], "description": "The issue the plan is for (#N in the tracker or owner/repo#N); the model gets its text" },
                 "plan": text("A plan to change; give note too"),
                 "note": text("What should change in plan (at most 4000 characters)"),
                 "provider": { "type": "string", "enum": ["copilot", "claude", "codex"], "description": "The provider whose model writes it (default: the first the profile is signed in to)" },

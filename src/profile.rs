@@ -896,6 +896,11 @@ impl Profile {
         self.dir.join("tracker-tasks.json")
     }
 
+    /// Run issues left open in repositories that aren't linked trackers.
+    pub fn tracker_runs_path(&self) -> PathBuf {
+        self.dir.join("tracker-runs.json")
+    }
+
     /// The GitHub account for repositories (a digital worker uses its owner's).
     pub fn github(&self) -> Result<crate::github::GithubCredentials> {
         if self.config.owner.is_some() {

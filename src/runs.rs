@@ -433,6 +433,7 @@ impl RunRecord {
         let plan = Plan {
             claims,
             steps: vec![step.clone()],
+            tracker: None,
             track: None,
             retro_off: false,
             model: None,

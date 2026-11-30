@@ -1301,6 +1301,7 @@ async fn start_inner(
             get(tracker_state).put(link_tracker).delete(unlink_tracker),
         )
         .route("/api/tracker/items", get(tracker_items))
+        .route("/api/tracker/repo", get(tracker_repo))
         .route("/api/tracker/issues/{number}", get(tracker_issue))
         .route("/api/tracker/add", post(add_to_board))
         .route("/api/tracker/sync", post(sync_tracker))
@@ -2517,6 +2518,7 @@ fn start_plan(
 ) -> Result<StartedPlan, String> {
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
+    tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
     let kb = profile.knowledge();
     let skills = profile.skills();
     let squads_now = s.squads.lock().unwrap().clone();
@@ -2843,27 +2845,24 @@ async fn run_plan_here(
     // Tracked runs get their issues before their steps start; one that goes on after a
     // restart takes up the issues it had, and one that resumes a stopped run takes up
     // that run's (an untracked one resumes untracked).
+    let profile = shared.profile_now();
     let mut tracking_problem = None;
     let tracking = if resumed {
         match &progress.tracked {
-            Some(tracked) => match crate::tracker::resume(
-                &shared.info.profile,
-                &plan,
-                &run_id,
-                shared.agent.name(),
-                tracked,
-            )
-            .await
-            {
-                Ok(tracking) => tracking,
-                Err(err) => {
-                    let problem =
-                        format!("The run's issues on GitHub aren't followed any more: {err:#}");
-                    shared.system("warn", problem.clone());
-                    tracking_problem = Some(problem);
-                    None
+            Some(tracked) => {
+                match crate::tracker::resume(&profile, &plan, &run_id, shared.agent.name(), tracked)
+                    .await
+                {
+                    Ok(tracking) => tracking,
+                    Err(err) => {
+                        let problem =
+                            format!("The run's issues on GitHub aren't followed any more: {err:#}");
+                        shared.system("warn", problem.clone());
+                        tracking_problem = Some(problem);
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         }
     } else if let Some(resuming) = &resuming {
@@ -2871,7 +2870,7 @@ async fn run_plan_here(
             Some(tracked) => {
                 let labelled = crate::plan::with_result_labels(&plan, &progress.resume().finished);
                 match crate::tracker::take_up(
-                    &shared.info.profile,
+                    &profile,
                     &labelled,
                     &run_id,
                     shared.agent.name(),
@@ -2893,8 +2892,7 @@ async fn run_plan_here(
             None => None,
         }
     } else {
-        match crate::tracker::start(&shared.info.profile, &plan, &run_id, shared.agent.name()).await
-        {
+        match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name()).await {
             Ok(tracking) => tracking,
             Err(e) => {
                 shared.system("warn", format!("The run isn't tracked on GitHub: {e:#}"));
@@ -3656,15 +3654,17 @@ async fn plan_check(s: &Shared, text: &str) -> Value {
     let squads = s.squads.lock().unwrap().clone();
     let profile = s.profile_now();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let peers = s.agent.peers();
     let mut problems = crate::plan::preflight(
         &plan,
-        &s.agent.peers(),
+        &peers,
         &squads,
         &profile.knowledge(),
         &profile.skills(),
         &recipients,
     );
     problems.extend(tracker::check(&profile, &plan).await);
+    problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
@@ -3677,6 +3677,7 @@ async fn plan_check(s: &Shared, text: &str) -> Value {
 struct PlanDraftOptions {
     providers: Vec<Value>,
     tracker: Option<String>,
+    github_signed_in: bool,
     max_goal: usize,
     #[serde(flatten)]
     model_lists: crate::agent::OfferListStatus,
@@ -3703,6 +3704,7 @@ async fn plan_draft_options(State(shared): State<AppState>) -> Json<PlanDraftOpt
     Json(PlanDraftOptions {
         providers,
         tracker,
+        github_signed_in: profile.github_user().is_some(),
         max_goal: crate::plan_draft::MAX_GOAL,
         model_lists,
     })
@@ -3738,7 +3740,7 @@ async fn draft_plan(
     let model = ask
         .pick_model(&profile, provider)
         .map_err(|error| bad_request(format!("{error:#}")))?;
-    let issue = match ask.issue {
+    let issue = match &ask.issue {
         Some(n) => Some(
             plan_draft::issue_text(&profile, n)
                 .await
@@ -4020,11 +4022,13 @@ async fn tracker_details(
 async fn tracker_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
     let signed_in = profile.github().is_ok();
-    let (main, tasks) = tokio::try_join!(
+    let (main, tasks, other) = tokio::try_join!(
         tracker_details(&profile, Slot::Main),
         tracker_details(&profile, Slot::Tasks),
+        async { tracker::waiting_other(&profile).await.map_err(internal) },
     )?;
-    let mut state = json!({ "linked": main.is_some(), "signed_in": signed_in, "tasks": tasks });
+    let mut state =
+        json!({ "linked": main.is_some(), "signed_in": signed_in, "tasks": tasks, "other": other });
     if let Some(main) = main {
         state["tracker"] = main.info;
         state["waiting"] = json!(main.waiting);
@@ -4074,18 +4078,47 @@ struct TrackerQuery {
     slot: Slot,
 }
 
-/// Issue `number` of the tracker's repository, for the plan's "Existing issue" choice
-/// (`issue` null when there is no such issue).
+#[derive(Deserialize)]
+struct TrackerRepoQuery {
+    name: String,
+    #[serde(default, rename = "for")]
+    slot: Slot,
+}
+
+async fn tracker_repo(
+    State(s): State<AppState>,
+    Query(query): Query<TrackerRepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = tracker::open_repo(&profile, &query.name, query.slot)
+        .await
+        .map_err(|err| bad_request(format!("{err:#}")))?;
+    Ok(Json(json!(tracker.info())))
+}
+
+#[derive(Deserialize)]
+struct TrackerIssueQuery {
+    repo: Option<String>,
+    #[serde(default, rename = "for")]
+    slot: Slot,
+}
+
+/// Issue `number` in the selected or linked repository (null when it doesn't exist).
 async fn tracker_issue(
     State(s): State<AppState>,
     Path(number): Path<u64>,
-    Query(query): Query<TrackerQuery>,
+    Query(query): Query<TrackerIssueQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
-    let tracker = tracker::open(&profile, query.slot)
-        .await
-        .map_err(|e| bad_request(format!("{e:#}")))?
-        .ok_or_else(|| bad_request("no tracker is linked: link one on the Tracker card"))?;
+    let tracker = match query.repo {
+        Some(repo) => tracker::open_repo(&profile, &repo, query.slot).await,
+        None => tracker::open(&profile, query.slot)
+            .await
+            .and_then(|linked| {
+                linked.context("no tracker is linked: add tracker: owner/repo to the plan")
+            }),
+    }
+    .map_err(|err| bad_request(format!("{err:#}")))?;
     let issue = tracker
         .issue_summary(number)
         .await
@@ -4212,6 +4245,9 @@ async fn sync_tracker(State(s): State<AppState>) -> Result<Json<Value>, ApiError
     if let Some(tasks) = &synced.tasks {
         report_closed(&s, Slot::Tasks, &tasks.closed);
     }
+    for repo in &synced.other {
+        report_repository_runs(&s, repo);
+    }
     Ok(Json(json!(synced)))
 }
 
@@ -4224,6 +4260,21 @@ fn report_closed(shared: &Shared, slot: Slot, numbers: &[u64]) {
                 slot.label()
             ),
         );
+    }
+}
+
+fn report_repository_runs(shared: &Shared, repo: &tracker::RepositoryRuns) {
+    for num in &repo.runs.closed {
+        shared.system(
+            "info",
+            format!(
+                "Run issue {}#{num} is closed: all its sub-issues are",
+                repo.repo
+            ),
+        );
+    }
+    if let Some(err) = &repo.error {
+        eprintln!("checking the open runs in {}: {err}", repo.repo);
     }
 }
 
@@ -4244,11 +4295,21 @@ fn settle_tracked_runs(shared: &AppState) {
             tick.tick().await;
             let Some(s) = weak.upgrade() else { break };
             let profile = s.profile_now();
-            for (slot, closed) in tracker::settle(&profile).await {
+            let (linked, other) =
+                tokio::join!(tracker::settle(&profile), tracker::settle_other(&profile));
+            for (slot, closed) in linked {
                 match closed {
                     Ok(closed) => report_closed(&s, slot, &closed),
                     Err(err) => eprintln!("settling the {}: {err:#}", slot.label()),
                 }
+            }
+            match other {
+                Ok(repos) => {
+                    for repo in &repos {
+                        report_repository_runs(&s, repo);
+                    }
+                }
+                Err(err) => eprintln!("settling run issues in other repositories: {err:#}"),
             }
         }
     });

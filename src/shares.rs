@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::github::{Repo, default_host, valid_repo_slug};
 use crate::llm::Access;
 use crate::mcp::McpServer;
 use crate::profile::validate_name;
@@ -61,13 +62,16 @@ pub struct Share {
     pub pull_request_approval: bool,
 }
 
-/// What a peer learns about a share: its name, the access it would get and the
-/// names of its checks and of the MCP servers it may use. Local paths, commands
+/// What a peer learns about a share: its name, its repository, the access it would get
+/// and the names of its checks and MCP servers it may use. Local paths, commands
 /// and server definitions are never sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareInfo {
     pub name: String,
     pub access: Access,
+    /// A linked repository: `owner/repo` or, off github.com, `host/owner/repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -88,6 +92,26 @@ pub struct ShareInfo {
     /// Its owner approves each pull request before it is opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_approval: bool,
+}
+
+impl ShareInfo {
+    pub(crate) fn repo_parts(&self) -> Option<(&str, &str)> {
+        let repo = self.repo.as_deref()?;
+        let (first, rest) = repo.split_once('/')?;
+        let (host, slug) = if rest.contains('/') {
+            if first.is_empty()
+                || !first
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+            {
+                return None;
+            }
+            (first, rest)
+        } else {
+            (default_host(), repo)
+        };
+        valid_repo_slug(slug).then_some((host, slug))
+    }
 }
 
 /// How an owner offers an MCP server in a shared folder (see [`ShareStore::offer_mcp`]).
@@ -437,6 +461,15 @@ impl ShareStore {
 
     /// Shares among `granted` names, with the access a peer granted `grant` gets.
     pub fn visible(&self, granted: &[String], grant: Access) -> Vec<ShareInfo> {
+        self.visible_with_repos(granted, grant, &[])
+    }
+
+    pub(crate) fn visible_with_repos(
+        &self,
+        granted: &[String],
+        grant: Access,
+        repos: &[Repo],
+    ) -> Vec<ShareInfo> {
         self.shares
             .iter()
             .filter(|s| granted.contains(&s.name))
@@ -447,9 +480,20 @@ impl ShareStore {
                     .iter()
                     .filter(|(_, server)| server.offered(access))
                     .collect();
+                let repo = repos
+                    .iter()
+                    .find(|r| r.name == s.name && r.path == s.path)
+                    .map(|r| {
+                        if r.host.eq_ignore_ascii_case(default_host()) {
+                            r.slug.clone()
+                        } else {
+                            format!("{}/{}", r.host, r.slug)
+                        }
+                    });
                 ShareInfo {
                     name: s.name.clone(),
                     access,
+                    repo,
                     checks: s.checks.keys().cloned().collect(),
                     worktrees: s.worktrees,
                     mcp: offered.iter().map(|(name, _)| (*name).clone()).collect(),
@@ -480,6 +524,14 @@ fn plain_path(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_share_info_has_no_repository() {
+        let old = serde_json::json!({"name": "notes", "access": "read-only"});
+        let share: ShareInfo = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(share.repo, None);
+        assert_eq!(serde_json::to_value(&share).unwrap(), old);
+    }
 
     #[test]
     fn only_folders_with_worktrees_take_pull_request_steps() {

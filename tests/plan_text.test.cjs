@@ -142,6 +142,16 @@ const cases = [
     "  a @x claims=C-1 verify=test do"],
   ["a claim removed", fixed("claim: C-1 x\nclaim: C-2 y\na @x do", [{ do: "remove_claim", claim: "C-2" }]),
     "claim: C-1 x\na @x do"],
+  ["track the plan in its work repository", fixed(
+    "track: Publish docs\na @x:docs Update the guide\n  Keep the examples",
+    [{ do: "set_header", header: "tracker", value: "acme/docs" }]),
+    "tracker: acme/docs\ntrack: Publish docs\na @x:docs Update the guide\n  Keep the examples"],
+  ["track a new run issue without changing the existing step issue", fixed(
+    "track: acme/shop#42\na @x:docs issue=#2 Update the guide",
+    [{ do: "set_header", header: "tracker", value: "acme/docs" },
+     { do: "set_header", header: "track", value: null },
+     { do: "add", step: "a", option: "issue=acme/shop#2" }]),
+    "tracker: acme/docs\na @x:docs issue=acme/shop#2 Update the guide"],
   ["the last line removed", fixed("a @x do\nclaim: C-2 y", [{ do: "remove_claim", claim: "C-2" }]), "a @x do"],
 ];
 
@@ -355,6 +365,30 @@ cases.push(
     ];
   })(),
   // How a run is tracked: read from its track: line, and set by the choice beside Run plan.
+  ["a tracker header is not a step and survives Builder edits",
+    text(planText.parsePlan("tracker: acme/private\na @x issue=acme/docs#4 Do it")),
+    "tracker: acme/private\n\na @x issue=acme/docs#4 Do it"],
+  ["the Repository field writes and reads an override without a linked tracker",
+    planText.trackerOf(planText.setTrackingRepo("a @x Do it", "acme/private", null)), "acme/private"],
+  ["clearing the Repository field removes the tracker header",
+    planText.setTrackingRepo("tracker: acme/private\na @x Do it", "", "acme/app"), "a @x Do it"],
+  ["typing the linked repository removes the override case-insensitively",
+    planText.setTrackingRepo("tracker: acme/private\na @x Do it", "ACME/App", "acme/app"), "a @x Do it"],
+  ["editing the repository does not silently retarget a qualified issue",
+    planText.setTrackingRepo("track: acme/docs#42\na @x Do it", "acme/app", null),
+    "tracker: acme/app\ntrack: acme/docs#42\na @x Do it"],
+  ["an existing issue can name its own repository",
+    planText.issueRef(planText.trackOf("track: acme/docs#42")), "acme/docs#42"],
+  ["the existing issue chooses the destination when there is no header or link",
+    planText.trackerForPlan("track: acme/docs#42", { signed_in: true }).repo, "acme/docs"],
+  ["a signed-in profile without a link starts without a repository",
+    planText.trackNote(planText.trackOf("a @x Do it"), planText.trackerForPlan("a @x Do it", { signed_in: true })).parts.join(""),
+    "The run isn't tracked until you give a repository."],
+  ["an explicit repository note names the repository, visibility and inherited board",
+    planText.trackNote(planText.trackOf("tracker: acme/private"), {
+      repo: "acme/private", visibility: "private", board: { title: "Work", url: "board" },
+    }).parts.map((part) => part.text ?? part).join("").includes("in acme/private, with a sub-issue per step. They move on the Work board")
+      && planText.trackNote({ kind: "new" }, { repo: "acme/private", visibility: "private" }).parts.join("").includes("The repository is private."), true],
   ["no track: line is a new issue", JSON.stringify(planText.trackOf("a @x Do it")), JSON.stringify({ kind: "new", title: "" })],
   ["track: #12 and 12 work on issue 12", JSON.stringify([planText.trackOf("track: #12\na @x Do it"), planText.trackOf("track: 12")]),
     JSON.stringify([{ kind: "issue", number: 12 }, { kind: "issue", number: 12 }])],
@@ -472,35 +506,117 @@ if (failed.length) {
 
 // Run the Tracker card's real renderer against an API response on a minimal page.
 class Node {
-  constructor(text = "") { this.text = text; this.children = []; }
+  constructor(text = "") {
+    this.text = text;
+    this.value = "";
+    this.children = [];
+    this.listeners = new Map();
+    this.classList = { toggle() {} };
+  }
   append(node) { this.children.push(node); }
-  replaceChildren(...children) { this.children = children; }
+  replaceChildren(...children) {
+    this.text = "";
+    this.children = children.map((child) => child instanceof Node ? child : new Node(String(child)));
+  }
   get textContent() { return this.text + this.children.map((node) => node.textContent).join(""); }
   set textContent(text) { this.text = text; this.children = []; }
-  setAttribute() {}
-  addEventListener() {}
+  setAttribute(name, value) { this[name] = value; }
+  addEventListener(name, listener) { this.listeners.set(name, listener); }
 }
 const assert = require("node:assert/strict");
 const card = new Node();
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const codeBetween = (start, end) => app.slice(app.indexOf(start), app.indexOf(end));
+const document = {
+  querySelector: (id) => id === "#tracker" ? card : new Node(),
+  createElement: () => new Node(),
+  createTextNode: (text) => new Node(text),
+};
+const externalLink = (url, text) => new Node(text);
+const elements = codeBetween("const $ =", "function icon(");
 const render = vm.runInNewContext(
-  codeBetween("const $ =", "function icon(") + codeBetween("let tracker = null;", "function waitingRuns(") + "loadTracker()",
+  elements + codeBetween("let tracker = null;", "async function addAllToBoard(") + "loadTracker()",
   {
-    Node,
-    document: {
-      querySelector: (id) => id === "#tracker" ? card : new Node(),
-      createElement: () => new Node(),
-      createTextNode: (text) => new Node(text),
-    },
+    Node, document,
     api: async () => ({ linked: true, signed_in: true, tracker: { repo: "acme/app" }, tasks: {
-      repo: "acme/tasks", visibility: "private", board: { title: "Tasks board", url: "https://github.com/orgs/acme/projects/2", statuses: [] },
-    } }),
+      repo: "acme/tasks", visibility: "private", board: { title: "Tasks board", url: "board", statuses: [] },
+    }, other: [{ repo: "acme/docs", waiting: [{ number: 30, title: "Publish docs", url: "issue", sub_issues: [] }] }] }),
     planTrack: { sync() {} }, editorTrack: { sync() {} }, syncPlanKind() {}, syncEditorKind() {}, renderGithubScopes() {},
-    externalLink: (url, text) => new Node(text), openTrackerItems() {},
+    externalLink, openTrackerItems() {}, trackRepoLookups: new Map(), nOf: (count, label) => `${count} ${label}s`,
   },
 );
-render.then(() => {
+
+// Run the actual tracking controls without a linked tracker. Use the same change
+// callback as the editor: writes to the Editor also refresh its choices.
+async function trackingControls() {
+  const box = new Node();
+  box.id = "tracking";
+  const input = new Node();
+  input.value = "a @x Do it";
+  const looked = [];
+  const pending = new Map();
+  let timeout = 0;
+  const controls = vm.runInNewContext(
+    "const tracker = { signed_in: true, linked: false };" + elements
+      + codeBetween("const trackLookups", "let planTrack")
+      + "const choice = trackChoice(box, input, () => choice.sync(), () => true); choice",
+    {
+      Node, document, box, input, planText, externalLink, clearTimeout: (id) => pending.delete(id),
+      setTimeout: (callback) => { pending.set(++timeout, callback); return timeout; },
+      api: async (url) => {
+        looked.push(url);
+        if (url.startsWith("/api/tracker/repo")) return { repo: "acme/docs", visibility: "public", board: { title: "Work", url: "board" } };
+        return { issue: { title: "Document the API", open: true, url: "issue" } };
+      },
+    },
+  );
+  controls.sync();
+  assert.equal(box.hidden, false);
+  assert.match(box.textContent, /Repository.*run isn't tracked until you give a repository/);
+  const repo = box.children[1].children.at(-1);
+  assert.equal(repo.value, "");
+  repo.value = "acme/docs";
+  repo.listeners.get("input")();
+  assert.equal(planText.trackerOf(input.value), "acme/docs");
+  input.value = planText.setTrack(input.value, "acme/docs#42");
+  controls.sync();
+  while (pending.size) {
+    const [id, callback] = pending.entries().next().value;
+    pending.delete(id);
+    await callback();
+  }
+  assert.deepEqual(looked.sort(), ["/api/tracker/issues/42?repo=acme%2Fdocs", "/api/tracker/repo?name=acme%2Fdocs"]);
+  assert.match(box.textContent, /#42 Document the API in acme[/]docs.*Work board.*anyone can read/);
+}
+
+function peerFolderChoices() {
+  const fields = { "#target": new Node(), "#share": new Node(), "#share-field": new Node() };
+  fields["#target"].value = "worker";
+  const shares = [
+    { name: "docs", access: "full", repo: "acme/docs", worktrees: true, checks: ["lint"], mcp: ["files"] },
+    { name: "intranet", access: "read-only", repo: "code.example.com/acme/intranet" },
+    { name: "notes", access: "full" },
+  ];
+  vm.runInNewContext(
+    elements + codeBetween("function folderChoiceLabel", "function renderCheckOptions(")
+      + "renderShareOptions();",
+    {
+      Node, document: { ...document, querySelector: (id) => fields[id] },
+      state: { peers: [{ id: "worker", shares }] },
+      ACCESS_SHORT: { full: "Full", "read-only": "Read only" },
+      targetSquad: () => null, renderMcpOptions() {}, renderCheckOptions() {},
+    },
+  );
+  assert.deepEqual(fields["#share"].children.map((option) => [option.value, option.textContent]), [
+    ["docs", "docs (full, acme/docs)"],
+    ["intranet", "intranet (read only, code.example.com/acme/intranet)"],
+    ["notes", "notes (full)"],
+  ]);
+}
+
+peerFolderChoices();
+Promise.all([render, trackingControls()]).then(() => {
   assert.match(card.textContent, /Issues in acme[/]app.*Tasks: issues in acme[/]tasks [(]private[)].*On the board Tasks board.*Stop tracking tasks/);
-  console.log(`ok: ${cases.length} plan editor cases and the Tracker card`);
+  assert.match(card.textContent, /Left open until their sub-issues close.*acme[/]docs#30 Publish docs/);
+  console.log(`ok: ${cases.length} plan editor cases, peer folder choices, tracking controls and the Tracker card`);
 }).catch((error) => { console.error(error); process.exitCode = 1; });
