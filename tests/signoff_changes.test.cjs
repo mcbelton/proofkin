@@ -7,7 +7,7 @@ const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const branches = fs.readFileSync(path.join(ui, "branches.js"), "utf8");
 const lf = String.fromCharCode(10);
-const helpers = ["el", "guardDialog", "approvalChanges", "openApprovalPatch", "renderApprovals"].map((name) => {
+const helpers = ["el", "guardDialog", "approvalChanges", "openApprovalPatch", "delegationErrorText", "renderApprovals"].map((name) => {
   const start = `function ${name}(`;
   return start + app.split(start)[1].split(lf + "}")[0] + lf + "}";
 });

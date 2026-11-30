@@ -21,12 +21,12 @@ const planText = (() => {
   const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "base", "update", "comments", "ci", "draft"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge"]);
   // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort or search.
   const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base"]);
   // A team step is done and proven by the lead's team plan.
   const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base"]);
-  const IN_PR = new Set(["timeout", "issue", "reviewers", "update", "comments", "ci", "draft"]);
+  const IN_PR = new Set(["timeout", "issue", "reviewers", "update", "comments", "ci", "draft", "merge"]);
   // A @workiq step asks Microsoft 365 for an answer: context, never proof. Its agent= is a Work IQ
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
@@ -54,7 +54,7 @@ const planText = (() => {
     workiqOption: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it has no checks, claims, retries, skills, MCP servers, model, reasoning effort or search of its own.",
     workiqKind: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it can't be a sign-off or a team step.",
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
-    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off and draft=on.",
+    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on and merge=owner.",
     prTarget: "A pull request step needs the folder of a peer or squad (@peer:folder or #squad:folder).",
     reviewersOption: "Only a pull request step asks for reviews (reviewers=).",
     updateOption: "Only a pull request step can turn off automatic updates (update=off).",
@@ -65,6 +65,8 @@ const planText = (() => {
     ciValue: "Use ci=off to leave failing checks to people.",
     draftOption: "Only a pull request step can open a draft (draft=on).",
     draftValue: "Use draft=on to open a draft pull request.",
+    mergeOption: "Only a pull request step can leave merging to the owner (merge=owner).",
+    mergeValue: "Use merge=owner to leave the merge to the owner.",
     changesOption: "Only a sign-off says how often its approver may ask for changes (changes=).",
     ownStep: (id) => `Step ${id} can't wait for itself.`,
   };
@@ -122,6 +124,7 @@ const planText = (() => {
     return !t ? "empty" : t.startsWith("//") ? "comment" : t.startsWith("claim:") ? "claim"
       : t.startsWith("tracker:") ? "tracker" : t.startsWith("track:") ? "track" : t.startsWith("retro:") ? "retro" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
         : t.startsWith("resume:") ? "resume"
+        : t.startsWith("delegate:") ? "delegate"
         : MODEL_HEADERS.find((key) => t.startsWith(`${key}:`)) ?? "step";
   }
 
@@ -252,12 +255,16 @@ const planText = (() => {
       if (step.team && NOT_IN_TEAM.has(optionOf(part))) return { error: ERRORS.teamOption };
       if (step.pr && !IN_PR.has(optionOf(part))) return { error: ERRORS.prOption };
       if (!step.pr && optionOf(part) === "reviewers") return { error: ERRORS.reviewersOption };
-      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"]]) {
+      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", "owner"]]) {
         if (optionOf(part) !== option) continue;
         if (!step.pr) return { error: ERRORS[`${option}Option`] };
         if (valueOf(part) !== value) return { error: ERRORS[`${option}Value`] };
       }
       if (!step.approve && optionOf(part) === "changes") return { error: ERRORS.changesOption };
+      if (optionOf(part) === "delegate") {
+        if (!step.approve) return { error: "Only a sign-off can use delegate=off." };
+        if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to keep a sign-off for yourself." };
+      }
       if (step.target === WORKIQ && NOT_IN_WORKIQ.has(optionOf(part))) return { error: ERRORS.workiqOption };
       if (optionOf(part) === "workiq") {
         setValues(step, "workiq", valueOf(part).split(",").filter(Boolean)
@@ -440,7 +447,7 @@ const planText = (() => {
   /// and steps, with their comments. Lenient, like the palette: a half-written line is
   /// a step with parts missing.
   function parsePlan(text) {
-    const plan = { notes: [], track: null, trackerLines: [], retroLines: [], resumeLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
+    const plan = { notes: [], track: null, trackerLines: [], retroLines: [], resumeLines: [], delegateLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
     let comments = [];
     const all = linesOf(text);
     for (const [index, { line, kind: lineKind }] of all.entries()) {
@@ -452,12 +459,13 @@ const planText = (() => {
         comments.push(t.replace(/^\/\/ ?/, ""));
         continue;
       }
-      if (["tracker", "track", "retro", "resume", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
+      if (["tracker", "track", "retro", "resume", "delegate", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
         if (kind === "track") plan.track = t.slice("track:".length).trim();
         // Keep invalid lines, too, so unrelated Builder changes don't silently fix them.
         else if (kind === "tracker") plan.trackerLines.push(t);
         else if (kind === "retro") plan.retroLines.push(t);
         else if (kind === "resume") plan.resumeLines.push(t);
+        else if (kind === "delegate") plan.delegateLines.push(t);
         else if (kind === "kind") plan.kindLines.push(t);
         else if (kind === "about") plan.aboutLines.push(t, ...indented(continuedOf(all, index)));
         else plan.modelLines.push(t);
@@ -500,6 +508,7 @@ const planText = (() => {
     if (plan.track) add(`track: ${plan.track}`);
     for (const line of plan.retroLines ?? []) add(line);
     for (const line of plan.resumeLines ?? []) add(line);
+    for (const line of plan.delegateLines ?? []) add(line);
     for (const key of MODEL_HEADERS) {
       for (const line of plan.modelLines ?? []) if (line.startsWith(`${key}:`)) add(line);
     }
@@ -585,7 +594,7 @@ const planText = (() => {
       if (s.pr && s.target && !isPrTarget(s.target)) need("step", i, "target", ERRORS.prTarget);
       if (s.pr && s.options.some((o) => !IN_PR.has(optionOf(o)))) need("step", i, "target", ERRORS.prOption);
       if (!s.pr && valuesOf(s, "reviewers").length) need("step", i, "target", ERRORS.reviewersOption);
-      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"]]) {
+      for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"], ["merge", "owner"]]) {
         const values = s.options.filter((o) => optionOf(o) === option).map(valueOf);
         if (!values.length) continue;
         if (!s.pr) need("step", i, "target", ERRORS[`${option}Option`]);

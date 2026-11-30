@@ -705,6 +705,7 @@ In terminal 2, once `+ worker` appears:
 | `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
+| `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
@@ -740,11 +741,14 @@ refused, in the profile's `audit.jsonl`: peer name and key, provider (or `team` 
 [team step](#team-steps-handing-work-down-a-level)), the access the task got, outcome
 (`done`, `failed`, `cancelled`, `refused`), duration, any error, and what the task is part
 of on the peer's side (a step of one of its runs, or one of its tasks). The prompt is **not**
-stored, only its SHA-256 and length, so the log holds no peer content. It also keeps what
-the work used, as its provider reported it: tokens (input, the cached part, output), Copilot
+stored, only its SHA-256 and length. The log also keeps what the work used, as its provider
+reported it: tokens (input, the cached part, output), Copilot
 premium requests and the Claude Agent SDK's cost estimate. A provider that reports nothing
 records nothing, not zero. The requester gets it with the result, and the web UI shows it
 on the finished task.
+
+The boss also records each delegated sign-off in `audit.jsonl`, with the provider, model,
+decision, and note. Its review prompt is not stored.
 
 ```text
 > proofkin audit --profile worker
@@ -1091,6 +1095,18 @@ sign-offs, cancelled runs, and work a model says it can't do wait for the owner.
 Automatic resumes are on by default. Change this in the **Plans** card or with
 `proofkin plans auto-resume on|off --profile boss`. To turn them off for one plan, add
 `resume: off` to its text. Manual resumes are still available.
+
+The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn on **delegated
+sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
+This is off by default.
+
+Pull request merges wait for you by default. Turn on **automatic merges** in the **Plans**
+card or run `proofkin plans merge auto --profile boss` (`owner` to turn it off). The boss
+uses its own profile's GitHub account, not the folder agent's, and only merges after every
+sign-off in the plan is approved. It checks GitHub again and pins the merge to the ready
+head commit. If it can't merge, the step says why and waits for you. The boss tries each
+ready head once; a later commit can be tried when it is ready. It comments on automatic
+merges and records them in the feed and audit log.
 
 #### Plans learn from their runs
 
@@ -1553,8 +1569,8 @@ ship after ok pr @alice:shop
   why.
 - The step then waits until the pull request is merged (done) or closed without being
   merged (failed), asking GitHub every minute. Its card links the pull request while it
-  waits, and on a tracked run its issue is **In review**. Merging is up to the
-  repository's reviewers: branch protection still decides what merging needs. A
+  waits, and on a tracked run its issue is **In review**. Branch protection still
+  decides what merging needs, whether a person merges or the boss does. A
   `timeout=` on the step stops the wait; the pull request stays open.
 - Bringing the task's work up to date before checks doesn't cover commits that land
   during checks or sign-off. If GitHub says the open pull request has conflicts,
@@ -1571,9 +1587,9 @@ ship after ok pr @alice:shop
   the checks that passed. If the resolution fails or the agent serves no model provider,
   they say which conflicts need resolving by hand and the step keeps waiting until the
   base branch moves or a person resolves the conflicts.
-  The signed work is still the earlier commit: the comment makes clear that the merge
-  came after the sign-offs and a person still merges the pull request. Use `update=off`
-  on the `pr` step to leave conflicts to a person.
+  The signed work is still the earlier commit: the comment makes clear that the base
+  update came after the sign-offs. Updating the branch doesn't itself merge the pull
+  request. Use `update=off` on the `pr` step to leave conflicts to a person.
 - While it waits, the step reads GitHub review threads. It only acts on unresolved threads
   started by someone with write, maintain or admin access to the repository, or by Copilot's
   code reviewer. A thread is new if its latest comment is from one of those accounts and
@@ -1633,12 +1649,18 @@ ship after ok pr @alice:shop
   is no longer pending. Use `draft=on` to open a draft. When it is mergeable, its checks
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
-  A person still merges the pull request.
+  The folder's agent never merges the pull request. By default a person merges it. When
+  automatic merges are on, the boss checks that the pull request is still open, clean and
+  mergeable at that head, all required checks (or all checks when none are required) have
+  passed, and no unresolved review thread from someone with write access is open. Older
+  peers that don't report the ready head still wait for a person. Add `merge=owner` (the
+  builder's **Leave merging to the owner**) to always leave this step's merge to a person.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   finds the pull request it opened and follows that one.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
-  `comments=off`, `ci=off` and `draft=on`. It needs edit access (`workspace-write` or `full`) in the folder, and the folder must take pull
-  request steps. An older agent never says that its folder does, so it is never sent one.
+  `comments=off`, `ci=off`, `draft=on` and `merge=owner`. It needs edit access
+  (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
+  An older agent never says that its folder does, so it is never sent one.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
 UI, a finished run's card (under **Evidence runs**) has **Open pull request of `step`…**
@@ -1722,6 +1744,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `tracker: owner/repo` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link. |
 | `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
+| `delegate: off` | Keeps this plan's sign-offs for you, even if delegated sign-offs are on. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
@@ -1902,6 +1925,17 @@ review @alice:app verify=test Check the change:
   a step's patch before a pull request exists, even if the worker is on another machine.
   The web UI only shows a patch that matches the step's signed evidence, and says when
   it doesn't match or is too large to show. Sign-offs sent to another peer are unchanged.
+- **Delegated sign-offs**: turn this on in **Plans** or with
+  `proofkin plans delegate on --profile boss` to let the boss answer `approve @me` on its
+  own runs. Its first signed-in provider's default model reviews the request, review list,
+  earlier results and checks, and signed patches. Work is treated as external content and
+  clipped with a note when too long. The model reviews read-only in an empty folder with
+  no tools. It can approve with a note or ask for specific changes within `changes=`.
+  It never rejects. You can answer first. If the model fails, doesn't give a valid answer,
+  or asks for changes after the last round, the card says why it still needs you. Use
+  `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
+  Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
+  your delegate; the card, feed, and audit log distinguish it from your own answer.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
@@ -3330,7 +3364,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   runs** list says so too. A run that another run resumed shows that link instead of
   **Resume…**, so you go on from the newest run. A team run you led for a peer's team step
   is that peer's to resume, with the plan the step is in.
-- **Peer task log** (agents with `--serve`): the [audit log](#audit-log), updated live.
+- **Audit log**: peer tasks on agents with `--serve` and the boss's delegated sign-offs,
+  updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in
   place of the empty conversation: share your ticket, add a teammate's, or create a
   digital worker.

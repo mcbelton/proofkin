@@ -1759,6 +1759,10 @@ function openApprovalPatch(step, opener) {
   close.focus();
 }
 
+function delegationErrorText(reason) {
+  return reason ? `The boss left this for you: ${reason}` : "";
+}
+
 function renderApprovals() {
   const list = $("#approvals-list");
   const approvals = state.approvals ?? [];
@@ -1796,6 +1800,10 @@ function renderApprovals() {
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: `${a.title} · from ${a.from}` }),
         el("span", { class: "status waiting", text: "Needs you" })),
+      el("p", {
+        id: `approval-review-error-${a.id}`, class: "warn-text small",
+        hidden: !a.delegation_error, text: delegationErrorText(a.delegation_error),
+      }),
       details,
       a.preview ? el("div", { class: "task-actions" },
         el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ approval: a.id }, e.currentTarget) }, previewText(a.preview)),
@@ -1884,6 +1892,82 @@ async function changeAutoResume() {
   } finally {
     savingAutoResume = false;
     renderAutoResume();
+  }
+}
+
+let delegateSetting;
+let savingDelegate = false;
+
+function renderDelegateSetting() {
+  const button = $("#plan-delegate");
+  button.disabled = savingDelegate || delegateSetting === undefined;
+  button.textContent = savingDelegate ? "Saving…" : delegateSetting === undefined ? "Loading…"
+    : `Turn ${delegateSetting ? "off" : "on"} delegated sign-offs`;
+}
+
+async function loadDelegateSetting() {
+  try {
+    const { enabled } = await api("/api/plans/delegate");
+    if (!savingDelegate) delegateSetting = enabled;
+    $("#plan-delegate-error").textContent = "";
+  } catch (err) {
+    $("#plan-delegate-error").textContent = err.message;
+  }
+  renderDelegateSetting();
+}
+
+async function changeDelegateSetting() {
+  savingDelegate = true;
+  $("#plan-delegate-error").textContent = "";
+  renderDelegateSetting();
+  try {
+    const { enabled } = await api("/api/plans/delegate", {
+      method: "PUT", body: JSON.stringify({ enabled: !delegateSetting }),
+    });
+    delegateSetting = enabled;
+  } catch (err) {
+    $("#plan-delegate-error").textContent = err.message;
+  } finally {
+    savingDelegate = false;
+    renderDelegateSetting();
+  }
+}
+
+let mergeMode;
+let savingMerge = false;
+
+function renderMergeSetting() {
+  const button = $("#plan-merge");
+  button.disabled = savingMerge || mergeMode === undefined;
+  button.textContent = savingMerge ? "Saving…" : mergeMode === undefined ? "Loading…"
+    : mergeMode === "auto" ? "Turn off automatic merges" : "Turn on automatic merges";
+}
+
+async function loadMergeSetting() {
+  try {
+    const { mode } = await api("/api/plans/merge");
+    if (!savingMerge) mergeMode = mode;
+    $("#plan-merge-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-error").textContent = err.message;
+  }
+  renderMergeSetting();
+}
+
+async function changeMergeSetting() {
+  savingMerge = true;
+  $("#plan-merge-error").textContent = "";
+  renderMergeSetting();
+  try {
+    const { mode } = await api("/api/plans/merge", {
+      method: "PUT", body: JSON.stringify({ mode: mergeMode === "auto" ? "owner" : "auto" }),
+    });
+    mergeMode = mode;
+  } catch (err) {
+    $("#plan-merge-error").textContent = err.message;
+  } finally {
+    savingMerge = false;
+    renderMergeSetting();
   }
 }
 
@@ -4641,7 +4725,7 @@ async function loadAudit() {
     const access = e.access ? ACCESS_SHORT[e.access] ?? e.access : "no access";
     // A plan the profile's model drafted (Plan › Draft with a model…) is no peer's task.
     const draft = e.origin === "a plan draft";
-    const origin = draft
+    const origin = e.approval_note ? e.origin : draft
       ? `A plan draft ${e.peer} asked for, in ${e.attempts ?? 1} ${e.attempts === 1 ? "try" : "tries"}`
       : `Part of ${e.origin} on ${e.peer}`;
     list.append(el("li", { class: "audit-item" },
@@ -4651,6 +4735,7 @@ async function loadAudit() {
       el("div", { class: "task-meta", text: `${stamp(e.ts_ms)} · ${access} · ${duration(e.duration_ms)} · ${e.prompt_chars} chars, sha256 ${e.prompt_sha256.slice(0, 10)}` }),
       e.usage ? el("div", { class: "task-meta", title: "As its provider reported it", text: `Used ${usageText(e.usage)}` }) : null,
       e.origin ? el("div", { class: "task-meta", text: origin }) : null,
+      e.approval_note ? el("div", { class: "audit-note", text: e.approval_note }) : null,
       e.error ? el("div", { class: e.outcome === "cancelled" ? "audit-note" : "audit-error", text: e.error }) : null));
   }
 }
@@ -5355,7 +5440,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
 }
 
@@ -5380,7 +5465,11 @@ function connectEvents() {
     else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
     else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
     else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
-    else if (msg.type === "plan-settings") loadAutoResume();
+    else if (msg.type === "plan-settings") {
+      loadAutoResume();
+      loadDelegateSetting();
+      loadMergeSetting();
+    }
     else if (msg.type === "tools") {
       loadTools().catch((err) => toast(err.message, "error"));
       // Skills and agents changed: a plan naming them is checked again.
@@ -5401,6 +5490,17 @@ function connectEvents() {
       // The factory asks you to sign off your own releases; a teammate asks for the rest.
       if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
       else if (asked.length) toast("A release of yours waits for your sign-off");
+    }
+    else if (msg.type === "approval-review-failed") {
+      const approval = (state.approvals ?? []).find((a) => a.id === msg.id);
+      if (approval) {
+        approval.delegation_error = msg.reason;
+        const warning = document.getElementById(`approval-review-error-${msg.id}`);
+        if (warning) {
+          warning.textContent = delegationErrorText(msg.reason);
+          warning.hidden = false;
+        }
+      }
     }
     else if (msg.type === "me") {
       state.me = msg.me;
@@ -5612,6 +5712,8 @@ function init() {
   $("#team-who").addEventListener("change", showTeamBy);
   $("#clear-tasks-btn").addEventListener("click", clearTasks);
   $("#plan-auto-resume").addEventListener("click", changeAutoResume);
+  $("#plan-delegate").addEventListener("click", changeDelegateSetting);
+  $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

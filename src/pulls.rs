@@ -21,7 +21,7 @@ use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::{CloneUpdate, GithubCredentials, Repo, TaskBase};
 use crate::tracker::Api;
 
-mod ci;
+pub(crate) mod ci;
 mod copilot;
 pub(crate) mod reviews;
 pub use ci::FailedCheck;
@@ -646,21 +646,7 @@ impl PullRequests for ProfilePulls {
 
     async fn status(&self, share: &str, number: u64) -> Result<Status> {
         let (repo, creds) = self.linked(share)?;
-        let (owner, name) = repo
-            .slug
-            .split_once('/')
-            .with_context(|| format!("{} isn't owner/name", repo.slug))?;
-        let reply = crate::tracker::GhApi::new(creds)
-            .graphql(
-                "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
-                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-                        id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
-                        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-                    } }
-                }",
-                json!({ "owner": owner, "name": name, "number": number }),
-            )
-            .await?;
+        let reply = creds.pull_request_state(&repo.slug, number).await?;
         let pr = &reply.data["repository"]["pullRequest"];
         let state = pr["state"].as_str().with_context(|| {
             reply.errors.first().map_or_else(
@@ -785,19 +771,7 @@ impl PullRequests for ProfilePulls {
 
     async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
         let (_, creds) = self.linked(share)?;
-        let reply = crate::tracker::GhApi::new(creds)
-            .graphql(
-                "mutation PullRequestUpdateComment($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }",
-                json!({ "id": id, "body": body }),
-            )
-            .await?;
-        if let Some(error) = reply.errors.first() {
-            bail!("{}", error.message);
-        }
-        if !reply.data["addComment"].is_object() {
-            bail!("GitHub didn't confirm that it added the comment");
-        }
-        Ok(())
+        creds.comment_on_pull_request(id, body).await
     }
 
     async fn set_commit_status(

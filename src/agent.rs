@@ -76,6 +76,13 @@ struct VerifiedPullTask {
     answers: Vec<ReviewAnswer>,
 }
 
+fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
+    Progress::new(
+        Phase::PullRequest,
+        format!("pull request #{}: {note} ({})", opened.number, opened.url),
+    )
+}
+
 struct FetchedPullBase {
     repo: Repo,
     creds: GithubCredentials,
@@ -317,9 +324,25 @@ pub enum Event {
         from: String,
         title: String,
     },
+    /// The boss's model answered a local sign-off as the owner's delegate.
+    ApprovalDelegated {
+        title: String,
+        provider: Provider,
+        model: String,
+        output: String,
+    },
+    /// The delegate did not answer; this approval still waits for the owner.
+    ApprovalReviewFailed {
+        id: u64,
+        reason: String,
+    },
     /// An approval request was answered or withdrawn.
     ApprovalClosed {
         id: u64,
+    },
+    /// The boss merged a plan's pull request with its own GitHub account.
+    AutomaticMerge {
+        text: String,
     },
     /// The notice in Microsoft 365 of a sign-off that waits (titled `title`) couldn't be
     /// sent: why. It isn't sent again, and the sign-off still waits (docs/work-iq.md,
@@ -460,9 +483,12 @@ pub struct ApprovalInfo {
     /// It may also be answered by asking for changes (see [`Answer::Changes`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub changes: bool,
+    /// Why the boss left a delegated sign-off for the owner to answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_error: Option<String>,
 }
 
-/// A local sign-off's snapshot of the steps that made the work it covers, in plan order.
+/// A local sign-off's snapshot of the earlier work it covers, in plan order.
 pub(crate) type ApprovalSteps = Arc<[(String, crate::plan::StepState)]>;
 
 /// How a person answers an approval request (see [`Agent::answer`]).
@@ -2037,7 +2063,8 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, false, None).await
+        self.ask_approval(peer, task_id, ask, false, None, None)
+            .await
     }
 
     /// Waits again for approval request `task_id`, which a plan run of this agent sent
@@ -2050,7 +2077,8 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, true, None).await
+        self.ask_approval(peer, task_id, ask, true, None, None)
+            .await
     }
 
     pub(crate) async fn ask_approval(
@@ -2060,6 +2088,7 @@ impl Agent {
         ask: &ApprovalAsk,
         rejoin: bool,
         steps: Option<ApprovalSteps>,
+        review: Option<crate::signoff::Review>,
     ) -> Result<Delivered> {
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
@@ -2082,9 +2111,19 @@ impl Agent {
                 progress: None,
             },
         );
-        if target == me {
-            self.inner
-                .add_approval(me, self.inner.name.clone(), task_id, ask.clone(), steps);
+        let local = if target == me {
+            let id = self.inner.add_approval(
+                me,
+                self.inner.name.clone(),
+                task_id,
+                ask.clone(),
+                steps.clone(),
+            );
+            if id.is_none() {
+                self.inner.pending.lock().unwrap().remove(&task_id);
+                bail!("there are already {MAX_OPEN_APPROVALS} open approval requests");
+            }
+            id
         } else {
             let sent = self
                 .inner
@@ -2100,8 +2139,51 @@ impl Agent {
                 self.inner.pending.lock().unwrap().remove(&task_id);
                 return Err(PeerGone(format!("not connected to {}", target.fmt_short())).into());
             }
+            None
+        };
+        let reply = self.await_reply(target, task_id, rx);
+        if let (Some(id), Some(steps), Some(review)) = (local, steps, review) {
+            tokio::pin!(reply);
+            tokio::select! {
+                biased;
+                result = &mut reply => return result,
+                _ = self.review_approval(id, &review, ask, &steps) => {}
+            }
+            return reply.await;
         }
-        self.await_reply(target, task_id, rx).await
+        reply.await
+    }
+
+    async fn review_approval(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        ask: &ApprovalAsk,
+        steps: &ApprovalSteps,
+    ) {
+        let result = match review
+            .verdict(self.inner.executor.as_deref(), ask, steps)
+            .await
+        {
+            Ok(Some(verdict)) => {
+                self.answer_as(id, verdict.answer, &verdict.note, Some((review, &verdict)))
+                    .await
+            }
+            Ok(None) => return,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            let reason = crate::redact::redact(&format!("{error:#}")).0;
+            let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+            let mut approvals = self.inner.approvals.lock().unwrap();
+            if let Some(approval) = approvals.get_mut(&id) {
+                approval.info.delegation_error = Some(reason.clone());
+                let _ = self
+                    .inner
+                    .events
+                    .send(Event::ApprovalReviewFailed { id, reason });
+            }
+        }
     }
 
     /// Waits again for task `task_id`, which this agent gave `peer` before it restarted
@@ -2204,6 +2286,10 @@ impl Agent {
             .and_then(|a| a.steps.clone())
     }
 
+    pub(crate) fn report_automatic_merge(&self, text: String) {
+        let _ = self.inner.events.send(Event::AutomaticMerge { text });
+    }
+
     /// Approves or rejects request `id`; the answer is signed with this agent's key.
     pub async fn answer_approval(&self, id: u64, approved: bool, note: &str) -> Result<()> {
         let answer = if approved {
@@ -2218,31 +2304,46 @@ impl Agent {
     /// agent's key. Asking for changes needs a note saying what to change, and a request
     /// that offers it.
     pub async fn answer(&self, id: u64, answer: Answer, note: &str) -> Result<()> {
+        self.answer_as(id, answer, note, None).await
+    }
+
+    async fn answer_as(
+        &self,
+        id: u64,
+        answer: Answer,
+        note: &str,
+        delegated: Option<(&crate::signoff::Review, &crate::signoff::Verdict)>,
+    ) -> Result<()> {
         let note = note.trim();
-        if answer == Answer::Changes {
-            let offered = self
-                .inner
-                .approvals
-                .lock()
-                .unwrap()
+        let request = {
+            let mut approvals = self.inner.approvals.lock().unwrap();
+            let request = approvals
                 .get(&id)
-                .map(|a| a.info.changes);
-            match offered {
-                None => bail!("there is no open approval request {id}"),
-                Some(false) => bail!("request {id} can only be approved or rejected"),
-                Some(true) if note.is_empty() => bail!("say what to change"),
-                Some(true) => {}
+                .ok_or_else(|| anyhow!("there is no open approval request {id}"))?;
+            if delegated.is_some()
+                && (request.requester != self.id()
+                    || request.steps.is_none()
+                    || answer == Answer::Reject)
+            {
+                bail!("the boss can't answer this sign-off for the owner");
             }
-        }
-        let request = self
-            .inner
-            .approvals
-            .lock()
-            .unwrap()
-            .remove(&id)
-            .ok_or_else(|| anyhow!("there is no open approval request {id}"))?;
+            if answer == Answer::Changes {
+                if !request.info.changes {
+                    bail!("request {id} can only be approved or rejected");
+                }
+                if note.is_empty() {
+                    bail!("say what to change");
+                }
+            }
+            approvals.remove(&id).expect("the request is still open")
+        };
         let _ = self.inner.events.send(Event::ApprovalClosed { id });
         let approved = answer == Answer::Approve;
+        let by = if delegated.is_some() {
+            crate::signoff::DELEGATE
+        } else {
+            &self.inner.name
+        };
         let output = format!(
             "{}{}{}",
             match answer {
@@ -2250,7 +2351,7 @@ impl Agent {
                 Answer::Reject => "Rejected by ",
                 Answer::Changes => CHANGES_ASKED,
             },
-            self.inner.name,
+            by,
             if note.is_empty() {
                 String::new()
             } else {
@@ -2266,6 +2367,21 @@ impl Agent {
         );
         evidence.prompt_sha256 = sha256_hex(request.info.text.as_bytes());
         evidence.approved = Some(approved);
+        let model = if let Some((review, verdict)) = delegated {
+            evidence.delegated = true;
+            evidence.provider = Some(verdict.task.provider);
+            evidence.model = Some(verdict.model.clone());
+            verdict.record(review, self.name(), &self.id(), request.task_id);
+            let _ = self.inner.events.send(Event::ApprovalDelegated {
+                title: request.info.title,
+                provider: verdict.task.provider,
+                model: verdict.model.clone(),
+                output: output.clone(),
+            });
+            Some(verdict.model.clone())
+        } else {
+            None
+        };
         let evidence = evidence.sign(&output, self.inner.endpoint.secret_key());
         if request.requester == self.id() {
             self.inner.complete_pending(
@@ -2279,7 +2395,7 @@ impl Agent {
                     verified: true,
                     refused: false,
                     stopped: None,
-                    model: None,
+                    model,
                     usage: None,
                 }),
             );
@@ -3203,7 +3319,7 @@ impl Inner {
         }
     }
 
-    /// Queues approval request `ask` for this agent's user; false if `requester` has too
+    /// Queues approval request `ask` for this agent's user; no id if `requester` has too
     /// many open requests. A preview over the limits, or of files that aren't
     /// previewable, is left out.
     fn add_approval(
@@ -3213,7 +3329,7 @@ impl Inner {
         task_id: u64,
         ask: ApprovalAsk,
         steps: Option<ApprovalSteps>,
-    ) -> bool {
+    ) -> Option<u64> {
         let ApprovalAsk {
             title,
             text,
@@ -3235,11 +3351,11 @@ impl Inner {
         {
             let mut approvals = self.approvals.lock().unwrap();
             // A re-sent request (after a connection was replaced) is already queued.
-            if approvals
+            if let Some(existing) = approvals
                 .values()
-                .any(|a| a.requester == requester && a.task_id == task_id)
+                .find(|a| a.requester == requester && a.task_id == task_id)
             {
-                return true;
+                return Some(existing.info.id);
             }
             if approvals
                 .values()
@@ -3247,7 +3363,7 @@ impl Inner {
                 .count()
                 >= MAX_OPEN_APPROVALS
             {
-                return false;
+                return None;
             }
             approvals.insert(
                 id,
@@ -3260,6 +3376,7 @@ impl Inner {
                         preview: crate::preview::label(&preview),
                         plan_signoff: steps.is_some(),
                         changes,
+                        delegation_error: None,
                     },
                     requester,
                     task_id,
@@ -3273,7 +3390,7 @@ impl Inner {
             from,
             title: title.chars().take(200).collect(),
         });
-        true
+        Some(id)
     }
 
     /// Drops `requester`'s approval request for its `task_id` (withdrawn).
@@ -4124,6 +4241,7 @@ impl Inner {
         let mut review_note = String::new();
         let mut ci_note = String::new();
         let mut last_wait = String::new();
+        let mut ready_head = String::new();
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let mut statuses = PullStatuses {
             pulls,
@@ -4413,10 +4531,23 @@ impl Inner {
                     }
                 }
             }
-            report(
-                &mut last_wait,
-                "ready to merge; waiting for a person to merge it",
-            );
+            let note = "ready to merge; waiting for a person to merge it";
+            if last_wait != note || ready_head != tip.commit {
+                last_wait = note.to_owned();
+                ready_head.clone_from(&tip.commit);
+                self.send_progress(
+                    id,
+                    task_id,
+                    Progress {
+                        ready_pull_request: Some(crate::protocol::ReadyPullRequest {
+                            url: opened.url.clone(),
+                            number: opened.number,
+                            head: tip.commit.clone(),
+                        }),
+                        ..pull_request_progress(opened, note)
+                    },
+                );
+            }
         }
     }
 
@@ -4445,14 +4576,7 @@ impl Inner {
     }
 
     fn pull_progress(&self, id: &EndpointId, task_id: u64, opened: &Opened, note: &str) {
-        self.send_progress(
-            id,
-            task_id,
-            Progress::new(
-                Phase::PullRequest,
-                format!("pull request #{}: {note} ({})", opened.number, opened.url),
-            ),
-        );
+        self.send_progress(id, task_id, pull_request_progress(opened, note));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6899,7 +7023,10 @@ async fn run_connection(
                         preview,
                         changes,
                     };
-                    if !inner.add_approval(peer_id, name.clone(), task_id, ask, None) {
+                    if inner
+                        .add_approval(peer_id, name.clone(), task_id, ask, None)
+                        .is_none()
+                    {
                         let msg = Message::TaskResult {
                             task_id,
                             ok: false,

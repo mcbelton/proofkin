@@ -338,6 +338,16 @@ pub struct Progress {
     pub run: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<SubStep>,
+    /// For a pull request step: the head the folder's agent found ready to merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_pull_request: Option<ReadyPullRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyPullRequest {
+    pub url: String,
+    pub number: u64,
+    pub head: String,
 }
 
 impl Progress {
@@ -491,6 +501,29 @@ mod tests {
             serde_json::from_str::<Message>(future).unwrap(),
             Message::Unknown
         );
+    }
+
+    #[test]
+    fn pull_request_readiness_is_optional_on_the_wire() {
+        let mut progress: Progress = serde_json::from_value(serde_json::json!({
+            "phase": "pull_request", "text": "ready to merge; waiting for a person to merge it"
+        }))
+        .unwrap();
+        assert!(progress.ready_pull_request.is_none());
+        assert!(
+            serde_json::to_value(&progress)
+                .unwrap()
+                .get("ready_pull_request")
+                .is_none()
+        );
+        progress.ready_pull_request = Some(ReadyPullRequest {
+            url: ["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"),
+            number: 7,
+            head: "c".repeat(40),
+        });
+        let round_trip: Progress =
+            serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();
+        assert_eq!(round_trip, progress);
     }
 
     /// Progress, load, origins and models are new: older peers skip them (an unknown

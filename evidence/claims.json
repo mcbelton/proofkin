@@ -761,6 +761,24 @@
       ]
     },
     {
+      "id": "PR-3",
+      "area": "plans",
+      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge a head the folder's agent reported ready, after every plan sign-off is approved. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
+      "tests": [
+        "lib::protocol::pull_request_readiness_is_optional_on_the_wire",
+        "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
+        "pull_reviews::the_boss_leaves_a_pull_request_with_an_open_writer_thread_to_the_owner",
+        "pull_reviews::the_boss_leaves_a_pull_request_with_a_failed_check_to_the_owner_even_without_required_checks",
+        "pull_reviews::the_boss_does_not_merge_when_github_reports_a_different_head",
+        "pull_reviews::merge_owner_and_default_owner_mode_do_not_ask_github_to_merge",
+        "pull_reviews::automatic_merges_without_a_boss_github_account_explain_why_the_owner_must_merge",
+        "pull_reviews::a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge",
+        "ui::the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes",
+        "ui::merge_owner_is_the_only_merge_option_and_only_pull_request_steps_take_it",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
       "id": "PLAN-4",
       "area": "plans",
       "claim": "The profile's own model drafts a plan (the plan editor's Describe view, POST /api/plans/draft, plan draft and the draft_plan MCP tool) from a goal (at most 4,000 characters, secrets redacted), a GitHub issue of the main tracker's repository, or any repository as owner/repo#N (its text as external content, and how to name the issue one way, not both: track: #N, where the run works on it and its steps get sub-issues of it, or issue=#N on the step that does the work, as the plan check refuses a step whose issue= is the run's own track: #N), or a plan and a note saying what should change. Describe shares the Model and Reasoning choices of Run task on this agent, from the profile's settings and account offers. When Describe opens, it lists missing Copilot account offers in the background, at most one listing per provider, shared with the Models dialog. GET /api/plans/draft reports listing without waiting and retains list_errors per provider until success. Describe keeps the default available while listing, updates both menus from the me event on success, and shows the first line of a failure while keeping the fallback choices. Reopening Describe retries a failed listing. The requested model and effort are checked against the profile before an issue is read or a model runs; omissions use its defaults. Every try uses those choices and the answer gives the model and effort that ran. Its prompt has the plan format reference, which names every step kind and option the parser takes and says, under track: and issue=, that a step's issue= can't be the run's own track: #N, and what this agent may use as the plan check sees it (peers, their folders, checks and flags, squads, skills, agents, knowledge topic and MCP server names, Work IQ, the trackers, playbooks including brief), never the text of other knowledge topics (plan-lessons is the exception, see PLAN-7). With a tracker, the prompt leaves tracking to the owner, explains that leaving out track: creates a new run issue with sub-issues and result comments while keeping results that may hold Microsoft 365 content off GitHub, and only allows naming an issue or title at the owner's request or as the named issue section says. It names the tasks tracker and its visibility, or says that none is linked. When the owner's request or the issue is about another repository, the draft names it with tracker: owner/repo and uses owner/repo#N for issues outside it. kind: task is for work that isn't a change to a repository, and defaults to the tasks tracker if linked. The draft allows track: off with a reason at the owner's request or for private work that would otherwise be posted to an inappropriate repository. Without a linked tracker the draft can still name a tracking repository, but without one it leaves out track: and issue=. The plan is read from the answer's fenced block, checked as Run plan checks it and, while it has errors, written again with them, at most 3 tries; the last plan comes back with its problems, headed by a comment naming the model and the goal. The draft keeps its track: off directive, reports untracked: true only for such drafts, and Describe, plan draft and the draft_plan MCP tool explain that there will be no issues or results on GitHub and how to track the run. Drafting runs, grants and sends nothing: it starts no task or run, and is recorded in the activity and the audit with who asked, the provider, model and reasoning, the tries and the goal's SHA-256, not its text (TM-16).",
@@ -2269,6 +2287,22 @@
         "ui::a_signoff_withholds_a_patch_altered_after_signing",
         "ui::a_signoff_with_no_earlier_work_lists_no_changes",
         "ui::the_signoff_card_lists_work_and_renders_the_patch_as_text"
+      ]
+    },
+    {
+      "id": "EDD-17",
+      "area": "evidence",
+      "claim": "Delegated plan sign-offs are off by default and can be turned on or off by the owner. The boss's read-only model judges the earlier work, signed patches and checks as bounded external content. It approves or asks for changes with a note, signs as the owner's delegate, and records the model and note on its card, feed and audit log. The owner can answer first. Invalid replies, failed reviews or exhausted change rounds leave the sign-off open with a reason; step and plan opt-outs and Microsoft 365 changes always wait for the owner.",
+      "tests": [
+        "ui::the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_audit",
+        "ui::delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up",
+        "ui::restarting_a_pending_sign_off_does_not_restore_spent_change_rounds",
+        "ui::opt_outs_and_microsoft_365_changes_leave_sign_offs_for_the_owner",
+        "ui::the_plan_parser_requires_off_and_only_sign_offs_take_delegate_options",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::the_owners_answer_wins_while_the_delegate_is_reviewing",
+        "ui::an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reason",
+        "lib::signoff::the_review_prompt_bounds_and_contains_untrusted_work"
       ]
     },
     {
