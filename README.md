@@ -3939,6 +3939,10 @@ arrives. Keep timeouts that check absence or timing fixed, with a comment explai
 This section is about how Proofkin itself is built. To run EDD on your own projects with
 a team of agents, see [Evidence-driven development with agents](#evidence-driven-development-with-agents).
 
+Debug builds and tests omit dependency debug information to use less disk space and link faster.
+Proofkin's own code still has full debug information. To step into a dependency, restore its
+debug information for one build with `cargo build --config 'profile.dev.package."*".debug=true'`.
+
 Every behavior Proofkin promises is written down as a **claim** in
 [evidence/claims.json](evidence/claims.json), with the evidence that proves it: unit and
 integration tests, and checks from the live internet test. For example:
