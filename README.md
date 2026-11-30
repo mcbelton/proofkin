@@ -873,15 +873,22 @@ docs after api #any:repo Update the API section of the README
 report after api,tests @helper Write a one-paragraph status report
 ```
 
-- `@peer` runs on that peer; `#squad` runs on the least busy online member that serves the
-  provider (and shares the folder, if one is named): the one with the fewest tasks, counting
-  what each member says it runs and queues for all its peers, plus your own tasks waiting
-  on it (a step with checks also goes by how each member's checks did: see **Squads learn
-  who finishes** below). `:folder` defaults to the peer's `data` folder and `using` to
-  `copilot`.
+- `@peer` runs on that peer; `#squad` picks an online member that serves the provider and
+  shares the folder. It compares **machines first**: tasks running across their peers,
+  plus checks waiting for a shared check slot. Two peers running one task each on the
+  same machine count as two, so another machine running one task gets the step. If the
+  other machine is busier, the step stays here. Among equally loaded machines it compares
+  the members' own tasks as before: what each peer runs or queues for others, plus your
+  own tasks waiting on it. If a peer doesn't report its machine, its own task count stands
+  in for machine load. `:folder` defaults to `data` and `using` to `copilot`.
   A member that runs no providers (an agent that only delegates) never gets a squad's
   steps, except team steps when a folder it shares has a team plan; sign-offs
   (`approve`) need a person (`@name` or `@me`), not a squad (`#any` included).
+- Peers using the same Proofkin home share the check slots and a random machine ID kept
+  in `machine-id` there; the ID is never a host name or address. The web UI's **Peers**
+  list and `/peers` show which connected peers share a machine and its running tasks,
+  checks using slots, and checks waiting for slots. When machine load changes which peer
+  would have been picked by task count alone, the step's progress says why.
 - **`#any`** is a squad that is built in: every peer on your allowlist, so a plan needs no
   squad set up, and a peer you allow later is in it at once. A step on `#any:folder` (or
   `#any`, for the `data` folder) goes where a step on a squad of all of them would: the
@@ -897,6 +904,9 @@ report after api,tests @helper Write a one-paragraph status report
 - If a squad member turns a step down (it is over your hourly limit, or stopping) or goes
   away for good, the step moves to another member that can take it, and its task says
   **moved here** and why. A step on a named `@peer` fails instead.
+  If a member's model stops on its last attempt, or the machine stops a check, the
+  worker's result says why and sends a patch if it kept work in a worktree. The step
+  still fails on that member; this isn't a refusal before running.
 - **A step that checks another step's work goes to another member.** A squad step (`#any`
   included) with `apply=X` goes to a member other than the peer that did X when another
   member can run it, even a busier one, so the check is independent; when it moves after a
@@ -921,8 +931,8 @@ report after api,tests @helper Write a one-paragraph status report
   4. then the first by name.
 
   A step without `verify=`, and a task you run on a squad on its own (**Run task**,
-  `/delegate @#squad`), go by load alone; the tasks members get don't change. When the
-  pick isn't the least busy member first by name, the step's progress says why: *on worker:
+  `/delegate @#squad`), go by machine and peer load alone, then by name. When check
+  history changes the pick, the step's progress also says why: *on worker:
   belton-devbox's last claims check timed out*, or *on worker: its claims checks take 4 min,
   worker3's 9 min*. A plan run reads the saved runs once, and again only when a step ends
   (then only the records that changed; one that doesn't parse is skipped); its own steps
@@ -1744,8 +1754,13 @@ review @alice:app verify=test Check the change:
   work and inspect only what it needs to finish. The output says "The model's run stopped
   before it finished: …" then
   "Attempt 2 of 3, after the model's run stopped". If it was the last attempt, the task fails
-  with that error, and what the model changed is committed to the task's branch first; the
-  error names the branch and commit. A task that stops before its work is committed in any
+  with that error. The worker marks the result as stopped and, in a worktree, commits what
+  the model changed to the task's branch if it can. The error names the branch and commit,
+  and the result carries the patch when it can be sent, alongside the signed evidence.
+  A check that times out or reports that the machine ran out of disk space or memory also
+  stops the task without spending an attempt on it. If another check found a problem in
+  the work, a retry is told only about that problem, not told to fix the machine. Checks
+  that run and fail on the work still use an attempt. A task that stops before its work is committed in any
   other way (it is cancelled, or its agent stops) keeps it too: what the model changed is
   committed to the task's branch as "… (unfinished)", without build and tool caches.
 - **Checks while it works**: a step's model (Copilot or Claude) can run the step's checks

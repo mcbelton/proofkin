@@ -1200,6 +1200,7 @@ mod tests {
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::auth::{LoginMethod, ProviderTools};
-use proofkin::plan::{ANY_SQUAD, Plan, SquadStore, StepState, run_plan_with};
+use proofkin::plan::{ANY_SQUAD, Choice, Plan, SquadStore, StepState, run_plan_with};
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
 use proofkin::upgrade::{Upgrade, Version, try_binary};
@@ -5686,6 +5686,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.bind = args.listen;
         config.trust = profile.trust()?;
         config.private_chat = args.ui;
+        config.machine_home = Some(proofkin::profile::data_root()?);
         config.chat_context_profile = Some(profile.clone());
         config.owner = profile.config.owner.clone();
         // A digital worker knows its owner by key: names on its allowlist can change.
@@ -6103,7 +6104,8 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 )
             }
             "/peers" => {
-                for peer in agent.peers() {
+                let peers = agent.peers();
+                for peer in &peers {
                     let shares: Vec<String> = peer
                         .shares
                         .iter()
@@ -6128,7 +6130,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                         "  {} ({}){} serves {:?}{}",
                         peer.name,
                         peer.id.fmt_short(),
-                        peer_kind(&peer),
+                        peer_kind(peer),
                         peer.capabilities,
                         if shares.is_empty() {
                             String::new()
@@ -6136,6 +6138,24 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                             format!(", folders shared with you: {}", shares.join(", "))
                         }
                     );
+                    if let Some(machine) = &peer.machine {
+                        let others: Vec<_> = peers
+                            .iter()
+                            .filter(|p| p.id != peer.id)
+                            .filter(|p| p.machine.as_ref().is_some_and(|m| m.id == machine.id))
+                            .map(|p| p.name.as_str())
+                            .collect();
+                        let shared = if others.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (shared with {})", others.join(", "))
+                        };
+                        println!(
+                            "    Machine {}{shared}: {}",
+                            &machine.id[..8],
+                            machine.summary()
+                        );
+                    }
                 }
             }
             "/squads" => {
@@ -6432,7 +6452,8 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     .and_then(|(task, peer)| pick_peer(&agent, &squads, &task, peer))
                 {
                     Err(e) => eprintln!("{e:#}"),
-                    Ok((task, peer, squad)) => {
+                    Ok((task, choice, squad)) => {
+                        let Choice { peer, why, .. } = choice;
                         let agent = agent.clone();
                         let to = squad
                             .as_ref()
@@ -6457,6 +6478,9 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                         println!(
                             "delegating to {name} ({short}){note} as task {n} (/cancel {n} to stop it)"
                         );
+                        if let Some(why) = why {
+                            println!("{why}");
+                        }
                     }
                 }
             }
@@ -6539,10 +6563,10 @@ fn pick_peer(
     squads: &SquadStore,
     task: &LlmTask,
     name: Option<String>,
-) -> Result<(LlmTask, proofkin::PeerInfo, Option<String>)> {
+) -> Result<(LlmTask, Choice, Option<String>)> {
     if let Some(squad) = name.as_deref().and_then(|n| n.strip_prefix('#')) {
-        let peer = proofkin::plan::squad_member(agent, squads, squad, task, &Default::default())?;
-        return Ok((task.clone(), peer, Some(squad.to_owned())));
+        let choice = proofkin::plan::squad_choice(agent, squads, squad, task, &Default::default())?;
+        return Ok((task.clone(), choice, Some(squad.to_owned())));
     }
     let peer = match name {
         Some(name) => agent
@@ -6554,7 +6578,12 @@ fn pick_peer(
             .find_peer(task.provider)
             .ok_or_else(|| anyhow!("no peer serves {}", task.provider))?,
     };
-    Ok((task.clone(), peer, None))
+    let choice = Choice {
+        peer,
+        note: None,
+        why: None,
+    };
+    Ok((task.clone(), choice, None))
 }
 
 /// Delegates `task` to `peer`. A squad's task moves on to another member while one
@@ -6574,9 +6603,12 @@ async fn delegate_cli(
             && let Some(why) = proofkin::plan::movable(&delivered)
         {
             tried.insert(peer.name.clone());
-            if let Ok(next) = proofkin::plan::squad_member(agent, squads, squad, &task, &tried) {
-                println!("task moves from {} to {}: {why}", peer.name, next.name);
-                peer = next;
+            if let Ok(next) = proofkin::plan::squad_choice(agent, squads, squad, &task, &tried) {
+                println!("task moves from {} to {}: {why}", peer.name, next.peer.name);
+                if let Some(why) = next.why {
+                    println!("{why}");
+                }
+                peer = next.peer;
                 continue;
             }
         }

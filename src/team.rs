@@ -904,6 +904,7 @@ mod tests {
             role: role.map(Into::into),
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };

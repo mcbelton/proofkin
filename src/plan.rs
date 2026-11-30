@@ -3179,9 +3179,9 @@ pub struct Choice {
     /// Set when the step checks the work of the step it applies on the peer that made it,
     /// as no other member could run it.
     pub note: Option<String>,
-    /// Why a squad step went to this member rather than to the least busy one first by
-    /// name, from what the boss's evidence runs say about their checks (see
-    /// [`choose_peer`]), as in `on w2: w1's last claims check timed out`.
+    /// Why a squad step went to this member rather than the one with the fewest tasks
+    /// first by name: machine load or the boss's evidence about checks (see
+    /// [`choose_peer`]).
     pub why: Option<String>,
 }
 
@@ -3191,9 +3191,9 @@ pub struct Choice {
 /// one that made it (`made_by`) when another one can run it; when none can, it goes there,
 /// and the choice says so. Of the members left, one whose last run of one of the step's
 /// checks (`verify=`) in its folder timed out, as `history` says, is left out while another
-/// one didn't; then the least busy goes first, then the one whose checks typically take the
-/// least time (one with no history comes after those with one), then by name. The choice
-/// says why when that isn't the least busy member first by name.
+/// one didn't; then the least busy machine goes first, then the least busy member, the one
+/// whose checks typically take the least time (one with no history comes after those with
+/// one), then by name. The choice says why when that isn't the fewest tasks first by name.
 pub fn choose_peer(
     step: &Step,
     peers: &[PeerInfo],
@@ -3250,12 +3250,7 @@ pub fn choose_peer(
     }
 }
 
-/// Of the squad members in `pool`, the one `step` goes to, and why when that isn't the
-/// least busy one first by name. For a step with checks (`verify=`), a member whose last
-/// run of one of them in the step's folder timed out, as `history` says, is left out while
-/// another one didn't; of the rest the least busy goes first, then the one whose checks
-/// typically take the least time ([`CheckHistory::typical`]; one with no history comes
-/// after those with one), then by name. A step without checks goes by load and name alone.
+/// Rank the eligible members, explaining departures from the peer task count order.
 fn pick_member<'a>(
     step: &Step,
     pool: &[&'a PeerInfo],
@@ -3263,15 +3258,35 @@ fn pick_member<'a>(
     history: &CheckHistory,
 ) -> Option<(&'a PeerInfo, Option<String>)> {
     let load = |p: &PeerInfo| busy.get(&p.name).copied().unwrap_or(0);
-    let usual = |members: &[&'a PeerInfo]| {
+    let machine_load = |peer: &PeerInfo| {
+        peer.machine
+            .as_ref()
+            .map_or_else(|| load(peer) as u64, |m| m.load())
+    };
+    let by_tasks = |members: &[&'a PeerInfo]| {
         members
             .iter()
             .copied()
-            .min_by_key(|p| (load(p), p.name.clone()))
+            .min_by_key(|&p| (load(p), p.name.as_str()))
     };
-    let first = usual(pool)?;
+    let by_load = |members: &[&'a PeerInfo]| {
+        members
+            .iter()
+            .copied()
+            .min_by_key(|&p| (machine_load(p), load(p), p.name.as_str()))
+    };
+    let machine_reason = |picked: &PeerInfo, rival: &PeerInfo| {
+        if machine_load(picked) < machine_load(rival) {
+            lighter_machine(picked, rival)
+        } else {
+            None
+        }
+    };
+    let first = by_tasks(pool)?;
     if step.checks.is_empty() {
-        return Some((first, None));
+        let picked = by_load(pool)?;
+        let why = machine_reason(picked, first).map(|why| format!("on {}: {why}", picked.name));
+        return Some((picked, why));
     }
     let timed: HashMap<&str, Vec<&str>> = pool
         .iter()
@@ -3289,18 +3304,27 @@ fn pick_member<'a>(
         .iter()
         .map(|p| (p.name.as_str(), history.typical(&p.name, step)))
         .collect();
-    let picked = kept.iter().copied().min_by_key(|p| {
+    let picked = kept.iter().copied().min_by_key(|&p| {
         let time = typical[p.name.as_str()];
-        (load(p), time.is_none(), time, p.name.clone())
+        (
+            machine_load(p),
+            load(p),
+            time.is_none(),
+            time,
+            p.name.as_str(),
+        )
     })?;
     let mut why = Vec::new();
-    // The member it would have gone to by load and name, of those not left out.
-    let rival = if kept.iter().any(|p| p.name == first.name) {
+    let first_kept = if kept.iter().any(|p| p.name == first.name) {
         first
     } else {
         why.push(timed_out_text(&first.name, &timed[first.name.as_str()]));
-        usual(&kept)?
+        by_tasks(&kept)?
     };
+    if let Some(reason) = machine_reason(picked, first_kept) {
+        why.push(reason);
+    }
+    let rival = by_load(&kept)?;
     if rival.name != picked.name
         && let Some(mine) = typical[picked.name.as_str()]
     {
@@ -3309,6 +3333,20 @@ fn pick_member<'a>(
     }
     let why = (!why.is_empty()).then(|| format!("on {}: {}", picked.name, why.join("; ")));
     Some((picked, why))
+}
+
+fn lighter_machine(picked: &PeerInfo, rival: &PeerInfo) -> Option<String> {
+    if let Some(machine) = &picked.machine {
+        return Some(format!(
+            "this machine has less work than {}'s ({})",
+            rival.name,
+            machine.summary()
+        ));
+    }
+    rival
+        .machine
+        .as_ref()
+        .map(|machine| format!("{}'s machine is busier ({})", rival.name, machine.summary()))
 }
 
 /// A finished step a later one builds on: what it was asked, and what it returned.
@@ -4265,10 +4303,15 @@ fn load(agent: &Agent, peers: &[PeerInfo]) -> HashMap<String, usize> {
     peers
         .iter()
         .map(|p| {
-            let others = p
-                .load
-                .map_or(0, |l| (l.running + l.queued).saturating_sub(l.yours));
-            (p.name.clone(), others as usize + agent.pending_to(p.id))
+            let others = p.load.map_or(0, |l| {
+                (l.running as usize)
+                    .saturating_add(l.queued as usize)
+                    .saturating_sub(l.yours as usize)
+            });
+            (
+                p.name.clone(),
+                others.saturating_add(agent.pending_to(p.id)),
+            )
         })
         .collect()
 }
@@ -4812,6 +4855,17 @@ pub fn squad_member(
     task: &LlmTask,
     tried: &HashSet<String>,
 ) -> Result<PeerInfo> {
+    Ok(squad_choice(agent, squads, squad, task, tried)?.peer)
+}
+
+/// A standalone squad task's member and the reason when machine load changes the pick.
+pub fn squad_choice(
+    agent: &Agent,
+    squads: &SquadStore,
+    squad: &str,
+    task: &LlmTask,
+    tried: &HashSet<String>,
+) -> Result<Choice> {
     let mut step = Plan::parse(&format!("task #{squad} using {} the task", task.provider))?
         .steps
         .remove(0);
@@ -4822,8 +4876,7 @@ pub fn squad_member(
     step.effort = task.effort.clone();
     let ctx = RunContext::default();
     let (states, history) = (BTreeMap::new(), CheckHistory::default());
-    let choice = pick_peer(agent, &step, squads, &ctx, Some(tried), &states, &history)?;
-    Ok(choice.peer)
+    pick_peer(agent, &step, squads, &ctx, Some(tried), &states, &history)
 }
 
 /// [`run_plan`] as part of `ctx`: each step's request says which run and step it is,
@@ -6425,6 +6478,7 @@ mod tests {
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         }];
@@ -6546,6 +6600,7 @@ mod tests {
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models,
             offers: Default::default(),
         };
@@ -6702,6 +6757,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: BTreeMap::from([(
                 Provider::Copilot,
                 crate::models::ModelChoice {
@@ -6944,6 +7000,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };
@@ -7242,6 +7299,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };
@@ -7355,6 +7413,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };
@@ -8001,6 +8060,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };
@@ -8135,6 +8195,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         }
@@ -8387,6 +8448,78 @@ p after a pr @bob:app {option}"
         let busy = busy.iter().map(|&(name, n)| (name.to_owned(), n)).collect();
         let choice = choose_peer(step, peers, squads, &busy, None, history).unwrap();
         (choice.peer.name, choice.why)
+    }
+
+    #[test]
+    fn checks_waiting_for_a_machine_slot_count_against_its_members() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for peer in &mut peers {
+            peer.machine = Some(crate::protocol::MachineInfo {
+                id: uuid::Uuid::new_v4().to_string(),
+                tasks_running: 1,
+                checks_running: 0,
+                checks_waiting: 0,
+            });
+        }
+        let step = Plan::parse("work #any:app verify=test check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let busy = [("w1", 1), ("w2", 1)];
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let pick = |peers: &[PeerInfo]| learned(&step, peers, &squads, &history, &busy);
+
+        peers[0].machine.as_mut().unwrap().checks_running = 1;
+        assert_eq!(
+            pick(&peers),
+            ("w1".into(), None),
+            "don't count a running check twice"
+        );
+        peers[0].machine.as_mut().unwrap().checks_waiting = 3;
+        let (peer, why) = pick(&peers);
+        assert_eq!(peer, "w2");
+        assert!(
+            why.unwrap()
+                .starts_with("on w2: this machine has less work than w1's")
+        );
+
+        // Prefer the first machine again as soon as the other has the longer queue.
+        peers[1].machine.as_mut().unwrap().checks_waiting = 4;
+        assert_eq!(pick(&peers), ("w1".into(), None));
+    }
+
+    #[test]
+    fn peers_without_machine_reports_keep_the_task_count_order() {
+        let peers = checked_peers(&["w1", "w2"]);
+        let step = Plan::parse("work #any:app check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let busy = [("w1", 2), ("w2", 1)];
+        assert_eq!(
+            learned(&step, &peers, &squads, &history, &busy),
+            ("w2".into(), None)
+        );
+        assert_eq!(
+            learned(&step, &peers, &squads, &history, &[]),
+            ("w1".into(), None)
+        );
+
+        // With a new peer in the mix, the old peer's task count is still its load.
+        let mut mixed = peers;
+        mixed[1].machine = Some(crate::protocol::MachineInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            tasks_running: 1,
+            checks_running: 0,
+            checks_waiting: 0,
+        });
+        assert_eq!(
+            learned(&step, &mixed, &squads, &history, &busy),
+            ("w2".into(), None)
+        );
     }
 
     /// Of the equally busy members of a squad, a step with checks (`verify=`) goes to the one
@@ -9024,6 +9157,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };
@@ -9186,6 +9320,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };
@@ -9315,6 +9450,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            machine: None,
             models: Default::default(),
             offers: Default::default(),
         };

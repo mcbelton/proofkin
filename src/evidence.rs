@@ -46,6 +46,51 @@ pub struct CheckResult {
     pub output: String,
 }
 
+impl CheckResult {
+    /// A check the machine couldn't finish, not a check that found a problem in the work.
+    pub(crate) fn stop_reason(&self) -> Option<String> {
+        if self.passed {
+            return None;
+        }
+        let output = self.output.trim();
+        if self.exit_code.is_none()
+            && output
+                .strip_prefix("timed out after ")
+                .and_then(|secs| secs.strip_suffix('s'))
+                .is_some_and(|secs| secs.parse::<u64>().is_ok())
+        {
+            return Some(format!("check {} {output}", self.name));
+        }
+        let output = output.to_ascii_lowercase();
+        let why = if [
+            "no space left on device",
+            "not enough space on the disk",
+            "not enough disk space",
+        ]
+        .iter()
+        .any(|phrase| output.contains(phrase))
+        {
+            "ran out of disk space"
+        } else if [
+            "out of memory",
+            "cannot allocate memory",
+            "not enough memory resources",
+            "not enough storage is available to process this command",
+        ]
+        .iter()
+        .any(|phrase| output.contains(phrase))
+            || output.lines().any(|line| {
+                line.contains("memory allocation of ") && line.contains(" bytes failed")
+            })
+        {
+            "ran out of memory"
+        } else {
+            return None;
+        };
+        Some(format!("check {} {why}", self.name))
+    }
+}
+
 /// The commit a task made on its own branch (folders shared with `--worktrees`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitCommit {
@@ -696,7 +741,10 @@ pub fn retry_prompt(task: &str, checks: &[CheckResult]) -> String {
          after every attempt. Fix the cause of these failures (don't weaken or skip the checks), \
          then stop.\n",
     );
-    for c in checks.iter().filter(|c| !c.passed) {
+    for c in checks
+        .iter()
+        .filter(|c| !c.passed && c.stop_reason().is_none())
+    {
         // The output comes from the folder's code, which the model may have written.
         prompt += &format!(
             "\n### Check `{}` (`{}`) {}\n{}\n",
@@ -969,6 +1017,73 @@ mod tests {
         assert!(
             leak.command.contains("[REDACTED:url-password]") && !leak.command.contains("S3cretPw")
         );
+    }
+
+    #[test]
+    fn only_a_timeout_or_a_known_machine_error_stops_a_check() {
+        let failed = |code, text| check_result("test", "verify", code, 1, text);
+        for (code, output, reason) in [
+            (None, "timed out after 1800s", "timed out after 1800s"),
+            (
+                Some(1),
+                "write: No space left on device",
+                "ran out of disk space",
+            ),
+            (
+                Some(1),
+                "There is not enough space on the disk.",
+                "ran out of disk space",
+            ),
+            (Some(1), "Not enough disk space", "ran out of disk space"),
+            (Some(1), "fatal error: out of memory", "ran out of memory"),
+            (Some(1), "Cannot allocate memory", "ran out of memory"),
+            (
+                Some(1),
+                "Not enough memory resources are available",
+                "ran out of memory",
+            ),
+            (
+                Some(1),
+                "Not enough storage is available to process this command",
+                "ran out of memory",
+            ),
+            (
+                Some(134),
+                "memory allocation of 4096 bytes failed",
+                "ran out of memory",
+            ),
+        ] {
+            assert_eq!(
+                failed(code, output).stop_reason(),
+                Some(format!("check test {reason}")),
+                "{output}"
+            );
+        }
+        for (code, output) in [
+            (Some(1), "assertion failed"),
+            (Some(1), "timed out after 1800s"),
+            (Some(137), "Killed"),
+            (None, "could not start the check: permission denied"),
+            (Some(0), "test passed: No space left on device was handled"),
+        ] {
+            assert_eq!(failed(code, output).stop_reason(), None, "{output}");
+        }
+    }
+
+    #[test]
+    fn a_retry_after_a_failed_assertion_does_not_ask_to_fix_machine_errors() {
+        let check = |name, code, output| check_result(name, "verify", code, 1, output);
+        let prompt = retry_prompt(
+            "Fix the parser",
+            &[
+                check("test", Some(1), "assertion failed"),
+                check("build", Some(1), "No space left on device"),
+                check("timeout", None, "timed out after 1800s"),
+            ],
+        );
+        assert!(prompt.contains("assertion failed"));
+        assert!(!prompt.contains("No space left on device"));
+        assert!(!prompt.contains("timed out after"));
     }
 
     #[tokio::test]

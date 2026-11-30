@@ -297,6 +297,7 @@ async fn host(
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse()?);
     config.trust = profile.trust()?;
+    config.machine_home = Some(crate::profile::data_root()?);
     config.task_ids = Some(profile.task_ids_path());
     config.worktrees_dir = profile.worktrees_dir();
     let (agent, _events) = Agent::bind(config).await?;
@@ -855,6 +856,7 @@ pub(crate) async fn peer_agent(
         config.bind = Some("0.0.0.0:0".parse()?);
     }
     config.trust = profile.trust()?;
+    config.machine_home = Some(crate::profile::data_root()?);
     config.task_ids = Some(profile.task_ids_path());
     config.worktrees_dir = profile.worktrees_dir();
     let (agent, _events) = Agent::bind(config).await?;
