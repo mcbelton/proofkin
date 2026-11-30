@@ -380,6 +380,7 @@ pub struct TeamUpdate<'a> {
     pub plan: &'a Plan,
     /// The step that moved on (none: the run just started).
     pub step: Option<(&'a str, &'a StepState)>,
+    pub review: Option<&'a crate::plan::ReviewRound>,
     /// Every step's state now.
     pub states: &'a BTreeMap<String, StepState>,
 }
@@ -561,6 +562,7 @@ impl TeamRunner {
             run: &run_id,
             plan: &plan,
             step: None,
+            review: None,
             states: &states,
         });
         let started = crate::runs::unix_now();
@@ -583,15 +585,23 @@ impl TeamRunner {
             retro: crate::retro::Trace::new(&plan),
             ..RunContext::default()
         };
-        let finals = crate::plan::run_plan_with(agent, &squads, &ready, &ctx, |id, state| {
-            states.insert(id.to_owned(), state.clone());
-            observe(TeamUpdate {
-                run: &run_id,
-                plan: &plan,
-                step: Some((id, state)),
-                states: &states,
-            });
-        })
+        let finals = crate::plan::run_plan_reporting(
+            agent,
+            &squads,
+            &ready,
+            &ctx,
+            false,
+            |id, state, review| {
+                states.insert(id.to_owned(), state.clone());
+                observe(TeamUpdate {
+                    run: &run_id,
+                    plan: &plan,
+                    step: Some((id, state)),
+                    review,
+                    states: &states,
+                });
+            },
+        )
         .await;
         let brief = clip(&one_line(&request.brief), 200);
         let mut record = RunRecord::new(

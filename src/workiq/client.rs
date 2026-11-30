@@ -974,6 +974,34 @@ impl Client {
         self.call_offered_in(context, "ask", arguments).await
     }
 
+    /// A chat question with a bounded transcript of previous turns, separate from the
+    /// question so the audit hashes only what was asked this turn.
+    pub(super) async fn ask_with_context(
+        &self,
+        call: &CallContext,
+        question: &str,
+        agent_id: Option<&str>,
+        prior_turns: &str,
+    ) -> Result<ToolResult> {
+        let tool = self.offered_tool("ask").await?;
+        let kind = &tool.input_schema["properties"]["context"]["type"];
+        let is_array = kind == "array"
+            || kind.as_array().is_some_and(|types| {
+                types.iter().any(|kind| kind == "array")
+                    && !types.iter().any(|kind| kind == "string")
+            });
+        let context = if is_array {
+            json!([prior_turns])
+        } else {
+            json!(prior_turns)
+        };
+        let mut arguments = json!({ "question": question, "context": context });
+        if let Some(agent_id) = agent_id {
+            arguments["agentId"] = json!(agent_id);
+        }
+        self.call_tool_in(call, "ask", arguments).await
+    }
+
     /// An answer from Microsoft 365 Copilot, or from the declarative agent `agent_id`.
     pub async fn ask(
         &self,
@@ -1021,25 +1049,30 @@ impl Client {
         name: &str,
         arguments: Value,
     ) -> Result<ToolResult> {
-        let tools = self.tools_for(Some(name)).await?;
-        if !tools.iter().any(|tool| tool.name == name) {
-            let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-            let hint = if !self.transport.is_cli() {
-                ""
-            } else if offered.contains(&"accept_eula") {
-                concat!(
-                    ". The Work IQ CLI may still be loading its tools, ",
-                    "or you may need to accept its EULA (run `workiq accept-eula` yourself)",
-                )
-            } else {
-                ". The Work IQ CLI may still be loading its tools"
-            };
-            bail!(
-                "Work IQ does not offer the {name} tool (it offers: {}){hint}",
-                offered.join(", ")
-            );
-        }
+        self.offered_tool(name).await?;
         self.call_tool_in(context, name, arguments).await
+    }
+
+    async fn offered_tool(&self, name: &str) -> Result<Tool> {
+        let mut tools = self.tools_for(Some(name)).await?;
+        if let Some(index) = tools.iter().position(|tool| tool.name == name) {
+            return Ok(tools.swap_remove(index));
+        }
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        let hint = if !self.transport.is_cli() {
+            ""
+        } else if offered.contains(&"accept_eula") {
+            concat!(
+                ". The Work IQ CLI may still be loading its tools, ",
+                "or you may need to accept its EULA (run `workiq accept-eula` yourself)",
+            )
+        } else {
+            ". The Work IQ CLI may still be loading its tools"
+        };
+        bail!(
+            "Work IQ does not offer the {name} tool (it offers: {}){hint}",
+            offered.join(", ")
+        )
     }
 
     /// A request in the current session. A 404 on a session means the server forgot it: a new

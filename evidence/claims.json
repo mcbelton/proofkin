@@ -154,6 +154,17 @@
       ]
     },
     {
+      "id": "CHAT-5",
+      "area": "chat",
+      "claim": "Ask an agent offers Microsoft 365 Copilot and the organization's agents by name when Work IQ is signed in, and says how to sign in otherwise. Microsoft's answer and allowed citations appear beside the question and stay in private Tasks. The API refuses a peer as a Microsoft 365 responder. Follow-ups include recent approved question and answer turns for that responder only, until New conversation; neither the question nor its answer or history enters peer dispatch, a Proofkin model, the shared-notes lookup or the activity feed. The terminal agent offers /ask-m365, including follow-ups and a fresh conversation.",
+      "tests": [
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel",
+        "ui::microsoft_365_ask_uses_the_owners_account_budget_and_content_policy",
+        "workiq_e2e::terminal_microsoft_365_ask_follows_up_and_starts_fresh",
+        "lib::workiq::conversation::ask_context_keeps_only_recent_turns_within_the_count_and_size_limits"
+      ]
+    },
+    {
       "id": "NET-4",
       "area": "network",
       "claim": "Two peers dialing each other at once end up with one connection and no join/leave flapping, and a peer being dialed isn't dialed again until that connection's handshake ends (so two dials from one side can't leave both without a connection). A plan checked or started while a peer reconnects waits for it (up to 10 seconds) instead of finding it not connected, and gives up on one that doesn't come back after the disconnect grace.",
@@ -1311,9 +1322,10 @@
     {
       "id": "TEAM-2",
       "area": "web ui",
-      "claim": "The web UI shows a plan as one card (a bar of its steps' states, the steps in the order they can run, Cancel plan and its evidence run), with what each running step's peer is doing now. A team step is labelled as one and shows its lead's team steps live, then the team run it came back with; the lead's page shows the team run as a plan of its own, for the peer whose step it is. The plan editor checks team steps as they are written (team, levels=, timeout=, and the options a team step can't take).",
+      "claim": "The web UI shows a plan as one card (a bar of its steps' states, the steps in the order they can run, Cancel plan and its evidence run), with what each running step's peer is doing now. When a sign-off asks for changes, the step list and diagram say Redoing for review (round N of M); the card shows the first line of the note and links to the sign-off, before the attempt line. Earlier evidence says Signed (earlier result) and the earlier output is under Earlier result. The sign-off says Waiting and when it asks again, then Waiting for you when it asks you again. A team step is labelled as one and shows its lead's team steps live, then the team run it came back with; the lead's page shows the team run as a plan of its own, for the peer whose step it is. The plan editor checks team steps as they are written (team, levels=, timeout=, and the options a team step can't take).",
       "tests": [
         "ui::team_runs_show_on_the_bosss_step_and_the_leads_page",
+        "ui::the_plan_card_distinguishes_a_review_redo_from_its_waiting_signoff",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::the_owner_sets_and_removes_a_folders_team_plan_through_the_api"
       ]
@@ -1563,6 +1575,7 @@
         "lib::workiq::content::people_without_protection_keep_their_label_locally_and_never_go_to_a_peer",
         "lib::workiq::content::blocked_people_and_other_results_without_protection_are_still_withheld_locally",
         "lib::workiq::content::the_audit_counts_people_without_protection_as_kept_locally_and_withheld_for_a_peer",
+        "lib::workiq::content::ask_never_falls_back_to_a_blocked_answer_in_either_reply_shape",
         "lib::workiq::content::an_answer_without_label_metadata_is_local_only",
         "lib::workiq::content::an_answer_goes_to_a_peer_when_every_citation_has_an_allowed_label"
       ]
@@ -1595,8 +1608,10 @@
     {
       "id": "WIQ-10",
       "area": "work-iq",
-      "claim": "Every Work IQ call through Client::call_tool_in (done, failed or refused) appends one JSON line to <profile>/workiq-audit.jsonl (append only, behind a lock, a write error only warns): time, tool, purpose (step with the run id and step, knowledge import, gateway, doctor or command), audience (local or the peer's name), the query's SHA-256 and length and never its text, outcome (ok, refused, or the error class), the results and withheld counts and the labels seen when the result has them, the request, x-ms-request, client-request and correlation ids, and the duration. A status of 400 or more inside any tool answer (including a notice send), given as a number or numeric text, is recorded with its error class instead of ok, even when Work IQ did not flag the call as an error. Answered failures still count against the budgets. Budgets in profile.json (workiq_budget: calls_per_day, default 200; calls_per_run, default 25) are checked before a call is sent: a call over a budget fails with an over-budget error that names the budget and the proofkin workiq budget command that raises it, is not sent, and is audited as refused (refused calls don't count). Usage today and per run is counted from the log, the day being the local date from an injectable clock, so a new day resets the daily count. proofkin workiq usage --profile P prints today's use against the budgets and proofkin workiq budget --per-day N --per-run N --profile P changes them (a limit left out is kept; zero is refused).",
+      "claim": "Every Work IQ call through Client::call_tool_in (done, failed or refused) appends one JSON line to <profile>/workiq-audit.jsonl (append only, behind a lock, a write error only warns): time, tool, purpose (step with the run id and step, knowledge import, gateway, doctor, chat-ask or command), audience (local or the peer's name), the query's SHA-256 and length and never its text, outcome (ok, refused, or the error class), the results and withheld counts and the labels seen when the result has them, the request, x-ms-request, client-request and correlation ids, and the duration. A status of 400 or more inside any tool answer (including a notice send), given as a number or numeric text, is recorded with its error class instead of ok, even when Work IQ did not flag the call as an error. Answered failures still count against the budgets. Budgets in profile.json (workiq_budget: calls_per_day, default 200; calls_per_run, default 25) are checked before a call is sent: a call over a budget fails with an over-budget error that names the budget and the proofkin workiq budget command that raises it, is not sent, and is audited as refused (refused calls don't count). Usage today and per run is counted from the log, the day being the local date from an injectable clock, so a new day resets the daily count. proofkin workiq usage --profile P prints today's use against the budgets and proofkin workiq budget --per-day N --per-run N --profile P changes them (a limit left out is kept; zero is refused).",
       "tests": [
+        "ui::microsoft_365_ask_uses_the_owners_account_budget_and_content_policy",
+        "workiq_e2e::terminal_microsoft_365_ask_follows_up_and_starts_fresh",
         "lib::workiq::client::every_call_is_one_audit_line_and_none_holds_the_query_text",
         "lib::workiq::client::answered_statuses_set_audit_outcomes_and_still_count_against_budgets",
         "lib::workiq::client::the_daily_budget_refuses_the_next_call_before_it_is_sent",
@@ -1626,7 +1641,7 @@
     {
       "id": "WIQ-12",
       "area": "work-iq",
-      "claim": "A step whose target is @workiq is run by the plan's own agent, never sent to a peer: it calls Work IQ's ask tool through the audited client with the step's own words plus the results of the steps it runs after (capped like other steps), and agent=<id> (letters, digits and - _ . : @, at most 200 characters) is sent as agentId. Its output is the answer and its cited sources for the local audience; the step is marked as Microsoft 365 content with its citations' labels, and a citation without label information adds the label unknown, which no peers allow --m365 grant can include, so no peer gets that output (a later step on a peer without a grant, or with a narrower one, is refused). The answer reaches later steps through after, and save= writes the mark and a source note saying it was a Work IQ answer. Plan errors say an answer is context and never proof for claims=, verify=, apply=, mcp=, skill=, attempts=, levels=, team and approve on a @workiq step. The plan check needs the profile's Work IQ account. The run shows it as done by workiq (or workiq:<agent id>), with no evidence and not verified: its report heads it (Work IQ) on workiq, naming neither the plan's provider nor a peer, and says No evidence: an answer from Microsoft 365 Copilot is context, never proof (a peer's step without evidence still says the peer runs an older version). The web UI's task for it reads Step <id> · Microsoft 365 Copilot (Work IQ), or Microsoft 365 agent <id> (Work IQ) when it asks one, never the plan's provider, and its target keeps who answered it as it is (workiq:<agent id>, though the id has colons). proofkin workiq agents lists the agents list_agents returns (name and id), from structuredContent or, as Work IQ gives them, from the JSON list in the text content. The plan editor knows the @workiq target.",
+      "claim": "A step whose target is @workiq is run by the plan's own agent, never sent to a peer: it calls Work IQ's ask tool through the audited client with the step's own words plus the results of the steps it runs after (capped like other steps), and agent=<id> (letters, digits and - _ . : @, at most 200 characters) is sent as agentId. Its output is the answer and its cited sources for the local audience; the step is marked as Microsoft 365 content with its citations' labels, and a citation without label information adds the label unknown, which no peers allow --m365 grant can include, so no peer gets that output (a later step on a peer without a grant, or with a narrower one, is refused). The answer reaches later steps through after, and save= writes the mark and a source note saying it was a Work IQ answer. Plan errors say an answer is context and never proof for claims=, verify=, apply=, mcp=, skill=, attempts=, levels=, team and approve on a @workiq step. The plan check needs the profile's Work IQ account. The run shows it as done by workiq (or workiq:<agent id>), with no evidence and not verified: its report heads it (Work IQ) on workiq, naming neither the plan's provider nor a peer, and says No evidence: an answer from Microsoft 365 Copilot is context, never proof (a peer's step without evidence still says the peer runs an older version). The web UI's task for it reads Step <id> · Microsoft 365 Copilot (Work IQ), or Microsoft 365 agent <id> (Work IQ) when it asks one, never the plan's provider, and its target keeps who answered it as it is (workiq:<agent id>, though the id has colons). proofkin workiq agents lists the agents list_agents returns (name and id), from structuredContent or, as Work IQ gives them, from the JSON list in the text content. The plan editor knows the @workiq target. An Ask from chat or the terminal uses the same content policy and a local audit entry that hashes the current question only. A digital worker with Work IQ enabled uses its owner's account and daily budget, not its own. Withheld sources or result rows are counted, never rendered or included in a follow-up.",
       "tests": [
         "lib::plan::a_workiq_step_parses_and_everything_that_would_make_an_answer_proof_is_refused",
         "lib::plan::a_workiq_step_is_marked_and_save_keeps_the_mark_and_says_it_was_an_answer",
@@ -1641,6 +1656,8 @@
         "agents::proofkin_workiq_agents_lists_the_agents_work_iq_offers",
         "agents::a_workiq_step_asks_through_the_audited_client_with_agent_id",
         "lib::runs::a_workiq_steps_report_says_work_iq_answered_it_and_why_it_has_no_evidence",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel",
+        "ui::microsoft_365_ask_uses_the_owners_account_budget_and_content_policy",
         "ui::a_workiq_steps_task_and_report_say_work_iq_answered_it",
         "ui::the_page_words_microsoft_365_labels_and_work_iq_steps_plainly"
       ]

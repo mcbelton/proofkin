@@ -297,8 +297,16 @@ async fn mcp(
             "serverInfo": { "name": "fake-workiq", "version": "0" },
         }),
         "tools/list" => {
-            let tools = ["retrieve", "ask", "list_agents", "fetch", "fetch_blob"]
-                .map(|name| json!({ "name": name, "inputSchema": { "type": "object" } }));
+            let tools = ["retrieve", "ask", "list_agents", "fetch", "fetch_blob"].map(|name| {
+                let mut schema = json!({ "type": "object" });
+                if name == "ask" {
+                    schema["properties"] = json!({
+                        "question": {"type": "string"},
+                        "context": {"type": ["array", "null"], "items": {"type": "string"}},
+                    });
+                }
+                json!({ "name": name, "inputSchema": schema })
+            });
             json!({ "tools": tools })
         }
         "tools/call" => {
@@ -520,6 +528,73 @@ fn values_of(value: &Value, key: &str) -> Vec<Value> {
             .collect(),
         Value::Array(items) => items.iter().flat_map(|v| values_of(v, key)).collect(),
         _ => Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_microsoft_365_ask_follows_up_and_starts_fresh() {
+    let (fake, base) = Fake::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let env = Env::new(home.path())
+        .with(TEST_WORKIQ_URL, &base)
+        .with(TEST_ENTRA_URL, &base);
+    env.ok(&[
+        "auth",
+        "login",
+        "workiq",
+        "--tenant",
+        "contoso",
+        "--client-id",
+        "app-1",
+        "--device-code",
+        "--profile",
+        "alice",
+    ])
+    .await;
+    let mut agent = Repl::start(&env, &["--name", "alice", "--network", "local"]);
+    let first = "What changed in the launch plan?";
+    let follow = "Who announced it?";
+    let fresh = "When is the next meeting?";
+    agent
+        .send(&format!("/ask-m365 agent=sales:1 {first}"))
+        .await;
+    agent.until("The launch moved to May.").await;
+    agent.send(&format!("/ask-m365 {follow}")).await;
+    agent.until("The launch moved to May.").await;
+    agent.send("/ask-m365 --new").await;
+    agent.until("New Microsoft 365 conversation.").await;
+    agent.send(&format!("/ask-m365 {fresh}")).await;
+    agent.until("The launch moved to May.").await;
+    agent.quit().await;
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls.iter().all(|(tool, _)| tool == "ask"));
+    let arguments = |index: usize| &calls[index].1;
+    assert_eq!(
+        arguments(0),
+        &json!({"question": first, "agentId": "sales:1"})
+    );
+    assert_eq!(arguments(1)["question"], follow);
+    assert_eq!(arguments(1)["agentId"], "sales:1");
+    let context = arguments(1)["context"][0].as_str().unwrap();
+    assert!(
+        context.contains(first) && context.contains("The launch moved to May."),
+        "{context}"
+    );
+    assert_eq!(arguments(2), &json!({"question": fresh}));
+
+    let profile = proofkin::Profile::open_in(home.path(), "alice").unwrap();
+    let entries = read(&profile.dir.join(proofkin::workiq::audit::FILE)).unwrap();
+    assert_eq!(entries.len(), 3);
+    for (entry, question) in entries.iter().zip([first, follow, fresh]) {
+        assert_eq!(entry.tool, "ask");
+        assert_eq!(entry.purpose, "chat-ask");
+        assert_eq!(entry.audience, "local");
+        assert_eq!(
+            entry.query_sha256,
+            proofkin::evidence::sha256_hex(question.as_bytes())
+        );
     }
 }
 

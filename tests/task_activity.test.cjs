@@ -28,7 +28,7 @@ const card = vm.runInNewContext(`${declarations.join(eol)}; taskNode`, {
     createTextNode: (text) => new Node(null, text),
   },
   stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot",
-  promptNode: () => null, statusNode: () => null,
+  promptNode: () => null, statusNode: () => null, taskStatusText: () => "Running", reviewText: () => "",
 });
 
 const step = { id: 1, step: "build", plan: "plan", provider: "copilot", target: "worker",

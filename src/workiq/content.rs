@@ -337,9 +337,16 @@ enum Protection {
 /// can already see, so the `Local` audience gets such a result as if it said `allowed`. A peer
 /// never does, whatever its label.
 fn protection(value: &Value, audience: &Audience) -> Protection {
+    if local_person(value, audience) {
+        Protection::Allowed
+    } else {
+        declared_protection(value)
+    }
+}
+
+fn declared_protection(value: &Value) -> Protection {
     match text(value, "contentProtection").as_deref() {
         Some("allowed") => Protection::Allowed,
-        None if local_person(value, audience) => Protection::Allowed,
         None => Protection::Missing,
         Some(other) if other.eq_ignore_ascii_case("blocked") => Protection::Blocked,
         Some(_) => Protection::Other,
@@ -396,7 +403,22 @@ pub fn summarize(result: &ToolResult, audience: &Audience) -> Option<Summary> {
 ///
 /// Fails when the call reported an error or has no `structuredContent`.
 pub fn retrieval_section(result: &ToolResult, audience: &Audience, cap: usize) -> Result<Section> {
-    let payload = payload(result, "retrieve")?;
+    Ok(result_section(
+        payload(result, "retrieve")?,
+        audience,
+        cap,
+        false,
+        true,
+    ))
+}
+
+fn result_section(
+    payload: &Value,
+    audience: &Audience,
+    cap: usize,
+    ask: bool,
+    envelope: bool,
+) -> Section {
     let mut withheld = Withheld::default();
     let mut items = Vec::new();
     let results = payload
@@ -405,22 +427,25 @@ pub fn retrieval_section(result: &ToolResult, audience: &Audience, cap: usize) -
         .map(Vec::as_slice)
         .unwrap_or_default();
     for value in results {
-        match protection(value, audience) {
-            Protection::Allowed => {}
-            Protection::Missing => {
-                withheld.missing += 1;
-                continue;
-            }
-            Protection::Blocked => {
-                withheld.blocked += 1;
-                continue;
-            }
-            Protection::Other => {
-                withheld.other += 1;
-                continue;
-            }
+        let protection = if ask {
+            declared_protection(value)
+        } else {
+            protection(value, audience)
+        };
+        if count_withheld(&mut withheld, protection) {
+            continue;
         }
-        let item = read_item(value);
+        let mut item = read_item(value);
+        if ask {
+            if item.markdown.is_empty() {
+                item.markdown = ANSWER_KEYS
+                    .iter()
+                    .find_map(|key| text(value, key))
+                    .unwrap_or_default();
+            }
+            item.title = item.title.or_else(|| text(value, "title"));
+            item.link = item.link.or_else(|| text(value, "url"));
+        }
         if audience.allows_label(&item.label) {
             items.push(item);
         } else {
@@ -453,9 +478,13 @@ pub fn retrieval_section(result: &ToolResult, audience: &Audience, cap: usize) -
         section.kept += 1;
         add_label(&mut section.labels, label_key(&item.label));
         section.sources.push(source_of(item));
-        let source = format!("workiq:{}:{}", item.entity_type, item.id);
-        parts.push(boundary::wrap(&source, &body));
-        sources.push(source_line(item));
+        if envelope {
+            let source = format!("workiq:{}:{}", item.entity_type, item.id);
+            parts.push(boundary::wrap(&source, &body));
+            sources.push(source_line(item));
+        } else {
+            parts.push(body);
+        }
     }
     if !sources.is_empty() {
         parts.push(sources_block(&sources));
@@ -466,8 +495,22 @@ pub fn retrieval_section(result: &ToolResult, audience: &Audience, cap: usize) -
             section.cut
         ));
     }
-    section.text = assemble(parts, &section.withheld, section.kept);
-    Ok(section)
+    section.text = if envelope {
+        assemble(parts, &section.withheld, section.kept)
+    } else {
+        parts.join("\n\n")
+    };
+    section
+}
+
+fn count_withheld(withheld: &mut Withheld, protection: Protection) -> bool {
+    match protection {
+        Protection::Allowed => return false,
+        Protection::Missing => withheld.missing += 1,
+        Protection::Blocked => withheld.blocked += 1,
+        Protection::Other => withheld.other += 1,
+    }
+    true
 }
 
 fn source_of(item: &Item) -> Source {
@@ -629,39 +672,107 @@ fn answer_allowed(answer: &Answer, audience: &Audience) -> bool {
 /// only when it has citations and every one carries label metadata the peer may have. An
 /// answer without label metadata is local only.
 pub fn answer_section(result: &ToolResult, audience: &Audience, cap: usize) -> Result<Section> {
-    let answer = read_answer(result)?;
+    render_answer(result, audience, cap, true)
+}
+
+/// The same policy as plan answers, without a prompt envelope or inline source list.
+pub(super) fn answer_for_owner(result: &ToolResult) -> Result<Section> {
+    render_answer(result, &Audience::Local, DEFAULT_CAP, false)
+}
+
+pub(super) fn summarize_ask(result: &ToolResult, audience: &Audience) -> Option<Summary> {
+    let section = render_answer(result, audience, 0, false).ok()?;
+    Some(Summary {
+        results: section.kept + section.cut + section.withheld.total(),
+        withheld: section.withheld.total(),
+        labels: section.labels,
+    })
+}
+
+fn render_answer(
+    result: &ToolResult,
+    audience: &Audience,
+    cap: usize,
+    envelope: bool,
+) -> Result<Section> {
+    let mut withheld = Withheld::default();
+    // Some tools return only a synthesized answer, not result rows. Respect any explicit
+    // protection decision, including one on a JSON text answer, before reading its text.
+    let structured = if result.structured_content.is_some() {
+        Some(payload(result, "ask")?)
+    } else {
+        None
+    };
+    let has_answer = structured.is_some_and(|value| {
+        value.get("results").is_some() || ANSWER_KEYS.iter().any(|key| text(value, key).is_some())
+    });
+    let text_object = if has_answer {
+        None
+    } else {
+        content_text(result).and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    };
+    for value in [
+        result.structured_content.as_ref(),
+        structured,
+        text_object.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if value.get("contentProtection").is_some()
+            && count_withheld(&mut withheld, declared_protection(value))
+        {
+            return Ok(Section {
+                withheld,
+                ..Section::default()
+            });
+        }
+    }
+    let fields = structured
+        .filter(|_| has_answer)
+        .or(text_object.as_ref())
+        .or(structured);
+    // Never use an unfiltered copy in `answer` or MCP text in place of result rows.
+    if let Some(value) = fields.filter(|value| value.get("results").is_some()) {
+        return Ok(result_section(value, audience, cap, true, envelope));
+    }
+    let mut answer = read_answer(result)?;
+    if let Some(citations) = fields
+        .and_then(|value| value.get("citations"))
+        .and_then(Value::as_array)
+    {
+        answer.citations = citations
+            .iter()
+            .filter(|value| {
+                value.get("contentProtection").is_none()
+                    || !count_withheld(&mut withheld, declared_protection(value))
+            })
+            .map(read_citation)
+            .collect();
+        // If a synthesis isn't explicitly allowed, don't show text derived from a
+        // withheld citation: its contents can't safely be separated from the answer.
+        if withheld.total() > 0
+            && !fields.is_some_and(|value| declared_protection(value) == Protection::Allowed)
+        {
+            return Ok(Section {
+                withheld,
+                ..Section::default()
+            });
+        }
+    }
     if !answer_allowed(&answer, audience) {
+        withheld.by_label += 1;
         return Ok(Section {
-            withheld: Withheld {
-                by_label: 1,
-                ..Withheld::default()
-            },
+            withheld,
             ..Section::default()
         });
     }
-    let (body, redacted) = redact(&cut_to(&answer.text, cap));
-    let mut parts = vec![boundary::wrap("workiq:ask", &body)];
-    let sources: Vec<String> = answer
-        .citations
-        .iter()
-        .map(|c| {
-            let label = label_text(&c.label);
-            let title = c
-                .title
-                .as_deref()
-                .map_or_else(|| "untitled".to_owned(), line);
-            let link = c.url.as_deref().map(|u| format!(" {}", line(u)));
-            format!("- {title} ({label}){}", link.unwrap_or_default())
-        })
-        .collect();
-    if !sources.is_empty() {
-        parts.push(sources_block(&sources));
-    }
-    let withheld = Withheld::default();
+    let (body, redacted) = redact(&answer.text);
+    let body = cut_to(&body, cap);
     let mut labels = Vec::new();
     let mut kept_sources = Vec::new();
     for c in &answer.citations {
-        add_label(&mut labels, label_key(&c.label));
+        add_label(&mut labels, line(&label_key(&c.label)));
         kept_sources.push(Source {
             title: c
                 .title
@@ -675,8 +786,27 @@ pub fn answer_section(result: &ToolResult, audience: &Audience, cap: usize) -> R
     if labels.is_empty() {
         labels.push(UNKNOWN.to_owned());
     }
+    let text = if envelope {
+        let mut parts = vec![boundary::wrap("workiq:ask", &body)];
+        if !kept_sources.is_empty() {
+            let sources: Vec<_> = kept_sources
+                .iter()
+                .map(|s| {
+                    let link = s
+                        .link
+                        .as_deref()
+                        .map_or_else(String::new, |url| format!(" {url}"));
+                    format!("- {} ({}){link}", s.title, s.label)
+                })
+                .collect();
+            parts.push(sources_block(&sources));
+        }
+        assemble(parts, &withheld, 1)
+    } else {
+        body
+    };
     Ok(Section {
-        text: assemble(parts, &withheld, 1),
+        text,
         kept: 1,
         withheld,
         cut: 0,
@@ -1022,6 +1152,24 @@ mod tests {
         };
         let err = read_answer(&empty).unwrap_err().to_string();
         assert!(err.contains("no answer text"), "{err}");
+    }
+
+    #[test]
+    fn ask_never_falls_back_to_a_blocked_answer_in_either_reply_shape() {
+        let blocked = json!({ "response": "Do not display this", "contentProtection": "blocked" });
+        let structured = tool_result(blocked.clone());
+        let text_only = ToolResult {
+            content: vec![json!({"type": "text", "text": blocked.to_string()})],
+            structured_content: Some(json!({"conversationId": "c1"})),
+            ..structured.clone()
+        };
+        for result in [structured, text_only] {
+            let section = answer_for_owner(&result).unwrap();
+            assert!(section.text.is_empty() && section.sources.is_empty());
+            assert_eq!(section.withheld.blocked, 1);
+            let summary = summarize_ask(&result, &Audience::Local).unwrap();
+            assert_eq!((summary.results, summary.withheld), (1, 1));
+        }
     }
 
     #[test]
