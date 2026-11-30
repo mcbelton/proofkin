@@ -309,16 +309,17 @@ if "%~2"=="--method" (
   echo %~4 >> "%~dp0statuses.jsonl"
   findstr "^" >> "%~dp0statuses.jsonl"
   echo. >> "%~dp0statuses.jsonl"
-  if exist "%~dp0refuse-status" (
-    echo gh: Resource not accessible by integration ^(HTTP 403^) 1>&2
-    exit /b 1
-  )
+  if exist "%~dp0refuse-status" goto refused_status
   echo {}
   exit /b 0
 )
 findstr "^" >> "%~dp0calls.jsonl"
 echo. >> "%~dp0calls.jsonl"
 type "%~dp0answer.json"
+goto :eof
+:refused_status
+echo gh: Resource not accessible by integration (HTTP 403) 1>&2
+exit 1
 "#
     } else {
         r#"#!/bin/sh

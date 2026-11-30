@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio::process::Command;
 
 use crate::evidence::{Evidence, EvidenceKind};
-use crate::github::{CloneUpdate, GithubCredentials, Repo};
+use crate::github::{CloneUpdate, GithubCredentials, Repo, TaskBase};
 use crate::tracker::Api;
 
 mod ci;
@@ -370,6 +370,12 @@ pub trait PullRequests: Send + Sync {
         Ok(CloneUpdate::NotLinked)
     }
 
+    /// Fetches the linked repository for a task already in a worktree at `base`.
+    /// Other folders are left as they are.
+    async fn task_base(&self, _share: &str, _base: &str) -> Result<TaskBase> {
+        Ok(TaskBase::Unchanged)
+    }
+
     /// How long to wait before asking again about an open pull request.
     fn poll(&self) -> Duration {
         POLL
@@ -566,10 +572,15 @@ impl ProfilePulls {
         Self { profile }
     }
 
-    fn repository(profile: &crate::Profile, share: &str) -> Result<Repo> {
-        crate::github::RepoStore::load(&profile.repos_path())?
+    fn linked_repo(profile: &crate::Profile, share: &str) -> Result<Option<Repo>> {
+        Ok(crate::github::RepoStore::load(&profile.repos_path())?
             .get(share)
-            .cloned()
+            .ok()
+            .cloned())
+    }
+
+    fn repository(profile: &crate::Profile, share: &str) -> Result<Repo> {
+        Self::linked_repo(profile, share)?
             .with_context(|| format!("folder '{share}' isn't a linked GitHub repository"))
     }
 
@@ -835,16 +846,21 @@ impl PullRequests for ProfilePulls {
 
     async fn update(&self, share: &str) -> Result<CloneUpdate> {
         let profile = self.profile.reload()?;
-        let Ok(repo) = crate::github::RepoStore::load(&profile.repos_path())?
-            .get(share)
-            .cloned()
-        else {
+        let Some(repo) = Self::linked_repo(&profile, share)? else {
             return Ok(CloneUpdate::NotLinked);
         };
         profile
             .github()?
             .update_clone(&repo, crate::github::FETCH_AGE)
             .await
+    }
+
+    async fn task_base(&self, share: &str, base: &str) -> Result<TaskBase> {
+        let profile = self.profile.reload()?;
+        let Some(repo) = Self::linked_repo(&profile, share)? else {
+            return Ok(TaskBase::Unchanged);
+        };
+        profile.github()?.task_base(&repo, base).await
     }
 }
 
