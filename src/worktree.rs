@@ -1065,6 +1065,14 @@ impl Worktree {
             .context("leaving caches out of the commit")?
     }
 
+    /// Whether there is work to commit, without changing the worktree's own index.
+    pub(crate) async fn has_changes(&self) -> Result<bool> {
+        let index = self.copy_index().await?;
+        self.stage_without_caches(Some(&index)).await?;
+        let files = index.git(&["diff", "--cached", "--name-only"]).await?;
+        Ok(!files.trim().is_empty())
+    }
+
     /// Commits everything the task changed but build and tool caches (see
     /// [`CACHE_DIRS`]: new files there stay out, listed in the record's `left_out`);
     /// returns the commit record and the patch (None if the task changed nothing or the

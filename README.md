@@ -1058,8 +1058,11 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   the repository as it is now), told as external content what the failed step found
   (*Step review on worker found these problems in your work:* and its result) and your
   `--note`. Then the failed step runs again, on the new work. It is the rework a sign-off's
-  **Ask for changes** does, with the failed step's result as the note. A step with no model
-  work before it can't send its work back: run it again instead.
+  **Ask for changes** does, with the failed step's result as the note. If the step it applies
+  or opens as a pull request left no work, `--send-back` runs that model step first with your
+  note, without an earlier patch. This also works if the later step was skipped because the
+  model changed nothing. Without `--send-back`, resume simply retries the failed model step
+  and runs what comes after it.
 - Only the agent that ran it resumes a run, and not while the run, or a run resuming it, is
   still going. A tracked run goes on on its run issue on GitHub, taking up its steps' open
   sub-issues; an untracked one resumes untracked.
@@ -1515,7 +1518,8 @@ ship after ok pr @alice:shop
 ```
 
 - The step opens the pull request from the branch of the work before it in that folder:
-  the branch of the step that has all of it (the others' work through `apply=`). The plan
+  the branch of the step that has all of it (the others' work through `apply=`). An attempt
+  that leaves that branch with no changes fails at the model step, before checks. The plan
   check refuses steps that work in the folder on separate branches: open a pull request
   for each, or make one apply the other's work. A title after the folder names the pull
   request; without one it takes the title of the step that started the work.
@@ -1762,9 +1766,9 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | Step option | What it does |
 | --- | --- |
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. |
-| `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
+| `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
-| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
+| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt. See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |

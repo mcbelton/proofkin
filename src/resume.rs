@@ -324,7 +324,7 @@ pub struct Resumed {
 /// Run `id` of `runs_dir` made ready to resume as `ask` asks, for the agent whose endpoint id
 /// is `boss_id`. Refused if that agent didn't run it, if every step of it is done, if `ask`
 /// names a step it hasn't or one that is done, sends back the work of a step that didn't
-/// fail or before which no model step made work, or if a record it reuses doesn't check out
+/// fail or get skipped for missing model work, or if a record it reuses doesn't check out
 /// now (its signature, or its patch's hash), saying which step and why.
 pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
     let earlier = RunRecord::load(runs_dir, id)?;
@@ -364,6 +364,15 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
             .map(|e| anyhow!("step {step} of run {id} doesn't check out: {e:#}"))
     };
 
+    let send_back: BTreeMap<String, Vec<String>> = plan
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let targets = send_back_to(&plan, step, &states);
+            (matches!(states.get(&step.id), Some(StepState::Failed { .. })) || !targets.is_empty())
+                .then(|| (step.id.clone(), targets))
+        })
+        .collect();
     let note = ask.note()?;
     for (name, how) in &ask.steps {
         let Some(step) = plan.steps.iter().find(|s| &s.id == name) else {
@@ -383,7 +392,7 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
                 }
                 parse_on(place).with_context(|| format!("step {name}"))?;
             }
-            GoOn::SendBack if !matches!(states.get(name), Some(StepState::Failed { .. })) => {
+            GoOn::SendBack if !send_back.contains_key(name) => {
                 bail!(
                     "step {name} of run {id} didn't fail: only a failed step sends its work back, with what it found"
                 );
@@ -392,12 +401,6 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         }
     }
 
-    let send_back: BTreeMap<String, Vec<String>> = plan
-        .steps
-        .iter()
-        .filter(|s| matches!(states.get(&s.id), Some(StepState::Failed { .. })))
-        .map(|s| (s.id.clone(), send_back_to(&plan, s, &states)))
-        .collect();
     let mut redo: BTreeMap<String, Rework> = BTreeMap::new();
     for step in &plan.steps {
         if ask.steps.get(&step.id) != Some(&GoOn::SendBack) {
@@ -410,23 +413,30 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
                 "step {name} can't send its work back: no model step before it made any work (run it again instead)"
             );
         }
-        let Some(StepState::Failed { peer, error, .. }) = states.get(name) else {
-            continue;
+        let (peer, error) = match &states[name] {
+            StepState::Failed { peer, error, .. } => (peer.as_deref(), error),
+            StepState::Skipped { reason } => (None, reason),
+            _ => continue,
         };
-        let Some(peer) = peer else {
+        if peer.is_none() && targets.iter().any(|target| committed(states.get(target))) {
             bail!(
                 "step {name} of run {id} never reached a peer, so it found nothing in the work before it (run it again instead)"
             );
-        };
+        }
+        let peer = peer.unwrap_or(&earlier.boss);
         if let Some(e) = doesnt_check_out(name) {
             return Err(e);
         }
         let found_labels = result_labels(&states[name]).unwrap_or_default();
         for target in targets {
-            let Some(made) = patch_of(&target) else {
-                bail!(
-                    "step {target} of run {id} doesn't check out: run {id} kept no patch of its work"
-                );
+            let patch = if committed(states.get(&target)) {
+                Some(patch_of(&target).with_context(|| {
+                    format!(
+                        "step {target} of run {id} doesn't check out: run {id} kept no patch of its work"
+                    )
+                })?)
+            } else {
+                None
             };
             let labels = union_labels(
                 &result_labels(&states[&target]).unwrap_or_default(),
@@ -434,9 +444,9 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
             );
             let rework = redo.entry(target).or_insert_with(|| Rework {
                 signoff: name.clone(),
-                by: peer.clone(),
+                by: peer.to_owned(),
                 note: note.clone(),
-                patch: Some(made),
+                patch,
                 labels: Vec::new(),
                 previous_answer: None,
                 found: Vec::new(),
@@ -444,7 +454,7 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
             rework.labels = union_labels(&rework.labels, &labels);
             rework.found.push(Found {
                 step: name.clone(),
-                peer: peer.clone(),
+                peer: peer.to_owned(),
                 result: cut_text(error, MAX_DEP_CHARS),
             });
         }
@@ -556,11 +566,55 @@ fn place_of(step: &Step) -> String {
     format!("{}{folder}", step.target)
 }
 
-/// The steps failed step `failed` sends its work back to, with `states` as its run ended:
-/// the step it applies (`apply=`), or the one whose work that step only applied, if that is
-/// a model step that made work; else the model steps it runs after that committed work, the
-/// nearest on each line of steps before it. In plan order; none: it can only run again.
-pub fn send_back_to(
+/// The model steps to redo with a later step's result and the owner's note, in plan order.
+/// If the work was missing, redo the step that needed to supply it without an earlier patch.
+pub fn send_back_to(plan: &Plan, step: &Step, states: &BTreeMap<String, StepState>) -> Vec<String> {
+    if matches!(states.get(&step.id), Some(StepState::Failed { .. })) {
+        let made = committed_sources(plan, step, states);
+        if !made.is_empty() {
+            return made;
+        }
+    }
+    missing_source(plan, step, states).into_iter().collect()
+}
+
+fn missing_source(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+) -> Option<String> {
+    let source = if let Some(applied) = &step.apply
+        && step.runs_model()
+    {
+        plan.steps
+            .iter()
+            .find(|s| &s.id == applied && s.runs_model())?
+    } else if step.pr {
+        let sources = plan::pr_branch_sources(plan, step);
+        let [source] = sources.as_slice() else {
+            return None;
+        };
+        *source
+    } else {
+        return None;
+    };
+    let source_state = states.get(&source.id)?;
+    let rerun = match states.get(&step.id)? {
+        StepState::Failed { .. } => {
+            matches!(source_state, StepState::Done { .. }) && !committed(Some(source_state))
+        }
+        StepState::Skipped { .. } => matches!(
+            source_state,
+            StepState::Failed { error, .. } if error.starts_with(crate::evidence::NO_CHANGES)
+        ),
+        _ => false,
+    };
+    rerun.then(|| source.id.clone())
+}
+
+/// The step it applies, following applied-only steps, or the nearest model step that
+/// committed along each line of steps before it.
+fn committed_sources(
     plan: &Plan,
     failed: &Step,
     states: &BTreeMap<String, StepState>,
@@ -701,11 +755,12 @@ impl Resumed {
                 let Some(StepState::Failed { peer, .. }) = ended(&step.id) else {
                     return None;
                 };
-                // A step that never reached a peer found nothing in the work to send back.
-                let send_back = match peer {
-                    Some(_) => self.send_back.get(&step.id).cloned().unwrap_or_default(),
-                    None => Vec::new(),
-                };
+                let mut send_back = self.send_back.get(&step.id).cloned().unwrap_or_default();
+                // A step that never reached a peer couldn't review work, but the boss
+                // may have found that the work was missing.
+                if peer.is_none() {
+                    send_back.retain(|source| !committed(ended(source)));
+                }
                 let mut running: BTreeSet<String> = self.runs.iter().cloned().collect();
                 running.extend(send_back.iter().cloned());
                 with_steps_after(&self.plan, &mut running);
@@ -1270,6 +1325,75 @@ mod tests {
             refused("boss-id", json!({})),
             "every step of run run-1 is done: there is nothing to resume"
         );
+    }
+
+    #[test]
+    fn send_back_restarts_a_model_step_that_left_no_work_with_the_note() {
+        for later in [
+            "review after impl @w:app apply=impl check it",
+            "review after impl pr @w:app",
+        ] {
+            let runs = tempfile::tempdir().unwrap();
+            let text = ["impl @w:app make it", later].join("\n");
+            let done = StepState::Done {
+                peer: "w".into(),
+                output: "No changes committed".into(),
+                evidence: None,
+                verified: false,
+                patch: None,
+                model: None,
+                note: None,
+            };
+            // Older runs marked the model step done even though the boss had no work to send.
+            let failed = StepState::failed(None, "step impl left no work to use".into());
+            saved(
+                runs.path(),
+                "boss-id",
+                &text,
+                &[("impl", done), ("review", failed)],
+            );
+            let ask = Ask::of_cli(&["review".into()], &[], Some("keep the API".into())).unwrap();
+            let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
+            assert_eq!(resumed.runs, ["impl", "review"]);
+            assert!(resumed.reused.is_empty());
+            assert_eq!(resumed.send_back["review"], ["impl"]);
+            let start = resumed.resume();
+            let redo = &start.redo["impl"];
+            assert_eq!(redo.note, "keep the API");
+            assert_eq!(redo.patch, None);
+            assert_eq!(redo.found[0].result, "step impl left no work to use");
+        }
+    }
+
+    #[test]
+    fn send_back_from_a_step_skipped_after_an_empty_attempt_runs_both_with_the_note() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "impl @w:app make it
+review after impl @w:app apply=impl check it";
+        let failed = StepState::failed(
+            Some("w".into()),
+            "the model changed nothing, and step review builds on this step's work".into(),
+        );
+        let skipped = StepState::Skipped {
+            reason: "step impl did not succeed".into(),
+        };
+        saved(
+            runs.path(),
+            "boss-id",
+            text,
+            &[("impl", failed), ("review", skipped)],
+        );
+        let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+        assert_eq!(plain.runs, ["impl", "review"]);
+        assert!(plain.redo.is_empty());
+
+        let ask = Ask::of_cli(&["review".into()], &[], Some("leave a patch".into())).unwrap();
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
+        assert_eq!(resumed.runs, ["impl", "review"]);
+        assert!(resumed.reused.is_empty());
+        let start = resumed.resume();
+        assert_eq!(start.redo["impl"].note, "leave a patch");
+        assert_eq!(start.redo["impl"].patch, None);
     }
 
     /// Of the places a failed step that checks a reused step's work (`apply=`) can run again
