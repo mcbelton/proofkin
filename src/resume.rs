@@ -1020,6 +1020,7 @@ impl ReadyResume {
             cancellation,
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.ready),
+            owner_profile: Some(self.profile.clone()),
             ..RunContext::default()
         };
         // The reused steps' issues ended with the run they ran in, unless a sign-off has one

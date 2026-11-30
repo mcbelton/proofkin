@@ -37,6 +37,23 @@ const CHECKS: &str = "query PullRequestFailedChecks(
     } }
 }";
 
+async fn check_page(api: &GhApi, slug: &str, number: u64, after: Option<&str>) -> Result<Value> {
+    let (owner, name) = slug
+        .split_once('/')
+        .context("expected a GitHub owner/repo")?;
+    confirmed(
+        api.graphql(
+            CHECKS,
+            json!({ "owner": owner, "name": name, "number": number, "after": after }),
+        )
+        .await?,
+    )
+}
+
+fn contexts(rollup: &Value) -> Result<Page<Value>> {
+    Page::deserialize(&rollup["contexts"]).context("reading the pull request's check results")
+}
+
 /// One failed check to fix, with a job ID only for a trusted Actions check.
 #[derive(Debug)]
 pub struct FailedCheck {
@@ -53,10 +70,6 @@ pub(super) async fn failed_check(
     number: u64,
     head: &str,
 ) -> Result<Option<FailedCheck>> {
-    let (owner, name) = repo
-        .slug
-        .split_once('/')
-        .with_context(|| format!("{} isn't owner/name", repo.slug))?;
     let api = GhApi::new(creds);
     let mut after = None;
     let mut any_required = false;
@@ -64,13 +77,7 @@ pub(super) async fn failed_check(
     let mut optional = None;
     let mut optional_without_log = None;
     loop {
-        let data = confirmed(
-            api.graphql(
-                CHECKS,
-                json!({ "owner": owner, "name": name, "number": number, "after": after }),
-            )
-            .await?,
-        )?;
+        let data = check_page(&api, &repo.slug, number, after.as_deref()).await?;
         let pr = &data["repository"]["pullRequest"];
         let commit = &pr["commits"]["nodes"][0]["commit"];
         if pr["headRefOid"].as_str() != Some(head) || commit["oid"].as_str() != Some(head) {
@@ -80,8 +87,7 @@ pub(super) async fn failed_check(
         if rollup.is_null() {
             return Ok(None);
         }
-        let page = Page::<Value>::deserialize(&rollup["contexts"])
-            .context("reading the pull request's check results")?;
+        let page = contexts(rollup)?;
         for check in page.nodes {
             if check["context"]
                 .as_str()
@@ -131,6 +137,54 @@ pub(super) async fn failed_check(
             } else {
                 optional.or(optional_without_log)
             });
+        }
+    }
+}
+
+pub(crate) async fn require_passed_checks(
+    api: &GhApi,
+    slug: &str,
+    number: u64,
+    head: &str,
+) -> Result<()> {
+    let mut after = None;
+    let mut any_required = false;
+    let mut required_blocked = false;
+    let mut other_blocked = false;
+    loop {
+        let data = check_page(api, slug, number, after.as_deref()).await?;
+        let pr = &data["repository"]["pullRequest"];
+        let commit = &pr["commits"]["nodes"][0]["commit"];
+        if pr["headRefOid"].as_str() != Some(head) || commit["oid"].as_str() != Some(head) {
+            bail!("GitHub didn't report checks for the ready head; the head may have changed");
+        }
+        let rollup = commit
+            .get("statusCheckRollup")
+            .context("GitHub didn't report check results")?;
+        if rollup.is_null() && after.is_none() {
+            return Ok(()); // GitHub reported that this head has no check runs or statuses.
+        }
+        let page = contexts(rollup)?;
+        for check in page.nodes {
+            let required = check["isRequired"]
+                .as_bool()
+                .context("GitHub didn't say whether a check was required")?;
+            let passed = check["state"].as_str() == Some("SUCCESS")
+                || (check["status"].as_str() == Some("COMPLETED")
+                    && matches!(
+                        check["conclusion"].as_str(),
+                        Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
+                    ));
+            any_required |= required;
+            required_blocked |= required && !passed;
+            other_blocked |= !required && !passed;
+        }
+        after = page.page_info.next(after.as_deref())?;
+        if after.is_none() {
+            if required_blocked || (!any_required && other_blocked) {
+                bail!("not all GitHub checks passed");
+            }
+            return Ok(());
         }
     }
 }
