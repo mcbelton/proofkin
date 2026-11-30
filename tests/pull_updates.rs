@@ -34,9 +34,11 @@ const CHECK: &str = "both-intents";
 enum Case {
     Clean,
     Resolved,
+    StaleBase,
     StatusRefused,
     Markers,
     CheckFailure,
+    RetryOnNewBase,
     Off,
     NoModel,
     Retargeted,
@@ -81,7 +83,7 @@ impl Executor for Resolver {
             );
         }
         match self.case {
-            Case::Resolved | Case::StatusRefused | Case::Retargeted => {
+            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => {
                 fs::write(readme, readme_with("both intents", "last"))?;
                 if self.case == Case::Retargeted {
                     let path = self.gh.join("answer.json");
@@ -96,7 +98,7 @@ impl Executor for Resolver {
                 }
                 fs::write(readme, readme_with("not fixed", "last"))?;
             }
-            Case::Markers => {
+            Case::Markers | Case::RetryOnNewBase => {
                 if !n.is_multiple_of(2) {
                     assert!(task.prompt.contains("left conflict markers"));
                 }
@@ -410,6 +412,22 @@ fn refused_commit_statuses_are_reported_once_and_do_not_stop_the_update() {
     );
 }
 
+#[test]
+fn conflict_updates_merge_the_fetched_base_instead_of_githubs_old_commit() {
+    with_fake_gh(
+        "conflict_updates_merge_the_fetched_base_instead_of_githubs_old_commit",
+        &[Case::StaleBase],
+    );
+}
+
+#[test]
+fn failed_conflict_updates_retry_only_when_the_fetched_base_moves() {
+    with_fake_gh(
+        "failed_conflict_updates_retry_only_when_the_fetched_base_moves",
+        &[Case::RetryOnNewBase],
+    );
+}
+
 async fn run_case(gh: &Path, case: Case) {
     let temp = tempfile::tempdir().unwrap();
     let origin = temp.path().join("origin");
@@ -632,7 +650,12 @@ async fn run_case(gh: &Path, case: Case) {
         git(&seed, &["push", "-q", "origin", "main:refs/heads/release"]);
     }
     let base = git(&seed, &["rev-parse", "HEAD"]);
-    reply(gh, "OPEN", "CONFLICTING", &base, &signed);
+    let reported_base = if case == Case::StaleBase {
+        &initial
+    } else {
+        &base
+    };
+    reply(gh, "OPEN", "CONFLICTING", reported_base, &signed);
     let should_comment = !matches!(case, Case::Off | Case::Retargeted);
     if should_comment {
         wait_for(case, "the maintenance comment", || commented() > 0).await;
@@ -657,8 +680,18 @@ async fn run_case(gh: &Path, case: Case) {
         "the PR step must keep waiting for a person"
     );
 
+    let should_push = matches!(
+        case,
+        Case::Clean | Case::Resolved | Case::StaleBase | Case::StatusRefused
+    );
     let head = bare_git(&origin, &["rev-parse", BRANCH]);
     let posted = comments(gh);
+    if should_comment {
+        assert!(
+            posted[0].contains(&format!("main at `{base}`")),
+            "{posted:?}"
+        );
+    }
     let statuses = status_calls(gh);
     if case == Case::Off {
         assert!(statuses.is_empty());
@@ -675,7 +708,7 @@ async fn run_case(gh: &Path, case: Case) {
         let description = terminal["description"].as_str().unwrap();
         match case {
             Case::Clean => assert_eq!(description, "Merged main cleanly"),
-            Case::Resolved | Case::StatusRefused => {
+            Case::Resolved | Case::StaleBase | Case::StatusRefused => {
                 assert_eq!(description, format!("Merged main; {CHECK} passed"));
             }
             Case::Retargeted => assert!(description.contains("out of date")),
@@ -685,13 +718,13 @@ async fn run_case(gh: &Path, case: Case) {
                     "{description}"
                 );
                 assert!(description.contains("README.md"), "{description}");
-                if case == Case::Markers {
+                if matches!(case, Case::Markers | Case::RetryOnNewBase) {
                     assert!(description.contains("conflict markers"), "{description}");
                 }
             }
         }
     }
-    if matches!(case, Case::Clean | Case::Resolved | Case::StatusRefused) {
+    if should_push {
         assert_ne!(head, signed, "{posted:?}");
         assert_eq!(git(&clone, &["rev-parse", BRANCH]), head);
         assert_eq!(
@@ -737,8 +770,7 @@ async fn run_case(gh: &Path, case: Case) {
         assert_eq!(git(&clone, &["rev-parse", BRANCH]), signed, "{case:?}");
         if should_comment {
             assert!(
-                posted[0]
-                    .contains("conflicts with main in `README.md`: they need resolving by hand"),
+                posted[0].contains("in `README.md`: they need resolving by hand"),
                 "{posted:?}"
             );
         }
@@ -755,27 +787,34 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(
         resolver.calls.load(Ordering::SeqCst),
         match case {
-            Case::Resolved | Case::StatusRefused | Case::Retargeted => 1,
-            Case::Markers | Case::CheckFailure => 2,
+            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
+            Case::Markers | Case::CheckFailure | Case::RetryOnNewBase => 2,
             _ => 0,
         },
         "{case:?}"
     );
 
-    if case == Case::Markers {
+    let retry_base = if case == Case::RetryOnNewBase {
+        // Only origin changes. GitHub keeps reporting the same base OID and conflict.
         commit(&seed, "unrelated.txt", "new base\n", "Another base commit");
         git(&seed, &["push", "-q", "origin", "main"]);
-        reply(
-            gh,
-            "OPEN",
-            "CONFLICTING",
-            &git(&seed, &["rev-parse", "HEAD"]),
-            &signed,
+        let newer = git(&seed, &["rev-parse", "HEAD"]);
+        wait_for(case, "a comment on the newly fetched base", || {
+            commented() >= 2
+        })
+        .await;
+        assert_eq!(commented(), 2);
+        let posted = comments(gh);
+        assert!(
+            posted[1].contains(&format!("main at `{newer}`")),
+            "{posted:?}"
         );
-        wait_for(case, "a comment on the new base", || commented() == 2).await;
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
         assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
-    }
+        Some(newer)
+    } else {
+        None
+    };
 
     reply(gh, "MERGED", "UNKNOWN", &base, &head);
     let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
@@ -785,6 +824,14 @@ async fn run_case(gh: &Path, case: Case) {
         .filter(|p| p.phase == Phase::PullRequest)
         .map(|p| p.text.as_str())
         .collect();
+    for base in std::iter::once(&base).chain(retry_base.iter()) {
+        let start = format!("merging main at `{base}` into {BRANCH}");
+        assert_eq!(
+            updates.iter().filter(|text| text.contains(&start)).count(),
+            usize::from(case != Case::Off),
+            "{updates:?}"
+        );
+    }
     if case == Case::Off {
         assert!(posted.is_empty());
         assert!(!updates.iter().any(|text| text.contains("merging main")));
@@ -796,7 +843,7 @@ async fn run_case(gh: &Path, case: Case) {
                 .any(|text| text.contains("the reported conflict is out of date")),
             "{updates:?}"
         );
-    } else if matches!(case, Case::Clean | Case::Resolved | Case::StatusRefused) {
+    } else if should_push {
         assert!(
             updates.iter().any(|text| text.contains("and pushed")),
             "{updates:?}"
@@ -829,7 +876,7 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(
         checks,
         match case {
-            Case::Resolved | Case::StatusRefused | Case::Retargeted => 1,
+            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
             Case::CheckFailure => 2,
             _ => 0,
         },
