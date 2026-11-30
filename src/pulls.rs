@@ -1070,6 +1070,16 @@ mod tests {
 
     #[test]
     fn live_check_ci_fix_20261129_2251() {
-        assert_eq!(2 + 2, 4);
+        let mut status = Status {
+            merge_state: Some("UNSTABLE".into()),
+            checks_pending_or_failed: true,
+            ..Default::default()
+        };
+        assert_eq!(status.merge_wait(), Some("GitHub checks to pass"));
+        status.checks_failed = true;
+        assert_eq!(
+            status.merge_wait(),
+            Some("failed GitHub checks to be fixed")
+        );
     }
 }

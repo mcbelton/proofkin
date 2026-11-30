@@ -750,6 +750,7 @@
       "claim": "The opening profile opts in to GitHub Copilot code reviews (off by default) in the GitHub card or with proofkin github copilot-review on|off --profile P. A pull request step asks via GitHub after opening and after its own successful pushes while review rounds remain. HTTP 409 is already requested; 403 and 422 are reported once and stop requests for that PR; 429 and 503 are reported and retried only after the next eligible push. The step waits for a submitted Copilot review of the requested head, including a review with no line comments, and remembers outstanding requests across retries. The progress line names blockers (telling failed GitHub checks from ones still running) and reports ready to merge only at CLEAN with no unresolved qualifying review threads (even with comments=off) and no pending requested Copilot review of that head. Its own Ready to merge comment is posted once per head commit, also across retries. Only a pull request step accepts draft=on; it opens a draft, marks it ready for review once mergeable with no blocking checks or reviews, and waits for CLEAN before calling it ready to merge. The step still never merges the pull request.",
       "tests": [
         "pull_reviews::pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness",
+        "lib::pulls::live_check_ci_fix_20261129_2251",
         "lib::plan::only_pull_request_steps_can_open_a_draft",
         "ui::the_github_card_switch_and_cli_save_the_same_profile_copilot_setting",
         "ui::the_plan_editor_keeps_plans_valid"
