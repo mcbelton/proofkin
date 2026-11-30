@@ -1,12 +1,7 @@
-//! The committed changes an owner can review before answering a plan sign-off.
+//! The committed changes an owner or delegate can review before answering a sign-off.
 
-use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use serde::Serialize;
-use serde_json::json;
 
-use super::{ApiError, AppState};
 use crate::evidence::sha256_hex;
 use crate::github::{FileChange, MAX_DIFF_BYTES};
 use crate::plan::StepState;
@@ -15,39 +10,21 @@ const NOT_SIGNED: &str = "the patch isn't the one its peer signed";
 const TOO_LARGE: &str = "too large to send: see the branch";
 
 #[derive(Serialize)]
-pub(super) struct Changes {
-    steps: Vec<StepChanges>,
+pub(crate) struct Changes {
+    pub(crate) steps: Vec<StepChanges>,
 }
 
 #[derive(Serialize)]
-struct StepChanges {
+pub(crate) struct StepChanges {
     step: String,
     peer: String,
     files: Vec<FileChange>,
     verified: bool,
-    patch: Option<String>,
-    reason: Option<&'static str>,
+    pub(crate) patch: Option<String>,
+    pub(crate) reason: Option<&'static str>,
 }
 
-pub(super) async fn changes(
-    State(s): State<AppState>,
-    Path(id): Path<u64>,
-) -> Result<Json<Changes>, ApiError> {
-    let steps = s.agent.approval_steps(id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("there is no open plan sign-off {id} of your own") })),
-        )
-    })?;
-    Ok(Json(Changes {
-        steps: steps
-            .iter()
-            .filter_map(|(id, state)| step_changes(id, state))
-            .collect(),
-    }))
-}
-
-fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
+pub(crate) fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
     let StepState::Done {
         peer,
         output,
@@ -60,6 +37,7 @@ fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
         return None;
     };
     let git = evidence.git.as_ref()?;
+    git.commit.as_ref()?;
     // A resumed plan reads its results from disk: check the signature as well as the
     // patch's hash. The runner's verification also binds the signer to the assigned peer.
     let hash = git

@@ -7,6 +7,9 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
 const log = path.join(__dirname, "calls.jsonl");
 const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
+const boss = process["env"].GH_TOKEN === "boss-token";
+const threads = boss ? state.bossThreads ?? state.threads : state.threads;
+const pullState = (prior) => prior.some((call) => call.op === "Merged") ? "MERGED" : state.state;
 
 // For push tests this launcher also stands in for git. Refuse the first branch
 // push and pass subsequent pushes (and all other commands) to real git.
@@ -35,6 +38,19 @@ const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fr
 const user = (login) => ({ login, __typename: "User" });
 
 if (args[0] === "pr") {
+  if (args[1] === "merge") {
+    assert.ok(boss, "only the boss can ask GitHub to merge a pull request");
+    const pinned = args.at(-1);
+    assert.deepEqual(args, ["pr", "merge", "7", "--repo", "github.com/acme/app", "--merge", "--match-head-commit", pinned]);
+    assert.equal(pullState(prior), "OPEN");
+    record({ op: "MergeAttempt", variables: { head: pinned } });
+    if (pinned !== head() || state.bossMergeRefusal) {
+      fs.writeSync(2, state.bossMergeRefusal ?? "the head was modified");
+      process.exit(1);
+    }
+    record({ op: "Merged", variables: { head: pinned } });
+    process.exit(0);
+  }
   assert.equal(args[1], "create");
   assert.ok(state.openNew);
   assert.equal(args[args.indexOf("--body-file") + 1], "-");
@@ -94,7 +110,7 @@ if (args[1] !== "graphql") {
 const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));
 const op = query.split(/\s+/)[1].split("(")[0];
 const data = (body) => {
-  record({ op, variables });
+  record({ op: boss ? `Boss${op}` : op, variables });
   console.log(JSON.stringify({ data: body }));
 };
 const page = (nodes, size = 2, after = variables.after) => {
@@ -117,7 +133,7 @@ const comments = (thread) => {
     ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
     : [...thread.comments, ...replies];
 };
-const known = (id) => state.threads.find((thread) => thread.id === id);
+const known = (id) => threads.find((thread) => thread.id === id);
 
 switch (op) {
   case "OpenedFrom":
@@ -137,12 +153,14 @@ switch (op) {
       && !prior.some((c) => c.op === "MarkPullRequestReady");
     const conflict = state.conflict && state.conflict.head === head();
     const rollup = state.checkHead === head() ? state.ciRollup : state.draftChecks;
-    data({ repository: { pullRequest: { id: "PR_7", state: state.state,
+    data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
+      mergedBy: prior.some((call) => call.op === "Merged") ? user("boss") : null,
       mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
       mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : state.mergeStateStatus,
       isDraft, baseRefName: "main", baseRefOid: state.conflict?.base,
       commits: { nodes: [{ commit: { statusCheckRollup: rollup ? { state: rollup } : null } }] },
-      headRefName: state.branch, headRefOid: head(), isCrossRepository: false } } });
+      headRefName: state.branch, headRefOid: (boss && state.bossHead) || head(),
+      isCrossRepository: false } } });
     break;
   }
   case "PullRequestFailedChecks": {
@@ -151,7 +169,7 @@ switch (op) {
     assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
     const current = head();
     const oid = state.checkCommitOverride ?? current;
-    const checks = state.checkHead === current ? state.checks : [];
+    const checks = boss && state.bossChecks ? state.bossChecks : state.checkHead === current ? state.checks : [];
     data({ repository: { pullRequest: { headRefOid: current,
       commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },
     } } });
@@ -174,7 +192,7 @@ switch (op) {
   case "ReviewThreads":
     assert.equal(variables.id, "PR_7");
     assert.ok(query.includes("id isResolved isOutdated path line"));
-    data({ node: { reviewThreads: page(state.threads.map((thread) => ({
+    data({ node: { reviewThreads: page(threads.map((thread) => ({
       ...thread, comments: page(comments(thread), 2, null), isResolved: thread.isResolved
         || prior.some((c) => c.op === "ResolveReviewThread" && c.variables.id === thread.id),
     })), 4) } });

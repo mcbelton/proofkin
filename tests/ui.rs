@@ -2,8 +2,9 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -3105,7 +3106,12 @@ impl Executor for Builder {
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
         if task.prompt.contains("## Changes asked for\n\n") {
             self.0.acquire().await.unwrap().forget();
-            std::fs::write(ctx.workspace.join("changes.txt"), "a changelog line\n")?;
+            let line = task
+                .prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("In changes.txt write: "))
+                .unwrap_or("a changelog line");
+            std::fs::write(ctx.workspace.join("changes.txt"), format!("{line}\n"))?;
             return Ok(Ran::new("changed it", None));
         }
         if task.prompt.ends_with("build it") {
@@ -3177,10 +3183,19 @@ async fn signoff_worker_with(
 }
 
 async fn signoff_page(profile: Profile, worker: Option<&Agent>) -> (ChatPage, ui::UiServer) {
+    signoff_page_with_executor(profile, worker, None).await
+}
+
+async fn signoff_page_with_executor(
+    profile: Profile,
+    worker: Option<&Agent>,
+    executor: Option<Arc<dyn Executor>>,
+) -> (ChatPage, ui::UiServer) {
     let mut config = AgentConfig::new("boss", profile.identity().unwrap());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     config.task_ids = Some(profile.task_ids_path());
+    config.executor = executor.clone();
     if let Some(worker) = worker {
         config.trust.allow(signoff_peer("worker", worker.id()));
     }
@@ -3199,7 +3214,7 @@ async fn signoff_page(profile: Profile, worker: Option<&Agent>) -> (ChatPage, ui
         agent.clone(),
         events,
         info,
-        None,
+        executor,
         "127.0.0.1:0".parse().unwrap(),
     )
     .await
@@ -3253,6 +3268,468 @@ async fn get_signoff_changes(page: &ChatPage, approval: &str) -> Value {
     let changes = page.call("GET", &format!("{approval}/changes"), None).await;
     assert_eq!(changes.status, 200, "{}", changes.body);
     changes.json()
+}
+
+struct SignoffReviewer {
+    replies: Mutex<VecDeque<Result<&'static str, &'static str>>>,
+    prompts: Mutex<Vec<String>>,
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl SignoffReviewer {
+    fn new(replies: impl IntoIterator<Item = Result<&'static str, &'static str>>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+            prompts: Mutex::default(),
+            gate: None,
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for SignoffReviewer {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Codex, Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        assert_eq!(task.provider, Provider::Copilot);
+        assert_eq!(task.model.as_deref(), Some("boss-reviewer"));
+        assert_eq!(ctx.access, Access::ReadOnly);
+        assert!(task.question_only && task.mcp.is_empty() && ctx.mcp.is_empty());
+        assert_eq!(std::fs::read_dir(&ctx.workspace)?.count(), 0);
+        self.prompts.lock().unwrap().push(task.prompt.clone());
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        match self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one model reply")
+        {
+            Ok(reply) => Ok(Ran::new(reply, Some("boss-reviewer-v2".into()))),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    }
+}
+
+fn signoff_profile(home: &std::path::Path) -> Profile {
+    let mut profile = Profile::open_in(home, "boss").unwrap();
+    profile.config.copilot = Some(proofkin::profile::CopilotAuth::Token {
+        host: "github.com".into(),
+    });
+    profile
+        .config
+        .models
+        .entry(Provider::Copilot)
+        .or_default()
+        .default = Some("boss-reviewer".into());
+    profile.save().unwrap();
+    profile
+}
+
+async fn submit_review_plan(page: &ChatPage, text: &str) {
+    let text = format!("track: off\nretro: off\n{text}");
+    let response = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+async fn delegated_handoff(page: &ChatPage, reason: &str) -> String {
+    wait_until(reason, || {
+        page.agent.approvals().iter().any(|a| {
+            a.delegation_error
+                .as_deref()
+                .is_some_and(|text| text.contains(reason))
+        })
+    })
+    .await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    let approval = &state["approvals"][0];
+    assert!(
+        approval["delegation_error"]
+            .as_str()
+            .unwrap()
+            .contains(reason)
+    );
+    format!("/api/approvals/{}", approval["id"])
+}
+
+#[tokio::test]
+async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes() {
+    use proofkin::profile::PlanMerge;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge";
+    assert_eq!(page.call("GET", path, None).await.json()["mode"], "owner");
+    for (mode, expected) in [("auto", PlanMerge::Auto), ("owner", PlanMerge::Owner)] {
+        let response = page.call("PUT", path, Some(json!({ "mode": mode }))).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["mode"], mode);
+        assert_eq!(profile.reload().unwrap().config.plan_merge, expected);
+        assert_eq!(page.call("GET", path, None).await.json()["mode"], mode);
+    }
+    let invalid = page
+        .call("PUT", path, Some(json!({ "mode": "always" })))
+        .await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_merge,
+        PlanMerge::Owner
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[test]
+fn merge_owner_is_the_only_merge_option_and_only_pull_request_steps_take_it() {
+    let parse = |option| {
+        proofkin::plan::Plan::parse(
+            &[
+                "build @worker:app Build it",
+                &format!("ship after build pr @worker:app {option}"),
+            ]
+            .join(&char::from(10).to_string()),
+        )
+    };
+    assert!(!parse("").unwrap().steps[1].merge_owner);
+    assert!(parse("merge=owner").unwrap().steps[1].merge_owner);
+    assert!(parse("merge=auto").is_err());
+    assert!(parse("merge=owner merge=owner").is_err());
+    for step in [
+        "build @worker:app",
+        "review approve @me",
+        "lead team @worker:app",
+        "ask @workiq",
+    ] {
+        let error = proofkin::plan::Plan::parse(&format!("{step} merge=owner Do it")).unwrap_err();
+        assert!(format!("{error:#}").contains("merge= is only for pull request steps"));
+    }
+}
+
+#[tokio::test]
+async fn the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_audit() {
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    let (worker, _) = signoff_worker_with(&profile, repo.path(), Access::Full).await;
+    let model = Arc::new(SignoffReviewer::new([Ok(
+        "APPROVE\nChecked feature.txt and the repo check.",
+    )]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    let path = "/api/plans/delegate";
+    assert_eq!(page.call("GET", path, None).await.json()["enabled"], false);
+    let set = page
+        .call("PUT", path, Some(json!({ "enabled": true })))
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    assert_eq!(set.json()["enabled"], true);
+    assert!(profile.reload().unwrap().config.delegate_signoffs);
+    submit_review_plan(&page, "impl @worker:app verify=repo build it\nok after impl approve @me Review the feature and repository check.").await;
+
+    let runs = runs_listed(page.port, &page.token, 1).await;
+    let run = RunRecord::load(&profile.runs_dir(), runs[0]["id"].as_str().unwrap()).unwrap();
+    let StepState::Done {
+        output,
+        evidence: Some(evidence),
+        verified,
+        ..
+    } = &run.steps[1].state
+    else {
+        panic!("expected a signed approval: {:?}", run.steps[1].state);
+    };
+    let expected = "Approved by boss (delegated): Checked feature.txt and the repo check.";
+    assert_eq!(output, expected);
+    assert!(*verified && evidence.delegated);
+    assert_eq!(evidence.approved, Some(true));
+    assert_eq!(evidence.provider, Some(Provider::Copilot));
+    assert_eq!(evidence.model.as_deref(), Some("boss-reviewer-v2"));
+    evidence.verify(&page.agent.id(), output).unwrap();
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert!(
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["step"] == "ok" && t["output"] == expected)
+    );
+    assert!(state["feed"].as_array().unwrap().iter().any(|item| {
+        item["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(expected) && text.contains("boss-reviewer-v2"))
+    }));
+    let audit = page.call("GET", "/api/audit", None).await.json();
+    assert_eq!(audit["entries"][0]["model"], "boss-reviewer-v2");
+    assert_eq!(
+        audit["entries"][0]["approval_note"],
+        "Checked feature.txt and the repo check."
+    );
+    assert_eq!(audit["entries"][0]["provider"], "copilot");
+    let prompts = model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    for text in [
+        "Rule for external content",
+        "Review the feature and repository check.",
+        "built it",
+        "`repo`: passed",
+        "feature.txt",
+        "+built",
+    ] {
+        assert!(
+            prompts[0].contains(text),
+            "missing {text:?}: {}",
+            prompts[0]
+        );
+    }
+    assert!(prompts[0].contains(r#"<external_content source="step:impl peer:worker patch">"#));
+    let set = page
+        .call("PUT", path, Some(json!({ "enabled": false })))
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    assert_eq!(page.call("GET", path, None).await.json()["enabled"], false);
+    assert!(!profile.reload().unwrap().config.delegate_signoffs);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    redo.add_permits(1);
+    let note = "In changes.txt write: a line from the delegated review.";
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("CHANGES\nIn changes.txt write: a line from the delegated review."),
+        Ok("CHANGES\nThe changelog still needs more detail."),
+    ]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build it\nok after impl approve @me changes=1 Review it",
+    )
+    .await;
+    let approval = delegated_handoff(&page, "no change rounds are left").await;
+    let prompts = model.prompts.lock().unwrap().clone();
+    let added = "+a line from the delegated review.";
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains(note) && prompts[1].contains(added));
+    let shown = get_signoff_changes(&page, &approval).await;
+    assert!(shown["steps"][0]["patch"].as_str().unwrap().contains(added));
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 1, "only the first answer was used: {audit:?}");
+    assert_eq!(audit[0].approval_note.as_deref(), Some(note));
+    assert!(
+        audit[0]
+            .origin
+            .as_deref()
+            .unwrap()
+            .ends_with("asked for changes")
+    );
+    let response = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn restarting_a_pending_sign_off_does_not_restore_spent_change_rounds() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    redo.add_permits(2);
+    let (page, server) = signoff_page(profile.clone(), Some(&worker)).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build it\nok after impl approve @me changes=2 Review it",
+    )
+    .await;
+    let first = open_signoff(&page).await;
+    let response = page
+        .call(
+            "POST",
+            &first,
+            Some(json!({
+                "approved": false, "changes": true, "note": "Add a changelog line."
+            })),
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_ne!(open_signoff(&page).await, first);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    profile.set_delegate_signoffs(true).unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let mut model = SignoffReviewer::new([
+        Ok("CHANGES\nAdd more detail in changes.txt."),
+        Ok("CHANGES\nThere still isn't enough detail."),
+    ]);
+    model.gate = Some(gate.clone());
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(Arc::new(model))).await;
+    gate.add_permits(2);
+    delegated_handoff(&page, "no change rounds are left").await;
+    let entries = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "only one delegated round remained: {entries:?}"
+    );
+    assert_eq!(
+        entries[0].approval_note.as_deref(),
+        Some("Add more detail in changes.txt.")
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn opt_outs_and_microsoft_365_changes_leave_sign_offs_for_the_owner() {
+    use proofkin::profile::{WorkIqAccount, WorkIqChanges, WorkIqConnection};
+
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let mut profile = signoff_profile(home.path());
+    profile.config.delegate_signoffs = true;
+    profile.config.workiq = Some(WorkIqAccount {
+        connection: WorkIqConnection::Cli {
+            account: Some("owner@example.com".into()),
+            program: None,
+        },
+        upn: "owner@example.com".into(),
+        display_name: "Owner".into(),
+        tenant_id: String::new(),
+        added: 0,
+    });
+    profile.config.workiq_changes = Some(WorkIqChanges::default());
+    profile.save().unwrap();
+    let (worker, _) = signoff_worker(&profile, repo.path()).await;
+    let model = Arc::new(SignoffReviewer::new([Ok(
+        "APPROVE\nThe model should not be asked.",
+    )]));
+    let (page, server) =
+        signoff_page_with_executor(profile, Some(&worker), Some(model.clone())).await;
+    for text in [
+        "ok approve @me delegate=off Review this yourself",
+        "delegate: off\nok approve @me Review this yourself",
+        "draft @worker:app build it\nok after draft approve @me Sign off the changes\nsend after ok @workiq apply=draft",
+    ] {
+        submit_review_plan(&page, text).await;
+        let approval = open_signoff(&page).await;
+        // Reject so the proposed Microsoft 365 changes are never applied.
+        let result = page
+            .call(
+                "POST",
+                &approval,
+                Some(json!({ "approved": false, "note": "Owner review" })),
+            )
+            .await;
+        assert_eq!(result.status, 200, "{text}: {}", result.body);
+    }
+    assert!(model.prompts.lock().unwrap().is_empty());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[test]
+fn the_plan_parser_requires_off_and_only_sign_offs_take_delegate_options() {
+    use proofkin::plan::Plan;
+
+    for (text, reason) in [
+        ("delegate: on\nok approve @me Review", "only takes 'off'"),
+        ("ok approve @me delegate=on Review", "only takes 'off'"),
+        ("impl @worker:app delegate=off Build", "only for sign-offs"),
+    ] {
+        assert!(Plan::parse(text).unwrap_err().to_string().contains(reason));
+    }
+}
+
+#[tokio::test]
+async fn the_owners_answer_wins_while_the_delegate_is_reviewing() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let mut model = SignoffReviewer::new([Ok("APPROVE\nModel note")]);
+    model.gate = Some(gate.clone());
+    let model = Arc::new(model);
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    submit_review_plan(&page, "ok approve @me Review it").await;
+    let approval = open_signoff(&page).await;
+    wait_until("the model is reviewing", || {
+        !model.prompts.lock().unwrap().is_empty()
+    })
+    .await;
+    let result = page
+        .call(
+            "POST",
+            &approval,
+            Some(json!({ "approved": true, "note": "Owner note" })),
+        )
+        .await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    gate.add_permits(1);
+    runs_listed(page.port, &page.token, 1).await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert!(
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["output"] == "Approved by boss: Owner note")
+    );
+    assert!(
+        AuditLog::read(&profile.audit_path(), 10)
+            .unwrap()
+            .is_empty()
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("REJECT\nNot allowed."),
+        Err("fake model is offline"),
+    ]));
+    let (page, server) = signoff_page_with_executor(profile.clone(), None, Some(model)).await;
+    for reason in ["didn't answer APPROVE or CHANGES", "fake model is offline"] {
+        submit_review_plan(&page, "ok approve @me Review it").await;
+        let approval = delegated_handoff(&page, reason).await;
+        let result = page
+            .call("POST", &approval, Some(json!({ "approved": true })))
+            .await;
+        assert_eq!(result.status, 200, "{}", result.body);
+    }
+    assert!(
+        AuditLog::read(&profile.audit_path(), 10)
+            .unwrap()
+            .is_empty()
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
 }
 
 #[tokio::test]

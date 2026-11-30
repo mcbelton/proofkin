@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::profile::{DEFAULT_GITHUB_HOST, INHERITED_CREDENTIAL_VARS, validate_name};
+use crate::protocol::ReadyPullRequest;
+use crate::pulls::{ci, reviews};
+use crate::tracker::{Api, GhApi, Reply};
 
 #[derive(Clone)]
 pub struct GithubCredentials {
@@ -187,6 +190,24 @@ pub(crate) fn gh_program() -> PathBuf {
 }
 
 impl GithubCredentials {
+    pub(crate) fn gh_command(&self) -> Command {
+        let mut cmd = Command::new(gh_program());
+        for var in INHERITED_CREDENTIAL_VARS {
+            Command::env_remove(&mut cmd, var);
+        }
+        Command::envs(
+            &mut cmd,
+            [
+                ("GH_TOKEN", self.token.as_str()),
+                ("GH_ENTERPRISE_TOKEN", self.token.as_str()),
+                ("GH_HOST", self.host.as_str()),
+                ("GH_PROMPT_DISABLED", "1"),
+            ],
+        );
+        cmd.stdin(Stdio::null()).kill_on_drop(true);
+        cmd
+    }
+
     /// git configuration (through the environment) that authenticates to the host.
     pub(crate) fn git_env(&self) -> Vec<(String, String)> {
         let basic =
@@ -581,25 +602,17 @@ impl GithubCredentials {
         branch_proof(&repo.path, branch, profile, pushed).await
     }
 
-    pub(crate) async fn collaborator_can_write(&self, repo: &Repo, login: &str) -> Result<bool> {
+    pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
         if !login_ok(login) {
             return Ok(false);
         }
-        let mut cmd = Command::new(gh_program());
+        let mut cmd = self.gh_command();
         cmd.args([
             "api",
             "--hostname",
             &self.host,
-            &format!("repos/{}/collaborators/{login}/permission", repo.slug),
-        ])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-        for var in INHERITED_CREDENTIAL_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env("GH_TOKEN", &self.token)
-            .env("GH_HOST", &self.host)
-            .env("GH_PROMPT_DISABLED", "1");
+            &format!("repos/{slug}/collaborators/{login}/permission"),
+        ]);
         let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
             .context("GitHub didn't answer the collaborator permission request")?
@@ -673,6 +686,130 @@ impl GithubCredentials {
             .and_then(|v| v["message"].as_str().map(str::to_owned))
             .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
         bail!("{}", reviewer_refusal(&said, &repo.slug))
+    }
+
+    pub(crate) async fn pull_request_state(&self, slug: &str, number: u64) -> Result<Reply> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        GhApi::new(self.clone())
+            .graphql(
+                "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                        id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        mergedBy { login }
+                        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+                    } }
+                }",
+                serde_json::json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await
+    }
+
+    pub(crate) async fn comment_on_pull_request(&self, id: &str, body: &str) -> Result<()> {
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "mutation PullRequestUpdateComment($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }",
+                serde_json::json!({ "id": id, "body": body }),
+            )
+            .await?;
+        let data = reviews::confirmed(reply)?;
+        if !data["addComment"].is_object() {
+            bail!("GitHub didn't confirm that it added the comment");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_plan_merge(
+        &self,
+        host: &str,
+        slug: &str,
+        branch: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<String> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        // Never use a peer's URL as a command target: check it against the step's folder.
+        let url = format!("https://{host}/{slug}/pull/{}", ready.number);
+        if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
+            bail!("the ready pull request isn't in the folder's linked repository");
+        }
+        if !matches!(ready.head.len(), 40 | 64)
+            || !ready.head.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            bail!("the folder's agent didn't report a full head commit ID");
+        }
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("OPEN") {
+            bail!("GitHub didn't report the pull request as open");
+        }
+        if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
+            bail!("the pull request's head changed on GitHub");
+        }
+        if pr["headRefName"].as_str() != Some(branch)
+            || pr["isCrossRepository"].as_bool() != Some(false)
+        {
+            bail!("the pull request isn't for this step's branch");
+        }
+        if pr["mergeable"].as_str() != Some("MERGEABLE")
+            || pr["mergeStateStatus"].as_str() != Some("CLEAN")
+            || pr["isDraft"].as_bool() != Some(false)
+        {
+            bail!("GitHub didn't report the pull request as clean and mergeable");
+        }
+        let id = pr["id"]
+            .as_str()
+            .context("GitHub didn't identify the pull request")?;
+        if reviews::has_open_writer_thread(self, slug, id).await? {
+            bail!("a review thread from someone with write access is unresolved");
+        }
+        ci::require_passed_checks(&GhApi::new(self.clone()), slug, ready.number, &ready.head)
+            .await?;
+        Ok(id.to_owned())
+    }
+
+    pub(crate) async fn merge_plan_pull(
+        &self,
+        slug: &str,
+        id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<()> {
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "pr",
+            "merge",
+            &ready.number.to_string(),
+            "--repo",
+            &format!("{}/{slug}", self.host),
+            "--merge",
+            "--match-head-commit",
+            &ready.head,
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the merge request")?
+            .context("running the GitHub CLI (gh) to merge the pull request")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub refused to merge the pull request: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        // A successful CLI exit can also mean the PR was already merged or was queued.
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)
+            .context("GitHub didn't confirm the merge")?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["id"].as_str() != Some(id)
+            || pr["state"].as_str() != Some("MERGED")
+            || !pr["mergedBy"]["login"]
+                .as_str()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&self.user))
+        {
+            bail!("GitHub didn't confirm that the boss merged the pull request");
+        }
+        Ok(())
     }
 
     /// Opens a pull request from `head` into the repository's branch; returns its URL.
@@ -2017,6 +2154,7 @@ mod tests {
                 attempts: None,
                 checks: None,
                 refused_by: None,
+                approval_note: None,
             };
         let entries = [
             entry("a", 7, 1_000_000, "step old of run r0"),

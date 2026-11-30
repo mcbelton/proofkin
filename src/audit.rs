@@ -76,6 +76,9 @@ pub struct AuditEntry {
     /// or `release` (its release can't run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_by: Option<String>,
+    /// What the boss's model said when it answered a delegated plan sign-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_note: Option<String>,
 }
 
 /// How many of a task's checks passed.
@@ -221,6 +224,7 @@ impl AuditEntry {
             attempts: None,
             checks: None,
             refused_by: None,
+            approval_note: None,
         }
     }
 }

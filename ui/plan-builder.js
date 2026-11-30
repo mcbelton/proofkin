@@ -461,6 +461,7 @@ const planBuilder = (() => {
       for (const [option, value, label, hint] of [
         ["draft", "on", "Open as a draft", "The step marks it ready for review once it can."],
         ["ci", "off", "Leave failing checks to a person", "The step keeps waiting but does not try to fix failing checks."],
+        ["merge", "owner", "Leave merging to the owner", "The boss will not merge this pull request, even with automatic merges on."],
       ]) {
         const checked = planText.valuesOf(s, option)[0] === value;
         const hintId = `${k}-${option}-hint`;

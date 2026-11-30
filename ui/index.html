@@ -393,6 +393,12 @@
         </div>
         <p class="muted small" id="plan-auto-resume-hint">Automatically resume runs that stopped because a machine or service failed, not because of problems in the work.</p>
         <p class="form-error" id="plan-auto-resume-error" role="alert"></p>
+        <button type="button" class="btn small" id="plan-delegate" aria-describedby="plan-delegate-hint" disabled>Loading...</button>
+        <p class="muted small" id="plan-delegate-hint">Let the boss's model review and answer your plan sign-offs. You can still answer first. Microsoft 365 changes always need you.</p>
+        <p class="form-error" id="plan-delegate-error" role="alert"></p>
+        <button type="button" class="btn small" id="plan-merge" aria-describedby="plan-merge-hint" disabled>Loading...</button>
+        <p class="muted small" id="plan-merge-hint">Let the boss merge ready pull requests from your plans with your GitHub account, after all sign-offs are approved.</p>
+        <p class="form-error" id="plan-merge-error" role="alert"></p>
       </section>
       <section class="runs-panel" aria-labelledby="schedules-h">
         <div class="card-head panel-head">
@@ -412,10 +418,10 @@
       </section>
       <section id="audit-panel" class="audit-panel" aria-labelledby="audit-h" hidden>
         <div class="card-head panel-head">
-          <h2 id="audit-h">Peer task log</h2>
+          <h2 id="audit-h">Audit log</h2>
           <span class="count" id="audit-count"></span>
         </div>
-        <p class="muted small">Every task peers asked this agent to run. Prompts are not stored, only their fingerprint.</p>
+        <p class="muted small">Peer tasks, delegated sign-offs and automatic merges. The log keeps prompt fingerprints, not prompts.</p>
         <ol class="task-list" id="audit-list"></ol>
       </section>
     </section>

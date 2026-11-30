@@ -1,19 +1,22 @@
 //! PR review maintenance against fake gh and a real local git remote.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use proofkin::audit::AuditLog;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
-use proofkin::profile::GithubAuth;
+use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
+use proofkin::profile::{GithubAuth, PlanMerge};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
 use proofkin::pulls::{
     Asked, CommitStatus, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk,
@@ -21,11 +24,11 @@ use proofkin::pulls::{
 };
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
-    Access, Agent, AgentConfig, Delivered, Executor, LlmTask, Network, Profile, Provider, Ran,
-    SecretKey, TaskContext, TrustedPeer,
+    Access, Agent, AgentConfig, Delivered, Event, Executor, LlmTask, Network, Profile, Provider,
+    Ran, SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -419,10 +422,12 @@ struct Fixture {
     draft: bool,
     ci_off: bool,
     boss: Agent,
+    boss_events: mpsc::UnboundedReceiver<Event>,
     worker: Agent,
     reviewer: Arc<Reviewer>,
     clone: PathBuf,
     signed: String,
+    signed_work: Evidence,
     mode: Mode,
     state: Value,
 }
@@ -536,6 +541,7 @@ impl Fixture {
         worker.network = Network::Local;
         worker.worktrees_dir = root.join("maintenance");
         worker.pulls = Some(Arc::new(FastPulls(ProfilePulls::new(profile.clone()))));
+        worker.repos_path = Some(profile.repos_path());
         if mode != Mode::NoModel {
             worker.executor = Some(reviewer.clone());
         }
@@ -577,7 +583,7 @@ impl Fixture {
             agents: Vec::new(),
         });
         let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
-        let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+        let (boss, boss_events) = Agent::bind(boss).await.unwrap();
         boss.connect(worker.addr()).await.unwrap();
         wait_for("peer handshake", || {
             !boss.peers().is_empty() && !worker.peers().is_empty()
@@ -594,10 +600,12 @@ impl Fixture {
             draft: false,
             ci_off: false,
             boss,
+            boss_events,
             worker,
             reviewer,
             clone,
             signed,
+            signed_work: evidence,
             mode,
             state,
         };
@@ -798,7 +806,11 @@ fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
         format!(
             r#"@echo off
 if "%~1"=="auth" (
-  echo fake-token
+  if "%~4"=="boss" (
+    echo boss-token
+  ) else (
+    echo fake-token
+  )
   exit /b 0
 )
 node "{}" %*
@@ -809,9 +821,10 @@ node "{}" %*
     } else {
         format!(
             r#"#!/bin/sh
-case "$1" in
-  auth) echo fake-token; exit 0 ;;
-esac
+if [ "$1" = auth ]; then
+  if [ "$4" = boss ]; then echo boss-token; else echo fake-token; fi
+  exit 0
+fi
 exec node '{}' "$@"
 "#,
             script.display()
@@ -836,6 +849,316 @@ exec node '{}' "$@"
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+struct MergePlan {
+    task: JoinHandle<BTreeMap<String, StepState>>,
+    updates: Arc<Mutex<Vec<Progress>>>,
+}
+
+impl MergePlan {
+    async fn says(&self, text: &str) {
+        let said = || {
+            self.updates
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.text.contains(text))
+        };
+        wait_for(text, || said() || self.task.is_finished()).await;
+        assert!(said(), "the PR step ended without saying {text}");
+    }
+
+    async fn finish(self) -> StepState {
+        timeout(TEST_WAIT, self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .remove("ship")
+            .unwrap()
+    }
+}
+
+impl Fixture {
+    fn merge_plan(
+        &mut self,
+        mode: PlanMerge,
+        signed_in: bool,
+        option: &str,
+        signoff: bool,
+    ) -> (Profile, MergePlan) {
+        let mut profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
+        if signed_in {
+            profile.config.github = Some(GithubAuth::Gh {
+                user: "boss".into(),
+                host: "github.com".into(),
+            });
+        }
+        profile.config.plan_merge = mode;
+        profile.save().unwrap();
+        self.state["mergeStateStatus"] = json!("CLEAN");
+        self.save();
+        let ship =
+            format!("ship after impl pr @worker:app update=off comments=off ci=off {option}");
+        let mut lines = vec!["track: off", "impl @worker:app Signed work", &ship];
+        if signoff {
+            lines.push("ok after impl approve @me Sign off on the work");
+        }
+        let plan = Plan::parse(&lines.join(&char::from(10).to_string())).unwrap();
+        let mut ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            ..RunContext::default()
+        };
+        ctx.resume.finished.insert(
+            "impl".into(),
+            StepState::Done {
+                peer: "worker".into(),
+                output: "Signed work".into(),
+                evidence: Some(self.signed_work.clone()),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            },
+        );
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let (report, agent) = (updates.clone(), self.boss.clone());
+        let task = tokio::spawn(async move {
+            run_plan_with(
+                &agent,
+                &SquadStore::default(),
+                &plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            progress: Some(progress),
+                            peer: _,
+                        } = state
+                    {
+                        eprintln!("{}", progress.text);
+                        report.lock().unwrap().push(progress.clone());
+                    }
+                },
+            )
+            .await
+        });
+        (profile, MergePlan { task, updates })
+    }
+
+    async fn waits_for_owner(&mut self, run: MergePlan, reason: &str) {
+        run.says(reason).await;
+        self.wait_polls(2).await;
+        assert!(self.calls("MergeAttempt").is_empty());
+        assert!(!run.task.is_finished());
+        self.state["state"] = json!("MERGED"); // The owner handles it on GitHub.
+        self.save();
+        assert!(matches!(run.finish().await, StepState::Done { .. }));
+    }
+}
+
+#[test]
+fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head() {
+    with_fake_gh(
+        "the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossThreads"] = json!([thread("other", "triager", "User")]);
+            f.state["bossChecks"] = json!([
+                {"context": "optional-one", "state": "FAILURE", "isRequired": false},
+                {"context": "optional-two", "state": "PENDING", "isRequired": false},
+                {"name": "required", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true},
+            ]);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", true);
+            run.says("ready to merge; waiting for a person").await;
+            let ready = run
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|p| p.ready_pull_request.clone())
+                .unwrap();
+            assert_eq!(ready.number, 7);
+            assert!(ready.url.ends_with("/acme/app/pull/7"));
+            assert_eq!(ready.head, f.signed);
+            wait_for("the independent sign-off", || {
+                !f.boss.approvals().is_empty()
+            })
+            .await;
+            f.wait_polls(2).await;
+            assert!(
+                f.calls("BossPullRequestState").is_empty(),
+                "the boss must wait for every sign-off"
+            );
+            let approval = f.boss.approvals()[0].id;
+            f.boss
+                .answer_approval(approval, true, "Checked it")
+                .await
+                .unwrap();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("BossPullRequestFailedChecks").len(), 2);
+            let comments = f.calls("BossPullRequestUpdateComment");
+            assert_eq!(comments.len(), 1);
+            assert!(
+                comments[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("merged this pull request for its owner")
+            );
+            let audits = AuditLog::read(&profile.audit_path(), 10).unwrap();
+            assert_eq!(audits.len(), 1);
+            let text = audits[0].origin.as_deref().unwrap();
+            assert!(
+                text.contains("automatically merged")
+                    && text.contains(&ready.url)
+                    && text.contains(&ready.head)
+            );
+            assert!(
+                text.contains("step ship of run boss-merge-test")
+                    && text.contains("GitHub account boss")
+            );
+            assert!(std::iter::from_fn(|| f.boss_events.try_recv().ok()).any(
+                |event| matches!(event, Event::AutomaticMerge { text: notice } if notice == text)
+            ));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn the_boss_leaves_a_pull_request_with_an_open_writer_thread_to_the_owner() {
+    with_fake_gh(
+        "the_boss_leaves_a_pull_request_with_an_open_writer_thread_to_the_owner",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossThreads"] = json!([thread("not-resolved", "writer", "User")]);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            f.waits_for_owner(run, "the boss left the merge to you: a review thread")
+                .await;
+            assert!(!f.calls("BossReviewThreads").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn the_boss_leaves_a_pull_request_with_a_failed_check_to_the_owner_even_without_required_checks() {
+    with_fake_gh(
+        "the_boss_leaves_a_pull_request_with_a_failed_check_to_the_owner_even_without_required_checks",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = json!([{"name": "format", "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": false}]);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            f.waits_for_owner(
+                run,
+                "the boss left the merge to you: not all GitHub checks passed",
+            )
+            .await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn the_boss_does_not_merge_when_github_reports_a_different_head() {
+    with_fake_gh(
+        "the_boss_does_not_merge_when_github_reports_a_different_head",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossHead"] = json!(f.reviewer.initial);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            f.waits_for_owner(
+                run,
+                "the boss left the merge to you: the pull request's head changed",
+            )
+            .await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn merge_owner_and_default_owner_mode_do_not_ask_github_to_merge() {
+    with_fake_gh(
+        "merge_owner_and_default_owner_mode_do_not_ask_github_to_merge",
+        async |gh| {
+            for (mode, option) in [(PlanMerge::Owner, ""), (PlanMerge::Auto, "merge=owner")] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let (_, run) = f.merge_plan(mode, true, option, false);
+                f.waits_for_owner(run, "ready to merge; waiting for a person")
+                    .await;
+                assert!(f.calls("BossPullRequestState").is_empty());
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn automatic_merges_without_a_boss_github_account_explain_why_the_owner_must_merge() {
+    with_fake_gh(
+        "automatic_merges_without_a_boss_github_account_explain_why_the_owner_must_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let (_, run) = f.merge_plan(PlanMerge::Auto, false, "", false);
+            f.waits_for_owner(
+                run,
+                "the boss left the merge to you: profile 'boss' is not signed in to GitHub",
+            )
+            .await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge() {
+    with_fake_gh(
+        "a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossMergeRefusal"] = json!("write access required");
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            run.says("GitHub refused to merge the pull request: write access required")
+                .await;
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.save();
+            run.says("waiting for GitHub's required reviews or checks")
+                .await;
+            f.state["bossMergeRefusal"] = Value::Null;
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for(
+                "the same head reported ready again with the reason left on its card",
+                || {
+                    run.updates
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|p| p.text.contains("write access required"))
+                        .count()
+                        >= 2
+                },
+            )
+            .await;
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.state["headOverride"] = json!(f.reviewer.initial);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(
+                f.calls("MergeAttempt"),
+                [
+                    json!({"head": f.signed}),
+                    json!({"head": f.reviewer.initial})
+                ]
+            );
+            f.shutdown().await;
+        },
     );
 }
 
