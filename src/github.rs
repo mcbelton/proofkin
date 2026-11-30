@@ -471,8 +471,8 @@ impl GithubCredentials {
             .await
     }
 
-    /// Fetches the actual base of a pull request (which may have been retargeted).
-    pub(crate) async fn fetch_pr_base(&self, repo: &Repo, branch: &str) -> Result<String> {
+    /// Fetches the actual tip of a pull request's base or head branch.
+    pub(crate) async fn fetch_pr_branch(&self, repo: &Repo, branch: &str) -> Result<String> {
         let source = format!("refs/heads/{branch}");
         let target = format!("refs/remotes/origin/{branch}");
         let dir = Some(repo.path.as_path());
@@ -1133,6 +1133,37 @@ async fn local_git(dir: &Path, args: &[&str]) -> Result<(bool, String)> {
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     ))
+}
+
+/// The author of a fetched pull request head that still contains the signed work.
+pub(crate) async fn pull_head_author(
+    dir: &Path,
+    signed: &str,
+    head: &str,
+) -> Result<Option<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", signed, head])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running git merge-base")?;
+    match out.status.code() {
+        Some(0) => {
+            let (ok, author) = local_git(dir, &["show", "-s", "--format=%an", head, "--"]).await?;
+            if !ok {
+                bail!("git couldn't read the head commit's author");
+            }
+            Ok(Some(author.trim().to_owned()))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git couldn't check the pull request's ancestry: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 /// The files a pull request from `head` onto `base` would change: path, lines added
