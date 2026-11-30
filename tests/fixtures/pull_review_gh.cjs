@@ -32,6 +32,23 @@ if (args[0] === "run") {
   process.exit(0);
 }
 assert.equal(args[0], "api");
+const statusEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/statuses/"));
+if (statusEndpoint) {
+  const commit = statusEndpoint.split("/").at(-1);
+  assert.match(commit, /^[0-9a-f]{40}$/);
+  assert.equal(args[args.indexOf("--method") + 1], "POST");
+  assert.equal(args[args.indexOf("--input") + 1], "-");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  const body = JSON.parse(fs.readFileSync(0, "utf8"));
+  assert.ok(["pending", "success", "failure"].includes(body.state));
+  assert.equal(body.context, "proofkin");
+  assert.ok(Array.from(body.description).length <= 140);
+  if (body.state !== "failure") assert.equal(commit, head());
+  record({ op: "CommitStatus", variables: { commit, ...body } });
+  console.log(JSON.stringify(body));
+  process.exit(0);
+}
 if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   assert.ok(prior.some((call) => call.op === "OpenPullRequest"));
   assert.equal(args[args.indexOf("--method") + 1], "POST");

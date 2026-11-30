@@ -83,6 +83,12 @@ pub(super) async fn failed_check(
         let page = Page::<Value>::deserialize(&rollup["contexts"])
             .context("reading the pull request's check results")?;
         for check in page.nodes {
+            if check["context"]
+                .as_str()
+                .is_some_and(|context| context.eq_ignore_ascii_case(super::STATUS_CONTEXT))
+            {
+                continue; // Proofkin's maintenance status isn't a CI failure to fix.
+            }
             let required = check["isRequired"].as_bool() == Some(true);
             any_required |= required;
             if any_required && !required {

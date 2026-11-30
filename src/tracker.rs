@@ -548,21 +548,42 @@ fn retry_pause(query: &str, error: &str, attempt: u32) -> Option<Duration> {
 }
 
 impl GhApi {
+    /// Posts a REST mutation with the same account as GraphQL and without retrying it.
+    pub(crate) async fn post(&self, endpoint: &str, body: Value) -> Result<()> {
+        let body = serde_json::to_vec(&body)?;
+        let out = self
+            .call_with_body(&["--method", "POST", endpoint], &body)
+            .await?;
+        if !out.status.success() {
+            bail!(
+                "the GitHub CLI failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
     async fn call(&self, query: &str, variables: &Value) -> Result<Reply> {
         let body = serde_json::to_vec(&json!({ "query": query, "variables": variables }))?;
+        let out = self.call_with_body(&["graphql"], &body).await?;
+        let reply: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+            anyhow!(
+                "the GitHub CLI failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        })?;
+        Ok(Reply::from_value(reply))
+    }
+
+    async fn call_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
         let mut cmd = Command::new(crate::github::gh_program());
-        cmd.args([
-            "api",
-            "graphql",
-            "--hostname",
-            &self.creds.host,
-            "--input",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        cmd.arg("api")
+            .args(args)
+            .args(["--hostname", &self.creds.host, "--input", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         for var in INHERITED_CREDENTIAL_VARS {
             cmd.env_remove(var);
         }
@@ -572,21 +593,14 @@ impl GhApi {
         let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
-                .write_all(&body)
+                .write_all(body)
                 .await
                 .context("sending the request to the GitHub CLI")?;
         }
-        let out = tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
+        tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
             .await
             .map_err(|_| anyhow!("GitHub didn't answer within {}s", CALL_TIMEOUT.as_secs()))?
-            .context("running the GitHub CLI (gh)")?;
-        let reply: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-            anyhow!(
-                "the GitHub CLI failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-        })?;
-        Ok(Reply::from_value(reply))
+            .context("running the GitHub CLI (gh)")
     }
 }
 
