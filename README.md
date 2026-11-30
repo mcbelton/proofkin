@@ -522,6 +522,11 @@ its handshake is waited for first, up to 10 seconds). A plan checked or started 
 (`/plan`, the web UI, MCP, A2A or a team step) waits for a peer that is reconnecting, up to
 the same 10 seconds, instead of finding it not connected.
 
+Connected peers show the Proofkin version they announce in the web UI's **Peers** list
+and in `/peers`. An earlier release is marked **older than this boss**. To update it,
+run `proofkin --upgrade` on the peer, then restart its agent. Peers that don't report
+an installed version show none and are treated as up to date for routing.
+
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
 sleep doesn't use up a peer's grace. If the peer stays away, the tasks you gave it fail
@@ -707,7 +712,7 @@ In terminal 2, once `+ worker` appears:
 | `/approve <n> [note]`, `/reject <n> <why>`, `/changes <n> <what>` | Answer approval request `n` (signed with your key); `/changes` asks for changes, where the request offers it |
 | `/tasks` | List your running tasks with their numbers |
 | `/cancel <n>` | Cancel your running task `n`; the peer stops the model run and frees the slot |
-| `/peers` | List connected peers and the providers they serve |
+| `/peers` | List connected peers, their Proofkin versions and providers |
 | `/ticket` | Print this agent's ticket (endpoint id + current addresses) |
 | `/help`, `/quit` | Help, exit |
 
@@ -1472,6 +1477,15 @@ ship after ok pr @alice:shop
   check refuses steps that work in the folder on separate branches: open a pull request
   for each, or make one apply the other's work. A title after the folder names the pull
   request; without one it takes the title of the step that started the work.
+- A squad can open it with `ship after work pr #devs:shop`. The boss routes a squad
+  step making the branch to a member that can also open the pull request, so the
+  same peer holds and signs the branch. CI fixes (including when GitHub requires
+  no checks), conflict updates and review fixes need Proofkin v0.35.0. For a squad,
+  the boss skips members that report an older version and lack any enabled feature,
+  explaining why in the plan check and on the step's card. The plan check refuses the
+  step if no member can both make the branch and maintain its pull request. If the
+  step names an old peer instead, the boss sends it anyway and warns there, for example:
+  **belton-devbox runs v0.34.0: its pull request step won't fix CI (v0.35.0 does)**.
 - The folder's agent first checks that the branch is work it did for you, as it was done:
   the branch's head is the commit the step's signed record names, and the commit's record
   (its git note) is its own, signed for you. It then pushes the branch and opens the pull

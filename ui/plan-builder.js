@@ -54,10 +54,15 @@ const planBuilder = (() => {
   /// Who can open a pull request step's pull request: a peer's folder that takes them (a
   /// linked repository whose owner allows it), where you have edit access.
   function openers() {
-    const folders = state.peers.flatMap((p) => (p.shares ?? [])
-      .filter((f) => f.pull_requests && ["workspace-write", "full"].includes(f.access))
+    const shares = (p) => (p.shares ?? []).filter((f) => f.pull_requests && ["workspace-write", "full"].includes(f.access));
+    const folders = state.peers.flatMap((p) => shares(p)
       .map((f) => [`@${p.name}:${f.name}`, `${p.name}, from ${f.name}`]));
-    return { Folders: folders };
+    const squads = (state.squads ?? []).flatMap((q) => {
+      const members = state.peers.filter((p) => q.members.some((m) => m.name === p.name));
+      const names = new Set(members.flatMap((p) => shares(p).map((f) => f.name)));
+      return [...names].map((name) => [`#${q.name}:${name}`, `#${q.name}, from ${name}`]);
+    });
+    return { Folders: folders, Squads: squads };
   }
 
   /// Who can sign off: you, or a teammate on the allowlist.

@@ -868,6 +868,7 @@ mod tests {
         .unwrap();
         let alice = PeerInfo {
             name: "alice".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![ShareInfo {

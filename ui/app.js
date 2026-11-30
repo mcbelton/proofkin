@@ -475,6 +475,10 @@ function renderPeers() {
       avatar(p.name, true),
       el("div", { class: "who" },
         el("span", { class: "name", text: p.name }),
+        p.version ? el("span", { class: "role" },
+          `Proofkin v${p.version}`, p.older_than_boss ? " · older than this boss" : null) : null,
+        p.older_than_boss ? el("span", { class: "role" },
+          "Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent.") : null,
         p.owner || p.role || p.agent
           ? el("span", { class: "role", text: [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null, p.role].filter(Boolean).join(" · ") })
           : null,

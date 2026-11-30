@@ -298,9 +298,9 @@ pub struct Step {
     /// [`crate::models::EFFORTS`]). None: the peer's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// A pull request step (`pr @peer:folder [title]`): the folder's agent opens the pull
-    /// request from the branch of the work before it there, and follows it until it is
-    /// merged (see [`crate::pulls`]).
+    /// A pull request step (`pr @peer:folder` or `pr #squad:folder`): the agent that
+    /// committed the branch opens its pull request and follows it until it is merged.
+    /// See [`crate::pulls`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pr: bool,
     /// Who a pull request step asks to review (`reviewers=me,carol,octocat`): `me` is this
@@ -1034,10 +1034,14 @@ impl Plan {
                     step.id
                 );
             }
-            let here: Vec<&Step> = sources
-                .into_iter()
-                .filter(|s| s.target == step.target)
-                .collect();
+            let here = if matches!(step.target, Target::Squad(_)) {
+                sources
+            } else {
+                sources
+                    .into_iter()
+                    .filter(|s| s.target == step.target)
+                    .collect()
+            };
             let ends = chain_ends(self, &here);
             if ends.len() > 1 {
                 bail!(
@@ -1555,8 +1559,9 @@ read-only `@workiq` steps revised. A sign-off has no folder, `verify=`, `apply=`
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [title]`: opens a pull request \
 with the work of the steps before it in that folder, by the peer that holds its clone (the \
-folder must take pull request steps). `reviewers=` (or `reviewer=`; at most 10, or `none`): \
-who is asked to review it (default: those who signed off before it). `comments=off` leaves \
+folder must take pull request steps). With `pr #squad:folder`, the member that commits the \
+branch opens it. `reviewers=` (or `reviewer=`; at most 10, or `none`): who is asked to \
+review it (default: those who signed off before it). `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
@@ -1895,7 +1900,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     "update" | "comments" | "ci" => {
                         if !pr {
                             bail!(
-                                "{key}= is for pull request steps (name after steps pr @peer:folder)"
+                                "{key}= is for pull request steps (name after steps pr @peer:folder or #squad:folder)"
                             );
                         }
                         if value != "off" {
@@ -1912,7 +1917,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     "draft" => {
                         if !pr {
                             bail!(
-                                "draft= is for pull request steps (name after steps pr @peer:folder)"
+                                "draft= is for pull request steps (name after steps pr @peer:folder or #squad:folder)"
                             );
                         }
                         if value != "on" {
@@ -1984,15 +1989,17 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                 "pull request step '{id}' opens a pull request with the work before it: it can't have {what}"
             );
         }
-        if !matches!(&target, Target::Peer(name) if name != "me") || share.is_none() {
-            bail!(
-                "pull request step '{id}' needs @peer:folder: the agent that holds the folder's clone, and the folder"
-            );
+        let valid_target = matches!(&target, Target::Peer(name) if name != "me")
+            || matches!(&target, Target::Squad(_));
+        if !valid_target || share.is_none() {
+            bail!("pull request step '{id}' needs @peer:folder or #squad:folder");
         }
     }
     if let Some(list) = &mut reviewers {
         if !pr {
-            bail!("reviewers= is for pull request steps (name after steps pr @peer:folder)");
+            bail!(
+                "reviewers= is for pull request steps (name after steps pr @peer:folder or #squad:folder)"
+            );
         }
         check_reviewers(list)?;
     }
@@ -2483,11 +2490,63 @@ pub fn pull_request_refusal(peer: &PeerInfo, folder: &str) -> Option<String> {
     }
 }
 
+// Conflict updates, review fixes and CI fixes without required checks shipped in v0.35.0
+// (#427, #465, #467 and #475).
+fn pull_request_version_warning(step: &Step, peer: &PeerInfo) -> Option<String> {
+    let version = peer.version.as_deref().filter(|_| step.pr)?;
+    let mut missing = [
+        (!step.ci_off, "fix CI", "0.35.0"),
+        (!step.update_off, "update for merge conflicts", "0.35.0"),
+        (!step.comments_off, "fix review comments", "0.35.0"),
+    ]
+    .into_iter()
+    .filter(|(on, _, since)| *on && peer.older_than(since))
+    .map(|(_, action, since)| format!("won't {action} (v{since} does)"));
+    let first = missing.next()?;
+    let mut warning = format!(
+        "{} runs v{version}: its pull request step {first}",
+        peer.name
+    );
+    for action in missing {
+        warning.push_str("; ");
+        warning.push_str(&action);
+    }
+    Some(warning)
+}
+
+fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Option<String> {
+    if !step.pr {
+        return None;
+    }
+    let warnings: Vec<_> = peers
+        .iter()
+        .filter_map(|peer| pull_request_version_warning(step, peer))
+        .collect();
+    if warnings.is_empty() {
+        None
+    } else if matches!(step.target, Target::Squad(_)) {
+        Some(format!(
+            "skipping older squad members: {}",
+            warnings.join("; ")
+        ))
+    } else {
+        Some(warnings.join("; "))
+    }
+}
+
 /// Why `peer` can't run `step`, if it can't: provider, folder, checks, access.
 fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
     use crate::llm::Access;
     if step.pr {
-        return pull_request_refusal(peer, step.share.as_deref().unwrap_or_default());
+        return pull_request_refusal(peer, step.share.as_deref().unwrap_or_default()).or_else(
+            || {
+                if matches!(step.target, Target::Squad(_)) {
+                    pull_request_version_warning(step, peer)
+                } else {
+                    None
+                }
+            },
+        );
     }
     if step.team.is_some() {
         let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
@@ -2592,6 +2651,7 @@ pub(crate) fn work_repo<'a>(
     peers: &'a [PeerInfo],
     squads: &SquadStore,
 ) -> Option<(&'a str, &'a str)> {
+    let routes = PullRequestRoutes::new(plan, squads);
     let mut repo: Option<(&str, &str)> = None;
     for step in &plan.steps {
         let Some(folder) = step.share.as_deref() else {
@@ -2606,7 +2666,7 @@ pub(crate) fn work_repo<'a>(
                 .online(name, peers)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|p| unable(step, p).is_none())
+                .filter(|p| unable(step, p).is_none() && routes.refusal(step, p, None).is_none())
                 .collect(),
             Target::Workiq => continue,
         };
@@ -2682,6 +2742,7 @@ pub fn preflight(
     recipients: &Recipients,
 ) -> Vec<Problem> {
     let marked = plan.marked(kb);
+    let routes = PullRequestRoutes::new(&marked, squads);
     // What the steps with `workiq=` bring: the labels a granted peer's grant allows are
     // known now; what an own worker's results hold is known only when the step runs.
     let workiq_steps: HashSet<String> = plan
@@ -2947,7 +3008,7 @@ pub fn preflight(
         }
         let (mut able, mut reasons) = (Vec::new(), Vec::new());
         for &peer in &candidates {
-            match unable(step, peer) {
+            match unable(step, peer).or_else(|| routes.refusal(step, peer, None)) {
                 Some(why) => reasons.push(why),
                 None => able.push(peer),
             }
@@ -2965,6 +3026,8 @@ pub fn preflight(
                 _ => reasons,
             };
             report(Some(step), true, message);
+        } else if let Some(note) = pull_request_routing_note(step, &candidates) {
+            report(Some(step), false, note);
         }
         if let Some(why) = checks_own_work(plan, step, &able, peers, squads, skills) {
             report(Some(step), false, why);
@@ -3189,8 +3252,8 @@ fn checks_own_work(
 #[derive(Debug, Clone)]
 pub struct Choice {
     pub peer: PeerInfo,
-    /// Set when the step checks the work of the step it applies on the peer that made it,
-    /// as no other member could run it.
+    /// The card and result's warning about an older peer or a check that had to run
+    /// on the peer that made the work.
     pub note: Option<String>,
     /// Why a squad step went to this member rather than the one with the fewest tasks
     /// first by name: machine load or the boss's evidence about checks (see
@@ -3216,7 +3279,7 @@ pub fn choose_peer(
     checked_work_by: Option<&str>,
     history: &CheckHistory,
 ) -> Result<Choice> {
-    choose_peer_with_pending(
+    choose_peer_with(
         step,
         peers,
         squads,
@@ -3224,10 +3287,12 @@ pub fn choose_peer(
         &HashMap::new(),
         checked_work_by,
         history,
+        |_| None,
     )
 }
 
-fn choose_peer_with_pending(
+#[allow(clippy::too_many_arguments)]
+fn choose_peer_with(
     step: &Step,
     peers: &[PeerInfo],
     squads: &SquadStore,
@@ -3235,9 +3300,9 @@ fn choose_peer_with_pending(
     pending_by_machine: &HashMap<String, u64>,
     checked_work_by: Option<&str>,
     history: &CheckHistory,
+    route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
-    // The same test as the plan check: provider, folder, checks, access, MCP servers.
-    let capable = |p: &&PeerInfo| unable(step, p).is_none();
+    let refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
     match &step.target {
         Target::Workiq => bail!("@workiq steps are asked of Work IQ, never sent to a peer"),
         Target::Peer(name) => {
@@ -3245,12 +3310,12 @@ fn choose_peer_with_pending(
                 .iter()
                 .find(|p| &p.name == name)
                 .ok_or_else(|| anyhow!("{name} is not connected"))?;
-            if let Some(why) = unable(step, peer) {
+            if let Some(why) = refusal(peer) {
                 bail!("{why}");
             }
             Ok(Choice {
                 peer: peer.clone(),
-                note: None,
+                note: pull_request_version_warning(step, peer),
                 why: None,
             })
         }
@@ -3258,7 +3323,11 @@ fn choose_peer_with_pending(
             let online = squads
                 .online(name, peers)
                 .ok_or_else(|| anyhow!("there is no squad named {name}"))?;
-            let able: Vec<&PeerInfo> = online.iter().copied().filter(capable).collect();
+            let able: Vec<&PeerInfo> = online
+                .iter()
+                .copied()
+                .filter(|p| refusal(p).is_none())
+                .collect();
             let mut pool = allowing(step, able);
             // Its check is independent: another member does it, if one can.
             if let Some(by) = checked_work_by
@@ -3268,7 +3337,7 @@ fn choose_peer_with_pending(
             }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
             let (peer, why) = best.ok_or_else(|| {
-                let reasons: Vec<String> = online.iter().filter_map(|p| unable(step, p)).collect();
+                let reasons: Vec<String> = online.iter().filter_map(|p| refusal(p)).collect();
                 anyhow!(
                     "no online member of squad #{name} can run it{}",
                     if reasons.is_empty() {
@@ -3279,9 +3348,11 @@ fn choose_peer_with_pending(
                 )
             })?;
             let peer = peer.clone();
-            let note = checked_work_by
-                .filter(|by| *by == peer.name)
-                .map(same_peer_note);
+            let note = pull_request_routing_note(step, &online).or_else(|| {
+                checked_work_by
+                    .filter(|by| *by == peer.name)
+                    .map(same_peer_note)
+            });
             Ok(Choice { peer, note, why })
         }
     }
@@ -3536,9 +3607,13 @@ fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
     let before = ancestors(plan, &pr.id);
     plan.steps
         .iter()
-        .filter(|s| before.contains(&s.id) && !s.pr && !s.approve && s.team.is_none())
+        .filter(|s| before.contains(&s.id) && s.runs_model())
         .filter(|s| s.share == pr.share)
-        .filter(|s| s.target == pr.target || matches!(s.target, Target::Squad(_)))
+        .filter(|s| {
+            s.target == pr.target
+                || matches!(s.target, Target::Squad(_))
+                || matches!(pr.target, Target::Squad(_))
+        })
         .collect()
 }
 
@@ -3576,6 +3651,94 @@ fn chain_ends<'a>(plan: &Plan, steps: &[&'a Step]) -> Vec<&'a Step> {
         .collect()
 }
 
+/// A squad's pull request needs the peer that made its signed branch. Route the
+/// step making the branch to a member that can also take the pull request.
+struct PullRequestRoutes<'a> {
+    squads: &'a SquadStore,
+    sources: Vec<(&'a Step, &'a Step)>,
+}
+
+impl<'a> PullRequestRoutes<'a> {
+    fn new(plan: &'a Plan, squads: &'a SquadStore) -> Self {
+        let sources = plan
+            .steps
+            .iter()
+            .filter(|step| step.pr && matches!(step.target, Target::Squad(_)))
+            .filter_map(
+                |pr| match chain_ends(plan, &pr_sources(plan, pr)).as_slice() {
+                    [source] => Some((pr, *source)),
+                    _ => None,
+                },
+            )
+            .collect();
+        Self { squads, sources }
+    }
+
+    fn includes(&self, target: &Target, peer: &PeerInfo) -> bool {
+        match target {
+            Target::Peer(name) => *name == peer.name,
+            Target::Squad(name) => {
+                self.squads.is_any(name)
+                    || self
+                        .squads
+                        .get(name)
+                        .is_some_and(|squad| squad.members.contains(&peer.name))
+            }
+            Target::Workiq => false,
+        }
+    }
+
+    fn refusal(
+        &self,
+        step: &Step,
+        peer: &PeerInfo,
+        states: Option<&BTreeMap<String, StepState>>,
+    ) -> Option<String> {
+        for &(pr, source) in &self.sources {
+            if pr.id == step.id {
+                if let Some(states) = states {
+                    if pr_commit(states.get(&source.id), &peer.name).is_none() {
+                        return Some(format!(
+                            "{} has no committed branch from step {}",
+                            peer.name, source.id
+                        ));
+                    }
+                } else if !self.includes(&source.target, peer) || unable(source, peer).is_some() {
+                    return Some(format!(
+                        "{} can't make the branch in step {}",
+                        peer.name, source.id
+                    ));
+                }
+            } else if source.id == step.id && matches!(step.target, Target::Squad(_)) {
+                if !self.includes(&pr.target, peer) {
+                    return Some(format!(
+                        "{} isn't in {} for pull request step {}",
+                        peer.name, pr.target, pr.id
+                    ));
+                }
+                if let Some(why) = unable(pr, peer) {
+                    return Some(format!("for pull request step {} ({why})", pr.id));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn pr_commit<'a>(
+    state: Option<&'a StepState>,
+    peer: &str,
+) -> Option<&'a crate::evidence::GitCommit> {
+    match state? {
+        StepState::Done {
+            peer: by,
+            evidence: Some(evidence),
+            ..
+        } if by == peer => evidence.git.as_ref().filter(|git| git.commit.is_some()),
+        _ => None,
+    }
+}
+
 /// What pull request step `step` asks its peer for: to open it from the branch of the work
 /// before it in its folder there (that of the step whose branch has all of it), titled
 /// with the step's own words, else that step's.
@@ -3583,25 +3746,12 @@ fn pr_ask(
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
+    peer: &str,
 ) -> Result<crate::pulls::PullRequestAsk> {
-    let Target::Peer(peer) = &step.target else {
-        bail!("a pull request step names its peer: @peer:folder");
-    };
     let folder = step.share.as_deref().unwrap_or_default();
     let made: Vec<(&Step, &crate::evidence::GitCommit)> = pr_sources(plan, step)
         .into_iter()
-        .filter_map(|s| match &states[&s.id] {
-            StepState::Done {
-                peer: by,
-                evidence: Some(evidence),
-                ..
-            } if by == peer => evidence
-                .git
-                .as_ref()
-                .filter(|g| g.commit.is_some())
-                .map(|g| (s, g)),
-            _ => None,
-        })
+        .filter_map(|s| pr_commit(states.get(&s.id), peer).map(|git| (s, git)))
         .collect();
     let steps: Vec<&Step> = made.iter().map(|(s, _)| *s).collect();
     let ends = chain_ends(plan, &steps);
@@ -4203,6 +4353,9 @@ pub struct SentStep {
     pub peer_id: Option<String>,
     /// The request's id on the wire.
     pub task_id: u64,
+    /// The version warning or reason for the squad's pick, kept for the resumed PR card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_note: Option<String>,
     #[serde(flatten)]
     pub work: SentWork,
 }
@@ -4946,8 +5099,8 @@ pub fn with_actual_labels(plan: &Plan, log: &WorkLog) -> Plan {
     plan
 }
 
-/// The peer to run task `step` on: as [`choose_peer`], but never one the work came
-/// down from (`ctx`), nor a squad member the step already moved away from.
+/// Picks from connected peers, except those that handed this work down or already tried it.
+#[allow(clippy::too_many_arguments)]
 fn pick_peer(
     agent: &Agent,
     step: &Step,
@@ -4956,6 +5109,7 @@ fn pick_peer(
     route: Option<&StepRoute>,
     maker: Option<&str>,
     history: &CheckHistory,
+    route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let all = agent.peers();
     if let Target::Peer(name) = &step.target
@@ -4991,7 +5145,7 @@ fn pick_peer(
             })
         })
         .collect();
-    choose_peer_with_pending(
+    choose_peer_with(
         step,
         &peers,
         squads,
@@ -4999,6 +5153,7 @@ fn pick_peer(
         &loads.pending_by_machine,
         maker,
         history,
+        route_refusal,
     )
 }
 
@@ -5056,7 +5211,16 @@ pub fn squad_choice(
         tried: tried.clone(),
         ..StepRoute::default()
     };
-    pick_peer(agent, &step, squads, &ctx, Some(&route), None, &history)
+    pick_peer(
+        agent,
+        &step,
+        squads,
+        &ctx,
+        Some(&route),
+        None,
+        &history,
+        |_| None,
+    )
 }
 
 /// A sign-off sent these steps back. A worker only knows about its attempts within
@@ -5117,6 +5281,22 @@ pub(crate) async fn run_plan_reporting(
             resolved
         });
     let plan = resolved.as_ref().unwrap_or(plan);
+    let pr_routes = PullRequestRoutes::new(plan, squads);
+    let pick_for_step = |step: &Step,
+                         states: &BTreeMap<String, StepState>,
+                         route: Option<&StepRoute>,
+                         history: &CheckHistory| {
+        pick_peer(
+            agent,
+            step,
+            squads,
+            ctx,
+            route,
+            checked_work_maker(plan, step, states),
+            history,
+            |peer| pr_routes.refusal(step, peer, Some(states)),
+        )
+    };
     // A resumed run's finished steps stay as they ended.
     let mut states: BTreeMap<String, StepState> = plan
         .steps
@@ -5197,8 +5377,9 @@ pub(crate) async fn run_plan_reporting(
                 {
                     continue;
                 }
-                let maker = checked_work_maker(plan, step, &states);
-                if let Some(sent) = sent_before.remove(&step.id) {
+                if let Some(mut sent) = sent_before.remove(&step.id) {
+                    let maker = checked_work_maker(plan, step, &states);
+                    let pr_note = sent.pr_note.take();
                     let mut approval_steps = None;
                     if let SentWork::Approval { text, .. } = &sent.work {
                         asked_texts.insert(step.id.clone(), text.clone());
@@ -5208,7 +5389,7 @@ pub(crate) async fn run_plan_reporting(
                         }
                     }
                     let resumed = "taken up again after this agent restarted";
-                    let progress = if let SentWork::Task {
+                    let mut text = if let SentWork::Task {
                         handoff: Some(handoff),
                         ..
                     } = &sent.work
@@ -5228,15 +5409,18 @@ pub(crate) async fn run_plan_reporting(
                         &step.id,
                         approval_steps,
                     );
-                    // Taken up on the peer that made the work it checks: no other member
-                    // could run it when it was sent.
-                    if matches!(step.target, Target::Squad(_)) && maker == Some(peer_name.as_str())
+                    if let Some(note) = pr_note {
+                        text.push_str("; ");
+                        text.push_str(&note);
+                        notes.insert(step.id.clone(), note);
+                    } else if matches!(step.target, Target::Squad(_))
+                        && maker == Some(peer_name.as_str())
                     {
                         notes.insert(step.id.clone(), same_peer_note(&peer_name));
                     }
                     let state = StepState::Running {
                         peer: peer_name.clone(),
-                        progress: Some(Progress::new(Phase::Running, progress)),
+                        progress: Some(Progress::new(Phase::Running, text)),
                     };
                     on_update(&step.id, &state, None);
                     states.insert(step.id.clone(), state);
@@ -5348,6 +5532,7 @@ pub(crate) async fn run_plan_reporting(
                                         peer: name.clone(),
                                         peer_id: approver.map(|id| id.to_string()),
                                         task_id,
+                                        pr_note: None,
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -5434,6 +5619,7 @@ pub(crate) async fn run_plan_reporting(
                                         peer: step.workiq_name(),
                                         peer_id: None,
                                         task_id: agent.new_task_id(),
+                                        pr_note: None,
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -5474,7 +5660,7 @@ pub(crate) async fn run_plan_reporting(
                     )
                 } else {
                     let route = routes.get(&step.id);
-                    let picked = pick_peer(agent, step, squads, ctx, route, maker, &history);
+                    let picked = pick_for_step(step, &states, route, &history);
                     let peer = match picked {
                         Ok(choice) => {
                             note = choice.note;
@@ -5636,7 +5822,7 @@ pub(crate) async fn run_plan_reporting(
                         });
                     }
                     if step.pr {
-                        match pr_ask(plan, step, &states) {
+                        match pr_ask(plan, step, &states, &peer.name) {
                             Ok(mut ask) => {
                                 ask.reviewers = reviewers_for(
                                     step.reviewers.as_deref(),
@@ -5686,6 +5872,7 @@ pub(crate) async fn run_plan_reporting(
                                 peer: peer.name.clone(),
                                 peer_id: Some(peer.id.to_string()),
                                 task_id: delegation.task_id(),
+                                pr_note: note.clone().filter(|_| step.pr),
                                 work: SentWork::Task {
                                     task: Box::new(task),
                                     origin: Some(origin),
@@ -5749,8 +5936,7 @@ pub(crate) async fn run_plan_reporting(
                             labels: result.evidence.as_ref().map(evidence_labels).unwrap_or_default(),
                         });
                     }
-                    let maker = checked_work_maker(plan, step, &states);
-                    let next = pick_peer(agent, step, squads, ctx, Some(route), maker, &history);
+                    let next = pick_for_step(step, &states, Some(route), &history);
                     if next.is_ok() {
                         match movement {
                             StepMove::Unstarted(why) => route.moved = Some(format!("{peer}: {why}")),
@@ -5867,6 +6053,12 @@ pub(crate) async fn run_plan_reporting(
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
                     if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
                         progress.text = format!("{}; {}", handoff.note(), progress.text);
+                    }
+                    if let Some(note) = notes.get(&id)
+                        && plan.steps.iter().any(|step| step.id == id && step.pr)
+                    {
+                        progress.text.push_str("; ");
+                        progress.text.push_str(note);
                     }
                     let state = StepState::Running {
                         peer: peer.clone(),
@@ -6747,6 +6939,7 @@ mod tests {
 
         let peers = vec![PeerInfo {
             name: "alice".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![crate::shares::ShareInfo {
@@ -6869,6 +7062,7 @@ mod tests {
         crate::models::set_allowed(&mut models, Provider::Copilot, &["gpt-5.5".into()]).unwrap();
         let peer = PeerInfo {
             name: "x".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![ShareInfo {
@@ -7026,6 +7220,7 @@ send after ok @workiq apply=work",
         let skills = Skills::new(dir.path().join("skills"));
         let peer = PeerInfo {
             name: "x".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![ShareInfo {
@@ -7273,6 +7468,7 @@ send after ok @workiq apply=work",
         };
         let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot, Provider::Codex],
             shares,
@@ -7567,6 +7763,7 @@ send after ok @workiq apply=work",
 
         let lead = |team: bool, access: Access| PeerInfo {
             name: "alice".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: Vec::new(),
             shares: vec![ShareInfo {
@@ -7628,7 +7825,7 @@ send after ok @workiq apply=work",
         for (text, why) in [
             ("a @bob:app do\np after a pr @bob Go", "needs @peer:folder"),
             (
-                "a #devs:app do\np after a pr #devs:app Go",
+                "a #devs:app do\np after a pr #devs Go",
                 "needs @peer:folder",
             ),
             (
@@ -7680,6 +7877,7 @@ send after ok @workiq apply=work",
         // Its peer must take pull request steps in the folder, with edit access for you.
         let bob = |pull_requests: bool, access: Access| PeerInfo {
             name: "bob".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: Vec::new(),
             shares: vec![ShareInfo {
@@ -7749,28 +7947,70 @@ send after ok @workiq apply=work",
         .into_iter()
         .map(|(id, s)| (id.to_owned(), s))
         .collect();
-        let ask = pr_ask(&plan, pr, &states).unwrap();
+        let ask = pr_ask(&plan, pr, &states, "bob").unwrap();
         assert_eq!(
             (ask.branch.as_str(), ask.commit.as_str(), ask.title.as_str()),
             ("p2p/boss/2-2", "c2", "Write the parser")
         );
-        let ask = pr_ask(&titled, &titled.steps[1], &{
-            let mut s = BTreeMap::new();
-            s.insert("a".to_owned(), done("bob", "p2p/boss/3-3", Some("c3")));
-            s
-        })
+        let ask = pr_ask(
+            &titled,
+            &titled.steps[1],
+            &{
+                let mut s = BTreeMap::new();
+                s.insert("a".to_owned(), done("bob", "p2p/boss/3-3", Some("c3")));
+                s
+            },
+            "bob",
+        )
         .unwrap();
         assert_eq!(ask.title, "Add the parser");
         // Work that ran elsewhere, or committed nothing, isn't there to open.
         states.insert("check".into(), done("alice", "p2p/boss/2-2", Some("c2")));
-        assert_eq!(pr_ask(&plan, pr, &states).unwrap().branch, "p2p/boss/1-1");
+        assert_eq!(
+            pr_ask(&plan, pr, &states, "bob").unwrap().branch,
+            "p2p/boss/1-1"
+        );
         states.insert("impl".into(), done("bob", "p2p/boss/1-1", None));
         assert!(
-            pr_ask(&plan, pr, &states)
+            pr_ask(&plan, pr, &states, "bob")
                 .unwrap_err()
                 .to_string()
                 .contains("no step before it committed work to 'app' on bob"),
         );
+    }
+
+    #[test]
+    fn squads_require_the_release_for_each_enabled_pull_request_feature() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.version = Some("0.34.0".into());
+        worker.shares[0].pull_requests = true;
+        let mut ship = Plan::parse(
+            "build #any:app Work
+ship after build pr #any:app",
+        )
+        .unwrap()
+        .steps
+        .remove(1);
+        for (off, action) in [
+            ((false, true, true), "fix CI"),
+            ((true, false, true), "update for merge conflicts"),
+            ((true, true, false), "fix review comments"),
+        ] {
+            (ship.ci_off, ship.update_off, ship.comments_off) = off;
+            assert_eq!(
+                unable(&ship, &worker),
+                Some(format!(
+                    "worker runs v0.34.0: its pull request step won't {action} (v0.35.0 does)"
+                )),
+            );
+        }
+        (ship.ci_off, ship.update_off, ship.comments_off) = (true, true, true);
+        assert_eq!(unable(&ship, &worker), None);
+        (ship.ci_off, ship.update_off, ship.comments_off) = (false, false, false);
+        for version in ["0.35.0", "0.100.0"] {
+            worker.version = Some(version.into());
+            assert_eq!(unable(&ship, &worker), None, "v{version}");
+        }
     }
 
     #[test]
@@ -8353,6 +8593,7 @@ p after a pr @bob:app {option}"
     fn squad_steps_pick_the_least_busy_capable_member() {
         let peer = |name: &str, providers: Vec<Provider>, shares: &[&str]| PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: providers,
             shares: shares
@@ -8488,6 +8729,7 @@ p after a pr @bob:app {option}"
     fn any_peer(name: &str, providers: Vec<Provider>, shares: &[&str]) -> PeerInfo {
         PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: providers,
             shares: shares
@@ -9498,6 +9740,7 @@ p after a pr @bob:app {option}"
         let skills = Skills::new(dir.path().join("skills"));
         let peer = PeerInfo {
             name: "plain".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![ShareInfo {
@@ -9661,6 +9904,7 @@ p after a pr @bob:app {option}"
         let skills = Skills::new(dir.path().join("skills"));
         let peer = |name: &str| PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![ShareInfo {
@@ -9791,6 +10035,7 @@ p after a pr @bob:app {option}"
         .unwrap();
         let peer = |name: &str| PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![ShareInfo {
