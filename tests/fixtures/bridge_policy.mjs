@@ -115,6 +115,13 @@ assert.equal(toolRefusal(ws, "read-only", "mcp__docs__search", {}, mcp), null);
 assert.match(toolRefusal(ws, "full", "mcp__browser__browser_evaluate", {}, mcp), /not one of the tools/);
 assert.match(toolRefusal(ws, "full", "mcp__other__x", {}, mcp), /not from an MCP server/);
 assert.match(toolRefusal(ws, "full", "mcp__docs__search"), /not from an MCP server/);
+// For a chat question only the tools of the supplied Work IQ session are allowed.
+const chatMcp = { workiq: { tools: ["retrieve"] } };
+const ask = (tool, input = {}) => toolRefusal(ws, "read-only", tool, input, chatMcp, true);
+assert.equal(ask("mcp__workiq__retrieve"), null);
+assert.match(ask("mcp__workiq__create_entity"), /not one of the tools/);
+assert.match(ask("mcp__docs__search"), /not from an MCP server/);
+assert.match(ask("Read", { file_path: "src/main.rs" }), /disabled for chat questions/);
 // Exact server matching: "docs" allowing every tool never covers server "docs-b".
 const near = { docs: { tools: [] }, "docs-b": { tools: ["safe"] } };
 assert.match(toolRefusal(ws, "full", "mcp__docs-b__evil", {}, near), /not one of the tools .* docs-b/);

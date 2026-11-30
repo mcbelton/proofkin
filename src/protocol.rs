@@ -61,6 +61,9 @@ pub enum Message {
         /// This peer supports source-side chat context and question-only tasks.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chat_context: bool,
+        /// A digital worker can use Work IQ in chat with this recipient, its owner.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat_workiq: bool,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -686,6 +689,7 @@ mod tests {
             private_chat: true,
             exact_effort: true,
             chat_context: true,
+            chat_workiq: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -699,6 +703,7 @@ mod tests {
         let older = older
             .replace(r#","exact_effort":true"#, "")
             .replace(r#","chat_context":true"#, "")
+            .replace(r#","chat_workiq":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -710,6 +715,7 @@ mod tests {
             private_chat,
             exact_effort,
             chat_context,
+            chat_workiq,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -722,6 +728,7 @@ mod tests {
                 && !private_chat
                 && !exact_effort
                 && !chat_context
+                && !chat_workiq
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

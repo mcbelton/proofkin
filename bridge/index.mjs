@@ -116,8 +116,9 @@ export function commandRefusal(cwd, text) {
 }
 
 /** Why Claude may not run `tool` with `input` at `access`, or null. `mcp`: the task's MCP servers. */
-export function toolRefusal(cwd, access, tool, input = {}, mcp = {}) {
+export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnly = false) {
   if (typeof tool === "string" && tool.startsWith("mcp__")) return mcpRefusal(mcp, tool);
+  if (questionOnly) return "Built-in tools are disabled for chat questions.";
   if (!CLAUDE_TOOLS[access]?.includes(tool)) return `${tool} is not allowed with ${access} access`;
   switch (tool) {
     case "Read":
@@ -253,8 +254,7 @@ async function runClaude({ prompt, cwd, model, effort, access, mcp, question_onl
   const checkTransportTimeout = mcp?.["proofkin-checks"]?.timeout;
   const level = claudeEffort(effort);
   const guard = async (input) => {
-    const reason = question_only ? "Tools are disabled for chat questions."
-      : toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp);
+    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only);
     if (!reason) return {};
     if (!question_only) console.error(`  claude: denied ${input.tool_name} (${reason})`);
     return {
@@ -287,7 +287,7 @@ async function runClaude({ prompt, cwd, model, effort, access, mcp, question_onl
       // Deny anything not pre-approved; no user/project settings can widen it.
       permissionMode: "dontAsk",
       tools: question_only ? [] : undefined,
-      allowedTools: question_only ? [] : [...CLAUDE_TOOLS[access], ...servers.allowed],
+      allowedTools: [...(question_only ? [] : CLAUDE_TOOLS[access]), ...servers.allowed],
       disallowedTools: ["WebFetch", "WebSearch", "Task"],
       settingSources: [],
       // Only the owner's servers for this task; never a project's .mcp.json.

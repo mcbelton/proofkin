@@ -751,8 +751,9 @@ function renderChatAsk() {
   const chosen = targets.get(key);
   const m365 = chosen?.workiq;
   const options = [el("option", { value: "", text: targets.size ? "Choose a responder" : "No responders available" })];
-  for (const [value, { name, provider, workiq }] of targets) {
-    options.push(el("option", { value, text: workiq ? name : `${name} (${providerLabel(provider)})` }));
+  for (const [value, { agent, name, provider, workiq }] of targets) {
+    const note = agent?.chat_workiq && provider !== "codex" ? " - uses Microsoft 365 (Work IQ)" : "";
+    options.push(el("option", { value, text: workiq ? name : `${name} (${providerLabel(provider)})${note}` }));
   }
   if (key && !chosen && !isWorkiqResponder(key)) {
     const [target, provider] = key.split(":");

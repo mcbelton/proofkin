@@ -157,8 +157,9 @@ pub(super) struct AskBody {
     context_peers: Option<Vec<String>>,
 }
 
-/// Model responders get only the question. Work IQ never goes through the model or
-/// peer dispatch paths, including the optional context lookup.
+/// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
+/// Model responders get only the question; a worker may grant its owner Work IQ tools
+/// on the serving side, not from anything in the request.
 pub(super) async fn ask(
     State(app): State<AppState>,
     body: Result<Json<AskBody>, JsonRejection>,

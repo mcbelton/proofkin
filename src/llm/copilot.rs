@@ -76,16 +76,27 @@ tools, files, workspace or memory here, so don't try to use any or write tool ca
 directly, in plain text or Markdown, from what you know. If you can't answer without more \
 information, say briefly what you would need.";
 
-/// `config` for a chat question (`question_only`) with [`QUESTION_SYSTEM`] in place of the
-/// CLI's system message; an ordinary task's as it is.
-fn with_question_rules(config: SessionConfig, question_only: bool) -> SessionConfig {
+const WORKIQ_QUESTION_SYSTEM: &str = concat!(
+    "You answer one question a person asked in a chat. ",
+    "You may use the read-only Work IQ tools to look up Microsoft 365 data ",
+    "if it helps answer the question. You have no other tools, files, workspace or memory here. ",
+    "Answer in plain text or Markdown, not with tool calls. ",
+    "If you can't answer without more information, say briefly what you would need.",
+);
+
+/// A chat question gets its own instructions in place of the CLI's system message.
+fn with_question_rules(config: SessionConfig, question_only: bool, workiq: bool) -> SessionConfig {
     if !question_only {
         return config;
     }
     config.with_system_message(
         SystemMessageConfig::new()
             .with_mode("replace")
-            .with_content(QUESTION_SYSTEM),
+            .with_content(if workiq {
+                WORKIQ_QUESTION_SYSTEM
+            } else {
+                QUESTION_SYSTEM
+            }),
     )
 }
 
@@ -305,15 +316,15 @@ impl CopilotBackend {
         let mut tools = Vec::new();
         if !task.question_only {
             tools.extend(available_tools(access).into_iter().map(String::from));
-            tools.extend(mcp_tool_allowlist(mcp));
         }
+        tools.extend(mcp_tool_allowlist(mcp));
         let mut config = SessionConfig::default()
             .with_working_directory(workspace.to_path_buf())
             .with_available_tools(tools)
             .with_permission_handler(Arc::new(policy))
             // A shared repository's own hooks (.github/hooks/) never run for tasks.
             .with_enable_file_hooks(false);
-        config = with_question_rules(config, task.question_only);
+        config = with_question_rules(config, task.question_only, !mcp.is_empty());
         if !mcp.is_empty() {
             config = config
                 .with_mcp_servers(mcp_servers(mcp))
@@ -1200,11 +1211,15 @@ impl PermissionHandler for AccessPolicy {
         _rid: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
-        if self.question_only {
-            return PermissionResult::reject(Some("Tools are disabled for chat questions.".into()));
+        if self.question_only
+            && (data.kind != Some(PermissionRequestKind::Mcp) || self.mcp.is_empty())
+        {
+            return PermissionResult::reject(Some(
+                "This tool is disabled for chat questions.".into(),
+            ));
         }
         let req = Value::from(&data);
-        if crate::profile::env_setting_os("DEBUG_PERMISSIONS").is_some() {
+        if !self.question_only && crate::profile::env_setting_os("DEBUG_PERMISSIONS").is_some() {
             eprintln!("  copilot: permission request {req}");
         }
         let reason = if data.managed_approval_required == Some(true) {
@@ -1217,7 +1232,9 @@ impl PermissionHandler for AccessPolicy {
         match reason {
             None => PermissionResult::approve_once(),
             Some(reason) => {
-                eprintln!("  copilot: denied {} ({reason})", short(&req));
+                if !self.question_only {
+                    eprintln!("  copilot: denied {} ({reason})", short(&req));
+                }
                 PermissionResult::reject(Some(format!("denied by proofkin: {reason}")))
             }
         }
@@ -1490,7 +1507,7 @@ mod tests {
 
     #[test]
     fn a_chat_questions_model_is_told_it_has_no_tools_instead_of_the_clis_system_message() {
-        let question = with_question_rules(SessionConfig::default(), true);
+        let question = with_question_rules(SessionConfig::default(), true, false);
         let system = question
             .system_message
             .expect("a question's own system message");
@@ -1501,8 +1518,22 @@ mod tests {
             "{text}"
         );
         // An ordinary task keeps the CLI's system message, with its tools.
-        let task = with_question_rules(SessionConfig::default(), false);
+        let task = with_question_rules(SessionConfig::default(), false, false);
         assert!(task.system_message.is_none());
+    }
+
+    #[test]
+    fn a_chat_question_with_work_iq_is_told_to_use_only_read_only_work_iq_tools() {
+        let question = with_question_rules(SessionConfig::default(), true, true);
+        let system = question
+            .system_message
+            .expect("a question's own system message");
+        assert_eq!(system.mode.as_deref(), Some("replace"));
+        let text = system.content.unwrap_or_default();
+        assert!(
+            text.contains("read-only Work IQ tools") && text.contains("no other tools"),
+            "{text}"
+        );
     }
 
     #[test]

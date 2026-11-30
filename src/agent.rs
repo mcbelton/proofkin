@@ -689,6 +689,7 @@ struct PeerHandle {
     offers: crate::models::Offers,
     private_chat: bool,
     exact_effort: bool,
+    chat_workiq: bool,
     context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
     close: Arc<Notify>,
@@ -1890,6 +1891,17 @@ impl Agent {
                 .map(|(id, _)| *id)
                 .collect()
         })
+    }
+
+    /// Peers that offered Work IQ for this agent's questions in their hello.
+    pub(crate) fn chat_workiq_peers(&self) -> HashSet<EndpointId> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, peer)| peer.chat_workiq.then_some(*id))
+            .collect()
     }
 
     /// Candidate sources only; previewing does not open a stream to any peer.
@@ -3543,6 +3555,19 @@ impl Inner {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The folderless Work IQ session is only for the worker's authenticated owner.
+    fn chat_workiq_gateway(
+        &self,
+        id: &EndpointId,
+    ) -> Option<&Arc<crate::workiq::gateway::Gateway>> {
+        if self.owner_id.as_ref() != Some(id) {
+            return None;
+        }
+        self.workiq_gateway
+            .as_ref()
+            .filter(|gateway| gateway.owner_workiq_enabled())
     }
 
     /// Who Work IQ results through the gateway are for in a task from `id` (`name` on the
@@ -6407,6 +6432,26 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             *def = server;
             workiq_sessions.push(session);
         }
+        // Chat has no folder MCP servers. The worker's owner can use its Work IQ, read only.
+        if task.question_only
+            && task.provider != Provider::Codex
+            && let Some(gateway) = self.chat_workiq_gateway(id)
+        {
+            use crate::mcp::McpServer;
+            use crate::workiq::audit::{CallContext, Purpose};
+            use crate::workiq::gateway::SERVER;
+
+            let (server, session) = gateway
+                .open(
+                    &McpServer::workiq(Vec::new()),
+                    CallContext::local(Purpose::ChatAsk),
+                    None,
+                )
+                .await
+                .context("MCP server 'workiq'")?;
+            ctx.mcp.insert(SERVER.to_owned(), server);
+            workiq_sessions.push(session);
+        }
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
         // Conflicts merging the earlier work left come first: the model resolves them, then
@@ -7127,6 +7172,7 @@ async fn run_connection(
         private_chat: inner.private_chat,
         exact_effort: inner.executor.is_some(),
         chat_context: true,
+        chat_workiq: inner.chat_workiq_gateway(&peer_id).is_some(),
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -7155,6 +7201,7 @@ async fn run_connection(
         private_chat,
         exact_effort,
         chat_context,
+        chat_workiq,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -7190,6 +7237,7 @@ async fn run_connection(
         models: clean_models(models),
         private_chat,
         exact_effort,
+        chat_workiq,
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
         close: close.clone(),
@@ -8009,6 +8057,7 @@ mod tests {
                     offers: Default::default(),
                     private_chat: false,
                     exact_effort: false,
+                    chat_workiq: false,
                     context_conn: None,
                     tx: mpsc::unbounded_channel().0,
                     close: Arc::new(Notify::new()),
