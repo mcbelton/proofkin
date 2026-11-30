@@ -848,6 +848,11 @@ impl Profile {
         self.dir.join("runs")
     }
 
+    /// Pull request steps this profile follows, and their owner's requests to try again.
+    pub fn pull_retries_dir(&self) -> PathBuf {
+        self.dir.join("pull-requests")
+    }
+
     /// The web UI's latest tasks, kept across restarts.
     pub fn tasks_path(&self) -> PathBuf {
         self.dir.join("tasks.json")

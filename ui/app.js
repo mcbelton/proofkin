@@ -1063,6 +1063,8 @@ function teamResult(t) {
 
 /** A progress line's text, with the pull request it names (a pull request step) as a link. */
 function progressParts(text) {
+  text = text.replace(/trying again at ([0-9-]{10}) ([0-9:]{8}) UTC:/,
+    (_, day, time) => `trying again at ${stamp(Date.parse(`${day}T${time}Z`))}:`);
   const parts = [];
   let at = 0;
   for (const m of text.matchAll(/https:\/\/[^\s()]+\/pull\/(\d+)/g)) {
@@ -1181,6 +1183,15 @@ function taskNode(t) {
   if (t.status === "running" && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
     if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
+  }
+  if (t.plan && t.pull && ["running", "failed", "cancelled"].includes(t.status)) {
+    const error = el("p", { class: "form-error", role: "alert" });
+    node.append(el("div", { class: "task-actions" },
+      el("button", {
+        type: "button", class: "btn small",
+        "aria-label": `Try the update for pull request #${t.pull.number} again`,
+        onclick: (e) => retryPullRequest(t.pull, e.currentTarget, error),
+      }, "Try again"), error));
   }
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
@@ -1704,6 +1715,24 @@ async function cancelTask(t, button) {
   } catch (err) {
     button.disabled = false;
     toast(err.message, "error");
+  }
+}
+
+async function retryPullRequest(pull, button, error) {
+  button.disabled = true;
+  button.textContent = "Asking…";
+  error.textContent = "";
+  try {
+    const result = await api("/api/pr/retry", {
+      method: "POST",
+      body: JSON.stringify({ pr: pull.url }),
+    });
+    toast(result.message);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Try again";
   }
 }
 

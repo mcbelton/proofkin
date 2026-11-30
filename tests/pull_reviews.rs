@@ -51,6 +51,8 @@ enum Mode {
     HoldForStatus,
     StopOnce,
     FailingCheck,
+    CheckTimeout,
+    ModelTimeout,
     Markers,
     MovedHead,
     NoModel,
@@ -74,6 +76,9 @@ impl Executor for Reviewer {
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.mode == Mode::ModelTimeout && attempt == 1 {
+            timeout(Duration::from_millis(10), std::future::pending::<()>()).await?;
+        }
         assert_eq!(task.attempts, Some(2));
         assert_eq!(task.checks, [CHECK]);
         assert_eq!(ctx.access, Access::Full);
@@ -124,6 +129,8 @@ impl Executor for Reviewer {
             }
             let text = if self.mode == Mode::FailingCheck {
                 "broken".to_owned()
+            } else if self.mode == Mode::CheckTimeout && attempt == 1 {
+                "slow-check".to_owned()
             } else {
                 format!("valid CI fix {attempt}")
             };
@@ -180,9 +187,12 @@ impl Executor for Reviewer {
                 Mode::Markers => "<<<<<<< HEAD",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
                 Mode::Replies if ids.iter().any(|id| id == "third") => "valid third review",
-                Mode::Replies | Mode::ReportActivity | Mode::HoldForStatus | Mode::MovedHead => {
-                    "valid reviewed work"
-                }
+                Mode::Replies
+                | Mode::ReportActivity
+                | Mode::HoldForStatus
+                | Mode::MovedHead
+                | Mode::CheckTimeout
+                | Mode::ModelTimeout => "valid reviewed work",
                 Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
                     panic!("the model shouldn't run")
                 }
@@ -237,7 +247,7 @@ impl Executor for Reviewer {
     }
 }
 
-struct FastPulls(ProfilePulls);
+struct FastPulls(ProfilePulls, Mode);
 
 #[async_trait]
 impl PullRequests for FastPulls {
@@ -333,6 +343,18 @@ impl PullRequests for FastPulls {
 
     fn poll(&self) -> Duration {
         Duration::from_millis(50)
+    }
+
+    fn maintenance_retry_delays(&self) -> [Duration; 2] {
+        [Duration::from_secs(2), Duration::from_secs(3)]
+    }
+
+    fn maintenance_check_timeout(&self) -> Duration {
+        if self.1 == Mode::CheckTimeout {
+            Duration::from_secs(3)
+        } else {
+            proofkin::evidence::CHECK_TIMEOUT
+        }
     }
 }
 
@@ -497,7 +519,13 @@ impl Fixture {
 
         let boss_key = SecretKey::generate();
         let worker_key = SecretKey::generate();
-        let check = if cfg!(windows) {
+        let check = if mode == Mode::CheckTimeout {
+            concat!(
+                r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
+                "if (text.startsWith('slow-check')) setTimeout(() => {}, 60000);",
+                r#"else if (!text.startsWith('valid')) process.exitCode = 1;""#,
+            )
+        } else if cfg!(windows) {
             "findstr /c:valid README.md"
         } else {
             "grep -F valid README.md"
@@ -553,7 +581,10 @@ impl Fixture {
         let mut worker = AgentConfig::new("worker", worker_key);
         worker.network = Network::Local;
         worker.worktrees_dir = root.join("maintenance");
-        worker.pulls = Some(Arc::new(FastPulls(ProfilePulls::new(profile.clone()))));
+        worker.pulls = Some(Arc::new(FastPulls(
+            ProfilePulls::new(profile.clone()),
+            mode,
+        )));
         worker.repos_path = Some(profile.repos_path());
         if mode != Mode::NoModel {
             worker.executor = Some(reviewer.clone());
@@ -650,6 +681,7 @@ impl Fixture {
             comments_off: self.mode == Mode::Off,
             ci_off: self.ci_off,
             draft: self.draft,
+            retry_profile: None,
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
@@ -1576,6 +1608,78 @@ fn a_pull_request_step_fixes_a_failed_required_check_on_its_head() {
             assert_eq!(f.calls("FailedJobLog"), [json!({"head": f.signed})]);
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
             f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_retries_the_same_head_after_a_check_timeout() {
+    with_fake_gh(
+        "a_ci_fix_retries_the_same_head_after_a_check_timeout",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::CheckTimeout, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the deferred CI fix to push", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            assert_ne!(head, f.signed);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                f.signed
+            );
+            let comments = f.ci_comments();
+            assert!(comments[0].contains("Fixed CI:"), "{comments:?}");
+            assert_eq!(f.calls("PullRequestUpdateComment").len(), 1);
+            assert_eq!(
+                f.calls("FailedJobLog"),
+                [json!({"head": f.signed}), json!({"head": f.signed})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().any(|p| {
+            p.text.contains("trying again at ")
+                && p.text.contains("the last try stopped for the machine: check keeps-valid-text timed out after 3s")
+        }), "{progress:?}");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_timed_out_model_does_not_consume_a_review_round() {
+    with_fake_gh(
+        "a_timed_out_model_does_not_consume_a_review_round",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::ModelTimeout,
+                vec![thread("fix", "writer", "User")],
+            )
+            .await;
+            let run = f.start();
+            wait_for("the deferred review fix to push", || {
+                f.summaries().len() == 1
+            })
+            .await;
+            assert_ne!(f.head(), f.signed);
+            assert_eq!(f.calls("PullRequestUpdateComment").len(), 1);
+            assert!(
+                f.summaries()[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Addressed review comments: 1 fixed")
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress.iter().any(|p| {
+                    p.text.contains("trying again at ")
+                        && p.text
+                            .contains("the last try stopped for the machine: the model timed out")
+                }),
+                "{progress:?}"
+            );
             f.shutdown().await;
         },
     );

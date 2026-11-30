@@ -858,6 +858,7 @@ pub(crate) async fn peer_agent(
     config.trust = profile.trust()?;
     config.machine_home = Some(crate::profile::data_root()?);
     config.task_ids = Some(profile.task_ids_path());
+    config.pull_retries = Some(profile.clone());
     config.worktrees_dir = profile.worktrees_dir();
     let (agent, _events) = Agent::bind(config).await?;
     Ok((agent, instance))

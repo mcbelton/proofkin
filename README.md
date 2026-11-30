@@ -1575,8 +1575,8 @@ ship after ok pr @alice:shop
 - Bringing the task's work up to date before checks doesn't cover commits that land
   during checks or sign-off. If GitHub says the open pull request has conflicts,
   the folder's agent fetches its base branch and tries to merge the fetched tip into
-  the pull request's branch. It tries each fetched base commit only once, even if
-  GitHub keeps reporting the same conflict.
+  the pull request's branch. A completed round isn't repeated automatically for the
+  same fetched base commit, even if GitHub keeps reporting the conflict.
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
@@ -1585,8 +1585,13 @@ ship after ok pr @alice:shop
   The step's progress and a pull request comment name the fetched base commit and say
   what happened. For a model resolution, the comment names the files, the model and
   the checks that passed. If the resolution fails or the agent serves no model provider,
-  they say which conflicts need resolving by hand and the step keeps waiting until the
-  base branch moves or a person resolves the conflicts.
+  they say which conflicts need resolving by hand, and the comment lists what failed
+  in each attempt, including the failing tests named in the check output. The step keeps
+  waiting until the base branch moves or a person resolves the conflicts. To ask for
+  another update on the same base, use **Try again** on the step's card or run
+  `proofkin pr retry <PR> --profile <boss>`. Give the pull request's URL if its number
+  matches more than one repository. If the step stopped, this resumes its saved run,
+  like `proofkin runs resume`, and the step finds the same pull request on its peer.
   The signed work is still the earlier commit: the comment makes clear that the base
   update came after the sign-offs. Updating the branch doesn't itself merge the pull
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
@@ -1629,6 +1634,12 @@ ship after ok pr @alice:shop
   `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
   uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- A check that times out or runs out of disk space or memory, or a model that runs out of
+  time, doesn't spend a conflict, CI or review attempt. The step says when and why it
+  will try again: after 10 minutes, then after 30 more minutes if the machine stops it
+  again. After three machine stops on the same fetched base, head or review round, it
+  leaves that work to a person. Checks that found a problem and conflict markers left
+  in the files still count as failed attempts.
 - While the step merges the base, fixes CI, or addresses review comments, GitHub shows
   a pending `proofkin` status on the pull request's head. It says what the step is
   doing, naming the conflicting files and planned checks when resolving conflicts.
@@ -1931,9 +1942,11 @@ review @alice:app verify=test Check the change:
   earlier results and checks, and signed patches. Work is treated as external content and
   clipped with a note when too long. The model reviews read-only in an empty folder with
   no tools. It can approve with a note or ask for specific changes within `changes=`.
-  It never rejects. You can answer first. If the model fails, doesn't give a valid answer,
-  or asks for changes after the last round, the card says why it still needs you. Use
-  `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
+  It never rejects. You can answer first. The boss gives the review up to 10 minutes,
+  not counting time its computer is asleep. If the model times out, fails, doesn't give
+  a valid answer, or asks for changes after the last round, the card says why it still
+  needs you. Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to
+  keep it for you.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:

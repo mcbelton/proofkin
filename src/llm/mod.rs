@@ -275,6 +275,17 @@ impl TaskContext {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ModelTimeout(pub String);
+
+impl std::fmt::Display for ModelTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ModelTimeout {}
+
 /// What a model run gave back: its answer, the model that gave it, if the provider
 /// says (several, comma-separated, if the run used more than one), the reasoning
 /// effort it worked at, if known, and what it used, if the provider reports it.

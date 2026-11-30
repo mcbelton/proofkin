@@ -109,6 +109,9 @@ enum Command {
     /// Evidence runs: saved plan runs with a verdict per claim and signed evidence.
     #[command(subcommand)]
     Runs(RunsCommand),
+    /// Ask a plan's pull request step to try again.
+    #[command(subcommand)]
+    Pr(PrCommand),
     /// The knowledge base: what agents learned about your systems (topics, TSGs).
     #[command(subcommand)]
     Kb(KbCommand),
@@ -1324,6 +1327,23 @@ card › Resume…). Sign-offs for you (approve @me) are answered here: /approve
 }
 
 #[derive(Subcommand)]
+enum PrCommand {
+    /// Try a pull request's conflict update again, resuming its run if it stopped.
+    Retry {
+        /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
+        pr: String,
+        /// Seconds to wait for peers if the run has to resume.
+        #[arg(long, default_value_t = 10)]
+        wait: u64,
+        /// How to reach peers if the run has to resume.
+        #[arg(long, value_enum, default_value_t = Network::Internet)]
+        network: Network,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
 enum ShareCommand {
     /// Share a folder with peers (grant it per peer with `peers allow --share`).
     #[command(after_help = "\
@@ -1991,6 +2011,7 @@ async fn main() -> Result<()> {
         Some(Command::Workiq(command)) => run_workiq(command).await,
         Some(Command::Squad(command)) => run_squad(command),
         Some(Command::Runs(command)) => run_runs(command).await,
+        Some(Command::Pr(command)) => run_pr(command).await,
         Some(Command::Kb(command)) => run_kb(command).await,
         Some(Command::Playbook(command)) => run_playbook(command),
         Some(Command::Skill(command)) => run_skill(command),
@@ -4448,6 +4469,40 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
     Ok(())
 }
 
+async fn run_pr(command: PrCommand) -> Result<()> {
+    use proofkin::pulls::retry::{Requested, request};
+    let PrCommand::Retry {
+        pr,
+        wait,
+        network,
+        profile,
+    } = command;
+    let profile = Profile::open(&profile.name)?;
+    match request(&profile, &pr)? {
+        Requested::Live(pull) => println!(
+            "Asked the pull request step for #{} to try again.",
+            pull.number
+        ),
+        Requested::Stopped { run, pull } => {
+            if let Some(message) =
+                proofkin::ui::retry_pull_in_running_ui(&profile, &pull.url).await?
+            {
+                println!("{message}");
+            } else {
+                resume_run(
+                    &profile,
+                    &run,
+                    &proofkin::resume::Ask::default(),
+                    Duration::from_secs(wait),
+                    network,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `proofkin runs resume`: run `id` of `profile` resumed as `ask` asks (see
 /// [`proofkin::resume`]) by an agent of the profile, with the peers connected within `wait`
 /// over `network`. The sign-offs it asks of you are answered on this terminal.
@@ -5805,6 +5860,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.worktrees_dir = profile.worktrees_dir();
         // Task ids go on after a restart (a plan run resumed waits for its old ones).
         config.task_ids = Some(profile.task_ids_path());
+        config.pull_retries = Some(profile.clone());
         // An owner's agent publishes what their factory shares with peers (a worker owns none).
         if profile.config.owner.is_none() {
             config.publisher = Some(proofkin::factory::catalog::ProfilePublisher::new(
