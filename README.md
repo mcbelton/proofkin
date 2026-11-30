@@ -281,12 +281,20 @@ profile is a private identity:
   next-task-id   the next id for the tasks this agent gives peers (ids go on after a restart)
 ```
 
-Tokens and API keys are stored in the OS credential store (Windows Credential Manager,
-macOS Keychain, Linux Secret Service) under `proofkin` / `<profile>/<provider>`, next to
-the profile's identity key (`<profile>/identity`). Where no OS credential store is
-available (headless Linux, WSL, containers), or with `PROOFKIN_SECRET_STORE=file`, they
+Profiles in the default profiles folder, including those under `PROOFKIN_HOME` or from
+before the rename, store tokens, API keys and identity keys in the OS credential store
+(Windows Credential Manager, macOS Keychain, Linux Secret Service) when available. They
+use service `proofkin` (suffixed with `:<PROOFKIN_HOME>` when set) and entries such as
+`<profile>/<provider>` and `<profile>/identity`.
+
+For profiles opened in other folders, when no OS credential store is available, or when
+`PROOFKIN_SECRET_STORE=file` is set, secrets
 are kept in owner-only files (`0600`) in `<profile>\secrets\` instead; `proofkin doctor`
 shows which store is used. The allowlist is `<profile>\peers.json`.
+
+`PROOFKIN_SECRET_STORE=keyring` forces the OS credential store. A profile outside the
+default profiles folder then uses a service scoped to its folder, not the service of
+the default profiles.
 
 **Isolation guarantees**
 
@@ -308,13 +316,13 @@ shows which store is used. The allowlist is `<profile>\peers.json`.
 | Provider | Command | What it does |
 | --- | --- | --- |
 | `copilot` | `proofkin auth login copilot --profile P --gh-user <login> [--host <ghe-host>]` | Uses that GitHub CLI account's token (fetched from `gh` each time the agent starts) |
-| `copilot` | `proofkin auth login copilot --profile P --token [--host <ghe-host>]` | Prompts for a GitHub token (fine-grained PAT with *Copilot Requests*, or a `gho_` OAuth token) and stores it in the OS credential store |
+| `copilot` | `proofkin auth login copilot --profile P --token [--host <ghe-host>]` | Prompts for a GitHub token (fine-grained PAT with *Copilot Requests*, or a `gho_` OAuth token) and saves it in the profile's secret store |
 | `claude` | `proofkin auth login claude --profile P` | Browser sign-in (`claude auth login`) into the profile's own Claude config dir |
 | `claude` | `proofkin auth login claude --profile P --api-key` | Prompts for an Anthropic API key |
 | `claude` | `proofkin auth login claude --profile P --token` | Prompts for a long-lived OAuth token from `claude setup-token` |
 | `codex` | `proofkin auth login codex --profile P` | Browser sign-in (`codex login`) into the profile's own `CODEX_HOME` |
 | `codex` | `proofkin auth login codex --profile P --api-key` | Prompts for an OpenAI API key (saved by `codex login --with-api-key`) |
-| `workiq` | `proofkin auth login workiq --profile P --tenant <id-or-domain> --client-id <app-id>` | Microsoft 365 work context: signs in to Entra ID in your browser (authorization code with PKCE, redirected to a loopback port on localhost; the address is printed too) and keeps the refresh token in the OS credential store |
+| `workiq` | `proofkin auth login workiq --profile P --tenant <id-or-domain> --client-id <app-id>` | Microsoft 365 work context: signs in to Entra ID in your browser (authorization code with PKCE, redirected to a loopback port on localhost; the address is printed too) and keeps the refresh token in the profile's secret store |
 | `workiq` | `proofkin auth login workiq --profile P --tenant <id-or-domain> --client-id <app-id> --device-code` | Same, for machines without a browser: prints a web address and a code to enter on another device |
 | `workiq` | `proofkin auth login workiq --profile P --cli [--account <email>] [--cli-path <path>]` | Same Work IQ, through Microsoft's Work IQ CLI instead (install it with `npm install -g @microsoft/workiq`). The sign-in finds the CLI: `--cli-path`, else `workiq` on the PATH, else in npm's global folder (`npm prefix -g`; a Node version manager such as nvm keeps that folder off the PATH), and saves where it is, so agents start the same one; only when there is none does Proofkin use `npx -y @microsoft/workiq`. It runs `workiq mcp` (with `--account <email>` when you give one; else the CLI's default account) and talks to it over stdio. The CLI signs in by itself with its own app, which your tenant's admin must have approved, and picks the tenant from the account, so Proofkin keeps no token. `auth status` names the account: the one you gave, else the CLI's default account (`workiq config show`). The CLI doesn't get the agent's provider credentials (`GH_TOKEN`, `ANTHROPIC_API_KEY` and so on). If the CLI says its EULA isn't accepted, run `workiq accept-eula` yourself; Proofkin never accepts it for you. The web UI's **Work IQ** card signs in through the Work IQ CLI too, with the same account and CLI path (see [Web UI](#web-ui)) |
 
@@ -490,8 +498,8 @@ of its log), with **Start**/**Stop**, **Starts with this agent** and **Delete**.
 
 Agents connect with [iroh](https://iroh.computer):
 
-- **Identity:** each profile has an ed25519 key, created on first use and kept in the OS
-  credential store. Its public half, the **endpoint id**, is the agent's address. QUIC/TLS
+- **Identity:** each profile has an ed25519 key, created on first use and kept in its
+  secret store. Its public half, the **endpoint id**, is the agent's address. QUIC/TLS
   proves every connection really comes from that key.
 - **Reachability:** agents behind home or office NAT connect directly using UDP hole
   punching; if that fails, traffic goes through public iroh relays over HTTPS (still
@@ -3335,7 +3343,7 @@ ask @workiq What changed in the launch plan this week?
 - Every call is audited (`workiq-audit.jsonl`: the tool, purpose, audience, counts and ids,
   never the query text) and held to the budgets. Signed evidence records the Work IQ context
   a step had by its hash, never its content.
-- The hosted refresh token stays in the OS credential store; the CLI keeps its own sign-in.
+- The hosted refresh token stays in the profile's secret store; the CLI keeps its own sign-in.
   Work IQ content is put in an external-content envelope that the model is told not to obey.
 
 ### 5. Test it against your tenant
@@ -3877,7 +3885,7 @@ Workflow for a change:
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`), with per-access tool allowlists and the path-checking permission handler
 - [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan
-- [src/profile.rs](src/profile.rs): profiles: private provider homes, OS credential store secrets, environment isolation, digital workers (owner accounts, role), one agent per profile
+- [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner
 - [src/auth.rs](src/auth.rs): `auth login/status/logout` for Copilot, Claude and Codex
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)

@@ -1,10 +1,9 @@
 //! `proofkin workiq doctor` against a fake Work IQ (discovery document and MCP endpoint) and a
-//! fake Entra token endpoint. Its own test binary because the tests use the file secret store,
-//! chosen through the environment.
+//! fake Entra token endpoint.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Path as UrlPath, State};
@@ -19,16 +18,6 @@ use proofkin::workiq::{Endpoints, Who};
 use serde_json::{Value, json};
 
 const TENANT_ID: &str = "11111111-2222-3333-4444-555555555555";
-
-static FILE_STORE: Once = Once::new();
-
-fn use_file_secret_store() {
-    FILE_STORE.call_once(|| {
-        // SAFETY: every test calls this first and `call_once` makes the others wait for it,
-        // so nothing in this binary reads the environment while it is changed.
-        unsafe { std::env::set_var("PROOFKIN_SECRET_STORE", "file") };
-    });
-}
 
 struct Fake {
     discovery: Mutex<(u16, Value)>,
@@ -180,7 +169,6 @@ fn account() -> WorkIqAccount {
 
 /// A profile signed in to Work IQ (hosted) with a refresh token.
 fn signed_in(root: &Path) -> Profile {
-    use_file_secret_store();
     let mut profile = Profile::open_in(root, "alice").unwrap();
     profile.config.workiq = Some(account());
     profile.set_workiq_refresh_token("refresh-0").unwrap();
@@ -288,7 +276,6 @@ async fn a_discovery_document_without_the_resource_and_its_servers_fails() {
 #[tokio::test]
 async fn a_profile_that_is_not_signed_in_is_told_to_sign_in() {
     let (fake, endpoints) = start().await;
-    use_file_secret_store();
     let root = tempfile::tempdir().unwrap();
     let alice = Profile::open_in(root.path(), "alice").unwrap();
 

@@ -1456,12 +1456,6 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     assert!(!link_path.exists());
 }
 
-fn invite_profile(home: &std::path::Path, role: &str) -> Profile {
-    // The OS credential store keys identities by profile name, not by temp directory.
-    let name = format!("ui-invite-{role}-{}", uuid::Uuid::new_v4().simple());
-    Profile::open_in(home, &name).unwrap()
-}
-
 async fn invite_page(profile: &Profile) -> ChatPage {
     let mut config = AgentConfig::new(&profile.name, profile.identity().unwrap());
     config.network = Network::Local;
@@ -1531,7 +1525,7 @@ async fn open_machine_invites(page: &ChatPage) -> Value {
 #[tokio::test]
 async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity() {
     let home = tempfile::tempdir().unwrap();
-    let profile = invite_profile(home.path(), "boss");
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
     let page = invite_page(&profile).await;
     let mut events = page.events("/api/events").await;
     let setup = json!({
@@ -1621,7 +1615,7 @@ async fn a_machine_invite_code_is_returned_once_and_never_in_state_or_activity()
 #[tokio::test]
 async fn the_open_invite_list_omits_revoked_and_expired_invites() {
     let home = tempfile::tempdir().unwrap();
-    let profile = invite_profile(home.path(), "boss");
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
     let page = invite_page(&profile).await;
     let created = page.call("POST", "/api/invites", Some(json!({}))).await;
     assert_eq!(created.status, 200, "{}", created.body);
@@ -1659,9 +1653,9 @@ async fn the_open_invite_list_omits_revoked_and_expired_invites() {
 #[tokio::test]
 async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setup() {
     let home = tempfile::tempdir().unwrap();
-    let profile = invite_profile(home.path(), "boss");
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
     let page = invite_page(&profile).await;
-    let mut worker = invite_profile(home.path(), "worker");
+    let mut worker = Profile::open_in(home.path(), "worker").unwrap();
     worker.config.owner = Some(profile.name.clone());
     let worker_page = invite_page(&worker).await;
     let state = worker_page.call("GET", "/api/state", None).await.json();
@@ -8326,8 +8320,6 @@ async fn call_ui(
 /// at a path of its own, checked by the doctor, given budgets, and signed out again.
 #[tokio::test]
 async fn the_workiq_api_signs_in_through_the_cli_runs_the_doctor_sets_budgets_and_signs_out() {
-    // A name of its own: where there is an OS credential store, signing in and out deletes
-    // the profile's Work IQ token there (this one never had one).
     let name = "proofkin-ui-test-workiq";
     let home = tempfile::tempdir().unwrap();
     let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

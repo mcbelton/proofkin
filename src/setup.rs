@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use crate::agent::{Agent, AgentConfig};
 use crate::llm::Provider;
 use crate::llm::copilot::find_copilot_cli;
-use crate::profile::{Profile, data_root};
+use crate::profile::{Profile, SecretStore, data_root};
 
 /// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`.
 const BRIDGE_FILES: &[(&str, &str)] = &[
@@ -191,10 +191,6 @@ pub async fn doctor(bridge: &Path) -> Result<bool> {
     };
 
     let profiles = Profile::list()?;
-    println!(
-        "  info secret store         {}",
-        crate::profile::SecretStore::current().describe()
-    );
     if profiles.is_empty() {
         println!("  no profiles yet; start your agent with: proofkin --name <you> --ui");
     }
@@ -207,8 +203,9 @@ pub async fn doctor(bridge: &Path) -> Result<bool> {
             .collect();
         let peers = profile.trust().map(|t| t.peers.len()).unwrap_or(0);
         println!(
-            "  profile {name:<14} providers: [{}], allowlisted peers: {peers}",
-            signed.join(", ")
+            "  profile {name:<14} providers: [{}], allowlisted peers: {peers}, secrets: {}",
+            signed.join(", "),
+            SecretStore::for_profile(&profile).describe()
         );
         println!(
             "  workiq  {name:<14} {}",

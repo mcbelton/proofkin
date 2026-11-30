@@ -1,10 +1,9 @@
-//! The Work IQ account and its token source, against a fake Entra token endpoint. Its own test
-//! binary because the tests use the file secret store, chosen through the environment.
+//! The Work IQ account and its token source, against a fake Entra token endpoint.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -18,16 +17,6 @@ use proofkin::workers::{WorkerSpec, create};
 use proofkin::workiq::account::{HostedTokens, SCOPE, describe, logout};
 use proofkin::workiq::{Class, TokenSource, Who, WorkIqError};
 use serde_json::{Value, json};
-
-static FILE_STORE: Once = Once::new();
-
-fn use_file_secret_store() {
-    FILE_STORE.call_once(|| {
-        // SAFETY: every test calls this first and `call_once` makes the others wait for it,
-        // so nothing in this binary reads the environment while it is changed.
-        unsafe { std::env::set_var("PROOFKIN_SECRET_STORE", "file") };
-    });
-}
 
 #[derive(Default)]
 struct Entra {
@@ -143,7 +132,6 @@ fn hosted() -> WorkIqConnection {
 
 /// A profile signed in to Work IQ with the refresh token `refresh_token`.
 fn signed_in(root: &Path, name: &str, refresh_token: &str) -> Profile {
-    use_file_secret_store();
     let mut profile = Profile::open_in(root, name).unwrap();
     profile.config.workiq = Some(account(hosted()));
     profile.set_workiq_refresh_token(refresh_token).unwrap();
