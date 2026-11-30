@@ -2199,8 +2199,8 @@ pub enum StepState {
         /// The model that did the work, as `peer` said.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        /// What its card and result say about where it ran: a step that checks
-        /// another step's work ran on the peer that made it, as no other member could.
+        /// What its card and report say about where it ran: a handoff, or a step
+        /// that checked work on the peer that made it, as no other member could.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -3202,6 +3202,18 @@ pub fn choose_peer(
     made_by: Option<&str>,
     history: &CheckHistory,
 ) -> Result<Choice> {
+    choose_peer_with_pending(step, peers, squads, busy, &HashMap::new(), made_by, history)
+}
+
+fn choose_peer_with_pending(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    busy: &HashMap<String, usize>,
+    pending_by_machine: &HashMap<String, u64>,
+    made_by: Option<&str>,
+    history: &CheckHistory,
+) -> Result<Choice> {
     // The same test as the plan check: provider, folder, checks, access, MCP servers.
     let capable = |p: &&PeerInfo| unable(step, p).is_none();
     match &step.target {
@@ -3232,7 +3244,8 @@ pub fn choose_peer(
             {
                 pool.retain(|p| p.name != by);
             }
-            let (peer, why) = pick_member(step, &pool, busy, history).ok_or_else(|| {
+            let best = pick_member(step, &pool, busy, pending_by_machine, history);
+            let (peer, why) = best.ok_or_else(|| {
                 let reasons: Vec<String> = online.iter().filter_map(|p| unable(step, p)).collect();
                 anyhow!(
                     "no online member of squad #{name} can run it{}",
@@ -3255,13 +3268,20 @@ fn pick_member<'a>(
     step: &Step,
     pool: &[&'a PeerInfo],
     busy: &HashMap<String, usize>,
+    pending_by_machine: &HashMap<String, u64>,
     history: &CheckHistory,
 ) -> Option<(&'a PeerInfo, Option<String>)> {
-    let load = |p: &PeerInfo| busy.get(&p.name).copied().unwrap_or(0);
+    let load = |peer: &PeerInfo| busy.get(&peer.name).copied().unwrap_or(0);
+    let pending = |machine: &crate::protocol::MachineInfo| {
+        pending_by_machine
+            .get(machine.id.as_str())
+            .copied()
+            .unwrap_or(0)
+    };
     let machine_load = |peer: &PeerInfo| {
         peer.machine
             .as_ref()
-            .map_or_else(|| load(peer) as u64, |m| m.load())
+            .map_or_else(|| load(peer) as u64, |m| m.load() + pending(m))
     };
     let by_tasks = |members: &[&'a PeerInfo]| {
         members
@@ -3277,7 +3297,7 @@ fn pick_member<'a>(
     };
     let machine_reason = |picked: &PeerInfo, rival: &PeerInfo| {
         if machine_load(picked) < machine_load(rival) {
-            lighter_machine(picked, rival)
+            lighter_machine(picked, rival, pending)
         } else {
             None
         }
@@ -3335,18 +3355,30 @@ fn pick_member<'a>(
     Some((picked, why))
 }
 
-fn lighter_machine(picked: &PeerInfo, rival: &PeerInfo) -> Option<String> {
+fn lighter_machine(
+    picked: &PeerInfo,
+    rival: &PeerInfo,
+    pending: impl Fn(&crate::protocol::MachineInfo) -> u64,
+) -> Option<String> {
+    let summary = |machine: &crate::protocol::MachineInfo| {
+        let mut summary = machine.summary();
+        let pending = pending(machine);
+        if pending > 0 {
+            summary.push_str(&format!(", {pending} pending from this agent"));
+        }
+        summary
+    };
     if let Some(machine) = &picked.machine {
         return Some(format!(
             "this machine has less work than {}'s ({})",
             rival.name,
-            machine.summary()
+            summary(machine)
         ));
     }
     rival
         .machine
         .as_ref()
-        .map(|machine| format!("{}'s machine is busier ({})", rival.name, machine.summary()))
+        .map(|machine| format!("{}'s machine is busier ({})", rival.name, summary(machine)))
 }
 
 /// A finished step a later one builds on: what it was asked, and what it returned.
@@ -4160,6 +4192,9 @@ pub enum SentWork {
         task: Box<LlmTask>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<Origin>,
+        /// The first member's stop, if this was sent to take over its work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<Handoff>,
     },
     /// An approval request.
     Approval {
@@ -4297,23 +4332,35 @@ pub async fn run_plan(
     run_plan_with(agent, squads, plan, &RunContext::default(), on_update).await
 }
 
-/// How busy each of `peers` is, by name: the tasks it reports running or queueing
-/// for other agents, plus those this agent gave it and is waiting for.
-fn load(agent: &Agent, peers: &[PeerInfo]) -> HashMap<String, usize> {
-    peers
-        .iter()
-        .map(|p| {
-            let others = p.load.map_or(0, |l| {
-                (l.running as usize)
-                    .saturating_add(l.queued as usize)
-                    .saturating_sub(l.yours as usize)
-            });
-            (
-                p.name.clone(),
-                others.saturating_add(agent.pending_to(p.id)),
-            )
-        })
-        .collect()
+#[derive(Default)]
+struct Loads {
+    by_peer: HashMap<String, usize>,
+    pending_by_machine: HashMap<String, u64>,
+}
+
+fn loads(agent: &Agent, peers: &[PeerInfo]) -> Loads {
+    let mut loads = Loads::default();
+    for peer in peers {
+        let pending = agent.pending_to(peer.id);
+        let others = peer.load.map_or(0, |load| {
+            (load.running as usize)
+                .saturating_add(load.queued as usize)
+                .saturating_sub(load.yours as usize)
+        });
+        loads
+            .by_peer
+            .insert(peer.name.clone(), others.saturating_add(pending));
+        if pending > 0
+            && let Some(machine) = &peer.machine
+        {
+            // Count dispatches as soon as we send them, before another report can arrive.
+            *loads
+                .pending_by_machine
+                .entry(machine.id.clone())
+                .or_default() += pending as u64;
+        }
+    }
+    loads
 }
 
 /// Why a squad step may move to another member: it never ran on its peer (refused,
@@ -4330,6 +4377,71 @@ pub fn movable(result: &Result<Delivered>) -> Option<String> {
         Err(e) if e.downcast_ref::<crate::agent::PeerGone>().is_some() => Some(format!("{e:#}")),
         _ => None,
     }
+}
+
+enum StepMove<'a> {
+    Unstarted(String),
+    Stopped { result: &'a Delivered, why: &'a str },
+}
+
+fn step_move<'a>(
+    step: &Step,
+    result: &'a Result<Delivered>,
+    handed_on: bool,
+) -> Option<StepMove<'a>> {
+    if !matches!(step.target, Target::Squad(_)) || handed_on {
+        return None;
+    }
+    if let Ok(result) = result
+        && !result.ok
+        && !result.refused
+        && (result.evidence.is_none() || result.verified)
+        && let Some(why) = result.stopped.as_deref()
+    {
+        return Some(StepMove::Stopped { result, why });
+    }
+    movable(result).map(StepMove::Unstarted)
+}
+
+/// The first member's part of a handed-on step, kept even if the boss restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    peer: String,
+    why: String,
+}
+
+impl Handoff {
+    fn note(&self) -> String {
+        format!("handed on: {} stopped: {}", self.peer, self.why)
+    }
+
+    fn prompt(&self, applied: bool) -> String {
+        let stop = format!(
+            "Another member ({}) worked on this and stopped: {}.",
+            self.peer,
+            self.why.trim_end_matches('.')
+        );
+        let next = if applied {
+            "Its work is applied in your workspace: go on from it."
+        } else {
+            "It sent no patch of its work: go on with the task."
+        };
+        let stop = crate::boundary::wrap("squad member's stop reason", &stop);
+        format!("{stop}\n{next}")
+    }
+}
+
+struct KeptWork {
+    patch: Option<String>,
+    labels: Vec<String>,
+}
+
+#[derive(Default)]
+struct StepRoute {
+    tried: HashSet<String>,
+    moved: Option<String>,
+    handoff: Option<Handoff>,
+    kept: Option<KeptWork>,
 }
 
 /// A step's work: its result, to come.
@@ -4352,7 +4464,7 @@ fn rejoin(
         .and_then(|id| id.parse::<EndpointId>().ok());
     agent.keep_on_exit(sent.task_id);
     let work: Work = match (sent.work, peer) {
-        (SentWork::Task { task, origin }, Some(peer)) => {
+        (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
             Box::pin(delegation.finish(retro.clone().reporting(step.to_owned(), progress.clone())))
         }
@@ -4490,11 +4602,14 @@ pub fn result_labels(state: &StepState) -> Option<Vec<String>> {
     else {
         return None;
     };
-    let mut labels: Vec<String> = Vec::new();
-    for part in &evidence.context {
-        labels = union_labels(&labels, &part.labels);
-    }
+    let labels = evidence_labels(evidence);
     (!labels.is_empty()).then_some(labels)
+}
+
+fn evidence_labels(evidence: &Evidence) -> Vec<String> {
+    evidence.context.iter().fold(Vec::new(), |labels, part| {
+        union_labels(&labels, &part.labels)
+    })
 }
 
 /// `plan` with each finished step marked with the labels its result holds (see
@@ -4618,6 +4733,7 @@ fn ask_workiq(
             patch: None,
             verified: false,
             refused: false,
+            stopped: None,
             model: None,
             usage: None,
         })
@@ -4765,6 +4881,7 @@ fn apply_changes(
             patch: None,
             verified: false,
             refused: false,
+            stopped: None,
             model: None,
             usage: None,
         })
@@ -4815,7 +4932,7 @@ fn pick_peer(
     step: &Step,
     squads: &SquadStore,
     ctx: &RunContext,
-    tried: Option<&HashSet<String>>,
+    route: Option<&StepRoute>,
     states: &BTreeMap<String, StepState>,
     history: &CheckHistory,
 ) -> Result<Choice> {
@@ -4826,13 +4943,42 @@ fn pick_peer(
     {
         bail!("{name} handed this work down, so it isn't given back to it");
     }
+    // Pending tasks on a machine count even if their peer can't take this step.
+    let loads = loads(agent, &all);
+    let kept = route.and_then(|route| route.kept.as_ref());
+    let recipients = kept
+        .filter(|work| !work.labels.is_empty())
+        .map(|_| fresh_recipients(agent, ctx));
     let peers: Vec<PeerInfo> = all
         .into_iter()
         .filter(|p| !ctx.chain.contains(&p.id))
-        .filter(|p| !tried.is_some_and(|t| t.contains(&p.name)))
+        .filter(|p| !route.is_some_and(|route| route.tried.contains(&p.name)))
+        .filter(|p| {
+            kept.is_none_or(|work| {
+                let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+                admits_step(p, step)
+                    && (work.patch.is_none()
+                        || p.shares.iter().any(|share| {
+                            share.name == folder
+                                && share.worktrees
+                                && share.access >= crate::llm::Access::WorkspaceWrite
+                        }))
+                    && recipients.as_ref().is_none_or(|r| {
+                        r.refusal_for_labels(step, &work.labels, &p.name, &p.id)
+                            .is_none()
+                    })
+            })
+        })
         .collect();
-    let by = made_by(step, states);
-    choose_peer(step, &peers, squads, &load(agent, &peers), by, history)
+    choose_peer_with_pending(
+        step,
+        &peers,
+        squads,
+        &loads.by_peer,
+        &loads.pending_by_machine,
+        made_by(step, states),
+        history,
+    )
 }
 
 /// The peer that made the work `step` checks (`apply=`), as that step's finished state
@@ -4876,7 +5022,11 @@ pub fn squad_choice(
     step.effort = task.effort.clone();
     let ctx = RunContext::default();
     let (states, history) = (BTreeMap::new(), CheckHistory::default());
-    pick_peer(agent, &step, squads, &ctx, Some(tried), &states, &history)
+    let route = StepRoute {
+        tried: tried.clone(),
+        ..StepRoute::default()
+    };
+    pick_peer(agent, &step, squads, &ctx, Some(&route), &states, &history)
 }
 
 /// A sign-off sent these steps back. A worker only knows about its attempts within
@@ -4893,8 +5043,9 @@ pub struct ReviewRound {
 /// [`run_plan`] as part of `ctx`: each step's request says which run and step it is,
 /// running steps report what their peer last said it is doing, squad steps go to the
 /// member with the least work (counting other agents' tasks) and move to another
-/// member when theirs refuses or drops them, and `timeout=` cancels a step (on every
-/// level below it too) that takes too long.
+/// member when theirs refuses or drops them. When a member stops after starting,
+/// another member can take over once with its kept work. `timeout=` cancels a step
+/// (on every level below it too) that takes too long.
 pub async fn run_plan_with(
     agent: &Agent,
     squads: &SquadStore,
@@ -4966,9 +5117,7 @@ pub(crate) async fn run_plan_reporting(
     let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
-    // Squad members a step moved away from, and why it last moved.
-    let mut tried: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut moved: HashMap<String, String> = HashMap::new();
+    let mut routes: HashMap<String, StepRoute> = HashMap::new();
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: HashMap<String, String> = HashMap::new();
     let mut chain: Vec<String> = ctx.chain.iter().map(ToString::to_string).collect();
@@ -5027,6 +5176,19 @@ pub(crate) async fn run_plan_reporting(
                                 Some(signoff_steps(plan, &ancestors(plan, &step.id), &states));
                         }
                     }
+                    let resumed = "taken up again after this agent restarted";
+                    let progress = if let SentWork::Task {
+                        handoff: Some(handoff),
+                        ..
+                    } = &sent.work
+                    {
+                        let route = routes.entry(step.id.clone()).or_default();
+                        route.tried.insert(handoff.peer.clone());
+                        route.handoff = Some(handoff.clone());
+                        format!("{}; {resumed}", handoff.note())
+                    } else {
+                        resumed.to_owned()
+                    };
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -5044,10 +5206,7 @@ pub(crate) async fn run_plan_reporting(
                     }
                     let state = StepState::Running {
                         peer: peer_name.clone(),
-                        progress: Some(Progress::new(
-                            Phase::Running,
-                            "taken up again after this agent restarted",
-                        )),
+                        progress: Some(Progress::new(Phase::Running, progress)),
                     };
                     on_update(&step.id, &state, None);
                     states.insert(step.id.clone(), state);
@@ -5284,8 +5443,8 @@ pub(crate) async fn run_plan_reporting(
                         Box::pin(ask_workiq(ctx, step, crate::boundary::guard(&question))),
                     )
                 } else {
-                    let avoid = tried.get(&step.id);
-                    let picked = pick_peer(agent, step, squads, ctx, avoid, &states, &history);
+                    let route = routes.get(&step.id);
+                    let picked = pick_peer(agent, step, squads, ctx, route, &states, &history);
                     let peer = match picked {
                         Ok(choice) => {
                             note = choice.note;
@@ -5300,11 +5459,12 @@ pub(crate) async fn run_plan_reporting(
                             continue;
                         }
                     };
-                    // Done again for a sign-off: its earlier work goes with it, with its labels.
-                    let again_labels = reworks
-                        .get(&step.id)
-                        .map(|r| r.labels.clone())
-                        .unwrap_or_default();
+                    // Earlier work goes with its Microsoft 365 labels, even on a handoff.
+                    let rework = reworks.get(&step.id);
+                    let mut again_labels = rework.map(|r| r.labels.clone()).unwrap_or_default();
+                    if let Some(kept) = route.and_then(|route| route.kept.as_ref()) {
+                        again_labels = union_labels(&again_labels, &kept.labels);
+                    }
                     if let Some(why) = m365_refusal(
                         agent,
                         ctx,
@@ -5410,19 +5570,33 @@ pub(crate) async fn run_plan_reporting(
                     }
                     // Done again for the changes a sign-off's approver asked for, or for what a
                     // failed step found in its work: from its earlier work, with their note.
-                    if let Some(rework) = reworks.remove(&step.id) {
+                    if let Some(rework) = rework {
                         task.patch = rework.patch.clone().or(task.patch.take());
-                        task.prompt = format!("{}\n\n{}", task.prompt, rework_text(&rework));
-                        // What a failed step found is external content.
+                        task.prompt = format!("{}\n\n{}", task.prompt, rework_text(rework));
+                        if legacy_review_progress || !rework.found.is_empty() {
+                            again = Some(rework_progress(rework));
+                        }
+                    }
+                    let route = routes.get_mut(&step.id);
+                    let handoff = route.as_ref().and_then(|route| route.handoff.clone());
+                    if let Some(kept) = route.and_then(|route| route.kept.take())
+                        && let Some(handoff) = &handoff
+                    {
+                        task.prompt = format!(
+                            "{}\n\n{}",
+                            task.prompt,
+                            handoff.prompt(kept.patch.is_some())
+                        );
+                        // Its diff includes any earlier work applied to the stopped task.
+                        task.patch = kept.patch.or(task.patch.take());
+                    }
+                    if rework.is_some() || handoff.is_some() {
                         let guarded = crate::boundary::guard(&task.prompt);
                         let shift = guarded.len() - task.prompt.len();
                         for context in &mut task.context {
                             context.start += shift;
                         }
                         task.prompt = guarded;
-                        if legacy_review_progress || !rework.found.is_empty() {
-                            again = Some(rework_progress(&rework));
-                        }
                     }
                     if let Some(levels) = step.team {
                         task.team = Some(crate::team::TeamRequest {
@@ -5485,6 +5659,7 @@ pub(crate) async fn run_plan_reporting(
                                 work: SentWork::Task {
                                     task: Box::new(task),
                                     origin: Some(origin),
+                                    handoff,
                                 },
                             },
                         );
@@ -5495,14 +5670,19 @@ pub(crate) async fn run_plan_reporting(
                         .reporting(step.id.clone(), progress_tx.clone());
                     (peer.name, Box::pin(delegation.finish(progress)))
                 };
-                // Its card says why it moved here or is done again, why it went to this squad
-                // member, and where it runs when that needs saying.
-                let said = moved
-                    .remove(&step.id)
+                // Its card says why it moved, was handed on or is done again, and why
+                // it went to this member when that needs saying.
+                let route = routes.get_mut(&step.id);
+                let handed = route.as_ref().and_then(|route| route.handoff.as_ref());
+                let handed = handed.map(Handoff::note);
+                let said = route
+                    .and_then(|route| route.moved.take())
                     .map(|why| format!("moved here: {why}"))
                     .or(again);
-                let parts: Vec<String> =
-                    [said, reason, note.clone()].into_iter().flatten().collect();
+                let parts: Vec<String> = [handed, said, reason, note.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 let text = (!parts.is_empty()).then(|| parts.join("; "));
                 match note {
                     Some(note) => notes.insert(step.id.clone(), note),
@@ -5529,21 +5709,34 @@ pub(crate) async fn run_plan_reporting(
                 };
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
-                // A squad step its peer never ran (or lost) goes to another member.
-                if matches!(step.target, Target::Squad(_))
-                    && let Some(why) = movable(&result)
-                {
-                    let seen = tried.entry(id.clone()).or_default();
-                    seen.insert(peer.clone());
-                    let seen = seen.clone();
-                    let next = pick_peer(agent, step, squads, ctx, Some(&seen), &states, &history);
+                let handed = routes.get(&id).is_some_and(|route| route.handoff.is_some());
+                if let Some(movement) = step_move(step, &result, handed) {
+                    let route = routes.entry(id.clone()).or_default();
+                    route.tried.insert(peer.clone());
+                    if let StepMove::Stopped { result, .. } = &movement {
+                        route.kept = Some(KeptWork {
+                            patch: result.patch.clone(),
+                            labels: result.evidence.as_ref().map(evidence_labels).unwrap_or_default(),
+                        });
+                    }
+                    let next = pick_peer(agent, step, squads, ctx, Some(route), &states, &history);
                     if next.is_ok() {
-                        moved.insert(id.clone(), format!("{peer}: {why}"));
+                        match movement {
+                            StepMove::Unstarted(why) => route.moved = Some(format!("{peer}: {why}")),
+                            StepMove::Stopped { why, .. } => {
+                                route.handoff = Some(Handoff {
+                                    peer: peer.clone(),
+                                    why: why.to_owned(),
+                                });
+                            }
+                        }
                         ctx.retro.moved(&id);
                         states.insert(id, StepState::Waiting);
                         continue;
                     }
+                    route.kept = None;
                 }
+                reworks.remove(&id);
                 let state = match result {
                     Ok(delivered) if step.approve && changes_asked(&delivered).is_some() => {
                         let (by, note) = changes_asked(&delivered).unwrap_or_default();
@@ -5621,7 +5814,14 @@ pub(crate) async fn run_plan_reporting(
                     },
                     Err(e) => StepState::failed(Some(peer), format!("{e:#}")),
                 };
-                let state = state.noted(notes.remove(&id));
+                let note = notes.remove(&id);
+                let handoff = routes.get(&id).and_then(|route| route.handoff.as_ref());
+                let note = match (handoff, note) {
+                    (Some(handoff), Some(note)) => Some(format!("{}; {note}", handoff.note())),
+                    (Some(handoff), None) => Some(handoff.note()),
+                    (None, note) => note,
+                };
+                let state = state.noted(note);
                 on_update(&id, &state, None);
                 states.insert(id, state);
                 // A step ended: squads go by what its checks did, and by runs saved since.
@@ -5632,8 +5832,11 @@ pub(crate) async fn run_plan_reporting(
                     history.with_run(&plan.steps, &states);
                 }
             }
-            Some((id, progress)) = progress_rx.recv() => {
+            Some((id, mut progress)) = progress_rx.recv() => {
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
+                    if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
+                        progress.text = format!("{}; {}", handoff.note(), progress.text);
+                    }
                     let state = StepState::Running {
                         peer: peer.clone(),
                         progress: Some(progress),
@@ -8089,6 +8292,33 @@ p after a pr @bob:app {option}"
     }
 
     #[test]
+    fn only_a_squad_step_that_has_not_been_handed_on_can_continue_stopped_work() {
+        let stopped = Ok(Delivered {
+            stopped: Some("the model ran out of time".into()),
+            patch: Some("kept diff".into()),
+            ..Delivered::default()
+        });
+        let failed_check = Ok(Delivered {
+            output: "check failed: assertion failed".into(),
+            patch: Some("kept diff".into()),
+            ..Delivered::default()
+        });
+        for squad in ["devs", "any"] {
+            let plan = Plan::parse(&format!("work #{squad} do it")).unwrap();
+            let step = &plan.steps[0];
+            assert!(matches!(
+                step_move(step, &stopped, false),
+                Some(StepMove::Stopped { result, why: "the model ran out of time" })
+                    if result.patch.as_deref() == Some("kept diff")
+            ));
+            assert!(step_move(step, &stopped, true).is_none());
+            assert!(step_move(step, &failed_check, false).is_none());
+        }
+        let named = Plan::parse("work @worker do it").unwrap();
+        assert!(step_move(&named.steps[0], &stopped, false).is_none());
+    }
+
+    #[test]
     fn squad_steps_pick_the_least_busy_capable_member() {
         let peer = |name: &str, providers: Vec<Provider>, shares: &[&str]| PeerInfo {
             name: name.into(),
@@ -9617,6 +9847,7 @@ p after a pr @bob:app {option}"
             patch: None,
             verified: false,
             refused: false,
+            stopped: None,
             model: None,
             usage: None,
         };

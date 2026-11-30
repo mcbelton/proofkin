@@ -2848,6 +2848,7 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
             done.output
         );
     }
+    assert!(done.stopped.is_none());
     assert!(!done.output.contains("Old note"));
     assert!(!done.output.contains("Extra detail"));
     assert!(
@@ -2883,6 +2884,10 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
     );
     assert_eq!(failed.evidence.as_ref().unwrap().attempts, 1);
     assert_eq!(why, "Copilot task failed: timed out after 1200s");
+    assert_eq!(
+        failed.stopped.as_deref(),
+        Some("the model's run stopped: Copilot task failed: timed out after 1200s")
+    );
     let branch = kept.split_once(", commit ").unwrap().0;
     assert!(branch.starts_with("p2p/boss/"), "{branch}");
     let shown = std::process::Command::new("git")
@@ -2943,6 +2948,8 @@ async fn a_machine_check_failure_stops_and_keeps_work_without_spending_an_attemp
         assert!(!result.ok && result.verified, "{result:?}");
         let evidence = result.evidence.unwrap();
         assert_eq!(evidence.checks[0].exit_code, Some(1));
+        let reason = stopped.map(|why| format!("check {name} {why}"));
+        assert_eq!(result.stopped, reason);
         if let Some(why) = stopped {
             assert!(
                 result
@@ -8560,6 +8567,132 @@ async fn squad_steps_move_to_another_member_when_theirs_refuses_them() {
     );
 }
 
+#[tokio::test]
+async fn a_squad_step_continues_from_a_stopped_members_work() {
+    const WHY: &str = "the model's run stopped: Copilot task failed: timed out after 1200s";
+    struct HandoffExecutor {
+        stops: bool,
+    }
+
+    #[async_trait]
+    impl Executor for HandoffExecutor {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+            let file = ctx.workspace.join("README.md");
+            if self.stops {
+                std::fs::write(&file, "kept first member's work\n")?;
+                anyhow::bail!("Copilot task failed: timed out after 1200s");
+            }
+            anyhow::ensure!(
+                task.prompt.contains(&format!(
+                    "Another member (m1) worked on this and stopped: {WHY}."
+                )) && task
+                    .prompt
+                    .contains("Its work is applied in your workspace: go on from it."),
+                "the next member wasn't told to go on: {}",
+                task.prompt
+            );
+            let merged = std::fs::read_to_string(&file)?;
+            anyhow::ensure!(
+                merged.contains("kept first member's work")
+                    && merged.contains("new repository text"),
+                "the next member didn't get the earlier work merged onto its latest commit: {merged}"
+            );
+            resolve_conflicts(&ctx.workspace)?;
+            std::fs::write(ctx.workspace.join("finished.txt"), "finished\n")?;
+            Ok(Ran::new("finished from the first member's work", None))
+        }
+    }
+
+    let first_repo = git_repo();
+    let current_repo = tempfile::tempdir().unwrap();
+    git(
+        current_repo.path(),
+        &["clone", "-q", first_repo.path().to_str().unwrap(), "."],
+    );
+    git(current_repo.path(), &["config", "core.autocrlf", "false"]);
+    commit_file(current_repo.path(), "README.md", "new repository text\n");
+
+    let mut boss = Node::new("boss");
+    let mut first = checked_worker("m1", first_repo.path(), "finished.txt", &mut boss);
+    let mut next = checked_worker("m2", current_repo.path(), "finished.txt", &mut boss);
+    first.executor = Some(Arc::new(HandoffExecutor { stops: true }));
+    next.executor = Some(Arc::new(HandoffExecutor { stops: false }));
+    let (first, _fe) = first.start().await;
+    let (next, _ne) = next.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(first.addr()).await.unwrap();
+    boss.connect(next.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+
+    let text = concat!(
+        "claim: C-1 The work was finished\n",
+        "work #any:app verify=test attempts=1 claims=C-1 Finish the work"
+    );
+    let plan = Plan::parse(text).unwrap();
+    let squads = SquadStore::default();
+    let mut updates = Vec::new();
+    let started = proofkin::runs::unix_now();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &squads, &plan, |_, state| {
+            updates.push(state.clone())
+        }),
+    )
+    .await
+    .unwrap();
+    let note = format!("handed on: m1 stopped: {WHY}");
+    assert!(updates.iter().any(|state| matches!(
+        state,
+        StepState::Running { peer, progress: Some(progress) }
+            if peer == "m2" && progress.text.starts_with(&note)
+    )));
+    let StepState::Done {
+        peer,
+        evidence: Some(evidence),
+        verified: true,
+        ..
+    } = &states["work"]
+    else {
+        panic!(
+            "the second member should finish the work: {:?}",
+            states["work"]
+        );
+    };
+    assert_eq!(peer, "m2");
+    assert_eq!(evidence.signer_id, next.id().to_string());
+    assert_eq!(
+        evidence
+            .git
+            .as_ref()
+            .unwrap()
+            .merged
+            .as_ref()
+            .unwrap()
+            .conflicts,
+        ["README.md"]
+    );
+    assert_eq!(states["work"].note(), Some(note.as_str()));
+
+    let mut run = RunRecord::new(
+        "boss",
+        &boss.id().to_string(),
+        text,
+        &plan,
+        &states,
+        started,
+    );
+    run.peer_ids = proofkin::runs::peer_ids(&boss);
+    assert!(run.summary().passed);
+    let verification = run.verify(None);
+    assert_eq!(verification.len(), 1);
+    assert!(verification[0].1.is_ok(), "{verification:?}");
+    assert!(run.render_markdown().contains(&format!("- Note: {note}")));
+}
+
 /// A squad step goes to the member least busy with everyone's tasks (as members
 /// report them), not only with the boss's own.
 #[tokio::test]
@@ -8678,6 +8811,67 @@ async fn a_squad_step_prefers_the_less_loaded_machine_and_says_why() {
     let states = run_plan(&boss, &squads, &named, |_, _| {}).await;
     assert!(matches!(&states["work"], StepState::Done { peer, .. } if peer == "local-a"));
     drop(busy);
+}
+
+#[tokio::test]
+async fn two_steps_sent_together_to_a_squad_go_to_different_machines() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let worker = |name, home: &tempfile::TempDir| {
+        let mut node = Node::new(name).serving(vec![Provider::Copilot]);
+        node.machine_home = Some(home.path().to_path_buf());
+        node
+    };
+    let mut first = worker("first", &left);
+    let mut second = worker("second", &right);
+    let mut sibling = worker("sibling", &left);
+    let mut busy = worker("busy", &right);
+    mutual(&mut first, &mut busy);
+    for node in [&mut first, &mut second, &mut sibling] {
+        mutual(node, &mut boss);
+    }
+    let (boss, _be) = boss.start().await;
+    let (first, _fe) = first.start().await;
+    let (second, _se) = second.start().await;
+    let (sibling, _se2) = sibling.start().await;
+    let (busy, _oe) = busy.start().await;
+    for node in [&first, &second, &sibling] {
+        boss.connect(node.addr()).await.unwrap();
+    }
+    first.connect(busy.addr()).await.unwrap();
+    wait_for_peers(&boss, 3).await;
+    wait_for_peers(&first, 2).await;
+
+    // Only the second machine reports work, and none of it is on its squad member.
+    let _busy = first
+        .send_task(busy.id(), LlmTask::new(Provider::Copilot, "hang"), None)
+        .unwrap();
+    wait_until(|| {
+        boss.peers().iter().all(|peer| {
+            peer.machine
+                .as_ref()
+                .is_some_and(|machine| machine.tasks_running == u32::from(peer.name == "second"))
+        })
+    })
+    .await;
+    let mut squads = SquadStore::default();
+    squads
+        .set(
+            "devs",
+            vec!["first".into(), "second".into(), "sibling".into()],
+        )
+        .unwrap();
+    let plan = Plan::parse("one #devs do it\ntwo #devs do it too").unwrap();
+    // Both sends occur before the executor can report either one. The first goes to
+    // the lighter machine. Its pending task counts for the sibling on that machine too,
+    // so the machines tie and "second" beats "sibling" by name.
+    let states = run_plan(&boss, &squads, &plan, |_, _| {}).await;
+    assert!(matches!(&states["one"], StepState::Done { peer, .. } if peer == "first"));
+    assert!(
+        matches!(&states["two"], StepState::Done { peer, .. } if peer == "second"),
+        "{states:?}"
+    );
 }
 
 /// A squad step that checks another step's work (`apply=`) goes to a member other than the

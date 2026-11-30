@@ -375,6 +375,8 @@ pub struct Delivered {
     pub verified: bool,
     /// The task didn't run to the end there: the peer refused it, or stopped first.
     pub refused: bool,
+    /// Why the worker stopped after starting, rather than finishing the task.
+    pub stopped: Option<String>,
     /// The model that did the work, as the peer says (older peers don't).
     pub model: Option<String>,
     /// What the work used, as the peer's provider reported it (older peers don't say).
@@ -2228,6 +2230,7 @@ impl Agent {
                     patch: None,
                     verified: true,
                     refused: false,
+                    stopped: None,
                     model: None,
                     usage: None,
                 }),
@@ -6580,7 +6583,7 @@ async fn run_connection(
                     evidence,
                     patch,
                     refused,
-                    stopped: _,
+                    stopped,
                     model,
                     usage,
                 } => {
@@ -6609,6 +6612,10 @@ async fn run_connection(
                             patch,
                             verified,
                             refused,
+                            stopped: stopped
+                                .filter(|_| !ok && !refused)
+                                .map(|why| clean_stop_reason(&why))
+                                .filter(|why| !why.is_empty()),
                             // A peer's word, shown as such: a short, single-line name.
                             model: model
                                 .map(|m| crate::llm::clean_model(&m))
