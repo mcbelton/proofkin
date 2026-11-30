@@ -188,13 +188,14 @@ switch (op) {
       { author: user("worker"), body: "A regular pull request comment, not a round." },
       { author: user("worker"), body: "<!-- proofkin-review-round: invalid -->" },
       ...(state.conversation ?? []),
-      ...prior.filter((c) => c.op === "PullRequestUpdateComment")
+      ...prior.filter((c) => c.op === "PullRequestUpdateComment" && !state.hidePostedComments)
         .map((c) => ({ author: user("Worker"), body: c.variables.body })),
     ]) } });
     break;
   case "ReplyToReviewThread":
     assert.ok(query.includes("addPullRequestReviewThreadReply"));
     assert.ok(known(variables.id));
+    assert.ok(variables.body.endsWith("<!-- proofkin-review-reply -->"));
     if (variables.body.startsWith("Fixed in")) {
       assert.ok(variables.body.startsWith("Fixed in `" + head().slice(0, 7) + "`: "));
     }

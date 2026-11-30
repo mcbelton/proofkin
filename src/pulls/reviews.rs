@@ -15,6 +15,7 @@ use crate::tracker::{Api, GhApi, Reply};
 const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
+const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
 const CI_MARKER: &str = "<!-- proofkin-ci-round: ";
 const READY_MARKER: &str = "<!-- proofkin-ready-to-merge: ";
 
@@ -22,7 +23,7 @@ const READY_MARKER: &str = "<!-- proofkin-ready-to-merge: ";
 pub struct ReviewThreads {
     pub(crate) unresolved: usize,
     pub(crate) ignored: usize,
-    pub(crate) new: Vec<ReviewThread>,
+    pub(crate) candidates: Vec<ReviewThread>,
     rounds: Vec<ReviewRound>,
     ci_heads: Vec<String>,
     ready: Vec<String>,
@@ -33,15 +34,24 @@ pub struct ReviewThreads {
 pub(crate) struct ReviewThread {
     pub(crate) id: String,
     pub(crate) path: String,
-    pub(crate) line: Option<u64>,
+    line: Option<u64>,
     is_outdated: bool,
     comments: Vec<ReviewComment>,
     pub(crate) copilot: bool,
+    #[serde(skip)]
+    latest_from_worker: bool,
 }
 
 impl ReviewThread {
-    pub(crate) fn latest(&self) -> &str {
+    fn latest(&self) -> &str {
         &self.comments.last().expect("a new thread has a comment").id
+    }
+
+    pub(crate) fn location(&self) -> String {
+        match self.line {
+            Some(line) => format!("{}:{line}", self.path),
+            None => self.path.clone(),
+        }
     }
 }
 
@@ -229,17 +239,19 @@ pub(super) async fn read(
                 comments.extend(more.nodes);
                 after = more.page_info.next(Some(previous))?;
             }
-            if let Some(last) = comments.last().and_then(|c| c.author.as_ref())
-                && !last.login.eq_ignore_ascii_case(&creds.user)
-                && last.counts(repo, creds, &mut checked).await?
+            if let Some(last) = comments.last()
+                && !last.body.trim_end().ends_with(REPLY_MARKER)
+                && let Some(author) = &last.author
+                && author.counts(repo, creds, &mut checked).await?
             {
-                reviews.new.push(ReviewThread {
+                reviews.candidates.push(ReviewThread {
                     id: thread.id,
                     path: thread.path,
                     line: thread.line,
                     is_outdated: thread.is_outdated,
-                    comments,
                     copilot,
+                    latest_from_worker: author.login.eq_ignore_ascii_case(&creds.user),
+                    comments,
                 });
             }
         }
@@ -281,7 +293,7 @@ pub(super) async fn read(
 pub(super) async fn reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
     let data = confirmed(api.graphql(
         "mutation ReplyToReviewThread($id: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } } }",
-        json!({ "id": thread, "body": body }),
+        json!({ "id": thread, "body": format!("{body}\n\n{REPLY_MARKER}") }),
     ).await?)?;
     if !data["addPullRequestReviewThreadReply"]["comment"]["id"].is_string() {
         bail!("GitHub didn't confirm that it replied to the review thread");
@@ -383,7 +395,14 @@ impl MaintenanceRounds {
     }
 
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
+        // Before replies were marked, a reply followed the comment the round tried.
         self.tried.contains(thread.latest())
+            || (thread.latest_from_worker
+                && thread
+                    .comments
+                    .iter()
+                    .nth_back(1)
+                    .is_some_and(|previous| self.tried.contains(&previous.id)))
     }
 
     pub(crate) fn start(&mut self, threads: &[&ReviewThread]) -> ReviewRound {
@@ -500,6 +519,7 @@ mod tests {
             is_outdated: false,
             comments: Vec::new(),
             copilot: true,
+            latest_from_worker: false,
         }
     }
 
