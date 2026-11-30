@@ -239,7 +239,7 @@ pub struct Step {
     /// Owner-defined checks the peer's runtime runs after the model (`verify=a,b`).
     #[serde(default)]
     pub checks: Vec<String>,
-    /// Model attempts while checks fail (`attempts=N`).
+    /// Model attempts while checks fail or required work is missing (`attempts=N`).
     #[serde(default)]
     pub attempts: Option<u32>,
     /// Claims this step provides evidence for (`claims=C-1,C-2`).
@@ -1544,7 +1544,8 @@ first word that isn't one starts what to do). Lists are a,b, and add up when rep
 others are given once:
 - `verify=a,b`: checks run after the model as signed proof of the work: the folder's own \
 (they need full access in it) or built-in ones (read access is enough).
-- `attempts=N` (1 to 5): the model tries again while the checks fail; needs `verify=`.
+- `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
+that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.
 - `apply=step`: it starts from the work (the commit) of an earlier step, which it must run \
 after.
@@ -3717,6 +3718,11 @@ fn chain_ends<'a>(plan: &Plan, steps: &[&'a Step]) -> Vec<&'a Step> {
         .collect()
 }
 
+/// The candidate steps whose branch a pull request step opens.
+pub(crate) fn pr_branch_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
+    chain_ends(plan, &pr_sources(plan, pr))
+}
+
 /// A squad's pull request needs the peer that made its signed branch. Route the
 /// step making the branch to a member that can also take the pull request.
 struct PullRequestRoutes<'a> {
@@ -3730,12 +3736,10 @@ impl<'a> PullRequestRoutes<'a> {
             .steps
             .iter()
             .filter(|step| step.pr && matches!(step.target, Target::Squad(_)))
-            .filter_map(
-                |pr| match chain_ends(plan, &pr_sources(plan, pr)).as_slice() {
-                    [source] => Some((pr, *source)),
-                    _ => None,
-                },
-            )
+            .filter_map(|pr| match pr_branch_sources(plan, pr).as_slice() {
+                [source] => Some((pr, *source)),
+                _ => None,
+            })
             .collect();
         Self { squads, sources }
     }
@@ -5871,6 +5875,20 @@ pub(crate) async fn run_plan_reporting(
                     };
                     let mut task = LlmTask::new(step.provider, prompt.clone())
                         .with_checks(step.checks.clone(), step.attempts);
+                    if step.runs_model() {
+                        task.work_required_by = plan.steps.iter().find_map(|later| {
+                            let applies =
+                                later.runs_model() && later.apply.as_ref() == Some(&step.id);
+                            let opens = || {
+                                later.pr
+                                    && pr_routes.includes(&later.target, &peer)
+                                    && pr_branch_sources(plan, later)
+                                        .iter()
+                                        .any(|source| source.id == step.id)
+                            };
+                            (applies || opens()).then(|| later.id.clone())
+                        });
+                    }
                     task.context = context.into_iter().collect();
                     // What it holds, so its worker marks what it learns from it.
                     task.m365 =
@@ -6277,19 +6295,28 @@ pub struct Found {
 
 /// What the model doing a step again is told about the changes asked for.
 fn rework_text(rework: &Rework) -> String {
-    let done = "Your earlier work on this step is applied in your workspace already: change it as asked, and say what you changed.";
+    let done = if rework.patch.is_some() || rework.found.is_empty() {
+        "Your earlier work on this step is applied in your workspace already: change it as asked, and say what you changed."
+    } else {
+        "This step left no earlier work to apply. Do the task, leaving the changes the later step needs, and say what you changed."
+    };
     if rework.found.is_empty() {
         return format!(
             "## Changes asked for\n\n{} reviewed the result of this step at sign-off {} and asked for changes:\n\n{}\n\n{done}",
             rework.by, rework.signoff, rework.note
         );
     }
+    let problem = if rework.patch.is_some() {
+        "found these problems in your work"
+    } else {
+        "could not build on this step's work"
+    };
     let found: Vec<String> = rework
         .found
         .iter()
         .map(|f| {
             format!(
-                "Step {} on {} found these problems in your work:\n\n{}",
+                "Step {} on {} {problem}:\n\n{}",
                 f.step,
                 f.peer,
                 crate::boundary::wrap(&format!("step:{} peer:{}", f.step, f.peer), &f.result)

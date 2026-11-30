@@ -6174,6 +6174,35 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         continue;
                     }
                 }
+                if let Some(dependent) = &task.work_required_by
+                    && !wt
+                        .has_changes()
+                        .await
+                        .context("looking for worktree changes")?
+                {
+                    let why = format!(
+                        "{}{dependent} builds on this step's work",
+                        crate::evidence::NO_CHANGES
+                    );
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::NoChanges,
+                        },
+                    );
+                    if used == attempts {
+                        bail!("{why}");
+                    }
+                    let reply = reports.last().map_or("", String::as_str);
+                    prompt.prompt = crate::evidence::no_changes_prompt(&asked, &why, reply);
+                    reports.push(format!(
+                        "Attempt {} of {attempts}, after the previous attempt failed: {why}",
+                        used + 1
+                    ));
+                    failed_before = vec![why];
+                    stopped_before = false;
+                    continue;
+                }
             }
             results = self
                 .run_task_checks(id, task_id, &ctx.workspace, &checks, used, attempts)

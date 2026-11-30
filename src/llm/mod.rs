@@ -117,10 +117,13 @@ pub struct LlmTask {
     /// model, as evidence (see [`crate::evidence`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
-    /// How many model attempts to make while checks fail (default 1, at most
+    /// How many model attempts to make (default 1, at most
     /// [`crate::evidence::MAX_ATTEMPTS`]); each retry gets the failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
+    /// The plan step that needs this task to leave work it can use. Older workers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_required_by: Option<String>,
     /// A patch (e.g. from another peer's step) applied in the task's own worktree
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +223,7 @@ impl LlmTask {
             share: None,
             checks: Vec::new(),
             attempts: None,
+            work_required_by: None,
             patch: None,
             mcp: Vec::new(),
             team: None,
