@@ -76,6 +76,9 @@ pub struct RunRecord {
     /// reused as they ended, and the run starts when that one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumes: Option<String>,
+    /// What stopped the previous run and which automatic try this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_resume: Option<crate::resume::Automatic>,
     /// New planning lessons saved for this run. Local only (not team evidence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lessons: Option<Vec<String>>,
@@ -154,7 +157,9 @@ pub fn utc(secs: u64) -> String {
 /// What a finished step proves on its own.
 fn step_verdict(record: &StepRecord) -> Verdict {
     match &record.state {
-        StepState::Waiting | StepState::Running { .. } => Verdict::Pending,
+        StepState::Waiting | StepState::Running { .. } | StepState::Cancelled { .. } => {
+            Verdict::Pending
+        }
         StepState::Failed { .. } | StepState::Skipped { .. } => Verdict::Failed,
         StepState::Done {
             evidence, verified, ..
@@ -225,6 +230,7 @@ impl RunRecord {
             tracked: None,
             workiq: BTreeMap::new(),
             resumes: None,
+            automatic_resume: None,
             lessons: None,
             steps: plan
                 .steps
@@ -277,8 +283,17 @@ impl RunRecord {
             .collect()
     }
 
-    /// A run passes when it has claims and every one is proven.
+    pub fn cancelled(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s.state, StepState::Cancelled { .. }))
+    }
+
+    /// A run passes when it wasn't cancelled, has claims and every one is proven.
     pub fn passed(&self) -> bool {
+        if self.cancelled() {
+            return false;
+        }
         let results = self.claim_results();
         !results.is_empty() && results.iter().all(|r| r.verdict == Verdict::Proven)
     }
@@ -436,6 +451,7 @@ impl RunRecord {
             tracker: None,
             track: None,
             retro_off: false,
+            resume_off: false,
             model: None,
             effort: None,
             kind: None,
@@ -459,7 +475,12 @@ impl RunRecord {
 
     pub fn verdict_line(&self) -> String {
         let s = self.summary();
-        if s.claims == 0 {
+        if self.cancelled() {
+            format!(
+                "CANCELLED: {}/{} claims proven, {}/{} steps done",
+                s.proven, s.claims, s.steps_done, s.steps
+            )
+        } else if s.claims == 0 {
             format!(
                 "NO CLAIMS: {}/{} steps done (add claim: lines to prove something)",
                 s.steps_done, s.steps
@@ -480,7 +501,7 @@ impl RunRecord {
     /// tip to the plan's author (the lead's user) about claims.
     pub fn team_verdict(&self) -> String {
         let s = self.summary();
-        if s.claims == 0 {
+        if s.claims == 0 && !self.cancelled() {
             format!("{}/{} steps done, no claims", s.steps_done, s.steps)
         } else {
             self.verdict_line()
@@ -619,6 +640,9 @@ impl RunRecord {
                 "It resumes evidence run {earlier}: the steps that finished there are reused as they ended.\n\n"
             );
         }
+        if let Some(automatic) = &self.automatic_resume {
+            md += &format!("{}\n\n", automatic.message);
+        }
         md += "## Claims\n\n";
         let results = self.claim_results();
         if results.is_empty() {
@@ -687,6 +711,7 @@ impl RunRecord {
             StepState::Done { peer, .. } => ("done", Some(peer.clone())),
             StepState::Failed { peer, .. } => ("failed", peer.clone()),
             StepState::Skipped { .. } => ("skipped", None),
+            StepState::Cancelled { peer, .. } => ("cancelled", peer.clone()),
         };
         let mut md = format!(
             "\n### {} ({who}) {}: {status}\n\n",
@@ -738,6 +763,10 @@ impl RunRecord {
             } => (evidence.as_ref(), *verified, Some(error.as_str())),
             StepState::Skipped { reason } => {
                 md += &format!("- Skipped: {reason}\n");
+                (None, false, None)
+            }
+            StepState::Cancelled { by, .. } => {
+                md += &format!("- Cancelled by {by}.\n");
                 (None, false, None)
             }
             _ => (None, false, None),
@@ -988,6 +1017,7 @@ pub(crate) fn team_line(s: &StepRecord) -> String {
             evidence.as_ref().and_then(|e| e.team.as_ref()),
         ),
         StepState::Skipped { .. } => ("skipped", None, false, None),
+        StepState::Cancelled { peer, .. } => ("cancelled", peer.as_deref(), false, None),
         _ => ("not finished", None, false, None),
     };
     let mut line = format!(
@@ -1001,6 +1031,7 @@ pub(crate) fn team_line(s: &StepRecord) -> String {
             line += &format!(" ({})", clip(error.lines().next().unwrap_or_default(), 200))
         }
         StepState::Skipped { reason } => line += &format!(" ({reason})"),
+        StepState::Cancelled { by, .. } => line += &format!(" (by {by})"),
         _ => {}
     }
     if let Some(run) = nested {

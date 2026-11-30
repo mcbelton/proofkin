@@ -785,18 +785,21 @@
     {
       "id": "PLAN-6",
       "area": "plans",
-      "claim": "A run that stopped (a step failed, was cancelled or didn't run) can be resumed by the agent that ran it (proofkin runs resume RUN [--send-back STEP] [--on STEP=@peer:folder] [--note TEXT], or POST /api/runs/{id}/resume with each failed step's choice and a note, answering as POST /api/plans does; a run's details say what resuming it would reuse and run, how each step ended and the steps it runs after, and for each failed step the steps its work could be sent back to, what would run then and the other peers and folders the plan check accepts for it): a new run of the same plan text that records the run it resumes (resumes: RUN). Its finished steps keep their signed results and work, as after a restart, and get no task; its failed, cancelled and skipped steps run in plan order, and so do the steps after any step done again, sign-offs included. Each failed step runs again (the default), where the plan put it or on another peer or folder the plan check accepts, or sends its work back with its result: the step it applies (apply=), else the model steps it runs after that committed work, are done again first, each from its own earlier work merged onto the repository as it is now, told as external content that step S on PEER found these problems in their work, with its result and the owner's note; then it runs again on the new work. A run still going or being resumed, another agent's run, a step it doesn't have or one that finished, a reused step whose record doesn't check out (signatures, the patches' hashes; naming the step and why) and Send back with no model work before it are refused before anything runs. A tracked run goes on on its run issue, taking up its steps' open sub-issues; an untracked one resumes untracked. In the web UI a stopped run's plan card in Tasks and its evidence run offer Resume…, whose dialog lists the steps reused and those that run, each with why, and each failed step's choice: Run it again, where it ran or on another place the plan check accepts, or Send its work back, offered only when it builds on a model step's work, the lists following the choice; with a note while work is sent back. It starts the run through the API and shows a refusal in the server's words. The runs link each other: the run it resumes, and the run that resumes it, which a resumed run shows instead of Resume….",
+      "claim": "An explicitly cancelled run is saved once, whether the last peer reply or the cancellation comes first; if cancelled, the report says so and records who cancelled each unfinished step, while the finished steps keep their states, signed evidence and work. A run that stopped (a step failed, was cancelled or didn't run) can be resumed by the agent that ran it (proofkin runs resume RUN [--send-back STEP] [--on STEP=@peer:folder] [--note TEXT], or POST /api/runs/{id}/resume with each failed step's choice and a note, answering as POST /api/plans does; a run's details say what resuming it would reuse and run, how each step ended and the steps it runs after, and for each failed step the steps its work could be sent back to, what would run then and the other peers and folders the plan check accepts for it): a new run of the same plan text that records the run it resumes (resumes: RUN). Its finished steps keep their signed results and work, as after a restart, and get no task; its failed, cancelled and skipped steps run in plan order, and so do the steps after any step done again, sign-offs included. Each failed step runs again (the default), where the plan put it or on another peer or folder the plan check accepts, or sends its work back with its result: the step it applies (apply=), else the model steps it runs after that committed work, are done again first, each from its own earlier work merged onto the repository as it is now, told as external content that step S on PEER found these problems in their work, with its result and the owner's note; then it runs again on the new work. A run still going or being resumed, another agent's run, a step it doesn't have or one that finished, a reused step whose record doesn't check out (signatures, the patches' hashes; naming the step and why) and Send back with no model work before it are refused before anything runs. A tracked run goes on on its run issue, taking up its steps' open sub-issues; an untracked one resumes untracked. In the web UI a stopped run's plan card in Tasks and its evidence run offer Resume…, whose dialog lists the steps reused and those that run, each with why, and each failed step's choice: Run it again, where it ran or on another place the plan check accepts, or Send its work back, offered only when it builds on a model step's work, the lists following the choice; with a note while work is sent back. It starts the run through the API and shows a refusal in the server's words. The runs link each other: the run it resumes, and the run that resumes it, which a resumed run shows instead of Resume….",
       "tests": [
         "agents::a_stopped_run_resumes_reusing_its_done_steps_and_running_its_failed_one_again",
         "agents::a_failed_step_runs_again_on_another_peer_than_the_plan_named",
         "agents::a_failed_review_sends_its_work_back_and_the_step_that_made_it_is_done_again_first",
         "agents::the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back",
+        "agents::the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step",
         "lib::resume::a_step_runs_again_on_another_peer_or_squad_and_folder",
         "lib::resume::the_cli_asks_what_the_api_asks_and_each_step_goes_on_one_way",
         "lib::resume::a_run_still_going_or_being_resumed_is_not_resumed",
         "lib::resume::what_cant_be_resumed_is_refused_saying_why",
         "lib::tracker::a_resumed_run_takes_up_the_stopped_runs_issue_and_its_steps_sub_issues",
         "ui::a_stopped_run_resumes_through_the_api",
+        "ui::a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api",
+        "ui::a_peer_reply_racing_cancellation_only_saves_the_plan_once",
         "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on",
         "ui::a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dialog"
       ]
@@ -804,7 +807,7 @@
     {
       "id": "PLAN-7",
       "area": "plans",
-      "claim": "After a plan finishes, whatever its verdict, the boss's own drafting model in an empty read-only folder is given only run facts (steps and their peers and times, attempt outcomes and timed check results, sign-off rounds and notes, squad moves, and verdict). Step and check output and Microsoft 365 content stay out; failure reasons are redacted and limited to 300 characters. Up to five one-line lessons are added once to plan-lessons with the run id and date, deduplicated ignoring case and punctuation. The topic keeps the newest 50, keeps the run's Microsoft 365 labels like save=, and the run's report ends with the lines added. The drafter sees the newest 20 as external advice, with no change to the plan check. retro: off disables it for a run; proofkin plans retro off disables it for the profile. A profile without a model skips retrospectives with one notice. The run is saved before its model is asked, and again with the lessons, so stopping the agent meanwhile keeps the run's evidence. The Knowledge panel lists plan-lessons and an owner can delete one lesson from the panel or with kb remove plan-lessons --lesson ID.",
+      "claim": "After a plan finishes without being cancelled, whatever its verdict, the boss's own drafting model in an empty read-only folder is given only run facts (steps and their peers and times, attempt outcomes and timed check results, sign-off rounds and notes, squad moves, and verdict). Step and check output and Microsoft 365 content stay out; failure reasons are redacted and limited to 300 characters. Up to five one-line lessons are added once to plan-lessons with the run id and date, deduplicated ignoring case and punctuation. The topic keeps the newest 50, keeps the run's Microsoft 365 labels like save=, and the run's report ends with the lines added. The drafter sees the newest 20 as external advice, with no change to the plan check. retro: off disables it for a run; proofkin plans retro off disables it for the profile. A profile without a model skips retrospectives with one notice. The run is saved before its model is asked, and again with the lessons, so stopping the agent meanwhile keeps the run's evidence. The Knowledge panel lists plan-lessons and an owner can delete one lesson from the panel or with kb remove plan-lessons --lesson ID.",
       "tests": [
         "lib::retro::facts_keep_timings_moves_and_sign_off_rounds_but_no_outputs_and_cut_and_redact_errors",
         "lib::retro::microsoft_365_content_is_not_in_the_model_prompt_but_its_labels_mark_the_topic",
@@ -816,6 +819,22 @@
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks",
         "plan_draft::plans_retro_toggles_the_profile_and_kb_remove_can_delete_one_lesson"
+      ]
+    },
+    {
+      "id": "PLAN-8",
+      "area": "plans",
+      "claim": "The boss automatically resumes a plan that failed only for machine reasons: a stopped or unreachable peer, a runtime-reported model or check stop, or a transient GitHub push refusal after retries. It reuses done steps as Resume does, trying after five minutes and again after twenty minutes at most. A failed squad step goes to another able member by machine load; named peers have up to an hour to reconnect. The feed and the new evidence run record the reason and try, and both cards link the runs. Exhausted retries need the owner. Work failures, rejected sign-offs, cancelled runs, and either the plan or owner's opt-out are not resumed automatically.",
+      "tests": [
+        "ui::the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link",
+        "ui::the_boss_does_not_resume_checks_that_failed_all_attempts",
+        "ui::the_third_machine_stop_needs_the_owner_after_two_automatic_resumes",
+        "ui::plan_and_owner_opt_outs_leave_machine_stops_for_the_owner",
+        "ui::a_pending_automatic_resume_survives_a_restart_and_waits_for_its_named_peer",
+        "ui::a_named_peer_still_away_after_an_hour_needs_the_owner",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "plan_draft::plans_auto_resume_changes_the_live_profile_setting",
+        "pull_reviews::an_exhausted_transient_push_is_reported_as_a_machine_stop"
       ]
     },
     {

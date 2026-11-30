@@ -459,6 +459,7 @@ pub(crate) mod testing {
                 verified: true,
                 model: None,
                 note: None,
+                machine_stop: None,
             }
         };
         StepRecord { step, state }

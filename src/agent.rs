@@ -397,7 +397,7 @@ pub struct Delivered {
     pub verified: bool,
     /// The task didn't run to the end there: the peer refused it, or stopped first.
     pub refused: bool,
-    /// Why the worker stopped after starting, rather than finishing the task.
+    /// Why the machine stopped the task, rather than the work failing.
     pub stopped: Option<String>,
     /// The model that did the work, as the peer says (older peers don't).
     pub model: Option<String>,
@@ -414,7 +414,7 @@ fn first_task_id(path: Option<&Path>) -> u64 {
         .max(1)
 }
 
-/// A delegated task failed because its peer dropped and didn't come back in time.
+/// A task or sign-off had no reply because its peer was unreachable or went away.
 #[derive(Debug)]
 pub struct PeerGone(pub String);
 
@@ -1908,7 +1908,7 @@ impl Agent {
         let peers = self.inner.peers.lock().unwrap();
         let handle = peers
             .get(&peer)
-            .ok_or_else(|| anyhow!("not connected to {}", peer.fmt_short()))?;
+            .ok_or_else(|| PeerGone(format!("not connected to {}", peer.fmt_short())))?;
         if task.runs_model() && !handle.capabilities.contains(&task.provider) {
             bail!("{} does not serve {}", handle.name, task.provider);
         }
@@ -1937,7 +1937,7 @@ impl Agent {
         );
         if handle.tx.send(request).is_err() {
             self.inner.pending.lock().unwrap().remove(&task_id);
-            bail!("connection to {} closed", handle.name);
+            return Err(PeerGone(format!("connection to {} closed", handle.name)).into());
         }
         Ok(Delegation {
             guard: CancelOnDrop {
@@ -2072,7 +2072,7 @@ impl Agent {
                 self.inner.give_up_unless_back(target, task_id);
             } else if sent != Some(true) {
                 self.inner.pending.lock().unwrap().remove(&task_id);
-                bail!("not connected to {}", target.fmt_short());
+                return Err(PeerGone(format!("not connected to {}", target.fmt_short())).into());
             }
         }
         self.await_reply(target, task_id, rx).await
@@ -3129,16 +3129,17 @@ impl Inner {
             .collect();
         for (peer, task_id) in served {
             if let Some(handle) = peers.get(&peer) {
+                let why = format!("{} stopped before it finished the task", self.name);
                 said |= handle
                     .tx
                     .send(Message::TaskResult {
                         task_id,
                         ok: false,
-                        output: format!("{} stopped before it finished the task", self.name),
+                        output: why.clone(),
                         evidence: None,
                         patch: None,
                         refused: true,
-                        stopped: None,
+                        stopped: Some(why),
                         model: None,
                         usage: None,
                     })
@@ -6673,7 +6674,9 @@ async fn run_connection(
                                 evidence: None,
                                 patch: None,
                                 refused,
-                                stopped: None,
+                                stopped: e.downcast_ref::<crate::github::PushRefused>().map(|e| {
+                                    format!("GitHub refused the push ({}) after retries", e.reason)
+                                }),
                                 model: None,
                                 usage: None,
                             },

@@ -433,6 +433,12 @@ fn facts(run: &RunRecord, plan: &Plan, trace: &Trace) -> (Value, Option<Vec<Stri
                     trace.and_then(|t| t.unsent_failure.clone()),
                 ),
                 StepState::Skipped { reason } => ("skipped", None, None, Some(clean(reason))),
+                StepState::Cancelled { peer, by } => (
+                    "cancelled",
+                    peer.as_ref(),
+                    None,
+                    Some(format!("by {}", clean(by))),
+                ),
             };
             let executions = trace.map(|t| t.executions.as_slice()).unwrap_or_default();
             let history: Vec<_> = executions
@@ -657,7 +663,7 @@ pub(crate) fn drafting_section(kb: &KnowledgeBase) -> String {
     )
 }
 
-/// Learn once at the end of a run (regardless of its verdict), after it is saved: the model
+/// Learn once at the end of a run that wasn't cancelled, after it is saved: the model
 /// can take a while, and the run's evidence mustn't depend on the agent still running then.
 /// The run is saved again with its lessons, which end its report.
 /// The result is local; it never goes to the tracker or into a team step's signed reply.
@@ -669,6 +675,9 @@ pub async fn finish(
     run: &mut RunRecord,
     notice: impl Fn(String) + Sync,
 ) {
+    if run.cancelled() {
+        return;
+    }
     let learned = run.lessons.is_none();
     let result = async {
         finish_inner(executor, profile, plan, trace, run, &notice).await?;

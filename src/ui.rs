@@ -21,7 +21,7 @@ use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -29,7 +29,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, Outcome};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::plan::{ANY_SQUAD, Plan, SquadStore, StepState};
+use crate::plan::{ANY_SQUAD, Plan, RunCancellation, SquadStore, StepState};
 use crate::profile::{Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
@@ -430,8 +430,8 @@ struct Shared {
     private_chat: Mutex<chat::History>,
     workiq_chat: tokio::sync::Mutex<chat::WorkIqConversations>,
     tasks: Mutex<Vec<TaskView>>,
-    /// Abort handles of running tasks (a plan's steps share one), for `DELETE /api/tasks/{id}`.
-    running: Mutex<HashMap<u64, AbortHandle>>,
+    /// How to cancel each running task, for `DELETE /api/tasks/{id}`.
+    running: Mutex<HashMap<u64, TaskControl>>,
     next_task_id: AtomicU64,
     squads: Mutex<SquadStore>,
     tx: broadcast::Sender<String>,
@@ -453,15 +453,30 @@ struct Shared {
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     /// GitHub CLI sign-ins run for the user: granting a scope, signing in an account.
     gh: Arc<crate::gh_auth::Flows>,
-    /// The plan runs in progress, by the plan's task id, kept in the profile as they go
-    /// (see [`PlanProgress`]).
-    plan_runs: Mutex<HashMap<u64, Arc<Mutex<PlanProgress>>>>,
+    /// Serializes the check and checkpoint when starting a run that resumes a stopped one.
+    resume_start: Mutex<()>,
+    auto_resumes: std::sync::OnceLock<crate::resume::automatic::Retrier>,
     /// The agent factory's evaluation that runs, by its id, to cancel it (see
     /// [`factory::cancel`]).
     evaluations: Mutex<HashMap<String, AbortHandle>>,
     /// What squads learned about their members' checks from the evidence runs, for the
     /// Squads card (see [`CheckTimes`]).
     check_times: Mutex<CheckTimes>,
+}
+
+#[derive(Clone)]
+enum TaskControl {
+    Standalone(AbortHandle),
+    Plan {
+        cancellation: RunCancellation,
+        saved: watch::Receiver<Option<Result<PlanEnd, String>>>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanEnd {
+    Finished,
+    Cancelled,
 }
 
 type AppState = Arc<Shared>;
@@ -1036,12 +1051,16 @@ async fn start_inner(
         fixed_port: bind.port() != 0,
         work,
         gh: crate::gh_auth::Flows::new(Arc::new(crate::gh_auth::GhCli::new())),
-        plan_runs: Mutex::new(HashMap::new()),
+        resume_start: Mutex::new(()),
+        auto_resumes: std::sync::OnceLock::new(),
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
     });
+    let retries = automatic_resumes(&shared);
+    let _ = shared.auto_resumes.set(retries.clone());
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     let stopped = stopped.saturating_sub(resume_plans(&shared));
+    retries.restore();
     if stopped > 0 {
         let (were, they, them) = if stopped == 1 {
             ("task was", "it", "it")
@@ -1268,6 +1287,10 @@ async fn start_inner(
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/audit", get(audit))
         .route("/api/plans", post(create_plan))
+        .route(
+            "/api/plans/auto-resume",
+            get(auto_resume_setting).put(change_auto_resume_setting),
+        )
         .route("/api/schedules", get(list_schedules).post(add_schedule))
         .route(
             "/api/schedules/{name}",
@@ -2049,7 +2072,7 @@ fn start_task_with(
         // The task removes itself when done; insert only if it's still running.
         let mut running = s.running.lock().unwrap();
         if !handle.is_finished() {
-            running.insert(id, handle.abort_handle());
+            running.insert(id, TaskControl::Standalone(handle.abort_handle()));
         }
     }
     Ok(view)
@@ -2296,8 +2319,61 @@ async fn cancel_task(
     State(s): State<AppState>,
     Path(id): Path<u64>,
 ) -> Result<Json<Value>, ApiError> {
-    cancel_running(&s, id, "Cancelled by you.")?;
+    if !cancel_running(&s, id, s.agent.name())
+        .await
+        .map_err(internal)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "that task is not running" })),
+        ));
+    }
     Ok(Json(json!({ "cancelled": id })))
+}
+
+/// Stops a task or plan. A peer's answer can win the race with a cancellation request.
+async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result<bool, String> {
+    let saved = {
+        let mut running = shared.running.lock().unwrap();
+        match running.get(&id) {
+            Some(TaskControl::Plan {
+                cancellation,
+                saved,
+            }) if cancellation.request(by) => Some(saved.clone()),
+            Some(TaskControl::Standalone(handle)) => {
+                handle.abort();
+                running.remove(&id);
+                None
+            }
+            _ => return Ok(false),
+        }
+    };
+    if let Some(mut saved) = saved {
+        // Wait for the runner to save the evidence and link the tasks before acknowledging.
+        let end = saved
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "the plan stopped before its run was saved".to_owned())?;
+        return end
+            .as_ref()
+            .expect("the run has stopped")
+            .as_ref()
+            .map(|&end| end == PlanEnd::Cancelled)
+            .map_err(Clone::clone);
+    }
+    shared.update_task(id, |t| {
+        t.finished_ms = Some(now_ms());
+        t.status = "cancelled";
+        t.output = Some(cancelled_by(shared, by));
+        t.progress = None;
+        t.clear_review();
+    });
+    Ok(true)
+}
+
+fn cancelled_by(shared: &Shared, by: &str) -> String {
+    let who = if by == shared.agent.name() { "you" } else { by };
+    format!("Cancelled by {who}.")
 }
 
 /// Lets every finished task go (a plan's steps once the whole plan has ended); running
@@ -2317,49 +2393,6 @@ async fn clear_tasks(State(s): State<AppState>) -> Json<Value> {
     s.unsaved.notify_one();
     s.send(json!({ "type": "tasks", "tasks": tasks }));
     Json(json!({ "cleared": cleared, "tasks": tasks }))
-}
-
-/// Cancels running task `id` (its whole plan, for a step), saying `why`.
-fn cancel_running(s: &Shared, id: u64, why: &str) -> Result<(), ApiError> {
-    let handle = s.running.lock().unwrap().remove(&id).ok_or_else(|| {
-        (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "that task is not running" })),
-        )
-    })?;
-    handle.abort();
-    let plan = s
-        .tasks
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|t| t.id == id)
-        .and_then(|t| t.plan);
-    let ids: Vec<u64> = match plan {
-        Some(plan) => {
-            // A cancelled run doesn't go on after a restart.
-            end_progress(s, plan);
-            s.tasks
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|t| t.plan == Some(plan) && !t.finished())
-                .map(|t| t.id)
-                .collect()
-        }
-        None => vec![id],
-    };
-    for id in ids {
-        s.running.lock().unwrap().remove(&id);
-        s.update_task(id, |t| {
-            t.finished_ms = Some(now_ms());
-            t.status = "cancelled";
-            t.output = Some(why.into());
-            t.progress = None;
-            t.clear_review();
-        });
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -2478,6 +2511,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             verified,
             model,
             note,
+            machine_stop: _,
         } => {
             t.status = "failed";
             if let Some(peer) = peer {
@@ -2498,6 +2532,21 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.output = Some(format!("Skipped: {reason}"));
             t.finished_ms = Some(now_ms());
             t.progress = None;
+        }
+        StepState::Cancelled { peer, by } => {
+            t.status = "cancelled";
+            if let Some(peer) = peer {
+                t.target = step_target(t, peer);
+            }
+            t.output = Some(cancelled_by(shared, by));
+            t.finished_ms = Some(now_ms());
+            t.progress = None;
+            t.evidence = None;
+            t.team = None;
+            t.preview = None;
+            t.preview_label = None;
+            t.model = None;
+            t.note = None;
         }
     }
 }
@@ -2656,16 +2705,7 @@ fn start_plan(
         steps: ids.clone(),
         ..PlanProgress::default()
     };
-    let handle = tokio::spawn(run_plan_here(
-        s.clone(),
-        plan,
-        ready,
-        recipients,
-        work,
-        progress,
-        false,
-    ));
-    keep_running(s, &ids, &handle);
+    let done = spawn_plan(s, plan, ready, recipients, work, progress, false);
     s.system(
         "task",
         format!(
@@ -2677,8 +2717,49 @@ fn start_plan(
     Ok(StartedPlan {
         plan: plan_id,
         steps: ids,
-        done: handle,
+        done,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoResumeSetting {
+    enabled: bool,
+}
+
+async fn auto_resume_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": !profile.config.auto_resume_off })))
+}
+
+async fn change_auto_resume_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<AutoResumeSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_auto_resume(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
+    let (launch, warn) = (Arc::downgrade(shared), Arc::downgrade(shared));
+    crate::resume::automatic::Retrier::new(
+        shared.agent.clone(),
+        shared.info.profile.clone(),
+        move |_, ready| {
+            let s = launch.upgrade().context("the agent stopped")?;
+            start_resumed(&s, ready).map_err(anyhow::Error::msg)?;
+            Ok(())
+        },
+        move |line| {
+            if let Some(s) = warn.upgrade() {
+                s.system("warn", line);
+            }
+        },
+    )
 }
 
 /// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
@@ -2724,6 +2805,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         ready,
         recipients,
         work,
+        automatic,
         ..
     } = ready;
     let earlier = resumed.earlier.id.clone();
@@ -2745,7 +2827,10 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         plan: plan_id,
         steps: ids.clone(),
         tracked: resumed.tracked().cloned(),
-        resumes: Some(resumed.resuming()),
+        resumes: Some(crate::resume::Resuming {
+            automatic: automatic.clone(),
+            ..resumed.resuming()
+        }),
         ..PlanProgress::default()
     };
     for (step, state) in &resumed.finished {
@@ -2753,12 +2838,33 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     }
     {
         // Kept before it starts, so the run isn't resumed twice at once.
-        let _runs = s.plan_runs.lock().unwrap();
-        let dir = s.info.profile.runs_in_progress_dir();
+        let _starting = s.resume_start.lock().unwrap();
+        let profile = &s.info.profile;
+        let dir = profile.runs_in_progress_dir();
         if let Some(why) = crate::resume::still_going(&dir, &earlier) {
             return Err(why);
         }
-        progress.save(&dir);
+        if automatic.is_some()
+            && (!crate::resume::automatic::pending(profile, &earlier)
+                || profile
+                    .reload()
+                    .map_err(|e| e.to_string())?
+                    .config
+                    .auto_resume_off)
+        {
+            return Err(format!(
+                "automatic resume of run {earlier} was turned off or taken over"
+            ));
+        }
+        progress
+            .keep(&dir)
+            .map_err(|e| format!("Could not save the resumed run's checkpoint: {e}"))?;
+        if let Err(e) = crate::resume::automatic::clear(profile, &earlier) {
+            s.system(
+                "warn",
+                format!("Could not clear the pending automatic resume of run {earlier}: {e}"),
+            );
+        }
     }
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
@@ -2770,43 +2876,78 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         s.send(json!({ "type": "task", "task": view }));
     }
     let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
-    let handle = tokio::spawn(run_plan_here(
-        s.clone(),
-        resumed.plan,
+    let done = spawn_plan(s, resumed.plan, ready, recipients, work, progress, false);
+    if let Some(automatic) = automatic {
+        s.system("task", automatic.message);
+    } else {
+        s.system(
+            "task",
+            format!(
+                "Resuming run {earlier}: {reused} step{} reused, {runs} to run",
+                if reused == 1 { "" } else { "s" },
+            ),
+        );
+    }
+    Ok(StartedPlan {
+        plan: plan_id,
+        steps: ids,
+        done,
+    })
+}
+
+struct PlanLaunch {
+    cancellation: RunCancellation,
+    saved: watch::Sender<Option<Result<PlanEnd, String>>>,
+    restarted: bool,
+}
+
+/// Registers Cancel for every unfinished step before its runner can finish any of them.
+fn spawn_plan(
+    shared: &AppState,
+    plan: Plan,
+    ready: Plan,
+    recipients: crate::plan::Recipients,
+    work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
+    progress: PlanProgress,
+    restarted: bool,
+) -> tokio::task::JoinHandle<crate::schedule::Outcome> {
+    let cancellation = RunCancellation::default();
+    // If the agent stopped while a cancellation's record was being saved, finish that
+    // cancellation rather than starting any remaining work.
+    if let Some(by) = progress.finished.values().find_map(|state| match state {
+        StepState::Cancelled { by, .. } => Some(by),
+        _ => None,
+    }) {
+        cancellation.request(by);
+    }
+    let (saved, wait_for_save) = watch::channel(None);
+    {
+        let mut running = shared.running.lock().unwrap();
+        for (step, id) in &progress.steps {
+            if !progress.finished.contains_key(step) {
+                running.insert(
+                    *id,
+                    TaskControl::Plan {
+                        cancellation: cancellation.clone(),
+                        saved: wait_for_save.clone(),
+                    },
+                );
+            }
+        }
+    }
+    tokio::spawn(run_plan_here(
+        shared.clone(),
+        plan,
         ready,
         recipients,
         work,
         progress,
-        false,
-    ));
-    keep_running(s, &ids, &handle);
-    s.system(
-        "task",
-        format!(
-            "Resuming run {earlier}: {reused} step{} reused, {runs} to run",
-            if reused == 1 { "" } else { "s" },
-        ),
-    );
-    Ok(StartedPlan {
-        plan: plan_id,
-        steps: ids,
-        done: handle,
-    })
-}
-
-/// Lets the Cancel of each of a plan's unfinished steps' tasks (`ids`) stop its run.
-fn keep_running(
-    s: &Shared,
-    ids: &HashMap<String, u64>,
-    handle: &tokio::task::JoinHandle<crate::schedule::Outcome>,
-) {
-    let mut running = s.running.lock().unwrap();
-    let tasks = s.tasks.lock().unwrap();
-    for id in ids.values() {
-        if tasks.iter().any(|t| t.id == *id && !t.finished()) {
-            running.insert(*id, handle.abort_handle());
-        }
-    }
+        PlanLaunch {
+            cancellation,
+            saved,
+            restarted,
+        },
+    ))
 }
 
 /// A plan run in progress, kept in the profile as its steps are sent and end (see
@@ -2835,9 +2976,6 @@ struct PlanProgress {
     /// For a run that resumes a stopped one: that run, and what it reuses and does again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<crate::resume::Resuming>,
-    /// It ended (or was cancelled): nothing is kept any more.
-    #[serde(skip)]
-    ended: bool,
 }
 
 impl PlanProgress {
@@ -2845,16 +2983,13 @@ impl PlanProgress {
         dir.join(format!("{plan}.json"))
     }
 
-    /// Keeps it in `dir`, unless the run has ended.
+    fn keep(&self, dir: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        crate::store::write_atomic(&Self::path(dir, self.plan), &serde_json::to_vec(self)?)
+    }
+
     fn save(&self, dir: &std::path::Path) {
-        if self.ended {
-            return;
-        }
-        let saved = std::fs::create_dir_all(dir)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| serde_json::to_vec(self).map_err(anyhow::Error::from))
-            .and_then(|bytes| crate::store::write_atomic(&Self::path(dir, self.plan), &bytes));
-        if let Err(e) = saved {
+        if let Err(e) = self.keep(dir) {
             eprintln!("  plan run {} isn't kept for a restart: {e:#}", self.run_id);
         }
     }
@@ -2891,6 +3026,12 @@ impl PlanProgress {
         crate::plan::Resume {
             finished,
             sent: self.sent.clone(),
+            avoid: self
+                .resumes
+                .as_ref()
+                .and_then(|r| r.automatic.as_ref())
+                .map(|r| r.avoid.clone())
+                .unwrap_or_default(),
             redo: self
                 .resumes
                 .as_ref()
@@ -2900,23 +3041,12 @@ impl PlanProgress {
     }
 }
 
-/// Stops keeping plan `plan`'s run for a restart: it ended, or was cancelled.
-fn end_progress(s: &Shared, plan: u64) {
-    if let Some(progress) = s.plan_runs.lock().unwrap().remove(&plan) {
-        progress.lock().unwrap().ended = true;
-    }
-    let _ = std::fs::remove_file(PlanProgress::path(
-        &s.info.profile.runs_in_progress_dir(),
-        plan,
-    ));
-}
-
 /// How long a run that goes on after a restart waits for its peers to connect again
 /// before its steps that didn't start yet are sent.
 const RESUME_WAIT: Duration = Duration::from_secs(30);
 
 /// Runs a plan here: started now (`plan` as written, `ready` prepared to run), or going
-/// on after a restart (`resumed`, from `progress`). Its steps show as tasks, it is kept
+/// on after a restart. Its steps show as tasks, it is kept
 /// for a restart as it goes, and when it ends its run is saved.
 async fn run_plan_here(
     shared: AppState,
@@ -2925,8 +3055,13 @@ async fn run_plan_here(
     recipients: crate::plan::Recipients,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     progress: PlanProgress,
-    resumed: bool,
+    launch: PlanLaunch,
 ) -> crate::schedule::Outcome {
+    let PlanLaunch {
+        cancellation,
+        saved,
+        restarted,
+    } = launch;
     let dir = shared.info.profile.runs_in_progress_dir();
     let (run_id, text, started, plan_id) = (
         progress.run_id.clone(),
@@ -2942,7 +3077,7 @@ async fn run_plan_here(
     // that run's (an untracked one resumes untracked).
     let profile = shared.profile_now();
     let mut tracking_problem = None;
-    let tracking = if resumed {
+    let tracking = if restarted {
         match &progress.tracked {
             Some(tracked) => {
                 match crate::tracker::resume(&profile, &plan, &run_id, shared.agent.name(), tracked)
@@ -2996,7 +3131,7 @@ async fn run_plan_here(
         }
     };
     if let Some(t) = &tracking
-        && !resumed
+        && !restarted
     {
         show_tracked(&shared, &step_ids, &t.tracked, 0);
     }
@@ -3004,8 +3139,11 @@ async fn run_plan_here(
     // tracked then: until a sign-off has one done again.
     let mut ended_before: std::collections::HashSet<String> =
         progress.finished.keys().cloned().collect();
-    if resumed {
-        wait_for_peers(&shared, &ready, &ended_before).await;
+    if restarted {
+        tokio::select! {
+            _ = wait_for_peers(&shared, &ready, &ended_before) => {},
+            _ = cancellation.cancelled() => {},
+        }
     }
     let resume = progress.resume();
     let runs_dir = shared.info.profile.runs_dir();
@@ -3022,14 +3160,9 @@ async fn run_plan_here(
         tracked: tracking
             .as_ref()
             .map(|t| t.tracked.clone())
-            .or(progress.tracked.clone().filter(|_| resumed)),
+            .or(progress.tracked.clone().filter(|_| restarted)),
         ..progress
     }));
-    shared
-        .plan_runs
-        .lock()
-        .unwrap()
-        .insert(plan_id, progress.clone());
     progress.lock().unwrap().save(&dir);
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
@@ -3055,6 +3188,7 @@ async fn run_plan_here(
         work_log,
         resume,
         journal: Some(journal),
+        cancellation,
         notices: crate::plan::notices(
             &shared.info.profile,
             &match &resuming {
@@ -3122,6 +3256,9 @@ async fn run_plan_here(
         (Some(r), None) => run.resumes = Some(r.run.clone()),
         (None, None) => {}
     }
+    run.automatic_resume = resuming
+        .as_ref()
+        .and_then(|resuming| resuming.automatic.clone());
     if let Some(t) = tracking {
         let known = t.tracked.problems.len();
         let tracked = t.finish(&run).await;
@@ -3133,28 +3270,33 @@ async fn run_plan_here(
             ..Default::default()
         });
     }
-    let saved_run = match run.save(&shared.info.profile.runs_dir()) {
+    let saved_run = match run.save(&runs_dir) {
         Ok(_) => {
+            let path = PlanProgress::path(&dir, plan_id);
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                shared.system("warn", format!("Could not remove {}: {e}", path.display()));
+            }
             shared.system(
                 if run.passed() { "info" } else { "warn" },
                 format!("Evidence run {}: {}", run.id, run.verdict_line()),
             );
-            Some(run.id.clone())
+            Ok(run.id.clone())
         }
         Err(e) => {
-            shared.system("warn", format!("Could not save the run: {e:#}"));
-            None
+            let problem = format!("Could not save the run: {e:#}");
+            shared.system("warn", problem.clone());
+            Err(problem)
         }
     };
-    // It ended: nothing goes on after a restart.
-    end_progress(&shared, plan_id);
-    if let Some(run_id) = &saved_run {
+    if let Ok(run_id) = &saved_run {
         for id in step_ids.values() {
             shared.update_task(*id, |t| t.run = Some(run_id.clone()));
         }
     }
     let labelled = crate::plan::with_actual_labels(&plan, &ctx.work_log);
-    let saved = crate::plan::save_knowledge(
+    let knowledge = crate::plan::save_knowledge(
         &shared.info.profile.knowledge(),
         &match &resuming {
             Some(r) => crate::resume::knowledge_plan(&labelled, &r.reused),
@@ -3163,11 +3305,22 @@ async fn run_plan_here(
         &states,
         &run.id,
     );
-    if !saved.is_empty() {
-        shared.system("info", format!("Knowledge saved: {}", saved.join(", ")));
+    if !knowledge.is_empty() {
+        shared.system("info", format!("Knowledge saved: {}", knowledge.join(", ")));
+    }
+    if saved_run.is_ok()
+        && let Some(retries) = shared.auto_resumes.get()
+    {
+        retries.saved(&run);
     }
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));
+    let end = if run.cancelled() {
+        PlanEnd::Cancelled
+    } else {
+        PlanEnd::Finished
+    };
+    saved.send_replace(Some(saved_run.as_ref().map(|_| end).map_err(Clone::clone)));
     crate::retro::finish(
         shared.executor.as_deref().or(agent.local_executor()),
         &shared.info.profile,
@@ -3182,7 +3335,7 @@ async fn run_plan_here(
     }
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
-        run_id: saved_run,
+        run_id: saved_run.ok(),
     }
 }
 
@@ -3302,17 +3455,7 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
         progress.finished.len(),
         progress.steps.len(),
     );
-    let ids = progress.steps.clone();
-    let handle = tokio::spawn(run_plan_here(
-        shared.clone(),
-        plan,
-        ready,
-        recipients,
-        work,
-        progress,
-        true,
-    ));
-    keep_running(shared, &ids, &handle);
+    spawn_plan(shared, plan, ready, recipients, work, progress, true);
     shared.system(
         "task",
         format!("Plan run {run_id} goes on after the restart: {ended} of {all} steps had ended"),
@@ -5206,7 +5349,7 @@ async fn open_run_pull_request(
     {
         let mut running = s.running.lock().unwrap();
         if !handle.is_finished() {
-            running.insert(task_id, handle.abort_handle());
+            running.insert(task_id, TaskControl::Standalone(handle.abort_handle()));
         }
     }
     Ok(Json(

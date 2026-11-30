@@ -194,6 +194,28 @@ fn plan_draft_passes_the_model_and_effort_flags_to_the_bridge_and_refuses_bad_va
 }
 
 #[test]
+fn plans_auto_resume_changes_the_live_profile_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    profile.save().unwrap();
+    assert!(!profile.config.auto_resume_off);
+    for (setting, off) in [("off", true), ("on", false)] {
+        let output = Command::new(EXE)
+            .envs([("PROOFKIN_HOME", home.path())])
+            .args(["plans", "auto-resume", setting, "--profile", "boss"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(profile.reload().unwrap().config.auto_resume_off, off);
+    }
+}
+
+#[test]
 fn plans_retro_toggles_the_profile_and_kb_remove_can_delete_one_lesson() {
     let home = tempfile::tempdir().unwrap();
     let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "planner").unwrap();

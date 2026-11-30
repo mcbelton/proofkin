@@ -700,6 +700,7 @@ In terminal 2, once `+ worker` appears:
 | `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
+| `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
@@ -990,7 +991,10 @@ report after api,tests @helper Write a one-paragraph status report
 Run it with `/plan plan.txt`, or in the web UI's **Plan** mode. The web UI shows the plan as
 one card: a bar of its steps (done, running, failed), the steps in the order they can run
 (each column waits for the one before), and each step as a task that waits, runs, finishes
-or is skipped. Cancelling the plan, or any of its steps, cancels the whole plan.
+or is skipped. Cancel on the plan or any of its steps stops the whole plan. On the
+terminal, use `/cancel <n>` (see `/tasks`). The cancelled run is saved under `runs/`:
+steps that ended keep their results, signed evidence and patches, and unfinished steps
+are marked **cancelled**. Its report says the run was cancelled and by whom.
 
 <a id="plan-resume"></a>
 
@@ -1011,9 +1015,11 @@ again (it waits up to 30 seconds for them):
 - The steps after them run as usual, the run's issues on GitHub are the ones it had
   (nothing is made again), and the run is saved once, when it ends.
 
-So a plan's steps aren't cancelled when the agent stops: its peers keep working for a
-minute, waiting for it to come back. Task ids go on after a restart (`next-task-id`), so
-a peer never takes a new task for one it is still running. A cancelled run doesn't go on.
+So a web UI plan's steps aren't cancelled when the agent stops: its peers keep working
+for a minute, waiting for it to come back. Task ids go on after a restart
+(`next-task-id`), so a peer never takes a new task for one it is still running. An
+explicitly cancelled run isn't restarted automatically; resume it from its saved record
+instead. Leaving the terminal prompt cancels and saves any `/plan` run still going.
 
 <a id="run-resume"></a>
 
@@ -1022,7 +1028,7 @@ not run is resumed as a new run of the same plan, which records the run it resum
 (`resumes:` in its `run.json`; its report, `runs show`, says so):
 
 ```powershell
-proofkin runs resume <id> --profile boss                        # each failed step runs again
+proofkin runs resume <id> --profile boss                        # run the steps that did not finish
 proofkin runs resume <id> --on review=@fast:app --profile boss  # ... on another peer or folder
 proofkin runs resume <id> --send-back review --note "keep the API as it is" --profile boss
 ```
@@ -1058,9 +1064,29 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   steps its work could be sent back to, what would run then and the other peers and
   folders the plan check accepts for it; or why it can't be resumed (`refused`).
 
+The boss also [resumes machine stops automatically](#what-the-boss-does-by-itself), with
+the same reuse and evidence checks as **Resume…**. The old and new run cards link to one
+another. Use **Resume…** to take over a run without waiting for the boss.
+
+#### What the boss does by itself
+
+While the boss runs, it resumes a plan that stopped because a peer stopped or could
+not be reached, the worker reported a stopped model run or check (such as a timeout or
+an out-of-memory error), or GitHub still refused a pull request push after its retries.
+It waits five minutes before the first resume and twenty before the second. A squad step
+goes to another able member, using the least loaded machine first; a named peer has up
+to an hour from the stop to reconnect. Each resume's reason and try number are in the
+feed (on the terminal, in the output) and the evidence run. After two automatic resumes
+the boss tells the owner if the plan stops again. Checks that ran and failed, rejected
+sign-offs, cancelled runs, and work a model says it can't do wait for the owner.
+
+Automatic resumes are on by default. Change this in the **Plans** card or with
+`proofkin plans auto-resume on|off --profile boss`. To turn them off for one plan, add
+`resume: off` to its text. Manual resumes are still available.
+
 #### Plans learn from their runs
 
-When a plan finishes, whatever its verdict, the boss's own model writes up to five
+When a plan finishes without being cancelled, the boss's own model writes up to five
 one-line suggestions for future plans. It uses runtime facts: which peers ran the steps,
 how long they took, why attempts ended, check results and times, sign-off rounds and notes,
 and moves between squad members. It never sees step output, check output or Microsoft 365

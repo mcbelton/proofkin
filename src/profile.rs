@@ -296,6 +296,9 @@ pub struct ProfileConfig {
     /// Ask GitHub Copilot to review the pull requests this profile's plan steps open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_review: bool,
+    /// Don't automatically resume plans that stop for a machine reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resume_off: bool,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +495,13 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.copilot_review = enabled;
+        profile.write_config()
+    }
+
+    pub fn set_auto_resume(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.auto_resume_off = !enabled;
         profile.write_config()
     }
 

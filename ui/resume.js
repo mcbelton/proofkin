@@ -37,6 +37,7 @@ function resumeWhy(preview, s, choices, sent, running) {
     return failed.movable && choice.on && choice.on !== failed.on ? `failed: runs again on ${choice.on}` : "failed: runs again";
   }
   if (s.status === "skipped") return "didn't run";
+  if (s.status === "cancelled") return "cancelled: runs again";
   if (s.status !== "done") return "didn't finish";
   const after = (s.after ?? []).filter((d) => running.has(d));
   return after.length ? `runs again after ${resumeAnd(after)}` : "runs again";
