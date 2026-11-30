@@ -34,7 +34,7 @@ commands:
   /approve <n> [note], /reject <n> <why>  answer approval request n (signed with your key)
   /changes <n> <what>                   ask for changes instead: the work is done again, then you are asked again
   /squads                               list your squads (first #any, built in: every peer on your allowlist) and which members are online
-  /peers                                list connected peers and the providers they serve
+  /peers                                list connected peers, their versions and providers
   /ticket                               print this agent's ticket (give it to peers)
   /help                                 show this help
   /quit                                 exit
@@ -6141,6 +6141,16 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                             format!(", folders shared with you: {}", shares.join(", "))
                         }
                     );
+                    if let Some(version) = &peer.version {
+                        println!(
+                            "    Proofkin v{version}{}",
+                            if peer.older_than_boss() {
+                                " (older than this boss)"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                     if let Some(machine) = &peer.machine {
                         let others: Vec<_> = peers
                             .iter()

@@ -18,6 +18,9 @@ pub const ALPN: &[u8] = b"p2pagents/1";
 pub enum Message {
     Hello {
         name: String,
+        /// The Proofkin release the sender runs (absent on older peers).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
         /// The sender's current addresses, shared with other peers by gossip.
         addr: EndpointAddr,
         /// LLM providers this agent runs tasks with on behalf of its peers.
@@ -630,6 +633,7 @@ mod tests {
         )]);
         let msg = Message::Hello {
             name: "a".into(),
+            version: Some("0.35.0".into()),
             addr,
             capabilities: vec![Provider::Claude],
             shares: Vec::new(),
@@ -654,7 +658,8 @@ mod tests {
         ).replace(r#","private_chat":true"#, "");
         let older = older
             .replace(r#","exact_effort":true"#, "")
-            .replace(r#","chat_context":true"#, "");
+            .replace(r#","chat_context":true"#, "")
+            .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
             "{older}"
@@ -665,6 +670,7 @@ mod tests {
             private_chat,
             exact_effort,
             chat_context,
+            version,
             ..
         } = serde_json::from_str(&older).unwrap()
         else {
@@ -676,6 +682,7 @@ mod tests {
                 && !private_chat
                 && !exact_effort
                 && !chat_context
+                && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.
         let no_effort = json.replace(r#","effort":"max","efforts":["high","max"]"#, "");

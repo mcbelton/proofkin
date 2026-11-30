@@ -5072,6 +5072,7 @@ mod tests {
         };
         let worker = PeerInfo {
             name: "worker".into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: vec![Provider::Copilot],
             shares: vec![

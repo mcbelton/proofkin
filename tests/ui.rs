@@ -306,6 +306,275 @@ async fn peers_api_shows_which_peers_share_a_machine_and_its_load() {
     assert_eq!(machine["checks_waiting"], 0);
 }
 
+const OLD_RELEASE: &str = "0.34.0";
+const OLD_CI_WARNING: &str =
+    "belton-devbox runs v0.34.0: its pull request step won't fix CI (v0.35.0 does)";
+
+struct ReleasePeer {
+    signer: SecretKey,
+    _endpoint: Endpoint,
+    _connection: iroh::endpoint::Connection,
+    writer: iroh::endpoint::SendStream,
+    reader: Lines<BufReader<iroh::endpoint::RecvStream>>,
+}
+
+impl ReleasePeer {
+    async fn connect(boss: &ChatPage, name: &str, version: Option<&str>) -> Self {
+        let signer = SecretKey::generate();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(signer.clone())
+            .alpns(vec![proofkin::protocol::ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        boss.agent.allow(signoff_peer(name, signer.public()));
+        let (connection, writer, reader) = tokio::time::timeout(wait(), async {
+            let addr = endpoint.addr();
+            let (dial, conn) = tokio::join!(boss.agent.connect(addr.clone()), async {
+                endpoint.accept().await.unwrap().await.unwrap()
+            });
+            dial.unwrap();
+            let (mut writer, recv) = conn.accept_bi().await.unwrap();
+            let mut reader = BufReader::new(recv).lines();
+            let first = reader.next_line().await.unwrap().unwrap();
+            let boss_hello: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(boss_hello["type"], "hello");
+            assert_eq!(boss_hello["version"], env!("CARGO_PKG_VERSION"));
+            let mut hello = json!({
+                "type": "hello", "name": name, "addr": addr, "capabilities": ["copilot"],
+                "shares": [{
+                    "name": "app", "access": "workspace-write", "worktrees": true,
+                    "pull_requests": true,
+                }],
+            });
+            if let Some(version) = version {
+                hello["version"] = json!(version);
+            }
+            writer
+                .write_all(hello.to_string().as_bytes())
+                .await
+                .unwrap();
+            writer.write_all(&[10]).await.unwrap();
+            (conn, writer, reader)
+        })
+        .await
+        .expect("release peer handshake");
+        wait_until("the peer's hello is listed", || {
+            boss.agent
+                .peers()
+                .iter()
+                .any(|peer| peer.id == signer.public())
+        })
+        .await;
+        Self {
+            signer,
+            _endpoint: endpoint,
+            _connection: connection,
+            writer,
+            reader,
+        }
+    }
+
+    async fn task(&mut self) -> (u64, Box<LlmTask>) {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let line = self
+                    .reader
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("boss disconnected");
+                let message = serde_json::from_str(&line).unwrap();
+                if let proofkin::Message::TaskRequest {
+                    task_id,
+                    task,
+                    origin: _,
+                } = message
+                {
+                    return (task_id, task);
+                }
+            }
+        })
+        .await
+        .expect("boss sent the step to this peer")
+    }
+
+    async fn send(&mut self, message: proofkin::Message) {
+        proofkin::protocol::write_message(&mut self.writer, &message)
+            .await
+            .unwrap();
+    }
+
+    async fn result(&mut self, task_id: u64, evidence: Option<proofkin::evidence::Evidence>) {
+        self.send(proofkin::Message::TaskResult {
+            task_id,
+            ok: true,
+            output: "done".into(),
+            evidence: evidence.map(Box::new),
+            patch: None,
+            refused: false,
+            stopped: None,
+            model: None,
+            usage: None,
+        })
+        .await;
+    }
+}
+
+async fn release_plan_card(boss: &ChatPage, ready: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let state = boss.call("GET", "/api/state", None).await.json();
+            if let Some(card) = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["step"] == "ship" && ready(card))
+            {
+                return card.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pull request step's card was updated")
+}
+
+async fn run_release_plan(boss: &ChatPage, peer: &mut ReleasePeer, target: &str, note: &str) {
+    use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
+    use proofkin::protocol::{Phase, Progress};
+    let body = json!({ "text": format!("retro: off
+build {target}:app Build it
+ship after build pr {target}:app reviewers=none") });
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(body.clone()))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let checked = checked.json();
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert!(
+        checked["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| {
+                problem["step"] == "ship"
+                    && problem["error"] == false
+                    && problem["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(note))
+            }),
+        "{checked}"
+    );
+    let started = boss.call("POST", "/api/plans", Some(body)).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let (task_id, task) = peer.task().await;
+    assert!(task.pull_request.is_none());
+    let mut evidence = Evidence::new(
+        EvidenceKind::Task,
+        "worker",
+        peer.signer.public(),
+        boss.agent.id(),
+        task_id,
+    );
+    evidence.share = Some("app".into());
+    let commit = "abcd".repeat(10);
+    evidence.git = Some(GitCommit {
+        branch: "signed-work".into(),
+        base: "base".into(),
+        commit: Some(commit.clone()),
+        files: vec!["report.rs".into()],
+        patch_sha256: None,
+        merged: None,
+        left_out: Vec::new(),
+    });
+    let evidence = evidence.sign("done", &peer.signer);
+    peer.result(task_id, Some(evidence)).await;
+    let (task_id, task) = peer.task().await;
+    let ask = task
+        .pull_request
+        .expect("the pull request goes to the branch's signer");
+    assert_eq!(
+        (ask.branch.as_str(), ask.commit.as_str()),
+        ("signed-work", commit.as_str())
+    );
+    let waiting = "waiting for the pull request to be merged";
+    peer.send(proofkin::Message::TaskProgress {
+        task_id,
+        progress: Progress::new(Phase::PullRequest, waiting),
+    })
+    .await;
+    let card = release_plan_card(boss, |task| {
+        task["progress"]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(waiting))
+    })
+    .await;
+    assert!(
+        card["progress"]["text"].as_str().unwrap().contains(note),
+        "{card}"
+    );
+    peer.result(task_id, None).await;
+    let card = release_plan_card(boss, |task| task["status"] == "done").await;
+    assert!(card["note"].as_str().unwrap().contains(note), "{card}");
+}
+
+#[tokio::test]
+async fn peers_show_announced_versions_and_route_without_a_version_as_current() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, _server) = signoff_page(profile, None).await;
+    let _old = ReleasePeer::connect(&boss, "belton-devbox", Some(OLD_RELEASE)).await;
+    let mut silent = ReleasePeer::connect(&boss, "silent", None).await;
+    let state = boss.call("GET", "/api/state", None).await.json();
+    let peers = state["peers"].as_array().unwrap();
+    assert_eq!(peers[0]["version"], OLD_RELEASE);
+    assert_eq!(peers[0]["older_than_boss"], true);
+    assert!(peers[1]["version"].is_null());
+    assert_eq!(peers[1]["older_than_boss"], false);
+    let app = boss.call("GET", "/app.js", None).await.body;
+    assert!(app.contains("older than this boss") && app.contains("proofkin --upgrade"));
+    run_release_plan(&boss, &mut silent, "#any", OLD_CI_WARNING).await;
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_squad_routes_a_pull_request_to_the_peer_that_can_maintain_it() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, _server) = signoff_page(profile, None).await;
+    let _old = ReleasePeer::connect(&boss, "belton-devbox", Some(OLD_RELEASE)).await;
+    let mut new = ReleasePeer::connect(&boss, "new", Some(env!("CARGO_PKG_VERSION"))).await;
+    let squad = boss
+        .call(
+            "POST",
+            "/api/squads",
+            Some(json!({
+                "name": "devs", "members": ["belton-devbox", "new"],
+            })),
+        )
+        .await;
+    assert_eq!(squad.status, 200, "{}", squad.body);
+    let note = format!("skipping older squad members: {OLD_CI_WARNING}");
+    run_release_plan(&boss, &mut new, "#devs", &note).await;
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_named_old_peer_gets_its_pull_request_step_with_the_version_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, _server) = signoff_page(profile, None).await;
+    let mut old = ReleasePeer::connect(&boss, "belton-devbox", Some(OLD_RELEASE)).await;
+    let note = format!(
+        "{OLD_CI_WARNING}; won't update for merge conflicts (v0.35.0 does); won't fix review comments (v0.35.0 does)"
+    );
+    run_release_plan(&boss, &mut old, "@belton-devbox", &note).await;
+    boss.agent.shutdown().await;
+}
+
 fn chat_reply(item: &Value, by: &ChatPage) -> Vec<String> {
     let me = by.id();
     item["members"]

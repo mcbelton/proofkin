@@ -572,6 +572,8 @@ const MAX_APPROVAL_TEXT: usize = 20_000;
 pub struct PeerInfo {
     /// Local alias from the allowlist.
     pub name: String,
+    /// The Proofkin release its hello announced, if any.
+    pub version: Option<String>,
     pub id: EndpointId,
     pub capabilities: Vec<Provider>,
     /// Folders this peer shares with us for tasks (name and access we get).
@@ -594,9 +596,25 @@ pub struct PeerInfo {
     pub offers: crate::models::Offers,
 }
 
+impl PeerInfo {
+    pub fn older_than_boss(&self) -> bool {
+        self.older_than(env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Without a comparable release, keep the same behavior as before versions were sent.
+    pub(crate) fn older_than(&self, minimum: &str) -> bool {
+        self.version
+            .as_deref()
+            .and_then(|version| version.parse::<crate::upgrade::Version>().ok())
+            .zip(minimum.parse().ok())
+            .is_some_and(|(version, minimum)| version < minimum)
+    }
+}
+
 struct PeerHandle {
     conn_id: u64,
     name: String,
+    version: Option<String>,
     addr: EndpointAddr,
     capabilities: Vec<Provider>,
     shares: Vec<ShareInfo>,
@@ -1270,6 +1288,7 @@ impl Agent {
             .iter()
             .map(|(id, p)| PeerInfo {
                 name: p.name.clone(),
+                version: p.version.clone(),
                 id: *id,
                 capabilities: p.capabilities.clone(),
                 shares: p.shares.clone(),
@@ -6458,6 +6477,7 @@ async fn run_connection(
 
     let hello = Message::Hello {
         name: inner.name.clone(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
         addr: inner.endpoint.addr(),
         capabilities: inner.capabilities(),
         shares: inner.shares_for(&peer_id),
@@ -6489,6 +6509,7 @@ async fn run_connection(
         .context("peer closed before hello")?;
     let Message::Hello {
         name: announced,
+        version,
         addr,
         capabilities,
         shares,
@@ -6521,6 +6542,9 @@ async fn run_connection(
     let handle = PeerHandle {
         conn_id,
         name: name.clone(),
+        version: version
+            .map(|v| v.strip_prefix('v').unwrap_or(&v).to_owned())
+            .filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control)),
         addr,
         offers: crate::models::clean_offers(offers, &capabilities),
         capabilities,
@@ -7323,6 +7347,7 @@ mod tests {
                 PeerHandle {
                     conn_id,
                     name: "boss".into(),
+                    version: None,
                     addr: EndpointAddr::new(boss),
                     capabilities: Vec::new(),
                     shares: Vec::new(),
