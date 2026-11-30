@@ -15,7 +15,7 @@ use crate::profile::Profile;
 use crate::signoff_changes::step_changes;
 
 pub(crate) const DELEGATE: &str = "boss (delegated)";
-const MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+const MODEL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_PROMPT_BYTES: usize = 64_000;
 const MAX_NOTE_CHARS: usize = 2_000;
 const CUT: &str = "\n\nSome earlier work was omitted because the review context was too long.";
