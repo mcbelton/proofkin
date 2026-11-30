@@ -14,6 +14,7 @@ Modes:
                 Work IQ (CLI 1.0.1) uses: `retrieve` (one General file and one blocked one in
                 structuredContent), `ask` (the answer as text and structured, with the
                 conversation id), `list_agents` (one agent, as JSON in the text content)
+  chat          like full, but records Ask arguments and returns a protected, cited answer
   local-tools   like ok, but only lists the CLI's four local tools
   bare          like ok, but `config show` names no default account
   user          like ok, and says who is signed in in the initialize reply
@@ -70,7 +71,7 @@ if MODE == "eula":
     sys.stderr.flush()
     sys.exit(1)
 
-if MODE == "full":
+if MODE in ("full", "chat"):
     TOOL_NAMES = ("retrieve", "ask", "list_agents")
 elif MODE == "local-tools":
     TOOL_NAMES = ("accept_eula", "ask", "list_agents", "get_debug_link")
@@ -78,7 +79,11 @@ else:
     TOOL_NAMES = ("retrieve", "send_mail", "inspect")
 
 TOOLS = [
-    {"name": name, "description": name, "inputSchema": {"type": "object", "properties": {}}}
+    {"name": name, "description": name, "inputSchema": {
+        "type": "object",
+        "properties": ({"question": {"type": "string"}, "context": {"type": "string"}}
+                       if name == "ask" else {}),
+    }}
     for name in TOOL_NAMES
 ]
 
@@ -137,6 +142,41 @@ def full_result(name, arguments):
     return text_result(json.dumps(agents))
 
 
+def chat_result(name, arguments):
+    if name == "ask":
+        who = ARGV[ARGV.index("--account") + 1] if "--account" in ARGV else None
+        with open(os.path.join(STATE_DIR, "asks.jsonl"), "a", encoding="utf-8") as out:
+            out.write(json.dumps({"account": who, "arguments": arguments}) + "\n")
+        if arguments["question"] == "Show the source files":
+            return {
+                "content": [{"type": "text", "text": "A blocked copy of the results."}],
+                "structuredContent": {"results": [
+                    cli_file("allowed", "allowed", "The source file confirms May."),
+                    cli_file("blocked", "blocked", "Off-limits draft."),
+                    {"entityType": "Files", "markdown": "Missing permission."},
+                ]},
+            }
+        answer = "The launch moved to May. Diagnostic: " + "ghp_" + "Z" * 36
+        return {
+            "content": [{"type": "text", "text": answer}],
+            "structuredContent": {
+                "answer": answer,
+                "contentProtection": "allowed",
+                "citations": [
+                    {"title": "Launch plan", "url": cli_file("launch", "allowed", "")["webUrl"],
+                     "contentProtection": "allowed", "sensitivityLabel": "General"},
+                    {"title": "Off-limits draft", "contentProtection": "blocked"},
+                ],
+            },
+        }
+    if name == "list_agents":
+        return text_result(json.dumps([
+            {"agentId": "sales:1", "name": "Sales", "provider": "Contoso"},
+            {"agentId": "hr", "name": "People help", "provider": "Contoso"},
+        ]))
+    return full_result(name, arguments)
+
+
 for line in sys.stdin:
     try:
         msg = json.loads(line)
@@ -167,7 +207,9 @@ for line in sys.stdin:
         result = {"tools": TOOLS}
     elif method == "tools/call":
         arguments = params.get("arguments") or {}
-        if MODE == "full":
+        if MODE == "chat":
+            result = chat_result(params.get("name"), arguments)
+        elif MODE == "full":
             result = full_result(params.get("name"), arguments)
         elif params.get("name") == "inspect":
             names = arguments.get("names", [])

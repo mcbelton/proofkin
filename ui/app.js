@@ -199,6 +199,9 @@ function endPrivateChat() {
   $("#chat-lookup-options").hidden = true;
   $("#private-feed").replaceChildren();
   $("#private-feed").hidden = true;
+  chat.m365 = { account: null, agents: [] };
+  resetWorkiqConversation();
+  $("#ask-feed").hidden = true;
   $("#feed").hidden = false;
   $("#chat-input").value = "";
 }
@@ -573,6 +576,7 @@ function appendFeed(item) {
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
   source: null, lookup: null,
+  m365: { account: null, agents: [] }, thread: { id: null, turns: [] },
 };
 const PRIVATE_CHAT = "/api/private-chat";
 const chatKey = (members) => members.slice().sort().join(",");
@@ -640,7 +644,83 @@ function chatAskTargets() {
   for (const peer of state.peers) {
     if (peer.chat_context && peer.shares?.some((share) => share.name === "data")) add(peer, peer.id, peer.capabilities, chatName(peer.id));
   }
+  if (chat.m365.account) {
+    targets.set("workiq", { target: "workiq", name: "Microsoft 365 Copilot (Work IQ)", workiq: true });
+    for (const { id, name } of chat.m365.agents) {
+      const target = `workiq:${id}`;
+      targets.set(target, { target, name: `${name} (Work IQ)`, workiq: true });
+    }
+  }
   return targets;
+}
+
+function isWorkiqResponder(key) {
+  return key === "workiq" || key.startsWith("workiq:");
+}
+
+function syncChatWorkiq() {
+  const account = workiq.signed_in ? JSON.stringify([workiq.holder, workiq.line, workiq.cli]) : null;
+  if (chat.m365.account !== account) {
+    chat.m365 = { account, agents: [] };
+    resetWorkiqConversation();
+  }
+  if (!authLost && state.mode === "chat" && chat.active === "ask") {
+    renderChatAsk();
+    loadChatWorkiqAgents();
+  }
+}
+
+async function loadChatWorkiqAgents() {
+  const list = chat.m365;
+  if (!list.account || list.requested) return;
+  list.requested = true;
+  try {
+    list.agents = (await api("/api/workiq/agents")).agents;
+  } catch (error) {
+    list.error = error.message;
+  }
+  if (!authLost && chat.m365 === list && state.mode === "chat" && chat.active === "ask") renderChatAsk();
+}
+
+function resetWorkiqConversation() {
+  chat.thread = { id: null, turns: [] };
+  renderWorkiqConversation();
+}
+
+function newWorkiqConversation() {
+  resetWorkiqConversation();
+  $("#chat-error").textContent = "";
+  updateChatAudience();
+  $("#chat-input").focus();
+}
+
+function workiqAnswerNode(task) {
+  const { sources, withheld } = task.workiq_ask;
+  return el("div", { class: "result", tabindex: "0" },
+    task.output ? renderMarkdown(task.output)
+      : el("p", { text: "Work IQ returned no answer to show." }),
+    sources.length ? el("div", { class: "workiq-citations" }, el("p", { text: "Sources" }),
+      el("ul", {}, sources.map(({ title, link }) => {
+        // Work IQ controls these links, not the page. Only open web URLs, with no referrer.
+        const source = /^https?:[/][/]/i.test(link ?? "")
+          ? externalLink(link, title, title, { rel: "noopener noreferrer" }) : title;
+        return el("li", {}, source);
+      }))) : null,
+    withheld ? el("p", { class: "muted small", text: `Results withheld by Work IQ: ${withheld}.` }) : null);
+}
+
+function renderWorkiqConversation() {
+  const log = $("#ask-feed");
+  log.replaceChildren(...chat.thread.turns.map(({ task, name }) =>
+    el("article", { class: "ask-turn" },
+      el("p", { class: "meta", text: `You · ${stamp(task.started_ms)}` }),
+      el("p", { class: "ask-question", text: task.prompt }),
+      el("p", { class: "meta", text: name }),
+      workiqAnswerNode(task))));
+  if (!chat.thread.turns.length) {
+    log.append(el("p", { class: "feed-empty", text: "Ask a question to start a conversation with Microsoft 365." }));
+  }
+  log.scrollTop = log.scrollHeight;
 }
 
 function renderChatAsk() {
@@ -650,18 +730,19 @@ function renderChatAsk() {
   const effort = $("#chat-effort");
   const key = responder.value;
   const chosen = targets.get(key);
+  const m365 = chosen?.workiq;
   const options = [el("option", { value: "", text: targets.size ? "Choose a responder" : "No responders available" })];
-  for (const [value, { name, provider }] of targets) {
-    options.push(el("option", { value, text: `${name} (${providerLabel(provider)})` }));
+  for (const [value, { name, provider, workiq }] of targets) {
+    options.push(el("option", { value, text: workiq ? name : `${name} (${providerLabel(provider)})` }));
   }
-  if (key && !chosen) {
+  if (key && !chosen && !isWorkiqResponder(key)) {
     const [target, provider] = key.split(":");
     const name = target === "local" ? "This agent" : chatName(target);
     options.push(el("option", { value: key, text: `${name} (${providerLabel(provider)}, unavailable)`, disabled: true }));
   }
   responder.replaceChildren(...options);
-  responder.value = key;
-  const pick = chosen && chatModelOptions(chosen.agent, chosen.provider, { model: model.value, effort: effort.value });
+  responder.value = m365 || !isWorkiqResponder(key) ? key : "";
+  const pick = chosen && !m365 && chatModelOptions(chosen.agent, chosen.provider, { model: model.value, effort: effort.value });
   if (pick) {
     model.replaceChildren(...modelOptionNodes(pick.models));
     model.value = pick.model;
@@ -672,10 +753,34 @@ function renderChatAsk() {
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
-  const previewReady = updateChatLookup(chosen?.target);
-  $("#send-btn").disabled = busy || !pick?.valid || !previewReady;
+  model.parentElement.hidden = effort.parentElement.hidden = Boolean(m365);
+  const newConversation = $("#chat-new-ask");
+  newConversation.hidden = !m365;
+  newConversation.disabled = busy || chat.thread.id === null;
+  $("#chat-lookup-options").hidden = Boolean(m365) || authLost;
+  if (m365) clearChatLookup();
+  const previewReady = m365 || updateChatLookup(chosen?.target);
+  const send = $("#send-btn");
+  send.disabled = busy || !(m365 || pick?.valid) || !previewReady;
+  send.querySelector("span").textContent = composerBusy ? (m365 ? "Asking…" : "Sending…")
+    : m365 ? "Ask Microsoft 365" : "Ask agent";
+  const log = $("#ask-feed");
+  const show = Boolean(m365) && !authLost;
+  const opening = show && log.hidden;
+  log.hidden = !show;
+  $("#feed").hidden = show;
+  if (opening) renderWorkiqConversation();
+  const hint = $("#chat-workiq-hint");
+  const how = workiq?.not_used ?? (workiq
+    ? `To ask Microsoft 365, sign in on the Work IQ card or run ${workiq.hint} --cli.`
+    : "Checking Work IQ sign-in…");
+  const status = chat.m365.account ? chat.m365.error ?? "" : how;
+  if (hint.textContent !== status) hint.textContent = status;
+  hint.hidden = !status;
   const note = $("#chat-audience");
-  const audience = chosen
+  const audience = m365
+    ? "Uses your Work IQ sign-in. Follow-ups include recent turns until you start a new conversation. No peer receives them."
+    : chosen
     ? `Send only your question to ${chosen.name}. See Tasks for the reply.${pick.valid ? "" : " Choose an available model and reasoning level."}`
     : key ? "This responder is unavailable. Reconnect it or choose another responder."
       : "Choose one responder. The question is not sent to your chat conversations.";
@@ -797,6 +902,9 @@ function chooseChat(key) {
   input.value = chat.drafts.get(key) ?? "";
   $("#chat-error").textContent = "";
   updateComposer();
+  if (key === "ask") loadWorkiq().catch((err) => {
+    if (chat.active === "ask" && !authLost) $("#chat-error").textContent = err.message;
+  });
   renderPrivateFeed(true);
 }
 
@@ -896,9 +1004,21 @@ const STATUS_TEXT = {
   running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", waiting: "Waiting", skipped: "Skipped",
 };
 
-function statusNode(status) {
+function statusNode(status, label = STATUS_TEXT[status] ?? status) {
   return el("span", { class: `status ${status}` },
-    status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, STATUS_TEXT[status] ?? status);
+    status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, label);
+}
+
+function taskStatusText(t) {
+  if (t.approval_wait?.kind === "answer") {
+    return t.approval_wait.owner ? "Waiting for you" : `Waiting for ${t.target}`;
+  }
+  return STATUS_TEXT[t.status] ?? t.status;
+}
+
+function reviewText(t) {
+  if (t.approval_wait?.kind === "redo") return t.approval_wait.text;
+  return t.redo ? `Redoing for review (round ${t.redo.round} of ${t.redo.allowed})` : "";
 }
 
 /** A team run's steps as its lead reports them: each one's status, who runs it and
@@ -993,9 +1113,8 @@ function taskNode(t) {
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
   const runs = (label) => t.model ? `${label} · ${t.model}` : label;
-  // A @workiq step: Microsoft 365 Copilot answers it through Work IQ, no provider or peer.
   const title = t.workiq
-    ? `Step ${t.step} · ${workiqWho(t.target)}`
+    ? `${t.step ? `Step ${t.step}` : `#${t.id}`} · ${workiqWho(t.target)}`
     : t.step
       ? `Step ${t.step} · ${t.approval ? "Approval" : t.team_step ? "Team" : t.pull_request ? "Pull request" : runs(providerLabel(t.provider))} → ${t.target}`
       : `#${t.id} · ${runs(providerLabel(t.provider))} → ${t.target}${t.squad ? ` · #${t.squad}` : ""}`;
@@ -1005,27 +1124,40 @@ function taskNode(t) {
   // A task the agent stopped in the middle (it restarted since) has no end time.
   const ran = t.status === "running" ? `running ${duration(elapsed)}` : t.finished_ms ? `took ${duration(elapsed)}` : null;
   const meta = t.status === "waiting"
-    ? el("div", { class: "task-meta", text: (t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via })
+    ? t.approval_wait ? null
+      : el("div", { class: "task-meta", text: (t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via })
     : el("div", { class: "task-meta" }, `Started ${stamp(t.started_ms)}`,
       ran ? " · " : null,
       ran ? el("span", { class: "elapsed", "data-start": t.status === "running" ? t.started_ms : null }, ran) : null,
       t.usage ? " · " : null,
       t.usage ? el("span", { title: "What the work used, as its provider reported it" }, `used ${usageText(t.usage)}`) : null,
       t.after?.length ? ` · after ${t.after.join(", ")}` : null, via || null);
-  const node = el("li", { class: `task ${t.status}`, "data-task": t.id, tabindex: "-1" },
+  const node = el("li", { class: `task ${t.status}`, id: `task-${t.id}`, "data-task": t.id, tabindex: "-1" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: title }),
       t.issue ? externalLink(t.issue.url, `#${t.issue.number}`, `Its issue, #${t.issue.number}, on GitHub`, { class: "issue-link" }) : null,
       t.evidence ? el("span", {
-        class: `badge evidence ${t.evidence}`,
-        title: t.evidence === "verified"
-          ? "The result carries evidence signed by the peer that did the work"
+        class: `badge evidence ${t.redo ? "earlier" : t.evidence}`,
+        title: t.redo ? "This evidence is for the earlier result, not this redo"
+          : t.evidence === "verified" ? "The result carries evidence signed by the peer that did the work"
           : "The evidence is NOT validly signed by that peer",
-        text: t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
+        text: t.redo ? (t.evidence === "verified" ? "Signed (earlier result)" : "Unverified (earlier result)")
+          : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
-      statusNode(t.status)),
+      statusNode(t.status, taskStatusText(t))),
     promptNode(t),
     meta);
+  const review = reviewText(t);
+  if (review) {
+    const signoff = t.redo && t.approval_wait?.kind !== "redo" ? t.redo : null;
+    node.append(el("p", { class: "task-progress review" }, review,
+      signoff?.note ? `: ${signoff.note}` : null,
+      signoff ? " · " : null,
+      signoff ? el("a", {
+        href: `#task-${signoff.signoff_task}`,
+        onclick: (e) => { e.preventDefault(); showStep(signoff.signoff_task); },
+      }, `Sign-off ${signoff.signoff}`) : null));
+  }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if (t.status === "running" && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
@@ -1034,7 +1166,7 @@ function taskNode(t) {
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
-  const team = t.status === "running" ? t.progress?.steps : t.team?.steps;
+  const team = t.status === "running" ? t.progress?.steps : t.redo ? null : t.team?.steps;
   if (team?.length) {
     node.append(el("div", { class: "team-run" },
       el("p", { class: "task-meta", text: t.team ? `${t.team.lead}'s team run ${t.team.run}: ${t.team.verdict}` : `${t.target}'s team:` }),
@@ -1071,16 +1203,18 @@ function taskNode(t) {
   }
   if (t.output !== null && t.output !== undefined && !["cancelled", "skipped"].includes(t.status)) {
     const open = openResults.has(t.id) ? openResults.get(t.id) : true;
+    const heading = t.redo ? "Earlier result" : t.status === "failed" ? "Error" : "Result";
     const details = el("details", { open: open || undefined },
-      el("summary", { text: t.status === "failed" ? "Error" : "Result" }),
+      el("summary", { text: heading }),
       // A pull request step's ending is in its own words (its pull request was closed),
       // with the link: shown as written, not as raw text.
       t.status === "failed" && !t.pull_request
         ? el("pre", { text: t.output, tabindex: "0" })
+        : t.workiq_ask ? workiqAnswerNode(t)
         : t.pull_request
           ? linkPullRequests(el("div", { class: "result", tabindex: "0" }, renderMarkdown(t.output)))
           : el("div", { class: "result", tabindex: "0" }, renderMarkdown(teamResult(t))),
-      el("button", { type: "button", class: "btn small", onclick: () => copy(t.output, "Result") }, icon(ICONS.copy), "Copy"));
+      el("button", { type: "button", class: "btn small", onclick: () => copy(t.output, t.redo ? heading : "Result") }, icon(ICONS.copy), "Copy"));
     details.addEventListener("toggle", () => openResults.set(t.id, details.open));
     node.append(details);
   }
@@ -1136,13 +1270,22 @@ function planNode(planId, steps) {
   for (const s of steps) (columns[depthOf(s)] ??= []).push(s);
   const graph = el("ol", { class: "plan-graph", "aria-label": "Its steps in the order they can run: each column waits for the one before" },
     ...columns.map((col) => el("li", { class: "plan-col" },
-      ...col.map((s) => el("button", {
-        type: "button", class: `step-chip ${s.status}`,
-        title: s.progress?.text || s.prompt,
-        "aria-label": `Step ${s.step}: ${STATUS_TEXT[s.status]} on ${s.target}${s.status === "running" && s.progress?.text ? `, ${s.progress.text}` : ""}. Show it`,
-        onclick: () => showStep(s.id),
-      }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
-      el("span", { class: "chip-who", text: s.target }))))));
+      ...col.map((s) => {
+        const status = taskStatusText(s);
+        const review = reviewText(s);
+        const chipText = s.approval_wait ? [status, review].filter(Boolean).join(" · ") : review;
+        const target = s.approval_wait ? "" : ` on ${s.target}`;
+        const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
+        const detail = [review, redo?.note, s.status === "running" ? s.progress?.text : null].filter(Boolean).join(" · ");
+        return el("button", {
+          type: "button", class: `step-chip ${s.status}${chipText ? " has-review" : ""}`,
+          title: s.approval_wait ? chipText : detail || s.prompt,
+          "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
+          onclick: () => showStep(s.id),
+        }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
+        el("span", { class: "chip-who", text: s.target }),
+        chipText ? el("span", { class: "chip-review", text: chipText }) : null);
+      }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
   const runId = steps.find((s) => s.run)?.run;
   const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
@@ -3870,6 +4013,7 @@ const WORKIQ_FIXER = { user: "you", admin: "admin", support: "support" };
 async function loadWorkiq() {
   workiq = await api("/api/workiq");
   renderWorkiq();
+  if (!authLost) syncChatWorkiq();
 }
 
 function renderWorkiq() {
@@ -3895,7 +4039,7 @@ function renderWorkiq() {
     nodes = [el("p", { class: "small", text: `Uses ${w.holder}'s account: ${w.line}` }), workiqCliPath(w), workiqChanges(w), workiqNotices(w),
       el("div", { class: "workiq-actions" }, check())];
   } else if (!w.signed_in) {
-    nodes = [el("p", { class: "muted small", text: "Microsoft 365 work context for plans: through Microsoft's Work IQ CLI, or your organization's own app." }),
+    nodes = [el("p", { class: "muted small", text: "Microsoft 365 answers in chat and work context for plans, through Microsoft's Work IQ CLI or your organization's own app." }),
       button("sign-in", "Sign in…", openWorkiqSignIn, "primary")];
   } else {
     nodes = [el("p", { class: "small", text: `Signed in: ${w.line}` }), workiqCliPath(w), workiqUsage(w.usage), workiqChanges(w), workiqNotices(w),
@@ -4627,13 +4771,14 @@ function updateComposer() {
   if (!asking || authLost) {
     clearChatLookup();
     showChatContext();
+    $("#ask-feed").hidden = true;
   }
   $("#chat-error").hidden = !chatting;
   $("#chat-conversation").disabled = composerBusy || authLost;
   const showPrivate = chatting && !asking && chat.active !== "all" && !authLost;
   const showing = !$("#private-feed").hidden;
   $("#private-feed").hidden = !showPrivate;
-  $("#feed").hidden = showPrivate;
+  $("#feed").hidden = showPrivate || !$("#ask-feed").hidden;
   if (showPrivate && !showing) renderPrivateFeed(true);
   if (!showPrivate && showing) $("#feed").scrollTop = $("#feed").scrollHeight;
   for (const button of document.querySelectorAll("[data-mode]")) button.disabled = composerBusy || authLost;
@@ -4677,7 +4822,7 @@ async function submitComposer(e) {
   const asking = chatting && audience === "ask";
   const chosen = asking && chatAskTargets().get($("#chat-responder").value);
   if (asking && !chosen) return;
-  const lookupContext = asking && $("#chat-lookup").checked;
+  const lookupContext = asking && !chosen.workiq && $("#chat-lookup").checked;
   const preview = chat.lookup;
   if (lookupContext && (!preview?.result || preview.target !== chosen.target || preview.prompt !== text)) return;
   const privateMessage = chatting && !asking && audience !== "all" ? privateChatAudience() : null;
@@ -4689,21 +4834,33 @@ async function submitComposer(e) {
       $("#chat-error").textContent = "";
       if (audience === "ask") {
         const { target, provider } = chosen;
+        const thread = chat.thread;
         showChatContext();
-        const { context, ...task } = await api("/api/chat/ask", {
-          method: "POST",
-          body: JSON.stringify({
-            target, provider, prompt: text,
-            model: $("#chat-model").value || null,
-            effort: $("#chat-effort").value || null,
-            lookup_context: lookupContext,
-            ...(lookupContext ? { context_peers: preview.result.peers } : {}),
-          }),
+        const body = chosen.workiq ? {
+          target, prompt: text, ...(thread.id === null ? {} : { conversation: thread.id }),
+        } : {
+          target, provider, prompt: text,
+          model: $("#chat-model").value || null,
+          effort: $("#chat-effort").value || null,
+          lookup_context: lookupContext,
+          ...(lookupContext ? { context_peers: preview.result.peers } : {}),
+        };
+        const { context, conversation, ...task } = await api("/api/chat/ask", {
+          method: "POST", body: JSON.stringify(body),
         });
-        // A live task update may have arrived while the request looked up context.
-        if (!state.tasks.some((existing) => existing.id === task.id)) upsertTask(task);
-        if (!authLost && state.mode === "chat" && chat.active === "ask") showChatContext(context);
-        toast(`Question sent to ${task.target}. See Tasks for the reply.`);
+        if (!authLost && !state.tasks.some((existing) => existing.id === task.id)) upsertTask(task);
+        if (chosen.workiq) {
+          if (!authLost && thread === chat.thread) {
+            thread.id = conversation;
+            thread.turns.push({ task, name: chosen.name });
+            if (thread.turns.length > 32) thread.turns.shift();
+            renderWorkiqConversation();
+          }
+          if (!authLost) loadWorkiq().catch((err) => toast(err.message, "error"));
+        } else {
+          if (!authLost && state.mode === "chat" && chat.active === "ask") showChatContext(context);
+          toast(`Question sent to ${task.target}. See Tasks for the reply.`);
+        }
       } else if (audience === "all") {
         const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text }) });
         if (res.sent === 0) $("#chat-error").textContent = "No peers were connected, so nobody received the message.";
@@ -5265,9 +5422,13 @@ function init() {
     if (!authLost && state.mode === "chat" && chat.active === "ask") renderChatAsk();
   });
   $("#chat-conversation").addEventListener("change", (change) => chooseChat(change.target.value));
+  $("#chat-new-ask").addEventListener("click", newWorkiqConversation);
   for (const id of ["chat-responder", "chat-model", "chat-effort", "chat-lookup"]) {
     $("#" + id).addEventListener("change", () => {
-      if (id === "chat-responder") showChatContext();
+      if (id === "chat-responder") {
+        showChatContext();
+        resetWorkiqConversation();
+      }
       $("#chat-error").textContent = "";
       updateChatAudience();
     });

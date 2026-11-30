@@ -186,7 +186,8 @@ pub(super) async fn budget(
 /// hint under its Agent list.
 pub(super) async fn agents(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let failed = |e: anyhow::Error| bad_request(one_line(&format!("{e:#}")));
-    let client = client_for_profile(&s.profile_now()).map_err(failed)?;
+    let (holder, _) = s.profile_now().workiq_account().map_err(failed)?;
+    let client = client_for_profile(&holder).map_err(failed)?;
     let listed = client.list_agents().await.map_err(failed)?;
     let agents: Vec<Value> = read_agents(&listed)
         .map_err(failed)?

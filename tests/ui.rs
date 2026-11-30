@@ -2829,13 +2829,17 @@ const SIGNOFF_PLAN: &str = "impl @worker:app build it
 ok after impl approve @me Sign it";
 
 fn signoff_peer(name: &str, id: iroh::EndpointId) -> TrustedPeer {
+    signoff_peer_with(name, id, Access::WorkspaceWrite)
+}
+
+fn signoff_peer_with(name: &str, id: iroh::EndpointId, access: Access) -> TrustedPeer {
     TrustedPeer {
         name: name.into(),
         id,
         addrs: Default::default(),
         can_delegate: true,
         tasks_per_hour: 100,
-        access: Access::WorkspaceWrite,
+        access,
         shares: vec!["app".into()],
         m365: None,
         github: None,
@@ -2843,26 +2847,38 @@ fn signoff_peer(name: &str, id: iroh::EndpointId) -> TrustedPeer {
     }
 }
 
-async fn signoff_worker(profile: &Profile, repo: &std::path::Path) -> Agent {
+async fn signoff_worker(profile: &Profile, repo: &std::path::Path) -> (Agent, Arc<Semaphore>) {
+    signoff_worker_with(profile, repo, Access::WorkspaceWrite).await
+}
+
+/// [`signoff_worker`], giving the boss `access` to `app` (its own checks need full access).
+async fn signoff_worker_with(
+    profile: &Profile,
+    repo: &std::path::Path,
+    access: Access,
+) -> (Agent, Arc<Semaphore>) {
     let mut config = AgentConfig::new("worker", SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
-    config
-        .trust
-        .allow(signoff_peer("boss", profile.identity().unwrap().public()));
-    config.executor = Some(Arc::new(Builder(Arc::new(Semaphore::new(0)))));
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        profile.identity().unwrap().public(),
+        access,
+    ));
+    let redo = Arc::new(Semaphore::new(0));
+    config.executor = Some(Arc::new(Builder(redo.clone())));
     config.worktrees_dir = profile.dir.join("worktrees");
     config
         .shares
         .add_with(
             "app",
             repo,
-            Access::WorkspaceWrite,
-            Default::default(),
+            access,
+            [("repo".into(), "git status --short".into())].into(),
             true,
         )
         .unwrap();
-    Agent::bind(config).await.unwrap().0
+    (Agent::bind(config).await.unwrap().0, redo)
 }
 
 async fn signoff_page(profile: Profile, worker: Option<&Agent>) -> (ChatPage, ui::UiServer) {
@@ -2963,7 +2979,7 @@ async fn an_owner_signoff_shows_the_workers_signed_patch_and_file_counts() {
         ],
     );
     let profile = Profile::open_in(home.path(), "boss").unwrap();
-    let worker = signoff_worker(&profile, repo.path()).await;
+    let (worker, _) = signoff_worker(&profile, repo.path()).await;
     let (page, server) = signoff_page(profile, Some(&worker)).await;
     let plan = format!(
         "{SIGNOFF_PLAN}
@@ -3011,10 +3027,74 @@ final after review approve @me Sign off the review"
 }
 
 #[tokio::test]
+async fn the_plan_card_distinguishes_a_review_redo_from_its_waiting_signoff() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, redo) = signoff_worker_with(&profile, repo.path(), Access::Full).await;
+    let (page, server) = signoff_page(profile, Some(&worker)).await;
+    let first = start_signoff(
+        &page,
+        "fix @worker:app verify=repo attempts=3 build it\nreview after fix approve @me changes=3 Sign it",
+    )
+    .await;
+    let answer = page
+        .call(
+            "POST",
+            &first,
+            Some(json!({
+                "approved": false,
+                "changes": true,
+                "note": "Add a <changelog> line\nMore detail on the second line",
+            })),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+
+    // Hold the redo open until its peer's attempt text has replaced the initial progress.
+    let while_redoing = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            if state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["step"] == "fix" && task["progress"]["attempt"] == 1)
+            {
+                return state["tasks"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker is on its first attempt of the redo");
+    redo.add_permits(1);
+    assert_ne!(open_signoff(&page).await, first);
+    let asked_again = page.call("GET", "/api/state", None).await.json();
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("review_redo.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg(json!([while_redoing, asked_again["tasks"]]).to_string())
+        .output()
+        .expect("node must be installed to run the plan card tests");
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_signoff_withholds_a_patch_altered_after_signing() {
     let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
     let profile = Profile::open_in(home.path(), "boss").unwrap();
-    let worker = signoff_worker(&profile, repo.path()).await;
+    let (worker, _) = signoff_worker(&profile, repo.path()).await;
     let (page, server) = signoff_page(profile.clone(), Some(&worker)).await;
     let approval = start_signoff(&page, SIGNOFF_PLAN).await;
     assert_eq!(
@@ -8798,6 +8878,263 @@ async fn the_workiq_agents_route_lists_the_agents_work_iq_offers_and_says_why_it
         "the plan builder doesn't ask {path}"
     );
     agent.shutdown().await;
+}
+
+fn sign_in_to_fake_workiq(profile: &mut Profile, cli: std::path::PathBuf) {
+    use proofkin::profile::{WorkIqAccount, WorkIqConnection};
+
+    profile.config.workiq = Some(WorkIqAccount {
+        connection: WorkIqConnection::Cli {
+            account: Some("ada@contoso.example".into()),
+            program: Some(cli),
+        },
+        upn: "ada@contoso.example".into(),
+        display_name: "Ada Example".into(),
+        tenant_id: "contoso".into(),
+        added: 0,
+    });
+    profile.save().unwrap();
+}
+
+fn recorded_workiq_asks(state: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(state.join("asks.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
+    use proofkin::profile::WorkIqBudget;
+    use proofkin::workiq::audit::{FILE, read};
+
+    let home = tempfile::tempdir().unwrap();
+    let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut owner = Profile::open_in(home.path(), "owner").unwrap();
+    owner.config.workiq_budget = Some(WorkIqBudget {
+        calls_per_day: Some(1),
+        ..WorkIqBudget::default()
+    });
+    sign_in_to_fake_workiq(
+        &mut owner,
+        fake_workiq_cli_at(bin.path(), cli_state.path(), "chat"),
+    );
+    let mut worker = Profile::open_in(home.path(), "helper").unwrap();
+    worker.config.owner = Some(owner.name.clone());
+    worker.save().unwrap();
+    let (agent, port, session) = ui_of(home.path(), "helper").await;
+    let question = "What happened to the launch?";
+    let ask = |prompt| {
+        call_ui(
+            port,
+            Some(&session),
+            "POST",
+            "/api/chat/ask",
+            json!({
+                "target": "workiq", "prompt": prompt,
+            }),
+        )
+    };
+    let ungranted = ask(question).await;
+    assert_eq!(ungranted.status, 400, "{}", ungranted.body);
+    assert!(!cli_state.path().join("asks.jsonl").exists());
+    worker.config.workiq_from_owner = true;
+    worker.save().unwrap();
+
+    let answer = ask(question).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(answer.headers.contains("cache-control: no-store"));
+    let task = answer.json();
+    assert_eq!(task["workiq"], true);
+    assert_eq!(task["status"], "done");
+    assert_eq!(task["prompt"], question);
+    assert_eq!(task["workiq_ask"]["sources"][0]["title"], "Launch plan");
+    assert_eq!(task["workiq_ask"]["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(task["workiq_ask"]["withheld"], 1);
+    let text = task["output"].as_str().unwrap();
+    assert!(
+        text.contains("The launch moved to May.") && text.contains("[REDACTED:"),
+        "{text}"
+    );
+    assert!(!answer.body.contains("ghp_") && !answer.body.contains("Off-limits draft"));
+    assert!(task["run"].is_null() && task["evidence"].is_null());
+
+    let over = ask("This question exceeds the budget").await;
+    assert_eq!(over.status, 400, "{}", over.body);
+    assert!(
+        over.body.contains("daily Work IQ budget of 1 call"),
+        "{}",
+        over.body
+    );
+    assert_eq!(
+        recorded_workiq_asks(cli_state.path()),
+        [json!({
+            "account": "ada@contoso.example", "arguments": { "question": question },
+        })]
+    );
+    let log = owner.dir.join(FILE);
+    let entries = read(&log).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].tool, "ask");
+    assert_eq!(entries[0].purpose, "chat-ask");
+    assert_eq!(entries[0].audience, "local");
+    assert_eq!(
+        entries[0].query_sha256,
+        proofkin::evidence::sha256_hex(question.as_bytes())
+    );
+    assert_eq!(entries[0].withheld, Some(1));
+    assert_eq!(entries[1].outcome, "refused");
+    let raw = std::fs::read_to_string(log).unwrap();
+    for private in [
+        question,
+        "The launch moved",
+        "Launch plan",
+        "This question exceeds",
+    ] {
+        assert!(!raw.contains(private), "the audit stored {private}: {raw}");
+    }
+    assert!(!worker.dir.join(FILE).exists());
+    let status = call_ui(port, Some(&session), "GET", "/api/workiq", Value::Null)
+        .await
+        .json();
+    assert_eq!(status["holder"], "owner");
+    assert_eq!(status["usage"]["today"], 1);
+    let state = call_ui(port, Some(&session), "GET", "/api/state", Value::Null)
+        .await
+        .json();
+    assert_eq!(state["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(state["tasks"][0]["output"], task["output"]);
+    assert!(!state["feed"].to_string().contains(question));
+    assert!(!state["feed"].to_string().contains("The launch moved"));
+    let saved = worker.tasks_path();
+    tokio::time::timeout(wait(), async {
+        loop {
+            if let Ok(file) = std::fs::read_to_string(&saved) {
+                let file: Value = serde_json::from_str(&file).unwrap();
+                assert_eq!(file["tasks"][0]["workiq_ask"], task["workiq_ask"]);
+                assert_eq!(file["tasks"][0]["output"], task["output"]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the private task and its citations are persisted");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
+    let home = tempfile::tempdir().unwrap();
+    let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let [owner, peer] = chat_pages(home.path(), ["owner", "teammate"], None).await;
+    connect_chat(&owner, &peer).await;
+    let ask = |body| owner.call("POST", "/api/chat/ask", Some(body));
+    let no_account = owner.call("GET", "/api/workiq", None).await.json();
+    assert_eq!(no_account["signed_in"], false);
+    let responder = "workiq:sales:1";
+    let first_text = "What changed in the launch plan?";
+    let first_body = json!({ "target": responder, "prompt": first_text });
+    let no_sign_in = ask(first_body.clone()).await;
+    assert_eq!(no_sign_in.status, 400);
+    assert!(
+        no_sign_in
+            .body
+            .contains("proofkin auth login workiq --profile owner")
+    );
+    let anonymous = call_ui(
+        owner.port,
+        None,
+        "POST",
+        "/api/chat/ask",
+        first_body.clone(),
+    )
+    .await;
+    assert_eq!(anonymous.status, 401);
+
+    let mut profile = Profile::open_in(home.path(), "owner").unwrap();
+    sign_in_to_fake_workiq(
+        &mut profile,
+        fake_workiq_cli_at(bin.path(), cli_state.path(), "chat"),
+    );
+    let signed_in = owner.call("GET", "/api/workiq", None).await.json();
+    assert_eq!(signed_in["signed_in"], true);
+    let agents = owner.call("GET", "/api/workiq/agents", None).await.json();
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 2);
+    let peer_id = peer.id();
+    for bad in [
+        json!({ "target": &peer_id, "provider": "workiq", "prompt": first_text }),
+        json!({ "target": format!("workiq:{peer_id}"), "prompt": first_text }),
+        json!({ "target": responder, "prompt": first_text, "context_peers": [&peer_id] }),
+    ] {
+        let response = ask(bad).await;
+        assert_eq!(response.status, 400, "{}", response.body);
+    }
+    assert!(!cli_state.path().join("asks.jsonl").exists());
+
+    let first = ask(first_body).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first = first.json();
+    let wrong = ask(json!({ "target": "workiq", "prompt": first_text,
+        "conversation": first["conversation"] }))
+    .await;
+    assert_eq!(wrong.status, 400, "{}", wrong.body);
+    let follow = "Show the source files";
+    let next = ask(json!({ "target": responder, "prompt": follow,
+        "conversation": first["conversation"] }))
+    .await;
+    assert_eq!(next.status, 200, "{}", next.body);
+    assert!(!next.body.contains("Off-limits draft") && !next.body.contains("Missing permission"));
+    assert!(!next.body.contains("A blocked copy"));
+    let next = next.json();
+    assert_eq!(next["output"], "The source file confirms May.");
+    assert_eq!(next["workiq_ask"]["withheld"], 2);
+    let fresh = "When is the next meeting?";
+    let restart = ask(json!({ "target": responder, "prompt": fresh })).await;
+    assert_eq!(restart.status, 200, "{}", restart.body);
+    let restart = restart.json();
+    let asked = recorded_workiq_asks(cli_state.path());
+    assert_eq!(asked.len(), 3);
+    assert_eq!(
+        asked[0]["arguments"],
+        json!({ "question": first_text, "agentId": "sales:1" })
+    );
+    let arguments = &asked[1]["arguments"];
+    assert_eq!(arguments["question"], follow);
+    assert_eq!(arguments["agentId"], "sales:1");
+    let context = arguments["context"].as_str().unwrap();
+    assert!(context.contains(first_text) && context.contains("The launch moved to May."));
+    assert!(!context.contains("ghp_") && !context.contains("Off-limits draft"));
+    assert_eq!(
+        asked[2]["arguments"],
+        json!({ "question": fresh, "agentId": "sales:1" })
+    );
+    let peer_state = peer.call("GET", "/api/state", None).await.body;
+    assert!(!peer_state.contains(first_text) && !peer_state.contains("The launch moved"));
+    assert_eq!(owner.history().await.as_array().unwrap().len(), 0);
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_workiq.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg(
+            json!([
+                no_account,
+                signed_in,
+                agents,
+                peer_id,
+                [first, next, restart]
+            ])
+            .to_string(),
+        )
+        .output()
+        .expect("node must be installed to run the Ask panel tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    owner.agent.shutdown().await;
+    peer.agent.shutdown().await;
 }
 
 /// A `@workiq` step run from the web UI reads as answered by Microsoft 365 Copilot (or the

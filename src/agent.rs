@@ -256,6 +256,7 @@ pub enum Event {
         task_id: u64,
         step: String,
         state: Box<crate::plan::StepState>,
+        review: Option<crate::plan::ReviewRound>,
     },
     /// A task received from a peer finished (done, failed or cancelled) and its
     /// result was sent back.
@@ -5060,6 +5061,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     task_id,
                     step: step.to_owned(),
                     state: Box::new(state.clone()),
+                    review: update.review.cloned(),
                 },
             };
             let _ = self.events.send(event);

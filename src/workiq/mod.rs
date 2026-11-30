@@ -17,6 +17,7 @@ pub mod changes;
 pub mod client;
 pub mod content;
 pub mod context;
+pub mod conversation;
 pub mod doctor;
 pub mod document;
 pub mod gateway;

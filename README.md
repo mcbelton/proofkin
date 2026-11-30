@@ -1801,12 +1801,16 @@ review @alice:app verify=test Check the change:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
   applied in its new worktree, merged onto the repository as it is now if it moved on since)
-  and gets the note, and its card says it is done again. A step that only reviewed another
-  step's work (it applied it with `apply=` and made none of its own) can't change that work:
-  the step whose work it applied is done again with the note instead, then the reviewing
-  step runs again on the new work. Then
-  the sign-off asks again, showing the new results and the note it answered. A sign-off
-  allows 2 rounds of changes unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
+  and gets the note. The plan's step list and diagram say **Redoing for review (round N of M)**.
+  Above any attempt line, the step card shows the first line of the note and a link
+  to the sign-off. Its previous result is under **Earlier result**, with
+  **Signed (earlier result)** if signed. A step that only reviewed another step's work (it applied it with
+  `apply=` and made none of its own) can't change that work: the step whose work it applied
+  is done again with the note instead, then the reviewing step runs again on the new work.
+  Meanwhile the sign-off shows **Waiting** and says, for example, **asks you again once
+  fix is redone (round 1 of 3)**. When it asks again it shows **Waiting for you**, with the
+  new results and your note in the approval request. A sign-off allows 2 rounds of changes
+  unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
   approve or reject only); once they are used, the approver can only approve or reject. An
   explicit `changes=N` on your own sign-off (`approve @me`) also lets you have read-only
   `@workiq` steps revised. Peer approvers can approve Work IQ work with a note or reject
@@ -3021,8 +3025,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   The removed peer also stops being offered to answer questions and stops being asked for
   context at once.
 
-  Choose **Ask an agent** to send a question to a model instead of a chat conversation.
-  Pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
+  Choose **Ask an agent** to ask a question without sending a chat message to peers.
+  To ask a model, pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
   folder). **Model** and **Reasoning** start at that responder's defaults and list the
   other choices it allows and its model supports. If a model or reasoning level you selected
   is withdrawn after you ask, the question fails rather than substituting another choice.
@@ -3035,8 +3039,18 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
   A model provider configured there, such as Azure OpenAI, does not apply to questions.
 
-  **Look up context in peers' shared notes** is on by default. Before you send, the
-  composer lists the words it hashes and the peers it would ask. Eligible sources get
+  To ask Microsoft 365, sign in to [Work IQ](#microsoft-365-work-context-work-iq), then pick
+  **Microsoft 365 Copilot (Work IQ)** or one of your organization's named agents in
+  **Responder**. The answer and its citations appear beside your question and are kept in
+  **Tasks**. Follow-ups include recent questions and answers for that responder (up to six
+  turns, within a size limit). Choose **New conversation** to ask without earlier turns;
+  the earlier answers stay under **Tasks**. Changing responders also starts fresh.
+  Microsoft 365 questions use your own sign-in and go only to Work IQ, not to a Proofkin
+  model, a peer, the shared-notes lookup or the activity feed. If you ask from a digital
+  worker that you allowed to use Work IQ, it uses your account, not the worker's.
+
+  For model responders, **Look up context in peers' shared notes** is on by default.
+  Before you send, the composer lists the words it hashes and the peers it would ask. Eligible sources get
   unsalted SHA-256 hashes of up to 16 topic words, not the full question or any chat
   history. A peer can guess common words by hashing a word list. Untick the box to ask
   without the lookup; no peer gets a context query.
@@ -3323,7 +3337,7 @@ can't be connected to; they take work from their owner only.
 Preview. [Work IQ](docs/work-iq.md) is Microsoft's MCP server for Microsoft 365: cited
 results from your mail, meetings, files, Teams and people, and answers from Microsoft 365
 Copilot or your organization's agents. This section goes from a tenant without it to a first
-plan. The sections it links to have the details.
+question or plan. The sections it links to have the details.
 
 ### 1. Your admin sets it up (once per tenant)
 
@@ -3366,6 +3380,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 
 | What | How | Details |
 | --- | --- | --- |
+| A conversation with Microsoft 365 Copilot or one of your organization's agents | **Chat** > **Ask an agent**, or `/ask-m365` in the terminal agent | [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat) |
 | A step that starts from what Microsoft 365 has on its subject | `workiq=all` or `workiq=email,files,...` on the step | [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq) |
 | A step answered by Microsoft 365 Copilot or one of your organization's agents | `@workiq` as the step's target, `agent=<id>` from `proofkin workiq agents` | [Asking Microsoft 365 in a step](#asking-microsoft-365-in-a-step-workiq) |
 | A model that searches Microsoft 365 while it works | `mcp=workiq` on a step for your own worker, whose folder offers it (`proofkin mcp add <folder> workiq --workiq`) | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
@@ -3383,6 +3398,28 @@ of your own digital workers as `helper`:
 find @helper workiq=files,email What do my recent files and mail say about the launch? Answer in three sentences.
 ask @workiq What changed in the launch plan this week?
 ```
+
+#### Asking Microsoft 365 in chat
+
+In **Chat**, choose **Ask an agent** and select **Microsoft 365 Copilot (Work IQ)** or a
+named agent. No plan, digital worker or model provider is needed. If those responders are
+missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cli --profile me`.
+
+In the terminal agent:
+
+```text
+/ask-m365 What changed in the launch plan this week?
+/ask-m365 Who announced the change?
+/ask-m365 --new
+/ask-m365 agent=sales:1 Which accounts should I follow up with?
+```
+
+Use the id from `proofkin workiq agents --profile me` for `agent=<id>`. A terminal
+follow-up uses the same responder until you start a new conversation or choose another.
+Both chat and terminal use Work IQ's `ask` tool with the same content policy and daily
+budget as a plan: results that aren't allowed are counted but not shown, and secrets are
+redacted. The audit keeps the question's hash and length, not its text, earlier turns or
+the answer. The private **Tasks** history is separate from the audit and evidence runs.
 
 ### 4. What keeps your work data yours
 

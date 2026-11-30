@@ -207,7 +207,16 @@ Every result goes through one function before it reaches a prompt (`src/workiq/c
 The prompt section says what it is: *Work context from Microsoft 365 (Work IQ). Cited and
 unverified: use it to understand intent, not as proof.* `ask` answers are handled the same
 way: their citations decide their labels, and an answer without citation metadata stays
-local.
+local. The CLI's standalone `ask` answer has no result rows or protection status. Where
+an `ask` reply does include protection decisions, blocked or unknown items are withheld;
+result rows must explicitly be `allowed`. The text copy never replaces withheld results.
+
+In **Chat > Ask an agent** and the terminal's `/ask-m365`, only the owner can ask
+Microsoft 365. The owner sees the filtered answer and citations without a prompt envelope.
+Browser answers are kept under **Tasks**, not in the activity feed or a run's evidence.
+The current question and a bounded transcript of previous turns go directly to `ask`;
+only the current question is hashed in the audit (`chat-ask`). No content goes through
+a local model, a peer or its shared-notes lookup.
 
 ### 4. Data boundary
 
