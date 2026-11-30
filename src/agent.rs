@@ -358,11 +358,13 @@ pub enum Event {
         model: String,
         output: String,
     },
-    /// The delegate did not answer; this approval still waits for the owner.
-    ApprovalReviewFailed {
+    /// Why the delegate left a sign-off to the owner, or no reason once it takes it up.
+    ApprovalReviewChanged {
         id: u64,
-        reason: String,
+        reason: Option<String>,
     },
+    /// The profile's delegated sign-offs setting changed.
+    DelegateSettingChanged,
     /// An approval request was answered or withdrawn.
     ApprovalClosed {
         id: u64,
@@ -1163,6 +1165,8 @@ struct Inner {
     worktrees_dir: PathBuf,
     /// Approval requests waiting for this agent's user, by local id.
     approvals: Mutex<BTreeMap<u64, IncomingApproval>>,
+    /// Serializes reading and publishing this profile setting to open sign-offs.
+    delegate_signoffs: Mutex<watch::Sender<bool>>,
     /// Peers' tasks waiting for a slot and holding one.
     slots: Mutex<Slots>,
     machine: Option<Machine>,
@@ -1286,6 +1290,7 @@ impl Agent {
             kept: Mutex::new(HashSet::new()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
+            delegate_signoffs: Mutex::new(watch::Sender::new(false)),
             slots: Mutex::new(Slots::default()),
             machine,
             last_progress: Mutex::new(HashMap::new()),
@@ -1672,7 +1677,7 @@ impl Agent {
     /// `profile.json`, or its owner's, changes, checking every `every`: e.g. `proofkin
     /// models allow` run while the agent runs, or the owner's Models dialog, take effect
     /// for peers right away. `executor` runs this agent's own tasks, if it isn't the
-    /// agent's.
+    /// agent's. Also picks up changes to the profile's delegated sign-offs setting.
     pub fn watch_models(
         &self,
         profile: crate::profile::Profile,
@@ -1692,22 +1697,23 @@ impl Agent {
                 .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
                 .collect()
         };
-        // As they are now: a change from here on applies.
-        let (mut seen, mut reported) = (modified(&files), None);
+        let (mut seen, mut reported) = (None, None);
         tokio::spawn(async move {
             let mut shutdown = agent.inner.shutdown.subscribe();
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(every) => {}
+                    _ = tick.tick() => {}
                     _ = shutdown.wait_for(|stopped| *stopped) => return,
                 }
                 let now = modified(&files);
-                if now == seen {
+                if seen.as_ref() == Some(&now) {
                     continue;
                 }
-                match profile.reload() {
-                    Ok(fresh) => {
-                        seen = now;
+                match agent.reload_delegate_setting(&profile) {
+                    Ok((fresh, _)) => {
+                        seen = Some(now);
                         let models = fresh.models();
                         if let Some(executor) = &executor {
                             executor.set_models(models.clone());
@@ -1723,6 +1729,24 @@ impl Agent {
                 }
             }
         });
+    }
+
+    /// Reads the setting and subscribes from that same version, so an enable that
+    /// races with opening a sign-off can't be missed.
+    pub(crate) fn reload_delegate_setting(
+        &self,
+        profile: &crate::profile::Profile,
+    ) -> Result<(crate::profile::Profile, watch::Receiver<bool>)> {
+        let setting = self.inner.delegate_signoffs.lock().unwrap();
+        let fresh = profile.reload()?;
+        if setting.send_if_modified(|enabled| {
+            let changed = *enabled != fresh.config.delegate_signoffs;
+            *enabled = fresh.config.delegate_signoffs;
+            changed
+        }) {
+            let _ = self.inner.events.send(Event::DelegateSettingChanged);
+        }
+        Ok((fresh, setting.subscribe()))
     }
 
     /// Adds or updates an allowlisted peer and dials it. Persisting the allowlist
@@ -2241,15 +2265,60 @@ impl Agent {
         };
         let reply = self.await_reply(target, task_id, rx);
         if let (Some(id), Some(steps), Some(review)) = (local, steps, review) {
-            tokio::pin!(reply);
+            self.await_plan_approval(id, &review, ask, &steps, reply)
+                .await
+        } else {
+            reply.await
+        }
+    }
+
+    async fn await_plan_approval(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        ask: &ApprovalAsk,
+        steps: &ApprovalSteps,
+        reply: impl Future<Output = Result<Delivered>>,
+    ) -> Result<Delivered> {
+        tokio::pin!(reply);
+        let mut setting = self.inner.delegate_signoffs.lock().unwrap().subscribe();
+        let mut just_asked = true;
+        loop {
+            match self.reload_delegate_setting(&review.profile) {
+                Ok((profile, observed)) => {
+                    setting = observed;
+                    if profile.config.delegate_signoffs {
+                        tokio::select! {
+                            biased;
+                            result = &mut reply => return result,
+                            result = self.review_approval(id, review, ask, steps, profile) => {
+                                match result {
+                                    Ok(()) => return reply.await,
+                                    Err(error) => self.approval_review_failed(id, &error),
+                                }
+                            }
+                        }
+                    } else if just_asked {
+                        self.set_approval_review_reason(
+                            id,
+                            Some("delegated sign-offs were off when this was asked".to_owned()),
+                        );
+                    }
+                }
+                Err(error) => self.approval_review_failed(id, &error),
+            }
+            just_asked = false;
+            // An answer ends this wait; withdrawing the request drops both futures.
             tokio::select! {
                 biased;
                 result = &mut reply => return result,
-                _ = self.review_approval(id, &review, ask, &steps) => {}
+                changed = setting.changed() => {
+                    if changed.is_err() {
+                        return reply.await;
+                    }
+                }
             }
-            return reply.await;
         }
-        reply.await
     }
 
     async fn review_approval(
@@ -2258,30 +2327,42 @@ impl Agent {
         review: &crate::signoff::Review,
         ask: &ApprovalAsk,
         steps: &ApprovalSteps,
-    ) {
-        let result = match review
-            .verdict(self.inner.executor.as_deref(), ask, steps)
-            .await
-        {
-            Ok(Some(verdict)) => {
-                self.answer_as(id, verdict.answer, &verdict.note, Some((review, &verdict)))
-                    .await
-            }
-            Ok(None) => return,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            let reason = crate::redact::redact(&format!("{error:#}")).0;
-            let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
-            let mut approvals = self.inner.approvals.lock().unwrap();
-            if let Some(approval) = approvals.get_mut(&id) {
-                approval.info.delegation_error = Some(reason.clone());
-                let _ = self
-                    .inner
-                    .events
-                    .send(Event::ApprovalReviewFailed { id, reason });
-            }
+        profile: crate::profile::Profile,
+    ) -> Result<()> {
+        if !self.set_approval_review_reason(id, None) {
+            // The owner took the request before the review could start.
+            return Ok(());
         }
+        let verdict = review
+            .verdict(profile, self.inner.executor.as_deref(), ask, steps)
+            .await?;
+        let (fresh, _) = self.reload_delegate_setting(&review.profile)?;
+        if !fresh.config.delegate_signoffs {
+            bail!("delegated sign-offs were turned off during the review");
+        }
+        self.answer_as(id, verdict.answer, &verdict.note, Some((review, &verdict)))
+            .await
+    }
+
+    fn approval_review_failed(&self, id: u64, error: &anyhow::Error) {
+        let reason = crate::redact::redact(&format!("{error:#}")).0;
+        let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+        self.set_approval_review_reason(id, Some(reason));
+    }
+
+    fn set_approval_review_reason(&self, id: u64, reason: Option<String>) -> bool {
+        let mut approvals = self.inner.approvals.lock().unwrap();
+        let Some(approval) = approvals.get_mut(&id) else {
+            return false;
+        };
+        if approval.info.delegation_error != reason {
+            approval.info.delegation_error = reason.clone();
+            let _ = self
+                .inner
+                .events
+                .send(Event::ApprovalReviewChanged { id, reason });
+        }
+        true
     }
 
     fn name_pull_retry_profile(&self, task: &mut LlmTask) {

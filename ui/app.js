@@ -5520,14 +5520,14 @@ function connectEvents() {
       if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
       else if (asked.length) toast("A release of yours waits for your sign-off");
     }
-    else if (msg.type === "approval-review-failed") {
+    else if (msg.type === "approval-review-changed") {
       const approval = (state.approvals ?? []).find((a) => a.id === msg.id);
       if (approval) {
         approval.delegation_error = msg.reason;
         const warning = document.getElementById(`approval-review-error-${msg.id}`);
         if (warning) {
           warning.textContent = delegationErrorText(msg.reason);
-          warning.hidden = false;
+          warning.hidden = !msg.reason;
         }
       }
     }

@@ -64,14 +64,11 @@ impl Verdict {
 impl Review {
     pub(crate) async fn verdict(
         &self,
+        profile: Profile,
         executor: Option<&dyn Executor>,
         ask: &ApprovalAsk,
         steps: &ApprovalSteps,
-    ) -> Result<Option<Verdict>> {
-        let profile = self.profile.reload()?;
-        if !profile.config.delegate_signoffs {
-            return Ok(None);
-        }
+    ) -> Result<Verdict> {
         if self.interrupted {
             bail!("the run restarted before the revised work was shown in a new sign-off");
         }
@@ -105,10 +102,7 @@ impl Review {
         .ok_or_else(|| anyhow!("the model took too long to answer"))?
         .context("the model couldn't review the sign-off")?;
         let (answer, note) = read(&ran, ask.changes)?;
-        if !self.profile.reload()?.config.delegate_signoffs {
-            bail!("delegated sign-offs were turned off during the review");
-        }
-        Ok(Some(Verdict {
+        Ok(Verdict {
             answer,
             note,
             model: ran
@@ -118,7 +112,7 @@ impl Review {
             task,
             started,
             usage: ran.usage,
-        }))
+        })
     }
 }
 

@@ -3503,6 +3503,128 @@ async fn the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_a
 }
 
 #[tokio::test]
+async fn turning_on_delegated_sign_offs_in_plans_reviews_a_waiting_sign_off() {
+    use proofkin::evidence::Evidence;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let gate = Arc::new(Semaphore::new(0));
+    let mut model = SignoffReviewer::new([Ok("APPROVE\nChecked the waiting sign-off.")]);
+    model.gate = Some(gate.clone());
+    let model = Arc::new(model);
+    let (page, server) = signoff_page_with_executor(profile, None, Some(model.clone())).await;
+    submit_review_plan(&page, "ok approve @me Review this waiting sign-off").await;
+    let approval =
+        delegated_handoff(&page, "delegated sign-offs were off when this was asked").await;
+    assert!(model.prompts.lock().unwrap().is_empty());
+
+    let set = page
+        .call(
+            "PUT",
+            "/api/plans/delegate",
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    wait_until("the boss reviews the waiting sign-off", || {
+        !model.prompts.lock().unwrap().is_empty()
+    })
+    .await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    let pending = &state["approvals"][0];
+    assert_eq!(approval, format!("/api/approvals/{}", pending["id"]));
+    assert!(pending["delegation_error"].is_null(), "{pending}");
+    gate.add_permits(1);
+
+    let runs = runs_listed(page.port, &page.token, 1).await;
+    let id = runs[0]["id"].as_str().unwrap();
+    let saved = page
+        .call("GET", &format!("/api/runs/{id}/file"), None)
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    let step = &saved["steps"][0]["state"];
+    let output = step["output"].as_str().unwrap();
+    assert_eq!(
+        output,
+        "Approved by boss (delegated): Checked the waiting sign-off."
+    );
+    assert_eq!(step["verified"], true);
+    let evidence: Evidence = serde_json::from_value(step["evidence"].clone()).unwrap();
+    assert!(evidence.delegated);
+    assert_eq!(evidence.approved, Some(true));
+    evidence.verify(&page.agent.id(), output).unwrap();
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn enabling_delegated_sign_offs_in_the_profile_reviews_only_open_sign_offs() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("APPROVE\nChecked the work."),
+        Ok("APPROVE\nChecked the work."),
+    ]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    page.agent
+        .watch_models(profile.clone(), None, Duration::from_millis(50));
+    submit_review_plan(&page, "owner approve @me The owner will answer this").await;
+    let off = "delegated sign-offs were off when this was asked";
+    let owner = delegated_handoff(&page, off).await;
+    let plan = page
+        .call(
+            "POST",
+            "/api/plans",
+            Some(json!({
+                "text": "track: off\nretro: off\nwithdrawn approve @me This plan will be cancelled"
+            })),
+        )
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let task = format!("/api/tasks/{}", plan.json()["steps"]["withdrawn"]);
+    for text in [
+        "first approve @me Review the first result",
+        "second approve @me Review the second result",
+    ] {
+        submit_review_plan(&page, text).await;
+    }
+    wait_until("four open sign-offs with delegation off", || {
+        let approvals = page.agent.approvals();
+        approvals.len() == 4
+            && approvals
+                .iter()
+                .all(|approval| approval.delegation_error.as_deref() == Some(off))
+    })
+    .await;
+    let answer = page
+        .call(
+            "POST",
+            &owner,
+            Some(json!({ "approved": true, "note": "Owner note" })),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(page.agent.approvals().len(), 2);
+    assert!(model.prompts.lock().unwrap().is_empty());
+
+    // This writes profile.json the same way `proofkin plans delegate on` does.
+    profile.set_delegate_signoffs(true).unwrap();
+    runs_listed(page.port, &page.token, 4).await;
+    assert!(page.agent.approvals().is_empty());
+    let prompts = model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    for criteria in ["Review the first result", "Review the second result"] {
+        assert!(prompts.iter().any(|prompt| prompt.contains(criteria)));
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
 async fn delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up() {
     let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
     let profile = signoff_profile(home.path());

@@ -6231,8 +6231,11 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     model,
                     output,
                 } => println!("[{title} · {provider}, {model}] {output}"),
-                Event::ApprovalReviewFailed { id, reason } => {
-                    println!("[approval #{id}] Waiting for you: {reason}")
+                Event::DelegateSettingChanged => {}
+                Event::ApprovalReviewChanged { id, reason } => {
+                    if let Some(reason) = reason {
+                        println!("[approval #{id}] Waiting for you: {reason}");
+                    }
                 }
                 Event::ApprovalClosed { .. } => {}
                 Event::AutomaticMerge { text } => println!("  {text}"),

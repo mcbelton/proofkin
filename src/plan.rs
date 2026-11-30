@@ -3719,6 +3719,8 @@ fn signoff_steps(
         .collect()
 }
 
+/// Keeps the review criteria for every eligible sign-off, even when delegation is
+/// off: the boss can take it up later while the same approval request is open.
 fn delegated_review(
     plan: &Plan,
     step: &Step,
