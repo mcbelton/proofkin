@@ -24,13 +24,15 @@ switch (name) {
       fields: { nodes: [{ id: "A1", name: "Agent", dataType: "TEXT" }] },
     } } };
     break;
-  case "Issues": {
+  case "Issues":
+  case "Waiting": {
     const issues = {};
     for (const match of query.matchAll(new RegExp("issue[(]number: ([0-9]+)[)]", "g"))) {
       const number = Number(match[1]);
       issues[`n${number}`] = {
         id: `${repo}#${number}`, title: `${repo} issue ${number}`, url: `${url}/issues/${number}`,
         number, state: "OPEN", body: "<!-- proofkin:run=r1 -->", subIssuesSummary: { total: 1, completed: 1 },
+        subIssues: { nodes: [{ number: number + 1, title: "The finished step", url: `${url}/issues/${number + 1}`, state: "CLOSED" }] },
       };
     }
     data = { repository: issues };

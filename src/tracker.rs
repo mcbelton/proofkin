@@ -59,10 +59,13 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::agent::PeerInfo;
 use crate::evidence::Evidence;
 use crate::github::GithubCredentials;
-use crate::plan::{Kind, Plan, Problem, Step, StepState, Target, Track};
-use crate::profile::{INHERITED_CREDENTIAL_VARS, Profile};
+use crate::plan::{
+    Edit, Fix, Kind, NamedIssue, Plan, Problem, SquadStore, Step, StepState, Target, Track,
+};
+use crate::profile::{GithubAuth, INHERITED_CREDENTIAL_VARS, Profile};
 use crate::runs::RunRecord;
 use crate::store::{FileLock, write_atomic};
 
@@ -134,16 +137,73 @@ impl Slot {
         }
     }
 
-    fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<(PathBuf, TrackerConfig)>> {
-        if plan.track == Some(Track::Off) {
-            return Ok(None);
+    fn preferred(kind: Option<Kind>) -> Self {
+        if kind == Some(Kind::Task) {
+            Self::Tasks
+        } else {
+            Self::Main
         }
+    }
+
+    fn ordered(self) -> [Self; 2] {
+        match self {
+            Self::Main => [Self::Main, Self::Tasks],
+            Self::Tasks => [Self::Tasks, Self::Main],
+        }
+    }
+
+    fn default_for_plan(
+        profile: &Profile,
+        plan: &Plan,
+    ) -> Result<Option<(PathBuf, TrackerConfig)>> {
         let slots: &[_] = if plan.kind == Some(Kind::Task) {
             &[Self::Tasks, Self::Main]
         } else {
             &[Self::Main]
         };
         Self::find(profile, slots, |_| true)
+    }
+
+    fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<(OpenRuns, TrackerConfig)>> {
+        if plan.track == Some(Track::Off) {
+            return Ok(None);
+        }
+        if let Some(repo) = plan.tracking_repo() {
+            return Self::for_repo(
+                profile,
+                repo,
+                &github_host(profile)?,
+                Self::preferred(plan.kind),
+            )
+            .map(Some);
+        }
+        Ok(Self::default_for_plan(profile, plan)?
+            .map(|(path, config)| (OpenRuns::Linked(path), config)))
+    }
+
+    fn for_repo(
+        profile: &Profile,
+        repo: &str,
+        host: &str,
+        preferred: Self,
+    ) -> Result<(OpenRuns, TrackerConfig)> {
+        if let Some((path, config)) = Self::find(profile, &preferred.ordered(), |config| {
+            config.repo.eq_ignore_ascii_case(repo) && config.host == host
+        })? {
+            return Ok((OpenRuns::Linked(path), config));
+        }
+        let project = TrackerConfig::load(&Self::Main.path(profile))?
+            .filter(|main| main.host == host)
+            .and_then(|main| main.project);
+        Ok((
+            OpenRuns::Other(profile.tracker_runs_path()),
+            TrackerConfig {
+                repo: repo.to_owned(),
+                host: host.to_owned(),
+                project,
+                open_runs: Vec::new(),
+            },
+        ))
     }
 
     fn find(
@@ -160,6 +220,86 @@ impl Slot {
             }
         }
         Ok(None)
+    }
+}
+
+pub(crate) fn github_host(profile: &Profile) -> Result<String> {
+    match profile.account_profile()?.config.github {
+        Some(GithubAuth::Gh { user: _, host }) => Ok(host),
+        None => bail!("profile '{}' is not signed in to GitHub", profile.name),
+    }
+}
+
+/// A linked tracker's settings, or a list of the issues in all other repositories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenRuns {
+    Linked(PathBuf),
+    Other(PathBuf),
+}
+
+impl OpenRuns {
+    fn load_other(path: &Path) -> Result<Vec<TrackerConfig>> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    fn load(&self, expected: &TrackerConfig) -> Result<Vec<u64>> {
+        let found = match self {
+            Self::Linked(path) => {
+                TrackerConfig::load(path)?.filter(|config| config.same_repo(expected))
+            }
+            Self::Other(path) => Self::load_other(path)?
+                .into_iter()
+                .find(|config| config.same_repo(expected)),
+        };
+        Ok(found.map(|config| config.open_runs).unwrap_or_default())
+    }
+
+    fn update(
+        &self,
+        expected: &TrackerConfig,
+        update: impl FnOnce(&mut Vec<u64>) -> bool,
+    ) -> Result<()> {
+        match self {
+            Self::Linked(path) => {
+                let _lock = FileLock::acquire(path)?;
+                if let Some(mut config) =
+                    TrackerConfig::load(path)?.filter(|config| config.same_repo(expected))
+                    && update(&mut config.open_runs)
+                {
+                    config.save(path)?;
+                }
+            }
+            Self::Other(path) => {
+                let _lock = FileLock::acquire(path)?;
+                let mut configs = Self::load_other(path)?;
+                if let Some(index) = configs.iter().position(|config| config.same_repo(expected)) {
+                    if !update(&mut configs[index].open_runs) {
+                        return Ok(());
+                    }
+                    if configs[index].open_runs.is_empty() {
+                        configs.remove(index);
+                    }
+                } else {
+                    let mut open_runs = Vec::new();
+                    if !update(&mut open_runs) || open_runs.is_empty() {
+                        return Ok(());
+                    }
+                    configs.push(TrackerConfig {
+                        repo: expected.repo.clone(),
+                        host: expected.host.clone(),
+                        open_runs,
+                        project: None,
+                    });
+                }
+                write_atomic(path, &serde_json::to_vec_pretty(&configs)?)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -276,15 +416,10 @@ pub fn valid_ref(r: &str) -> bool {
     let Some((repo, n)) = r.split_once('#') else {
         return false;
     };
-    let ok = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 100
-            && !s.starts_with('.')
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    matches!(repo.split_once('/'), Some((owner, name)) if ok(owner) && ok(name))
+    crate::github::valid_repo_slug(repo)
+        && repo.split('/').all(|part| part.len() <= 100)
         && n.len() <= 12
+        && n.bytes().all(|c| c.is_ascii_digit())
         && n.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
@@ -555,12 +690,14 @@ pub struct Board {
 #[derive(Debug, Clone, Default)]
 struct Issue {
     id: String,
+    repo: String,
     number: u64,
     title: String,
     url: String,
     open: bool,
     body: String,
     parent: Option<u64>,
+    parent_repo: Option<String>,
     /// Its item on the board, and the item's status.
     item: Option<String>,
     status: Option<String>,
@@ -574,6 +711,18 @@ struct Issue {
 pub struct IssueRef {
     pub number: u64,
     pub url: String,
+}
+
+impl IssueRef {
+    fn location(&self) -> Option<(&str, &str)> {
+        let (scheme, address) = self.url.split_once(':')?;
+        if !matches!(scheme, "http" | "https") {
+            return None;
+        }
+        let (host, path) = address.trim_start_matches('/').split_once('/')?;
+        let (repo, _) = path.rsplit_once("/issues/")?;
+        crate::github::valid_repo_slug(repo).then_some((host, repo))
+    }
 }
 
 /// One mutation of a batch: `field(input: $m) { select }`.
@@ -645,6 +794,7 @@ fn refused_as_full(e: &anyhow::Error) -> bool {
 }
 
 /// A tracker connected to GitHub with an account.
+#[derive(Clone)]
 pub struct Tracker {
     api: Arc<dyn Api>,
     pub config: TrackerConfig,
@@ -915,8 +1065,8 @@ impl Tracker {
 
     fn issue_fields(&self) -> String {
         let mut fields =
-            "id number title url state body parent { number } subIssuesSummary { total completed } \
-                          subIssues(first: 100) { nodes { id number title url state body } }"
+            "id number title url state body parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
+                          subIssues(first: 100) { nodes { id number title url state body repository { nameWithOwner } } }"
                 .to_owned();
         if let Some(board) = &self.board {
             let status = board
@@ -932,7 +1082,7 @@ impl Tracker {
         fields
     }
 
-    fn parse_issue(&self, v: &Value) -> Option<Issue> {
+    fn parse_issue(&self, repo: &str, v: &Value) -> Option<Issue> {
         let text = |v: &Value, key: &str| {
             v.get(key)
                 .and_then(Value::as_str)
@@ -949,12 +1099,21 @@ impl Tracker {
         });
         Some(Issue {
             id: text(v, "id"),
+            repo: v
+                .pointer("/repository/nameWithOwner")
+                .and_then(Value::as_str)
+                .unwrap_or(repo)
+                .to_owned(),
             number,
             title: text(v, "title"),
             url: text(v, "url"),
             open: text(v, "state") == "OPEN",
             body: text(v, "body"),
             parent: v.pointer("/parent/number").and_then(Value::as_u64),
+            parent_repo: v
+                .pointer("/parent/repository/nameWithOwner")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             status: item.as_ref().and_then(|i| {
                 i.pointer("/fieldValueByName/name")
                     .and_then(Value::as_str)
@@ -964,7 +1123,11 @@ impl Tracker {
             subs: v
                 .pointer("/subIssues/nodes")
                 .and_then(Value::as_array)
-                .map(|subs| subs.iter().filter_map(|s| self.parse_issue(s)).collect())
+                .map(|subs| {
+                    subs.iter()
+                        .filter_map(|s| self.parse_issue(repo, s))
+                        .collect()
+                })
                 .unwrap_or_default(),
             summary: (
                 v.pointer("/subIssuesSummary/completed")
@@ -979,9 +1142,28 @@ impl Tracker {
 
     /// The tracker repository's issues `numbers`; fails if one doesn't exist.
     async fn issues(&self, numbers: &[u64]) -> Result<HashMap<u64, Issue>> {
-        let (found, missing) = self.find_issues(numbers).await?;
-        if let Some((n, why)) = missing.into_iter().next() {
-            bail!("there is no issue #{n} in {} ({why})", self.config.repo);
+        self.issues_in(&self.config.repo, numbers).await
+    }
+
+    async fn issues_in(&self, repo: &str, numbers: &[u64]) -> Result<HashMap<u64, Issue>> {
+        let (found, missing) = self.find_issues_in(repo, numbers).await?;
+        if let Some((number, why)) = missing.into_iter().next() {
+            bail!("there is no issue #{number} in {repo} ({why})");
+        }
+        Ok(found)
+    }
+
+    async fn issues_by_repo<'a>(
+        &self,
+        wanted: impl Iterator<Item = (&'a str, u64)>,
+    ) -> Result<BTreeMap<&'a str, HashMap<u64, Issue>>> {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (repo, number) in wanted {
+            groups.entry(repo).or_default().push(number);
+        }
+        let mut found = BTreeMap::new();
+        for (repo, numbers) in groups {
+            found.insert(repo, self.issues_in(repo, &numbers).await?);
         }
         Ok(found)
     }
@@ -992,11 +1174,19 @@ impl Tracker {
         &self,
         numbers: &[u64],
     ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, String>)> {
+        self.find_issues_in(&self.config.repo, numbers).await
+    }
+
+    async fn find_issues_in(
+        &self,
+        repo: &str,
+        numbers: &[u64],
+    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, String>)> {
         let (mut found, mut missing) = (HashMap::new(), BTreeMap::new());
         if numbers.is_empty() {
             return Ok((found, missing));
         }
-        let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
+        let (owner, name) = repo.split_once('/').unwrap_or_default();
         let fields = self.issue_fields();
         let wanted: std::collections::BTreeSet<u64> = numbers.iter().copied().collect();
         let query = format!(
@@ -1015,7 +1205,7 @@ impl Tracker {
             match reply
                 .data
                 .pointer(&format!("/repository/n{n}"))
-                .and_then(|v| self.parse_issue(v))
+                .and_then(|v| self.parse_issue(repo, v))
             {
                 Some(issue) => {
                     found.insert(*n, issue);
@@ -1167,6 +1357,7 @@ impl Tracker {
             }
             Ok(Issue {
                 id,
+                repo: self.config.repo.clone(),
                 number: answer
                     .data
                     .pointer("/issue/number")
@@ -1225,7 +1416,7 @@ impl Tracker {
         &self,
         chain: &mut Vec<Issue>,
         new: &[NewIssue],
-        link: &[String],
+        link: &[(&str, &Issue)],
         problems: &mut Vec<String>,
     ) -> (Vec<Result<Issue>>, Option<String>) {
         let mut made: Vec<Result<Issue>> =
@@ -1259,7 +1450,7 @@ impl Tracker {
                 .map(|i| Op {
                     field: "addSubIssue",
                     input_type: "AddSubIssueInput",
-                    input: json!({ "issueId": parent, "subIssueId": link[*i] }),
+                    input: json!({ "issueId": parent, "subIssueId": link[*i].1.id }),
                     select: "subIssue { id }",
                 })
                 .collect();
@@ -1286,8 +1477,14 @@ impl Tracker {
                 break;
             }
         }
-        for why in unlinked.into_values() {
-            if !why.to_lowercase().contains("already") {
+        for (index, why) in unlinked {
+            let (step, issue) = link[index];
+            if !issue.repo.eq_ignore_ascii_case(&self.config.repo) {
+                problems.push(format!(
+                    "linking {}#{} (step {step}) as a sub-issue: {why}",
+                    issue.repo, issue.number
+                ));
+            } else if !why.to_lowercase().contains("already") {
                 problems.push(format!("linking the issues: {why}"));
             }
         }
@@ -2369,6 +2566,15 @@ pub async fn open(profile: &Profile, slot: Slot) -> Result<Option<Tracker>> {
     }
 }
 
+/// Opens a repository on the profile's GitHub host, with the board a run would use.
+pub async fn open_repo(profile: &Profile, repo: &str, preferred: Slot) -> Result<Tracker> {
+    if !crate::github::valid_repo_slug(repo) {
+        bail!("expected a GitHub repository as owner/repo, got {repo:?}");
+    }
+    let (_, config) = Slot::for_repo(profile, repo, &github_host(profile)?, preferred)?;
+    config.connect(profile).await
+}
+
 /// The issue destination and who can see it, without connecting to its board.
 #[derive(Debug, Clone)]
 pub struct Destination {
@@ -2399,7 +2605,7 @@ impl Destination {
         }
         let message = match self.visibility.as_deref() {
             Some("public") => format!(
-                "this task's issues would be public in {}: link a private repository for tasks (proofkin tracker link <owner/repo> --for tasks), or add track: off",
+                "this task's issues would be public in {}: name a private repository with tracker: owner/repo, link one for tasks (proofkin tracker link <owner/repo> --for tasks), or add track: off",
                 self.repo
             ),
             None => format!(
@@ -2419,15 +2625,118 @@ impl Destination {
     }
 }
 
-pub async fn check(profile: &Profile, plan: &Plan) -> Option<Problem> {
-    if plan.kind != Some(Kind::Task) {
+pub fn work_repo_warning(
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> Option<Problem> {
+    // A plan that names its repository (tracker:, or track: owner/repo#N) chose it.
+    if plan.tracking_repo().is_some()
+        || plan.track == Some(Track::Off)
+        || plan.kind == Some(Kind::Task)
+    {
         return None;
     }
+    let (host, work) = crate::plan::work_repo(plan, peers, squads)?;
     let (_, config) = Slot::for_plan(profile, plan).ok().flatten()?;
-    config.destination(profile).await.warning(plan)
+    // A tracker header only names a repository on the profile's GitHub host.
+    if !host.eq_ignore_ascii_case(&config.host)
+        || github_host(profile).is_ok_and(|selected| !host.eq_ignore_ascii_case(&selected))
+        || work.eq_ignore_ascii_case(&config.repo)
+    {
+        return None;
+    }
+    let tracked = &config.repo;
+    let mut message = format!(
+        "this plan works in {work} but is tracked in {tracked}: add tracker: {work} to track it with its work"
+    );
+    let mut edits = vec![Edit::SetHeader {
+        header: "tracker",
+        value: Some(work.to_owned()),
+    }];
+    let label = if let Some(issue) = plan.run_issue() {
+        message.push_str(&format!(" (with a new run issue instead of {issue})"));
+        edits.push(Edit::SetHeader {
+            header: "track",
+            value: None,
+        });
+        format!("Track on a new issue in {work}")
+    } else {
+        format!("Track in {work}")
+    };
+    // Keep bare step issue numbers pointing at their original repository.
+    edits.extend(plan.steps.iter().filter_map(|step| {
+        let NamedIssue::Local(number) = step.issue.as_ref()? else {
+            return None;
+        };
+        Some(Edit::Add {
+            step: step.id.clone(),
+            option: format!("issue={tracked}#{number}"),
+        })
+    }));
+    Some(Problem {
+        step: None,
+        claim: None,
+        code: Some("tracker_work_repo"),
+        error: false,
+        message,
+        fixes: vec![Fix { label, edits }],
+    })
 }
 
-/// Closes run issues whose sub-issues are all closed, on both trackers.
+pub(crate) fn check_issue_destination(plan: &Plan, default_repo: Option<&str>) -> Result<()> {
+    if plan.track != Some(Track::Off)
+        && plan.names_issues()
+        && plan.tracking_repo().or(default_repo).is_none()
+    {
+        bail!("the plan names issues but has no tracking repository; add tracker: owner/repo");
+    }
+    plan.check_issues(default_repo)
+}
+
+/// Checks issue references without needing to connect to GitHub.
+pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
+    let default = if plan.track != Some(Track::Off)
+        && plan.tracking_repo().is_none()
+        && plan.names_issues()
+    {
+        Slot::default_for_plan(profile, plan)?
+    } else {
+        None
+    };
+    check_issue_destination(
+        plan,
+        default.as_ref().map(|(_, config)| config.repo.as_str()),
+    )
+}
+
+pub async fn check(profile: &Profile, plan: &Plan) -> Option<Problem> {
+    if let Err(err) = check_plan(profile, plan) {
+        return Some(Problem {
+            step: None,
+            claim: None,
+            code: None,
+            error: true,
+            message: format!("{err:#}"),
+            fixes: Vec::new(),
+        });
+    }
+    if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) {
+        return None;
+    }
+    match Slot::for_plan(profile, plan) {
+        Ok(Some((_, config))) => config.destination(profile).await.warning(plan),
+        Ok(None) => None,
+        Err(_) => Destination {
+            repo: plan.tracking_repo()?.to_owned(),
+            visibility: None,
+        }
+        .warning(plan),
+    }
+}
+
+/// Closes run issues whose sub-issues are all closed, on the linked trackers.
 pub async fn settle(profile: &Profile) -> [(Slot, Result<Vec<u64>>); 2] {
     let (main, tasks) = tokio::join!(
         settle_slot(profile, Slot::Main),
@@ -2443,14 +2752,19 @@ async fn settle_slot(profile: &Profile, slot: Slot) -> Result<Vec<u64>> {
         return Ok(Vec::new());
     };
     let mut tracker = config.connect(profile).await?;
-    settle_tracker(&path, &mut tracker).await
+    settle_tracker(&OpenRuns::Linked(path), &mut tracker).await
 }
 
-async fn settle_tracker(path: &Path, tracker: &mut Tracker) -> Result<Vec<u64>> {
+async fn settle_tracker(store: &OpenRuns, tracker: &mut Tracker) -> Result<Vec<u64>> {
     let before = tracker.config.open_runs.clone();
     let closed = tracker.settle().await?;
     if tracker.config.open_runs != before {
-        save_open_runs(path, &tracker.config, &before)?;
+        // Only remove issues this settle disposed of, keeping concurrent changes.
+        store.update(&tracker.config, |now| {
+            let count = now.len();
+            now.retain(|num| !before.contains(num) || tracker.config.open_runs.contains(num));
+            now.len() != count
+        })?;
     }
     Ok(closed)
 }
@@ -2504,17 +2818,29 @@ pub struct SyncResult {
     #[serde(flatten)]
     pub main: Synced,
     pub tasks: Option<Synced>,
+    pub other: Vec<RepositoryRuns>,
 }
 
-/// Like [`settle`], then reads what the run issues still open wait for on each tracker.
+#[derive(Debug, Serialize)]
+pub struct RepositoryRuns {
+    pub repo: String,
+    #[serde(flatten)]
+    pub runs: Synced,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Settles run issues and reads what the ones still open wait for in each repository.
 pub async fn sync(profile: &Profile) -> Result<SyncResult> {
-    let (main, tasks) = tokio::join!(
+    let (main, tasks, other) = tokio::join!(
         sync_slot(profile, Slot::Main),
-        sync_slot(profile, Slot::Tasks)
+        sync_slot(profile, Slot::Tasks),
+        other_runs(profile, true, true),
     );
     Ok(SyncResult {
         main: main.context("syncing the tracker")?.unwrap_or_default(),
         tasks: tasks.context("syncing the tasks tracker")?,
+        other: other?,
     })
 }
 
@@ -2522,33 +2848,49 @@ async fn sync_slot(profile: &Profile, slot: Slot) -> Result<Option<Synced>> {
     let Some(mut tracker) = open(profile, slot).await? else {
         return Ok(None);
     };
-    let closed = settle_tracker(&slot.path(profile), &mut tracker).await?;
+    let closed = settle_tracker(&OpenRuns::Linked(slot.path(profile)), &mut tracker).await?;
     let waiting = tracker.waiting().await?;
     Ok(Some(Synced { closed, waiting }))
 }
 
-/// Only remove issues this settle disposed of, keeping changes made in the meantime.
-fn save_open_runs(path: &Path, config: &TrackerConfig, before: &[u64]) -> Result<()> {
-    update_config(path, config, |now| {
-        let count = now.open_runs.len();
-        now.open_runs
-            .retain(|num| !before.contains(num) || config.open_runs.contains(num));
-        now.open_runs.len() != count
-    })
+pub async fn waiting_other(profile: &Profile) -> Result<Vec<RepositoryRuns>> {
+    other_runs(profile, false, true).await
 }
 
-fn update_config(
-    path: &Path,
-    expected: &TrackerConfig,
-    update: impl FnOnce(&mut TrackerConfig) -> bool,
-) -> Result<()> {
-    let _lock = FileLock::acquire(path)?;
-    if let Some(mut now) = TrackerConfig::load(path)?.filter(|config| config.same_repo(expected))
-        && update(&mut now)
+pub async fn settle_other(profile: &Profile) -> Result<Vec<RepositoryRuns>> {
+    other_runs(profile, true, false).await
+}
+
+async fn other_runs(profile: &Profile, settle: bool, waiting: bool) -> Result<Vec<RepositoryRuns>> {
+    let path = profile.tracker_runs_path();
+    let configs = OpenRuns::load_other(&path)?;
+    let store = OpenRuns::Other(path);
+    let mut repos = Vec::new();
+    for saved in configs
+        .into_iter()
+        .filter(|config| !config.open_runs.is_empty())
     {
-        now.save(path)?;
+        let mut runs = Synced::default();
+        let result: Result<()> = async {
+            let (_, mut config) = Slot::for_repo(profile, &saved.repo, &saved.host, Slot::Main)?;
+            config.open_runs = saved.open_runs;
+            let mut tracker = config.connect(profile).await?;
+            if settle {
+                runs.closed = settle_tracker(&store, &mut tracker).await?;
+            }
+            if waiting {
+                runs.waiting = tracker.waiting().await?;
+            }
+            Ok(())
+        }
+        .await;
+        repos.push(RepositoryRuns {
+            repo: saved.repo,
+            runs,
+            error: result.err().map(|err| format!("{err:#}")),
+        });
     }
-    Ok(())
+    Ok(repos)
 }
 
 /// The issues a tracked run is on, kept with the run.
@@ -2613,6 +2955,7 @@ impl TrackedRun {
 #[derive(Debug, Clone)]
 struct StepIssue {
     id: String,
+    repo: String,
     number: u64,
     url: String,
     item: Option<String>,
@@ -2623,6 +2966,7 @@ impl From<&Issue> for StepIssue {
     fn from(i: &Issue) -> Self {
         StepIssue {
             id: i.id.clone(),
+            repo: i.repo.clone(),
             number: i.number,
             url: i.url.clone(),
             item: i.item.clone(),
@@ -2649,7 +2993,7 @@ struct Run {
     problems: Vec<String>,
     /// Each step's last status and agent on the board.
     last: HashMap<String, (Status, String)>,
-    config_path: Option<PathBuf>,
+    open_runs: Option<OpenRuns>,
     /// The step issues it works on, so a run at the same time doesn't share them.
     _claim: Claim,
     /// The text of the issue each step that names one (`issue=#N`) works on, by step.
@@ -2723,42 +3067,40 @@ static IN_USE: std::sync::Mutex<std::collections::BTreeSet<(String, String, u64)
 #[derive(Debug)]
 struct Claim {
     host: String,
-    repo: String,
-    numbers: Vec<u64>,
+    issues: HashSet<(String, String, u64)>,
 }
 
 impl Claim {
     fn new(config: &TrackerConfig) -> Self {
         Self {
             host: config.host.clone(),
-            repo: config.repo.clone(),
-            numbers: Vec::new(),
+            issues: HashSet::new(),
         }
     }
 
-    fn key(&self, number: u64) -> (String, String, u64) {
-        (self.host.clone(), self.repo.clone(), number)
-    }
-
-    /// Claims `number` unless another run's claim has it; whether it is this run's now.
-    fn take(&mut self, number: u64) -> bool {
-        if self.numbers.contains(&number) {
+    fn take(&mut self, issue: &Issue) -> bool {
+        let key = (
+            self.host.clone(),
+            issue.repo.to_ascii_lowercase(),
+            issue.number,
+        );
+        if self.issues.contains(&key) {
             return true;
         }
-        let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        if !used.insert(self.key(number)) {
+        let mut used = IN_USE.lock().unwrap_or_else(|err| err.into_inner());
+        if !used.insert(key.clone()) {
             return false;
         }
-        self.numbers.push(number);
+        self.issues.insert(key);
         true
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        for n in &self.numbers {
-            used.remove(&self.key(*n));
+        let mut used = IN_USE.lock().unwrap_or_else(|err| err.into_inner());
+        for key in &self.issues {
+            used.remove(key);
         }
     }
 }
@@ -2839,21 +3181,34 @@ impl Run {
         plan: &Plan,
         run_id: &str,
         agent: &str,
-        config_path: Option<PathBuf>,
+        open_runs: Option<OpenRuns>,
     ) -> Result<Run> {
-        let mut wanted: Vec<u64> = plan.steps.iter().filter_map(|s| s.issue).collect();
-        if let Some(Track::Issue(n)) = plan.track {
-            wanted.push(n);
-        }
-        let existing = tracker.issues(&wanted).await?;
+        let repo = &tracker.config.repo;
+        let issue_repo = |issue: &NamedIssue| {
+            issue
+                .repo()
+                .filter(|name| !name.eq_ignore_ascii_case(repo))
+                .unwrap_or(repo)
+                .to_owned()
+        };
+        let wanted = plan
+            .steps
+            .iter()
+            .filter_map(|step| step.issue.as_ref())
+            .chain(plan.run_issue())
+            .map(|issue| (issue_repo(issue), issue.number()))
+            .collect::<Vec<_>>();
+        let existing = tracker
+            .issues_by_repo(wanted.iter().map(|(repo, number)| (repo.as_str(), *number)))
+            .await?;
         let mut problems = Vec::new();
         // The kind's label and issue types, looked up once the run makes an issue.
         let mut marks = None;
         // The run's issue, then the issues that continue it while each has GitHub's
         // maximum of sub-issues: the run is tracked on the last.
         let mut chain = match &plan.track {
-            Some(Track::Issue(n)) => {
-                let mut chain = vec![existing[n].clone()];
+            Some(Track::Issue(issue)) => {
+                let mut chain = vec![existing[repo.as_str()][&issue.number()].clone()];
                 tracker
                     .follow_continuations(&mut chain, &mut problems)
                     .await;
@@ -2894,22 +3249,26 @@ impl Run {
         let mut link = Vec::new();
         let mut taken = Vec::new();
         for step in &plan.steps {
-            if let Some(n) = step.issue {
-                claim.take(n);
-                let issue = existing[&n].clone();
+            if let Some(named) = &step.issue {
+                let issue = &existing[issue_repo(named).as_str()][&named.number()];
+                claim.take(issue);
+                let parent_repo = issue.parent_repo.as_deref().unwrap_or(&issue.repo);
                 match issue.parent {
-                    Some(p) if chain.iter().any(|i| i.number == p) => {}
-                    Some(p) => problems.push(format!(
-                        "#{n} (step {}) is a sub-issue of #{p}, so it stays there",
-                        step.id
+                    Some(parent) if chain.iter().any(|entry| entry.number == parent && entry.repo.eq_ignore_ascii_case(parent_repo)) => {}
+                    Some(parent) if issue.repo.eq_ignore_ascii_case(repo) && parent_repo.eq_ignore_ascii_case(repo) => problems.push(format!(
+                        "#{} (step {}) is a sub-issue of #{parent}, so it stays there", issue.number, step.id
                     )),
-                    None => link.push(issue.id.clone()),
+                    Some(parent) => problems.push(format!(
+                        "{}#{} (step {}) is a sub-issue of {parent_repo}#{parent}, so it stays there", issue.repo, issue.number, step.id
+                    )),
+                    None => link.push((step.id.as_str(), issue)),
                 }
-                steps.insert(step.id.clone(), issue);
-            } else if let Some(sub) =
-                chain.iter().rev().flat_map(|i| &i.subs).find(|s| {
-                    s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s.number)
-                })
+                steps.insert(step.id.clone(), issue.clone());
+            } else if let Some(sub) = chain
+                .iter()
+                .rev()
+                .flat_map(|i| &i.subs)
+                .find(|s| s.open && s.body.contains(&step_marker(&step.id)) && claim.take(s))
             {
                 let (title, body) = (step_title(step), step_body(step, run_id, agent));
                 let said = format!(
@@ -2966,7 +3325,7 @@ impl Run {
         for ((step, _), result) in new.iter().zip(made) {
             match result {
                 Ok(issue) => {
-                    claim.take(issue.number);
+                    claim.take(&issue);
                     steps.insert(step.clone(), issue);
                 }
                 Err(e) => problems.push(format!("step {step} has no issue: {e:#}")),
@@ -3025,7 +3384,7 @@ impl Run {
                 .filter(|s| s.issue.is_some())
                 .filter_map(|s| {
                     let issue = steps.get(&s.id)?;
-                    Some((s.id.clone(), issue_text(&tracker.config.repo, issue)))
+                    Some((s.id.clone(), issue_text(&issue.repo, issue)))
                 })
                 .collect(),
             steps: steps
@@ -3037,7 +3396,7 @@ impl Run {
             agent: agent.to_owned(),
             problems,
             last: HashMap::new(),
-            config_path,
+            open_runs,
             _claim: claim,
         };
         run.issue.open = true;
@@ -3265,17 +3624,23 @@ impl Run {
             "AddCommentInput",
             json!({ "subjectId": self.issue.id, "body": comment }),
         )];
-        let open_subs: Vec<u64> = match self.tracker.issues(&[self.issue.number]).await {
+        let open_subs: Vec<String> = match self.tracker.issues(&[self.issue.number]).await {
             Ok(now) => now
                 .get(&self.issue.number)
-                .map(|i| i.subs.iter().filter(|s| s.open).map(|s| s.number).collect())
+                .map(|i| {
+                    i.subs
+                        .iter()
+                        .filter(|s| s.open)
+                        .map(|s| s.id.clone())
+                        .collect()
+                })
                 .unwrap_or_default(),
             Err(e) => {
                 self.problem(format!("reading the run's issue: {e:#}"));
                 Vec::new()
             }
         };
-        let ours: HashSet<u64> = self.steps.values().map(|s| s.number).collect();
+        let ours: HashSet<&String> = self.steps.values().map(|s| &s.id).collect();
         // A run that passed leaves its own issue open only while some of its sub-issues
         // are: in review if they are all its own steps' (waiting for pull requests), else
         // back where it was (other work). Either way it is closed once they all are.
@@ -3306,43 +3671,32 @@ impl Run {
         }
         self.apply_ops("RunEnd", ops, "ending the run's issue")
             .await;
-        if let Some(path) = self.config_path.clone() {
+        if let Some(store) = self.open_runs.clone() {
             if keep_open {
-                let saved = update_config(&path, &self.tracker.config, |config| {
-                    if config.open_runs.contains(&self.issue.number) {
+                let saved = store.update(&self.tracker.config, |numbers| {
+                    if numbers.contains(&self.issue.number) {
                         false
                     } else {
-                        config.open_runs.push(self.issue.number);
+                        numbers.push(self.issue.number);
                         true
                     }
                 });
-                if let Err(e) = saved {
-                    self.problem(format!("saving the tracker: {e:#}"));
+                if let Err(err) = saved {
+                    self.problem(format!("saving the tracker: {err:#}"));
                 }
             }
-            // Earlier runs whose pull requests have merged since.
-            if let Ok(Some(now)) = TrackerConfig::load(&path)
-                && now.same_repo(&self.tracker.config)
-            {
-                let mut others = self.tracker.config.clone();
-                others.open_runs = now.open_runs;
-                others.open_runs.retain(|num| *num != self.issue.number);
-                if others.open_runs.is_empty() {
+            let mut numbers = match store.load(&self.tracker.config) {
+                Ok(numbers) => numbers,
+                Err(err) => {
+                    self.problem(format!("reading open run issues: {err:#}"));
                     return;
                 }
-                let mut tracker = Tracker {
-                    api: self.tracker.api.clone(),
-                    config: others,
-                    login: self.tracker.login.clone(),
-                    viewer: self.tracker.viewer.clone(),
-                    repo_id: self.tracker.repo_id.clone(),
-                    repo_url: self.tracker.repo_url.clone(),
-                    visibility: self.tracker.visibility.clone(),
-                    board: self.tracker.board.clone(),
-                    board_problem: None,
-                    board_scope: None,
-                };
-                if let Err(err) = settle_tracker(&path, &mut tracker).await {
+            };
+            numbers.retain(|num| *num != self.issue.number);
+            if !numbers.is_empty() {
+                let mut tracker = self.tracker.clone();
+                tracker.config.open_runs = numbers;
+                if let Err(err) = settle_tracker(&store, &mut tracker).await {
                     self.problem(format!("settling earlier runs: {err:#}"));
                 }
             }
@@ -3756,7 +4110,7 @@ fn issue_refs(plan: &Plan, run: &Run) -> HashMap<String, Vec<String>> {
                 break;
             }
             if let Some(issue) = run.steps.get(&s.id) {
-                list.push(run.tracker.config.issue_ref(issue.number));
+                list.push(format!("{}#{}", issue.repo, issue.number));
             }
             at = s
                 .apply
@@ -3826,14 +4180,8 @@ pub async fn start(
     run_id: &str,
     agent: &str,
 ) -> Result<Option<Tracking>> {
-    let Some((path, config)) = Slot::for_plan(profile, plan)? else {
-        if plan.track != Some(Track::Off) && plan.names_issues() {
-            bail!(
-                "the plan names issues (track: or issue=), but profile '{}' has no tracker; link one with: proofkin tracker link <owner/repo> --profile {}",
-                profile.name,
-                profile.name
-            );
-        }
+    check_plan(profile, plan)?;
+    let Some((store, config)) = Slot::for_plan(profile, plan)? else {
         return Ok(None);
     };
     start_with(
@@ -3842,24 +4190,24 @@ pub async fn start(
         plan,
         run_id,
         agent,
-        Some(path),
+        Some(store),
     )
     .await
     .map(Some)
 }
 
-/// [`start`] with `api` and `config` (saved at `config_path`, if any).
-pub async fn start_with(
+/// [`start`] with `api` and `config` and where to save waiting issues, if any.
+async fn start_with(
     api: Arc<dyn Api>,
     config: TrackerConfig,
     plan: &Plan,
     run_id: &str,
     agent: &str,
-    config_path: Option<PathBuf>,
+    open_runs: Option<OpenRuns>,
 ) -> Result<Tracking> {
     let tracker = Tracker::connect(api, config).await?;
     let board_problem = tracker.board_problem.clone();
-    let mut run = Run::begin(tracker, plan, run_id, agent, config_path).await?;
+    let mut run = Run::begin(tracker, plan, run_id, agent, open_runs).await?;
     if let Some(p) = board_problem {
         run.problems
             .insert(0, format!("the board isn't updated: {p}"));
@@ -3870,7 +4218,7 @@ pub async fn start_with(
 /// Takes the tracking of `plan`'s run `run_id` up again after its agent restarted (see
 /// [`crate::plan::Resume`]), on the issues it had (`tracked`): nothing is made, linked or
 /// put on the board again, and the issues of the steps that finished stay as they are.
-/// None if the run wasn't tracked; an error if no tracker matches its repository now.
+/// None if the run wasn't tracked.
 pub async fn resume(
     profile: &Profile,
     plan: &Plan,
@@ -3878,7 +4226,7 @@ pub async fn resume(
     agent: &str,
     tracked: &TrackedRun,
 ) -> Result<Option<Tracking>> {
-    let Some((path, config)) = resume_config(profile, plan, tracked)? else {
+    let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };
     resume_with(
@@ -3887,7 +4235,7 @@ pub async fn resume(
         plan,
         run_id,
         agent,
-        Some(path),
+        Some(store),
         tracked,
     )
     .await
@@ -3898,47 +4246,34 @@ fn resume_config(
     profile: &Profile,
     plan: &Plan,
     tracked: &TrackedRun,
-) -> Result<Option<(PathBuf, TrackerConfig)>> {
+) -> Result<Option<(OpenRuns, TrackerConfig)>> {
     let Some(issue) = &tracked.issue else {
         return Ok(None);
     };
-    let from_url = issue
-        .url
-        .rsplit_once("/issues/")
-        .and_then(|(url, _)| crate::github::parse_repo(url, "github.com").ok());
+    let from_url = issue.location();
     let repo = tracked
         .repo
         .as_deref()
-        .or_else(|| from_url.as_ref().map(|(_, repo)| repo.as_str()))
+        .or_else(|| from_url.map(|(_, repo)| repo))
         .context("the run's GitHub repository is unknown")?;
-    let slots = if plan.kind == Some(Kind::Task) {
-        [Slot::Tasks, Slot::Main]
-    } else {
-        [Slot::Main, Slot::Tasks]
+    let host = match from_url {
+        Some((host, _)) => host.to_owned(),
+        None => github_host(profile)?,
     };
-    let found = Slot::find(profile, &slots, |config| {
-        config.repo.eq_ignore_ascii_case(repo)
-            && from_url
-                .as_ref()
-                .is_none_or(|(host, _)| config.host == *host)
-    })?;
-    if found.is_none() {
-        bail!("no tracker is linked to {repo} any more");
-    }
-    Ok(found)
+    Slot::for_repo(profile, repo, &host, Slot::preferred(plan.kind)).map(Some)
 }
 
-/// [`resume`] with `api` and `config` (saved at `config_path`, if any).
-pub async fn resume_with(
+/// [`resume`] with `api` and `config` and where to save waiting issues, if any.
+async fn resume_with(
     api: Arc<dyn Api>,
     config: TrackerConfig,
     plan: &Plan,
     run_id: &str,
     agent: &str,
-    config_path: Option<PathBuf>,
+    open_runs: Option<OpenRuns>,
     tracked: &TrackedRun,
 ) -> Result<Tracking> {
-    let run = taken_up(api, config, plan, run_id, agent, config_path, tracked).await?;
+    let run = taken_up(api, config, plan, run_id, agent, open_runs, tracked).await?;
     Ok(follow(run, plan))
 }
 
@@ -3946,7 +4281,7 @@ pub async fn resume_with(
 /// it (see [`crate::resume`]): the same run issue, reopened if it was closed and set In
 /// progress, with a comment saying so, and its steps' sub-issues, which the steps that run
 /// again update as a new run's steps do. Nothing is made or linked again. None if that run
-/// wasn't tracked; an error if no tracker matches its repository now.
+/// wasn't tracked.
 pub async fn take_up(
     profile: &Profile,
     plan: &Plan,
@@ -3955,7 +4290,7 @@ pub async fn take_up(
     tracked: &TrackedRun,
     resumes: &str,
 ) -> Result<Option<Tracking>> {
-    let Some((path, config)) = resume_config(profile, plan, tracked)? else {
+    let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };
     let api = config.api(profile)?;
@@ -3965,7 +4300,7 @@ pub async fn take_up(
         plan,
         run_id,
         agent,
-        Some(path),
+        Some(store),
         tracked,
         resumes,
     )
@@ -3973,19 +4308,19 @@ pub async fn take_up(
     .map(Some)
 }
 
-/// [`take_up`] with `api` and `config` (saved at `config_path`, if any).
+/// [`take_up`] with `api` and `config` and where to save waiting issues, if any.
 #[allow(clippy::too_many_arguments)]
-pub async fn take_up_with(
+async fn take_up_with(
     api: Arc<dyn Api>,
     config: TrackerConfig,
     plan: &Plan,
     run_id: &str,
     agent: &str,
-    config_path: Option<PathBuf>,
+    open_runs: Option<OpenRuns>,
     tracked: &TrackedRun,
     resumes: &str,
 ) -> Result<Tracking> {
-    let mut run = taken_up(api, config, plan, run_id, agent, config_path, tracked).await?;
+    let mut run = taken_up(api, config, plan, run_id, agent, open_runs, tracked).await?;
     // The problems the stopped run had tracking it were its own.
     run.problems.clear();
     let mut ops = Vec::new();
@@ -4022,30 +4357,44 @@ async fn taken_up(
     plan: &Plan,
     run_id: &str,
     agent: &str,
-    config_path: Option<PathBuf>,
+    open_runs: Option<OpenRuns>,
     tracked: &TrackedRun,
 ) -> Result<Run> {
     let issue = tracked.issue.as_ref().context("the run wasn't tracked")?;
     let tracker = Tracker::connect(api, config).await?;
-    let mut wanted = vec![issue.number];
-    wanted.extend(tracked.steps.values().map(|s| s.number));
-    let existing = tracker.issues(&wanted).await?;
-    let run_issue = existing
-        .get(&issue.number)
-        .with_context(|| format!("the run's issue #{} is gone", issue.number))?
-        .clone();
+    let repo = &tracker.config.repo;
+    let run_location = issue.location();
+    let wanted = tracked
+        .steps
+        .iter()
+        .map(|(step, reference)| {
+            let name = reference
+                .location()
+                .filter(|(host, name)| {
+                    *host == tracker.config.host
+                        && !run_location.is_some_and(|(_, local)| local.eq_ignore_ascii_case(name))
+                })
+                .map_or(repo.as_str(), |(_, name)| name);
+            (step, (name, reference.number))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let existing = tracker
+        .issues_by_repo(
+            std::iter::once((repo.as_str(), issue.number)).chain(wanted.values().copied()),
+        )
+        .await?;
+    let run_issue = &existing[repo.as_str()][&issue.number];
     let mut claim = Claim::new(&tracker.config);
     let mut steps = BTreeMap::new();
-    for (step, issue) in &tracked.steps {
-        if let Some(issue) = existing.get(&issue.number) {
-            claim.take(issue.number);
-            steps.insert(step.clone(), issue.clone());
-        }
+    for (step, (repo, number)) in wanted {
+        let issue = &existing[repo][&number];
+        claim.take(issue);
+        steps.insert(step.clone(), issue.clone());
     }
     let run = Run {
-        issue: StepIssue::from(&run_issue),
+        issue: StepIssue::from(run_issue),
         previous: run_issue.status.clone(),
-        own_issue: made_by_a_run(&run_issue),
+        own_issue: made_by_a_run(run_issue),
         continues: tracked.continues,
         texts: plan
             .steps
@@ -4053,7 +4402,7 @@ async fn taken_up(
             .filter(|s| s.issue.is_some())
             .filter_map(|s| {
                 let issue = steps.get(&s.id)?;
-                Some((s.id.clone(), issue_text(&tracker.config.repo, issue)))
+                Some((s.id.clone(), issue_text(&issue.repo, issue)))
             })
             .collect(),
         steps: steps
@@ -4065,7 +4414,7 @@ async fn taken_up(
         agent: agent.to_owned(),
         problems: tracked.problems.clone(),
         last: HashMap::new(),
-        config_path,
+        open_runs,
         _claim: claim,
     };
     Ok(run)
@@ -4182,6 +4531,8 @@ mod tests {
         refuse_marks: bool,
         /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
         refuse_titles: Vec<(&'static str, &'static str)>,
+        foreign: Option<(&'static str, u64, u64)>,
+        refuse_foreign_link: bool,
     }
 
     /// What GitHub answers to a 101st sub-issue.
@@ -4223,8 +4574,22 @@ mod tests {
             };
             let subs: Vec<&FakeIssue> = issues.values().filter(|s| s.parent == Some(n)).collect();
             let node = |i: &FakeIssue| {
-                json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title, "url": format!("https://github.com/acme/app/issues/{}", i.number),
-                        "state": if i.open { "OPEN" } else { "CLOSED" }, "body": i.body })
+                let mut node = json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title, "url": format!("https://github.com/acme/app/issues/{}", i.number),
+                        "state": if i.open { "OPEN" } else { "CLOSED" }, "body": i.body });
+                if let Some((repo, number, stored)) =
+                    self.foreign.filter(|(_, _, stored)| *stored == i.number)
+                {
+                    node["number"] = json!(number);
+                    node["repository"] = json!({"nameWithOwner": repo});
+                    node["url"] = json!(
+                        node["url"]
+                            .as_str()
+                            .unwrap()
+                            .replace("acme/app", repo)
+                            .replace(&format!("/issues/{stored}"), &format!("/issues/{number}"))
+                    );
+                }
+                node
             };
             let mut v = node(i);
             v["parent"] = i
@@ -4346,6 +4711,9 @@ mod tests {
                         },
                     );
                     json!({ "issue": { "id": format!("I{number}"), "number": number, "url": format!("https://github.com/acme/app/issues/{number}") } })
+                }
+                "addSubIssue" if self.refuse_foreign_link => {
+                    json!({ "__error": "issues must have the same owner" })
                 }
                 "addSubIssue" if full => json!({ "__error": FULL }),
                 "addSubIssue" => {
@@ -4511,7 +4879,16 @@ mod tests {
                     let mut repo = serde_json::Map::new();
                     for part in query.split(": issue(number: ").skip(1) {
                         let n: u64 = part.split(')').next().unwrap().parse().unwrap();
-                        repo.insert(format!("n{n}"), self.issue_json(n));
+                        let slug = format!(
+                            "{}/{}",
+                            variables["owner"].as_str().unwrap(),
+                            variables["name"].as_str().unwrap()
+                        );
+                        let key = self
+                            .foreign
+                            .filter(|(repo, number, _)| *repo == slug && *number == n)
+                            .map_or(n, |(_, _, stored)| stored);
+                        repo.insert(format!("n{n}"), self.issue_json(key));
                     }
                     json!({ "repository": repo })
                 }
@@ -4661,6 +5038,108 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_work_repo_warning_is_only_for_a_single_other_repository() {
+        use crate::llm::{Access, Provider};
+        use crate::shares::ShareInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(dir.path(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        config().save(&profile.tracker_path()).unwrap();
+        let share = |name: &str, repo: Option<&str>| ShareInfo {
+            name: name.into(),
+            repo: repo.map(str::to_owned),
+            access: Access::Full,
+            ..Default::default()
+        };
+        let worker = PeerInfo {
+            name: "worker".into(),
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![
+                share("docs", Some("acme/docs")),
+                share("drafts", Some("Acme/Docs")),
+                share("app", Some("acme/app")),
+                share("notes", None),
+                share("other-host", Some("code.example.com/acme/docs")),
+            ],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let squads = SquadStore::default();
+        let check = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            work_repo_warning(&profile, &plan, std::slice::from_ref(&worker), &squads)
+        };
+        let doc = "docs @worker:docs Revise the docs";
+        let line = |parts: &[&str]| parts.join("\n");
+        for text in [
+            doc.to_owned(),
+            line(&[
+                "docs #any:docs Revise the docs",
+                "draft @worker:drafts Write it",
+            ]),
+            line(&[doc, "brief team @worker:app Prepare a brief"]),
+            line(&[doc, "review after docs approve @me Review the docs"]),
+            line(&[doc, "research @workiq Find relevant notes"]),
+            line(&[doc, "summary @worker Summarize the result"]),
+            line(&[doc, "notes @worker:notes Check the notes"]),
+        ] {
+            assert!(check(&text).is_some(), "{text}");
+        }
+        for text in [
+            line(&["tracker: acme/app", doc]),
+            line(&["track: acme/other#7", doc]),
+            line(&["track: off", doc]),
+            line(&["kind: task", doc]),
+            line(&[doc, "app @worker:app Update the app"]),
+            "app @worker:app Update the app".into(),
+            "notes @worker:notes Check the notes".into(),
+            "foreign @worker:other-host Check the docs".into(),
+            "summary @worker Write a summary".into(),
+        ] {
+            assert_eq!(check(&text), None, "{text}");
+        }
+        let named = "docs @worker:docs issue=#12 Revise the docs";
+        let warning = check(&line(&["track: #7", named])).unwrap();
+        let fix = &warning.fixes[0];
+        assert_eq!(fix.label, "Track on a new issue in acme/docs");
+        assert_eq!(
+            fix.edits,
+            [
+                Edit::SetHeader {
+                    header: "tracker",
+                    value: Some("acme/docs".into()),
+                },
+                Edit::SetHeader {
+                    header: "track",
+                    value: None,
+                },
+                Edit::Add {
+                    step: "docs".into(),
+                    option: "issue=acme/app#12".into(),
+                },
+            ]
+        );
+        let plan = Plan::parse(doc).unwrap();
+        let (_, chosen) = Slot::for_plan(&profile, &plan).unwrap().unwrap();
+        assert_eq!(chosen.repo, "acme/app", "the warning never moves tracking");
+        std::fs::remove_file(profile.tracker_path()).unwrap();
+        assert_eq!(
+            check(doc),
+            None,
+            "without a tracker the plan stays untracked"
+        );
+    }
+
     #[tokio::test]
     async fn tasks_tracker_routes_task_issues_and_boards_but_not_software_plans() {
         let dir = tempfile::tempdir().unwrap();
@@ -4679,7 +5158,7 @@ mod tests {
         let task = Plan::parse("kind: task\ndo @worker Write the brief").unwrap();
         assert_eq!(
             Slot::for_plan(&profile, &task).unwrap().unwrap().0,
-            main_path
+            OpenRuns::Linked(main_path.clone())
         );
         tasks.save(&tasks_path).unwrap();
 
@@ -4689,7 +5168,7 @@ mod tests {
             (&bug, &main_path, "R1", "P1"),
         ] {
             let (path, config) = Slot::for_plan(&profile, plan).unwrap().unwrap();
-            assert_eq!(&path, expected);
+            assert_eq!(path, OpenRuns::Linked(expected.clone()));
             let repo = config.repo.clone();
             let fake = Fake::with(&[]);
             let tracking = start_with(fake.clone(), config, plan, "r1", "boss", Some(path))
@@ -4708,8 +5187,8 @@ mod tests {
         assert!(Slot::for_plan(&profile, &off).unwrap().is_none());
     }
 
-    #[tokio::test]
-    async fn resuming_uses_the_runs_repository_even_if_it_moved_and_refuses_a_mismatch() {
+    #[test]
+    fn resuming_uses_the_runs_repository_even_if_it_moves_or_is_unlinked() {
         let dir = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(dir.path(), "boss").unwrap();
         let main = TrackerConfig {
@@ -4730,19 +5209,191 @@ mod tests {
         for repo in [tracked.repo.clone(), None] {
             tracked.repo = repo;
             let (path, config) = resume_config(&profile, &plan, &tracked).unwrap().unwrap();
-            assert_eq!(path, profile.tracker_path());
+            assert_eq!(path, OpenRuns::Linked(profile.tracker_path()));
             assert_eq!(config, main);
         }
         assert!(unlink(&profile, Slot::Main).unwrap());
-        let problem = resume(&profile, &plan, "r1", "boss", &tracked)
+        let (store, config) = resume_config(&profile, &plan, &tracked).unwrap().unwrap();
+        assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+        assert_eq!(config.repo, "acme/tasks");
+        assert!(config.project.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_tracker_creates_issues_without_a_link_and_uses_the_main_board_when_linked()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(dir.path(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        let text = "tracker: acme/tasks\ndo @worker Work on it";
+        let plan = Plan::parse(text).unwrap();
+        for linked in [false, true] {
+            if linked {
+                config().save(&profile.tracker_path()).unwrap();
+            }
+            let (store, config) = Slot::for_plan(&profile, &plan).unwrap().unwrap();
+            assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+            let fake = Fake::with(&[]);
+            let tracking = start_with(
+                fake.clone(),
+                config.clone(),
+                &plan,
+                "r1",
+                "boss",
+                Some(store.clone()),
+            )
             .await
-            .err()
             .unwrap();
+            assert_eq!(tracking.tracked.repo.as_deref(), Some("acme/tasks"));
+            assert_eq!(tracking.refs["do"], ["acme/tasks#2"]);
+            assert_eq!(tracking.tracked.board.is_some(), linked);
+            let created = fake.calls("createIssue");
+            assert_eq!(created.len(), 2);
+            assert!(created.iter().all(|input| input["repositoryId"] == "R9"));
+            let added = fake.calls("addProjectV2ItemById");
+            assert_eq!(added.len(), if linked { 2 } else { 0 });
+            assert!(added.iter().all(|input| input["projectId"] == "P1"));
+            if !linked {
+                let completed = done("worker", Some(evidence(Some("deadbeef"))));
+                tracking.update("do", &completed);
+                let states = BTreeMap::from([("do".to_owned(), completed)]);
+                tracking
+                    .finish(&RunRecord::new("boss", "id", text, &plan, &states, 0))
+                    .await;
+                assert_eq!(store.load(&config).unwrap(), [1]);
+                assert!(!profile.tracker_path().exists());
+            }
+        }
+        let named = Plan::parse("track: acme/tasks#12\ndo @worker Work on it").unwrap();
+        let (_, selected) = Slot::for_plan(&profile, &named).unwrap().unwrap();
+        assert_eq!(selected.repo, "acme/tasks");
+    }
+
+    const CROSS_REPO_PLAN: &str =
+        "track: acme/app#10\ndocs @worker:app issue=acme/docs#10 Document it";
+
+    #[tokio::test]
+    async fn a_cross_repository_issue_is_linked_or_kept_with_a_tracking_problem_if_refused() {
+        let plan = Plan::parse(CROSS_REPO_PLAN).unwrap();
+        for refused in [false, true] {
+            let (fake, repo) = cross_repository_fake(refused);
+            let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            assert_eq!(tracking.tracked.issue.as_ref().unwrap().number, 10);
+            assert_eq!(tracking.tracked.steps["docs"].number, 10);
+            assert!(
+                tracking.tracked.steps["docs"]
+                    .url
+                    .contains("acme/docs/issues/10")
+            );
+            assert!(tracking.texts["docs"].starts_with("acme/docs#10 Document the API"));
+            assert_eq!(tracking.refs["docs"], ["acme/docs#10"]);
+            assert_eq!(
+                closing_lines(&tracking.refs["docs"], "acme/app"),
+                "Closes acme/docs#10\n"
+            );
+            assert_eq!(
+                fake.calls("addSubIssue")[0],
+                json!({ "issueId": "I10", "subIssueId": "I90" })
+            );
+            assert_eq!(
+                fake.issues.lock().unwrap()[&90].parent,
+                if refused { None } else { Some(10) }
+            );
+            if refused {
+                assert_eq!(
+                    tracking.tracked.problems,
+                    [
+                        "linking acme/docs#10 (step docs) as a sub-issue: issues must have the same owner"
+                    ]
+                );
+            } else {
+                assert!(
+                    tracking.tracked.problems.is_empty(),
+                    "{:?}",
+                    tracking.tracked.problems
+                );
+            }
+            let completed = done("worker", None);
+            tracking.update("docs", &completed);
+            let states = BTreeMap::from([("docs".to_owned(), completed)]);
+            let run = RunRecord::new("boss", "id", CROSS_REPO_PLAN, &plan, &states, 0);
+            tracking.finish(&run).await;
+            assert!(fake.open(10) && !fake.open(90));
+        }
+    }
+
+    #[tokio::test]
+    async fn taking_up_an_unlinked_run_keeps_its_cross_repository_step_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (fake, repo) = cross_repository_fake(false);
+        let plan = Plan::parse(CROSS_REPO_PLAN).unwrap();
+        let first = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let tracked = first.tracked.clone();
+        drop(first);
+        let (store, repo) = resume_config(&profile, &plan, &tracked).unwrap().unwrap();
+        assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+        let resumed = take_up_with(
+            fake.clone(),
+            repo,
+            &plan,
+            "r2",
+            "boss",
+            Some(store),
+            &tracked,
+            "r1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed.tracked.issue, tracked.issue);
+        assert_eq!(resumed.tracked.steps, tracked.steps);
+        assert_eq!(resumed.refs["docs"], ["acme/docs#10"]);
         assert!(
-            problem
-                .to_string()
-                .contains("no tracker is linked to acme/tasks any more")
+            fake.calls("addComment")
+                .iter()
+                .any(|call| call["subjectId"] == "I10"
+                    && call["body"].as_str().unwrap().contains("resumes run `r1`"))
         );
+        assert_eq!(fake.calls("addSubIssue").len(), 1);
+        assert!(fake.calls("createIssue").is_empty());
+    }
+
+    fn cross_repository_fake(refused: bool) -> (Arc<Fake>, TrackerConfig) {
+        let issues = [
+            FakeIssue {
+                number: 10,
+                title: "Run issue".into(),
+                open: true,
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 90,
+                title: "Document the API".into(),
+                open: true,
+                ..FakeIssue::default()
+            },
+        ];
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(
+                issues
+                    .into_iter()
+                    .map(|issue| (issue.number, issue))
+                    .collect(),
+            ),
+            foreign: Some(("acme/docs", 10, 90)),
+            refuse_foreign_link: refused,
+            ..Fake::default()
+        });
+        let mut repo = config();
+        repo.project = None;
+        (fake, repo)
     }
 
     fn evidence(commit: Option<&str>) -> Evidence {
@@ -5440,9 +6091,10 @@ mod tests {
                 visibility: Some("public".into()),
             }),
             tasks_tracker: None,
+            profile: None,
         };
         let request = Request {
-            issue: Some((12, tracker.issue_text(12).await.unwrap())),
+            issue: Some((NamedIssue::Local(12), tracker.issue_text(12).await.unwrap())),
             ..Request::default()
         };
         let prompt = prompt(&request, &available);
@@ -5788,7 +6440,7 @@ mod tests {
             &plan,
             "r4",
             "boss",
-            Some(path.clone()),
+            Some(OpenRuns::Linked(path.clone())),
         )
         .await
         .unwrap();
@@ -5852,7 +6504,7 @@ mod tests {
             &plan,
             "r5",
             "boss",
-            Some(path.clone()),
+            Some(OpenRuns::Linked(path.clone())),
         )
         .await
         .unwrap();
@@ -5901,10 +6553,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tracker.settle().await.unwrap().is_empty());
+        assert!(
+            settle_tracker(&OpenRuns::Linked(path.clone()), &mut tracker)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(fake.open(10) && fake.open(11));
         assert_eq!(tracker.config.open_runs, [11, 99]);
-        save_open_runs(&path, &tracker.config, &before).unwrap();
         let config_now = TrackerConfig::load(&path).unwrap().unwrap();
         assert_eq!(config_now.open_runs, [11, 99, 13]);
     }
@@ -6004,17 +6660,22 @@ mod tests {
             ..FakeIssue::default()
         });
         let fake = Fake::with(&issues);
-        // A repository of its own: claims are per process, and tests run at once.
-        let repo = TrackerConfig {
-            repo: "acme/full".into(),
-            ..config()
-        };
-        let text = "track: #10\n\
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(dir.path(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        config().save(&profile.tracker_path()).unwrap();
+        let text = "track: acme/full#10\n\
                     notes @worker Write the release notes\n\
                     check after notes @worker Check them\n\
                     docs after notes @worker issue=#111 Document it";
         let plan = Plan::parse(text).unwrap();
-        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+        let (store, repo) = Slot::for_plan(&profile, &plan).unwrap().unwrap();
+        assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+        assert_eq!(repo.repo, "acme/full");
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", Some(store))
             .await
             .unwrap();
         assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
@@ -6711,13 +7372,16 @@ mod tests {
             assert!(p(bad).is_err(), "{bad}");
         }
         assert!(valid_ref("mcbelton/proofkin#24"));
+        assert!(valid_ref("mcbelton/.github#24"));
         for bad in [
             "#24",
             "proofkin#24",
             "a/b#0",
             "a/b#x",
             "a/b#24\nRefs: x",
-            "a/.b#1",
+            "a/.#1",
+            "a_b/b#1",
+            "a/b#+1",
             "a/b c#1",
         ] {
             assert!(!valid_ref(bad), "{bad}");
@@ -6755,6 +7419,8 @@ mod tests {
             open: true,
             body,
             parent: None,
+            parent_repo: None,
+            repo: "acme/app".into(),
             item: None,
             status: None,
             subs: Vec::new(),
@@ -6786,6 +7452,8 @@ mod tests {
             open: true,
             body: "GET /orders".into(),
             parent: None,
+            parent_repo: None,
+            repo: "acme/app".into(),
             item: None,
             status: None,
             subs: Vec::new(),

@@ -1059,9 +1059,9 @@ examples:
 struct PlanDraftArgs {
     /// What the plan should do, in your words (at most 4000 characters).
     goal: Option<String>,
-    /// The issue of the tracker's repository the plan is for (N of #N).
-    #[arg(long, value_name = "N")]
-    issue: Option<u64>,
+    /// The issue the plan is for (#N in the tracker, or owner/repo#N).
+    #[arg(long, value_name = "ISSUE")]
+    issue: Option<String>,
     /// The provider whose model writes it (default: the first the profile is signed
     /// in to).
     #[arg(long, value_enum)]
@@ -3312,6 +3312,10 @@ fn print_tracker(info: &proofkin::tracker::TrackerInfo, waiting: &[proofkin::tra
 
 /// The run issues left open and what each waits for.
 fn print_waiting(waiting: &[proofkin::tracker::WaitingRun]) {
+    print_waiting_in(waiting, "");
+}
+
+fn print_waiting_in(waiting: &[proofkin::tracker::WaitingRun], repo: &str) {
     if waiting.is_empty() {
         return;
     }
@@ -3319,7 +3323,7 @@ fn print_waiting(waiting: &[proofkin::tracker::WaitingRun]) {
     for run in waiting {
         let closed = run.sub_issues.iter().filter(|s| !s.open).count();
         println!(
-            "  #{} {}: {closed} of {} sub-issues closed",
+            "  {repo}#{} {}: {closed} of {} sub-issues closed",
             run.number,
             run.title,
             run.sub_issues.len()
@@ -3380,6 +3384,14 @@ async fn run_tracker(command: TrackerCommand) -> Result<()> {
                     },
                     profile.name
                 ),
+            }
+            if slot == Slot::Main {
+                for repo in tracker::waiting_other(&profile).await? {
+                    if let Some(err) = repo.error {
+                        eprintln!("reading open runs in {}: {err}", repo.repo);
+                    }
+                    print_waiting_in(&repo.runs.waiting, &repo.repo);
+                }
             }
         }
         TrackerCommand::Items { tracker } => {
@@ -3486,6 +3498,18 @@ async fn run_tracker(command: TrackerCommand) -> Result<()> {
             if let Some(tasks) = &synced.tasks {
                 println!("tasks tracker:");
                 print_synced(tasks);
+            }
+            for repo in synced.other {
+                for number in repo.runs.closed {
+                    println!(
+                        "closed run issue {}#{number}: all its sub-issues are closed",
+                        repo.repo
+                    );
+                }
+                if let Some(err) = repo.error {
+                    eprintln!("checking open runs in {}: {err}", repo.repo);
+                }
+                print_waiting_in(&repo.runs.waiting, &repo.repo);
             }
         }
         TrackerCommand::Unlink { tracker } => {
@@ -3675,6 +3699,14 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 ),
                 None => None,
             };
+            let issue = issue
+                .as_deref()
+                .map(|raw| {
+                    proofkin::plan::NamedIssue::parse(raw).with_context(|| {
+                        format!("{raw:?} isn't an issue: write #N or owner/repo#N")
+                    })
+                })
+                .transpose()?;
             let ask = proofkin::plan_draft::Ask {
                 goal,
                 issue,
@@ -5678,6 +5710,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         }
         // Known for granting folders to peers; they're offered only while serving.
         config.shares = shares.clone();
+        config.repos_path = Some(profile.repos_path());
         if args.serve {
             let data = profile.data_folder();
             std::fs::create_dir_all(&data)
@@ -6076,9 +6109,13 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                         .iter()
                         .map(|s| {
                             format!(
-                                "{} ({}{})",
+                                "{} ({}{}{})",
                                 s.name,
                                 s.access,
+                                s.repo
+                                    .as_ref()
+                                    .map(|repo| format!(", {repo}"))
+                                    .unwrap_or_default(),
                                 if s.mcp.is_empty() {
                                     String::new()
                                 } else {
@@ -6151,14 +6188,28 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 agent.settle_peers().await;
                 let parsed = text.and_then(|text| {
                     let plan = Plan::parse(&text)?;
-                    let problems = proofkin::plan::preflight(
+                    proofkin::tracker::check_plan(&profile, &plan)?;
+                    let peers = agent.peers();
+                    let mut problems = proofkin::plan::preflight(
                         &plan,
-                        &agent.peers(),
+                        &peers,
                         &squads_now,
                         &kb,
                         &skills,
                         &recipients,
                     );
+                    let track_plan = plan.tracking_repo().is_some()
+                        || plan.steps.iter().any(|step| {
+                            step.issue.as_ref().and_then(|issue| issue.repo()).is_some()
+                        });
+                    if track_plan {
+                        problems.extend(proofkin::tracker::work_repo_warning(
+                            &profile,
+                            &plan,
+                            &peers,
+                            &squads_now,
+                        ));
+                    }
                     for p in &problems {
                         println!(
                             "  {} {}{}",
@@ -6175,31 +6226,65 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     }
                     let ready = plan.prepare(&kb, &skills)?;
                     let work = proofkin::plan::work_context(&profile, &plan)?;
-                    Ok((text, plan, ready, work))
+                    Ok((text, plan, ready, work, track_plan))
                 });
                 match parsed {
                     Err(e) => eprintln!("{e:#}"),
-                    Ok((text, plan, ready, work)) => {
+                    Ok((text, plan, ready, work, track_plan)) => {
                         let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
                         let agent = agent.clone();
                         let runs_dir = profile.runs_dir();
                         // Known from the start: each step's peer, and a sign-off's notice,
                         // are told it.
                         let run_id = proofkin::runs::new_run_id();
-                        let ctx = proofkin::plan::RunContext {
-                            run_id: Some(run_id.clone()),
-                            recipients,
-                            work_context: work,
-                            notices: proofkin::plan::notices(&profile, &plan),
-                            retro: proofkin::retro::Trace::new(&plan),
-                            ..Default::default()
-                        };
                         let n = tasks.spawn(
                             format!("plan {file} ({} steps)", plan.steps.len()),
                             async move {
                                 let started = proofkin::runs::unix_now();
+                                // Terminal plans that don't use repository addressing keep
+                                // running untracked, as before.
+                                let tracking = if track_plan {
+                                    match proofkin::tracker::start(
+                                        &profile,
+                                        &plan,
+                                        &run_id,
+                                        agent.name(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(tracking) => tracking,
+                                        Err(err) => {
+                                            eprintln!("The run isn't tracked on GitHub: {err:#}");
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let ctx = proofkin::plan::RunContext {
+                                    run_id: Some(run_id.clone()),
+                                    issues: tracking
+                                        .as_ref()
+                                        .map(|t| t.refs.clone())
+                                        .unwrap_or_default(),
+                                    issue_texts: tracking
+                                        .as_ref()
+                                        .map(|t| t.texts.clone())
+                                        .unwrap_or_default(),
+                                    recipients,
+                                    work_context: work,
+                                    notices: proofkin::plan::notices(&profile, &plan),
+                                    retro: proofkin::retro::Trace::new(&plan),
+                                    ..Default::default()
+                                };
                                 let states =
-                                    run_plan_with(&agent, &squads, &ready, &ctx, print_step).await;
+                                    run_plan_with(&agent, &squads, &ready, &ctx, |step, state| {
+                                        print_step(step, state);
+                                        if let Some(tracking) = &tracking {
+                                            tracking.update(step, state);
+                                        }
+                                    })
+                                    .await;
                                 let mut run = proofkin::runs::RunRecord::new(
                                     agent.name(),
                                     &agent.id().to_string(),
@@ -6211,6 +6296,13 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                 run.id = run_id;
                                 run.peer_ids = proofkin::runs::peer_ids(&agent);
                                 run.workiq = ctx.work_log.records();
+                                if let Some(tracking) = tracking {
+                                    let tracked = tracking.finish(&run).await;
+                                    for line in tracked.describe() {
+                                        println!("  {line}");
+                                    }
+                                    run.tracked = Some(tracked);
+                                }
                                 println!("=== plan finished: {} ===", run.verdict_line());
                                 for claim in run.claim_results() {
                                     println!(

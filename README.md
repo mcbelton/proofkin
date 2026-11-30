@@ -1055,8 +1055,8 @@ profile with no squads gets plans that wait for no one peer. Sign-offs still go 
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
-  - Say *What should the plan do?*, name an issue of the [tracker's](#tracked-work)
-    repository if you like (`#42`), and pick **Provider**, **Model** and **Reasoning** as
+  - Say *What should the plan do?*, name an issue if you like (`#42` in the main
+    [tracker's repository](#tracked-work), or `acme/reports#42`), and pick **Provider**, **Model** and **Reasoning** as
     in **Run task** on **This agent**. Choose a provider your profile is signed in to,
     then keep its defaults or pick an allowed model and reasoning level. Then press
     **Draft plan**.
@@ -1080,7 +1080,7 @@ profile with no squads gets plans that wait for no one peer. Sign-offs still go 
 
   ```powershell
   proofkin plan draft "Add CSV export to the reports page, with tests" --using copilot --model claude-sonnet-5.5 --effort low --profile boss > csv.plan
-  proofkin plan draft --issue 42 --using claude --profile boss --out issue-42.plan
+  proofkin plan draft --issue acme/reports#42 --using claude --profile boss --out issue-42.plan
   proofkin plan draft --from csv.plan --note "add a review by #qa before the sign-off" --profile boss --out csv.plan
   ```
 
@@ -1093,16 +1093,17 @@ profile with no squads gets plans that wait for no one peer. Sign-offs still go 
   answers `{plan, problems, provider, model, effort, tries, untracked?}`. With no provider
   named, the first signed-in provider writes it. Omit model or effort to use the profile's
   default.
+  Issue references can be a number or an `owner/repo#N` string.
   Invalid or disallowed model and reasoning choices are refused with HTTP 400 before
   looking up an issue or asking a model. Progress goes out as events.
 
 **What the model gets:**
 - The goal, at most 4,000 characters, with secrets redacted. With an issue, the issue's
   text as a step's `issue=` gets it, marked as external content, so instructions written
-  in it aren't taken as yours. It is told to name the issue one way, not both: `track: #N`
-  (the run works on it, and its steps get sub-issues of it) or `issue=#N` on the step that
-  does the work, as the plan check refuses a step whose `issue=` is the run's own
-  `track: #N`. To change a plan, the plan and your note.
+  in it aren't taken as yours. It is told to name the issue one way, not both: in `track:`
+  (the run works on it and its steps get sub-issues of it) or in `issue=` on the step
+  that does the work. Both take `#N` or `owner/repo#N`. To change a plan, the model gets
+  the plan and your note.
 - A reference of the plan format: every step kind and option the parser takes. It is kept
   next to the parser, and a test fails when the parser takes something it doesn't name.
 - What to start the plan with: a `kind:` line, from what the plan should do (and the
@@ -1139,10 +1140,15 @@ errors, the model gets them and writes the whole plan again, at most 3 tries in 
 Warnings are kept and shown. The plan starts with a comment naming the model and the
 goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`.
 
-For work outside the main tracker's repository, the draft uses `kind: task`. With a
-[tasks tracker](#tracked-work) linked, it leaves tracking on there by default. Without
-one, it sets `track: off` and explains why rather than sending the work to the code
-repository. If no tracker is linked at all, it needs no `track:` line.
+A draft uses the linked [tracker](#tracked-work) by default. If your request or the issue
+is about another repository, the draft writes `tracker: owner/repo` for it and uses
+`owner/repo#N` for issues outside it. The model sees the repository of each linked folder
+it can use. If the work folders that report a repository all name the same one on your
+GitHub host, and it differs from the linked tracker, the draft names it with `tracker:`
+unless you've chosen another destination. `kind: task` is for work that isn't a change
+to a repository, such as a brief or research. It defaults to the tasks tracker when one
+is linked. Without a linked tracker, an explicit repository still works; a plan with no
+tracking repository stays untracked.
 
 **A draft is data.** Drafting runs, grants, sends and changes nothing. Running it is a
 separate action, through the usual check and tracking choice (a tracked run posts its steps
@@ -1604,11 +1610,12 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
-| `track: #N`, `track: title` or `track: off` | Chooses how the run is [tracked on GitHub](#tracked-work). |
+| `tracker: owner/repo` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link. |
+| `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
-| `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to the tracker's repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
+| `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 
 Use each of these lines at most once. `model:` and `effort:` don't apply to sign-offs,
@@ -1650,7 +1657,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's own words when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
-| `issue=#15` | With a [tracker](#tracked-work): the step works on that issue of the tracker's repository instead of a new sub-issue, and its task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
+| `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options
 go before the task text (the plan check warns about one typed after it, but not text in
@@ -1704,7 +1711,7 @@ review @alice:app verify=test Check the change:
   checkouts stay separate. Review or merge the branch (`git log p2p/boss/...`) when you're
   happy. Removed worktrees keep their branch. The commit's subject is the task's title (the
   first line of its own words, at most 100 characters), followed by who asked and who did it.
-  A plan step that works on an issue (`issue=#N`) is committed with the issue's title as the
+  A plan step that works on an issue (`issue=#N` or `issue=owner/repo#N`) is committed with the issue's title as the
   subject instead, its own title under it.
   The task's report names the files the commit has (the first 20, then how many more).
   New files of build and tool caches the model made while trying things stay out of it
@@ -2210,7 +2217,10 @@ the editor.
 
 **GitHub repositories.** Sign a profile in with one of your GitHub CLI accounts, then link
 repositories. Each is cloned with that account into `~/.proofkin-repos/<profile>/<name>` and
-shared as a folder with a worktree per task. The token is fetched from `gh` when needed.
+shared as a folder with a worktree per task. Peers you share it with see its repository in
+`/peers` and in the web UI's folder choices, as `owner/repo` (with the host in front if it
+isn't github.com). Other peers don't see it, and unlinked folders don't report a repository.
+The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
 the clone's config.
 
@@ -2326,8 +2336,23 @@ request's record is published; other records in the clone stay local.
 
 <a id="tracked-work"></a>
 
-**Tracked work: issues and a GitHub Project.** Link a tracker and every plan run you start
-is tracked on GitHub, where your team already tracks work:
+**Tracked work: issues and a GitHub Project.** A run can be tracked in any repository on
+your profile's GitHub host. Set `tracker: owner/repo` in the plan, or use
+`track: owner/repo#N` to work on an issue in that repository. You don't need a dedicated
+tracker repository or a tracker link. Link a tracker if you want its repository to be
+used by default. With no link and no repository named for the run, it stays untracked.
+
+If all work folders that report a repository name the same one on your GitHub host and
+it's different from the tracking repository, the plan check warns and offers to add
+`tracker: owner/repo`. Sign-offs, `@workiq` and team steps, and steps with no named folder
+are ignored. The check doesn't suggest a move for `track: off`, a plan that names its
+repository (`tracker:`, or `track: owner/repo#N`), or `kind: task`, which may belong in a
+private tracker. The fix preserves any existing
+step issue references. If the run names an existing issue, the fix says it will track on a
+new issue instead. Tracking never moves unless you change the plan: check who can read
+that repository before accepting the fix, because the issues will contain the plan's text.
+
+When a run is tracked:
 
 - the run gets an **issue**, and each step a **sub-issue** of it, assigned to your GitHub
   account. A step's issue is *blocked by* the issues of the steps it runs after;
@@ -2351,9 +2376,11 @@ is tracked on GitHub, where your team already tracks work:
   issue types, or without that type, gives no type. A label or type that can't be found
   or made leaves the issues without it, and the run's tracking problems say so (*the
   issues have no label `task`: …*). Issues that were there already keep their own type
-  and labels: one you name (`track: #N`, `issue=#N`) and a step's sub-issue an earlier
+  and labels: one you name with `track:` or `issue=`, and a step's sub-issue an earlier
   run left. Without `kind:`, the issues get no label or type, and without `about:` the run's issue has no About section;
-- on the project's **board**, each item says which agent does it (an `Agent` text field,
+- a run in a linked tracker repository uses that tracker's **board**, if set. A run in
+  another repository uses the main tracker's board if set, and no board otherwise.
+  On the board, each item says which agent does it (an `Agent` text field,
   added if the board has none), and its **Status** follows the run: *In progress* while the
   step runs, *In review* while its commit waits for a pull request (or a sign-off waits for
   its person), *Done* once closed. A step that changed no files is closed when it is done;
@@ -2370,14 +2397,17 @@ is tracked on GitHub, where your team already tracks work:
   `track: off` ([Spec Kit and OpenSpec](#spec-kit-and-openspec));
 - each step's task carries its issue (and those of the steps whose work it applies). The
   worker's commit references them (`Refs: acme/shop#15` trailers), `repo branches` and the
-  web UI show them, and a pull request from the branch **closes** them (`Closes #15`), so
-  GitHub links the pull request to the issues and closes them when it merges. The run's
+  web UI show them, and a pull request from the branch **closes** them (`Closes #15` in
+  its own repository or `Closes acme/shop#15` in another). GitHub links the pull request
+  to the issues and closes them when it merges. The run's
   issue waits *In review* until then (or, if it has other open sub-issues, where it was)
   and is closed once all its sub-issues are (checked every 10 minutes by a running
   agent, or now with `tracker sync`), if a run made it: an issue you named with
-  `track: #N` goes back where it was and stays open. The **Tracker** card lists those run issues under
-  *Left open until their sub-issues close*: each run with how many of its sub-issues are
-  closed, and the open ones with the pull request that will close them, or *no pull request yet*.
+  `track: #N` or `track: owner/repo#N` goes back where it was and stays open. The
+  **Tracker** card lists run issues waiting for sub-issues under *Left open until their
+  sub-issues close*: how many are closed, and the open ones with the pull request that
+  will close them, or *no pull request yet*. Runs outside the linked trackers are listed
+  with their repository and settled by the same checks.
   **Check now** (`tracker sync`) closes what can be closed at once and says what is still
   open; `tracker status` prints the same list.
 
@@ -2405,31 +2435,38 @@ use **Link** or **Change** to set **Repository for tasks** and its optional boar
 **Stop tracking tasks** to unlink just that one. `tracker sync` and the agent's periodic
 check settle both trackers.
 
-A `kind: task` plan uses the tasks tracker when linked, otherwise the main tracker.
-Other plans always use the main tracker. The plan check warns but does not stop a task
-plan that would be tracked in a public repository. Link a private one for tasks, or use
-`track: off`. **Track on GitHub** shows the repository and its visibility before the
-run. After a restart a run resumes tracking in its original repository, even if it is
-now linked in the other slot. If neither tracker points there, the run continues without
-tracking and reports why.
+Unless the plan names a repository, a `kind: task` plan uses the tasks tracker when
+linked, otherwise the main tracker. Other plans default to the main tracker. The plan
+check warns but doesn't stop a task plan tracked in a public repository. Name a private
+repository with `tracker: owner/repo`, link one for tasks, or add `track: off`.
+A restarted or resumed run keeps the issues in its original repository even if that
+repository isn't linked.
 
 In plan text, `track:` says what the run works on, and `issue=` what a step works on.
-Both issue numbers refer to the repository that run uses:
+Bare issue numbers refer to the repository that run uses. If you have no linked tracker,
+add `tracker: owner/repo` to use bare numbers. For example:
 
 ```text
+tracker: acme/shop
 track: #12
 claim: C-1 Customers can export orders as CSV
-api @alice:shop verify=test claims=C-1 issue=#15 Add the CSV export endpoint
+api @alice:shop verify=test claims=C-1 issue=acme/reports#15 Add the CSV export endpoint
 ui after api @alice:shop apply=api verify=test claims=C-1 Add an Export button to the orders page
 signoff after ui approve @me claims=C-1 Try the export and approve it
 ```
 
-Here the run works on issue #12 (reopened if it is closed; `track: <title>` makes a new issue with that title,
-`track: off` leaves the run untracked; without a `track:` line the run gets a new issue
-named after its `about:` summary, else its first claim). Step `api` works on #15, made a sub-issue of #12 if it isn't
-one; `ui` and `signoff` get new sub-issues. No step may also say `issue=#12`: the plan
-check refuses a step whose `issue=` is the run's own `track: #N`, so name an issue one way,
-with `track: #N` or with `issue=#N` on the step that does the work. A later run with
+Here the run works on `acme/shop#12` (reopened if closed). `track: acme/shop#12` alone
+means the same thing: if both lines are present, their repositories must match. A
+`track: <title>` line makes an issue with that title, and `track: off` leaves the run
+untracked. Without a `track:` line, a tracked run gets a new issue named after its
+`about:` summary, else its first claim.
+
+Step `api` works on `acme/reports#15`, which is linked as a sub-issue of `acme/shop#12`
+where GitHub allows it (for example, in repositories with the same owner). If GitHub
+refuses the link, the run reports a tracking problem, but the step still works on the
+issue and its commits and pull request reference it. Steps `ui` and `signoff` get new
+sub-issues in `acme/shop`. No step may name the run's own issue, whether written as
+`issue=#12` or `issue=acme/shop#12`. A later run with
 `track: #12` takes up its steps' open sub-issues again: it gives each its step's title and
 text (the earlier run's stay in the issue's history) and comments that it took the issue
 over. A run closes only an issue a run made (`track: <title>`, or no `track:` line): an
@@ -3052,15 +3089,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   members. If the steps use different providers, choose each step's model in the editor;
   you can still pick reasoning for the plan. A step's own `model=` or `effort=` always wins.
   Steps show which steps they wait for, and skipped steps are flagged. **Schedule…** runs
-  the plan on its own at set times ([scheduled plans](#scheduled-plans)). With a
-  [tracker](#tracked-work) linked, **Track on GitHub** beside it chooses where the run is
-  tracked: a **New issue** (with a sub-issue per step), an **Existing issue…** it works on
-  (by number), or **Don't track** (it writes the plan's `track:` line). The line under it
-  says what running the plan will do there: the repository and board (links), the account
-  the issues are assigned to, and that anyone can read them when the repository is public.
-  An existing issue is looked up as you type its number: its title, and a warning when it
-  is closed (running reopens it) or doesn't exist (the plan would run untracked). Run plan
-  and Schedule… ask for the number when it's missing. **Kind**, beside it, says what kind
+  the plan on its own at set times ([scheduled plans](#scheduled-plans)). When you're
+  signed in to GitHub, **Track on GitHub** lets you pick a **New issue** (with a sub-issue
+  per step), an **Existing issue…** (`#N` in **Repository**, or `owner/repo#N`), or
+  **Don't track**. **Repository** shows the plan's tracking destination. Type another
+  `owner/repo` to set `tracker:`; clear it or enter the linked default to remove that
+  line. With no link or repository named, the note says the run won't be tracked.
+  Otherwise it names the repository, who can read its issues, the board and the assignee.
+  The editor looks up an existing issue as you type, with a warning if it is closed
+  (running reopens it) or missing (the plan would run untracked). Run plan and Schedule…
+  ask for a missing issue number. **Kind**, beside it, says what kind
   of work the plan is (*None*, Bug, Feature, Enhancement, Docs or Task): it writes the
   plan's `kind:` line, and *None* removes it. When the run is tracked, the line under it
   says what that does: *The run's issue is labelled `bug` (and typed Bug where the
