@@ -7899,9 +7899,10 @@ async fn failed_chat_questions_audit_a_fixed_reason_instead_of_provider_text() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].outcome, Outcome::Failed);
     assert_eq!(entries[0].error.as_deref(), Some("the provider failed"));
+    // An ordinary task's audit says its model's run stopped, with the provider's words.
     assert_eq!(
         entries[1].error.as_deref(),
-        Some("provider error for: ordinary task")
+        Some("the model's run stopped: provider error for: ordinary task")
     );
     assert!(
         !std::fs::read_to_string(&audit)
