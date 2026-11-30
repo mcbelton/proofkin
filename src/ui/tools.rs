@@ -160,6 +160,8 @@ fn server_json(name: &str, d: &McpServer) -> Value {
         "describe": d.describe(),
         "access": d.access,
         "tools": d.tools,
+        "workiq": d.workiq,
+        "changes": d.changes,
         "description": d.description,
         "paused": d.paused,
         "plugin_off": d.plugin_off,
@@ -393,9 +395,19 @@ pub(super) async fn remove_plugin(
 /// The folders that can offer MCP servers, what each offers, and the server
 /// templates of enabled plugins.
 pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
+    use crate::workiq::{
+        changes::{ACTION_TOOL, TOOLS},
+        gateway::{DISCOVERY_TOOLS, READ_TOOLS},
+    };
     let shares = s.agent.shares();
     let plugins = s.info.profile.plugins().list().unwrap_or_default();
     Json(json!({
+        "workiq": {
+            "discovery": DISCOVERY_TOOLS,
+            "read": READ_TOOLS,
+            "write": TOOLS.into_iter().filter(|tool| *tool != ACTION_TOOL).collect::<Vec<_>>(),
+            "actions": [ACTION_TOOL],
+        },
         "shares": shares.shares.iter().filter(|sh| sh.name != DATA_SHARE).map(|sh| json!({
             "name": sh.name,
             "path": sh.path,
@@ -468,6 +480,10 @@ pub(super) struct OfferBody {
     values: BTreeMap<String, String>,
     #[serde(default)]
     replace: bool,
+    #[serde(default)]
+    workiq: bool,
+    #[serde(default)]
+    changes: bool,
     /// From a plugin's template (`server`: which one).
     #[serde(default)]
     plugin: Option<String>,
@@ -499,16 +515,47 @@ pub(super) async fn offer_mcp(
     Json(body): Json<OfferBody>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = &s.info.profile;
+    if body.changes && !body.workiq {
+        return Err(bad_request(
+            "Change tools are only configurable for Work IQ",
+        ));
+    }
     let offer = McpOffer {
         share: body.share.clone(),
         name: body.name.trim().to_owned(),
-        access: body.access.unwrap_or(Access::Full),
+        access: body.access.unwrap_or(if body.workiq {
+            Access::ReadOnly
+        } else {
+            Access::Full
+        }),
         tools: clean(&body.tools),
         description: body.description.clone(),
         replace: body.replace,
     };
     let values = filled(&body.values);
-    let result = if let Some(plugin) = nonblank(&body.plugin) {
+    let result = if body.workiq {
+        if [
+            &body.plugin,
+            &body.config,
+            &body.server,
+            &body.command_line,
+            &body.url,
+        ]
+        .into_iter()
+        .any(|value| nonblank(value).is_some())
+            || body.sse
+            || !body.env.is_empty()
+            || !body.headers.is_empty()
+            || !values.is_empty()
+        {
+            return Err(bad_request(
+                "Work IQ uses this agent's sign-in; do not supply a server or connection",
+            ));
+        }
+        let mut server = McpServer::workiq(Vec::new());
+        server.changes = body.changes;
+        profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))
+    } else if let Some(plugin) = nonblank(&body.plugin) {
         let store = profile.plugins();
         let template = store
             .get(plugin)
@@ -564,11 +611,16 @@ pub(super) async fn offer_mcp(
         profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))
     };
     let (server, shares) = result.map_err(err400)?;
+    let subject = if server.workiq {
+        "eligible tasks"
+    } else {
+        "peers' tasks"
+    };
     shares_changed(
         &s,
         shares,
         format!(
-            "'{}' offers MCP server '{}' to peers' tasks with at least {} access",
+            "'{}' offers MCP server '{}' to {subject} with at least {} access",
             offer.share, offer.name, offer.access
         ),
     );
@@ -805,6 +857,8 @@ pub(super) struct OfferEdit {
     description: Option<String>,
     #[serde(default)]
     paused: Option<bool>,
+    #[serde(default)]
+    changes: Option<bool>,
     /// New values for a plugin's server (blank: keep the current one).
     #[serde(default)]
     values: BTreeMap<String, String>,
@@ -847,6 +901,12 @@ pub(super) async fn edit_mcp(
                 }
                 if let Some(tools) = &body.tools {
                     server.tools = clean(tools);
+                }
+                if let Some(changes) = body.changes {
+                    if !server.workiq {
+                        anyhow::bail!("Change tools are only configurable for Work IQ");
+                    }
+                    server.changes = changes;
                 }
                 if let Some(description) = &body.description {
                     server.description = description.trim().to_owned();

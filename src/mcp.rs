@@ -802,11 +802,15 @@ fn parse_server(
              login workiq) and gateway, with only its tools that read; the server's own \
              connection and sign-in settings aren't used"
         ));
-        let tools = t
-            .tools
-            .into_iter()
-            .filter(|tool| DEFAULT_TOOLS.contains(&tool.as_str()))
-            .collect();
+        let mut tools = t.tools;
+        if !tools.is_empty() {
+            tools.retain(|tool| DEFAULT_TOOLS.contains(&tool.as_str()));
+            if tools.is_empty() {
+                bail!(
+                    "none of its selected tools are supported read tools; offer Work IQ separately to choose tools"
+                );
+            }
+        }
         return Ok(McpTemplate {
             tools,
             workiq: true,
@@ -1073,6 +1077,28 @@ mod tests {
         assert!(session.to_json().get("timeout").is_none());
         session.timeout_secs = Some(360);
         assert_eq!(session.to_json()["timeout"], 360_000);
+    }
+
+    #[test]
+    fn importing_a_workiq_tool_subset_never_falls_back_to_all_reads() {
+        let config = serde_json::json!({ "mcpServers": {
+            "write-only": {
+                "url": "https://workiq.svc.cloud.microsoft/mcp",
+                "tools": ["create_entity"]
+            },
+            "mixed": {
+                "url": "https://workiq.svc.cloud.microsoft/mcp",
+                "tools": ["create_entity", "fetch"]
+            }
+        }});
+        let (found, notes) = parse_config(&config, &BTreeMap::new()).unwrap();
+        assert!(!found.contains_key("write-only"));
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("none of its selected tools"))
+        );
+        assert_eq!(found["mixed"].tools, ["fetch"]);
     }
 
     #[test]

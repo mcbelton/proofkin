@@ -309,6 +309,17 @@ token:
 
 - A folder offers it like its other MCP servers (`proofkin mcp add <folder> workiq
   --workiq`), and a step asks for it (`mcp=workiq`).
+- In **Plugins & tools > MCP servers**, choose **Work IQ** when offering a server, or
+  **Edit** an existing Work IQ server. Select individual **Discovery**, **Read**,
+  **Write**, and **Actions** tools for that folder. New offers start with discovery
+  and read selected, and writes and actions off. To offer no tools, pause the server.
+  In the CLI, repeat `--tool` for
+  the subset you want, for example `--workiq --tool fetch --tool search_paths`, or
+  `--workiq --changes --tool fetch --tool do_action`. These settings apply to
+  task MCP sessions, not direct Work IQ chat or `@workiq` steps. A selected tool
+  is available only if Work IQ offers it for the connection and the task's policy
+  permits it. Binary `fetch_blob` remains on Proofkin's document-import path, not
+  the task gateway.
 - For each task the agent opens `http://127.0.0.1:<port>/mcp/workiq/<task>` with a random
   per-task bearer, closed when the task ends. The model's MCP config points there and the
   gateway adds the owner's fresh token, so long tasks keep working and the model never sees
@@ -354,7 +365,8 @@ send after ok @workiq apply=draft
   fenced `m365-changes` block in its result, one JSON object a line, `{"tool", "path",
   "body", "ifMatch"}`. `tool` is `create_entity`, `update_entity`, `delete_entity` or
   `do_action`; `path` is a Microsoft Graph path (it starts with `/`, with no host, no `..` and
-  no control characters, at most 2 KB); `body` is a JSON object (none for a delete);
+  no control characters, at most 2 KB); `body` is a JSON object (optional for `do_action`
+  when the specific action allows it, none for a delete);
   `ifMatch` is the ETag, for an update or a delete. At most 20 changes and 256 KB. A block
   that breaks a rule fails the step, naming the line and the rule; a result without a block
   proposes nothing, and the sign-off says so.
