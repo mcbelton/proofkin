@@ -479,8 +479,7 @@ impl Worktree {
         }
     }
 
-    /// Starts from the verified PR head, even if the local branch hasn't caught up.
-    /// The local branch is only fast-forwarded after a successful push.
+    /// Starts from the PR's known head without advancing its branch until a push succeeds.
     pub(crate) async fn for_pull_request(
         repo: &Path,
         root: &Path,
@@ -493,7 +492,10 @@ impl Worktree {
         let git_lock = lock_of(repo, common.trim())?;
         let guard = git_lock.lock().await;
         let branch_ref = format!("refs/heads/{branch}");
-        git(repo, &hooks, &["rev-parse", "--verify", &branch_ref]).await?;
+        let local = git(repo, &hooks, &["rev-parse", "--verify", &branch_ref]).await?;
+        if local.trim() != head {
+            bail!("the local branch {branch} moved on from the pull request's head");
+        }
         let (path, slot) = Slot::take(repo, root, &hooks, branch).await?;
         let path_arg = path.to_string_lossy();
         git(

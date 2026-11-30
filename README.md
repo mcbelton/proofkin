@@ -1572,17 +1572,11 @@ ship after ok pr @alice:shop
   waits, and on a tracked run its issue is **In review**. Branch protection still
   decides what merging needs, whether a person merges or the boss does. A
   `timeout=` on the step stops the wait; the pull request stays open.
-- If someone pushes to the pull request branch (including GitHub's **Update branch**),
-  the step fetches it and checks that it still contains the signed commit. If it does,
-  progress names the adopted commit and its author, and the step continues handling
-  conflicts, failing checks and review comments from there. Maintenance comments name
-  the commit they build on and say that later commits aren't covered by the sign-offs.
-  If the branch no longer contains the signed work, the step says so and waits for a person.
 - Bringing the task's work up to date before checks doesn't cover commits that land
   during checks or sign-off. If GitHub says the open pull request has conflicts,
   the folder's agent fetches its base branch and tries to merge the fetched tip into
-  the pull request's branch. A completed round isn't repeated automatically while
-  both the head and the fetched base commit stay the same.
+  the pull request's branch. A completed round isn't repeated automatically for the
+  same fetched base commit, even if GitHub keeps reporting the conflict.
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
@@ -1592,8 +1586,8 @@ ship after ok pr @alice:shop
   what happened. For a model resolution, the comment names the files, the model and
   the checks that passed. If the resolution fails or the agent serves no model provider,
   they say which conflicts need resolving by hand, and the comment lists what failed
-  in each attempt, including the failing tests named in the check output. The step waits
-  for the head or base to change, or for a person to resolve the conflicts. To ask for
+  in each attempt, including the failing tests named in the check output. The step keeps
+  waiting until the base branch moves or a person resolves the conflicts. To ask for
   another update on the same base, use **Try again** on the step's card or run
   `proofkin pr retry <PR> --profile <boss>`. Give the pull request's URL if its number
   matches more than one repository. If the step stopped, this resumes its saved run,

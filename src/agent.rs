@@ -84,24 +84,7 @@ fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
     )
 }
 
-fn pull_work_basis(original: &str, head: &str, pushed: Option<&str>) -> String {
-    let mut basis = format!("Based on commit `{head}`.");
-    if let Some(commit) = pushed {
-        basis += &format!(" Pushed commit `{commit}`.");
-    }
-    if head != original || pushed.is_some() {
-        basis += &format!(
-            concat!(
-                " The signed work is the earlier commit `{}`. Later commits came after the ",
-                "sign-offs and are not covered by them. A person still merges the pull request."
-            ),
-            original
-        );
-    }
-    basis
-}
-
-struct FetchedPullBranch {
+struct FetchedPullBase {
     repo: Repo,
     creds: GithubCredentials,
     commit: String,
@@ -4355,7 +4338,7 @@ impl Inner {
         let mut copilot_head = head.clone();
         let mut copilot_done = None;
         let mut unasked_push = false;
-        let mut tried: HashMap<(String, String), RetryRound> = HashMap::new();
+        let mut tried: HashMap<String, RetryRound> = HashMap::new();
         let mut round_watch = None;
         let mut review_note = String::new();
         let mut ci_note = String::new();
@@ -4406,39 +4389,6 @@ impl Inner {
             let Ok(mut rounds) = watch.try_lock() else {
                 continue;
             };
-
-            // Only maintain the signed work or a verified descendant. GitHub and
-            // origin can disagree briefly while a push is being reported.
-            if tip.commit != head {
-                match self
-                    .inspect_pull_head(pulls, id, share, tip, &ask.commit)
-                    .await
-                {
-                    Ok(Some(author)) => {
-                        head.clone_from(&tip.commit);
-                        unasked_push = false;
-                        let short: String = head.chars().take(7).collect();
-                        let note = format!("adopted head {short} pushed by {author}");
-                        progress(&crate::redact::redact(&note).0);
-                        last_wait.clear();
-                    }
-                    Ok(None) => {
-                        report(
-                            &mut last_wait,
-                            "the branch no longer contains the signed work; waiting for a person",
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        let note = crate::redact::redact(&format!(
-                            "waiting to verify the pull request's head: {error:#}"
-                        ))
-                        .0;
-                        report(&mut last_wait, &note);
-                        continue;
-                    }
-                }
-            }
 
             // Read the submitted review first, then its threads. A review without any
             // comments also counts as finished; a review of the old head doesn't.
@@ -4498,7 +4448,7 @@ impl Inner {
             }
             if unasked_push && rounds.loaded {
                 unasked_push = false;
-                if !rounds.exhausted() {
+                if head == tip.commit && !rounds.exhausted() {
                     copilot = self
                         .pull_copilot(pulls, id, task_id, share, opened, Some(&head))
                         .await;
@@ -4514,14 +4464,9 @@ impl Inner {
                 && conflict.head_commit == head
             {
                 // GitHub's baseRefOid need not follow the base branch's head.
-                match self
-                    .fetch_pull_branch(pulls, id, share, &conflict.base)
-                    .await
-                {
+                match self.fetch_pull_base(pulls, id, share, &conflict.base).await {
                     Ok(base) => {
-                        let retry = tried
-                            .entry((head.clone(), base.commit.clone()))
-                            .or_default();
+                        let retry = tried.entry(base.commit.clone()).or_default();
                         if std::mem::take(&mut retry_requested) && retry.already_tried() {
                             *retry = RetryRound::default();
                         }
@@ -4540,7 +4485,6 @@ impl Inner {
                                     opened,
                                     conflict,
                                     base,
-                                    &ask.commit,
                                     signed,
                                     retry,
                                     boss,
@@ -4577,7 +4521,7 @@ impl Inner {
                         share,
                         opened,
                         tip,
-                        &ask.commit,
+                        tip.commit == head,
                         signed,
                         &mut rounds,
                         &mut review_note,
@@ -4600,6 +4544,7 @@ impl Inner {
             if pushed.is_none()
                 && !ask.ci_off
                 && now.checks_pending_or_failed
+                && tip.commit == head
                 && rounds.can_fix_ci(&head)
             {
                 match pulls.failed_check(&share.name, opened.number, &head).await {
@@ -4617,7 +4562,6 @@ impl Inner {
                                 share,
                                 opened,
                                 tip,
-                                &ask.commit,
                                 signed,
                                 &check,
                                 retry,
@@ -4791,7 +4735,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
-        original: &str,
+        owns_head: bool,
         signed: &Evidence,
         rounds: &mut MaintenanceRounds,
         last_note: &mut String,
@@ -4830,6 +4774,11 @@ impl Inner {
         }
         let blocked = if rounds.exhausted() {
             Some("the pull request's maintenance rounds are used up")
+        } else if !owns_head {
+            report(&format!(
+                "{manual}: the pull request's head isn't the step's work"
+            ));
+            return Ok(None);
         } else if self
             .executor
             .as_deref()
@@ -4859,7 +4808,7 @@ impl Inner {
         report(&format!("addressing {} review comments", pending.len()));
         let (head, summary, count) = match self
             .address_pull_reviews(
-                pulls, id, task_id, share, opened, tip, original, signed, &pending, retry, statuses,
+                pulls, id, task_id, share, opened, tip, signed, &pending, retry, statuses,
             )
             .await
         {
@@ -4875,8 +4824,6 @@ impl Inner {
                 (None, summary, !error.is::<MachineStop>())
             }
         };
-        let basis = pull_work_basis(original, &tip.commit, head.as_deref());
-        let summary = format!("{summary}\n\n{basis}");
         let summary = crate::redact::redact(&summary).0;
         let body = if count {
             format!("{summary}\n\n{}", rounds.start(&pending).marker())
@@ -4899,7 +4846,6 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
-        original: &str,
         signed: &Evidence,
         threads: &[&ReviewThread],
         retry: &mut RetryRound,
@@ -4913,6 +4859,11 @@ impl Inner {
                 &format!("Addressing {} review comment{plural}", threads.len()),
             )
             .await;
+        let original = signed
+            .git
+            .as_ref()
+            .and_then(|git| git.commit.as_deref())
+            .context("the work doesn't have a signed commit")?;
         let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
         let (access, active) = self.pull_update_access(id, share)?;
         let (repo, creds) = pulls.merge_repository(&share.name).await?;
@@ -5032,6 +4983,11 @@ impl Inner {
         if !declined.is_empty() {
             summary += &format!("\n\nDeclined: {}.", conflicts_named(&declined));
         }
+        if let Some(commit) = &commit {
+            summary += &format!(
+                "\n\nThe signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request."
+            );
+        }
         if commit.is_none() && declined_human {
             problems.push("declined review threads from people are still open".to_owned());
         }
@@ -5063,7 +5019,6 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
-        original: &str,
         signed: &Evidence,
         check: &FailedCheck,
         retry: &mut RetryRound,
@@ -5081,6 +5036,11 @@ impl Inner {
             )
             .await;
         let result = async {
+            let original = signed
+                .git
+                .as_ref()
+                .and_then(|git| git.commit.as_deref())
+                .context("the work doesn't have a signed commit")?;
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
             let (access, active) = self.pull_update_access(id, share)?;
             let (repo, creds) = pulls.merge_repository(&share.name).await?;
@@ -5128,17 +5088,18 @@ impl Inner {
             if paths.len() > listed {
                 files += &format!(", and {} more", paths.len() - listed);
             }
-            creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
-                .await?;
+            creds.push_pr_commit(&repo, &tip.branch, &tip.commit, &commit).await?;
             let reason = fixed.ci_reason.map_or_else(
                 || "The model gave no reason.".to_owned(),
                 |reason| format!("Reason: {reason}"),
             );
-            let mut details = fixed.details;
-            if let Err(error) =
-                Self::record_pull_update(&wt, opened.number, original, &commit).await
-            {
+            let mut details = format!(
+                "{}
+
+The signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request.",
+                fixed.details,
+            );
+            if let Err(error) = Self::record_pull_update(&wt, opened.number, original, &commit).await {
                 details += &format!(" Couldn't advance the local branch: {error:#}");
             }
             let summary = format!(
@@ -5175,16 +5136,17 @@ impl Inner {
                 (None, summary)
             }
         };
-        let marker = reviews::ci_marker(&tip.commit);
-        let basis = pull_work_basis(original, &tip.commit, head.as_deref());
-        let summary = format!("{summary}\n\n{basis}");
-        let body = format!("{summary}\n\n{marker}");
-        let comment = if retry.machine_exhausted() {
-            &summary
+        let body = if retry.machine_exhausted() {
+            summary.clone()
         } else {
-            &body
+            let marker = reviews::ci_marker(&tip.commit);
+            format!(
+                "{summary}
+
+{marker}"
+            )
         };
-        match pulls.comment(&share.name, &tip.id, comment).await {
+        match pulls.comment(&share.name, &tip.id, &body).await {
             Ok(()) => report(&summary),
             Err(error) => {
                 let why = redact(&format!("{error:#}"));
@@ -5210,40 +5172,20 @@ impl Inner {
         wt.record_pull_commit(commit).await
     }
 
-    async fn inspect_pull_head(
+    async fn fetch_pull_base(
         &self,
         pulls: &dyn PullRequests,
         id: &EndpointId,
         share: &Share,
-        tip: &PullHead,
-        signed: &str,
-    ) -> Result<Option<String>> {
-        let fetched = self
-            .fetch_pull_branch(pulls, id, share, &tip.branch)
-            .await?;
-        if fetched.commit != tip.commit {
-            bail!(
-                "the fetched branch is at `{}`, not GitHub's reported head",
-                fetched.commit
-            );
-        }
-        crate::github::pull_head_author(&fetched.repo.path, signed, &fetched.commit).await
-    }
-
-    async fn fetch_pull_branch(
-        &self,
-        pulls: &dyn PullRequests,
-        id: &EndpointId,
-        share: &Share,
-        branch: &str,
-    ) -> Result<FetchedPullBranch> {
+        base: &str,
+    ) -> Result<FetchedPullBase> {
         self.pull_update_access(id, share)?;
         let (repo, creds) = pulls.merge_repository(&share.name).await?;
         if repo.path.canonicalize()? != share.path.canonicalize()? {
             bail!("the linked clone isn't the shared folder");
         }
-        let commit = creds.fetch_pr_branch(&repo, branch).await?;
-        Ok(FetchedPullBranch {
+        let commit = creds.fetch_pr_base(&repo, base).await?;
+        Ok(FetchedPullBase {
             repo,
             creds,
             commit,
@@ -5259,14 +5201,13 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         conflict: &Conflict,
-        fetched: FetchedPullBranch,
-        original: &str,
+        fetched: FetchedPullBase,
         signed: &Evidence,
         retry: &mut RetryRound,
         boss: &str,
         statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
-        let FetchedPullBranch {
+        let FetchedPullBase {
             repo,
             creds,
             commit: fetched,
@@ -5276,6 +5217,7 @@ impl Inner {
         let target = format!("{base} at `{fetched}`");
         let branch = &conflict.branch;
         retry.done = true;
+        let original = signed.git.as_ref().and_then(|git| git.commit.as_deref())?;
         progress(&format!("merging {target} into {branch}"));
         statuses
             .set(
@@ -5382,13 +5324,20 @@ impl Inner {
             return None;
         }
         let failures = std::mem::take(&mut retry.failures);
-        let (head, note, report) = match result {
+        let (head, comment, report) = match result {
             Ok(Some((commit, note, local))) => {
                 let report = match local {
                     Some(error) => format!("{note} Couldn't advance the local branch: {error:#}"),
                     None => note.clone(),
                 };
-                (Some(commit), note, report)
+                let comment = format!(
+                    concat!(
+                        "{}\n\nThe signed work is the earlier commit `{}`. Merge commit `{}` ",
+                        "came after the sign-offs and is not covered by them. A person still merges the pull request."
+                    ),
+                    note, original, commit
+                );
+                (Some(commit), comment, report)
             }
             Ok(None) => {
                 statuses
@@ -5434,26 +5383,23 @@ All three machine tries stopped. The last stopped because {}.",
                         crate::runs::one_line(&format!("{error:#}")),
                     );
                 }
+                let boss = if crate::profile::name_ok(boss) {
+                    boss
+                } else {
+                    "<boss>"
+                };
+                comment += &format!(
+                    "
+
+Try again: `proofkin pr retry {} --profile {boss}`",
+                    opened.number
+                );
                 (None, comment, format!("{note} ({error:#})"))
             }
         };
         let report = crate::redact::redact(&report).0;
         progress(&report);
-        let mut basis = pull_work_basis(original, &conflict.head_commit, head.as_deref());
-        if head.is_none() {
-            let boss = if crate::profile::name_ok(boss) {
-                boss
-            } else {
-                "<boss>"
-            };
-            basis += &format!(
-                "
-
-Try again: `proofkin pr retry {} --profile {boss}`",
-                opened.number
-            );
-        }
-        let comment = crate::redact::redact(&format!("{note}\n\n{basis}")).0;
+        let comment = crate::redact::redact(&comment).0;
         if let Err(error) = pulls.comment(&share.name, &conflict.id, &comment).await {
             let why = crate::redact::redact(&format!("{error:#}")).0;
             progress(&format!("{report}; couldn't comment on GitHub: {why}"));
