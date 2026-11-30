@@ -281,12 +281,20 @@ profile is a private identity:
   next-task-id   the next id for the tasks this agent gives peers (ids go on after a restart)
 ```
 
-Tokens and API keys are stored in the OS credential store (Windows Credential Manager,
-macOS Keychain, Linux Secret Service) under `proofkin` / `<profile>/<provider>`, next to
-the profile's identity key (`<profile>/identity`). Where no OS credential store is
-available (headless Linux, WSL, containers), or with `PROOFKIN_SECRET_STORE=file`, they
+Profiles in the default profiles folder, including those under `PROOFKIN_HOME` or from
+before the rename, store tokens, API keys and identity keys in the OS credential store
+(Windows Credential Manager, macOS Keychain, Linux Secret Service) when available. They
+use service `proofkin` (suffixed with `:<PROOFKIN_HOME>` when set) and entries such as
+`<profile>/<provider>` and `<profile>/identity`.
+
+For profiles opened in other folders, when no OS credential store is available, or when
+`PROOFKIN_SECRET_STORE=file` is set, secrets
 are kept in owner-only files (`0600`) in `<profile>\secrets\` instead; `proofkin doctor`
 shows which store is used. The allowlist is `<profile>\peers.json`.
+
+`PROOFKIN_SECRET_STORE=keyring` forces the OS credential store. A profile outside the
+default profiles folder then uses a service scoped to its folder, not the service of
+the default profiles.
 
 **Isolation guarantees**
 
@@ -308,13 +316,13 @@ shows which store is used. The allowlist is `<profile>\peers.json`.
 | Provider | Command | What it does |
 | --- | --- | --- |
 | `copilot` | `proofkin auth login copilot --profile P --gh-user <login> [--host <ghe-host>]` | Uses that GitHub CLI account's token (fetched from `gh` each time the agent starts) |
-| `copilot` | `proofkin auth login copilot --profile P --token [--host <ghe-host>]` | Prompts for a GitHub token (fine-grained PAT with *Copilot Requests*, or a `gho_` OAuth token) and stores it in the OS credential store |
+| `copilot` | `proofkin auth login copilot --profile P --token [--host <ghe-host>]` | Prompts for a GitHub token (fine-grained PAT with *Copilot Requests*, or a `gho_` OAuth token) and saves it in the profile's secret store |
 | `claude` | `proofkin auth login claude --profile P` | Browser sign-in (`claude auth login`) into the profile's own Claude config dir |
 | `claude` | `proofkin auth login claude --profile P --api-key` | Prompts for an Anthropic API key |
 | `claude` | `proofkin auth login claude --profile P --token` | Prompts for a long-lived OAuth token from `claude setup-token` |
 | `codex` | `proofkin auth login codex --profile P` | Browser sign-in (`codex login`) into the profile's own `CODEX_HOME` |
 | `codex` | `proofkin auth login codex --profile P --api-key` | Prompts for an OpenAI API key (saved by `codex login --with-api-key`) |
-| `workiq` | `proofkin auth login workiq --profile P --tenant <id-or-domain> --client-id <app-id>` | Microsoft 365 work context: signs in to Entra ID in your browser (authorization code with PKCE, redirected to a loopback port on localhost; the address is printed too) and keeps the refresh token in the OS credential store |
+| `workiq` | `proofkin auth login workiq --profile P --tenant <id-or-domain> --client-id <app-id>` | Microsoft 365 work context: signs in to Entra ID in your browser (authorization code with PKCE, redirected to a loopback port on localhost; the address is printed too) and keeps the refresh token in the profile's secret store |
 | `workiq` | `proofkin auth login workiq --profile P --tenant <id-or-domain> --client-id <app-id> --device-code` | Same, for machines without a browser: prints a web address and a code to enter on another device |
 | `workiq` | `proofkin auth login workiq --profile P --cli [--account <email>] [--cli-path <path>]` | Same Work IQ, through Microsoft's Work IQ CLI instead (install it with `npm install -g @microsoft/workiq`). The sign-in finds the CLI: `--cli-path`, else `workiq` on the PATH, else in npm's global folder (`npm prefix -g`; a Node version manager such as nvm keeps that folder off the PATH), and saves where it is, so agents start the same one; only when there is none does Proofkin use `npx -y @microsoft/workiq`. It runs `workiq mcp` (with `--account <email>` when you give one; else the CLI's default account) and talks to it over stdio. The CLI signs in by itself with its own app, which your tenant's admin must have approved, and picks the tenant from the account, so Proofkin keeps no token. `auth status` names the account: the one you gave, else the CLI's default account (`workiq config show`). The CLI doesn't get the agent's provider credentials (`GH_TOKEN`, `ANTHROPIC_API_KEY` and so on). If the CLI says its EULA isn't accepted, run `workiq accept-eula` yourself; Proofkin never accepts it for you. The web UI's **Work IQ** card signs in through the Work IQ CLI too, with the same account and CLI path (see [Web UI](#web-ui)) |
 
@@ -490,8 +498,8 @@ of its log), with **Start**/**Stop**, **Starts with this agent** and **Delete**.
 
 Agents connect with [iroh](https://iroh.computer):
 
-- **Identity:** each profile has an ed25519 key, created on first use and kept in the OS
-  credential store. Its public half, the **endpoint id**, is the agent's address. QUIC/TLS
+- **Identity:** each profile has an ed25519 key, created on first use and kept in its
+  secret store. Its public half, the **endpoint id**, is the agent's address. QUIC/TLS
   proves every connection really comes from that key.
 - **Reachability:** agents behind home or office NAT connect directly using UDP hole
   punching; if that fails, traffic goes through public iroh relays over HTTPS (still
@@ -1183,7 +1191,10 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   while events arrive, and every two minutes while quiet. The web UI also shows the first
   line of the model's latest message (up to 140 characters, with secrets redacted); the CLI
   leaves out that note. Claude and Codex keep the progress text above. Activity isn't saved
-  in the run record.
+  in the run record. Pull request steps show this activity when the model resolves
+  conflicts, addresses review comments, or fixes CI, and go back to plain progress when it
+  finishes. If one of these Copilot runs stops, its next attempt is told what files changed,
+  which checks the run reported and how they ended, and what the model last said.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -1513,7 +1524,10 @@ ship after ok pr @alice:shop
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
   Proofkin commits `Fix CI: <job>` and pushes only if the remote head is unchanged. The
-  comment names the job, model and checks, and says the commit came after the sign-offs.
+  comment and progress note name the files the fix changed (up to 30, then how many
+  more) and give the model's one-sentence reason (with secrets redacted and cut to 300
+  characters). If the model gave no reason, they say so. They also name the job, model
+  and passed checks and say the commit came after the sign-offs.
   If it can't make a checked fix (including when the log isn't available), it comments
   `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
   uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
@@ -1602,11 +1616,8 @@ proofkin share add app D:\src\app --access full --worktrees `
 proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,app
 ```
 
-If the checks share build output across worktrees (for example through `CARGO_TARGET_DIR`),
-add `--tasks 1` when you share the folder, or set it with `proofkin share tasks app 1
---profile alice`. This keeps editing tasks from overwriting or using each other's build
-output. The alternative is a build folder per task (no shared `CARGO_TARGET_DIR`): that
-also keeps the builds separate, but builds from scratch each time.
+Checks in worktrees can reuse their build caches. See **Worktrees** below for where the
+caches live and which settings to use.
 
 **2. The boss writes a plan with claims.**
 
@@ -1723,6 +1734,18 @@ review @alice:app verify=test Check the change:
   first line of its own words, at most 100 characters), followed by who asked and who did it.
   A plan step that works on an issue (`issue=#N` or `issue=owner/repo#N`) is committed with the issue's title as the
   subject instead, its own title under it.
+  Within the profile's worktrees directory, tasks and pull request worktrees use
+  `<folder>/<peer>/<number>` (`1`, `2`, and so on), using the peer named in the branch.
+  Each takes the lowest free number. When a worktree is removed, only its untracked
+  top-level cache folders, such as `target/`, `node_modules/` and `.venv/`, are moved to
+  `.cache/<number>/` beside it. They move back into the next checkout at that number,
+  unless it tracks that name, in which case the saved cache is deleted. Different peers
+  don't share caches. If a stopped agent left a worktree behind, Proofkin skips that
+  number and leaves its files alone. After saving any work you want from it, run
+  `git worktree remove <path>` from the shared repository to free the number.
+  For Rust checks, leave `CARGO_TARGET_DIR` unset so each path uses its own `target/`.
+  If a task and a pull request step share one target directory, builds from their two
+  paths invalidate each other's incremental caches.
   The task's report names the files the commit has (the first 20, then how many more).
   New files of build and tool caches the model made while trying things stay out of it
   (`__pycache__/`, `*.pyc`, `node_modules/`, `.pytest_cache/`, `.venv/`, a top-level
@@ -1793,12 +1816,16 @@ review @alice:app verify=test Check the change:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
   applied in its new worktree, merged onto the repository as it is now if it moved on since)
-  and gets the note, and its card says it is done again. A step that only reviewed another
-  step's work (it applied it with `apply=` and made none of its own) can't change that work:
-  the step whose work it applied is done again with the note instead, then the reviewing
-  step runs again on the new work. Then
-  the sign-off asks again, showing the new results and the note it answered. A sign-off
-  allows 2 rounds of changes unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
+  and gets the note. The plan's step list and diagram say **Redoing for review (round N of M)**.
+  Above any attempt line, the step card shows the first line of the note and a link
+  to the sign-off. Its previous result is under **Earlier result**, with
+  **Signed (earlier result)** if signed. A step that only reviewed another step's work (it applied it with
+  `apply=` and made none of its own) can't change that work: the step whose work it applied
+  is done again with the note instead, then the reviewing step runs again on the new work.
+  Meanwhile the sign-off shows **Waiting** and says, for example, **asks you again once
+  fix is redone (round 1 of 3)**. When it asks again it shows **Waiting for you**, with the
+  new results and your note in the approval request. A sign-off allows 2 rounds of changes
+  unless it says otherwise (`changes=N`, 0 to 5; `changes=0`:
   approve or reject only); once they are used, the approver can only approve or reject. An
   explicit `changes=N` on your own sign-off (`approve @me`) also lets you have read-only
   `@workiq` steps revised. Peer approvers can approve Work IQ work with a note or reject
@@ -3013,8 +3040,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   The removed peer also stops being offered to answer questions and stops being asked for
   context at once.
 
-  Choose **Ask an agent** to send a question to a model instead of a chat conversation.
-  Pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
+  Choose **Ask an agent** to ask a question without sending a chat message to peers.
+  To ask a model, pick a **Responder** (this agent or a peer that lets you run tasks in its `data`
   folder). **Model** and **Reasoning** start at that responder's defaults and list the
   other choices it allows and its model supports. If a model or reasoning level you selected
   is withdrawn after you ask, the question fails rather than substituting another choice.
@@ -3027,8 +3054,18 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
   A model provider configured there, such as Azure OpenAI, does not apply to questions.
 
-  **Look up context in peers' shared notes** is on by default. Before you send, the
-  composer lists the words it hashes and the peers it would ask. Eligible sources get
+  To ask Microsoft 365, sign in to [Work IQ](#microsoft-365-work-context-work-iq), then pick
+  **Microsoft 365 Copilot (Work IQ)** or one of your organization's named agents in
+  **Responder**. The answer and its citations appear beside your question and are kept in
+  **Tasks**. Follow-ups include recent questions and answers for that responder (up to six
+  turns, within a size limit). Choose **New conversation** to ask without earlier turns;
+  the earlier answers stay under **Tasks**. Changing responders also starts fresh.
+  Microsoft 365 questions use your own sign-in and go only to Work IQ, not to a Proofkin
+  model, a peer, the shared-notes lookup or the activity feed. If you ask from a digital
+  worker that you allowed to use Work IQ, it uses your account, not the worker's.
+
+  For model responders, **Look up context in peers' shared notes** is on by default.
+  Before you send, the composer lists the words it hashes and the peers it would ask. Eligible sources get
   unsalted SHA-256 hashes of up to 16 topic words, not the full question or any chat
   history. A peer can guess common words by hashing a word list. Untick the box to ask
   without the lookup; no peer gets a context query.
@@ -3315,7 +3352,7 @@ can't be connected to; they take work from their owner only.
 Preview. [Work IQ](docs/work-iq.md) is Microsoft's MCP server for Microsoft 365: cited
 results from your mail, meetings, files, Teams and people, and answers from Microsoft 365
 Copilot or your organization's agents. This section goes from a tenant without it to a first
-plan. The sections it links to have the details.
+question or plan. The sections it links to have the details.
 
 ### 1. Your admin sets it up (once per tenant)
 
@@ -3358,6 +3395,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 
 | What | How | Details |
 | --- | --- | --- |
+| A conversation with Microsoft 365 Copilot or one of your organization's agents | **Chat** > **Ask an agent**, or `/ask-m365` in the terminal agent | [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat) |
 | A step that starts from what Microsoft 365 has on its subject | `workiq=all` or `workiq=email,files,...` on the step | [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq) |
 | A step answered by Microsoft 365 Copilot or one of your organization's agents | `@workiq` as the step's target, `agent=<id>` from `proofkin workiq agents` | [Asking Microsoft 365 in a step](#asking-microsoft-365-in-a-step-workiq) |
 | A model that searches Microsoft 365 while it works | `mcp=workiq` on a step for your own worker, whose folder offers it (`proofkin mcp add <folder> workiq --workiq`) | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
@@ -3376,6 +3414,28 @@ find @helper workiq=files,email What do my recent files and mail say about the l
 ask @workiq What changed in the launch plan this week?
 ```
 
+#### Asking Microsoft 365 in chat
+
+In **Chat**, choose **Ask an agent** and select **Microsoft 365 Copilot (Work IQ)** or a
+named agent. No plan, digital worker or model provider is needed. If those responders are
+missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cli --profile me`.
+
+In the terminal agent:
+
+```text
+/ask-m365 What changed in the launch plan this week?
+/ask-m365 Who announced the change?
+/ask-m365 --new
+/ask-m365 agent=sales:1 Which accounts should I follow up with?
+```
+
+Use the id from `proofkin workiq agents --profile me` for `agent=<id>`. A terminal
+follow-up uses the same responder until you start a new conversation or choose another.
+Both chat and terminal use Work IQ's `ask` tool with the same content policy and daily
+budget as a plan: results that aren't allowed are counted but not shown, and secrets are
+redacted. The audit keeps the question's hash and length, not its text, earlier turns or
+the answer. The private **Tasks** history is separate from the audit and evidence runs.
+
 ### 4. What keeps your work data yours
 
 - Only results Work IQ marks `allowed` are used, and people, which it leaves unmarked, only by
@@ -3388,7 +3448,7 @@ ask @workiq What changed in the launch plan this week?
 - Every call is audited (`workiq-audit.jsonl`: the tool, purpose, audience, counts and ids,
   never the query text) and held to the budgets. Signed evidence records the Work IQ context
   a step had by its hash, never its content.
-- The hosted refresh token stays in the OS credential store; the CLI keeps its own sign-in.
+- The hosted refresh token stays in the profile's secret store; the CLI keeps its own sign-in.
   Work IQ content is put in an external-content envelope that the model is told not to obey.
 
 ### 5. Test it against your tenant
@@ -3930,7 +3990,7 @@ Workflow for a change:
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`), with per-access tool allowlists and the path-checking permission handler
 - [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan
-- [src/profile.rs](src/profile.rs): profiles: private provider homes, OS credential store secrets, environment isolation, digital workers (owner accounts, role), one agent per profile
+- [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner
 - [src/auth.rs](src/auth.rs): `auth login/status/logout` for Copilot, Claude and Codex
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)

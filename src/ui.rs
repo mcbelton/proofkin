@@ -120,17 +120,20 @@ struct TaskView {
     /// An approval step (a person signs off) rather than an LLM task.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     approval: bool,
+    #[serde(skip)]
+    owner_approval: bool,
     /// A team step: its lead hands the work down to its own team (it runs no model).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     team_step: bool,
     /// A pull request step: its peer opens the pull request with the work before it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pull_request: bool,
-    /// A `@workiq` step: Microsoft 365 Copilot (or the agent it names) answers it through
-    /// Work IQ, asked by this agent, so no provider or peer does (`target` is `workiq` or
-    /// `workiq:<agent id>`).
+    /// A question or `@workiq` step answered by Microsoft 365 through Work IQ.
+    /// No provider or peer answers it (`target` is `workiq` or `workiq:<agent id>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     workiq: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workiq_ask: Option<chat::WorkIqAnswer>,
     /// For peers' results: "verified" (signed by the peer for this output) or "unverified".
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<&'static str>,
@@ -150,6 +153,10 @@ struct TaskView {
     /// What its peer last said it is doing, while it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<crate::protocol::Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redo: Option<RedoView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_wait: Option<ApprovalWait>,
     /// For a team step: the lead's team run and its steps, once it has ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     team: Option<TeamView>,
@@ -171,6 +178,23 @@ struct TaskView {
     /// For a step of a run that resumes a stopped one: that run (see [`crate::resume`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<String>,
+}
+
+/// The review that sent a step's earlier result back, independent of its live progress.
+#[derive(Debug, Clone, Serialize)]
+struct RedoView {
+    signoff: String,
+    signoff_task: u64,
+    note: String,
+    round: u32,
+    allowed: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ApprovalWait {
+    Answer { owner: bool },
+    Redo { text: String },
 }
 
 /// A team step's team run as the page shows it.
@@ -200,6 +224,13 @@ impl TeamView {
 impl TaskView {
     fn finished(&self) -> bool {
         !matches!(self.status, "running" | "waiting")
+    }
+
+    fn clear_review(&mut self) {
+        self.approval_wait = None;
+        if self.redo.take().is_some() {
+            self.evidence = None;
+        }
     }
 }
 
@@ -234,6 +265,8 @@ struct StoredTask {
     pull_request: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     workiq: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workiq_ask: Option<chat::WorkIqAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,7 +321,8 @@ impl From<&TaskView> for StoredTask {
             team_step: t.team_step,
             pull_request: t.pull_request,
             workiq: t.workiq,
-            evidence: t.evidence.map(str::to_owned),
+            workiq_ask: t.workiq_ask.clone(),
+            evidence: t.evidence.filter(|_| t.redo.is_none()).map(str::to_owned),
             via: t.via.map(str::to_owned),
             run: t.run.clone(),
             team: t.team.clone(),
@@ -332,15 +366,19 @@ impl StoredTask {
             step: self.step,
             after: self.after,
             approval: self.approval,
+            owner_approval: false,
             team_step: self.team_step,
             pull_request: self.pull_request,
             workiq: self.workiq,
+            workiq_ask: self.workiq_ask,
             evidence: known(self.evidence.as_deref(), &["verified", "unverified"]),
             preview: None,
             preview_label: None,
             via: known(self.via.as_deref(), &["MCP", "A2A"]),
             run: self.run,
             progress: None,
+            redo: None,
+            approval_wait: None,
             team: self.team,
             for_peer: self.for_peer,
             issue: self.issue,
@@ -390,6 +428,7 @@ struct Shared {
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
     private_chat: Mutex<chat::History>,
+    workiq_chat: tokio::sync::Mutex<chat::WorkIqConversations>,
     tasks: Mutex<Vec<TaskView>>,
     /// Abort handles of running tasks (a plan's steps share one), for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, AbortHandle>>,
@@ -721,38 +760,8 @@ impl Shared {
         for step in steps {
             let id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
             ids.insert(step.id.clone(), id);
-            let view = TaskView {
-                id,
-                provider: step.provider,
-                model: None,
-                usage: None,
-                prompt: step.prompt.clone(),
-                target: first_target(step),
-                status: "waiting",
-                output: None,
-                started_ms: now_ms(),
-                finished_ms: None,
-                plan: Some(plan_id),
-                step: Some(step.id.clone()),
-                after: step.after.clone(),
-                approval: step.approve,
-                team_step: step.team.is_some(),
-                pull_request: step.pr,
-                workiq: step.is_workiq(),
-                evidence: None,
-                preview: None,
-                preview_label: None,
-                via: None,
-                run: None,
-                progress: None,
-                team: None,
-                for_peer: Some(from.to_owned()),
-                issue: None,
-                plan_issue: None,
-                squad: None,
-                note: None,
-                resumes: None,
-            };
+            let mut view = step_view(id, plan_id, step, None);
+            view.for_peer = Some(from.to_owned());
             self.add_task(view.clone());
             self.send(json!({ "type": "task", "task": view }));
         }
@@ -788,6 +797,7 @@ impl Shared {
                     t.output = Some(format!("The team run stopped: {from}'s team step {verb}."));
                     t.finished_ms = Some(now_ms());
                     t.progress = None;
+                    t.clear_review();
                 }
                 t.run = Some(run.clone());
             });
@@ -1010,6 +1020,7 @@ async fn start_inner(
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
         private_chat: Mutex::default(),
+        workiq_chat: tokio::sync::Mutex::default(),
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -1174,15 +1185,24 @@ async fn start_inner(
                     task_id,
                     step,
                     state,
+                    review,
                 } => {
-                    let id = pump
+                    let ids = pump
                         .team_runs
                         .lock()
                         .unwrap()
-                        .get(&(from.clone(), task_id))
-                        .and_then(|(_, steps)| steps.get(&step).copied());
-                    if let Some(id) = id {
-                        pump.update_task(id, |t| apply_state(&pump, t, &state));
+                        .get(&(from, task_id))
+                        .and_then(|(_, steps)| {
+                            let id = *steps.get(&step)?;
+                            let review =
+                                review.as_ref().map(|round| (round, steps[&round.signoff]));
+                            Some((id, review))
+                        });
+                    if let Some((id, review)) = ids {
+                        pump.update_task(id, |t| match review {
+                            Some((round, signoff)) => show_review_round(t, round, signoff),
+                            None => apply_state(&pump, t, &state),
+                        });
                     }
                 }
                 Event::TaskCompleted {
@@ -1967,47 +1987,15 @@ fn start_task_with(
         Route::Peer(_, name) => name.clone(),
         Route::Squad(_, choice) => choice.peer.name.clone(),
     };
-    let view = TaskView {
-        id,
-        provider: body.provider,
-        model: None,
-        usage: None,
-        prompt,
-        target: target.clone(),
-        status: "running",
-        output: None,
-        started_ms: now_ms(),
-        finished_ms: None,
-        plan: None,
-        step: None,
-        after: Vec::new(),
-        approval: false,
-        team_step: false,
-        pull_request: false,
-        workiq: false,
-        evidence: None,
-        preview: None,
-        preview_label: None,
-        via,
-        run: None,
-        progress: match &route {
-            Route::Squad(_, choice) => choice
-                .why
-                .clone()
-                .map(|text| crate::protocol::Progress::new(crate::protocol::Phase::Running, text)),
-            _ => None,
-        },
-        team: None,
-        for_peer: None,
-        issue: None,
-        plan_issue: None,
-        squad: match &route {
-            Route::Squad(squad, _) => Some(squad.clone()),
-            _ => None,
-        },
-        note: None,
-        resumes: None,
-    };
+    let mut view = standalone_task(id, body.provider, prompt, target, via);
+    if let Route::Squad(squad, choice) = &route {
+        view.squad = Some(squad.clone());
+        // Why the squad picked this member (machine load), until the member reports.
+        view.progress = choice
+            .why
+            .clone()
+            .map(|text| crate::protocol::Progress::new(crate::protocol::Phase::Running, text));
+    }
     s.add_task(view.clone());
     s.send(json!({ "type": "task", "task": view }));
 
@@ -2065,6 +2053,51 @@ fn start_task_with(
         }
     }
     Ok(view)
+}
+
+fn standalone_task(
+    id: u64,
+    provider: Provider,
+    prompt: String,
+    target: String,
+    via: Option<&'static str>,
+) -> TaskView {
+    TaskView {
+        id,
+        provider,
+        model: None,
+        usage: None,
+        prompt,
+        target,
+        status: "running",
+        output: None,
+        started_ms: now_ms(),
+        finished_ms: None,
+        plan: None,
+        step: None,
+        after: Vec::new(),
+        approval: false,
+        owner_approval: false,
+        team_step: false,
+        pull_request: false,
+        workiq: false,
+        workiq_ask: None,
+        evidence: None,
+        preview: None,
+        preview_label: None,
+        via,
+        run: None,
+        progress: None,
+        redo: None,
+        approval_wait: None,
+        team: None,
+        for_peer: None,
+        issue: None,
+        plan_issue: None,
+        squad: None,
+        note: None,
+        resumes: None,
+    }
 }
 
 /// Page task `id` ended as `settled`: its card says how.
@@ -2322,6 +2355,8 @@ fn cancel_running(s: &Shared, id: u64, why: &str) -> Result<(), ApiError> {
             t.finished_ms = Some(now_ms());
             t.status = "cancelled";
             t.output = Some(why.into());
+            t.progress = None;
+            t.clear_review();
         });
     }
     Ok(())
@@ -2385,6 +2420,9 @@ fn step_target(t: &TaskView, peer: &str) -> String {
 /// Shows plan step `state` on its task `t` (a step of a plan run here, or of a team
 /// run this agent leads): its peer, what it is doing, and its result and evidence.
 fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
+    if state.finished() {
+        t.clear_review();
+    }
     match state {
         StepState::Waiting => {}
         StepState::Running { peer, progress } => {
@@ -2392,7 +2430,14 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             if t.status != "running" {
                 t.started_ms = now_ms();
             }
-            t.status = "running";
+            if t.approval {
+                t.status = "waiting";
+                t.approval_wait = Some(ApprovalWait::Answer {
+                    owner: t.owner_approval,
+                });
+            } else {
+                t.status = "running";
+            }
             t.target = step_target(t, peer);
             t.progress = progress.clone();
             t.note = None;
@@ -2457,6 +2502,36 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
     }
 }
 
+/// A sign-off waits while the steps sent back have only their earlier results.
+fn show_review_round(task: &mut TaskView, review: &crate::plan::ReviewRound, signoff_task: u64) {
+    task.status = "waiting";
+    task.progress = None;
+    if task.id == signoff_task {
+        let steps = review.steps.join(", ");
+        let verb = if review.steps.len() == 1 { "is" } else { "are" };
+        task.approval_wait = Some(ApprovalWait::Redo {
+            text: format!(
+                "asks {} again once {steps} {verb} redone (round {} of {})",
+                task.target, review.round, review.allowed,
+            ),
+        });
+    } else {
+        task.redo = Some(RedoView {
+            signoff: review.signoff.clone(),
+            signoff_task,
+            note: review.note.clone(),
+            round: review.round,
+            allowed: review.allowed,
+        });
+        task.approval_wait = None;
+        task.finished_ms = None;
+        task.model = None;
+        task.note = None;
+        task.preview = None;
+        task.preview_label = None;
+    }
+}
+
 /// Shows a tracked run's issues on its steps' tasks, and its tracking problems from
 /// the `known`-th on in the feed.
 fn show_tracked(
@@ -2481,6 +2556,10 @@ fn show_tracked(
     }
 }
 
+fn owner_approval(step: &crate::plan::Step) -> bool {
+    step.approve && matches!(&step.target, crate::plan::Target::Peer(name) if name == "me")
+}
+
 /// The task of plan step `step` (task `id` of plan `plan_id`) before it starts.
 fn step_view(
     id: u64,
@@ -2503,15 +2582,19 @@ fn step_view(
         step: Some(step.id.clone()),
         after: step.after.clone(),
         approval: step.approve,
+        owner_approval: owner_approval(step),
         team_step: step.team.is_some(),
         pull_request: step.pr,
         workiq: step.is_workiq(),
+        workiq_ask: None,
         evidence: None,
         preview: None,
         preview_label: None,
         via,
         run: None,
         progress: None,
+        redo: None,
+        approval_wait: None,
         team: None,
         for_peer: None,
         issue: None,
@@ -2982,27 +3065,46 @@ async fn run_plan_here(
         retro: crate::retro::Trace::new(&plan),
     };
     let agent = shared.agent.clone();
-    let states = crate::plan::run_plan_with(&agent, &squads, &ready, &ctx, |step, state| {
-        let id = step_ids[step];
-        if !matches!(state, StepState::Waiting | StepState::Running { .. }) {
-            shared.running.lock().unwrap().remove(&id);
-        }
-        if ended_before.contains(step) {
+    let states = crate::plan::run_plan_reporting(
+        &agent,
+        &squads,
+        &ready,
+        &ctx,
+        false,
+        |step, state, review| {
+            let id = step_ids[step];
             if state.finished() {
-                return;
+                shared.running.lock().unwrap().remove(&id);
             }
-            ended_before.remove(step);
-        }
-        shared.update_task(id, |t| apply_state(&shared, t, state));
-        if let Some(t) = &tracking {
-            t.update(step, state);
-        }
-        if state.finished() {
-            let mut kept = progress.lock().unwrap();
-            kept.step(step, state);
-            kept.save(&dir);
-        }
-    })
+            if ended_before.contains(step) {
+                if state.finished() {
+                    return;
+                }
+                ended_before.remove(step);
+            }
+            if let Some(review) = review {
+                let signoff_task = step_ids[&review.signoff];
+                if id != signoff_task {
+                    // A step that finished once can now be the plan's Cancel target again.
+                    let mut running = shared.running.lock().unwrap();
+                    if let Some(handle) = running.get(&signoff_task).cloned() {
+                        running.insert(id, handle);
+                    }
+                }
+                shared.update_task(id, |t| show_review_round(t, review, signoff_task));
+            } else {
+                shared.update_task(id, |t| apply_state(&shared, t, state));
+            }
+            if let Some(t) = &tracking {
+                t.update(step, state);
+            }
+            if state.finished() {
+                let mut kept = progress.lock().unwrap();
+                kept.step(step, state);
+                kept.save(&dir);
+            }
+        },
+    )
     .await;
     let mut run = RunRecord::new(
         shared.agent.name(),
@@ -3187,6 +3289,10 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
                     t.output = None;
                     t.finished_ms = None;
                     t.progress = None;
+                    t.owner_approval = plan
+                        .steps
+                        .iter()
+                        .any(|s| s.id == *step && owner_approval(s));
                 });
             }
         }
@@ -5048,15 +5154,19 @@ async fn open_run_pull_request(
         step: None,
         after: Vec::new(),
         approval: false,
+        owner_approval: false,
         team_step: false,
         pull_request: true,
         workiq: false,
+        workiq_ask: None,
         evidence: None,
         preview: None,
         preview_label: None,
         via: None,
         run: None,
         progress: None,
+        redo: None,
+        approval_wait: None,
         team: None,
         for_peer: None,
         issue: None,
@@ -5481,15 +5591,19 @@ mod tests {
             step: None,
             after: Vec::new(),
             approval: false,
+            owner_approval: false,
             team_step: false,
             pull_request: false,
             workiq: false,
+            workiq_ask: None,
             evidence: None,
             preview: None,
             preview_label: None,
             via: None,
             run: None,
             progress: None,
+            redo: None,
+            approval_wait: None,
             team: None,
             for_peer: None,
             issue: None,

@@ -399,8 +399,15 @@ impl Node {
         });
     }
 
+    fn worktrees_dir(&self) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join("p2p-test-worktrees")
+            .join(format!("{}-{}", self.name, self.key.public().fmt_short()))
+    }
+
     async fn start(self) -> (Agent, UnboundedReceiver<Event>) {
         let mut config = AgentConfig::new(self.name, self.key.clone());
+        config.worktrees_dir = self.worktrees_dir();
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
         config.trust = self.trust;
@@ -418,9 +425,6 @@ impl Node {
         config.owner_id = self.owner_id;
         // The real program serves a task's checks to its model.
         config.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into());
-        config.worktrees_dir = std::env::temp_dir()
-            .join("p2p-test-worktrees")
-            .join(format!("{}-{}", self.name, self.key.public().fmt_short()));
         Agent::bind(config).await.unwrap()
     }
 
@@ -3143,6 +3147,17 @@ struct FakePulls {
     /// The folder that is a linked repository's clone: tasks there bring it up to date
     /// first, as with a real GitHub account (here a local "GitHub").
     linked: Mutex<Option<proofkin::github::Repo>>,
+    maintenance: std::sync::OnceLock<CacheMaintenance>,
+}
+
+/// A fake report of a PR conflict, against a real local git remote. The status
+/// recheck observes the cache in the PR worktree before the agent pushes its merge.
+struct CacheMaintenance {
+    repo: proofkin::github::Repo,
+    base: String,
+    path: std::path::PathBuf,
+    restored: Mutex<Option<String>>,
+    comment: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -3154,6 +3169,9 @@ impl PullRequests for FakePulls {
         issues: &[String],
         asked: &Asked,
     ) -> anyhow::Result<Opened> {
+        if let Some(maintenance) = self.maintenance.get() {
+            Self::account().push(&maintenance.repo, &ask.branch).await?;
+        }
         self.calls.lock().unwrap().push((
             share.into(),
             ask.clone(),
@@ -3196,10 +3214,54 @@ impl PullRequests for FakePulls {
     }
 
     async fn status(&self, _share: &str, number: u64) -> anyhow::Result<proofkin::pulls::Status> {
-        Ok(proofkin::pulls::Status {
+        use proofkin::pulls::{Conflict, PullHead, Status};
+
+        let mut status = Status {
             state: self.states.lock().unwrap()[&number].clone(),
             ..Default::default()
-        })
+        };
+        if let Some(maintenance) = self.maintenance.get()
+            && status.state == "OPEN"
+        {
+            if maintenance.path.join(".git").is_file() {
+                *maintenance.restored.lock().unwrap() = Some(std::fs::read_to_string(
+                    maintenance.path.join("target/warm.txt"),
+                )?);
+            }
+            let (branch, head_commit) = self.opened.lock().unwrap()[0].clone();
+            status.head = Some(PullHead {
+                id: "PR_1".into(),
+                branch: branch.clone(),
+                commit: head_commit.clone(),
+            });
+            status.conflict = Some(Conflict {
+                id: "PR_1".into(),
+                base: "main".into(),
+                base_commit: maintenance.base.clone(),
+                branch,
+                head_commit,
+            });
+        }
+        Ok(status)
+    }
+
+    async fn merge_repository(
+        &self,
+        _share: &str,
+    ) -> anyhow::Result<(proofkin::github::Repo, proofkin::github::GithubCredentials)> {
+        let Some(maintenance) = self.maintenance.get() else {
+            anyhow::bail!("this fake doesn't update pull requests");
+        };
+        Ok((maintenance.repo.clone(), Self::account()))
+    }
+
+    async fn comment(&self, _share: &str, _id: &str, body: &str) -> anyhow::Result<()> {
+        let Some(maintenance) = self.maintenance.get() else {
+            anyhow::bail!("this fake doesn't comment on pull requests");
+        };
+        *maintenance.comment.lock().unwrap() = Some(body.to_owned());
+        self.states.lock().unwrap().insert(1, "MERGED".into());
+        Ok(())
     }
 
     async fn request_reviews(&self, _share: &str, number: u64, logins: &[String]) -> Vec<Review> {
@@ -3222,12 +3284,9 @@ impl PullRequests for FakePulls {
         let linked = self.linked.lock().unwrap().clone();
         match linked {
             Some(repo) if repo.name == share => {
-                let creds = proofkin::github::GithubCredentials {
-                    user: "worker-gh".into(),
-                    host: "github.com".into(),
-                    token: "t0k3n".into(),
-                };
-                creds.update_clone(&repo, proofkin::github::FETCH_AGE).await
+                Self::account()
+                    .update_clone(&repo, proofkin::github::FETCH_AGE)
+                    .await
             }
             _ => Ok(proofkin::github::CloneUpdate::NotLinked),
         }
@@ -3235,6 +3294,14 @@ impl PullRequests for FakePulls {
 }
 
 impl FakePulls {
+    fn account() -> proofkin::github::GithubCredentials {
+        proofkin::github::GithubCredentials {
+            user: "worker-gh".into(),
+            host: "github.com".into(),
+            token: "t0k3n".into(),
+        }
+    }
+
     /// Merges or closes a pull request only once the caller sees that it is waiting.
     fn finish_when_waiting(&self, number: u64, state: &str, progress: &Progress) {
         if progress.phase == Phase::PullRequest
@@ -3250,6 +3317,136 @@ impl FakePulls {
                 .expect("the pull request was opened") = state.into();
         }
     }
+}
+
+#[tokio::test]
+async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
+    let seed = git_repo();
+    git(seed.path(), &["branch", "-M", "main"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin.git");
+    let clone = tmp.path().join("clone");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.path().to_str().unwrap(),
+            "origin.git",
+        ],
+    );
+    git(
+        tmp.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "clone"],
+    );
+    commit_file(seed.path(), "base.txt", "new on main");
+    git(
+        seed.path(),
+        &["push", "-q", origin.to_str().unwrap(), "main"],
+    );
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(seed.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let cache_file = std::path::Path::new("target").join("warm.txt");
+    let command = format!("mkdir target && echo warm >{}", cache_file.display());
+    worker
+        .shares
+        .add_with(
+            "app",
+            &clone,
+            Access::Full,
+            [("warm".to_owned(), command)].into(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let peer = worker.worktrees_dir().join("app/boss");
+    let saved = peer.join(".cache/1").join(cache_file);
+    let pulls = Arc::new(FakePulls::default());
+    assert!(
+        pulls
+            .maintenance
+            .set(CacheMaintenance {
+                repo: proofkin::github::Repo {
+                    name: "app".into(),
+                    slug: "acme/app".into(),
+                    host: "github.com".into(),
+                    path: clone,
+                    branch: "main".into(),
+                },
+                base: String::from_utf8(head.stdout).unwrap().trim().to_owned(),
+                path: peer.join("1"),
+                restored: Mutex::default(),
+                comment: Mutex::default(),
+            })
+            .is_ok()
+    );
+    worker.pulls = Some(pulls.clone());
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let build = LlmTask::new(Provider::Copilot, "write feature.txt")
+        .in_share("app")
+        .with_checks(vec!["warm".into()], None);
+    let built = timeout(wait(), boss.delegate_verified(worker.id(), build))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(built.ok && built.verified, "{}", built.output);
+    let work = built.evidence.unwrap().git.unwrap();
+    assert_eq!(work.files, ["feature.txt"]);
+    assert_eq!(std::fs::read_to_string(&saved).unwrap().trim(), "warm");
+
+    let mut ship = LlmTask::new(Provider::Copilot, "open the pull request").in_share("app");
+    ship.pull_request = Some(Box::new(PullRequestAsk {
+        branch: work.branch,
+        commit: work.commit.unwrap(),
+        title: "A cached feature".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: false,
+        comments_off: false,
+        ci_off: false,
+        draft: false,
+    }));
+    let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        shipped.ok && shipped.verified && shipped.output.contains("was merged"),
+        "{}",
+        shipped.output
+    );
+    let maintenance = pulls.maintenance.get().unwrap();
+    let comment = maintenance.comment.lock().unwrap().take().unwrap();
+    assert!(
+        comment.starts_with("Merged main into p2p/boss/"),
+        "{comment}"
+    );
+    assert_eq!(
+        maintenance
+            .restored
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(str::trim),
+        Some("warm")
+    );
+    assert_eq!(std::fs::read_to_string(saved).unwrap().trim(), "warm");
+    assert!(!maintenance.path.exists());
 }
 
 #[tokio::test]

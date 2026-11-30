@@ -3,9 +3,12 @@
 //! from the folder's current commit. Its work is committed there and returned as
 //! a patch, so concurrent tasks never collide, the owner reviews and merges
 //! branches, and another peer can apply the patch to check the work independently.
+//! Numbered paths keep their build caches between tasks for the same folder and peer.
 //! Git hooks never run (an empty hooks folder is used).
 
 use std::collections::BTreeMap;
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -60,6 +63,7 @@ pub struct Worktree {
     pub branch: String,
     pub base: String,
     hooks: PathBuf,
+    slot: Slot,
     /// What to commit what is left with if the worktree goes before its work was committed
     /// (see [`Worktree::keep_unfinished`]).
     unfinished: Option<String>,
@@ -178,6 +182,140 @@ const ROOT_CACHE_DIRS: &[&str] = &["target"];
 const CACHE_FILES: &[&str] = &[".DS_Store", "Thumbs.db", ".coverage", ".eslintcache"];
 const CACHE_ENDINGS: &[&str] = &[".pyc", ".pyo"];
 
+fn entry_at(path: &Path) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
+    }
+}
+
+fn root_caches_in(dir: &Path) -> Result<Vec<&'static str>> {
+    let mut caches = Vec::new();
+    for &name in ROOT_CACHE_DIRS.iter().chain(CACHE_DIRS) {
+        if entry_at(&dir.join(name))?.is_some_and(|entry| entry.is_dir()) {
+            caches.push(name);
+        }
+    }
+    Ok(caches)
+}
+
+fn tracks_cache(listing: &str, name: &str) -> bool {
+    listing.split(char::from(0)).any(|path| {
+        let top = path.split('/').next().unwrap_or_default();
+        if cfg!(windows) {
+            top.eq_ignore_ascii_case(name)
+        } else {
+            top == name
+        }
+    })
+}
+
+/// Kept outside the checkout so the slot stays reserved until cleanup finishes, even
+/// across agents sharing the same paths or a change to the folder's repository.
+struct Slot {
+    cache: PathBuf,
+    _lock: File,
+}
+
+impl Slot {
+    async fn take(repo: &Path, root: &Path, hooks: &Path, branch: &str) -> Result<(PathBuf, Self)> {
+        let peer = match branch.strip_prefix("p2p/").and_then(|b| b.split_once('/')) {
+            Some((peer, _)) => {
+                anyhow::ensure!(
+                    crate::profile::name_ok(peer) && !peer.ends_with('.'),
+                    "invalid worktree peer {peer:?}"
+                );
+                root.join(peer)
+            }
+            // Standalone callers can also create worktrees on non-task branches.
+            None => root.join(".other").join(branch_part(branch)),
+        };
+        let cache = peer.join(".cache");
+        fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+        let resolved = peer.canonicalize()?;
+        let listing = git(repo, hooks, &["worktree", "list", "--porcelain", "-z"]).await?;
+        let registered: Vec<_> = listing
+            .split(char::from(0))
+            .filter_map(|field| field.strip_prefix("worktree "))
+            .filter_map(|path| {
+                let path = Path::new(path);
+                let name = path.file_name()?;
+                (path.parent()?.canonicalize().ok()? == resolved).then_some(name)
+            })
+            .collect();
+        for n in 1_u64.. {
+            let name = n.to_string();
+            if registered.contains(&std::ffi::OsStr::new(&name)) {
+                continue;
+            }
+            let lock_path = cache.join(format!("{n}.lock"));
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .with_context(|| format!("opening {}", lock_path.display()))?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).with_context(|| format!("locking {}", lock_path.display()));
+                }
+            }
+            let path = peer.join(&name);
+            match clear_slot(&path) {
+                Ok(true) => {
+                    return Ok((
+                        path,
+                        Self {
+                            cache: cache.join(name),
+                            _lock: lock,
+                        },
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "could not clear worktree path {}: {error:#}",
+                    path.display()
+                ),
+            }
+        }
+        unreachable!("worktree slot numbers exhausted")
+    }
+}
+
+/// Check for worktrees of other repositories too. Git can remove its registration yet
+/// leave a directory with open files on Windows, so a dangling gitfile isn't a checkout.
+fn clear_slot(path: &Path) -> Result<bool> {
+    let Some(entry) = entry_at(path)? else {
+        return Ok(true);
+    };
+    if !entry.is_dir() {
+        return Ok(false);
+    }
+    let marker = path.join(".git");
+    if let Some(entry) = entry_at(&marker)? {
+        if !entry.is_file() {
+            return Ok(false);
+        }
+        let gitfile =
+            fs::read_to_string(&marker).with_context(|| format!("reading {}", marker.display()))?;
+        let Some(git_dir) = gitfile
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("gitdir: "))
+        else {
+            return Ok(false);
+        };
+        if entry_at(&path.join(git_dir))?.is_some() {
+            return Ok(false);
+        }
+    }
+    fs::remove_dir_all(path)?;
+    Ok(true)
+}
+
 /// The part of new file `path` that is a build or tool cache: its cache folder
 /// (`scripts/__pycache__/`), or the file itself; none if it isn't in one. A folder named
 /// like a cache that the base commit has (`tracked` says) is the project's own.
@@ -282,7 +420,7 @@ pub fn markers_named(found: &[Markers]) -> String {
 }
 
 impl Worktree {
-    /// Adds a worktree of `repo`'s current commit on new branch `branch`, under `root`.
+    /// Adds a worktree of `repo`'s current commit on `branch`, under the folder's `root`.
     pub async fn create(repo: &Path, root: &Path, branch: &str) -> Result<Self> {
         let hooks = root.join(".no-hooks");
         std::fs::create_dir_all(&hooks).with_context(|| format!("creating {}", hooks.display()))?;
@@ -293,7 +431,7 @@ impl Worktree {
         };
         let git_lock = lock_of(repo, common)?;
         let guard = git_lock.lock().await;
-        let path = root.join(branch.replace('/', "-"));
+        let (path, slot) = Slot::take(repo, root, &hooks, branch).await?;
         let path_arg = path.to_string_lossy().into_owned();
         git(
             repo,
@@ -302,20 +440,24 @@ impl Worktree {
         )
         .await?;
         drop(guard);
-        Ok(Self {
+        let wt = Self {
             repo: repo.to_owned(),
             git_lock,
             path,
             branch: branch.to_owned(),
             base: base.to_owned(),
             hooks,
+            slot,
             unfinished: None,
-        })
+        };
+        wt.restore_caches().await?;
+        Ok(wt)
     }
 
     /// [`Worktree::create`] on branch `branch`, or `branch-2`, `branch-3`… when an earlier
     /// task already has that name: task ids start again in each run of a CLI boss, so a
-    /// resumed run can come back within the same second as the run before it.
+    /// resumed run can come back within the same second as the run before it. The path is
+    /// still the lowest available slot for the peer, regardless of the branch's suffix.
     pub async fn create_unique(repo: &Path, root: &Path, branch: &str) -> Result<Self> {
         let mut n = 1;
         loop {
@@ -342,13 +484,13 @@ impl Worktree {
         let common = git(repo, &hooks, &["rev-parse", "--git-common-dir"]).await?;
         let git_lock = lock_of(repo, common.trim())?;
         let guard = git_lock.lock().await;
-        let path = root.join(format!("pr-{}", uuid::Uuid::new_v4().simple()));
-        let path_arg = path.to_string_lossy();
         let branch_ref = format!("refs/heads/{branch}");
         let local = git(repo, &hooks, &["rev-parse", "--verify", &branch_ref]).await?;
         if local.trim() != head {
             bail!("the local branch {branch} moved on from the pull request's head");
         }
+        let (path, slot) = Slot::take(repo, root, &hooks, branch).await?;
+        let path_arg = path.to_string_lossy();
         git(
             repo,
             &hooks,
@@ -356,15 +498,84 @@ impl Worktree {
         )
         .await?;
         drop(guard);
-        Ok(Self {
+        let wt = Self {
             repo: repo.to_owned(),
             git_lock,
             path,
             branch: branch.to_owned(),
             base: head.to_owned(),
             hooks,
+            slot,
             unfinished: None,
-        })
+        };
+        wt.restore_caches().await?;
+        Ok(wt)
+    }
+
+    async fn restore_caches(&self) -> Result<()> {
+        let caches = root_caches_in(&self.slot.cache)?;
+        if caches.is_empty() {
+            return Ok(());
+        }
+        let base = git(
+            &self.path,
+            &self.hooks,
+            &["ls-tree", "--name-only", "-z", &self.base],
+        )
+        .await?;
+        for name in caches {
+            let saved = self.slot.cache.join(name);
+            let dest = self.path.join(name);
+            if tracks_cache(&base, name) || entry_at(&dest)?.is_some() {
+                fs::remove_dir_all(&saved)
+                    .with_context(|| format!("discarding saved cache {}", saved.display()))?;
+            } else {
+                fs::rename(&saved, &dest)
+                    .with_context(|| format!("restoring cache {}", dest.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_caches(&self) -> Result<()> {
+        let mut caches = root_caches_in(&self.path)?;
+        if caches.is_empty() {
+            return Ok(());
+        }
+        let base = git_blocking(
+            &self.path,
+            &self.hooks,
+            &["ls-tree", "--name-only", "-z", &self.base],
+        )?;
+        // A PR merge can bring tracked files into a cache-named folder after checkout.
+        let paths: Vec<_> = caches
+            .iter()
+            .map(|name| {
+                if cfg!(windows) {
+                    format!(":(icase){name}")
+                } else {
+                    (*name).to_owned()
+                }
+            })
+            .collect();
+        let mut args = vec!["ls-files", "-z", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let index = git_blocking(&self.path, &self.hooks, &args)?;
+        caches.retain(|name| !tracks_cache(&base, name) && !tracks_cache(&index, name));
+        if !caches.is_empty() {
+            fs::create_dir_all(&self.slot.cache)
+                .with_context(|| format!("creating {}", self.slot.cache.display()))?;
+        }
+        for name in caches {
+            let source = self.path.join(name);
+            if let Err(error) = fs::rename(&source, self.slot.cache.join(name)) {
+                eprintln!(
+                    "could not save worktree cache {}: {error}",
+                    source.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Merges the fetched base commit without committing, even on a fast-forward.
@@ -399,8 +610,8 @@ impl Worktree {
             bail!("Git didn't merge the expected base commit");
         }
         if !conflicts.is_empty() {
-            // Snapshot Git's merge, including its markers, to stage only the resolution later.
-            git(&self.path, &self.hooks, &["add", "-A"]).await?;
+            // Snapshot Git's merge and its markers, without staging any restored caches.
+            git(&self.path, &self.hooks, &["add", "-u"]).await?;
         }
         let tree = self.resolution_tree().await?;
         Ok(Some(PendingMerge { conflicts, tree }))
@@ -478,6 +689,28 @@ impl Worktree {
     /// Commits exactly the verified tree on the pinned head, not any model commits.
     pub(crate) async fn commit_pull_changes(&self, tree: &str, message: &str) -> Result<String> {
         self.commit_pull_tree(tree, None, message).await
+    }
+
+    /// The files changed by a pull request update, relative to its pinned head.
+    pub(crate) async fn pull_changed_files(&self, commit: &str) -> Result<Vec<String>> {
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &self.base,
+                commit,
+                "--",
+            ],
+        )
+        .await?;
+        Ok(paths
+            .split_terminator(char::from(0u8))
+            .map(str::to_owned)
+            .collect())
     }
 
     pub(crate) async fn commit_merge(
@@ -976,21 +1209,25 @@ pub(crate) async fn read_note_under(
 }
 
 impl Drop for Worktree {
-    /// Commits what is left if asked to (see [`Worktree::keep_unfinished`]), then removes the
-    /// worktree folder; the branch (and its commits) stays in the repository.
+    /// Commits what is left if asked, puts the slot's caches aside, then removes the worktree.
     fn drop(&mut self) {
         if let Some(message) = self.unfinished.take() {
             let _ = self.commit_left(&message);
         }
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.repo)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Err(error) = self.save_caches() {
+            eprintln!(
+                "could not save caches from {}: {error:#}",
+                self.path.display()
+            );
+        }
+        let path = self.path.to_string_lossy();
+        if let Err(error) = git_blocking(
+            &self.repo,
+            &self.hooks,
+            &["worktree", "remove", "--force", &path],
+        ) {
+            eprintln!("could not remove worktree {path}: {error:#}");
+        }
     }
 }
 
@@ -1066,6 +1303,204 @@ mod tests {
         assert_ne!(first.path, second.path);
     }
 
+    fn write_file(dir: &Path, path: &str, text: &str) {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sequential_tasks_reuse_the_path_and_only_its_top_level_caches() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let folder = trees.path().join("app");
+        let first = Worktree::create_unique(repo.path(), &folder, "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let peer = folder.join("boss");
+        assert_eq!(first.path, peer.join("1"));
+        let caches = ["target/warm", "node_modules/warm", ".venv/warm"];
+        let other = [
+            "scratch.txt",
+            "nested/target/cold",
+            "nested/node_modules/cold",
+            ".coverage",
+        ];
+        for path in caches.into_iter().chain(other) {
+            write_file(&first.path, path, path);
+        }
+        drop(first);
+        assert!(!peer.join("1").exists());
+        for path in caches {
+            assert_eq!(
+                fs::read_to_string(peer.join(".cache/1").join(path)).unwrap(),
+                path
+            );
+        }
+
+        let next = Worktree::create_unique(repo.path(), &folder, "p2p/boss/2-1")
+            .await
+            .unwrap();
+        assert_eq!(next.path, peer.join("1"));
+        for path in caches {
+            assert_eq!(fs::read_to_string(next.path.join(path)).unwrap(), path);
+            assert!(!peer.join(".cache/1").join(path).exists());
+        }
+        for path in other {
+            assert!(!next.path.join(path).exists(), "{path} carried over");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_tasks_take_the_lowest_free_slot_and_peers_have_separate_caches() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let root = trees.path();
+        let first = Worktree::create(repo.path(), root, "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let second = Worktree::create(repo.path(), root, "p2p/boss/2-1")
+            .await
+            .unwrap();
+        assert_eq!(first.path, root.join("boss/1"));
+        assert_eq!(second.path, root.join("boss/2"));
+        write_file(&first.path, "target/warm", "first");
+        write_file(&second.path, "target/warm", "second");
+        drop(first);
+
+        let other = Worktree::create(repo.path(), root, "p2p/reviewer/1-1")
+            .await
+            .unwrap();
+        assert_eq!(other.path, root.join("reviewer/1"));
+        assert!(!other.path.join("target").exists());
+        let next = Worktree::create(repo.path(), root, "p2p/boss/3-1")
+            .await
+            .unwrap();
+        assert_eq!(next.path, root.join("boss/1"));
+        assert_eq!(
+            fs::read_to_string(next.path.join("target/warm")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(second.path.join("target/warm")).unwrap(),
+            "second"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_request_worktrees_take_slots_from_the_same_pool_as_tasks() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let root = trees.path();
+        let branch = "p2p/boss/1-1";
+        let first = Worktree::create(repo.path(), root, branch).await.unwrap();
+        let head = first.base.clone();
+        write_file(&first.path, "target/warm", "warm");
+        drop(first);
+
+        let pull = Worktree::for_pull_request(repo.path(), root, branch, &head)
+            .await
+            .unwrap();
+        assert_eq!(pull.path, root.join("boss/1"));
+        assert_eq!(
+            fs::read_to_string(pull.path.join("target/warm")).unwrap(),
+            "warm"
+        );
+        let next = Worktree::create(repo.path(), root, "p2p/boss/2-1")
+            .await
+            .unwrap();
+        assert_eq!(next.path, root.join("boss/2"));
+        assert!(!next.path.join("target").exists());
+    }
+
+    #[tokio::test]
+    async fn unheld_worktrees_are_skipped_and_left_untouched() {
+        let other = repo().await;
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let peer = trees.path().join("boss");
+        fs::create_dir_all(&peer).unwrap();
+        for (dir, number) in [(repo.path(), "1"), (other.path(), "2")] {
+            let path = peer.join(number);
+            git(
+                dir,
+                &dir.join("hooks"),
+                &["worktree", "add", "--detach", path.to_str().unwrap()],
+            )
+            .await
+            .unwrap();
+            write_file(&path, "scratch.txt", number);
+            write_file(&path, "target/warm", number);
+        }
+
+        let next = Worktree::create(repo.path(), trees.path(), "p2p/boss/1-1")
+            .await
+            .unwrap();
+        assert_eq!(next.path, peer.join("3"));
+        assert!(!next.path.join("target").exists());
+        drop(next);
+        for number in ["1", "2"] {
+            assert!(peer.join(number).join(".git").is_file());
+            for file in ["scratch.txt", "target/warm"] {
+                assert_eq!(
+                    fs::read_to_string(peer.join(number).join(file)).unwrap(),
+                    number
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_left_after_git_removed_its_worktree_is_cleaned_and_reused() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let root = trees.path();
+        let first = Worktree::create(repo.path(), root, "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let path = first.path.clone();
+        let gitfile = fs::read_to_string(path.join(".git")).unwrap();
+        drop(first);
+        // Simulate Git removing its registration but leaving files open on Windows.
+        write_file(&path, ".git", &gitfile);
+        write_file(&path, "leftover.txt", "left behind");
+
+        let next = Worktree::create(repo.path(), root, "p2p/boss/2-1")
+            .await
+            .unwrap();
+        assert_eq!(next.path, path);
+        assert!(!path.join("leftover.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_saved_cache_is_discarded_when_the_new_checkout_tracks_its_name() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let root = trees.path();
+        let first = Worktree::create(repo.path(), root, "p2p/boss/1-1")
+            .await
+            .unwrap();
+        write_file(&first.path, "target/warm", "warm");
+        drop(first);
+        let saved = root.join("boss/.cache/1/target");
+        assert!(saved.join("warm").is_file());
+        write_file(repo.path(), "target/project.txt", "tracked");
+        commit_all(repo.path(), &repo.path().join("hooks"), "Track target").await;
+
+        let next = Worktree::create(repo.path(), root, "p2p/boss/2-1")
+            .await
+            .unwrap();
+        assert_eq!(next.path, root.join("boss/1"));
+        assert_eq!(
+            fs::read_to_string(next.path.join("target/project.txt")).unwrap(),
+            "tracked"
+        );
+        assert!(!next.path.join("target/warm").exists());
+        assert!(!saved.exists());
+        drop(next);
+        assert!(!saved.exists(), "a tracked directory must not be saved");
+    }
+
     async fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let hooks = dir.path().join("hooks");
@@ -1128,6 +1563,7 @@ mod tests {
         std::fs::rename(ours.path.join("a.txt"), ours.path.join("ours.txt")).unwrap();
         let (work, _) = ours.commit("Rename to ours.txt").await.unwrap();
         let head = work.commit.unwrap();
+        write_file(&ours.path, "target/warm", "warm");
         drop(ours);
 
         std::fs::rename(repo.path().join("a.txt"), repo.path().join("theirs.txt")).unwrap();
@@ -1138,6 +1574,7 @@ mod tests {
         let wt = Worktree::for_pull_request(repo.path(), root.path(), branch, &head)
             .await
             .unwrap();
+        assert!(wt.path.join("target/warm").is_file());
         let merge = wt.merge_base(base.trim()).await.unwrap().unwrap();
         assert!(merge.conflicts.iter().any(|name| name == "a.txt"));
         assert!(!wt.path.join("a.txt").exists());

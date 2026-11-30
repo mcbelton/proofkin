@@ -195,6 +195,8 @@
       <div class="feed" id="feed" role="log" aria-live="polite" aria-label="Activity" tabindex="0"></div>
       <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
 
+      <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Microsoft 365 conversation" tabindex="0" hidden></div>
+
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-top">
           <div class="segmented" role="radiogroup" aria-label="Send as">
@@ -278,7 +280,7 @@
             <div class="task-opts chat-ask-options">
               <div class="chat-ask-field">
                 <label for="chat-responder">Responder</label>
-                <select id="chat-responder" aria-describedby="chat-audience"></select>
+                <select id="chat-responder" aria-describedby="chat-workiq-hint chat-audience"></select>
               </div>
               <div class="chat-ask-field">
                 <label for="chat-model">Model</label>
@@ -288,7 +290,9 @@
                 <label for="chat-effort">Reasoning</label>
                 <select id="chat-effort"></select>
               </div>
+              <button type="button" class="btn small" id="chat-new-ask" hidden>New conversation</button>
             </div>
+            <p class="muted small" id="chat-workiq-hint" aria-live="polite" hidden></p>
           </fieldset>
           <p class="muted small chat-audience" id="chat-audience" aria-live="polite">Public: you and all connected, allowlisted peers.</p>
         </div>

@@ -1,7 +1,8 @@
-//! Private chat belongs to the local UI owner, not the public activity feed or task store.
+//! Private messages and Ask belong to the local UI owner, not the public activity feed.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::sync::atomic::Ordering;
 
 use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
@@ -14,10 +15,12 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
-use super::{ApiError, AppState, TaskBody, bad_request, now_ms, start_task_with};
+use super::{ApiError, AppState, TaskBody, bad_request, now_ms, standalone_task, start_task_with};
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
 use crate::llm::Provider;
+use crate::workiq::content::Source;
+use crate::workiq::conversation::Conversation;
 
 const LIMIT: usize = 200;
 
@@ -144,21 +147,35 @@ pub(super) async fn context_preview(
 #[serde(deny_unknown_fields)]
 pub(super) struct AskBody {
     target: String,
-    provider: Provider,
+    provider: Option<Provider>,
     prompt: String,
+    /// The last turn of a local Work IQ conversation. Leave out to ask without history.
+    conversation: Option<u64>,
     model: Option<String>,
     effort: Option<String>,
     lookup_context: Option<bool>,
     context_peers: Option<Vec<String>>,
 }
 
-/// Only the question is dispatched. Excerpts are a separate, one-shot reply to the owner.
+/// Model responders get only the question. Work IQ never goes through the model or
+/// peer dispatch paths, including the optional context lookup.
 pub(super) async fn ask(
     State(app): State<AppState>,
     body: Result<Json<AskBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
+    if body.target == "workiq" || body.target.starts_with("workiq:") {
+        return ask_workiq(&app, body).await.map(no_store);
+    }
+    if body.conversation.is_some() {
+        return Err(bad_request(
+            "Only a Microsoft 365 responder can continue this conversation.",
+        ));
+    }
     let responder = chat_responder(&body.target)?;
+    let provider = body
+        .provider
+        .ok_or_else(|| bad_request("Choose a model responder."))?;
     let lookup = body.lookup_context.unwrap_or(true);
     let previewed = if let Some(peers) = body.context_peers {
         if peers.len() > chat_context::MAX_SOURCES {
@@ -176,7 +193,7 @@ pub(super) async fn ask(
     };
     let body = TaskBody {
         target: body.target,
-        provider: body.provider,
+        provider,
         prompt: body.prompt,
         model: body.model,
         effort: body.effort,
@@ -212,6 +229,81 @@ pub(super) async fn ask(
     let mut reply = json!(task);
     reply["context"] = json!({ "status": status, "excerpts": excerpts });
     Ok(no_store(Json(reply)))
+}
+
+/// Citations are kept under Tasks along with the approved answer, not in evidence runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct WorkIqAnswer {
+    sources: Vec<Source>,
+    withheld: usize,
+}
+
+pub(super) type WorkIqConversations = VecDeque<(u64, Conversation)>;
+const MAX_CONVERSATIONS: usize = 32;
+
+async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiError> {
+    if body.provider.is_some()
+        || body.model.is_some()
+        || body.effort.is_some()
+        || body.lookup_context == Some(true)
+        || body.context_peers.is_some()
+    {
+        return Err(bad_request(
+            "Microsoft 365 answers directly, without a model or peer.",
+        ));
+    }
+    let prompt = body.prompt.trim();
+    if prompt.is_empty() {
+        return Err(bad_request("Enter a question for Microsoft 365."));
+    }
+    let agent = body.target.strip_prefix("workiq:");
+    let failed = |error: anyhow::Error| bad_request(crate::redact::redact(&format!("{error:#}")).0);
+    // Serialize local Asks so simultaneous tabs can't race the chat history or the budget.
+    let mut conversations = app.workiq_chat.lock().await;
+    let (holder, account) = app.profile_now().workiq_account().map_err(failed)?;
+    let previous = body
+        .conversation
+        .map(|id| {
+            conversations.iter().position(|(key, thread)| {
+            *key == id && thread.matches(&holder, &account, agent)
+        }).ok_or_else(|| bad_request(
+            "This Microsoft 365 conversation is no longer available. Start a new conversation.",
+        ))
+        })
+        .transpose()?;
+    let started_ms = now_ms();
+    let (thread, answer) = if let Some(index) = previous {
+        let answer = conversations[index]
+            .1
+            .ask(&holder, prompt)
+            .await
+            .map_err(failed)?;
+        (conversations.remove(index).unwrap().1, answer)
+    } else {
+        let mut thread = Conversation::new(&holder, account, agent).map_err(failed)?;
+        let answer = thread.ask(&holder, prompt).await.map_err(failed)?;
+        (thread, answer)
+    };
+    let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
+    conversations.push_back((id, thread));
+    if conversations.len() > MAX_CONVERSATIONS {
+        conversations.pop_front();
+    }
+    let mut task = standalone_task(id, Provider::Copilot, prompt.to_owned(), body.target, None);
+    task.workiq = true;
+    task.status = "done";
+    task.started_ms = started_ms;
+    task.finished_ms = Some(now_ms());
+    task.output = Some(answer.text);
+    task.workiq_ask = Some(WorkIqAnswer {
+        sources: answer.sources,
+        withheld: answer.withheld.total(),
+    });
+    app.add_task(task.clone());
+    app.send(json!({ "type": "task", "task": task }));
+    let mut reply = json!(task);
+    reply["conversation"] = json!(id);
+    Ok(Json(reply))
 }
 
 #[derive(Deserialize)]

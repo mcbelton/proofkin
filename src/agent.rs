@@ -71,6 +71,7 @@ impl PullTask<'_> {
 struct VerifiedPullTask {
     tree: String,
     details: String,
+    ci_reason: Option<String>,
     answers: Vec<ReviewAnswer>,
 }
 
@@ -137,7 +138,7 @@ pub struct AgentConfig {
     /// Its providers' models: the defaults and the ones tasks may ask for, told to peers
     /// (and, see [`crate::models`], the reason a task asking for another is refused).
     pub models: crate::models::Models,
-    /// Where per-task git worktrees are created (folders shared with `--worktrees`).
+    /// Where folders shared with `--worktrees` keep their numbered worktrees and caches.
     pub worktrees_dir: PathBuf,
     /// Runs the team plans of team steps peers hand this agent (none: it refuses them).
     pub team: Option<Arc<crate::team::TeamRunner>>,
@@ -262,6 +263,7 @@ pub enum Event {
         task_id: u64,
         step: String,
         state: Box<crate::plan::StepState>,
+        review: Option<crate::plan::ReviewRound>,
     },
     /// A task received from a peer finished (done, failed or cancelled) and its
     /// result was sent back.
@@ -4453,9 +4455,13 @@ impl Inner {
         if repo.path.canonicalize()? != share.path.canonicalize()? {
             bail!("the linked clone isn't the shared folder");
         }
-        let wt =
-            Worktree::for_pull_request(&repo.path, &self.worktrees_dir, &tip.branch, &tip.commit)
-                .await?;
+        let wt = Worktree::for_pull_request(
+            &repo.path,
+            &self.worktrees_dir.join(&share.name),
+            &tip.branch,
+            &tip.commit,
+        )
+        .await?;
         let result = self
             .run_pull_task(
                 id,
@@ -4576,6 +4582,7 @@ impl Inner {
         marker: &str,
     ) -> Option<String> {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
+        let redact = |text: &str| crate::redact::redact(text).0;
         let job = &check.name;
         report(&format!("fixing CI: {job}"));
         let result = async {
@@ -4592,7 +4599,7 @@ impl Inner {
             }
             let wt = Worktree::for_pull_request(
                 &repo.path,
-                &self.worktrees_dir,
+                &self.worktrees_dir.join(&share.name),
                 &tip.branch,
                 &tip.commit,
             )
@@ -4611,24 +4618,49 @@ impl Inner {
             let commit = wt
                 .commit_pull_changes(&fixed.tree, &format!("Fix CI: {job}"))
                 .await?;
+            let paths = wt
+                .pull_changed_files(&commit)
+                .await
+                .context("listing the files changed by the CI fix")?;
+            const MAX_FILES: usize = 30;
+            let listed = paths.len().min(MAX_FILES);
+            let mut files = conflicts_named(&paths[..listed]);
+            if paths.len() > listed {
+                files += &format!(", and {} more", paths.len() - listed);
+            }
             creds.push_pr_commit(&repo, &tip.branch, &tip.commit, &commit).await?;
-            let mut summary = format!(
-                "Fixed CI: `{job}`. {}
+            let reason = fixed.ci_reason.map_or_else(
+                || "The model gave no reason.".to_owned(),
+                |reason| format!("Reason: {reason}"),
+            );
+            let mut details = format!(
+                "{}
 
 The signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request.",
                 fixed.details,
             );
             if let Err(error) = Self::record_pull_update(&wt, opened.number, original, &commit).await {
-                summary += &format!(" Couldn't advance the local branch: {error:#}");
+                details += &format!(" Couldn't advance the local branch: {error:#}");
             }
+            let summary = format!(
+                "{}
+
+{reason}
+
+{}",
+                redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
+                redact(&details),
+            );
             Ok::<_, anyhow::Error>((commit, summary))
         }
         .await;
         let (head, summary) = match result {
             Ok((commit, summary)) => (Some(commit), summary),
-            Err(error) => (None, format!("CI needs a person: `{job}`. {error:#}")),
+            Err(error) => (
+                None,
+                redact(&format!("CI needs a person: `{job}`. {error:#}")),
+            ),
         };
-        let summary = crate::redact::redact(&summary).0;
         let body = format!(
             "{summary}
 
@@ -4637,7 +4669,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         match pulls.comment(&share.name, &tip.id, &body).await {
             Ok(()) => report(&summary),
             Err(error) => {
-                let why = crate::redact::redact(&format!("{error:#}")).0;
+                let why = redact(&format!("{error:#}"));
                 report(&format!("{summary}; couldn't comment on GitHub: {why}"));
             }
         }
@@ -4692,7 +4724,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             }
             let wt = Worktree::for_pull_request(
                 &repo.path,
-                &self.worktrees_dir,
+                &self.worktrees_dir.join(&share.name),
                 branch,
                 &conflict.head_commit,
             )
@@ -4899,27 +4931,61 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         };
         let work = async {
             for used in 1..=attempts {
-                self.send_progress(
-                    id,
-                    task_id,
-                    Progress {
-                        attempt: Some(used),
-                        attempts: Some(attempts),
-                        ..Progress::new(
-                            Phase::Running,
-                            format!("attempt {used} of {attempts}: the model is {action}"),
+                let progress = Progress {
+                    attempt: Some(used),
+                    attempts: Some(attempts),
+                    ..Progress::new(
+                        Phase::Running,
+                        format!("attempt {used} of {attempts}: the model is {action}"),
+                    )
+                };
+                self.send_progress(id, task_id, progress.clone());
+                let activity = (provider == Provider::Copilot).then(ActivityReporter::default);
+                let ran = if let Some(activity) = &activity {
+                    activity
+                        .during(
+                            executor.execute_with_activity(&task, &ctx, Some(activity)),
+                            |activity| {
+                                self.send_progress(
+                                    id,
+                                    task_id,
+                                    Progress {
+                                        activity: Some(activity),
+                                        ..progress.clone()
+                                    },
+                                );
+                            },
                         )
-                    },
-                );
-                let ran = match executor.execute(&task, &ctx).await {
+                        .await
+                } else {
+                    executor.execute(&task, &ctx).await
+                };
+                let ran = match ran {
                     Ok(ran) => ran,
                     Err(error) if used < attempts => {
+                        let changes = if activity.is_some() {
+                            match wt.diff_stat().await {
+                                Ok(stat) => Some(stat),
+                                Err(error) => {
+                                    eprintln!(
+                                        "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                                        self.name
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let (checks, notes) = activity
+                            .as_ref()
+                            .map_or_else(Default::default, ActivityReporter::handoff);
                         task.prompt = crate::evidence::resume_prompt(
                             &asked,
                             &format!("{error:#}"),
-                            None,
-                            &[],
-                            &[],
+                            changes.as_deref(),
+                            &checks,
+                            &notes,
                         );
                         continue;
                     }
@@ -4981,9 +5047,14 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 } else {
                     format!("Checks passed: {}.", conflicts_named(&task.checks))
                 };
+                let ci_reason = match work {
+                    PullTask::Ci(_) => FailedCheck::fix_reason(&ran.output),
+                    _ => None,
+                };
                 return Ok(VerifiedPullTask {
                     tree,
                     details: format!("Model: {model}. {passed}"),
+                    ci_reason,
                     answers,
                 });
             }
@@ -5087,6 +5158,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     task_id,
                     step: step.to_owned(),
                     state: Box::new(state.clone()),
+                    review: update.review.cloned(),
                 },
             };
             let _ = self.events.send(event);
@@ -5515,9 +5587,13 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let branch = format!("p2p/{}/{task_id}-{stamp}", branch_part(from));
-            let mut wt = Worktree::create_unique(&share.path, &self.worktrees_dir, &branch)
-                .await
-                .context("creating the task's worktree")?;
+            let mut wt = Worktree::create_unique(
+                &share.path,
+                &self.worktrees_dir.join(&share.name),
+                &branch,
+            )
+            .await
+            .context("creating the task's worktree")?;
             // If the task stops before its work is committed (it is cancelled, or this agent
             // stops), what the model changed stays on the task's branch.
             let (subject, own) = commit_subject(task);

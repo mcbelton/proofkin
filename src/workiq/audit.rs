@@ -21,7 +21,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::client::{Class, RequestIds, ToolResult, WorkIqError, WorkIqErrorKind};
-use super::content::{Audience, summarize};
+use super::content::{Audience, summarize, summarize_ask};
 use super::document::failure;
 use crate::profile::{Profile, WorkIqBudget};
 
@@ -61,6 +61,8 @@ pub enum Purpose {
     /// A task of a peer or a worker, through this agent's Work IQ gateway.
     Gateway,
     Doctor,
+    /// A question from the owner's Work IQ conversation.
+    ChatAsk,
     /// A command the owner ran.
     Command,
     /// A sign-off notice in Microsoft 365 (docs/work-iq.md, section 7): for a plan's sign-off,
@@ -79,6 +81,7 @@ impl Purpose {
             Purpose::SpecImport => "spec-import",
             Purpose::Gateway => "gateway",
             Purpose::Doctor => "doctor",
+            Purpose::ChatAsk => "chat-ask",
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
         }
@@ -140,7 +143,7 @@ pub struct Entry {
     /// Unix time in milliseconds when the call began.
     pub ts_ms: i64,
     pub tool: String,
-    /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `command` or `notice`.
+    /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`, `command` or `notice`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,7 +521,12 @@ impl Pending<'_> {
                 };
                 self.entry.outcome = outcome.to_owned();
                 self.entry.set_ids(&done.ids);
-                if let Some(summary) = summarize(done, &self.audience) {
+                let summary = if self.entry.tool == "ask" {
+                    summarize_ask(done, &self.audience)
+                } else {
+                    summarize(done, &self.audience)
+                };
+                if let Some(summary) = summary {
                     self.entry.results = Some(summary.results);
                     self.entry.withheld = Some(summary.withheld);
                     self.entry.labels = summary.labels;

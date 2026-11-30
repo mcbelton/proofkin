@@ -23,6 +23,8 @@ const COMMANDS: &str = "\
 commands:
   <text>                                broadcast a chat message
   /ask <provider> [--model <name>] [--effort <level>] <prompt>  run a task locally (provider: copilot|claude|codex; level: minimal|low|medium|high|xhigh|max)
+  /ask-m365 [agent=<id>] <question>     ask Microsoft 365 with your Work IQ sign-in; follow-ups keep the conversation
+  /ask-m365 --new                       start a new Microsoft 365 conversation
   /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it; @#any: the least busy peer on your allowlist that can run it
   /tasks                                list your running tasks
   /cancel <n>                           cancel your running task n (the peer stops it too)
@@ -6069,6 +6071,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
     });
 
     let tasks = RunningTasks::default();
+    let mut m365 = None;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = stdin.next_line().await? {
         let line = line.trim();
@@ -6434,6 +6437,14 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     },
                 }
             }
+            "/ask-m365" => {
+                if rest.trim() == "--new" {
+                    m365 = None;
+                    println!("New Microsoft 365 conversation.");
+                } else if let Err(failure) = ask_m365(&profile, &mut m365, rest).await {
+                    eprintln!("{}", proofkin::redact::redact(&format!("{failure:#}")).0);
+                }
+            }
             "/ask" => match (parse_task(rest), &executor) {
                 (Err(e), _) => eprintln!("{e:#}"),
                 (Ok(_), None) => eprintln!("no local providers; start with --providers"),
@@ -6494,6 +6505,64 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         workers.stop_all().await;
     }
     agent.shutdown().await;
+    Ok(())
+}
+
+async fn ask_m365(
+    profile: &Profile,
+    conversation: &mut Option<proofkin::workiq::conversation::Conversation>,
+    rest: &str,
+) -> Result<()> {
+    use proofkin::workiq::conversation::Conversation;
+
+    const USAGE: &str = "usage: /ask-m365 [agent=<id>] <question> (or /ask-m365 --new)";
+    let rest = rest.trim();
+    let (first, question) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let explicit = first.strip_prefix("agent=").or_else(|| {
+        // Brackets also let the optional id be distinct from the first word of the question.
+        first.strip_prefix('[')?.strip_suffix(']')
+    });
+    let question = if explicit.is_some() {
+        question.trim()
+    } else {
+        rest
+    };
+    if question.is_empty() {
+        bail!("{USAGE}");
+    }
+    let (holder, account) = profile.reload()?.workiq_account()?;
+    let agent = explicit.or_else(|| conversation.as_ref().and_then(Conversation::agent_id));
+    if !conversation
+        .as_ref()
+        .is_some_and(|thread| thread.matches(&holder, &account, agent))
+    {
+        *conversation = Some(Conversation::new(&holder, account, agent)?);
+    }
+    let thread = conversation.as_mut().expect("there is a conversation");
+    let name = thread.agent_id().map_or_else(
+        || "Microsoft 365 Copilot (Work IQ)".to_owned(),
+        |id| format!("Microsoft 365 agent {id} (Work IQ)"),
+    );
+    println!("Asking {name}…");
+    let answer = thread.ask(&holder, question).await?;
+    println!("=== {name} ===");
+    if !answer.text.is_empty() {
+        println!("{}", answer.text);
+    } else if answer.withheld.total() == 0 {
+        println!("Work IQ returned no answer to show.");
+    }
+    if !answer.sources.is_empty() {
+        println!("Sources:");
+        for source in answer.sources {
+            let link = source
+                .link
+                .map_or_else(String::new, |url| format!(" {url}"));
+            println!("  - {}{link}", source.title);
+        }
+    }
+    if let Some(line) = answer.withheld.line() {
+        println!("{line}");
+    }
     Ok(())
 }
 

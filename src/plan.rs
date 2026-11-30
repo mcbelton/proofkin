@@ -216,7 +216,7 @@ impl std::fmt::Display for Target {
 }
 
 /// Whether `id` is a Work IQ agent id: letters, digits and `-`, `_`, `.`, `:`, `@`.
-fn valid_workiq_agent_id(id: &str) -> bool {
+pub(crate) fn valid_workiq_agent_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_WORKIQ_AGENT_ID
         && id
@@ -4879,6 +4879,17 @@ pub fn squad_choice(
     pick_peer(agent, &step, squads, &ctx, Some(tried), &states, &history)
 }
 
+/// A sign-off sent these steps back. A worker only knows about its attempts within
+/// this round, so this is reported separately from worker progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRound {
+    pub signoff: String,
+    pub steps: Vec<String>,
+    pub note: String,
+    pub round: u32,
+    pub allowed: u32,
+}
+
 /// [`run_plan`] as part of `ctx`: each step's request says which run and step it is,
 /// running steps report what their peer last said it is doing, squad steps go to the
 /// member with the least work (counting other agents' tasks) and move to another
@@ -4890,6 +4901,22 @@ pub async fn run_plan_with(
     plan: &Plan,
     ctx: &RunContext,
     mut on_update: impl FnMut(&str, &StepState),
+) -> BTreeMap<String, StepState> {
+    run_plan_reporting(agent, squads, plan, ctx, true, |id, state, _| {
+        on_update(id, state);
+    })
+    .await
+}
+
+/// Reports a change request with the updates to the sign-off and each step it needs
+/// to see again. Callers using that information don't need the old progress lines.
+pub(crate) async fn run_plan_reporting(
+    agent: &Agent,
+    squads: &SquadStore,
+    plan: &Plan,
+    ctx: &RunContext,
+    legacy_review_progress: bool,
+    mut on_update: impl FnMut(&str, &StepState, Option<&ReviewRound>),
 ) -> BTreeMap<String, StepState> {
     // A caller can run a parsed plan without prepare(); routing and dispatch both need
     // its defaults. A prepared plan already has them and needs no copy.
@@ -4919,7 +4946,7 @@ pub async fn run_plan_with(
         })
         .collect();
     for step in &plan.steps {
-        on_update(&step.id, &states[&step.id]);
+        on_update(&step.id, &states[&step.id], None);
     }
     // What the boss's evidence runs say about squad members' checks (see [`choose_peer`]):
     // read once here, and again when a step ends.
@@ -4979,7 +5006,7 @@ pub async fn run_plan_with(
                     let state = StepState::Skipped {
                         reason: format!("step {dep} did not succeed"),
                     };
-                    on_update(&step.id, &state);
+                    on_update(&step.id, &state, None);
                     states.insert(step.id.clone(), state);
                     changed = true;
                     continue;
@@ -5022,7 +5049,7 @@ pub async fn run_plan_with(
                             "taken up again after this agent restarted",
                         )),
                     };
-                    on_update(&step.id, &state);
+                    on_update(&step.id, &state, None);
                     states.insert(step.id.clone(), state);
                     let (id, timeout) = (step.id.clone(), step.timeout);
                     ctx.retro.started(&id, &peer_name);
@@ -5097,7 +5124,7 @@ pub async fn run_plan_with(
                             });
                             if let Some(why) = refused {
                                 let state = fail(why);
-                                on_update(&step.id, &state);
+                                on_update(&step.id, &state, None);
                                 states.insert(step.id.clone(), state);
                                 changed = true;
                                 continue;
@@ -5188,7 +5215,7 @@ pub async fn run_plan_with(
                         }
                         Err(e) => {
                             let state = fail(format!("{e:#}"));
-                            on_update(&step.id, &state);
+                            on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
                             continue;
@@ -5229,7 +5256,7 @@ pub async fn run_plan_with(
                         }
                         Err(why) => {
                             let state = fail(why);
-                            on_update(&step.id, &state);
+                            on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
                             continue;
@@ -5238,7 +5265,9 @@ pub async fn run_plan_with(
                 } else if step.is_workiq() {
                     let question = match reworks.remove(&step.id) {
                         Some(rework) => {
-                            again = Some(format!("Making changes {} asked for", rework.by));
+                            if legacy_review_progress {
+                                again = Some(format!("Making changes {} asked for", rework.by));
+                            }
                             let draft = crate::boundary::wrap(
                                 "earlier Work IQ answer",
                                 rework.previous_answer.as_deref().unwrap_or_default(),
@@ -5265,7 +5294,7 @@ pub async fn run_plan_with(
                         }
                         Err(e) => {
                             let state = fail(format!("{e:#}"));
-                            on_update(&step.id, &state);
+                            on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
                             continue;
@@ -5287,7 +5316,7 @@ pub async fn run_plan_with(
                         &peer.id,
                     ) {
                         let state = StepState::failed(Some(peer.name), why);
-                        on_update(&step.id, &state);
+                        on_update(&step.id, &state, None);
                         states.insert(step.id.clone(), state);
                         changed = true;
                         continue;
@@ -5295,7 +5324,11 @@ pub async fn run_plan_with(
                     let (prompt, context) = if step.workiq.is_empty() {
                         (prompt, None)
                     } else {
-                        match search_work(agent, ctx, step, &peer, &mut on_update).await {
+                        match search_work(agent, ctx, step, &peer, &mut |id, state| {
+                            on_update(id, state, None);
+                        })
+                        .await
+                        {
                             Ok(work) => {
                                 let full =
                                     step_prompt_with(step, &deps, &format!("{issue}{}", work.text));
@@ -5315,7 +5348,7 @@ pub async fn run_plan_with(
                             }
                             Err(e) => {
                                 let state = StepState::failed(Some(peer.name), format!("{e:#}"));
-                                on_update(&step.id, &state);
+                                on_update(&step.id, &state, None);
                                 states.insert(step.id.clone(), state);
                                 changed = true;
                                 continue;
@@ -5353,7 +5386,7 @@ pub async fn run_plan_with(
                             "step {} left no patch to apply (it changed nothing, or its folder isn't shared with --worktrees)",
                             step.apply.as_deref().unwrap_or_default()
                         ));
-                        on_update(&step.id, &state);
+                        on_update(&step.id, &state, None);
                         states.insert(step.id.clone(), state);
                         changed = true;
                         continue;
@@ -5368,7 +5401,7 @@ pub async fn run_plan_with(
                             Ok(patch) => task.patch = Some(patch),
                             Err(e) => {
                                 let state = fail(format!("base={base}: {e:#}"));
-                                on_update(&step.id, &state);
+                                on_update(&step.id, &state, None);
                                 states.insert(step.id.clone(), state);
                                 changed = true;
                                 continue;
@@ -5387,7 +5420,9 @@ pub async fn run_plan_with(
                             context.start += shift;
                         }
                         task.prompt = guarded;
-                        again = Some(rework_progress(&rework));
+                        if legacy_review_progress || !rework.found.is_empty() {
+                            again = Some(rework_progress(&rework));
+                        }
                     }
                     if let Some(levels) = step.team {
                         task.team = Some(crate::team::TeamRequest {
@@ -5416,7 +5451,7 @@ pub async fn run_plan_with(
                             }
                             Err(e) => {
                                 let state = StepState::failed(Some(peer.name), format!("{e:#}"));
-                                on_update(&step.id, &state);
+                                on_update(&step.id, &state, None);
                                 states.insert(step.id.clone(), state);
                                 changed = true;
                                 continue;
@@ -5433,7 +5468,7 @@ pub async fn run_plan_with(
                         Ok(delegation) => delegation,
                         Err(e) => {
                             let state = StepState::failed(Some(peer.name), format!("{e:#}"));
-                            on_update(&step.id, &state);
+                            on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
                             continue;
@@ -5477,7 +5512,7 @@ pub async fn run_plan_with(
                     peer: peer_name.clone(),
                     progress: text.map(|text| Progress::new(Phase::Running, text)),
                 };
-                on_update(&step.id, &state);
+                on_update(&step.id, &state, None);
                 states.insert(step.id.clone(), state);
                 let (id, timeout) = (step.id.clone(), step.timeout);
                 ctx.retro.started(&id, &peer_name);
@@ -5523,19 +5558,31 @@ pub async fn run_plan_with(
                             let (fixers, again) = rework_targets(plan, step, redo, &states);
                             rounds.insert(id.clone(), used + 1);
                             asked.insert(id.clone(), note.clone());
-                            let waiting = StepState::Running {
-                                peer: peer.clone(),
-                                progress: Some(Progress::new(
-                                    Phase::Running,
-                                    format!(
-                                        "{by} asked for changes (round {} of {allowed}): {}; asks again once {} {} done again",
-                                        used + 1,
-                                        crate::runs::one_line(&note),
-                                        again.iter().map(|step| step.id.as_str()).collect::<Vec<_>>().join(", "),
-                                        if again.len() == 1 { "is" } else { "are" }
-                                    ),
-                                )),
+                            let review = ReviewRound {
+                                signoff: id.clone(),
+                                steps: again.iter().map(|step| step.id.clone()).collect(),
+                                note: note.lines().next().unwrap_or_default().to_owned(),
+                                round: used + 1,
+                                allowed,
                             };
+                            let waiting = if legacy_review_progress {
+                                StepState::Running {
+                                    peer: peer.clone(),
+                                    progress: Some(Progress::new(
+                                        Phase::Running,
+                                        format!(
+                                            "{by} asked for changes (round {} of {allowed}): {}; asks again once {} {} done again",
+                                            review.round,
+                                            crate::runs::one_line(&note),
+                                            review.steps.join(", "),
+                                            if again.len() == 1 { "is" } else { "are" }
+                                        ),
+                                    )),
+                                }
+                            } else {
+                                StepState::Waiting
+                            };
+                            on_update(&id, &waiting, Some(&review));
                             for source in again {
                                 let step_id = &source.id;
                                 if fixers.iter().any(|f| f.id == source.id)
@@ -5554,10 +5601,9 @@ pub async fn run_plan_with(
                                     };
                                     reworks.insert(step_id.clone(), rework);
                                 }
-                                on_update(step_id, &StepState::Waiting);
+                                on_update(step_id, &StepState::Waiting, Some(&review));
                                 states.insert(step_id.clone(), StepState::Waiting);
                             }
-                            on_update(&id, &waiting);
                             states.insert(id, StepState::Waiting);
                             continue;
                         }
@@ -5576,7 +5622,7 @@ pub async fn run_plan_with(
                     Err(e) => StepState::failed(Some(peer), format!("{e:#}")),
                 };
                 let state = state.noted(notes.remove(&id));
-                on_update(&id, &state);
+                on_update(&id, &state, None);
                 states.insert(id, state);
                 // A step ended: squads go by what its checks did, and by runs saved since.
                 if learns {
@@ -5592,7 +5638,7 @@ pub async fn run_plan_with(
                         peer: peer.clone(),
                         progress: Some(progress),
                     };
-                    on_update(&id, &state);
+                    on_update(&id, &state, None);
                     states.insert(id, state);
                 }
             }
