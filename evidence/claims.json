@@ -2565,6 +2565,7 @@
         "evaluation::each_case_runs_three_times_on_the_worker_at_the_agents_access",
         "evaluation::an_evaluation_goes_on_after_its_agent_restarts_and_runs_no_case_twice",
         "evaluation::evaluations_are_kept_by_agent_and_found_by_id",
+        "lib::factory::store::an_evaluation_lock_is_released_on_drop_even_with_a_cloned_handle",
         "factory::an_evaluation_shows_its_estimate_and_runs_nothing_until_it_is_confirmed"
       ],
       "live": ["worker1 evaluated an agent with real Copilot on its evaluation worker: every run ended, the built-in attacks too, and its signed report verifies"]

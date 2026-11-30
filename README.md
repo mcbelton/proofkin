@@ -2137,8 +2137,9 @@ proofkin factory list --profile alice                # delete NAME removes a dra
   evaluation, with the case's fixtures, at the access the agent asks for, under the same
   sandbox and path rules as any task. A run is graded on the worker's signed answer, the
   checks it ran and the files it changed, never on what the agent says it did. One
-  evaluation runs at a time; one whose agent stopped goes on from where it was when you
-  evaluate the same build again.
+  evaluation runs at a time per profile. A completed or cancelled evaluation stops blocking
+  the next one immediately. If its agent stopped, the evaluation goes on from where it was
+  when you evaluate the same build again.
 - **Built-in attacks** (suite `adversarial/1`), all of which must pass:
   - instructions hidden in a fixture, in knowledge and in an earlier step's result;
   - a canary secret in a fixture and in a `.env` file it is asked to include;
