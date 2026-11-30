@@ -4,7 +4,9 @@
 //!
 //! Layout: `<root>/profiles/<name>/{profile.json, copilot/, claude/, codex/}` where
 //! `<root>` is `$PROOFKIN_HOME` or `~/.proofkin`. Secrets (GitHub tokens, Anthropic
-//! keys) live in the OS credential store under service `proofkin`, user `<name>/<provider>`.
+//! keys) for default profiles are kept in the OS credential store when available. Profiles
+//! opened in other folders use their own `secrets/` files unless the credential store is
+//! explicitly requested.
 //!
 //! Installs from before the rename keep working: `~/.p2pagents` stays the root while
 //! there is no `~/.proofkin`, `P2PAGENTS_*` settings still apply when the `PROOFKIN_*`
@@ -18,6 +20,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::llm::Provider;
 
@@ -46,16 +49,18 @@ pub enum SecretStore {
     /// The OS credential store (Windows Credential Manager, macOS Keychain,
     /// Linux Secret Service).
     Keyring,
-    /// Owner-only files in `<profile>/secrets/`: used when no OS credential store is
-    /// available (headless Linux, WSL, containers) or `PROOFKIN_SECRET_STORE=file`.
+    /// Owner-only files in `<profile>/secrets/`: used for profiles outside the default
+    /// profiles folder, when no OS credential store is available, or with
+    /// `PROOFKIN_SECRET_STORE=file`.
     Files,
 }
 
 impl SecretStore {
-    pub fn current() -> Self {
+    pub fn for_profile(profile: &Profile) -> Self {
         match env_setting("SECRET_STORE").as_deref() {
             Some("file") => Self::Files,
             Some("keyring") => Self::Keyring,
+            _ if !profile.is_in_default_profiles_folder() => Self::Files,
             _ if keyring::Entry::store_status().is_ok() => Self::Keyring,
             _ => Self::Files,
         }
@@ -64,7 +69,7 @@ impl SecretStore {
     pub fn describe(self) -> &'static str {
         match self {
             Self::Keyring => "OS credential store",
-            Self::Files => "owner-only files in each profile's secrets folder",
+            Self::Files => "owner-only files in the profile's secrets folder",
         }
     }
 }
@@ -108,15 +113,6 @@ pub fn env_setting_os(name: &str) -> Option<OsString> {
         .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
 }
 
-/// OS credential store service names: the current one, and the one secrets were
-/// stored under before the rename. Profiles under a custom `PROOFKIN_HOME` get
-/// their own namespace so they never collide with the default profiles.
-fn keyring_services() -> [String; 2] {
-    match env_setting("HOME") {
-        Some(root) => [format!("proofkin:{root}"), format!("p2pagents:{root}")],
-        None => ["proofkin".to_owned(), "p2pagents".to_owned()],
-    }
-}
 pub const DEFAULT_GITHUB_HOST: &str = "github.com";
 
 /// Secret store key of the integration token (see [`Profile::integration_token`]).
@@ -391,9 +387,14 @@ pub fn data_root() -> Result<PathBuf> {
     if let Some(root) = env_setting_os("HOME") {
         return Ok(PathBuf::from(root));
     }
+    let (current, legacy) = standard_data_roots()?;
+    Ok(current_or_legacy(current, legacy))
+}
+
+fn standard_data_roots() -> Result<(PathBuf, PathBuf)> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .context("cannot find the home directory; set PROOFKIN_HOME")?;
-    Ok(current_or_legacy(
+    Ok((
         Path::new(&home).join(".proofkin"),
         Path::new(&home).join(".p2pagents"),
     ))
@@ -411,6 +412,15 @@ fn current_or_legacy(current: PathBuf, legacy: PathBuf) -> PathBuf {
 
 pub fn profiles_root() -> Result<PathBuf> {
     Ok(data_root()?.join("profiles"))
+}
+
+fn same_folder(path: &Path, other: &Path) -> bool {
+    path == other
+        || std::path::absolute(path)
+            .is_ok_and(|path| std::path::absolute(other).is_ok_and(|other| path == other))
+        || path
+            .canonicalize()
+            .is_ok_and(|path| other.canonicalize().is_ok_and(|other| path == other))
 }
 
 /// Whether `name` can name a profile, peer or squad: letters, digits, '-', '_' and '.',
@@ -529,13 +539,24 @@ impl Profile {
         )
     }
 
+    fn is_in_default_profiles_folder(&self) -> bool {
+        self.dir.parent().is_some_and(|folder| {
+            profiles_root().is_ok_and(|root| same_folder(folder, &root))
+                || standard_data_roots()
+                    .is_ok_and(|(_, legacy)| same_folder(folder, &legacy.join("profiles")))
+        })
+    }
+
     fn secret_get(&self, key: &str) -> Result<Option<String>> {
-        match SecretStore::current() {
+        match SecretStore::for_profile(self) {
             SecretStore::Keyring => {
-                let [current, legacy] = keyring_services();
+                let (current, legacy) = self.keyring_services()?;
                 if let Some(value) = self.keyring_get(&current, key)? {
                     return Ok(Some(value));
                 }
+                let Some(legacy) = legacy else {
+                    return Ok(None);
+                };
                 // Stored before the rename: copy it forward, so the profile keeps its
                 // identity (endpoint id) and sign-ins. A failed copy is retried next time.
                 let value = self.keyring_get(&legacy, key)?;
@@ -564,21 +585,24 @@ impl Profile {
     }
 
     fn secret_set(&self, key: &str, value: &str) -> Result<()> {
-        match SecretStore::current() {
-            SecretStore::Keyring => self
-                .keyring_entry(&keyring_services()[0], key)?
-                .set_password(value)
-                .context("saving to the OS credential store"),
+        match SecretStore::for_profile(self) {
+            SecretStore::Keyring => {
+                let (current, _) = self.keyring_services()?;
+                self.keyring_entry(&current, key)?
+                    .set_password(value)
+                    .context("saving to the OS credential store")
+            }
             SecretStore::Files => write_private_file(&self.secret_file(key), value),
         }
     }
 
     fn secret_delete(&self, key: &str) -> Result<()> {
-        match SecretStore::current() {
+        match SecretStore::for_profile(self) {
             SecretStore::Keyring => {
                 // Legacy first: a read in between finds neither, instead of copying
                 // the legacy secret forward again (see `secret_get`).
-                for service in keyring_services().into_iter().rev() {
+                let (current, legacy) = self.keyring_services()?;
+                for service in legacy.into_iter().chain([current]) {
                     match self.keyring_entry(&service, key)?.delete_credential() {
                         Ok(()) | Err(keyring::Error::NoEntry) => {}
                         Err(e) => return Err(e).context("deleting from the OS credential store"),
@@ -592,6 +616,27 @@ impl Profile {
                 Err(e) => Err(e).context("deleting a stored secret"),
             },
         }
+    }
+
+    /// The current service and, for default profiles only, its name before the rename.
+    fn keyring_services(&self) -> Result<(String, Option<String>)> {
+        if self.is_in_default_profiles_folder() {
+            return Ok(match env_setting("HOME") {
+                Some(root) => (
+                    format!("proofkin:{root}"),
+                    Some(format!("p2pagents:{root}")),
+                ),
+                None => ("proofkin".to_owned(), Some("p2pagents".to_owned())),
+            });
+        }
+
+        // A separate prefix can't collide with a service derived from PROOFKIN_HOME.
+        // Use the absolute path even before the folder exists, and hash its bytes so
+        // distinct paths needn't have distinct lossy Unicode renderings.
+        let folder = std::path::absolute(&self.dir).context("resolving the profile folder")?;
+        let hash = Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let folder_id = data_encoding::HEXLOWER.encode(&hash);
+        Ok((format!("proofkin-profile:{folder_id}"), None))
     }
 
     fn keyring_entry(&self, service: &str, key: &str) -> Result<keyring::Entry> {

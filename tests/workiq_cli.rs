@@ -1,6 +1,6 @@
 //! The Work IQ CLI connection against a fake `workiq mcp` (tests/fixtures/workiq_cli_mcp.py),
 //! started through the transport's command hook. Its own test binary because the tests set
-//! credential variables in the environment and use the file secret store.
+//! credential variables in the environment.
 
 use std::path::Path;
 use std::sync::{Arc, Once};
@@ -22,14 +22,13 @@ const SCRIPT: &str = concat!(
 
 static SETUP: Once = Once::new();
 
-/// Uses the file secret store, and puts a credential in every variable an agent's provider
-/// processes lose, so a child that inherited them can be told.
+/// Puts a credential in every variable an agent's provider processes lose, so a child that
+/// inherited them can be told.
 fn setup() {
     SETUP.call_once(|| {
         // SAFETY: every test calls this first and `call_once` makes the others wait for it,
         // so nothing in this binary reads the environment while it is changed.
         unsafe {
-            std::env::set_var("PROOFKIN_SECRET_STORE", "file");
             for var in INHERITED_CREDENTIAL_VARS {
                 std::env::set_var(var, "parent-secret");
             }

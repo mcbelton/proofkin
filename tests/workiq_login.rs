@@ -1,10 +1,9 @@
 //! `proofkin auth login workiq` against fake Entra authorize, token and devicecode endpoints
-//! and a fake Work IQ MCP endpoint. Its own test binary because the tests use the file secret
-//! store, chosen through the environment.
+//! and a fake Work IQ MCP endpoint.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,16 +20,6 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
-
-static FILE_STORE: Once = Once::new();
-
-fn use_file_secret_store() {
-    FILE_STORE.call_once(|| {
-        // SAFETY: every test calls this first and `call_once` makes the others wait for it,
-        // so nothing in this binary reads the environment while it is changed.
-        unsafe { std::env::set_var("PROOFKIN_SECRET_STORE", "file") };
-    });
-}
 
 const TENANT_ID: &str = "11111111-2222-3333-4444-555555555555";
 
@@ -287,7 +276,6 @@ fn signed_in_tokens(fake: &Fake) {
 }
 
 fn profile(root: &Path) -> Profile {
-    use_file_secret_store();
     Profile::open_in(root, "alice").unwrap()
 }
 

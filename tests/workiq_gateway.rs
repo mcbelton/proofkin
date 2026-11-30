@@ -2,15 +2,14 @@
 //! address of its own on this machine. Against a fake hosted Work IQ and Entra, and end to end
 //! with a digital worker whose owner's task asks for its folder's `workiq` server, through the
 //! fake Work IQ CLI (tests/fixtures/workiq_cli_mcp.py), and through the fake hosted Work IQ
-//! for the changes the owner signs off. Its own test binary because the tests use the file
-//! secret store, chosen through the environment.
+//! for the changes the owner signs off.
 
 mod common;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -46,16 +45,6 @@ const SCRIPT: &str = concat!(
 const MEETING_LINK: &str = "https://outlook.office.com/calendar/item/AAMk9";
 /// The task whose model changes Microsoft 365.
 const PROMPT: &str = "Book my 1:1 with Ana on Friday";
-
-static FILE_STORE: Once = Once::new();
-
-fn use_file_secret_store() {
-    FILE_STORE.call_once(|| {
-        // SAFETY: every test calls this first and `call_once` makes the others wait for it,
-        // so nothing in this binary reads the environment while it is changed.
-        unsafe { std::env::set_var("PROOFKIN_SECRET_STORE", "file") };
-    });
-}
 
 /// A fake Work IQ that also offers a change tool, and remembers every call.
 #[derive(Default)]
@@ -262,7 +251,6 @@ fn signed_in(root: &Path) -> Profile {
 
 /// Profile `name`, signed in to the fake hosted Work IQ.
 fn signed_in_as(root: &Path, name: &str) -> Profile {
-    use_file_secret_store();
     let mut profile = Profile::open_in(root, name).unwrap();
     profile.config.workiq = Some(WorkIqAccount {
         connection: WorkIqConnection::Hosted {
@@ -932,7 +920,6 @@ async fn agent(name: &str, key: SecretKey, trust: TrustStore) -> Agent {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_its_grant() {
-    use_file_secret_store();
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let cli = fake_cli_at(dir.path(), state.path());

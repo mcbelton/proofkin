@@ -259,10 +259,13 @@
     {
       "id": "ACC-1",
       "area": "accounts",
-      "claim": "Each agent uses only its own profile's identity, accounts and private provider instances, never the machine's global sign-in.",
+      "claim": "Each agent uses only its own profile's identity, accounts and private provider instances, never the machine's global sign-in. Default profiles keep their original secret store and credential service names, including reads from the service before the rename. Profiles in other folders keep their identity and tokens in owner-only secrets/ files and cannot read, overwrite or delete a same-named default profile's secrets. Forcing the credential store scopes its entries to that other folder.",
       "tests": [
         "isolation::bridge_gets_only_the_profile_credentials",
         "secret_files::file_secret_store_keeps_identity_and_tokens_in_the_profile",
+        "secret_files::same_named_profiles_in_other_folders_keep_their_own_secrets",
+        "secret_files::a_default_profile_reads_its_identity_from_the_existing_keyring_service",
+        "secret_files::forced_keyring_is_namespaced_by_the_other_profiles_folder",
         "lib::profile::rejects_path_like_names",
         "lib::profile::config_round_trips_and_homes_are_per_profile",
         "lib::profile::unconfigured_providers_fail_with_login_hint",
