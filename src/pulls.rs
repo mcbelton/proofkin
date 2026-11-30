@@ -23,6 +23,8 @@ use crate::tracker::Api;
 
 pub(crate) mod ci;
 mod copilot;
+pub(crate) mod maintenance;
+pub mod retry;
 pub(crate) mod reviews;
 pub use ci::FailedCheck;
 pub use copilot::CopilotReview;
@@ -72,6 +74,9 @@ pub struct PullRequestAsk {
     /// Open as a draft and mark it ready for review once the draft's work is ready.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
+    /// The requester's local profile name, which can differ from its name on the allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_profile: Option<String>,
 }
 
 /// A reviewer a pull request step asked for, and whether GitHub was asked to request its
@@ -379,6 +384,16 @@ pub trait PullRequests: Send + Sync {
     /// How long to wait before asking again about an open pull request.
     fn poll(&self) -> Duration {
         POLL
+    }
+
+    #[doc(hidden)]
+    fn maintenance_retry_delays(&self) -> [Duration; 2] {
+        maintenance::RETRY_DELAYS
+    }
+
+    #[doc(hidden)]
+    fn maintenance_check_timeout(&self) -> Duration {
+        crate::evidence::CHECK_TIMEOUT
     }
 }
 
@@ -911,6 +926,7 @@ mod tests {
             comments_off: false,
             ci_off: false,
             draft: false,
+            retry_profile: None,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

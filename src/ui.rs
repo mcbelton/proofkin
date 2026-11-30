@@ -127,6 +127,8 @@ struct TaskView {
     /// A pull request step: its peer opens the pull request with the work before it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pull_request: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull: Option<crate::pulls::retry::PullRef>,
     /// A question or `@workiq` step answered by Microsoft 365 through Work IQ.
     /// No provider or peer answers it (`target` is `workiq` or `workiq:<agent id>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -262,6 +264,8 @@ struct StoredTask {
     team_step: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pull_request: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pull: Option<crate::pulls::retry::PullRef>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     workiq: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,6 +323,7 @@ impl From<&TaskView> for StoredTask {
             approval: t.approval,
             team_step: t.team_step,
             pull_request: t.pull_request,
+            pull: t.pull.clone(),
             workiq: t.workiq,
             workiq_ask: t.workiq_ask.clone(),
             evidence: t.evidence.filter(|_| t.redo.is_none()).map(str::to_owned),
@@ -368,6 +373,7 @@ impl StoredTask {
             owner_approval: false,
             team_step: self.team_step,
             pull_request: self.pull_request,
+            pull: self.pull,
             workiq: self.workiq,
             workiq_ask: self.workiq_ask,
             evidence: known(self.evidence.as_deref(), &["verified", "unverified"]),
@@ -962,6 +968,42 @@ pub async fn running_link(profile: &Profile) -> Result<Option<String>> {
     Ok(live.then(|| format!("http://{host}/#t={token}")))
 }
 
+/// A stopped run must be resumed by its profile's existing agent, if it has a UI.
+pub async fn retry_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
+    let Some(link) = running_link(profile).await? else {
+        return Ok(None);
+    };
+    let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
+    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let reply = client
+        .post(format!("{base}/api/pr/retry"))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(&json!({"pr": pr}))?)
+        .send()
+        .await?;
+    let status = reply.status();
+    let result: Value = serde_json::from_slice(&reply.bytes().await?)
+        .context("reading the web UI's pull request retry response")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"]
+                .as_str()
+                .unwrap_or("could not retry the pull request")
+        );
+    }
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing retry response")?
+            .to_owned(),
+    ))
+}
+
 /// Starts the UI on `bind` (use 127.0.0.1). Consumes the agent's event stream.
 pub async fn start(
     agent: Agent,
@@ -1332,6 +1374,7 @@ async fn start_inner(
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
+        .route("/api/pr/retry", post(retry_pull_request))
         .route("/api/previews", post(create_preview))
         .route("/api/approvals/{id}", post(answer_approval))
         .route("/api/approvals/{id}/changes", get(approval_changes))
@@ -2130,6 +2173,7 @@ fn standalone_task(
         owner_approval: false,
         team_step: false,
         pull_request: false,
+        pull: None,
         workiq: false,
         workiq_ask: None,
         evidence: None,
@@ -2499,6 +2543,11 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
                 t.status = "running";
             }
             t.target = step_target(t, peer);
+            if t.pull_request
+                && let Some(pull) = progress.as_ref().and_then(|progress| progress.pull.clone())
+            {
+                t.pull = Some(pull);
+            }
             t.progress = progress.clone();
             t.note = None;
         }
@@ -2661,6 +2710,7 @@ fn step_view(
         owner_approval: owner_approval(step),
         team_step: step.team.is_some(),
         pull_request: step.pr,
+        pull: None,
         workiq: step.is_workiq(),
         workiq_ask: None,
         evidence: None,
@@ -2830,6 +2880,33 @@ fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
             }
         },
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryPullRequest {
+    pr: String,
+}
+
+async fn retry_pull_request(
+    State(s): State<AppState>,
+    Json(ask): Json<RetryPullRequest>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::pulls::retry::{Requested, request};
+    let message = match request(&s.profile_now(), &ask.pr)
+        .map_err(|error| bad_request(format!("{error:#}")))?
+    {
+        Requested::Live(pull) => format!(
+            "Asked the pull request step for #{} to try again.",
+            pull.number
+        ),
+        Requested::Stopped { run, pull } => {
+            let message = format!("Resumed run {run} for pull request #{}.", pull.number);
+            let _ = resume_run(State(s), Path(run), Json(crate::resume::Ask::default())).await?;
+            message
+        }
+    };
+    Ok(Json(json!({ "message": message })))
 }
 
 /// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
@@ -5382,6 +5459,7 @@ async fn open_run_pull_request(
         owner_approval: false,
         team_step: false,
         pull_request: true,
+        pull: None,
         workiq: false,
         workiq_ask: None,
         evidence: None,
@@ -5839,6 +5917,7 @@ mod tests {
             owner_approval: false,
             team_step: false,
             pull_request: false,
+            pull: None,
             workiq: false,
             workiq_ask: None,
             evidence: None,

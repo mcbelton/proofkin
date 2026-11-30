@@ -428,7 +428,7 @@ impl CopilotBackend {
                 Err(if task.question_only {
                     crate::audit::QuestionFailure::TimedOut.with_detail(why)
                 } else {
-                    anyhow!("{why}")
+                    super::ModelTimeout(why).into()
                 })
             }
         };
