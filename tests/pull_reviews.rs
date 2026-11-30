@@ -451,7 +451,7 @@ fn assert_live_activity(progress: &[Progress], action: &str) {
 type Run = JoinHandle<(Delivered, Vec<Progress>)>;
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     gh: PathBuf,
     profile: Profile,
     draft: bool,
@@ -638,7 +638,7 @@ impl Fixture {
             "permissions": { "writer": "write", "maintainer": "maintain", "triager": "triage", "worker": "admin" },
             "headOverride": (mode == Mode::MovedHead).then(|| signed.clone()) });
         let fixture = Self {
-            _dir: dir,
+            dir,
             gh: gh.to_owned(),
             profile,
             draft: false,
@@ -796,6 +796,39 @@ impl Fixture {
 
     fn head(&self) -> String {
         bare_git(&self.reviewer.origin, &["rev-parse", BRANCH])
+    }
+
+    fn merge_main_as_contributor(&self) -> String {
+        let root = self.dir.path();
+        let contributor = root.join("contributor");
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                self.reviewer.origin.to_str().unwrap(),
+                contributor.to_str().unwrap(),
+            ],
+        );
+        git(&contributor, &["config", "user.name", "Other Contributor"]);
+        git(
+            &contributor,
+            &["config", "user.email", "contributor@example.test"],
+        );
+        fs::write(contributor.join("from-main.txt"), "New work on main").unwrap();
+        git(&contributor, &["add", "from-main.txt"]);
+        git(&contributor, &["commit", "-qm", "Base advanced"]);
+        git(&contributor, &["push", "-q", "origin", "main"]);
+        git(
+            &contributor,
+            &["switch", "-q", "-c", "updated", &format!("origin/{BRANCH}")],
+        );
+        git(&contributor, &["merge", "-q", "--no-edit", "main"]);
+        git(
+            &contributor,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
+        );
+        git(&contributor, &["rev-parse", "HEAD"])
     }
 
     fn report_new_base_conflict(&mut self, index: usize) {
@@ -1192,15 +1225,11 @@ fn a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge() {
             )
             .await;
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
-            f.state["headOverride"] = json!(f.reviewer.initial);
-            f.save();
+            let updated = f.merge_main_as_contributor();
             assert!(matches!(run.finish().await, StepState::Done { .. }));
             assert_eq!(
                 f.calls("MergeAttempt"),
-                [
-                    json!({"head": f.signed}),
-                    json!({"head": f.reviewer.initial})
-                ]
+                [json!({"head": f.signed}), json!({"head": updated})]
             );
             f.shutdown().await;
         },
@@ -1680,6 +1709,90 @@ fn a_timed_out_model_does_not_consume_a_review_round() {
                 }),
                 "{progress:?}"
             );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_step_fixes_ci_on_a_merge_someone_else_pushed() {
+    with_fake_gh(
+        "a_pull_request_step_fixes_ci_on_a_merge_someone_else_pushed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            let adopted = f.merge_main_as_contributor();
+            f.fail_ci_here();
+
+            wait_for("the CI fix on the adopted head", || {
+                !f.ci_comments().is_empty()
+            })
+            .await;
+            let head = f.head();
+            let origin = &f.reviewer.origin;
+            assert_ne!(head, adopted);
+            assert_eq!(
+                bare_git(origin, &["rev-parse", &format!("{head}^1")]),
+                adopted
+            );
+            assert_eq!(git(&f.clone, &["rev-parse", BRANCH]), head);
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{head}:README.md")]),
+                "valid CI fix 1"
+            );
+            assert_eq!(f.calls("FailedJobLog"), [json!({"head": adopted})]);
+            let comments = f.ci_comments();
+            assert!(comments[0].starts_with(&format!("Fixed CI: `{JOB}`")));
+            assert!(comments[0].contains(&format!("Based on commit `{adopted}`")));
+            assert!(
+                comments[0].contains(&format!("signed work is the earlier commit `{}`", f.signed))
+            );
+            assert!(comments[0].contains("came after the sign-offs and are not covered by them"));
+
+            let progress = f.finish(run, true).await;
+            let notice = format!("adopted head {} pushed by Other Contributor", &adopted[..7]);
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.phase == Phase::PullRequest && p.text.contains(&notice)),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_step_addresses_reviews_on_a_head_someone_else_pushed() {
+    with_fake_gh(
+        "a_pull_request_step_addresses_reviews_on_a_head_someone_else_pushed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            let adopted = f.merge_main_as_contributor();
+            f.state["threads"] = json!([thread("fix", "writer", "User")]);
+            f.save();
+
+            wait_for("the review fix on the adopted head", || {
+                !f.summaries().is_empty()
+            })
+            .await;
+            let head = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["rev-parse", &format!("{head}^1")]),
+                adopted
+            );
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+            let summaries = f.summaries();
+            let body = summaries[0]["body"].as_str().unwrap();
+            assert!(
+                body.contains(&format!("Based on commit `{adopted}`")),
+                "{body}"
+            );
+            assert!(body.contains("came after the sign-offs"), "{body}");
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );
@@ -2419,9 +2532,9 @@ async fn ready_only_after_checks_copilot_and_counted_threads(gh: &Path) {
             .contains(&f.signed)
     );
 
+    let updated = f.merge_main_as_contributor();
     let origin = &f.reviewer.origin;
     let branch = format!("refs/heads/{BRANCH}");
-    bare_git(origin, &["update-ref", &branch, &f.reviewer.initial]);
     wait_for("a new ready comment on a new head", || {
         f.ready_comments().len() == 2
     })
@@ -2430,7 +2543,7 @@ async fn ready_only_after_checks_copilot_and_counted_threads(gh: &Path) {
         f.ready_comments()[1]["body"]
             .as_str()
             .unwrap()
-            .contains(&f.reviewer.initial)
+            .contains(&updated)
     );
     bare_git(origin, &["update-ref", &branch, &f.signed]);
     f.wait_polls(3).await;
