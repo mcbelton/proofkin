@@ -4027,7 +4027,14 @@ impl Inner {
                 usage: None,
             })
         };
-        work.await
+        let agent = Arc::clone(self);
+        let peer = *id;
+        let report = move |text| {
+            agent.send_progress(&peer, task_id, Progress::new(Phase::PullRequest, text));
+        };
+        crate::github::PUSH_PROGRESS
+            .scope(Box::new(report), work)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
