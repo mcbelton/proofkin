@@ -2,11 +2,34 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 
 const args = process.argv.slice(2);
 const log = path.join(__dirname, "calls.jsonl");
 const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
+
+// For push tests this launcher also stands in for git. Refuse the first branch
+// push and pass subsequent pushes (and all other commands) to real git.
+if (args[0] === "-C") {
+  const ref = `refs/heads/${state.branch}`;
+  if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
+    const attempts = path.join(__dirname, "pushes");
+    const first = !fs.existsSync(attempts);
+    fs.appendFileSync(attempts, String(process.hrtime.bigint()) + String.fromCharCode(10));
+    if (first) {
+      if (state.moveHeadOnRefusal) {
+        execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
+      }
+      const kind = state.pushRefusal === "failed" ? "remote rejected" : "rejected";
+      fs.writeSync(2, ` ! [${kind}] ${state.branch} -> ${state.branch} (${state.pushRefusal})`);
+      process.exit(1);
+    }
+  }
+  const { status, error } = spawnSync("git", args, { stdio: "inherit" });
+  if (error) throw error;
+  process.exit(status ?? 1);
+}
+
 const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
 const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
 const user = (login) => ({ login, __typename: "User" });

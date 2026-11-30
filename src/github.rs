@@ -81,6 +81,13 @@ pub const FETCH_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 /// One clone update at a time, so tasks starting together fetch once.
 static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+const PUSH_RETRY_DELAYS: &[u64] = &[5, 15, 45];
+
+tokio::task_local! {
+    /// Retry notices belong to the current pull request step, not to concurrent pushes.
+    pub(crate) static PUSH_PROGRESS: Box<dyn Fn(String) + Send + Sync>;
+}
+
 /// What bringing a folder's clone up to date did as a task was about to start in it (see
 /// [`GithubCredentials::update_clone`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +180,24 @@ impl GithubCredentials {
     }
 
     async fn git(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
-        let mut cmd = Command::new("git");
+        self.run_git(dir, args, &[]).await
+    }
+
+    async fn push_refs(&self, dir: &Path, args: &[&str]) -> Result<()> {
+        self.run_git(Some(dir), args, PUSH_RETRY_DELAYS)
+            .await
+            .map(drop)
+    }
+
+    async fn run_git(
+        &self,
+        dir: Option<&Path>,
+        args: &[&str],
+        retry_delays: &[u64],
+    ) -> Result<String> {
+        // Like PROOFKIN_GH, PROOFKIN_GIT can select a fake in integration tests.
+        let git = crate::profile::env_setting_os("GIT").unwrap_or_else(|| "git".into());
+        let mut cmd = Command::new(git);
         if let Some(dir) = dir {
             cmd.arg("-C").arg(dir);
         }
@@ -182,15 +206,30 @@ impl GithubCredentials {
             cmd.env_remove(var);
         }
         cmd.envs(self.git_env());
-        let out = cmd.output().await.context("running git")?;
-        if !out.status.success() {
-            bail!(
-                "git {} failed: {}",
-                args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        let mut delays = retry_delays.iter().copied();
+        loop {
+            let out = cmd.output().await.context("running git")?;
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let Some((secs, reason)) = delays
+                .next()
+                .and_then(|secs| push_retry_reason(&stderr).map(|reason| (secs, reason)))
+            else {
+                bail!(
+                    "git {} failed: {}",
+                    args.first().copied().unwrap_or_default(),
+                    stderr.trim()
+                );
+            };
+            let _ = PUSH_PROGRESS.try_with(|report| {
+                report(format!(
+                    "GitHub refused the push ({reason}); trying again in {secs} s"
+                ));
+            });
+            tokio::time::sleep(Duration::from_secs(secs)).await;
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
     /// The https URL of `slug` on this account's host.
@@ -334,9 +373,8 @@ impl GithubCredentials {
             bail!("only branches agents' tasks made (p2p/...) are pushed from here");
         }
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-        self.git(Some(&repo.path), &["push", "-q", "origin", &refspec])
+        self.push_refs(&repo.path, &["push", "-q", "origin", &refspec])
             .await
-            .map(drop)
     }
 
     /// Fetches the actual base of a pull request (which may have been retargeted).
@@ -377,12 +415,11 @@ impl GithubCredentials {
         let target = format!("refs/heads/{branch}");
         let lease = format!("--force-with-lease={target}:{head}");
         let refspec = format!("{commit}:{target}");
-        self.git(
-            dir,
+        self.push_refs(
+            &repo.path,
             &["push", "-q", "--no-verify", &lease, "origin", &refspec],
         )
         .await
-        .map(drop)
     }
 
     /// Deletes task branch `branch`: on GitHub first (if it was pushed), then in the
@@ -452,12 +489,11 @@ impl GithubCredentials {
             ],
         )
         .await?;
-        self.git(
-            dir,
+        self.push_refs(
+            &repo.path,
             &["push", "-q", "origin", &format!("{published}:{notes}")],
         )
         .await
-        .map(drop)
     }
 
     /// [`branch_proof`] for a pull request about to be opened: publishes the branch's
@@ -1241,6 +1277,104 @@ pub fn default_host() -> &'static str {
     DEFAULT_GITHUB_HOST
 }
 
+/// A short reason to retry a failed push. An explicit rejection takes precedence over
+/// a transient-looking diagnostic elsewhere in git's output.
+fn push_retry_reason(stderr: &str) -> Option<String> {
+    let mut failed = false;
+    let mut explained = false;
+    let mut reason = None;
+    for line in stderr.lines().map(str::trim) {
+        if line.starts_with("! [remote rejected]") && line.ends_with(" (failed)") {
+            failed = true;
+            continue;
+        }
+        if line.starts_with("! [rejected]") || line.starts_with("! [remote rejected]") {
+            return None;
+        }
+        if line.starts_with("To ")
+            || line.starts_with("! [remote failure]")
+            || line.starts_with("error: failed to push some refs")
+        {
+            continue;
+        }
+        let detail = line
+            .strip_prefix("fatal: unable to access '")
+            .and_then(|line| line.split_once("': "))
+            .map_or(line, |(_, detail)| detail)
+            .to_ascii_lowercase();
+        if [
+            "non-fast-forward",
+            "stale info",
+            "protected branch",
+            "permission denied",
+            "hook declined",
+        ]
+        .iter()
+        .any(|refusal| detail.contains(refusal))
+        {
+            return None;
+        }
+        let transient = match push_http_code(&detail) {
+            Some(400..=499) => return None,
+            Some(code @ 500..=599) => Some(format!("HTTP {code}")),
+            _ if detail.contains("internal server error") => Some("Internal Server Error".into()),
+            _ if detail.contains("connection reset") || detail.contains("connection was reset") => {
+                Some("connection reset".into())
+            }
+            _ if [
+                "timed out",
+                "timeout was reached",
+                "connection timeout",
+                "i/o timeout",
+                "handshake timeout",
+                "due to timeout",
+            ]
+            .iter()
+            .any(|timeout| detail.contains(timeout))
+                || detail.ends_with(": timeout")
+                || detail == "timeout" =>
+            {
+                Some("timeout".into())
+            }
+            _ => None,
+        };
+        if let Some(transient) = transient {
+            reason.get_or_insert(transient);
+        } else if detail.starts_with("remote: error:")
+            || line.starts_with("fatal:")
+            || line.starts_with("error:")
+        {
+            explained = true;
+        }
+    }
+    reason.or_else(|| (failed && !explained).then(|| "failed".to_owned()))
+}
+
+fn push_http_code(detail: &str) -> Option<u16> {
+    let code = if let Some((_, tail)) = detail.split_once("the requested url returned error:") {
+        tail.split_ascii_whitespace().next()?
+    } else {
+        let mut words = detail.split_ascii_whitespace();
+        words.find(|word| {
+            let word = word.trim_start_matches('(');
+            word == "http" || word.starts_with("http/")
+        })?;
+        let mut code = words.next()?;
+        if code == "status" {
+            code = words.next()?;
+        }
+        if code == "code" {
+            code = words.next()?;
+        }
+        code
+    };
+    let code = code.trim_end_matches([')', ',', ':', ';']);
+    if code.len() != 3 {
+        return None;
+    }
+    code.parse().ok()
+}
+
 /// Why git failed, in a line: the first line of `e`, at most 200 characters.
 fn first_line(e: &anyhow::Error) -> String {
     let text = format!("{e:#}");
@@ -1545,6 +1679,77 @@ fn proof_markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transient_git_push_refusals_are_retried() {
+        let failed = " ! [remote rejected] p2p/boss/1 -> p2p/boss/1 (failed)";
+        let eol = char::from(10).to_string();
+        let with_progress = [
+            "remote: Resolving deltas: 100%, done.",
+            failed,
+            "error: failed to push some refs to 'origin'",
+        ]
+        .join(&eol);
+        for (stderr, reason) in [
+            (failed, "failed"),
+            (&with_progress, "failed"),
+            ("remote: Internal Server Error", "Internal Server Error"),
+            ("error: RPC failed; HTTP 502 curl 22", "HTTP 502"),
+            ("remote: Service Unavailable (HTTP 503)", "HTTP 503"),
+            (
+                "fatal: unable to access 'origin': The requested URL returned error: 504",
+                "HTTP 504",
+            ),
+            ("error: RPC failed; HTTP/2 599", "HTTP 599"),
+            (
+                "fatal: unable to access 'origin': Received HTTP code 502 from proxy",
+                "HTTP 502",
+            ),
+            (
+                "error: RPC failed; curl 56 Recv failure: Connection was reset",
+                "connection reset",
+            ),
+            ("fatal: Connection reset by peer", "connection reset"),
+            ("error: RPC failed; curl 28 Operation timed out", "timeout"),
+            ("fatal: Failed to connect: Timeout was reached", "timeout"),
+        ] {
+            assert_eq!(
+                push_retry_reason(stderr).as_deref(),
+                Some(reason),
+                "{stderr}"
+            );
+        }
+        for stderr in [
+            " ! [rejected] src -> dst (non-fast-forward)",
+            " ! [rejected] src -> dst (stale info)",
+            " ! [remote rejected] src -> dst (protected branch hook declined)",
+            "fatal: Permission denied (publickey).",
+            " ! [remote rejected] src -> dst (pre-receive hook declined)",
+            " ! [remote rejected] src -> dst (failed to update ref)",
+            "remote: rate limit exceeded (HTTP 429)",
+            "fatal: unable to access 'origin': The requested URL returned error: 403",
+            "error: RPC failed; HTTP 5020 curl 22",
+            "fatal: unable to access 'connection reset': Could not resolve host",
+            "error: failed to push some refs to 'origin'",
+            "",
+        ] {
+            assert_eq!(push_retry_reason(stderr), None, "{stderr}");
+        }
+        for detail in [
+            "remote: error: GH006: Protected branch update failed for refs/heads/main.",
+            "remote: Permission denied",
+            "remote: error: commit message doesn't match repository rules",
+        ] {
+            let stderr = [detail, failed].join(&eol);
+            assert_eq!(push_retry_reason(&stderr), None, "{stderr}");
+        }
+        let mixed = [
+            "remote: Internal Server Error",
+            " ! [remote rejected] src -> dst (pre-receive hook declined)",
+        ]
+        .join(&eol);
+        assert_eq!(push_retry_reason(&mixed), None);
+    }
 
     #[test]
     fn reviewers_are_github_logins_and_a_refusal_says_why_in_a_few_words() {

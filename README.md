@@ -1472,6 +1472,12 @@ ship after ok pr @alice:shop
   request with its owner's GitHub account. The pull request closes the issues the work is
   for (`Closes #N`, on a [tracked run](#tracked-work)), carries the commit's
   [proof](#pull-request-proof), and says who asked for it.
+- If GitHub refuses a push with no reason (`(failed)`), an Internal Server Error or
+  other HTTP 5xx, a connection reset or a timeout, the step says why and tries again
+  up to three times, waiting 5, 15 and 45 seconds. Non-fast-forward updates, stale
+  leases, protected branches, denied permissions and declined hooks aren't retried.
+  Pushes that update an open pull request keep the same lease on every try: they won't
+  overwrite a branch that moved while the step waited.
 - With `--approve` (**Ask me to approve each one**), the folder's owner approves each pull
   request before anything is pushed: the request waits under their **Waiting for your
   approval**, saying who asks, the title, the branch and commit (the GitHub card's task
