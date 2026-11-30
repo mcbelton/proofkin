@@ -284,6 +284,12 @@ pub struct Evidence {
     /// sign as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The boss's model, not the owner, answered this sign-off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
+    /// The model used for a delegated sign-off, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Ed25519 signature (hex) over everything above.
     #[serde(default)]
     pub signature: String,
@@ -318,6 +324,8 @@ impl Evidence {
             team: None,
             context: Vec::new(),
             agent: None,
+            delegated: false,
+            model: None,
             signature: String::new(),
         }
     }

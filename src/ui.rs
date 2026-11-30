@@ -44,7 +44,6 @@ mod releases;
 mod retro;
 mod sessions;
 mod sharing;
-mod signoff_changes;
 mod tools;
 mod workers;
 mod workiq;
@@ -1302,8 +1301,26 @@ async fn start_inner(
                     );
                     pump.send(json!({ "type": "approvals", "approvals": approvals_json(&pump) }));
                 }
+                Event::ApprovalDelegated {
+                    title,
+                    provider,
+                    model,
+                    output,
+                } => {
+                    pump.system("task", format!("{title} · {provider} ({model}): {output}"));
+                    pump.send(json!({ "type": "audit" }));
+                }
+                Event::ApprovalReviewFailed { id, reason } => {
+                    pump.send(
+                        json!({ "type": "approval-review-failed", "id": id, "reason": reason }),
+                    );
+                }
                 Event::ApprovalClosed { .. } => {
                     pump.send(json!({ "type": "approvals", "approvals": approvals_json(&pump) }));
+                }
+                Event::AutomaticMerge { text } => {
+                    pump.system("task", text);
+                    pump.send(json!({ "type": "audit" }));
                 }
                 Event::NoticeFailed { title, error } => {
                     pump.system(
@@ -1335,6 +1352,14 @@ async fn start_inner(
             "/api/plans/auto-resume",
             get(auto_resume_setting).put(change_auto_resume_setting),
         )
+        .route(
+            "/api/plans/delegate",
+            get(delegate_setting).put(change_delegate_setting),
+        )
+        .route(
+            "/api/plans/merge",
+            get(merge_setting).put(change_merge_setting),
+        )
         .route("/api/schedules", get(list_schedules).post(add_schedule))
         .route(
             "/api/schedules/{name}",
@@ -1352,7 +1377,7 @@ async fn start_inner(
         .route("/api/pr/retry", post(retry_pull_request))
         .route("/api/previews", post(create_preview))
         .route("/api/approvals/{id}", post(answer_approval))
-        .route("/api/approvals/{id}/changes", get(signoff_changes::changes))
+        .route("/api/approvals/{id}/changes", get(approval_changes))
         .route("/api/ops", get(ops_state))
         .route("/api/monitors", post(add_monitor))
         .route("/api/monitors/{name}", delete(delete_monitor))
@@ -2775,7 +2800,7 @@ fn start_plan(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AutoResumeSetting {
+struct PlanSetting {
     enabled: bool,
 }
 
@@ -2786,7 +2811,7 @@ async fn auto_resume_setting(State(s): State<AppState>) -> Result<Json<Value>, A
 
 async fn change_auto_resume_setting(
     State(s): State<AppState>,
-    Json(setting): Json<AutoResumeSetting>,
+    Json(setting): Json<PlanSetting>,
 ) -> Result<Json<Value>, ApiError> {
     s.info
         .profile
@@ -2794,6 +2819,49 @@ async fn change_auto_resume_setting(
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+async fn delegate_setting(State(shared): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = shared.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.delegate_signoffs })))
+}
+
+async fn change_delegate_setting(
+    State(shared): State<AppState>,
+    body: Result<Json<PlanSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    shared
+        .info
+        .profile
+        .set_delegate_signoffs(setting.enabled)
+        .map_err(bad_request)?;
+    shared.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanMergeSetting {
+    mode: crate::profile::PlanMerge,
+}
+
+async fn merge_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "mode": profile.config.plan_merge })))
+}
+
+async fn change_merge_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanMergeSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_plan_merge(setting.mode)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "mode": setting.mode })))
 }
 
 fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
@@ -3276,6 +3344,7 @@ async fn run_plan_here(
             },
         ),
         retro: crate::retro::Trace::new(&plan),
+        owner_profile: Some(shared.info.profile.clone()),
     };
     let agent = shared.agent.clone();
     let states = crate::plan::run_plan_reporting(
@@ -3297,7 +3366,18 @@ async fn run_plan_here(
             }
             if let Some(review) = review {
                 let signoff_task = step_ids[&review.signoff];
-                if id != signoff_task {
+                if id == signoff_task {
+                    let mut kept = progress.lock().unwrap();
+                    if let Some(sent) = kept.sent.get_mut(step)
+                        && let crate::plan::SentWork::Approval {
+                            round, superseded, ..
+                        } = &mut sent.work
+                    {
+                        *round = review.round;
+                        *superseded = true;
+                        kept.save(&dir);
+                    }
+                } else {
                     // A step that finished once can now be the plan's Cancel target again.
                     let mut running = shared.running.lock().unwrap();
                     if let Some(handle) = running.get(&signoff_task).cloned() {
@@ -5437,6 +5517,26 @@ async fn open_run_pull_request(
     ))
 }
 
+async fn approval_changes(
+    State(shared): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<crate::signoff_changes::Changes>, ApiError> {
+    use crate::signoff_changes::{Changes, step_changes};
+
+    let steps = shared.agent.approval_steps(id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no open plan sign-off {id} of your own") })),
+        )
+    })?;
+    Ok(Json(Changes {
+        steps: steps
+            .iter()
+            .filter_map(|(id, state)| step_changes(id, state))
+            .collect(),
+    }))
+}
+
 fn approvals_json(s: &Shared) -> Value {
     json!(s.agent.approvals())
 }
@@ -5492,10 +5592,10 @@ async fn audit(
     State(s): State<AppState>,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if !s.info.serving {
+    let path = s.info.profile.audit_path();
+    if !s.info.serving && !path.is_file() {
         return Ok(Json(json!({ "enabled": false, "entries": [] })));
     }
-    let path = s.info.profile.audit_path();
     let mut entries = AuditLog::read(&path, q.limit.unwrap_or(100).min(1000)).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,

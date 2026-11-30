@@ -57,7 +57,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::agent::PeerInfo;
 use crate::evidence::Evidence;
@@ -65,7 +64,7 @@ use crate::github::GithubCredentials;
 use crate::plan::{
     Edit, Fix, Kind, NamedIssue, Plan, Problem, SquadStore, Step, StepState, Target, Track,
 };
-use crate::profile::{GithubAuth, INHERITED_CREDENTIAL_VARS, Profile};
+use crate::profile::{GithubAuth, Profile};
 use crate::runs::RunRecord;
 use crate::store::{FileLock, write_atomic};
 
@@ -576,20 +575,13 @@ impl GhApi {
     }
 
     async fn call_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
-        let mut cmd = Command::new(crate::github::gh_program());
+        let mut cmd = self.creds.gh_command();
         cmd.arg("api")
             .args(args)
             .args(["--hostname", &self.creds.host, "--input", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for var in INHERITED_CREDENTIAL_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env("GH_TOKEN", &self.creds.token)
-            .env("GH_HOST", &self.creds.host)
-            .env("GH_PROMPT_DISABLED", "1");
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin

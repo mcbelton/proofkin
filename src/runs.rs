@@ -398,6 +398,7 @@ impl RunRecord {
             claims: claims.iter().map(|c| c.id.clone()).collect(),
             apply: None,
             approve: false,
+            delegate_off: false,
             context: Vec::new(),
             save: None,
             skills: Vec::new(),
@@ -416,6 +417,7 @@ impl RunRecord {
             comments_off: false,
             ci_off: false,
             draft: false,
+            merge_owner: false,
             changes: None,
             base: None,
         };
@@ -451,6 +453,7 @@ impl RunRecord {
             tracker: None,
             track: None,
             retro_off: false,
+            delegate_off: false,
             resume_off: false,
             model: None,
             effort: None,

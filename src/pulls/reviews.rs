@@ -75,7 +75,7 @@ impl Author {
         if let Some(ok) = checked.get(&login) {
             return Ok(*ok);
         }
-        let ok = creds.collaborator_can_write(repo, &login).await?;
+        let ok = creds.collaborator_can_write(&repo.slug, &login).await?;
         checked.insert(login, ok);
         Ok(ok)
     }
@@ -165,7 +165,7 @@ const PR_COMMENTS: &str = "query ReviewRoundComments($id: ID!, $after: String) {
     } }
 }";
 
-pub(super) fn confirmed(reply: Reply) -> Result<Value> {
+pub(crate) fn confirmed(reply: Reply) -> Result<Value> {
     if let Some(error) = reply.errors.first() {
         bail!("{}", error.message);
     }
@@ -185,6 +185,36 @@ async fn page<Node: for<'de> Deserialize<'de>>(
     )?;
     Page::deserialize(&data["node"][field])
         .with_context(|| format!("reading the pull request's {field}"))
+}
+
+pub(crate) async fn has_open_writer_thread(
+    creds: &GithubCredentials,
+    slug: &str,
+    id: &str,
+) -> Result<bool> {
+    let api = GhApi::new(creds.clone());
+    let mut cursor = None;
+    let mut checked = HashSet::new();
+    loop {
+        let threads: Page<ThreadNode> =
+            page(&api, id, cursor.as_deref(), THREADS, "reviewThreads").await?;
+        for thread in threads.nodes.into_iter().filter(|t| !t.is_resolved) {
+            let first =
+                thread.comments.nodes.first().context(
+                    "GitHub didn't report the first comment in an unresolved review thread",
+                )?;
+            if let Some(author) = &first.author
+                && checked.insert(author.login.to_ascii_lowercase())
+                && creds.collaborator_can_write(slug, &author.login).await?
+            {
+                return Ok(true);
+            }
+        }
+        cursor = threads.page_info.next(cursor.as_deref())?;
+        if cursor.is_none() {
+            return Ok(false);
+        }
+    }
 }
 
 pub(super) async fn read(

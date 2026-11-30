@@ -1039,6 +1039,20 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Let the boss's model answer your plan sign-offs, or keep them for yourself.
+    Delegate {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Have the boss merge ready plan pull requests, or leave merging to the owner.
+    Merge {
+        #[arg(value_enum)]
+        setting: proofkin::profile::PlanMerge,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Turn automatic resumes of plans stopped by the machine on or off.
     AutoResume {
         #[arg(value_enum)]
@@ -2134,6 +2148,13 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                 .map(|u| format!("\n{:>22}{}", "used: ", u.describe()))
                 .unwrap_or_default(),
         );
+        if let Some(note) = &e.approval_note {
+            println!(
+                "{:>22}{}: {note}",
+                "delegate: ",
+                e.model.as_deref().unwrap_or("default model")
+            );
+        }
     }
     let totals = proofkin::audit::usage_totals(&entries);
     if !totals.is_empty() {
@@ -3736,6 +3757,28 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             proofkin::retro::set_enabled(&profile, enabled)?;
             let state = if enabled { "on" } else { "off" };
             println!("Plan retrospectives are {state} for '{}'.", profile.name);
+        }
+        PlanCommand::Delegate { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_delegate_signoffs(enabled)?;
+            let state = if enabled { "on" } else { "off" };
+            println!(
+                "Delegated plan sign-offs are {state} for '{}'.",
+                profile.name
+            );
+        }
+        PlanCommand::Merge { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            profile.set_plan_merge(setting)?;
+            let who = match setting {
+                proofkin::profile::PlanMerge::Auto => "the boss when ready",
+                proofkin::profile::PlanMerge::Owner => "the owner",
+            };
+            println!(
+                "Plan pull requests for '{}' are merged by {who}.",
+                profile.name
+            );
         }
         PlanCommand::AutoResume { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -6182,7 +6225,17 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 Event::ApprovalRequested { id, from, title } => println!(
                     "? {from} asks you to approve: {title}\n  see it with /approvals, then /approve {id} [note] or /reject {id} <why> (or /changes {id} <what>, where /approvals offers it)"
                 ),
+                Event::ApprovalDelegated {
+                    title,
+                    provider,
+                    model,
+                    output,
+                } => println!("[{title} · {provider}, {model}] {output}"),
+                Event::ApprovalReviewFailed { id, reason } => {
+                    println!("[approval #{id}] Waiting for you: {reason}")
+                }
                 Event::ApprovalClosed { .. } => {}
+                Event::AutomaticMerge { text } => println!("  {text}"),
                 Event::NoticeFailed { title, error } => println!(
                     "! the Microsoft 365 notice of the sign-off \"{title}\" wasn't sent (it isn't sent again; the sign-off still waits): {error}"
                 ),
@@ -6446,6 +6499,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                     work_context: work,
                                     notices: proofkin::plan::notices(&profile, &plan),
                                     retro: proofkin::retro::Trace::new(&plan),
+                                    owner_profile: Some(profile.clone()),
                                     cancellation,
                                     ..Default::default()
                                 };

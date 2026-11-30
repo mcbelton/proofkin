@@ -282,6 +282,20 @@ impl WorkIqNotices {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanMerge {
+    #[default]
+    Owner,
+    Auto,
+}
+
+impl PlanMerge {
+    fn is_owner(&self) -> bool {
+        *self == Self::Owner
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +313,12 @@ pub struct ProfileConfig {
     /// Don't automatically resume plans that stop for a machine reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_resume_off: bool,
+    /// Let the boss's model answer local plan sign-offs for the owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegate_signoffs: bool,
+    /// Who merges ready pull requests from this profile's own plan runs.
+    #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
+    pub plan_merge: PlanMerge,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,6 +522,20 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.auto_resume_off = !enabled;
+        profile.write_config()
+    }
+
+    pub fn set_delegate_signoffs(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.delegate_signoffs = enabled;
+        profile.write_config()
+    }
+
+    pub fn set_plan_merge(&self, mode: PlanMerge) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_merge = mode;
         profile.write_config()
     }
 
