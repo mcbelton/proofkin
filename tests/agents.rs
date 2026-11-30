@@ -2591,45 +2591,59 @@ async fn worktree_tasks_commit_on_a_branch_and_another_peer_verifies_the_patch()
     assert!(!review_repo.path().join("feature.txt").exists());
 }
 
-#[tokio::test]
-async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
-    // "GitHub" is a bare repository; the worker's folder is its clone, and someone pushed
-    // a commit after it was cloned.
-    let tmp = tempfile::tempdir().unwrap();
-    let origin = tmp.path().join("origin.git").to_string_lossy().into_owned();
-    let clone = tmp.path().join("clone");
-    let commit = |dir: &std::path::Path, file: &str, text: &str| {
-        std::fs::write(dir.join(file), text).unwrap();
-        git(dir, &["add", "-A"]);
-        git(
-            dir,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "-m",
-                file,
-            ],
-        );
-    };
-    let seed = git_repo();
-    git(seed.path(), &["branch", "-q", "-M", "main"]);
-    git(
-        tmp.path(),
-        &["init", "-q", "--bare", "--initial-branch=main", &origin],
-    );
-    git(seed.path(), &["push", "-q", &origin, "main"]);
-    git(
-        tmp.path(),
-        &["clone", "-q", "--branch", "main", &origin, "clone"],
-    );
-    commit(seed.path(), "feature.txt", "new on main\n");
-    git(seed.path(), &["push", "-q", &origin, "main"]);
+struct LinkedRepo {
+    dir: tempfile::TempDir,
+    seed: tempfile::TempDir,
+}
 
+impl LinkedRepo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = git_repo();
+        let repo = Self { dir, seed };
+        let origin = repo.origin();
+        let origin = origin.to_string_lossy();
+        git(repo.seed.path(), &["branch", "-q", "-M", "main"]);
+        git(
+            repo.dir.path(),
+            &["init", "-q", "--bare", "--initial-branch=main", &origin],
+        );
+        git(repo.seed.path(), &["push", "-q", &origin, "main"]);
+        git(
+            repo.dir.path(),
+            &["clone", "-q", "--branch", "main", &origin, "clone"],
+        );
+        repo
+    }
+
+    fn origin(&self) -> std::path::PathBuf {
+        self.dir.path().join("origin.git")
+    }
+
+    fn clone_path(&self) -> std::path::PathBuf {
+        self.dir.path().join("clone")
+    }
+
+    fn push(&self, file: &str, text: &str) {
+        commit_file(self.seed.path(), file, text);
+        git(
+            self.seed.path(),
+            &["push", "-q", &self.origin().to_string_lossy(), "main"],
+        );
+    }
+}
+
+async fn linked_worker(
+    repo: &LinkedRepo,
+    model: Option<Arc<dyn Executor>>,
+    checks: &[String],
+    missing_task_head: bool,
+) -> (Started, Started) {
+    let clone = repo.clone_path();
     let pulls = Arc::new(FakePulls::default());
+    if missing_task_head {
+        pulls.task_head_override.set("f".repeat(40)).unwrap();
+    }
     *pulls.linked.lock().unwrap() = Some(proofkin::github::Repo {
         name: "app".into(),
         slug: "acme/app".into(),
@@ -2638,6 +2652,9 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
         branch: "main".into(),
     });
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    if model.is_some() {
+        worker.executor = model;
+    }
     let mut boss = Node::new("boss");
     mutual(&mut worker, &mut boss);
     worker
@@ -2645,17 +2662,26 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
         .add_with(
             "app",
             &clone,
-            Access::WorkspaceWrite,
-            Default::default(),
+            Access::Full,
+            parse_checks(checks).unwrap(),
             true,
         )
         .unwrap();
-    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
-    worker.pulls = Some(pulls.clone());
-    let (worker, _we) = worker.start().await;
-    let (boss, _be) = boss.start().await;
-    boss.connect(worker.addr()).await.unwrap();
-    wait_for_peers(&boss, 1).await;
+    worker.grant("boss", Access::Full, &["app"]);
+    worker.pulls = Some(pulls);
+    let worker = worker.start().await;
+    let boss = boss.start().await;
+    boss.0.connect(worker.0.addr()).await.unwrap();
+    wait_for_peers(&boss.0, 1).await;
+    (worker, boss)
+}
+
+#[tokio::test]
+async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
+    let repo = LinkedRepo::new();
+    let clone = repo.clone_path();
+    repo.push("feature.txt", "new on main\n");
+    let ((worker, _we), (boss, _be)) = linked_worker(&repo, None, &[], false).await;
     let show = || LlmTask::new(Provider::Copilot, "show feature.txt").in_share("app");
 
     // The clone is brought up to date first, so the task sees the commit pushed after it
@@ -2686,7 +2712,7 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
 
     // A clone whose branch has a commit the repository hasn't is left as it is: the task
     // starts from it, and its result says so and why.
-    commit(&clone, "local.txt", "mine\n");
+    commit_file(&clone, "local.txt", "mine\n");
     let kept = boss
         .send_task(worker.id(), show(), None)
         .unwrap()
@@ -2701,6 +2727,239 @@ async fn a_task_in_a_linked_repository_starts_from_its_latest_commit() {
             ),
         "{}",
         kept.output
+    );
+}
+
+#[derive(Clone, Copy)]
+enum OriginMove {
+    OtherFile,
+    Conflict { resolve: bool },
+    Unreachable,
+    MissingHead,
+}
+
+impl OriginMove {
+    fn files(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Conflict { resolve: _ } => ("README.md", "README.md"),
+            Self::OtherFile | Self::Unreachable | Self::MissingHead => {
+                ("feature.txt", "upstream.txt")
+            }
+        }
+    }
+}
+
+struct ModelWhileOriginMoves {
+    repo: Arc<LinkedRepo>,
+    change: OriginMove,
+}
+
+#[async_trait]
+impl Executor for ModelWhileOriginMoves {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let (file, upstream) = self.change.files();
+        let path = ctx.workspace.join(file);
+        if let OriginMove::Conflict { resolve } = self.change
+            && task.prompt.contains("left conflicts in these files:")
+        {
+            let conflict = std::fs::read_to_string(path)?;
+            assert!(conflict.contains("<<<<<<<") && conflict.contains("======="));
+            assert!(conflict.contains("new upstream") && conflict.contains("made by the model"));
+            if resolve {
+                resolve_conflicts(&ctx.workspace)?;
+            }
+            return Ok(Ran::new(format!("told: {}", task.prompt), None));
+        }
+        assert_eq!(
+            std::fs::read_to_string(ctx.workspace.join("README.md"))?.trim(),
+            "demo"
+        );
+        std::fs::write(path, "made by the model\n")?;
+        // Someone pushes after the task has started and changed its worktree.
+        self.repo.push(upstream, "new upstream\n");
+        if matches!(self.change, OriginMove::Unreachable) {
+            std::fs::rename(self.repo.origin(), self.repo.dir.path().join("offline.git"))?;
+        }
+        Ok(Ran::new("edited it", None))
+    }
+}
+
+async fn linked_task_with_remote_move(
+    change: OriginMove,
+) -> (Arc<LinkedRepo>, proofkin::Delivered, Vec<Progress>) {
+    let repo = Arc::new(LinkedRepo::new());
+    let (file, upstream) = change.files();
+    let mut check = format!("state=git rev-parse HEAD && {}", exists_check(file));
+    let missing_task_head = matches!(change, OriginMove::MissingHead);
+    if matches!(change, OriginMove::OtherFile) {
+        check += &format!(" && {}", exists_check(upstream));
+    } else if missing_task_head {
+        check += &format!(" && git status --porcelain -- {file}");
+    }
+    let model = Arc::new(ModelWhileOriginMoves {
+        repo: repo.clone(),
+        change,
+    });
+    let ((worker, _we), (boss, _be)) =
+        linked_worker(&repo, Some(model), &[check], missing_task_head).await;
+    let task = LlmTask::new(Provider::Copilot, "edit the file")
+        .in_share("app")
+        .with_checks(vec!["state".into()], Some(1));
+    let mut seen = Vec::new();
+    let done = timeout(
+        wait(),
+        boss.send_task(worker.id(), task, None)
+            .unwrap()
+            .finish(|p| seen.push(p)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (repo, done, seen)
+}
+
+fn git_revision(dir: &std::path::Path, revision: &str) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", revision])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git rev-parse {revision}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn assert_checked_on_base(repo: &LinkedRepo, done: &proofkin::Delivered, base: &str) -> String {
+    assert!(done.ok && done.verified, "{}", done.output);
+    let evidence = done.evidence.as_ref().unwrap();
+    assert_eq!(evidence.attempts, 1);
+    let [check] = evidence.checks.as_slice() else {
+        panic!("expected one check, got {:?}", evidence.checks);
+    };
+    assert!(check.passed);
+    assert_eq!(check.output.lines().next(), Some(base));
+    let record = evidence.git.as_ref().unwrap();
+    assert_eq!(record.base, base);
+    let commit = record.commit.as_deref().unwrap();
+    assert_eq!(
+        git_revision(&repo.clone_path(), &format!("{commit}^")),
+        base
+    );
+    check.output.lines().skip(1).collect::<Vec<_>>().join("\n")
+}
+
+#[tokio::test]
+async fn a_linked_task_checks_and_commits_on_the_commit_pushed_while_it_runs() {
+    let (repo, done, seen) = linked_task_with_remote_move(OriginMove::OtherFile).await;
+    let head = git_revision(repo.seed.path(), "HEAD");
+    let checked = assert_checked_on_base(&repo, &done, &head);
+    assert_eq!(checked, "made by the model\nnew upstream");
+    let record = done.evidence.as_ref().unwrap().git.as_ref().unwrap();
+    assert_eq!(record.files, ["feature.txt"]);
+    let short: String = head.chars().take(12).collect();
+    let note =
+        format!("brought up to date with the repository's latest commit {short} (1 newer commit)");
+    assert!(done.output.contains(&note), "{}", done.output);
+    let update = seen.iter().position(|p| p.text == note).unwrap();
+    let checking = seen
+        .iter()
+        .position(|p| p.phase == Phase::Checking)
+        .unwrap();
+    assert!(update < checking, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_linked_task_resolves_new_conflicts_in_the_same_attempt() {
+    let (repo, done, seen) =
+        linked_task_with_remote_move(OriginMove::Conflict { resolve: true }).await;
+    let head = git_revision(repo.seed.path(), "HEAD");
+    let checked = assert_checked_on_base(&repo, &done, &head);
+    assert_eq!(checked, "new upstream\nmade by the model");
+    assert!(
+        done.output
+            .contains("left conflicts in these files: `README.md`."),
+        "{}",
+        done.output
+    );
+    assert!(seen.iter().any(|p| p.text
+        == "the model is resolving conflicts from the repository update"
+        && p.attempt == Some(1)));
+}
+
+#[tokio::test]
+async fn a_linked_task_fails_if_it_leaves_conflicts_from_the_repository_update() {
+    let (repo, done, seen) =
+        linked_task_with_remote_move(OriginMove::Conflict { resolve: false }).await;
+    assert!(!done.ok && done.evidence.is_none(), "{done:?}");
+    assert!(!seen.iter().any(|p| p.phase == Phase::Checking), "{seen:?}");
+    assert!(
+        done.output
+            .starts_with("conflict markers are left in `README.md`"),
+        "{}",
+        done.output
+    );
+    assert!(
+        done.output
+            .contains("brought up to date with the repository's latest commit")
+    );
+    let (_, kept) = done
+        .output
+        .split_once(" (what it changed is on branch ")
+        .unwrap();
+    let (branch, _) = kept.split_once(", commit ").unwrap();
+    assert!(shown(&repo.clone_path(), branch, "README.md").contains("<<<<<<<"));
+}
+
+#[tokio::test]
+async fn a_linked_task_checks_and_commits_on_its_starting_commit_when_fetch_fails() {
+    let (repo, done, seen) = linked_task_with_remote_move(OriginMove::Unreachable).await;
+    let start = git_revision(repo.seed.path(), "HEAD^");
+    let checked = assert_checked_on_base(&repo, &done, &start);
+    assert_eq!(checked, "made by the model");
+    let short: String = start.chars().take(12).collect();
+    let kept = format!(
+        "keeping the work on commit {short} of folder 'app' as it was: couldn't fetch the repository's main"
+    );
+    assert!(
+        done.output.contains(&format!("Note: {kept}")),
+        "{}",
+        done.output
+    );
+    assert!(seen.iter().any(|p| p.text.starts_with(&kept)), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_linked_task_checks_and_commits_on_its_starting_commit_when_git_cannot_merge() {
+    let (repo, done, seen) = linked_task_with_remote_move(OriginMove::MissingHead).await;
+    let start = git_revision(repo.seed.path(), "HEAD^");
+    let checked = assert_checked_on_base(&repo, &done, &start);
+    assert_eq!(
+        checked.lines().collect::<Vec<_>>(),
+        ["made by the model", "?? feature.txt"]
+    );
+    let short: String = start.chars().take(12).collect();
+    let why = concat!(
+        "Git couldn't merge it onto the repository's latest commit ",
+        "(git merge-tree failed: "
+    );
+    let kept = format!("keeping the work on commit {short} of folder 'app' as it was: {why}");
+    let note = seen
+        .iter()
+        .find(|p| p.text.starts_with(&kept))
+        .unwrap_or_else(|| panic!("missing merge preparation note: {seen:?}"));
+    assert_eq!(note.phase, Phase::Running);
+    assert!(
+        note.text.ends_with(')') && note.text.lines().count() == 1,
+        "{note:?}"
+    );
+    assert!(
+        done.output.contains(&format!("Note: {}.", note.text)),
+        "{}",
+        done.output
     );
 }
 
@@ -3154,6 +3413,7 @@ struct FakePulls {
     /// The folder that is a linked repository's clone: tasks there bring it up to date
     /// first, as with a real GitHub account (here a local "GitHub").
     linked: Mutex<Option<proofkin::github::Repo>>,
+    task_head_override: std::sync::OnceLock<String>,
     maintenance: std::sync::OnceLock<CacheMaintenance>,
 }
 
@@ -3296,6 +3556,28 @@ impl PullRequests for FakePulls {
                     .await
             }
             _ => Ok(proofkin::github::CloneUpdate::NotLinked),
+        }
+    }
+
+    async fn task_base(
+        &self,
+        share: &str,
+        base: &str,
+    ) -> anyhow::Result<proofkin::github::TaskBase> {
+        use proofkin::github::TaskBase;
+
+        let linked = self.linked.lock().unwrap().clone();
+        match linked {
+            Some(repo) if repo.name == share => {
+                let mut update = Self::account().task_base(&repo, base).await?;
+                if let (Some(missing), TaskBase::Moved { head, commits: _ }) =
+                    (self.task_head_override.get(), &mut update)
+                {
+                    head.clone_from(missing);
+                }
+                Ok(update)
+            }
+            _ => Ok(TaskBase::Unchanged),
         }
     }
 }
@@ -7543,6 +7825,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
             peer: "alice".into(),
             peer_id: Some(alice.id().to_string()),
             task_id: boss.new_task_id(),
+            pr_note: None,
             work: SentWork::Approval {
                 title: request.title,
                 text: request.text,

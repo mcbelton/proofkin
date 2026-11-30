@@ -78,7 +78,7 @@ impl RepoStore {
 /// start in it without fetching the branch again.
 pub const FETCH_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One clone update at a time, so tasks starting together fetch once.
+/// Serializes clone updates and lets a task pin the base from its own fetch.
 static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PUSH_RETRY_DELAYS: &[u64] = &[5, 15, 45];
@@ -115,6 +115,17 @@ pub enum CloneUpdate {
     Moved { head: String, commits: u64 },
     /// The clone was left at its commit `head`, because `why`.
     Kept { head: String, why: String },
+}
+
+/// What fetching a task worktree's repository before its checks found.
+#[derive(Debug)]
+pub enum TaskBase {
+    /// The folder isn't linked, or its repository has no newer commits for the task.
+    Unchanged,
+    /// The task can move forward to `head` (a full object ID), `commits` commits ahead.
+    Moved { head: String, commits: u64 },
+    /// The task's base is kept as it is, because `why`.
+    Kept { why: String },
 }
 
 /// A GitHub `owner/repo` without a host, URL or other decoration.
@@ -331,12 +342,8 @@ impl GithubCredentials {
                 why,
             })
         };
-        if let Err(e) = self.refresh_base(repo, max_age).await {
-            return kept(format!(
-                "couldn't fetch the repository's {} ({})",
-                repo.branch,
-                first_line(&e)
-            ));
+        if let Err(why) = self.fetch_branch(repo, max_age).await {
+            return kept(why);
         }
         let branch = self
             .git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -348,9 +355,7 @@ impl GithubCredentials {
             ));
         }
         let upstream = format!("origin/{}", repo.branch);
-        let ahead = self
-            .commits(&repo.path, &format!("{upstream}..HEAD"))
-            .await?;
+        let ahead = self.commits(&repo.path, &upstream, "HEAD").await?;
         if ahead > 0 {
             return kept(format!(
                 "its {} has {ahead} commit{} the repository's hasn't",
@@ -358,9 +363,7 @@ impl GithubCredentials {
                 if ahead == 1 { "" } else { "s" }
             ));
         }
-        let behind = self
-            .commits(&repo.path, &format!("HEAD..{upstream}"))
-            .await?;
+        let behind = self.commits(&repo.path, "HEAD", &upstream).await?;
         if behind == 0 {
             return Ok(CloneUpdate::Current { head });
         }
@@ -381,12 +384,60 @@ impl GithubCredentials {
         })
     }
 
-    /// How many commits `range` (`a..b`) has in the clone at `dir`.
-    async fn commits(&self, dir: &Path, range: &str) -> Result<u64> {
-        let count = self.git(Some(dir), &["rev-list", "--count", range]).await?;
+    /// Fetches even if the clone fetched when the task started. Compare the remote branch
+    /// with the worktree's base, not the clone's HEAD: another task may have updated the
+    /// clone, or the owner may be working in it. The clone's checkout is not changed.
+    pub async fn task_base(&self, repo: &Repo, base: &str) -> Result<TaskBase> {
+        let _lock = UPDATE_LOCK.lock().await;
+        if let Err(why) = self.fetch_branch(repo, std::time::Duration::ZERO).await {
+            return Ok(TaskBase::Kept { why });
+        }
+        let upstream = format!("refs/remotes/origin/{}", repo.branch);
+        let head = self
+            .git(Some(&repo.path), &["rev-parse", "--verify", &upstream])
+            .await?;
+        if head == base {
+            return Ok(TaskBase::Unchanged);
+        }
+        let commits = self.commits(&repo.path, base, &head).await?;
+        if commits == 0 {
+            return Ok(TaskBase::Unchanged);
+        }
+        if self.commits(&repo.path, &head, base).await? > 0 {
+            return Ok(TaskBase::Kept {
+                why: format!(
+                    "the task's base has commits the repository's {} hasn't",
+                    repo.branch
+                ),
+            });
+        }
+        Ok(TaskBase::Moved { head, commits })
+    }
+
+    async fn fetch_branch(&self, repo: &Repo, max_age: std::time::Duration) -> Result<(), String> {
+        self.refresh_base(repo, max_age)
+            .await
+            .map(drop)
+            .map_err(|e| {
+                format!(
+                    "couldn't fetch the repository's {} ({})",
+                    repo.branch,
+                    first_line(&e)
+                )
+            })
+    }
+
+    /// How many commits `head` has that `base` does not, in the clone at `dir`.
+    async fn commits(&self, dir: &Path, base: &str, head: &str) -> Result<u64> {
+        let count = self
+            .git(
+                Some(dir),
+                &["rev-list", "--count", head, &format!("^{base}")],
+            )
+            .await?;
         count
             .parse()
-            .with_context(|| format!("git counted {count:?} commits in {range}"))
+            .with_context(|| format!("git counted {count:?} commits from {base} to {head}"))
     }
 
     /// Pushes local branch `branch` to the repository.
@@ -1398,7 +1449,7 @@ fn push_http_code(detail: &str) -> Option<u16> {
 }
 
 /// Why git failed, in a line: the first line of `e`, at most 200 characters.
-fn first_line(e: &anyhow::Error) -> String {
+pub(crate) fn first_line(e: &anyhow::Error) -> String {
     let text = format!("{e:#}");
     let line = text.lines().next().unwrap_or_default().trim();
     let mut cut: String = line.chars().take(200).collect();

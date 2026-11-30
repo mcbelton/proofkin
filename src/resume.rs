@@ -1300,6 +1300,7 @@ mod tests {
         };
         let peer = |name: &str| PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: Vec::new(),
             shares: vec![app.clone()],

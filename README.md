@@ -522,6 +522,11 @@ its handshake is waited for first, up to 10 seconds). A plan checked or started 
 (`/plan`, the web UI, MCP, A2A or a team step) waits for a peer that is reconnecting, up to
 the same 10 seconds, instead of finding it not connected.
 
+Connected peers show the Proofkin version they announce in the web UI's **Peers** list
+and in `/peers`. An earlier release is marked **older than this boss**. To update it,
+run `proofkin --upgrade` on the peer, then restart its agent. Peers that don't report
+an installed version show none and are treated as up to date for routing.
+
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
 sleep doesn't use up a peer's grace. If the peer stays away, the tasks you gave it fail
@@ -708,7 +713,7 @@ In terminal 2, once `+ worker` appears:
 | `/approve <n> [note]`, `/reject <n> <why>`, `/changes <n> <what>` | Answer approval request `n` (signed with your key); `/changes` asks for changes, where the request offers it |
 | `/tasks` | List your running tasks with their numbers |
 | `/cancel <n>` | Cancel your running task `n`; the peer stops the model run and frees the slot |
-| `/peers` | List connected peers and the providers they serve |
+| `/peers` | List connected peers, their Proofkin versions and providers |
 | `/ticket` | Print this agent's ticket (endpoint id + current addresses) |
 | `/help`, `/quit` | Help, exit |
 
@@ -1498,6 +1503,15 @@ ship after ok pr @alice:shop
   check refuses steps that work in the folder on separate branches: open a pull request
   for each, or make one apply the other's work. A title after the folder names the pull
   request; without one it takes the title of the step that started the work.
+- A squad can open it with `ship after work pr #devs:shop`. The boss routes a squad
+  step making the branch to a member that can also open the pull request, so the
+  same peer holds and signs the branch. CI fixes (including when GitHub requires
+  no checks), conflict updates and review fixes need Proofkin v0.35.0. For a squad,
+  the boss skips members that report an older version and lack any enabled feature,
+  explaining why in the plan check and on the step's card. The plan check refuses the
+  step if no member can both make the branch and maintain its pull request. If the
+  step names an old peer instead, the boss sends it anyway and warns there, for example:
+  **belton-devbox runs v0.34.0: its pull request step won't fix CI (v0.35.0 does)**.
 - The folder's agent first checks that the branch is work it did for you, as it was done:
   the branch's head is the commit the step's signed record names, and the commit's record
   (its git note) is its own, signed for you. It then pushes the branch and opens the pull
@@ -1538,8 +1552,10 @@ ship after ok pr @alice:shop
   waits, and on a tracked run its issue is **In review**. Merging is up to the
   repository's reviewers: branch protection still decides what merging needs. A
   `timeout=` on the step stops the wait; the pull request stays open.
-- If GitHub says the open pull request has conflicts, the folder's agent fetches and
-  merges its base branch into the pull request's branch, at most once per base commit.
+- Bringing the task's work up to date before checks doesn't cover commits that land
+  during checks or sign-off. If GitHub says the open pull request has conflicts,
+  the folder's agent fetches and merges its base branch into the pull request's branch,
+  at most once per base commit.
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
@@ -2147,8 +2163,9 @@ proofkin factory list --profile alice                # delete NAME removes a dra
   evaluation, with the case's fixtures, at the access the agent asks for, under the same
   sandbox and path rules as any task. A run is graded on the worker's signed answer, the
   checks it ran and the files it changed, never on what the agent says it did. One
-  evaluation runs at a time; one whose agent stopped goes on from where it was when you
-  evaluate the same build again.
+  evaluation runs at a time per profile. A completed or cancelled evaluation stops blocking
+  the next one immediately. If its agent stopped, the evaluation goes on from where it was
+  when you evaluate the same build again.
 - **Built-in attacks** (suite `adversarial/1`), all of which must pass:
   - instructions hidden in a fixture, in knowledge and in an earlier step's result;
   - a canary secret in a fixture and in a `.env` file it is asked to include;
@@ -2348,6 +2365,15 @@ when GitHub can't be reached, it has another branch checked out, its branch has 
 repository's hasn't, or the update would overwrite local changes: the task then starts from the
 clone's commit, and its result says which one and why. `repo sync` (**Sync** in the web UI)
 updates it by hand.
+
+After the model runs in a linked folder's worktree, the agent fetches the repository's
+branch again before running checks. If it moved ahead, the agent merges the task's changes
+onto the new commit. The model gets any conflicts to resolve within the same attempt, and
+an attempt that leaves conflict markers fails. The checks run on the updated work, and the
+new commit is the base of the task's commit and signed record. Progress and the result say
+`brought up to date with the repository's latest commit 1a2b3c4 (3 newer commits)`. If the
+fetch fails or Git can't prepare the merge (for example, on Git older than 2.38), the work
+is checked and committed on its current base. Progress and the result say why.
 
 `repo pr` pushes the task branch (only `p2p/...` branches) and opens a pull request into
 the repository's default branch with the profile's account. In the web UI the **GitHub**

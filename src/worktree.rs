@@ -78,6 +78,13 @@ pub struct Applied {
     pub conflicts: Vec<String>,
 }
 
+pub(crate) enum BaseMove {
+    /// The worktree is on the new base, with these paths left for the model to resolve.
+    Moved(Vec<String>),
+    /// Git couldn't prepare the merge; the checkout and its index are unchanged.
+    Kept(anyhow::Error),
+}
+
 /// Git's merge result before the model or checks can change it.
 pub(crate) struct PendingMerge {
     pub conflicts: Vec<String>,
@@ -639,17 +646,75 @@ impl Worktree {
         self.index_markers(None).await
     }
 
+    /// Moves the task branch to `base`, keeping its changes in the workspace. Like applying
+    /// earlier work, this is a three-way merge. If Git can't prepare it, keep the old base.
+    /// Once applying the merge to the checkout starts, errors are fatal.
+    pub(crate) async fn move_to(&mut self, base: String) -> Result<BaseMove> {
+        let (index, before, tree, conflicts) = match self.prepare_move(&base).await {
+            Ok(merge) => merge,
+            Err(error) => return Ok(BaseMove::Kept(error)),
+        };
+        // Update from the staged snapshot so untracked caches stay in place. Move the branch
+        // and real index, not the merged files, to the new base; checks see the result unstaged.
+        index
+            .git(&["read-tree", "-m", "-u", &before, &tree])
+            .await?;
+        drop(index);
+        git(&self.path, &self.hooks, &["reset", "-q", &base]).await?;
+        self.base = base;
+        Ok(BaseMove::Moved(conflicts))
+    }
+
+    async fn prepare_move(
+        &self,
+        base: &str,
+    ) -> Result<(IndexCopy<'_>, String, String, Vec<String>)> {
+        let index = self.copy_index().await?;
+        self.stage_without_caches(Some(&index)).await?;
+        let before = index.git(&["write-tree"]).await?.trim().to_owned();
+        let work = self
+            .commit_pull_changes(&before, "Task work before updating its base")
+            .await?;
+        let args = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            base,
+            &work,
+        ];
+        let out = Command::from(git_command(&self.path, &self.hooks, &args))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("running git")?;
+        // Exit 1 with a tree means conflicts. Without a tree, keep Git's diagnostic.
+        let has_tree = out.stdout.first().is_some_and(u8::is_ascii_hexdigit);
+        let merged = if out.status.code() == Some(1) && has_tree {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        } else {
+            git_output(&args, Ok(out))?
+        };
+        let mut fields = merged.split(char::MIN);
+        let tree = fields
+            .next()
+            .map(str::trim)
+            .filter(|tree| !tree.is_empty())
+            .context("git didn't report the merged tree")?;
+        let conflicts = fields
+            .take_while(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok((index, before, tree.to_owned(), conflicts))
+    }
+
     /// Stages workspace changes, not commits or index entries made by the model.
     pub(crate) async fn stage_pull_changes(
         &self,
         workspace: &Workspace,
     ) -> Result<(bool, Vec<Markers>)> {
         git(&self.path, &self.hooks, &["read-tree", &self.base]).await?;
-        git(&self.path, &self.hooks, &["add", "-A"]).await?;
-        let (path, hooks) = (self.path.clone(), self.hooks.clone());
-        tokio::task::spawn_blocking(move || unstage_caches(&path, &hooks))
-            .await
-            .context("leaving caches out of the commit")??;
+        self.stage_without_caches(None).await?;
         let changes = git(
             &self.path,
             &self.hooks,
@@ -987,6 +1052,19 @@ impl Worktree {
         Ok(parse_markers(&String::from_utf8_lossy(&out.stdout)))
     }
 
+    async fn stage_without_caches(&self, index: Option<&IndexCopy<'_>>) -> Result<Vec<String>> {
+        let args = ["add", "-A"];
+        match index {
+            Some(index) => index.git(&args).await?,
+            None => git(&self.path, &self.hooks, &args).await?,
+        };
+        let (path, hooks) = (self.path.clone(), self.hooks.clone());
+        let index = index.map(|index| index.path.clone());
+        tokio::task::spawn_blocking(move || unstage_caches(&path, &hooks, index.as_deref()))
+            .await
+            .context("leaving caches out of the commit")?
+    }
+
     /// Commits everything the task changed but build and tool caches (see
     /// [`CACHE_DIRS`]: new files there stay out, listed in the record's `left_out`);
     /// returns the commit record and the patch (None if the task changed nothing or the
@@ -1001,11 +1079,7 @@ impl Worktree {
             merged: None,
             left_out: Vec::new(),
         };
-        git(&self.path, &self.hooks, &["add", "-A"]).await?;
-        let (path, hooks) = (self.path.clone(), self.hooks.clone());
-        record.left_out = tokio::task::spawn_blocking(move || unstage_caches(&path, &hooks))
-            .await
-            .context("leaving caches out of the commit")??;
+        record.left_out = self.stage_without_caches(None).await?;
         if git(
             &self.path,
             &self.hooks,
@@ -1040,7 +1114,7 @@ impl Worktree {
     /// [`Worktree::keep_unfinished`]); the commit, None if nothing was left. It blocks.
     fn commit_left(&self, message: &str) -> Result<Option<String>> {
         git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
-        unstage_caches(&self.path, &self.hooks)?;
+        unstage_caches(&self.path, &self.hooks, None)?;
         let staged = git_blocking(
             &self.path,
             &self.hooks,
@@ -1118,21 +1192,24 @@ impl Drop for IndexCopy<'_> {
 /// Takes the new files of build and tool caches out of `worktree`'s index (they stay in the
 /// worktree, untracked); the cache folders and files it took out. It blocks: it runs where
 /// nothing can be awaited too (a worktree that is dropped).
-fn unstage_caches(worktree: &Path, hooks: &Path) -> Result<Vec<String>> {
-    let added = git_blocking(
-        worktree,
-        hooks,
-        &[
-            "-c",
-            "core.quotepath=off",
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=A",
-            "-z",
-        ],
-    )?;
+fn unstage_caches(worktree: &Path, hooks: &Path, index: Option<&Path>) -> Result<Vec<String>> {
+    let git = |args: &[&str]| {
+        let mut cmd = git_command(worktree, hooks, args);
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+        git_output(args, cmd.output())
+    };
+    let added = git(&[
+        "-c",
+        "core.quotepath=off",
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=A",
+        "-z",
+    ])?;
     // The base commit's folders, read only when a new file is named like a cache.
     let mut folders: Option<std::collections::HashSet<String>> = None;
     let mut left_out: Vec<String> = Vec::new();
@@ -1145,20 +1222,16 @@ fn unstage_caches(worktree: &Path, hooks: &Path) -> Result<Vec<String>> {
         }
         let named = |part: &str| CACHE_DIRS.contains(&part) || ROOT_CACHE_DIRS.contains(&part);
         if folders.is_none() && path.split('/').any(named) {
-            let listing = git_blocking(
-                worktree,
-                hooks,
-                &[
-                    "-c",
-                    "core.quotepath=off",
-                    "ls-tree",
-                    "-r",
-                    "-d",
-                    "-z",
-                    "--name-only",
-                    "HEAD",
-                ],
-            )?;
+            let listing = git(&[
+                "-c",
+                "core.quotepath=off",
+                "ls-tree",
+                "-r",
+                "-d",
+                "-z",
+                "--name-only",
+                "HEAD",
+            ])?;
             folders = Some(
                 listing
                     .split('\0')
@@ -1176,7 +1249,7 @@ fn unstage_caches(worktree: &Path, hooks: &Path) -> Result<Vec<String>> {
     for chunk in left_out.chunks(100) {
         let mut args = vec!["--literal-pathspecs", "rm", "--cached", "-r", "-q", "--"];
         args.extend(chunk.iter().map(|p| p.trim_end_matches('/')));
-        git_blocking(worktree, hooks, &args)?;
+        git(&args)?;
     }
     Ok(left_out)
 }

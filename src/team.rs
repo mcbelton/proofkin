@@ -914,6 +914,7 @@ mod tests {
         use crate::shares::ShareInfo;
         let peer = |name: &str, role: Option<&str>, providers, shares| PeerInfo {
             name: name.into(),
+            version: None,
             id: iroh::SecretKey::generate().public(),
             capabilities: providers,
             shares,

@@ -574,6 +574,8 @@ const MAX_APPROVAL_TEXT: usize = 20_000;
 pub struct PeerInfo {
     /// Local alias from the allowlist.
     pub name: String,
+    /// The Proofkin release its hello announced, if any.
+    pub version: Option<String>,
     pub id: EndpointId,
     pub capabilities: Vec<Provider>,
     /// Folders this peer shares with us for tasks (name and access we get).
@@ -596,9 +598,25 @@ pub struct PeerInfo {
     pub offers: crate::models::Offers,
 }
 
+impl PeerInfo {
+    pub fn older_than_boss(&self) -> bool {
+        self.older_than(env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Without a comparable release, keep the same behavior as before versions were sent.
+    pub(crate) fn older_than(&self, minimum: &str) -> bool {
+        self.version
+            .as_deref()
+            .and_then(|version| version.parse::<crate::upgrade::Version>().ok())
+            .zip(minimum.parse().ok())
+            .is_some_and(|(version, minimum)| version < minimum)
+    }
+}
+
 struct PeerHandle {
     conn_id: u64,
     name: String,
+    version: Option<String>,
     addr: EndpointAddr,
     capabilities: Vec<Provider>,
     shares: Vec<ShareInfo>,
@@ -1272,6 +1290,7 @@ impl Agent {
             .iter()
             .map(|(id, p)| PeerInfo {
                 name: p.name.clone(),
+                version: p.version.clone(),
                 id: *id,
                 capabilities: p.capabilities.clone(),
                 shares: p.shares.clone(),
@@ -5160,7 +5179,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     if used == attempts {
                         bail!("conflict markers are left in {named}");
                     }
-                    task.prompt = crate::evidence::markers_prompt(&asked, &named);
+                    task.prompt = crate::evidence::markers_prompt(&asked, &named, false);
                     continue;
                 }
                 let answers = match work.answers(&ran.output, changed) {
@@ -5639,6 +5658,57 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         note
     }
 
+    /// Refreshes the linked repository for the task's worktree. Reports the move (or why the
+    /// work stayed put), and returns that note and any merge conflicts.
+    async fn update_task_base(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        wt: &mut Worktree,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        use crate::github::{TaskBase, first_line};
+        use crate::worktree::BaseMove;
+        let Some(pulls) = &self.pulls else {
+            return Ok(None);
+        };
+        let base: String = wt.base.chars().take(12).collect();
+        let name = &share.name;
+        let kept = |why: &str| {
+            (
+                format!("keeping the work on commit {base} of folder '{name}' as it was: {why}"),
+                Vec::new(),
+            )
+        };
+        let (text, conflicts) = match pulls.task_base(name, &wt.base).await {
+            Ok(TaskBase::Unchanged) => return Ok(None),
+            Ok(TaskBase::Moved { head, commits }) => match wt
+                .move_to(head)
+                .await
+                .context("merging the task's work onto the repository's latest commit")?
+            {
+                BaseMove::Moved(conflicts) => {
+                    let short: String = wt.base.chars().take(12).collect();
+                    (
+                        format!(
+                            "brought up to date with the repository's latest commit {short} ({commits} newer commit{})",
+                            if commits == 1 { "" } else { "s" }
+                        ),
+                        conflicts,
+                    )
+                }
+                BaseMove::Kept(error) => kept(&format!(
+                    "Git couldn't merge it onto the repository's latest commit ({})",
+                    first_line(&error)
+                )),
+            },
+            Ok(TaskBase::Kept { why }) => kept(&why),
+            Err(error) => kept(&format!("{error:#}")),
+        };
+        self.send_progress(id, task_id, Progress::new(Phase::Running, text.clone()));
+        Ok(Some((format!("Note: {text}."), conflicts)))
+    }
+
     /// Whether peer `id` may have Microsoft 365 content with `labels`: a digital worker's
     /// owner (by endpoint id) may have all of it, another peer what its grant here names.
     fn may_have(&self, id: &EndpointId, labels: &[String]) -> bool {
@@ -5744,7 +5814,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         } else {
             self.update_folder(id, task_id, share).await
         };
-        let worktree = if share.worktrees && ctx.access >= Access::WorkspaceWrite {
+        let mut worktree = if share.worktrees && ctx.access >= Access::WorkspaceWrite {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -5895,9 +5965,17 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         // The model that did the work, and its effort: the latest attempt's, as its
         // provider says. What the attempts used, added up.
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
-        while used < attempts {
-            used += 1;
+        let mut updates = Vec::new();
+        let mut resolving_update = false;
+        while used < attempts || resolving_update {
+            let resolving = std::mem::take(&mut resolving_update);
+            if !resolving {
+                used += 1;
+            }
             let text = match (attempts, used) {
+                _ if resolving => {
+                    "the model is resolving conflicts from the repository update".to_owned()
+                }
                 (1, _) => "the model is working".to_owned(),
                 (n, 1) => format!("attempt 1 of {n}: the model is working"),
                 (n, k) if stopped_before => format!(
@@ -6000,7 +6078,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             reports.push(ran.output);
             // Nothing is committed with conflict markers: an attempt that leaves any fails, and
             // the next one is told where they are.
-            if let Some(wt) = &worktree {
+            if let Some(wt) = &mut worktree {
                 let found = wt
                     .conflict_markers()
                     .await
@@ -6021,7 +6099,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                              {named}",
                             used + 1
                         ));
-                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named);
+                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named, false);
                         continue;
                     }
                     let mut why = format!("conflict markers are left in {named}");
@@ -6038,7 +6116,19 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     if !made.is_empty() {
                         why += &format!("\n\n{made}");
                     }
+                    let why = with_task_notes(why, &updates);
                     bail!("{why}");
+                }
+                if let Some((note, conflicts)) =
+                    self.update_task_base(id, task_id, share, wt).await?
+                {
+                    updates.push(note);
+                    if !conflicts.is_empty() {
+                        let named = conflicts_named(&conflicts);
+                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named, true);
+                        resolving_update = true;
+                        continue;
+                    }
                 }
             }
             results = self
@@ -6142,6 +6232,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
         }
+        output = with_task_notes(output, &updates);
         for r in &mut results {
             r.output = crate::redact::redact(&r.output).0;
         }
@@ -6278,6 +6369,15 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             usage,
         })
     }
+}
+
+fn with_task_notes(mut output: String, notes: &[String]) -> String {
+    for note in notes {
+        output.truncate(output.trim_end().len());
+        output += "\n\n";
+        output += note;
+    }
+    output
 }
 
 /// The section a task's result ends with for the Microsoft 365 changes its Work IQ sessions
@@ -6462,6 +6562,7 @@ async fn run_connection(
 
     let hello = Message::Hello {
         name: inner.name.clone(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
         addr: inner.endpoint.addr(),
         capabilities: inner.capabilities(),
         shares: inner.shares_for(&peer_id),
@@ -6493,6 +6594,7 @@ async fn run_connection(
         .context("peer closed before hello")?;
     let Message::Hello {
         name: announced,
+        version,
         addr,
         capabilities,
         shares,
@@ -6525,6 +6627,9 @@ async fn run_connection(
     let handle = PeerHandle {
         conn_id,
         name: name.clone(),
+        version: version
+            .map(|v| v.strip_prefix('v').unwrap_or(&v).to_owned())
+            .filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control)),
         addr,
         offers: crate::models::clean_offers(offers, &capabilities),
         capabilities,
@@ -7333,6 +7438,7 @@ mod tests {
                 PeerHandle {
                     conn_id,
                     name: "boss".into(),
+                    version: None,
                     addr: EndpointAddr::new(boss),
                     capabilities: Vec::new(),
                     shares: Vec::new(),

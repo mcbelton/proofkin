@@ -55,7 +55,7 @@ const planText = (() => {
     workiqKind: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it can't be a sign-off or a team step.",
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
     prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off and draft=on.",
-    prTarget: "A pull request step is opened by the agent that holds the folder's clone: a peer and its folder (@peer:folder).",
+    prTarget: "A pull request step needs the folder of a peer or squad (@peer:folder or #squad:folder).",
     reviewersOption: "Only a pull request step asks for reviews (reviewers=).",
     updateOption: "Only a pull request step can turn off automatic updates (update=off).",
     updateValue: "Use update=off to turn off automatic pull request updates.",
@@ -77,6 +77,7 @@ const planText = (() => {
     return LISTS.get(key) ?? (SINGLE.has(key) ? key : null);
   };
   const isTarget = (word) => /^[@#]./.test(word);
+  const isPrTarget = (word) => /^[@#][^:]+:.+/.test(word) && !isWorkiq(word) && !word.startsWith("@me:");
 
   /// The line around `pos` and where its step's text ends: a line of a step's task
   /// text is read as the step's own line.
@@ -237,7 +238,7 @@ const planText = (() => {
       if (step.approve && part.startsWith("#")) return { error: ERRORS.squadSignoff };
       const workiq = isWorkiq(part);
       if (workiq && (step.approve || step.team)) return { error: ERRORS.workiqKind };
-      if (step.pr && !/^@[^:]+:.+/.test(part)) return { error: ERRORS.prTarget };
+      if (step.pr && !isPrTarget(part)) return { error: ERRORS.prTarget };
       if (workiq && step.options.some((o) => NOT_IN_WORKIQ.has(optionOf(o)))) return { error: ERRORS.workiqOption };
       if (workiq && !isWorkiq(step.target) && valuesOf(step, "apply").length) return { error: ERRORS.workiqApply };
       // A sign-off is by a person: the peer, not one of its folders. Work IQ has no folders.
@@ -581,7 +582,7 @@ const planText = (() => {
         if (s.approve || s.team) need("step", i, "target", ERRORS.workiqKind);
         else if (s.options.some((o) => NOT_IN_WORKIQ.has(optionOf(o)))) need("step", i, "target", ERRORS.workiqOption);
       }
-      if (s.pr && s.target && !/^@[^:]+:.+/.test(s.target)) need("step", i, "target", ERRORS.prTarget);
+      if (s.pr && s.target && !isPrTarget(s.target)) need("step", i, "target", ERRORS.prTarget);
       if (s.pr && s.options.some((o) => !IN_PR.has(optionOf(o)))) need("step", i, "target", ERRORS.prOption);
       if (!s.pr && valuesOf(s, "reviewers").length) need("step", i, "target", ERRORS.reviewersOption);
       for (const [option, value] of [["update", "off"], ["comments", "off"], ["ci", "off"], ["draft", "on"]]) {

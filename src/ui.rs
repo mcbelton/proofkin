@@ -562,6 +562,8 @@ impl Shared {
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
                     "name": p.name,
+                    "version": p.version,
+                    "older_than_boss": p.older_than_boss(),
                     "private_chat": private_chat.contains(&p.id),
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
