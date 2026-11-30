@@ -895,7 +895,8 @@ async fn run_case(gh: &Path, case: Case) {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         let text = concat!(
-            "make @worker:app Signed work",
+            "claim: checked The signed work passes its checks\n",
+            "make @worker:app verify=both-intents claim=checked Signed work",
             "\n",
             "ship after make pr @worker:app comments=off reviewers=none",
         );
@@ -982,7 +983,10 @@ async fn run_case(gh: &Path, case: Case) {
         );
         let runs = RunRecord::list(&boss_profile.runs_dir()).unwrap();
         assert_eq!(runs.len(), 2);
-        assert!(runs.iter().any(|run| run.id != RUN && run.passed));
+        let resumed = runs.iter().find(|run| run.id != RUN).unwrap();
+        assert_eq!(resumed.resumes.as_deref(), Some(RUN));
+        assert!(resumed.passed, "{resumed:?}");
+        assert_eq!(resumed.steps_done, 2);
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
         worker.shutdown().await;
         return;
@@ -1117,7 +1121,8 @@ async fn run_case(gh: &Path, case: Case) {
         checks,
         match case {
             Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
-            Case::CheckFailure => 2,
+            Case::CheckFailure | Case::CheckTimeout => 2,
+            Case::ManualRetry => 3,
             _ => 0,
         },
         "{case:?}"
