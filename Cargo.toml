@@ -50,3 +50,5 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 # Same as iroh 1.4.1 without the cdylib crate type; see vendor/iroh/VENDORED.md.
 iroh = { path = "vendor/iroh" }
 
+[profile.dev.package."*"]
+debug = false

@@ -293,7 +293,9 @@ impl Trace {
                             }
                             let last = execution.attempts.entry(e.attempts).or_default();
                             last.checks = e.checks.iter().map(Check::from).collect();
-                            last.reason.get_or_insert(if e.checks_passed() {
+                            last.reason.get_or_insert(if delivered.stopped.is_some() {
+                                AttemptEnd::Interrupted
+                            } else if e.checks_passed() {
                                 AttemptEnd::Finished
                             } else {
                                 AttemptEnd::ChecksFailed
@@ -302,6 +304,9 @@ impl Trace {
                     }
                     execution.outcome = if delivered.refused {
                         "peer refused or stopped"
+                    } else if let Some(why) = &delivered.stopped {
+                        execution.detail = Some(clean(why));
+                        "stopped"
                     } else if delivered.ok {
                         "finished"
                     } else if step.pr && delivered.output.to_ascii_lowercase().contains("conflict")

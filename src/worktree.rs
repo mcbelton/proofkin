@@ -2007,6 +2007,7 @@ mod tests {
             patch: None,
             verified: true,
             refused: false,
+            stopped: None,
             model: None,
             usage: None,
         };
