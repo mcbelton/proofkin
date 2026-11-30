@@ -928,10 +928,14 @@ report after api,tests @helper Write a one-paragraph status report
   If a member's model stops on its last attempt, or the machine stops a check, the
   worker's result says why and sends a patch if it kept work in a worktree. The step
   still fails on that member; this isn't a refusal before running.
-- **A step that checks another step's work goes to another member.** A squad step (`#any`
-  included) with `apply=X` goes to a member other than the peer that did X when another
-  member can run it, even a busier one, so the check is independent; when it moves after a
-  refusal, the next member it goes to isn't that peer either. When only that peer can run
+- **A step that checks another step's work goes to another member.** A step with `apply=X`
+  checks X's work if it has no `issue=` or names the same issue as X. If it names an issue
+  X does not, it builds new work instead. There's no same-peer warning, and a squad picks
+  as usual, so the peer that did X can continue the work.
+
+  A check on a squad (`#any` included) goes to a member other than the peer that did X
+  when another member can run it, even a busier one, so the check is independent. When it
+  moves after a refusal, the next member isn't that peer either. When only that peer can run
   it, it runs there, and its card and result (`runs show`, the run's report and, on a
   tracked run, its issue's comment) say *checked by the same peer that made the work
   (worker): no other member could run it*. The plan check warns when a step checks
@@ -1025,8 +1029,8 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
 - **Run it again** (the default): a failed step runs again where the plan put it, or on
   another peer or folder the plan check accepts (`--on STEP=@peer:folder`, or
   `#any:folder` for the least busy peer that can run it), for example a faster worker for
-  a review that ran out of time. For a step that checks another step's work (`apply=`),
-  the places on peers other than the one that made that work are listed first.
+  a review that ran out of time. For a step with `apply=`, the places on peers other than
+  the one that made that work are listed first.
 - **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
   step's work: the step it applies (`apply=`), else the model steps it runs after that
   committed work. Those are done again first, each from its own earlier work (merged onto
@@ -1673,7 +1677,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. |
 | `attempts=N` | While checks fail, the model tries again (up to 5 times), each time given the failing output. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
-| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, so a *different* peer can verify the work independently. On a squad (`#any` included), the step goes to a member other than the peer that made that work when another member can run it; when none can, it runs there and its card and result say so. The plan check warns when a step checks the work on the peer that made it (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
+| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt. See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
@@ -2263,8 +2267,8 @@ with you.
 
 `verify=` with the folder's own checks needs full access (the built-in `spec:`, `design:`,
 `review:` and `agent:` checks need only read access), `apply=` a `--worktrees` folder, and approvers must be
-connected. A step that checks another step's work (`apply=`) on the peer that made it gets
-a warning ([squads and plans](#squads-and-plans)). A plan with errors is not started, and
+connected. A step that applies another step's work to check it on the peer that made it
+gets a warning ([squads and plans](#squads-and-plans)). A plan with errors is not started, and
 every reason is listed. The web UI checks plans as you type and shows the problems under
 the editor.
 
@@ -3231,8 +3235,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   run ([resuming a run](#run-resume)). Its dialog lists the steps it reuses and those that
   run, each with why, and for each failed step how it goes on: **Run it again** (the
   default), where it ran or on another peer or folder the plan check accepts (`#any:folder`
-  among them; for a step that checks another step's work, the peers other than the one
-  that made it first), or **Send its
+  among them; for a step with `apply=`, the peers other than the one that made the applied
+  work first), or **Send its
   work back with its result**, offered only when the step builds on a model step's work.
   Then the steps that made that work are done again first, and the steps after them run
   too; the lists follow your choice. While work is sent back, an optional note goes with

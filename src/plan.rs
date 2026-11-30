@@ -542,6 +542,13 @@ impl NamedIssue {
             Self::Local(number) | Self::Qualified { repo: _, number } => *number,
         }
     }
+
+    fn identity(&self, default_repo: Option<&str>) -> (Option<String>, u64) {
+        (
+            self.repo().or(default_repo).map(str::to_ascii_lowercase),
+            self.number(),
+        )
+    }
 }
 
 impl std::fmt::Display for NamedIssue {
@@ -846,12 +853,7 @@ impl Plan {
             );
         }
         let repo = self.tracking_repo().or(default_repo);
-        let key = |issue: &NamedIssue| {
-            (
-                issue.repo().or(repo).map(str::to_ascii_lowercase),
-                issue.number(),
-            )
-        };
+        let key = |issue: &NamedIssue| issue.identity(repo);
         let run_key = run.map(key);
         let mut issues = HashMap::new();
         for step in &self.steps {
@@ -3118,6 +3120,20 @@ fn same_peer_note(peer: &str) -> String {
     format!("checked by the same peer that made the work ({peer}): no other member could run it")
 }
 
+/// A step whose work `step` applies and checks, rather than building on it for a new issue.
+fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> {
+    let source = step.apply.as_ref()?;
+    let made = plan.steps.iter().find(|s| &s.id == source)?;
+    if let Some(issue) = &step.issue {
+        let prior = made.issue.as_ref()?;
+        let repo = plan.tracking_repo();
+        if issue.identity(repo) != prior.identity(repo) {
+            return None;
+        }
+    }
+    Some(made)
+}
+
 /// The plan check's warning for a step that checks the work of the step it applies
 /// (`apply=`) on the peer that made it: both name the same peer, or only one member of its
 /// squad can run it (of those in `able`, the ones it would go to), and that member can run
@@ -3130,10 +3146,7 @@ fn checks_own_work(
     squads: &SquadStore,
     skills: &Skills,
 ) -> Option<String> {
-    let made = plan
-        .steps
-        .iter()
-        .find(|s| step.apply.as_ref() == Some(&s.id))?;
+    let made = checked_step(plan, step)?;
     if able.is_empty() || step.is_workiq() || made.is_workiq() {
         return None;
     }
@@ -3186,20 +3199,21 @@ pub struct Choice {
 }
 
 /// Picks the peer for `step`: the named peer, or an online squad member (any connected peer
-/// for the built-in `#any`) that serves the provider (and the folder, if one is named). A
-/// squad step that checks another step's work (`apply=`) goes to a member other than the
-/// one that made it (`made_by`) when another one can run it; when none can, it goes there,
-/// and the choice says so. Of the members left, one whose last run of one of the step's
-/// checks (`verify=`) in its folder timed out, as `history` says, is left out while another
-/// one didn't; then the least busy machine goes first, then the least busy member, the one
-/// whose checks typically take the least time (one with no history comes after those with
-/// one), then by name. The choice says why when that isn't the fewest tasks first by name.
+/// for the built-in `#any`) that serves the provider (and the folder, if one is named).
+/// Pass the maker of work `step` checks as `checked_work_by`, not the maker of work it
+/// builds on. A squad step goes to another member if one can run it; otherwise it runs on
+/// the maker, and the choice says so. Of the members left, one whose last run of one of
+/// the step's checks (`verify=`) in its folder timed out, as `history` says, is left out
+/// while another one didn't; then the least busy machine goes first, then the least busy
+/// member, then the one whose checks typically take the least time (one with no history
+/// comes after those with one), then by name. The choice says why when that isn't the
+/// fewest tasks first by name.
 pub fn choose_peer(
     step: &Step,
     peers: &[PeerInfo],
     squads: &SquadStore,
     busy: &HashMap<String, usize>,
-    made_by: Option<&str>,
+    checked_work_by: Option<&str>,
     history: &CheckHistory,
 ) -> Result<Choice> {
     // The same test as the plan check: provider, folder, checks, access, MCP servers.
@@ -3227,7 +3241,7 @@ pub fn choose_peer(
             let able: Vec<&PeerInfo> = online.iter().copied().filter(capable).collect();
             let mut pool = allowing(step, able);
             // Its check is independent: another member does it, if one can.
-            if let Some(by) = made_by
+            if let Some(by) = checked_work_by
                 && pool.iter().any(|p| p.name != by)
             {
                 pool.retain(|p| p.name != by);
@@ -3244,7 +3258,9 @@ pub fn choose_peer(
                 )
             })?;
             let peer = peer.clone();
-            let note = made_by.filter(|by| *by == peer.name).map(same_peer_note);
+            let note = checked_work_by
+                .filter(|by| *by == peer.name)
+                .map(same_peer_note);
             Ok(Choice { peer, note, why })
         }
     }
@@ -4806,17 +4822,14 @@ pub fn with_actual_labels(plan: &Plan, log: &WorkLog) -> Plan {
 }
 
 /// The peer to run task `step` on: as [`choose_peer`], but never one the work came
-/// down from (`ctx`), nor a squad member the step already moved away from. A step that
-/// checks another step's work (`apply=`) avoids the peer that made it, as its finished
-/// state in `states` says. `history` is what the boss's evidence runs say about the
-/// members' checks.
+/// down from (`ctx`), nor a squad member the step already moved away from.
 fn pick_peer(
     agent: &Agent,
     step: &Step,
     squads: &SquadStore,
     ctx: &RunContext,
     tried: Option<&HashSet<String>>,
-    states: &BTreeMap<String, StepState>,
+    maker: Option<&str>,
     history: &CheckHistory,
 ) -> Result<Choice> {
     let all = agent.peers();
@@ -4831,11 +4844,19 @@ fn pick_peer(
         .filter(|p| !ctx.chain.contains(&p.id))
         .filter(|p| !tried.is_some_and(|t| t.contains(&p.name)))
         .collect();
-    let by = made_by(step, states);
-    choose_peer(step, &peers, squads, &load(agent, &peers), by, history)
+    choose_peer(step, &peers, squads, &load(agent, &peers), maker, history)
 }
 
-/// The peer that made the work `step` checks (`apply=`), as that step's finished state
+fn checked_work_maker<'a>(
+    plan: &Plan,
+    step: &Step,
+    states: &'a BTreeMap<String, StepState>,
+) -> Option<&'a str> {
+    checked_step(plan, step)?;
+    made_by(step, states)
+}
+
+/// The peer that made the work `step` applies, as that step's finished state
 /// in `states` says.
 pub fn made_by<'a>(step: &Step, states: &'a BTreeMap<String, StepState>) -> Option<&'a str> {
     match states.get(step.apply.as_ref()?)? {
@@ -4875,8 +4896,8 @@ pub fn squad_choice(
     step.model = task.model.clone();
     step.effort = task.effort.clone();
     let ctx = RunContext::default();
-    let (states, history) = (BTreeMap::new(), CheckHistory::default());
-    pick_peer(agent, &step, squads, &ctx, Some(tried), &states, &history)
+    let history = CheckHistory::default();
+    pick_peer(agent, &step, squads, &ctx, Some(tried), None, &history)
 }
 
 /// A sign-off sent these steps back. A worker only knows about its attempts within
@@ -5018,6 +5039,7 @@ pub(crate) async fn run_plan_reporting(
                 {
                     continue;
                 }
+                let maker = checked_work_maker(plan, step, &states);
                 if let Some(sent) = sent_before.remove(&step.id) {
                     let mut approval_steps = None;
                     if let SentWork::Approval { text, .. } = &sent.work {
@@ -5037,8 +5059,7 @@ pub(crate) async fn run_plan_reporting(
                     );
                     // Taken up on the peer that made the work it checks: no other member
                     // could run it when it was sent.
-                    if matches!(step.target, Target::Squad(_))
-                        && made_by(step, &states) == Some(peer_name.as_str())
+                    if matches!(step.target, Target::Squad(_)) && maker == Some(peer_name.as_str())
                     {
                         notes.insert(step.id.clone(), same_peer_note(&peer_name));
                     }
@@ -5285,7 +5306,7 @@ pub(crate) async fn run_plan_reporting(
                     )
                 } else {
                     let avoid = tried.get(&step.id);
-                    let picked = pick_peer(agent, step, squads, ctx, avoid, &states, &history);
+                    let picked = pick_peer(agent, step, squads, ctx, avoid, maker, &history);
                     let peer = match picked {
                         Ok(choice) => {
                             note = choice.note;
@@ -5536,7 +5557,8 @@ pub(crate) async fn run_plan_reporting(
                     let seen = tried.entry(id.clone()).or_default();
                     seen.insert(peer.clone());
                     let seen = seen.clone();
-                    let next = pick_peer(agent, step, squads, ctx, Some(&seen), &states, &history);
+                    let maker = checked_work_maker(plan, step, &states);
+                    let next = pick_peer(agent, step, squads, ctx, Some(&seen), maker, &history);
                     if next.is_ok() {
                         moved.insert(id.clone(), format!("{peer}: {why}"));
                         ctx.retro.moved(&id);
@@ -8407,6 +8429,43 @@ p after a pr @bob:app {option}"
         assert_eq!(pick(review, &peers, Some("w2")), ("w1".to_owned(), None));
     }
 
+    /// A step that builds new work can stay on its maker, but goes by load like any
+    /// other step. It isn't reported as a same-peer check.
+    #[test]
+    fn squad_steps_that_build_on_work_can_run_on_the_member_that_made_it() {
+        let peers = worktree_peers(&["w1", "w2"]);
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        let plan = Plan::parse(
+            "impl #dev:app issue=#10 make it\n\
+             next after impl #dev:app apply=impl issue=#11 build on it\n\
+             review after impl #dev:app apply=impl check it",
+        )
+        .unwrap();
+        let states = BTreeMap::from([(
+            "impl".into(),
+            StepState::Done {
+                peer: "w1".into(),
+                output: String::new(),
+                evidence: None,
+                verified: false,
+                patch: None,
+                model: None,
+                note: None,
+            },
+        )]);
+        let history = CheckHistory::default();
+        let pick = |step: &Step, busier: &str| {
+            let maker = checked_work_maker(&plan, step, &states);
+            let busy = HashMap::from([(busier.to_owned(), 2)]);
+            let choice = choose_peer(step, &peers, &squads, &busy, maker, &history).unwrap();
+            (choice.peer.name, choice.note)
+        };
+        assert_eq!(pick(&plan.steps[1], "w2"), ("w1".to_owned(), None));
+        assert_eq!(pick(&plan.steps[1], "w1"), ("w2".to_owned(), None));
+        assert_eq!(pick(&plan.steps[2], "w2"), ("w2".to_owned(), None));
+    }
+
     /// The plan check warns (a plan may mean it) when a step checks the work of the step it
     /// applies on the peer that made it: both name the same peer, or only one member of its
     /// squad (`#any` too) can run it and that member can make the work. Not when another
@@ -8418,9 +8477,8 @@ p after a pr @bob:app {option}"
         let skills = Skills::new(dir.path().join("skills"));
         let mut squads = SquadStore::default();
         squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
-        let warned = |peers: &[PeerInfo], text: &str| {
-            let plan = Plan::parse(text).unwrap();
-            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+        let warned_plan = |peers: &[PeerInfo], plan: &Plan| {
+            preflight(plan, peers, &squads, &kb, &skills, &Recipients::default())
                 .into_iter()
                 .filter(|p| p.message.contains("checks the work of"))
                 .map(|p| {
@@ -8429,14 +8487,27 @@ p after a pr @bob:app {option}"
                 })
                 .collect::<Vec<_>>()
         };
+        let warned =
+            |peers: &[PeerInfo], text: &str| warned_plan(peers, &Plan::parse(text).unwrap());
         let mut peers = worktree_peers(&["w1", "w2"]);
-        let same = "impl @w1:app make it\nreview after impl @w1:app apply=impl check it";
-        assert_eq!(
-            warned(&peers, same),
-            [
-                "W review: step review checks the work of impl on the same peer (w1): name another peer, or use a squad"
-            ]
-        );
+        let mut chain = Plan::parse(
+            "tracker: acme/app\n\
+             impl @w1:app issue=#10 make it\n\
+             review after impl @w1:app apply=impl issue=#11 build on it",
+        )
+        .unwrap();
+        assert!(warned_plan(&peers, &chain).is_empty());
+        let same_peer = [
+            "W review: step review checks the work of impl on the same peer (w1): name another peer, or use a squad",
+        ];
+        chain.steps[1].issue = None;
+        assert_eq!(warned_plan(&peers, &chain), same_peer);
+        // Parsing rejects duplicate issues, so set the same issue after parsing.
+        chain.steps[1].issue = Some(NamedIssue::parse("ACME/APP#10").unwrap());
+        assert_eq!(warned_plan(&peers, &chain), same_peer);
+        chain.steps[0].issue = None;
+        assert!(warned_plan(&peers, &chain).is_empty());
+
         let other = "impl @w1:app make it\nreview after impl @w2:app apply=impl check it";
         assert_eq!(warned(&peers, other), Vec::<String>::new());
         let squad = "impl #dev:app make it\nreview after impl #dev:app apply=impl check it";
@@ -8453,6 +8524,9 @@ p after a pr @bob:app {option}"
                 "W review: step review checks the work of impl on the same peer (w1): only w1 in #dev can run it"
             ]
         );
+        chain.steps[1].target = Target::Squad("dev".into());
+        assert!(warned_plan(&peers, &chain).is_empty());
+
         let any = "impl #any:app make it\nreview after impl #any:app apply=impl check it";
         assert_eq!(
             warned(&peers, any),
