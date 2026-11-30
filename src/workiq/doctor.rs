@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::time::{self, Instant, MissedTickBehavior};
 
 use super::account::{HostedTokens, encode};
 use super::audit::{Audit, CallContext, Purpose};
@@ -28,6 +29,9 @@ pub const REQUIRED_SCOPE: &str = "WorkIQAgent.Ask";
 pub const PROBE_QUERY: &str = "Proofkin connection check";
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const CLI_TOOL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const CLI_TOOL_WAIT: Duration = Duration::from_secs(30);
+const CLI_LOCAL_TOOLS: [&str; 4] = ["accept_eula", "ask", "list_agents", "get_debug_link"];
 
 /// How a check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,10 +490,38 @@ impl<'a> Doctor<'a> {
 
     async fn tools(&self, client: &Client, signed_in: &SignedIn) -> Check {
         let name = "tools";
-        let tools = match client.list_tools().await {
+        let mut tools = match client.list_tools().await {
             Ok(tools) => tools,
             Err(e) => return Check::failed_with(name, self.explain(&e, signed_in)),
         };
+        if client.is_cli() {
+            let start = Instant::now();
+            let mut polls =
+                time::interval_at(start + CLI_TOOL_POLL_INTERVAL, CLI_TOOL_POLL_INTERVAL);
+            polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            while tools
+                .iter()
+                .all(|tool| CLI_LOCAL_TOOLS.contains(&tool.name.as_str()))
+            {
+                tools = match time::timeout_at(start + CLI_TOOL_WAIT, async {
+                    polls.tick().await;
+                    client.refresh_tools().await
+                })
+                .await
+                {
+                    Ok(Ok(tools)) => tools,
+                    Ok(Err(e)) => return Check::failed_with(name, self.explain(&e, signed_in)),
+                    Err(_) => {
+                        return Check::failed(
+                            name,
+                            "the Work IQ CLI may still be starting or signing in; no data tools",
+                            Who::User,
+                            r#"run `workiq ask -q "hi"` to check your sign-in, then retry"#,
+                        );
+                    }
+                };
+            }
+        }
         if tools.iter().any(|tool| tool.name == "retrieve") {
             return Check::ok(
                 name,
@@ -570,11 +602,6 @@ impl<'a> Doctor<'a> {
                      the Work IQ API, in the Microsoft 365 admin center (a billing admin)"
                         .to_string(),
                 ),
-                Class::DeniedByPolicy if !text.contains("aadsts53003") => admin(
-                    "change the Work IQ MCP policy in the Microsoft 365 admin center (Agents, \
-                     Tools, Work IQ MCP); it takes up to 24 hours to apply"
-                        .to_string(),
-                ),
                 _ => failure.fix.clone(),
             }
         };
@@ -604,4 +631,138 @@ impl<'a> Doctor<'a> {
 
 fn service_principal_command() -> String {
     format!("az ad sp create --id {RESOURCE_APP_ID}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::workiq::client::{Incoming, Outgoing, RequestIds, Transport};
+    use crate::workiq::stdio::NoToken;
+
+    struct FakeCli {
+        local_lists: usize,
+        remote_tools: &'static [&'static str],
+        started: Instant,
+        listings: Mutex<Vec<Duration>>,
+    }
+
+    #[async_trait]
+    impl Transport for FakeCli {
+        fn is_cli(&self) -> bool {
+            true
+        }
+
+        async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
+            let result = match outgoing.message["method"].as_str().unwrap() {
+                "initialize" | "notifications/initialized" => json!({}),
+                "tools/list" => {
+                    let mut listings = self.listings.lock().unwrap();
+                    let remote = if listings.len() >= self.local_lists {
+                        self.remote_tools
+                    } else {
+                        &[]
+                    };
+                    listings.push(self.started.elapsed());
+                    let tools: Vec<Value> = ["accept_eula", "ask", "list_agents", "get_debug_link"]
+                        .iter()
+                        .chain(remote)
+                        .map(|name| json!({ "name": name, "inputSchema": { "type": "object" } }))
+                        .collect();
+                    json!({ "tools": tools })
+                }
+                other => panic!("unexpected method {other}"),
+            };
+            Ok(Incoming {
+                body: outgoing
+                    .expect_id
+                    .map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                session_id: None,
+                ids: RequestIds::default(),
+            })
+        }
+    }
+
+    async fn check_cli_tools(
+        local_lists: usize,
+        remote_tools: &'static [&'static str],
+    ) -> (Check, Client, Arc<FakeCli>) {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let signed_in = SignedIn {
+            holder: profile.clone(),
+            account: WorkIqAccount {
+                connection: WorkIqConnection::Cli {
+                    account: None,
+                    program: None,
+                },
+                upn: "alice@example.com".into(),
+                display_name: "Alice".into(),
+                tenant_id: String::new(),
+                added: 0,
+            },
+            tokens: None,
+        };
+        let fake = Arc::new(FakeCli {
+            local_lists,
+            remote_tools,
+            started: Instant::now(),
+            listings: Mutex::default(),
+        });
+        let client = Client::with_transport(fake.clone(), Arc::new(NoToken));
+        let check = Doctor::new(&profile).tools(&client, &signed_in).await;
+        (check, client, fake)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tools_check_passes_when_the_cli_adds_its_data_tools() {
+        let (check, client, fake) = check_cli_tools(2, &["retrieve", "fetch"]).await;
+        assert_eq!(check.outcome, Outcome::Ok);
+        assert_eq!(check.detail, "Work IQ offers 6 tools, including retrieve");
+        assert!(
+            client
+                .list_tools()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.name == "retrieve")
+        );
+        assert_eq!(
+            *fake.listings.lock().unwrap(),
+            [0, 2, 4].map(Duration::from_secs)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cli_still_listing_only_local_tools_after_30_seconds_gets_a_sign_in_hint() {
+        let (check, _, fake) = check_cli_tools(usize::MAX, &[]).await;
+        assert_eq!(check.outcome, Outcome::Failed);
+        assert!(check.detail.contains("may still be starting or signing in"));
+        let fix = check.fix.unwrap();
+        assert_eq!(fix.who, Who::User);
+        assert!(fix.action.contains(r#"workiq ask -q "hi""#));
+        assert_eq!(fake.started.elapsed(), Duration::from_secs(30));
+        let expected = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
+        assert_eq!(
+            *fake.listings.lock().unwrap(),
+            expected.map(Duration::from_secs)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cli_with_data_tools_but_not_retrieve_still_needs_an_admin() {
+        let (check, _, fake) = check_cli_tools(1, &["fetch"]).await;
+        assert_eq!(check.outcome, Outcome::Failed);
+        assert!(check.detail.contains("does not offer the retrieve tool"));
+        let fix = check.fix.unwrap();
+        assert_eq!(fix.who, Who::Admin);
+        assert!(fix.action.contains("Work IQ MCP policy"));
+        assert_eq!(
+            *fake.listings.lock().unwrap(),
+            [0, 2].map(Duration::from_secs)
+        );
+    }
 }

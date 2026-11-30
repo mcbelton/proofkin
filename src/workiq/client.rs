@@ -220,13 +220,39 @@ impl WorkIqError {
         message: impl AsRef<str>,
         ids: RequestIds,
     ) -> Self {
-        let message = one_line(message.as_ref());
-        let (class, message) = if mentions_eula(&message) {
-            (Class::Tool, EULA_MESSAGE.to_string())
+        let message = message.as_ref();
+        Self::with_source(kind, class, message, message, ids)
+    }
+
+    /// `source` is the original text, before it is labeled, redacted, or shortened for display.
+    fn with_source(
+        kind: WorkIqErrorKind,
+        class: Class,
+        message: impl AsRef<str>,
+        source: &str,
+        ids: RequestIds,
+    ) -> Self {
+        let source_line = one_line(source);
+        let reason = without_eula_footer(&source_line);
+        let (class, message, fix) = if requires_eula(reason) {
+            let detail = first_reported_sentence(&redacted_line(source));
+            let message = format!("{EULA_MESSAGE}: {detail}");
+            let fix = Fix {
+                who: Who::User,
+                action: "run `workiq accept-eula` yourself; Proofkin never accepts it for you"
+                    .to_string(),
+            };
+            (Class::Tool, message, fix)
         } else {
-            (class, message)
+            let line = one_line(message.as_ref());
+            let message = if without_eula_footer(&line) != line {
+                first_reported_sentence(&redacted_line(message.as_ref()))
+            } else {
+                line
+            };
+            let fix = fix_for(&class, &format!("{message} {reason}"));
+            (class, message, fix)
         };
-        let fix = fix_for(&class, &message);
         WorkIqError {
             kind,
             class,
@@ -270,34 +296,45 @@ impl WorkIqError {
             let retry_after = retry_after.and_then(parse_retry_after);
             class_of_status(status.as_u16(), &snippet, &payload, retry_after)
         };
-        let mut message = format!("the server answered {status}: {}", snippet.trim());
+        let detail = first_reported_sentence(&redacted_line(body));
+        let mut message = format!("the server answered {status}: {detail}");
         if let Some(header) = www_authenticate.filter(|_| challenged) {
             message.push_str(&format!(" (WWW-Authenticate: {header})"));
         }
-        Self::new(WorkIqErrorKind::Http(status.as_u16()), class, message, ids)
+        Self::with_source(
+            WorkIqErrorKind::Http(status.as_u16()),
+            class,
+            message,
+            body,
+            ids,
+        )
     }
 
     /// A failed status inside a tool's answer (`fetch` gives one per entity), classified as
     /// an HTTP answer with that status would be.
     pub(crate) fn entity(tool: &str, status: u16, detail: &str, ids: RequestIds) -> Self {
-        let detail: String = one_line(detail).chars().take(ERROR_BODY_CHARS).collect();
-        let class = class_of_status(status, &detail, &Payload::default(), None);
+        let class = class_of_status(status, &one_line(detail), &Payload::default(), None);
+        let sentence = first_reported_sentence(&redacted_line(detail));
         let mut message = format!("the {tool} tool answered {status}");
-        if !detail.is_empty() {
-            message.push_str(&format!(": {detail}"));
+        if !sentence.is_empty() {
+            message.push_str(&format!(": {sentence}"));
         }
-        Self::new(WorkIqErrorKind::Tool, class, message, ids)
+        Self::with_source(WorkIqErrorKind::Tool, class, message, detail, ids)
     }
 }
 
 impl fmt::Display for WorkIqError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self.message.trim_end_matches('.');
+        let end = if message.ends_with(['!', '?']) {
+            ""
+        } else {
+            "."
+        };
         write!(
             f,
-            "Work IQ: {}. Fix ({}): {}",
-            self.message.trim_end_matches('.'),
-            self.fix.who,
-            self.fix.action
+            "Work IQ: {message}{end} Fix ({}): {}",
+            self.fix.who, self.fix.action
         )?;
         if self.ids != RequestIds::default() {
             write!(f, " ({})", self.ids)?;
@@ -411,7 +448,9 @@ fn classify(text: &str, payload: &Payload) -> Class {
     let has = |words: &[&str]| words.iter().any(|word| codes.contains(word));
     if payload.retry_after.is_some() || has(&["throttl", "ratelimit", "toomanyrequests"]) {
         Class::Throttled(payload.retry_after)
-    } else if has(&["policy", "denied", "forbidden", "blocked", "notallowed"]) {
+    } else if has(&["policy", "denied", "forbidden", "blocked", "notallowed"])
+        || normalized(text).contains("forbiddenbytenantpolicy")
+    {
         Class::DeniedByPolicy
     } else if has(&["signin", "unauthorized", "reauth"]) {
         Class::SignInAgain
@@ -424,22 +463,30 @@ fn classify(text: &str, payload: &Payload) -> Class {
 
 const EULA_MESSAGE: &str = "the Work IQ CLI says its EULA is not accepted";
 
-/// Whether the Work IQ CLI is complaining about its EULA (it mentions the EULA or
-/// `accept-eula`).
-fn mentions_eula(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word == "eula" || word == "accepteula")
+/// The CLI can append this notice even when the error has nothing to do with the EULA.
+fn without_eula_footer(text: &str) -> &str {
+    let end = text
+        .to_ascii_lowercase()
+        .find("continued usage of this tool constitutes acceptance")
+        .unwrap_or(text.len());
+    text.split_at(end).0.trim_end()
+}
+
+fn requires_eula(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    ["must accept the eula", "accept_eula", "workiq accept-eula"]
+        .into_iter()
+        .any(|phrase| {
+            text.match_indices(phrase).any(|(start, found)| {
+                let end = start + found.len();
+                !text.split_at(start).0.ends_with(is_word)
+                    && !text.split_at(end).1.starts_with(is_word)
+            })
+        })
 }
 
 fn fix_for(class: &Class, text: &str) -> Fix {
-    if text == EULA_MESSAGE {
-        return Fix {
-            who: Who::User,
-            action: "run `workiq accept-eula` yourself; Proofkin never accepts it for you"
-                .to_string(),
-        };
-    }
     let text = normalized(text);
     let (who, action) = match class {
         Class::SignInAgain => (
@@ -461,8 +508,11 @@ fn fix_for(class: &Class, text: &str) -> Fix {
         ),
         Class::DeniedByPolicy => (
             Who::Admin,
-            "change the Work IQ MCP policy in the Microsoft 365 admin center (it takes up to \
-             24 hours to apply); Proofkin does not retry",
+            concat!(
+                "change the Work IQ MCP policy in the Microsoft 365 admin center ",
+                "(Agents, Tools, Work IQ MCP); it takes up to 24 hours to apply; ",
+                "Proofkin does not retry",
+            ),
         ),
         Class::Billing => (
             Who::Admin,
@@ -826,9 +876,20 @@ impl Client {
         self
     }
 
+    pub(super) fn is_cli(&self) -> bool {
+        self.transport.is_cli()
+    }
+
     /// The tools Work IQ offers, cached per client. Typed tool calls can refresh the list.
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
         self.tools_for(None).await
+    }
+
+    /// Asks the current session for a fresh tools list and keeps it for later calls.
+    pub(super) async fn refresh_tools(&self) -> Result<Vec<Tool>> {
+        let mut cached = self.tools.lock().await;
+        let tools = cached.insert(self.request_tools().await?);
+        Ok(tools.clone())
     }
 
     async fn tools_for(&self, required: Option<&str>) -> Result<Vec<Tool>> {
@@ -1059,7 +1120,7 @@ impl Client {
             return Ok(tools.swap_remove(index));
         }
         let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        let hint = if !self.transport.is_cli() {
+        let hint = if !self.is_cli() {
             ""
         } else if offered.contains(&"accept_eula") {
             concat!(
@@ -1234,10 +1295,12 @@ impl Client {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error");
             let class = classify(message, &Payload::of(error.get("data")));
-            return Err(WorkIqError::new(
+            let detail = first_reported_sentence(&redacted_line(message));
+            return Err(WorkIqError::with_source(
                 WorkIqErrorKind::Rpc(code),
                 class,
-                format!("{method} failed with error {code}: {message}"),
+                format!("{method} failed with error {code}: {detail}"),
+                message,
                 ids,
             )
             .into());
@@ -1311,21 +1374,24 @@ fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) -> Result<()>
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let detail = reported_text(content);
+    let source = content_text(content);
+    let text = redacted_line(&source);
+    let detail = first_reported_sentence(&text);
     let mut message = format!("the {tool} tool reported an error");
     if !detail.is_empty() {
         message.push_str(&format!(": {detail}"));
     }
     if let Some(code) = &payload.error_code {
-        message.push_str(&format!(" (error code {code})"));
+        message.push_str(&format!(" (error code {})", redacted_line(code)));
     }
     if let Some(action) = &payload.recovery_action {
-        message.push_str(&format!(" (recovery action: {action})"));
+        message.push_str(&format!(" (recovery action: {})", redacted_line(action)));
     }
     // Classified by all the tool said, before it is redacted and cut.
-    let class = classify(&content_text(content), &payload);
-    let mut failure = WorkIqError::new(WorkIqErrorKind::Tool, class, message, ids.clone());
-    failure.tool_text = Some(detail);
+    let class = classify(without_eula_footer(&one_line(&source)), &payload);
+    let mut failure =
+        WorkIqError::with_source(WorkIqErrorKind::Tool, class, message, &source, ids.clone());
+    failure.tool_text = Some(error_snippet(&text));
     Err(failure.into())
 }
 
@@ -1333,12 +1399,30 @@ fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) -> Result<()>
 /// message: on one line, without control characters, its secrets redacted, at most
 /// [`ERROR_BODY_CHARS`] characters.
 pub(crate) fn reported_text(content: &[Value]) -> String {
-    let (text, _) = crate::redact::redact(&content_text(content));
+    error_snippet(&redacted_line(&content_text(content)))
+}
+
+fn redacted_line(text: &str) -> String {
+    let (text, _) = crate::redact::redact(text);
     let text: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let text: String = one_line(&text).chars().take(ERROR_BODY_CHARS).collect();
+    one_line(&text)
+}
+
+fn first_reported_sentence(text: &str) -> String {
+    let text = without_eula_footer(text);
+    let end = [". ", "! ", "? "]
+        .into_iter()
+        .filter_map(|boundary| text.find(boundary))
+        .min()
+        .map_or(text.len(), |index| index + 1);
+    error_snippet(text.split_at(end).0)
+}
+
+fn error_snippet(text: &str) -> String {
+    let text: String = text.chars().take(ERROR_BODY_CHARS).collect();
     text.trim_end().to_owned()
 }
 
@@ -2074,7 +2158,7 @@ mod tests {
             ),
             (
                 400,
-                "AADSTS53003: blocked",
+                "The sign-in was blocked. AADSTS53003: blocked",
                 Class::DeniedByPolicy,
                 "Conditional Access",
             ),
@@ -2274,6 +2358,83 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    const EULA_FOOTER: &str = concat!(
+        "Continued usage of this tool constitutes acceptance of the ",
+        "End User License Agreement (EULA).",
+    );
+
+    #[tokio::test]
+    async fn an_eula_footer_does_not_hide_a_tool_policy_denial() {
+        let said = format!("Forbidden by tenant policy {EULA_FOOTER}");
+        let direct = WorkIqError::new(
+            WorkIqErrorKind::Tool,
+            Class::DeniedByPolicy,
+            &said,
+            RequestIds::default(),
+        );
+        assert_eq!(direct.class, Class::DeniedByPolicy);
+        assert_eq!(direct.message, "Forbidden by tenant policy");
+
+        let run = run("retrieve", vec![Canned::failed(&said), Canned::ok()]).await;
+        let error = run.error();
+        assert_eq!(run.sent(), 1);
+        assert_eq!(error.class, Class::DeniedByPolicy);
+        assert_eq!(error.fix.who, Who::Admin);
+        assert_eq!(
+            error.message,
+            "the retrieve tool reported an error: Forbidden by tenant policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_eula_requirement_keeps_the_tools_first_sentence() {
+        for (first, rest) in [
+            (
+                "You must accept the EULA before using this tool.",
+                "The tool cannot continue.",
+            ),
+            (
+                "The tool cannot continue.",
+                "Please use the `accept_eula` tool.",
+            ),
+            ("The tool cannot continue.", "Run `WorkIQ accept-eula`."),
+        ] {
+            let said = format!("{first} {rest} {EULA_FOOTER}");
+            let run = run("retrieve", vec![Canned::failed(&said)]).await;
+            let error = run.error();
+            assert_eq!(error.class, Class::Tool);
+            assert_eq!(error.fix.who, Who::User);
+            assert!(
+                error
+                    .fix
+                    .action
+                    .contains("run `workiq accept-eula` yourself")
+            );
+            assert_eq!(error.message, format!("{EULA_MESSAGE}: {first}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_error_sentence_is_redacted_before_it_is_cut_to_300_characters() {
+        let token = format!("ghp_{}", "z".repeat(36));
+        let long = char::from(0xe9u8).to_string().repeat(310);
+        for (recovery, prefix) in [
+            ("Try again.", "the retrieve tool reported an error: "),
+            (
+                "Run `workiq accept-eula`.",
+                "the Work IQ CLI says its EULA is not accepted: ",
+            ),
+        ] {
+            let said = format!("Token {token} was refused {long}. {recovery}");
+            let run = run("retrieve", vec![Canned::failed(&said)]).await;
+            let message = &run.error().message;
+            let detail = message.strip_prefix(prefix).unwrap();
+            assert!(detail.starts_with("Token [REDACTED:github-token] was refused "));
+            assert_eq!(detail.chars().count(), 300);
+            assert!(!message.contains(&token));
+        }
     }
 
     #[tokio::test]
