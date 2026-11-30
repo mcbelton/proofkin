@@ -1,6 +1,8 @@
 //! Review, prepare and redeem a machine invite on the worker.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
@@ -134,6 +136,7 @@ impl JoinArgs {
         let pending_path = profile.dir.join("join-pending.json");
         check_target(&profile, &invite, &pending_path)?;
         require_program("git", "install Git and put it on PATH").await?;
+        review_check_versions(&invite.setup.checks).await?;
         let github = if invite.setup.shares.iter().any(|f| f.repo.is_some()) {
             Some(github_account(&mut profile).await?)
         } else {
@@ -240,6 +243,7 @@ fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> 
         for (name, command) in &invite.setup.checks {
             println!("  {name}: {command:?}");
         }
+        println!("Join will run the check programs with --version before setting anything up.");
     }
     println!("Only join if you trust this boss and the setup above.");
     if !yes {
@@ -255,6 +259,113 @@ fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> 
         );
     }
     Ok(())
+}
+
+async fn review_check_versions(checks: &BTreeMap<String, String>) -> Result<()> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    println!("Check program versions:");
+    let mut probes = BTreeMap::new();
+    for (name, command) in checks {
+        let Some((program, subcommand)) = check_program(command) else {
+            println!("  {name}: {command:?} (not checked)");
+            continue;
+        };
+        let mut details = Vec::new();
+        for subcommand in std::iter::once(None).chain(subcommand.map(Some)) {
+            let (version, needed_by) = match probes.entry((program, subcommand)) {
+                Entry::Occupied(probe) => probe.into_mut(),
+                Entry::Vacant(probe) => {
+                    probe.insert((program_version(program, subcommand).await, Vec::new()))
+                }
+            };
+            match version {
+                Ok(version) => details.push(version.escape_debug().to_string()),
+                Err(_) => {
+                    needed_by.push(name.as_str());
+                    details.push("missing prerequisite".to_owned());
+                    break;
+                }
+            }
+        }
+        println!("  {name}: {command:?} ({})", details.join("; "));
+    }
+
+    let mut missing = String::new();
+    for ((program, subcommand), (version, checks)) in probes {
+        if let Err(error) = version {
+            let requirement = match subcommand {
+                Some(subcommand) => format!("{program} {subcommand}"),
+                None => program.to_owned(),
+            };
+            let hint = match subcommand {
+                Some("clippy") => "check the Rust clippy component: rustup component add clippy",
+                Some("fmt") => "check the Rust rustfmt component: rustup component add rustfmt",
+                Some(_) => "install or fix this Cargo subcommand",
+                None => "install or fix this program on PATH",
+            };
+            if missing.is_empty() {
+                writeln!(missing, "Missing check prerequisites:")?;
+            }
+            writeln!(
+                missing,
+                "  {requirement} (checks: {}): {error:#}; {hint}",
+                checks.join(", ")
+            )?;
+        }
+    }
+    ensure!(missing.is_empty(), "{}", missing.trim_end());
+    Ok(())
+}
+
+fn check_program(command: &str) -> Option<(&str, Option<&str>)> {
+    let mut words = command.split_whitespace();
+    // Only probe literal program names, without interpreting shell quoting or expansions.
+    let program = words.next().filter(|word| {
+        word.chars().all(|c| {
+            c.is_alphanumeric()
+                || std::path::is_separator(c)
+                || matches!(c, '.' | '_' | '-' | '+')
+                || cfg!(windows) && c == ':'
+        })
+    })?;
+    if shell_builtin(program) {
+        return None;
+    }
+    let path = Path::new(program);
+    let cargo = if cfg!(windows) {
+        path.file_stem()?.to_str()?.eq_ignore_ascii_case("cargo")
+    } else {
+        path.file_name()? == "cargo"
+    };
+    let subcommand = if cargo {
+        words.next().filter(|word| {
+            !word.starts_with('-')
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    } else {
+        None
+    };
+    Some((program, subcommand))
+}
+
+fn shell_builtin(program: &str) -> bool {
+    if cfg!(windows) {
+        "assoc break call cd chdir cls color copy date del dir echo endlocal erase exit for ftype
+         goto if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set
+         setlocal shift start time title type ver verify vol"
+            .split_ascii_whitespace()
+            .any(|builtin| builtin.eq_ignore_ascii_case(program))
+    } else {
+        ". alias bg break cd command continue echo eval exec exit export false fc fg getopts hash
+         jobs kill local printf pwd read readonly return set shift test times trap true type
+         ulimit umask unalias unset wait"
+            .split_ascii_whitespace()
+            .any(|builtin| builtin == program)
+    }
 }
 
 fn folder_conflict(profile: &Profile, name: &str) -> anyhow::Error {
@@ -434,6 +545,76 @@ fn points_to_folder(path: &Path, expected: &Path) -> bool {
                 .and_then(|parent| parent.canonicalize().ok())
                 .as_deref()
                 == expected.parent()
+}
+
+async fn program_version(program: &str, subcommand: Option<&str>) -> Result<String> {
+    let mut command = version_command(program);
+    command
+        .args(subcommand)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if subcommand.is_some() {
+        command.envs([("CARGO_TERM_COLOR", "never")]);
+    }
+    let deadline = Duration::from_secs(10);
+    let out = tokio::time::timeout(deadline, command.output())
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "did not answer --version within {} seconds",
+                deadline.as_secs()
+            )
+        })?
+        .context("could not run --version")?;
+    // Cargo built-ins like test may reject --version rather than print their own version.
+    // Cargo itself already reported its version.
+    if subcommand.is_some()
+        && !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).contains("unexpected argument '--version' found")
+    {
+        return Ok("subcommand has no version flag".to_owned());
+    }
+    ensure!(out.status.success(), "--version failed ({})", out.status);
+    [&out.stdout, &out.stderr]
+        .into_iter()
+        .find_map(|bytes| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
+        .context("--version printed no version")
+}
+
+fn version_command(program: &str) -> Command {
+    #[cfg(windows)]
+    {
+        // cmd checks the current directory and PATH for scripts as well as .exe files.
+        let path = Path::new(program);
+        let path_env =
+            std::env::var_os("PATH").filter(|_| path.file_name() == Some(path.as_os_str()));
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let search = std::iter::once(PathBuf::from("."))
+            .chain(path_env.iter().flat_map(std::env::split_paths));
+        for dir in search {
+            if path.extension().is_some() {
+                let candidate = dir.join(path);
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
+            } else {
+                for ext in extensions.split(';').filter(|ext| ext.starts_with('.')) {
+                    let candidate = dir.join(format!("{program}{ext}"));
+                    if candidate.is_file() {
+                        return Command::new(candidate);
+                    }
+                }
+            }
+        }
+    }
+    Command::new(program)
 }
 
 async fn require_program(program: &str, hint: &str) -> Result<()> {
