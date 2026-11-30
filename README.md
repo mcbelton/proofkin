@@ -3623,6 +3623,13 @@ If Proofkin needs a Work IQ tool missing from the cached list, it waits 2 second
 for the list once more. It keeps the new list. Tool listings aren't audited and don't count
 against call budgets.
 
+The doctor's tools check is different: while the Work IQ CLI lists only its own tools, the
+doctor asks again every 2 seconds for up to 30 seconds. If no data tools appear, check the
+CLI's sign-in before asking an admin to change anything.
+
+When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacted and at most
+300 characters. The CLI's usual EULA footer does not mean you need to accept the EULA again.
+
 | Symptom | Fix |
 | --- | --- |
 | `the Work IQ CLI says its EULA is not accepted` | Read the EULA ([Work IQ repository](https://github.com/microsoft/work-iq)) and run `workiq accept-eula` yourself. |
@@ -3633,7 +3640,8 @@ against call budgets.
 | `the app doesn't allow public client flows` (AADSTS7000218) | Step 2's **Allow public client flows**, for `--device-code`. |
 | `Entra doesn't know this client id or tenant` | Check `--client-id` and `--tenant` against the app registration. |
 | `the token's audience is ..., not Work IQ` | The app lacks the `WorkIQAgent.Ask` permission of Work IQ: step 2. |
-| `Work IQ does not offer the retrieve tool` | The CLI may still be loading its tools; try again in a moment. If it offers `accept_eula` and you haven't accepted it, run `workiq accept-eula` yourself. If the tool is blocked by policy, see step 5. |
+| The doctor says the CLI may still be starting or signing in | Run `workiq ask -q "hi"` to check the CLI's sign-in, then run the doctor again. |
+| The doctor says Work IQ does not offer `retrieve` | If you're using the hosted connection, or the CLI lists data tools but not `retrieve`, ask an admin to enable `retrieve` in the Work IQ MCP policy (step 5). |
 | A billing or spending policy error | Step 4. |
 | `sign in again` after a while | The refresh token expired or was revoked: `proofkin auth login workiq ...` again. |
 | `the daily Work IQ budget ... is used up` | Wait for tomorrow, or raise it: `proofkin workiq budget --per-day N --profile P`. |
