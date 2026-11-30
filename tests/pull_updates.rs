@@ -16,7 +16,9 @@ use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::profile::GithubAuth;
 use proofkin::protocol::{Origin, Phase};
-use proofkin::pulls::{Asked, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, Status};
+use proofkin::pulls::{
+    Asked, CommitStatus, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, Status,
+};
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -32,6 +34,7 @@ const CHECK: &str = "both-intents";
 enum Case {
     Clean,
     Resolved,
+    StatusRefused,
     Markers,
     CheckFailure,
     Off,
@@ -67,8 +70,18 @@ impl Executor for Resolver {
             let text = fs::read_to_string(&readme)?;
             assert!(text.contains("<<<<<<<"), "not in the conflicting worktree");
         }
+        if self.case == Case::Resolved {
+            let calls = status_calls(&self.gh);
+            let (commit, status) = calls.last().expect("no pending status while resolving");
+            assert_eq!(commit, &git(&ctx.workspace, &["rev-parse", "HEAD"]));
+            assert_eq!(status["state"], "pending");
+            assert_eq!(
+                status["description"],
+                format!("Merging main: resolving conflicts in README.md, then {CHECK}")
+            );
+        }
         match self.case {
-            Case::Resolved | Case::Retargeted => {
+            Case::Resolved | Case::StatusRefused | Case::Retargeted => {
                 fs::write(readme, readme_with("both intents", "last"))?;
                 if self.case == Case::Retargeted {
                     let path = self.gh.join("answer.json");
@@ -134,6 +147,18 @@ impl PullRequests for FastPulls {
         self.inner.comment(share, id, body).await?;
         self.commented.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn set_commit_status(
+        &self,
+        share: &str,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        self.inner
+            .set_commit_status(share, commit, state, description)
+            .await
     }
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
@@ -227,6 +252,19 @@ fn comments(gh: &Path) -> Vec<String> {
         .collect()
 }
 
+fn status_calls(gh: &Path) -> Vec<(String, Value)> {
+    let calls = fs::read_to_string(gh.join("statuses.jsonl")).unwrap();
+    let mut lines = calls.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut statuses = Vec::new();
+    while let Some(endpoint) = lines.next() {
+        let commit = endpoint.strip_prefix("repos/acme/app/statuses/").unwrap();
+        let status: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(status["context"], "proofkin");
+        statuses.push((commit.to_owned(), status));
+    }
+    statuses
+}
+
 async fn wait_for(case: Case, what: &str, ready: impl Fn() -> bool) {
     timeout(wait(), async {
         while !ready() {
@@ -237,8 +275,21 @@ async fn wait_for(case: Case, what: &str, ready: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("{case:?}: timed out waiting for {what}"));
 }
 
-#[test]
-fn pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person() {
+// Separate processes keep the fake gh and its state private to each test.
+fn with_fake_gh(test: &str, cases: &[Case]) {
+    const DIR: &str = "PROOFKIN_TEST_UPDATE_GH_DIR";
+    if let Some(gh) = std::env::var_os(DIR) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for &case in cases {
+                    run_case(Path::new(&gh), case).await;
+                }
+            });
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let gh = tmp.path();
     let fake = gh.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
@@ -246,6 +297,23 @@ fn pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_perso
         r#"@echo off
 if "%~1"=="auth" (
   echo fake-token
+  exit /b 0
+)
+if "%~2"=="--method" (
+  if not "%~3"=="POST" exit /b 1
+  if not "%~5"=="--hostname" exit /b 1
+  if not "%~6"=="github.com" exit /b 1
+  if not "%~7"=="--input" exit /b 1
+  if not "%~8"=="-" exit /b 1
+  if not "%GH_TOKEN%"=="fake-token" exit /b 1
+  echo %~4 >> "%~dp0statuses.jsonl"
+  findstr "^" >> "%~dp0statuses.jsonl"
+  echo. >> "%~dp0statuses.jsonl"
+  if exist "%~dp0refuse-status" (
+    echo gh: Resource not accessible by integration ^(HTTP 403^) 1>&2
+    exit /b 1
+  )
+  echo {}
   exit /b 0
 )
 findstr "^" >> "%~dp0calls.jsonl"
@@ -258,6 +326,19 @@ case "$1" in
   auth) echo fake-token; exit 0 ;;
 esac
 cd "$(dirname "$0")" || exit 1
+if [ "$2" = --method ]; then
+  [ "$3" = POST ] && [ "$5" = --hostname ] && [ "$6" = github.com ] || exit 1
+  [ "$7" = --input ] && [ "$8" = - ] && [ "$GH_TOKEN" = fake-token ] || exit 1
+  echo "$4" >> statuses.jsonl
+  cat >> statuses.jsonl
+  echo >> statuses.jsonl
+  if [ -f refuse-status ]; then
+    echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+    exit 1
+  fi
+  echo '{}'
+  exit 0
+fi
 cat >> calls.jsonl
 echo >> calls.jsonl
 cat answer.json
@@ -277,25 +358,55 @@ cat answer.json
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // SAFETY: this binary has one test and the runtime is not started yet.
-    unsafe { std::env::set_var("PROOFKIN_GH", fake) };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            for case in [
-                Case::Clean,
-                Case::Resolved,
-                Case::Markers,
-                Case::CheckFailure,
-                Case::Off,
-                Case::NoModel,
-                Case::Retargeted,
-            ] {
-                run_case(gh, case).await;
-            }
-        });
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", test, "--nocapture"]);
+    let out = Command::envs(&mut child, [(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person() {
+    with_fake_gh(
+        "pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person",
+        &[
+            Case::Clean,
+            Case::CheckFailure,
+            Case::Off,
+            Case::NoModel,
+            Case::Retargeted,
+        ],
+    );
+}
+
+#[test]
+fn conflict_resolution_reports_pending_and_success_on_github() {
+    with_fake_gh(
+        "conflict_resolution_reports_pending_and_success_on_github",
+        &[Case::Resolved],
+    );
+}
+
+#[test]
+fn unresolved_conflicts_report_failure_on_github() {
+    with_fake_gh(
+        "unresolved_conflicts_report_failure_on_github",
+        &[Case::Markers],
+    );
+}
+
+#[test]
+fn refused_commit_statuses_are_reported_once_and_do_not_stop_the_update() {
+    with_fake_gh(
+        "refused_commit_statuses_are_reported_once_and_do_not_stop_the_update",
+        &[Case::StatusRefused],
+    );
 }
 
 async fn run_case(gh: &Path, case: Case) {
@@ -452,6 +563,10 @@ async fn run_case(gh: &Path, case: Case) {
     });
 
     fs::write(gh.join("calls.jsonl"), "").unwrap();
+    fs::write(gh.join("statuses.jsonl"), "").unwrap();
+    if case == Case::StatusRefused {
+        fs::write(gh.join("refuse-status"), "").unwrap();
+    }
     reply(gh, "OPEN", "UNKNOWN", &initial, &signed);
     let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
     let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
@@ -543,7 +658,39 @@ async fn run_case(gh: &Path, case: Case) {
 
     let head = bare_git(&origin, &["rev-parse", BRANCH]);
     let posted = comments(gh);
-    if matches!(case, Case::Clean | Case::Resolved) {
+    let statuses = status_calls(gh);
+    if case == Case::Off {
+        assert!(statuses.is_empty());
+    } else {
+        let (original, pending) = statuses.first().expect("no pending status");
+        assert_eq!(original, &signed);
+        assert_eq!(pending["state"], "pending");
+        let (commit, terminal) = statuses.last().expect("no terminal status");
+        assert_eq!(commit, &head);
+        assert_eq!(
+            terminal["state"],
+            if head == signed { "failure" } else { "success" }
+        );
+        let description = terminal["description"].as_str().unwrap();
+        match case {
+            Case::Clean => assert_eq!(description, "Merged main cleanly"),
+            Case::Resolved | Case::StatusRefused => {
+                assert_eq!(description, format!("Merged main; {CHECK} passed"));
+            }
+            Case::Retargeted => assert!(description.contains("out of date")),
+            _ => {
+                assert!(
+                    description.starts_with("Merge needs a person:"),
+                    "{description}"
+                );
+                assert!(description.contains("README.md"), "{description}");
+                if case == Case::Markers {
+                    assert!(description.contains("conflict markers"), "{description}");
+                }
+            }
+        }
+    }
+    if matches!(case, Case::Clean | Case::Resolved | Case::StatusRefused) {
         assert_ne!(head, signed, "{posted:?}");
         assert_eq!(git(&clone, &["rev-parse", BRANCH]), head);
         assert_eq!(
@@ -607,7 +754,7 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(
         resolver.calls.load(Ordering::SeqCst),
         match case {
-            Case::Resolved | Case::Retargeted => 1,
+            Case::Resolved | Case::StatusRefused | Case::Retargeted => 1,
             Case::Markers | Case::CheckFailure => 2,
             _ => 0,
         },
@@ -648,7 +795,7 @@ async fn run_case(gh: &Path, case: Case) {
                 .any(|text| text.contains("the reported conflict is out of date")),
             "{updates:?}"
         );
-    } else if matches!(case, Case::Clean | Case::Resolved) {
+    } else if matches!(case, Case::Clean | Case::Resolved | Case::StatusRefused) {
         assert!(
             updates.iter().any(|text| text.contains("and pushed")),
             "{updates:?}"
@@ -661,6 +808,18 @@ async fn run_case(gh: &Path, case: Case) {
             "{updates:?}"
         );
     }
+    let warnings: Vec<_> = updates
+        .iter()
+        .filter(|text| text.contains("couldn't set the proofkin commit status"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        usize::from(case == Case::StatusRefused),
+        "{updates:?}"
+    );
+    if let Some(warning) = warnings.first() {
+        assert!(warning.contains("HTTP 403"), "{warning}");
+    }
     // A wait for one of the machine's check slots, which other tests can hold, isn't a run.
     let checks = progress
         .iter()
@@ -669,7 +828,7 @@ async fn run_case(gh: &Path, case: Case) {
     assert_eq!(
         checks,
         match case {
-            Case::Resolved | Case::Retargeted => 1,
+            Case::Resolved | Case::StatusRefused | Case::Retargeted => 1,
             Case::CheckFailure => 2,
             _ => 0,
         },

@@ -18,11 +18,12 @@ use crate::workiq::{Class, ToolResult, WorkIqError};
 /// The language of the fenced block a step proposes its changes in.
 pub const FENCE: &str = "m365-changes";
 /// The Work IQ tools a change calls.
+pub const ACTION_TOOL: &str = "do_action";
 pub const TOOLS: [&str; 4] = [
     "create_entity",
     "update_entity",
     "delete_entity",
-    "do_action",
+    ACTION_TOOL,
 ];
 /// The optional arguments Work IQ's change tools take besides the change, which a change
 /// leaves out: `sessionId`, Work IQ's telemetry ID for a task, and `agentId`, only when null
@@ -42,7 +43,7 @@ const MAIL_CHARS: usize = 800;
 const BODY_CHARS: usize = 500;
 
 /// One proposed change: a Work IQ change tool, the Microsoft Graph path it acts on, its JSON
-/// body (none for a delete) and, for an update or a delete, the entity's ETag.
+/// body (optional for an action, absent for a delete) and, for an update or a delete, the entity's ETag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
@@ -57,13 +58,14 @@ pub struct Change {
 impl Change {
     /// The arguments of its Work IQ tool.
     pub fn arguments(&self) -> Value {
-        let body = self.body.clone().unwrap_or_else(|| json!({}));
         let mut arguments = match self.tool.as_str() {
-            "create_entity" => json!({ "parentUrl": self.path, "jsonBody": body }),
-            "update_entity" => json!({ "entityUrl": self.path, "jsonBody": body }),
-            "delete_entity" => json!({ "entityUrl": self.path }),
-            _ => json!({ "actionUrl": self.path, "jsonBody": body }),
+            "create_entity" => json!({ "parentUrl": self.path }),
+            "update_entity" | "delete_entity" => json!({ "entityUrl": self.path }),
+            _ => json!({ "actionUrl": self.path }),
         };
+        if let Some(body) = &self.body {
+            arguments["jsonBody"] = body.clone();
+        }
         if let Some(tag) = &self.if_match {
             arguments["headers"] = json!({ "If-Match": tag });
         }
@@ -79,7 +81,7 @@ impl Change {
         let url = match tool {
             "create_entity" => "parentUrl",
             "update_entity" | "delete_entity" => "entityUrl",
-            "do_action" => "actionUrl",
+            ACTION_TOOL => "actionUrl",
             _ => {
                 return Err(format!(
                     "tool is create_entity, update_entity, delete_entity or do_action, not {:?}",
@@ -207,7 +209,7 @@ pub fn instruction() -> String {
          ```\n\n\
          `tool` is create_entity, update_entity, delete_entity or do_action; `path` is the \
          Microsoft Graph path (it starts with /, with no host); `body` is the JSON body (none \
-         for delete_entity); `ifMatch` is the entity's ETag, for an update or a delete. At \
+         for delete_entity, optional for do_action); `ifMatch` is the entity's ETag, for an update or a delete. At \
          most {MAX_CHANGES} changes. With nothing to change, write no block.\n"
     )
 }
@@ -281,10 +283,12 @@ pub fn check(change: &Change) -> std::result::Result<(), String> {
         ));
     }
     check_path(&change.path)?;
-    match (&change.body, change.tool == "delete_entity") {
-        (Some(_), true) => return Err("delete_entity has no body".into()),
-        (None, false) => return Err(format!("{} needs a body: a JSON object", change.tool)),
-        (Some(body), false) if !body.is_object() => {
+    match (change.tool.as_str(), &change.body) {
+        ("delete_entity", Some(_)) => return Err("delete_entity has no body".into()),
+        ("create_entity" | "update_entity", None) => {
+            return Err(format!("{} needs a body: a JSON object", change.tool));
+        }
+        (_, Some(body)) if !body.is_object() => {
             return Err("body is a JSON object".into());
         }
         _ => {}

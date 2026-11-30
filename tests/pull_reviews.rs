@@ -16,13 +16,13 @@ use proofkin::llm::ActivityReporter;
 use proofkin::profile::GithubAuth;
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
 use proofkin::pulls::{
-    Asked, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
-    ReviewThreads, Status,
+    Asked, CommitStatus, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk,
+    PullRequests, Review, ReviewThreads, Status,
 };
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
-    Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
-    TaskContext, TrustedPeer,
+    Access, Agent, AgentConfig, Delivered, Executor, LlmTask, Network, Profile, Provider, Ran,
+    SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -44,6 +44,7 @@ enum Mode {
     Replies,
     ManyCiFiles,
     ReportActivity,
+    HoldForStatus,
     StopOnce,
     FailingCheck,
     Markers,
@@ -175,7 +176,9 @@ impl Executor for Reviewer {
                 Mode::Markers => "<<<<<<< HEAD",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
                 Mode::Replies if ids.iter().any(|id| id == "third") => "valid third review",
-                Mode::Replies | Mode::ReportActivity | Mode::MovedHead => "valid reviewed work",
+                Mode::Replies | Mode::ReportActivity | Mode::HoldForStatus | Mode::MovedHead => {
+                    "valid reviewed work"
+                }
                 Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
                     panic!("the model shouldn't run")
                 }
@@ -214,6 +217,7 @@ impl Executor for Reviewer {
                 // The requester has to see the summary before the model finishes.
                 self.release_run.notified().await;
             }
+            Mode::HoldForStatus => self.release_run.notified().await,
             Mode::StopOnce if self.calls.load(Ordering::SeqCst) == 1 => {
                 activity.unwrap().record(Some(STOP_NOTE), |summary| {
                     summary.checks.push(ActivityCheck {
@@ -307,6 +311,18 @@ impl PullRequests for FastPulls {
         self.0.comment(share, id, body).await
     }
 
+    async fn set_commit_status(
+        &self,
+        share: &str,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        self.0
+            .set_commit_status(share, commit, state, description)
+            .await
+    }
+
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
         self.0.request_reviews(share, number, logins).await
     }
@@ -394,7 +410,7 @@ fn assert_live_activity(progress: &[Progress], action: &str) {
     );
 }
 
-type Run = JoinHandle<(bool, Vec<Progress>)>;
+type Run = JoinHandle<(Delivered, Vec<Progress>)>;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -631,7 +647,7 @@ impl Fixture {
             if !done.ok {
                 eprintln!("{}", done.output);
             }
-            (done.ok, progress)
+            (done, progress)
         })
     }
 
@@ -639,11 +655,11 @@ impl Fixture {
         assert!(!run.is_finished());
         self.state["state"] = json!(if merged { "MERGED" } else { "CLOSED" });
         self.save();
-        let (ok, progress) = timeout(TEST_WAIT, run)
+        let (done, progress) = timeout(TEST_WAIT, run)
             .await
             .unwrap_or_else(|_| panic!("the step didn't stop on {}", self.state["state"]))
             .unwrap();
-        assert_eq!(ok, merged, "{progress:?}");
+        assert_eq!(done.ok, merged, "{}; {progress:?}", done.output);
         progress
     }
 
@@ -760,6 +776,10 @@ impl Fixture {
 
 // Separate processes keep the fake gh and its state private to each test.
 fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
+    with_fake_github(test, false, run);
+}
+
+fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
     const DIR: &str = "PROOFKIN_TEST_PULL_GH_DIR";
     if let Some(gh) = std::env::var_os(DIR) {
         tokio::runtime::Builder::new_current_thread()
@@ -804,15 +824,90 @@ exec node '{}' "$@"
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact", test, "--nocapture"]);
-    let out = Command::envs(&mut child, [(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
-        .output()
-        .unwrap();
+    child
+        .args(["--exact", test, "--nocapture"])
+        .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())]);
+    if fake_git {
+        child.env("PROOFKIN_GIT", &fake);
+    }
+    let out = child.output().unwrap();
     assert!(
         out.status.success(),
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+fn push_attempts(gh: &Path) -> Vec<u64> {
+    fs::read_to_string(gh.join("pushes"))
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_request() {
+    with_fake_github(
+        "a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_request",
+        true,
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            git(&f.clone, &["push", "-q", "origin", "--delete", BRANCH]);
+            f.state["openNew"] = json!(true);
+            f.state["pushRefusal"] = json!("failed");
+            let run = f.start();
+            wait_for("the new pull request or the step to fail", || {
+                !f.calls("OpenPullRequest").is_empty() || run.is_finished()
+            })
+            .await;
+            assert_eq!(f.calls("OpenPullRequest"), [json!({"draft": false})]);
+            assert_eq!(f.head(), f.signed);
+            let attempts = push_attempts(gh);
+            assert_eq!(attempts.len(), 2, "{attempts:?}");
+            assert!(
+                Duration::from_nanos(attempts[1] - attempts[0]) >= Duration::from_secs(5),
+                "{attempts:?}"
+            );
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress.iter().any(|p| {
+                    p.phase == Phase::PullRequest
+                        && p.text == "GitHub refused the push (failed); trying again in 5 s"
+                }),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_step_fails_without_retrying_a_non_fast_forward_push() {
+    with_fake_github(
+        "a_pull_request_step_fails_without_retrying_a_non_fast_forward_push",
+        true,
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["pushRefusal"] = json!("non-fast-forward");
+            let (done, progress) = timeout(TEST_WAIT, f.start()).await.unwrap().unwrap();
+            assert!(
+                !done.ok
+                    && done.output.starts_with("git push failed:")
+                    && done.output.ends_with("(non-fast-forward)"),
+                "{}",
+                done.output
+            );
+            assert!(f.calls("OpenPullRequest").is_empty());
+            assert_eq!(push_attempts(gh).len(), 1);
+            assert!(
+                progress.iter().all(|p| !p.text.contains("trying again in")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
     );
 }
 
@@ -831,6 +926,119 @@ fn pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness() {
             permanent_copilot_refusals_are_not_repeated(gh).await;
             temporary_copilot_failures_retry_only_on_own_pushes_while_rounds_are_left(gh).await;
             a_new_pr_does_not_ask_copilot_by_default(gh).await;
+        },
+    );
+}
+
+#[test]
+fn ci_and_review_fixes_report_pending_then_success_on_github() {
+    with_fake_gh(
+        "ci_and_review_fixes_report_pending_then_success_on_github",
+        async |gh| {
+            for ci in [true, false] {
+                let threads = if ci {
+                    Vec::new()
+                } else {
+                    vec![thread("fix", "writer", "User")]
+                };
+                let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+                let (pending, success) = if ci {
+                    f.fail_ci_here();
+                    (format!("Fixing CI: {JOB}"), format!("Fixed CI: {JOB}"))
+                } else {
+                    (
+                        "Addressing 1 review comment".to_owned(),
+                        "Addressed review comments: 1 fixed, 0 declined".to_owned(),
+                    )
+                };
+                let run = f.start();
+                wait_for("the model to begin work", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) > 0
+                })
+                .await;
+                assert_eq!(f.head(), f.signed);
+                assert_eq!(
+                    f.calls("CommitStatus"),
+                    [json!({
+                        "commit": f.signed, "state": "pending", "context": "proofkin", "description": pending,
+                    })]
+                );
+                f.reviewer.release_run.notify_one();
+                wait_for("the maintenance comment", || {
+                    if ci {
+                        f.ci_comments().len() == 1
+                    } else {
+                        f.summaries().len() == 1
+                    }
+                })
+                .await;
+                let head = f.head();
+                assert_ne!(head, f.signed);
+                let statuses = f.calls("CommitStatus");
+                assert_eq!(statuses.len(), 2, "{statuses:?}");
+                assert_eq!(statuses[1]["state"], "success");
+                assert_eq!(statuses[1]["commit"], head);
+                assert!(
+                    statuses[1]["description"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&success),
+                    "{statuses:?}"
+                );
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn commit_status_descriptions_are_redacted_before_the_140_character_limit() {
+    with_fake_gh(
+        "commit_status_descriptions_are_redacted_before_the_140_character_limit",
+        async |gh| {
+            let f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let prefix = format!("{}: ", char::from(0xe9u8).to_string().repeat(110));
+            let sample = format!("ghp_{}", "Z".repeat(36));
+            ProfilePulls::new(f.profile.clone())
+                .set_commit_status(
+                    "app",
+                    &f.signed,
+                    CommitStatus::Pending,
+                    &format!("{prefix}{sample} more detail"),
+                )
+                .await
+                .unwrap();
+            let statuses = f.calls("CommitStatus");
+            let description = statuses[0]["description"].as_str().unwrap();
+            assert_eq!(description.chars().count(), 140);
+            assert_eq!(description, format!("{prefix}[REDACTED:github-token] more"));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_proofkin_failure_status_does_not_trigger_a_ci_fix() {
+    with_fake_gh(
+        "a_proofkin_failure_status_does_not_trigger_a_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["ciRollup"] = json!("FAILURE");
+            f.state["checks"] =
+                json!([{"context": "Proofkin", "state": "FAILURE", "isRequired": false}]);
+            let run = f.start();
+            wait_for("GitHub's check contexts to be read", || {
+                !f.calls("PullRequestFailedChecks").is_empty()
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert!(f.ci_comments().is_empty());
+            assert!(f.calls("CommitStatus").is_empty());
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            f.shutdown().await;
         },
     );
 }
@@ -1126,6 +1334,14 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             assert!(!comments[0].contains("Changed files:"));
             assert!(!comments[0].contains("Reason:"));
             assert_eq!(f.head(), f.signed);
+            let statuses = f.calls("CommitStatus");
+            assert_eq!(statuses.len(), 2, "{statuses:?}");
+            assert_eq!(statuses[1]["commit"], f.signed);
+            assert_eq!(statuses[1]["state"], "failure");
+            assert_eq!(
+                statuses[1]["description"],
+                format!("CI needs a person: `{JOB}`. checks failed: {CHECK}")
+            );
 
             let run = f.start();
             f.wait_polls(3).await;
@@ -1144,17 +1360,26 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
 
 #[test]
 fn a_ci_fix_does_not_overwrite_a_moved_remote_head() {
-    with_fake_gh(
+    with_fake_github(
         "a_ci_fix_does_not_overwrite_a_moved_remote_head",
+        true,
         async |gh| {
-            let mut f = Fixture::new(gh, Mode::MovedHead, Vec::new()).await;
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["pushRefusal"] = json!("failed");
+            f.state["moveHeadOnRefusal"] = json!(f.reviewer.initial);
             f.fail_ci_here();
             let run = f.start();
             wait_for("the stale lease CI comment", || f.ci_comments().len() == 1).await;
             assert!(f.ci_comments()[0].starts_with(&format!("CI needs a person: `{JOB}`")));
             assert_eq!(f.head(), f.reviewer.initial);
             assert_eq!(git(&f.clone, &["rev-parse", BRANCH]), f.signed);
-            f.finish(run, false).await;
+            let progress = f.finish(run, false).await;
+            assert_eq!(push_attempts(gh).len(), 2);
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.text.starts_with("GitHub refused the push (failed)"))
+            );
             f.shutdown().await;
         },
     );
@@ -1350,14 +1575,27 @@ async fn fixes_and_declines(gh: &Path) {
         head,
         "declined replies don't produce an empty commit"
     );
+    let statuses = f.calls("CommitStatus");
+    let declined = statuses
+        .last()
+        .expect("no status for the declined human review");
+    assert_eq!(declined["commit"], head);
+    assert_eq!(declined["state"], "failure");
+    assert!(
+        declined["description"]
+            .as_str()
+            .unwrap()
+            .contains("declined review threads from people are still open"),
+        "{declined}"
+    );
     let progress = f.finish(run, true).await;
     assert!(progress.iter().any(|p| {
         p.text
             .contains("2 review threads from other accounts left alone")
     }));
     // A resumed step can find the same (now merged) PR after its fix advanced the head.
-    let (ok, _) = timeout(TEST_WAIT, f.delegate()).await.unwrap().unwrap();
-    assert!(ok);
+    let (done, _) = timeout(TEST_WAIT, f.delegate()).await.unwrap().unwrap();
+    assert!(done.ok, "{}", done.output);
     assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
     f.shutdown().await;
 }

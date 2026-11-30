@@ -5979,6 +5979,53 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
             .clone()
     };
 
+    let mcp_path = "/api/mcp";
+    let catalog = call("GET", mcp_path.into(), Value::Null).await.json();
+    assert!(
+        catalog["workiq"]["discovery"]
+            .to_string()
+            .contains("search_paths")
+    );
+    assert!(catalog["workiq"]["read"].to_string().contains("fetch"));
+    assert!(
+        catalog["workiq"]["write"]
+            .to_string()
+            .contains("create_entity")
+    );
+    assert_eq!(catalog["workiq"]["actions"], json!(["do_action"]));
+    let mut offer_workiq = json!({
+        "share": "app", "name": "workiq", "workiq": true,
+        "tools": ["fetch", "do_action"]
+    });
+    let refused = call("POST", mcp_path.into(), offer_workiq.clone()).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    offer_workiq["changes"] = json!(true);
+    let offered = call("POST", mcp_path.into(), offer_workiq).await;
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    assert_eq!(offered.json()["server"]["access"], "read-only");
+    assert_eq!(
+        offered.json()["server"]["tools"],
+        json!(["fetch", "do_action"])
+    );
+    let edit_path = "/api/mcp/app/workiq";
+    let edited = call(
+        "PATCH",
+        edit_path.into(),
+        json!({
+            "changes": false, "tools": ["fetch", "get_schema"]
+        }),
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{}", edited.body);
+    let persisted = profile.shares().unwrap();
+    let workiq = &persisted.get("app").unwrap().mcp["workiq"];
+    assert!(workiq.workiq && !workiq.changes);
+    assert_eq!(workiq.tools, ["fetch", "get_schema"]);
+    assert_eq!(
+        call("DELETE", edit_path.into(), Value::Null).await.status,
+        200
+    );
+
     // A marketplace lists its plugins; picking one fetches it for review. Nothing
     // is kept until it is imported, and nothing in it runs.
     let market = sources.path().join("team-market");

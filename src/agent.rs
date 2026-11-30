@@ -25,8 +25,8 @@ use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskCont
 use crate::protocol::{ALPN, MachineInfo, Message, Origin, Phase, Progress, write_message};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
-    CheckedWork, Conflict, CopilotReview, FailedCheck, Opened, PullHead, PullRequestAsk,
-    PullRequests, ReviewThreads, Updated,
+    CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
+    PullRequestAsk, PullRequests, ReviewThreads, Updated,
 };
 use crate::shares::{DATA_SHARE, Share, ShareInfo, ShareStore, effective_access};
 use crate::trust::{TrustStore, TrustedPeer};
@@ -73,6 +73,28 @@ struct VerifiedPullTask {
     details: String,
     ci_reason: Option<String>,
     answers: Vec<ReviewAnswer>,
+}
+
+struct PullStatuses<'a> {
+    pulls: &'a dyn PullRequests,
+    share: &'a str,
+    report: &'a (dyn Fn(&str) + Sync),
+    warned: bool,
+}
+
+impl PullStatuses<'_> {
+    async fn set(&mut self, head: &str, state: CommitStatus, description: &str) {
+        if let Err(error) = self
+            .pulls
+            .set_commit_status(self.share, head, state, description)
+            .await
+            && !self.warned
+        {
+            self.warned = true;
+            let note = format!("couldn't set the proofkin commit status: {error:#}");
+            (self.report)(&crate::redact::redact(&note).0);
+        }
+    }
 }
 
 /// Maximum number of peer-delegated tasks an agent runs at once; more are queued.
@@ -4008,7 +4030,14 @@ impl Inner {
                 usage: None,
             })
         };
-        work.await
+        let agent = Arc::clone(self);
+        let peer = *id;
+        let report = move |text| {
+            agent.send_progress(&peer, task_id, Progress::new(Phase::PullRequest, text));
+        };
+        crate::github::PUSH_PROGRESS
+            .scope(Box::new(report), work)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4068,6 +4097,13 @@ impl Inner {
         let mut review_note = String::new();
         let mut ci_note = String::new();
         let mut last_wait = String::new();
+        let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
+        let mut statuses = PullStatuses {
+            pulls,
+            share: &share.name,
+            report: &progress,
+            warned: false,
+        };
         loop {
             tokio::time::sleep(pulls.poll()).await;
             let now = match pulls.status(&share.name, opened.number).await {
@@ -4172,7 +4208,16 @@ impl Inner {
             {
                 last_wait.clear();
                 pushed = self
-                    .update_pull_branch(pulls, id, task_id, share, opened, conflict, signed)
+                    .update_pull_branch(
+                        pulls,
+                        id,
+                        task_id,
+                        share,
+                        opened,
+                        conflict,
+                        signed,
+                        &mut statuses,
+                    )
                     .await;
             }
             if pushed.is_none()
@@ -4193,6 +4238,7 @@ impl Inner {
                         &mut rounds,
                         &mut review_note,
                         snapshot,
+                        &mut statuses,
                     )
                     .await;
                 if before != review_note {
@@ -4210,7 +4256,16 @@ impl Inner {
                         let marker = rounds.start_ci(&head);
                         pushed = self
                             .fix_pull_ci(
-                                pulls, id, task_id, share, opened, tip, signed, &check, &marker,
+                                pulls,
+                                id,
+                                task_id,
+                                share,
+                                opened,
+                                tip,
+                                signed,
+                                &check,
+                                &marker,
+                                &mut statuses,
                             )
                             .await;
                         last_wait.clear();
@@ -4373,6 +4428,7 @@ impl Inner {
         rounds: &mut MaintenanceRounds,
         last_note: &mut String,
         reviews: &ReviewThreads,
+        statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let ignored = match reviews.ignored {
             0 => String::new(),
@@ -4420,11 +4476,19 @@ impl Inner {
         let round = rounds.start(&pending);
         report(&format!("addressing {} review comments", pending.len()));
         let (head, summary) = match self
-            .address_pull_reviews(pulls, id, task_id, share, opened, tip, signed, &pending)
+            .address_pull_reviews(
+                pulls, id, task_id, share, opened, tip, signed, &pending, statuses,
+            )
             .await
         {
             Ok(result) => result,
-            Err(error) => (None, format!("review comments need a person: {error:#}")),
+            Err(error) => {
+                let summary = format!("review comments need a person: {error:#}");
+                statuses
+                    .set(&tip.commit, CommitStatus::Failure, &summary)
+                    .await;
+                (None, summary)
+            }
         };
         let summary = crate::redact::redact(&summary).0;
         let body = format!("{summary}\n\n{}", round.marker());
@@ -4446,7 +4510,16 @@ impl Inner {
         tip: &PullHead,
         signed: &Evidence,
         threads: &[&ReviewThread],
+        statuses: &mut PullStatuses<'_>,
     ) -> Result<(Option<String>, String)> {
+        let plural = if threads.len() == 1 { "" } else { "s" };
+        statuses
+            .set(
+                &tip.commit,
+                CommitStatus::Pending,
+                &format!("Addressing {} review comment{plural}", threads.len()),
+            )
+            .await;
         let original = signed
             .git
             .as_ref()
@@ -4492,8 +4565,17 @@ impl Inner {
         if still_allowed < access {
             bail!("the requester's access changed while addressing comments");
         }
+        let fixed_count = result
+            .answers
+            .iter()
+            .filter(|a| a.answer == Decision::Fixed)
+            .count();
+        let addressed = format!(
+            "Addressed review comments: {fixed_count} fixed, {} declined",
+            result.answers.len() - fixed_count,
+        );
         let mut problems = Vec::new();
-        let commit = if result.answers.iter().any(|a| a.answer == Decision::Fixed) {
+        let commit = if fixed_count > 0 {
             let commit = wt
                 .commit_pull_changes(&result.tree, "Address review comments")
                 .await?;
@@ -4505,12 +4587,16 @@ impl Inner {
             {
                 problems.push(format!("couldn't advance the local branch: {error:#}"));
             }
+            statuses
+                .set(&commit, CommitStatus::Success, &addressed)
+                .await;
             Some(commit)
         } else {
             None
         };
         let mut fixed = Vec::new();
         let mut declined = Vec::new();
+        let mut declined_human = false;
         for (thread, answer) in threads.iter().zip(result.answers) {
             let location = match thread.line {
                 Some(line) => format!("{}:{line}", thread.path),
@@ -4530,6 +4616,7 @@ impl Inner {
                 }
                 Decision::Declined => {
                     declined.push(location);
+                    declined_human |= !thread.copilot;
                     (format!("Not changed: {reply}"), thread.copilot)
                 }
             };
@@ -4548,12 +4635,7 @@ impl Inner {
                 ));
             }
         }
-        let mut summary = format!(
-            "Addressed review comments: {} fixed, {} declined. {}",
-            fixed.len(),
-            declined.len(),
-            result.details
-        );
+        let mut summary = format!("{addressed}. {}", result.details);
         if !fixed.is_empty() {
             summary += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
         }
@@ -4565,7 +4647,23 @@ impl Inner {
                 "\n\nThe signed work is the earlier commit `{original}`. Commit `{commit}` came after the sign-offs and is not covered by them. A person still merges the pull request."
             );
         }
-        if !problems.is_empty() {
+        if commit.is_none() && declined_human {
+            problems.push("declined review threads from people are still open".to_owned());
+        }
+        if commit.is_none() {
+            let state = if problems.is_empty() {
+                CommitStatus::Success
+            } else {
+                summary = format!(
+                    "review comments need a person: {}
+
+{summary}",
+                    problems.join("; "),
+                );
+                CommitStatus::Failure
+            };
+            statuses.set(&tip.commit, state, &summary).await;
+        } else if !problems.is_empty() {
             summary += &format!("\n\nreview comments need a person: {}", problems.join("; "));
         }
         Ok((commit, summary))
@@ -4583,11 +4681,19 @@ impl Inner {
         signed: &Evidence,
         check: &FailedCheck,
         marker: &str,
+        statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
         let redact = |text: &str| crate::redact::redact(text).0;
         let job = &check.name;
         report(&format!("fixing CI: {job}"));
+        statuses
+            .set(
+                &tip.commit,
+                CommitStatus::Pending,
+                &format!("Fixing CI: {job}"),
+            )
+            .await;
         let result = async {
             let original = signed
                 .git
@@ -4658,11 +4764,19 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         }
         .await;
         let (head, summary) = match result {
-            Ok((commit, summary)) => (Some(commit), summary),
-            Err(error) => (
-                None,
-                redact(&format!("CI needs a person: `{job}`. {error:#}")),
-            ),
+            Ok((commit, summary)) => {
+                statuses
+                    .set(&commit, CommitStatus::Success, &format!("Fixed CI: {job}"))
+                    .await;
+                (Some(commit), summary)
+            }
+            Err(error) => {
+                let summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                statuses
+                    .set(&tip.commit, CommitStatus::Failure, &summary)
+                    .await;
+                (None, summary)
+            }
         };
         let body = format!(
             "{summary}
@@ -4705,12 +4819,20 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         opened: &Opened,
         conflict: &Conflict,
         signed: &Evidence,
+        statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let base = &conflict.base;
         let branch = &conflict.branch;
         let original = signed.git.as_ref().and_then(|git| git.commit.as_deref())?;
         progress(&format!("merging {base} into {branch}"));
+        statuses
+            .set(
+                &conflict.head_commit,
+                CommitStatus::Pending,
+                &format!("Merging {base}"),
+            )
+            .await;
         let mut files = String::new();
         let result = async {
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
@@ -4737,15 +4859,30 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             };
             files = conflicts_named(&merge.conflicts);
             let subject = format!("Merge {base} into {branch}");
-            let (tree, note) = if merge.conflicts.is_empty() {
+            let (tree, note, finished) = if merge.conflicts.is_empty() {
                 if !wt.stage_resolution(&merge).await?.is_empty() {
                     bail!("the merge adds conflict markers");
                 }
                 (
                     wt.resolution_tree().await?,
                     format!("Merged {base} into {branch} cleanly and pushed."),
+                    format!("Merged {base} cleanly"),
                 )
             } else {
+                let checks = signed
+                    .checks
+                    .iter()
+                    .map(|check| check.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let paths = merge.conflicts.join(", ");
+                let mut pending = format!("Merging {base}: resolving conflicts in {paths}");
+                if !checks.is_empty() {
+                    pending += &format!(", then {checks}");
+                }
+                statuses
+                    .set(&conflict.head_commit, CommitStatus::Pending, &pending)
+                    .await;
                 let resolution = self
                     .run_pull_task(
                         id,
@@ -4763,6 +4900,11 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         "Merged {base} into {branch} and pushed after resolving {files}. {}",
                         resolution.details
                     ),
+                    if checks.is_empty() {
+                        format!("Merged {base}; conflicts resolved")
+                    } else {
+                        format!("Merged {base}; {checks} passed")
+                    },
                 )
             };
             // The pull request may have been retargeted or its base may have moved
@@ -4779,6 +4921,9 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             let local = Self::record_pull_update(&wt, opened.number, original, &commit)
                 .await
                 .err();
+            statuses
+                .set(&commit, CommitStatus::Success, &finished)
+                .await;
             Ok::<_, anyhow::Error>(Some((commit, note, local)))
         }
         .await;
@@ -4798,6 +4943,13 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 (Some(commit), comment, report)
             }
             Ok(None) => {
+                statuses
+                    .set(
+                        &conflict.head_commit,
+                        CommitStatus::Failure,
+                        "Merge stopped: the reported conflict is out of date",
+                    )
+                    .await;
                 progress("the reported conflict is out of date; waiting for GitHub");
                 return None;
             }
@@ -4807,6 +4959,13 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 } else {
                     format!(" in {files}")
                 };
+                statuses
+                    .set(
+                        &conflict.head_commit,
+                        CommitStatus::Failure,
+                        &format!("Merge needs a person: conflicts with {base}{where_}. {error:#}"),
+                    )
+                    .await;
                 let note = format!("conflicts with {base}{where_}: they need resolving by hand");
                 (None, note.clone(), format!("{note} ({error:#})"))
             }

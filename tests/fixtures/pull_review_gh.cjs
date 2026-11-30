@@ -2,11 +2,34 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 
 const args = process.argv.slice(2);
 const log = path.join(__dirname, "calls.jsonl");
 const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
+
+// For push tests this launcher also stands in for git. Refuse the first branch
+// push and pass subsequent pushes (and all other commands) to real git.
+if (args[0] === "-C") {
+  const ref = `refs/heads/${state.branch}`;
+  if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
+    const attempts = path.join(__dirname, "pushes");
+    const first = !fs.existsSync(attempts);
+    fs.appendFileSync(attempts, String(process.hrtime.bigint()) + String.fromCharCode(10));
+    if (first) {
+      if (state.moveHeadOnRefusal) {
+        execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
+      }
+      const kind = state.pushRefusal === "failed" ? "remote rejected" : "rejected";
+      fs.writeSync(2, ` ! [${kind}] ${state.branch} -> ${state.branch} (${state.pushRefusal})`);
+      process.exit(1);
+    }
+  }
+  const { status, error } = spawnSync("git", args, { stdio: "inherit" });
+  if (error) throw error;
+  process.exit(status ?? 1);
+}
+
 const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
 const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
 const user = (login) => ({ login, __typename: "User" });
@@ -32,6 +55,23 @@ if (args[0] === "run") {
   process.exit(0);
 }
 assert.equal(args[0], "api");
+const statusEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/statuses/"));
+if (statusEndpoint) {
+  const commit = statusEndpoint.split("/").at(-1);
+  assert.match(commit, /^[0-9a-f]{40}$/);
+  assert.equal(args[args.indexOf("--method") + 1], "POST");
+  assert.equal(args[args.indexOf("--input") + 1], "-");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  const body = JSON.parse(fs.readFileSync(0, "utf8"));
+  assert.ok(["pending", "success", "failure"].includes(body.state));
+  assert.equal(body.context, "proofkin");
+  assert.ok(Array.from(body.description).length <= 140);
+  if (body.state !== "failure") assert.equal(commit, head());
+  record({ op: "CommitStatus", variables: { commit, ...body } });
+  console.log(JSON.stringify(body));
+  process.exit(0);
+}
 if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   assert.ok(prior.some((call) => call.op === "OpenPullRequest"));
   assert.equal(args[args.indexOf("--method") + 1], "POST");

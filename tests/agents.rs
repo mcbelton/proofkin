@@ -4879,7 +4879,6 @@ fn join_test_provider(home: &std::path::Path, name: &str) -> Profile {
 fn join_test_gh(home: &std::path::Path) -> std::path::PathBuf {
     const STATUS: &str =
         r#"{"hosts":{"github.com":[{"login":"test-user","state":"success","active":true}]}}"#;
-    let path = home.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
     let body = if cfg!(windows) {
         format!(
             r#"@echo off
@@ -4899,6 +4898,16 @@ esac
 "#
         )
     };
+    join_test_program(home, "gh", &body)
+}
+
+fn join_test_program(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = if cfg!(windows) {
+        dir.join(format!("{name}.cmd"))
+    } else {
+        dir.join(name)
+    };
+    std::fs::create_dir_all(dir).unwrap();
     std::fs::write(&path, body).unwrap();
     #[cfg(unix)]
     {
@@ -4906,6 +4915,19 @@ esac
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     path
+}
+
+fn join_check_command(home: &std::path::Path, args: &[&str]) -> tokio::process::Command {
+    let inherited = std::env::var_os("PATH");
+    let paths =
+        std::iter::once(home.join("bin")).chain(inherited.iter().flat_map(std::env::split_paths));
+    let mut command = join_command(home, args);
+    command.envs([
+        ("PATH", std::env::join_paths(paths).unwrap().as_os_str()),
+        ("PROOFKIN_BRIDGE", home.join("bridge/index.mjs").as_os_str()),
+        ("PATHEXT", std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD")),
+    ]);
+    command
 }
 
 fn join_repo_command(
@@ -5019,7 +5041,12 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     let (mut boss, mut boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
     let boss_profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
     let (_seed, _origin, git_config) = join_test_repo(home.path());
-    let check = exists_check("README.md");
+    let check = if cfg!(windows) {
+        "type README.md"
+    } else {
+        "test -f README.md && cat README.md"
+    }
+    .to_owned();
     let code = issue_worker_invite(
         home.path(),
         "laptop",
@@ -5558,6 +5585,21 @@ async fn join_removes_the_clone_and_share_when_saving_the_repository_link_fails(
 #[tokio::test]
 async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_changes_nothing() {
     let home = tempfile::tempdir().unwrap();
+    join_test_program(
+        &home.path().join("bin"),
+        "proofkin-review-check",
+        if cfg!(windows) {
+            "@echo off
+echo ran > version-probe-ran
+echo review-check 1.0
+"
+        } else {
+            "#!/bin/sh
+echo ran > version-probe-ran
+echo review-check 1.0
+"
+        },
+    );
     let code = issue_worker_invite(
         home.path(),
         "laptop",
@@ -5567,14 +5609,14 @@ async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_ch
             "--share",
             "scratch",
             "--check",
-            "test=echo example",
+            "test=proofkin-review-check example",
             "--check",
             "lint=echo another",
         ],
     )
     .await;
     let boss_id = proofkin::invite::Invite::parse(&code).unwrap().boss.addr.id;
-    let out = join_output(join_command(home.path(), &["join", &code])).await;
+    let out = join_output(join_check_command(home.path(), &["join", &code])).await;
     let said = String::from_utf8_lossy(&out.stdout);
     let error = String::from_utf8_lossy(&out.stderr);
     let (review, _) = said.split_once("Join this boss? [y/N]").unwrap();
@@ -5584,7 +5626,7 @@ async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_ch
         "app: clone github.com/acme/app",
         "scratch: create an empty folder",
         "with your rights",
-        "echo example",
+        "proofkin-review-check example",
         "echo another",
     ] {
         assert!(review.contains(text), "missing {text:?} in {review}");
@@ -5596,6 +5638,7 @@ async fn join_lists_the_boss_folders_and_commands_before_asking_and_declining_ch
     );
     let profile = Profile::open_in(&home.path().join("profiles"), "laptop").unwrap();
     assert!(!profile.dir.exists() && !profile.repos_dir().exists());
+    assert!(!home.path().join("version-probe-ran").exists());
 }
 
 #[tokio::test]
@@ -5642,6 +5685,260 @@ async fn join_with_a_missing_tool_leaves_the_profile_and_folders_untouched() {
         "only the sign-in was there"
     );
     assert!(!profile.repos_dir().exists());
+}
+
+#[tokio::test]
+async fn join_names_missing_check_programs_and_saves_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = join_test_provider(home.path(), "laptop");
+    let saved = std::fs::read(profile.dir.join("profile.json")).unwrap();
+    let code = issue_worker_invite(
+        home.path(),
+        "laptop",
+        &[
+            "--share",
+            "scratch",
+            "--model",
+            "new-model",
+            "--check",
+            "lint=proofkin-missing-check-515 lint",
+            "--check",
+            "test=proofkin-missing-check-515 test",
+            "--check",
+            "fmt=proofkin-other-missing-check-515 fmt",
+        ],
+    )
+    .await;
+    let out = join_output(join_check_command(home.path(), &["join", &code, "--yes"])).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    for text in [
+        "Missing check prerequisites:",
+        "proofkin-missing-check-515 (checks: lint, test)",
+        "proofkin-other-missing-check-515 (checks: fmt)",
+    ] {
+        assert!(error.contains(text), "missing {text:?} in {error}");
+    }
+    assert_eq!(
+        std::fs::read(profile.dir.join("profile.json")).unwrap(),
+        saved
+    );
+    assert_eq!(std::fs::read_dir(&profile.dir).unwrap().count(), 2);
+    assert!(!profile.repos_dir().exists());
+}
+
+#[tokio::test]
+async fn join_shows_versions_for_invited_checks_and_sets_up_the_worker() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let profile = join_test_provider(home.path(), "laptop");
+    let bin = home.path().join("bin");
+    join_test_program(
+        &bin,
+        "python",
+        if cfg!(windows) {
+            r#"@echo off
+if not "%~1"=="--version" exit /b 1
+if not "%~2"=="" exit /b 1
+>&2 echo Python 3.99.0
+"#
+        } else {
+            r#"#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 1
+echo 'Python 3.99.0' >&2
+"#
+        },
+    );
+    join_test_program(
+        &bin,
+        "cargo",
+        if cfg!(windows) {
+            r#"@echo off
+if "%~1"=="--version" if "%~2"=="" (
+    echo cargo 1.99.0
+    exit /b 0
+)
+if not "%~2"=="--version" exit /b 1
+if not "%~3"=="" exit /b 1
+if "%~1"=="clippy" (
+    echo clippy 0.1.99
+    exit /b 0
+)
+if "%~1"=="test" >&2 echo error: unexpected argument '--version' found
+exit /b 1
+"#
+        } else {
+            r#"#!/bin/sh
+case "$# $*" in
+  '1 --version') echo 'cargo 1.99.0' ;;
+  '2 clippy --version') echo 'clippy 0.1.99' ;;
+  '2 test --version') echo "error: unexpected argument '--version' found" >&2; exit 1 ;;
+  *) exit 1 ;;
+esac
+"#
+        },
+    );
+    let code = issue_worker_invite(
+        home.path(),
+        "laptop",
+        &[
+            "--share",
+            "scratch",
+            "--check",
+            "claims=python scripts/evidence.py",
+            "--check",
+            "lint=cargo clippy --locked",
+            "--check",
+            "test=cargo test --locked",
+        ],
+    )
+    .await;
+    let out = join_output(join_check_command(home.path(), &["join", &code, "--yes"])).await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for text in [
+        r#"claims: "python scripts/evidence.py" (Python 3.99.0)"#,
+        r#"lint: "cargo clippy --locked" (cargo 1.99.0; clippy 0.1.99)"#,
+        r#"test: "cargo test --locked" (cargo 1.99.0; subcommand has no version flag)"#,
+    ] {
+        assert!(said.contains(text), "missing {text:?} in {said}");
+    }
+    assert!(profile.repos_dir().join("scratch").is_dir());
+    assert!(profile.trust().unwrap().get_by_name("boss").is_some());
+    stop_join_agent(&mut boss).await;
+}
+
+#[tokio::test]
+async fn join_names_missing_cargo_components_and_how_to_install_them() {
+    let home = tempfile::tempdir().unwrap();
+    join_test_program(
+        &home.path().join("bin"),
+        "cargo",
+        if cfg!(windows) {
+            r#"@echo off
+if not "%~1"=="--version" exit /b 1
+if not "%~2"=="" exit /b 1
+echo cargo 1.99.0
+"#
+        } else {
+            r#"#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 1
+echo 'cargo 1.99.0'
+"#
+        },
+    );
+    let code = issue_worker_invite(
+        home.path(),
+        "laptop",
+        &[
+            "--share",
+            "scratch",
+            "--check",
+            "lint=cargo clippy --locked",
+            "--check",
+            "format=cargo fmt --check",
+        ],
+    )
+    .await;
+    let out = join_output(join_check_command(home.path(), &["join", &code, "--yes"])).await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    for (requirement, fix) in [
+        ("cargo clippy (checks: lint)", "rustup component add clippy"),
+        ("cargo fmt (checks: format)", "rustup component add rustfmt"),
+    ] {
+        assert!(
+            error
+                .lines()
+                .any(|line| line.contains(requirement) && line.contains(fix)),
+            "{error}"
+        );
+    }
+    assert!(!home.path().join("profiles/laptop").exists());
+}
+
+#[tokio::test]
+async fn join_marks_unsplittable_check_commands_as_not_checked() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let profile = join_test_provider(home.path(), "laptop");
+    let quoted = r#""proofkin-quoted-check-515" --flag"#;
+    let code = issue_worker_invite(
+        home.path(),
+        "laptop",
+        &[
+            "--share",
+            "scratch",
+            "--check",
+            &format!("quoted={quoted}"),
+            "--check",
+            "builtin=echo example",
+        ],
+    )
+    .await;
+    let out = join_output(join_check_command(home.path(), &["join", &code, "--yes"])).await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for text in [
+        format!("quoted: {quoted:?} (not checked)"),
+        r#"builtin: "echo example" (not checked)"#.to_owned(),
+    ] {
+        assert!(said.contains(&text), "missing {text:?} in {said}");
+    }
+    assert!(profile.repos_dir().join("scratch").is_dir());
+    stop_join_agent(&mut boss).await;
+}
+
+#[tokio::test]
+async fn join_treats_a_slow_check_program_as_a_missing_prerequisite() {
+    let home = tempfile::tempdir().unwrap();
+    join_test_program(
+        &home.path().join("bin"),
+        "proofkin-slow-check-515",
+        if cfg!(windows) {
+            "@echo off
+for /L %%i in (1,1,25) do ping -n 2 127.0.0.1 >nul
+"
+        } else {
+            "#!/bin/sh
+exec sleep 25
+"
+        },
+    );
+    let code = issue_worker_invite(
+        home.path(),
+        "laptop",
+        &[
+            "--share",
+            "scratch",
+            "--check",
+            "test=proofkin-slow-check-515",
+        ],
+    )
+    .await;
+    let command = join_check_command(home.path(), &["join", &code, "--yes"]);
+    let out = timeout(Duration::from_secs(20), join_output(command))
+        .await
+        .expect("join did not stop the slow version probe");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    assert!(
+        error.contains("proofkin-slow-check-515 (checks: test):"),
+        "{error}"
+    );
+    assert!(
+        error.contains("did not answer --version within 10 seconds"),
+        "{error}"
+    );
+    assert!(!home.path().join("profiles/laptop").exists());
 }
 
 #[tokio::test]
