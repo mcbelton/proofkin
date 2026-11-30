@@ -1173,7 +1173,10 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   while events arrive, and every two minutes while quiet. The web UI also shows the first
   line of the model's latest message (up to 140 characters, with secrets redacted); the CLI
   leaves out that note. Claude and Codex keep the progress text above. Activity isn't saved
-  in the run record.
+  in the run record. Pull request steps show this activity when the model resolves
+  conflicts, addresses review comments, or fixes CI, and go back to plain progress when it
+  finishes. If one of these Copilot runs stops, its next attempt is told what files changed,
+  which checks the run reported and how they ended, and what the model last said.
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -1503,7 +1506,10 @@ ship after ok pr @alice:shop
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
   Proofkin commits `Fix CI: <job>` and pushes only if the remote head is unchanged. The
-  comment names the job, model and checks, and says the commit came after the sign-offs.
+  comment and progress note name the files the fix changed (up to 30, then how many
+  more) and give the model's one-sentence reason (with secrets redacted and cut to 300
+  characters). If the model gave no reason, they say so. They also name the job, model
+  and passed checks and say the commit came after the sign-offs.
   If it can't make a checked fix (including when the log isn't available), it comments
   `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
   uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
