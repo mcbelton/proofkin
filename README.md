@@ -778,7 +778,8 @@ change, its path's), outcome (`ok`, `refused`, or the error's class), the counts
 and withheld results and the sensitivity labels seen when known, the request and correlation
 ids, and the duration. An answer with a status of 400 or more is recorded with its error
 class, even when Work IQ doesn't flag the call as an error, and still counts toward the
-budgets. A write error only warns.
+budgets. A reply with only `fetch` entries is logged without results or withheld counts.
+A write error only warns.
 
 Calls are limited to 200 a day (the local date) and 25 per run. A call over a budget is not
 sent: it fails saying which budget is used up and how to raise it, and is recorded as
@@ -3908,9 +3909,13 @@ draft @my-worker:app mcp=workiq Write the launch FAQ from what my mail and files
   `list_agents`, `call_function` (`--tool` offers fewer), and never one Work IQ's own
   annotations say changes things. Without `--changes` (below), a change tool is refused, and
   never reaches Work IQ.
-- Every result goes through the [content policy](#4-what-keeps-your-work-data-yours): only
-  results marked `allowed`, secrets redacted, in the external-content envelope. Every call is
-  audited (purpose `gateway`) and held to the daily budget.
+- Every result goes through the [content policy](#4-what-keeps-your-work-data-yours).
+  `retrieve` keeps results marked `allowed`, plus unmarked People results for your own
+  tasks. A `fetch` answer can go to your own tasks without a `contentProtection` mark.
+  If it contains a mark other than `allowed`, even inside a fetched entity, the whole
+  answer is withheld. Secrets are redacted, and results are wrapped in the external-content
+  envelope. Every call is held to the daily budget and audited (purpose `gateway` for
+  folder offers).
 - In **Chat**, your Work IQ worker also uses this gateway for your Copilot and Claude
   questions, without a folder offer. These sessions are always read-only and use the audit
   purpose `chat-ask`.

@@ -180,7 +180,7 @@ Every result goes through one function before it reaches a prompt (`src/workiq/c
 
 1. Read `structuredContent`, never the `content` array, except where Work IQ gives what was
    asked for only there: an `ask` answer without a structured one, and the `list_agents` list.
-2. Keep only `contentProtection: "allowed"`. Count the rest as withheld, by reason. One
+2. For retrieval, keep only `contentProtection: "allowed"`. Count the rest by reason. One
    exception ([#241](https://github.com/mcbelton/proofkin/issues/241)): Work IQ gives People
    results (`entityType: People`) no `contentProtection` at all. They are directory entries
    (name, title, link) the owner can already see, so a People result without
@@ -190,10 +190,10 @@ Every result goes through one function before it reaches a prompt (`src/workiq/c
    label and the peer's grant (`unlabeled` included): it is withheld and counted as missing.
    A People result whose `contentProtection` is `blocked` or any other value, and any other
    result without one, are withheld as before. `workiq=` steps, `kb import workiq`, the
-   gateway's results for the owner's own tasks and the audit's withheld count all follow
-   this. The Work IQ team was asked whether a missing `contentProtection` on People means
-   `allowed` or "not evaluated"; if it means "not evaluated, withhold", the exception is
-   removed.
+   gateway's `retrieve` results for the owner's own tasks and the audit's retrieval counts
+   all follow this. The Work IQ team was asked whether a missing `contentProtection` on
+   People means `allowed` or "not evaluated"; if it means "not evaluated, withhold", the
+   exception is removed.
 3. Filter by the audience's labels. The owner's own agent and digital workers get every label;
    a peer gets only the labels the owner allowed for it (`unlabeled` is one of the choices).
    Labels are names each tenant defines, so the rule is an allowlist, not a ranking. A
@@ -327,9 +327,11 @@ token:
 - Only read tools by default (`retrieve`, `ask`, `fetch`, `search_paths`, `get_schema`,
   `list_agents`, `call_function`), and never one whose annotations say it changes things,
   whatever its name, except the change tools a session signs off (below). `call_function`'s
-  results carry no labels, so like `fetch` it goes only
-  to the owner's own tasks. Every result goes through the content policy for the task's audience;
-  every call is audited and metered; sizes are capped.
+  results carry no labels, so like `fetch` it goes only to the owner's own tasks. A `fetch`
+  answer needs no `contentProtection` mark, but any mark other than `allowed`, even inside
+  a fetched entity's `data`, withholds the whole answer. Fetched entities aren't counted as
+  retrieval hits in the audit. Every result goes through the content policy for the task's
+  audience; every call is audited and metered; sizes are capped.
 - **Changes, in a digital worker's task for its owner.** A task a digital worker runs for its
   owner (its session's audience is `Local`; the owner starts it from chat, Run task, the REPL,
   MCP or A2A on their own agent) also gets Work IQ's change tools when both the profile whose
