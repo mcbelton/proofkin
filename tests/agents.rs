@@ -3722,7 +3722,10 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
     let maintenance = pulls.maintenance.get().unwrap();
     let comment = maintenance.comment.lock().unwrap().take().unwrap();
     assert!(
-        comment.starts_with("Merged main into p2p/boss/"),
+        comment.starts_with(&format!(
+            "Merged main at `{}` into p2p/boss/",
+            maintenance.base
+        )),
         "{comment}"
     );
     assert_eq!(

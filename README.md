@@ -1570,19 +1570,22 @@ ship after ok pr @alice:shop
   `timeout=` on the step stops the wait; the pull request stays open.
 - Bringing the task's work up to date before checks doesn't cover commits that land
   during checks or sign-off. If GitHub says the open pull request has conflicts,
-  the folder's agent fetches and merges its base branch into the pull request's branch,
-  at most once per base commit.
+  the folder's agent fetches its base branch and tries to merge the fetched tip into
+  the pull request's branch. It tries each fetched base commit only once, even if
+  GitHub keeps reporting the same conflict.
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
   conflict markers or a resolution that fails those checks. It rechecks the pull request
   before pushing so it doesn't update a branch for a conflict that's out of date.
-  The step's progress and a pull request comment say what happened; for a model resolution,
-  the comment names the files, the model and the checks that passed. If the resolution
-  fails or the agent serves no model provider, they say which conflicts need resolving by
-  hand and the step keeps waiting. The signed work is still the earlier commit: the comment
-  makes clear that the base update came after the sign-offs. Use `update=off` on the `pr`
-  step to leave conflicts to a person.
+  The step's progress and a pull request comment name the fetched base commit and say
+  what happened. For a model resolution, the comment names the files, the model and
+  the checks that passed. If the resolution fails or the agent serves no model provider,
+  they say which conflicts need resolving by hand and the step keeps waiting until the
+  base branch moves or a person resolves the conflicts.
+  The signed work is still the earlier commit: the comment makes clear that the base
+  update came after the sign-offs. Updating the branch doesn't itself merge the pull
+  request. Use `update=off` on the `pr` step to leave conflicts to a person.
 - While it waits, the step reads GitHub review threads. It only acts on unresolved threads
   started by someone with write, maintain or admin access to the repository, or by Copilot's
   code reviewer. If the latest comment is also from one of those accounts, not the step's

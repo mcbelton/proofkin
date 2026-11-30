@@ -21,6 +21,7 @@ use crate::evidence::{
     CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit, MAX_ATTEMPTS,
     retry_prompt, run_built_in, run_check_reporting, sha256_hex,
 };
+use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{ALPN, MachineInfo, Message, Origin, Phase, Progress, write_message};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
@@ -80,6 +81,12 @@ fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
         Phase::PullRequest,
         format!("pull request #{}: {note} ({})", opened.number, opened.url),
     )
+}
+
+struct FetchedPullBase {
+    repo: Repo,
+    creds: GithubCredentials,
+    commit: String,
 }
 
 struct PullStatuses<'a> {
@@ -4339,24 +4346,38 @@ impl Inner {
                 }
             }
             let mut pushed = None;
+            let mut waiting = Vec::new();
             if !ask.update_off
                 && let Some(conflict) = &now.conflict
                 && conflict.head_commit == head
-                && tried.insert(conflict.base_commit.clone())
             {
-                last_wait.clear();
-                pushed = self
-                    .update_pull_branch(
-                        pulls,
-                        id,
-                        task_id,
-                        share,
-                        opened,
-                        conflict,
-                        signed,
-                        &mut statuses,
-                    )
-                    .await;
+                // GitHub's baseRefOid need not follow the base branch's head.
+                match self.fetch_pull_base(pulls, id, share, &conflict.base).await {
+                    Ok(base) if tried.insert(base.commit.clone()) => {
+                        last_wait.clear();
+                        pushed = self
+                            .update_pull_branch(
+                                pulls,
+                                id,
+                                task_id,
+                                share,
+                                opened,
+                                conflict,
+                                base,
+                                signed,
+                                &mut statuses,
+                            )
+                            .await;
+                    }
+                    Ok(_) => (),
+                    Err(error) => waiting.push(
+                        crate::redact::redact(&format!(
+                            "the base branch `{}` to be fetched ({error:#})",
+                            conflict.base
+                        ))
+                        .0,
+                    ),
+                }
             }
             if pushed.is_none()
                 && !ask.comments_off
@@ -4434,7 +4455,6 @@ impl Inner {
                 continue; // Never report readiness from the snapshot before a push.
             }
 
-            let mut waiting = Vec::new();
             match snapshot.map(|snapshot| snapshot.unresolved) {
                 Some(0) => (),
                 Some(1) => waiting.push("1 unresolved review thread".to_owned()),
@@ -4953,6 +4973,26 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         wt.record_pull_commit(commit).await
     }
 
+    async fn fetch_pull_base(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        base: &str,
+    ) -> Result<FetchedPullBase> {
+        self.pull_update_access(id, share)?;
+        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+        if repo.path.canonicalize()? != share.path.canonicalize()? {
+            bail!("the linked clone isn't the shared folder");
+        }
+        let commit = creds.fetch_pr_base(&repo, base).await?;
+        Ok(FetchedPullBase {
+            repo,
+            creds,
+            commit,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn update_pull_branch(
         &self,
@@ -4962,14 +5002,21 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         share: &Share,
         opened: &Opened,
         conflict: &Conflict,
+        fetched: FetchedPullBase,
         signed: &Evidence,
         statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
+        let FetchedPullBase {
+            repo,
+            creds,
+            commit: fetched,
+        } = fetched;
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let base = &conflict.base;
+        let target = format!("{base} at `{fetched}`");
         let branch = &conflict.branch;
         let original = signed.git.as_ref().and_then(|git| git.commit.as_deref())?;
-        progress(&format!("merging {base} into {branch}"));
+        progress(&format!("merging {target} into {branch}"));
         statuses
             .set(
                 &conflict.head_commit,
@@ -4981,16 +5028,6 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         let result = async {
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
             let (access, active) = self.pull_update_access(id, share)?;
-            let (repo, creds) = pulls.merge_repository(&share.name).await?;
-            if repo.path.canonicalize()? != share.path.canonicalize()? {
-                bail!("the linked clone isn't the shared folder");
-            }
-            let fetched = creds.fetch_pr_base(&repo, base).await?;
-            if fetched != conflict.base_commit {
-                // The next poll sees the new base. Don't merge a different commit than the
-                // one for which GitHub reported a conflict.
-                return Ok(None);
-            }
             let wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
@@ -5009,7 +5046,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 }
                 (
                     wt.resolution_tree().await?,
-                    format!("Merged {base} into {branch} cleanly and pushed."),
+                    format!("Merged {target} into {branch} cleanly and pushed."),
                     format!("Merged {base} cleanly"),
                 )
             } else {
@@ -5041,7 +5078,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 (
                     resolution.tree,
                     format!(
-                        "Merged {base} into {branch} and pushed after resolving {files}. {}",
+                        "Merged {target} into {branch} and pushed after resolving {files}. {}",
                         resolution.details
                     ),
                     if checks.is_empty() {
@@ -5051,10 +5088,15 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     },
                 )
             };
-            // The pull request may have been retargeted or its base may have moved
-            // while the model worked. The push lease below only protects the head.
+            // Recheck that the same branches and head still conflict. The push lease
+            // only protects the head, not a closed or retargeted pull request.
             let current = pulls.status(&share.name, opened.number).await?;
-            if current.conflict.as_ref() != Some(conflict) {
+            if !current.conflict.is_some_and(|now| {
+                now.id == conflict.id
+                    && now.base == conflict.base
+                    && now.branch == conflict.branch
+                    && now.head_commit == conflict.head_commit
+            }) {
                 return Ok(None);
             }
             let commit = wt.commit_merge(&tree, &fetched, &subject).await?;
@@ -5094,7 +5136,9 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         "Merge stopped: the reported conflict is out of date",
                     )
                     .await;
-                progress("the reported conflict is out of date; waiting for GitHub");
+                progress(&format!(
+                    "the reported conflict is out of date; waiting for GitHub (tried {target})"
+                ));
                 return None;
             }
             Err(error) => {
@@ -5110,7 +5154,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         &format!("Merge needs a person: conflicts with {base}{where_}. {error:#}"),
                     )
                     .await;
-                let note = format!("conflicts with {base}{where_}: they need resolving by hand");
+                let note = format!("conflicts with {target}{where_}: they need resolving by hand");
                 (None, note.clone(), format!("{note} ({error:#})"))
             }
         };
