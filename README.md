@@ -1549,6 +1549,13 @@ ship after ok pr @alice:shop
   `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
   uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- While the step merges the base, fixes CI, or addresses review comments, GitHub shows
+  a pending `proofkin` status on the pull request's head. It says what the step is
+  doing, naming the conflicting files and planned checks when resolving conflicts.
+  The pushed commit gets a success summary; if the work needs a person, a failure
+  status on the head says why. Descriptions are redacted and limited to 140 characters.
+  Proofkin doesn't make this a required check. If GitHub refuses the status, the step
+  reports that once in its progress and keeps working.
 - **Ask Copilot to review each pull request** on the GitHub card (or
   `proofkin github copilot-review on --profile P`) is off by default. When on, the folder's
   agent asks GitHub Copilot to review each pull request it opens as a plan step and each

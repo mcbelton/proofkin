@@ -16,8 +16,8 @@ use proofkin::llm::ActivityReporter;
 use proofkin::profile::GithubAuth;
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
 use proofkin::pulls::{
-    Asked, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
-    ReviewThreads, Status,
+    Asked, CommitStatus, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk,
+    PullRequests, Review, ReviewThreads, Status,
 };
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
@@ -44,6 +44,7 @@ enum Mode {
     Replies,
     ManyCiFiles,
     ReportActivity,
+    HoldForStatus,
     StopOnce,
     FailingCheck,
     Markers,
@@ -175,7 +176,9 @@ impl Executor for Reviewer {
                 Mode::Markers => "<<<<<<< HEAD",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
                 Mode::Replies if ids.iter().any(|id| id == "third") => "valid third review",
-                Mode::Replies | Mode::ReportActivity | Mode::MovedHead => "valid reviewed work",
+                Mode::Replies | Mode::ReportActivity | Mode::HoldForStatus | Mode::MovedHead => {
+                    "valid reviewed work"
+                }
                 Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
                     panic!("the model shouldn't run")
                 }
@@ -214,6 +217,7 @@ impl Executor for Reviewer {
                 // The requester has to see the summary before the model finishes.
                 self.release_run.notified().await;
             }
+            Mode::HoldForStatus => self.release_run.notified().await,
             Mode::StopOnce if self.calls.load(Ordering::SeqCst) == 1 => {
                 activity.unwrap().record(Some(STOP_NOTE), |summary| {
                     summary.checks.push(ActivityCheck {
@@ -305,6 +309,18 @@ impl PullRequests for FastPulls {
 
     async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
         self.0.comment(share, id, body).await
+    }
+
+    async fn set_commit_status(
+        &self,
+        share: &str,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        self.0
+            .set_commit_status(share, commit, state, description)
+            .await
     }
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
@@ -836,6 +852,119 @@ fn pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness() {
 }
 
 #[test]
+fn ci_and_review_fixes_report_pending_then_success_on_github() {
+    with_fake_gh(
+        "ci_and_review_fixes_report_pending_then_success_on_github",
+        async |gh| {
+            for ci in [true, false] {
+                let threads = if ci {
+                    Vec::new()
+                } else {
+                    vec![thread("fix", "writer", "User")]
+                };
+                let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+                let (pending, success) = if ci {
+                    f.fail_ci_here();
+                    (format!("Fixing CI: {JOB}"), format!("Fixed CI: {JOB}"))
+                } else {
+                    (
+                        "Addressing 1 review comment".to_owned(),
+                        "Addressed review comments: 1 fixed, 0 declined".to_owned(),
+                    )
+                };
+                let run = f.start();
+                wait_for("the model to begin work", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) > 0
+                })
+                .await;
+                assert_eq!(f.head(), f.signed);
+                assert_eq!(
+                    f.calls("CommitStatus"),
+                    [json!({
+                        "commit": f.signed, "state": "pending", "context": "proofkin", "description": pending,
+                    })]
+                );
+                f.reviewer.release_run.notify_one();
+                wait_for("the maintenance comment", || {
+                    if ci {
+                        f.ci_comments().len() == 1
+                    } else {
+                        f.summaries().len() == 1
+                    }
+                })
+                .await;
+                let head = f.head();
+                assert_ne!(head, f.signed);
+                let statuses = f.calls("CommitStatus");
+                assert_eq!(statuses.len(), 2, "{statuses:?}");
+                assert_eq!(statuses[1]["state"], "success");
+                assert_eq!(statuses[1]["commit"], head);
+                assert!(
+                    statuses[1]["description"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&success),
+                    "{statuses:?}"
+                );
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn commit_status_descriptions_are_redacted_before_the_140_character_limit() {
+    with_fake_gh(
+        "commit_status_descriptions_are_redacted_before_the_140_character_limit",
+        async |gh| {
+            let f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let prefix = format!("{}: ", char::from(0xe9u8).to_string().repeat(110));
+            let sample = format!("ghp_{}", "Z".repeat(36));
+            ProfilePulls::new(f.profile.clone())
+                .set_commit_status(
+                    "app",
+                    &f.signed,
+                    CommitStatus::Pending,
+                    &format!("{prefix}{sample} more detail"),
+                )
+                .await
+                .unwrap();
+            let statuses = f.calls("CommitStatus");
+            let description = statuses[0]["description"].as_str().unwrap();
+            assert_eq!(description.chars().count(), 140);
+            assert_eq!(description, format!("{prefix}[REDACTED:github-token] more"));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_proofkin_failure_status_does_not_trigger_a_ci_fix() {
+    with_fake_gh(
+        "a_proofkin_failure_status_does_not_trigger_a_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["ciRollup"] = json!("FAILURE");
+            f.state["checks"] =
+                json!([{"context": "Proofkin", "state": "FAILURE", "isRequired": false}]);
+            let run = f.start();
+            wait_for("GitHub's check contexts to be read", || {
+                !f.calls("PullRequestFailedChecks").is_empty()
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert!(f.ci_comments().is_empty());
+            assert!(f.calls("CommitStatus").is_empty());
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_pull_request_step_fixes_a_failed_required_check_on_its_head() {
     with_fake_gh(
         "a_pull_request_step_fixes_a_failed_required_check_on_its_head",
@@ -1126,6 +1255,14 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             assert!(!comments[0].contains("Changed files:"));
             assert!(!comments[0].contains("Reason:"));
             assert_eq!(f.head(), f.signed);
+            let statuses = f.calls("CommitStatus");
+            assert_eq!(statuses.len(), 2, "{statuses:?}");
+            assert_eq!(statuses[1]["commit"], f.signed);
+            assert_eq!(statuses[1]["state"], "failure");
+            assert_eq!(
+                statuses[1]["description"],
+                format!("CI needs a person: `{JOB}`. checks failed: {CHECK}")
+            );
 
             let run = f.start();
             f.wait_polls(3).await;
@@ -1349,6 +1486,19 @@ async fn fixes_and_declines(gh: &Path) {
         f.head(),
         head,
         "declined replies don't produce an empty commit"
+    );
+    let statuses = f.calls("CommitStatus");
+    let declined = statuses
+        .last()
+        .expect("no status for the declined human review");
+    assert_eq!(declined["commit"], head);
+    assert_eq!(declined["state"], "failure");
+    assert!(
+        declined["description"]
+            .as_str()
+            .unwrap()
+            .contains("declined review threads from people are still open"),
+        "{declined}"
     );
     let progress = f.finish(run, true).await;
     assert!(progress.iter().any(|p| {

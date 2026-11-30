@@ -31,6 +31,17 @@ pub use reviews::ReviewThreads;
 /// How often an open pull request's state is asked of GitHub.
 pub const POLL: Duration = Duration::from_secs(60);
 
+const STATUS_CONTEXT: &str = "proofkin";
+
+/// The state of Proofkin's informational commit status during pull request maintenance.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommitStatus {
+    Pending,
+    Success,
+    Failure,
+}
+
 /// What a pull request step asks the folder's agent for (see [`crate::llm::LlmTask`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestAsk {
@@ -333,6 +344,17 @@ pub trait PullRequests: Send + Sync {
     /// Posts a maintenance comment on the pull request with this GitHub node ID.
     async fn comment(&self, _share: &str, _id: &str, _body: &str) -> Result<()> {
         bail!("this agent doesn't comment on pull requests")
+    }
+
+    /// Reports maintenance on a commit of the folder's linked repository.
+    async fn set_commit_status(
+        &self,
+        _share: &str,
+        _commit: &str,
+        _state: CommitStatus,
+        _description: &str,
+    ) -> Result<()> {
+        bail!("this agent doesn't set commit statuses")
     }
 
     /// Asks GitHub accounts `logins` to review pull request `number` of folder `share`'s
@@ -765,6 +787,28 @@ impl PullRequests for ProfilePulls {
             bail!("GitHub didn't confirm that it added the comment");
         }
         Ok(())
+    }
+
+    async fn set_commit_status(
+        &self,
+        share: &str,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        let (repo, creds) = self.linked(share)?;
+        let description: String = crate::redact::redact(description)
+            .0
+            .replace(char::is_control, " ")
+            .chars()
+            .take(140)
+            .collect();
+        crate::tracker::GhApi::new(creds)
+            .post(
+                &format!("repos/{}/statuses/{commit}", repo.slug),
+                json!({ "state": state, "context": STATUS_CONTEXT, "description": description }),
+            )
+            .await
     }
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
