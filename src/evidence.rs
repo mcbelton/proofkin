@@ -838,13 +838,24 @@ pub fn merge_prompt(task: &str, named: &str) -> String {
     ))
 }
 
-/// The prompt for another attempt after the last one left conflict markers in files `named`
-/// (Markdown, with their lines): resolve them, then finish the task.
-pub fn markers_prompt(task: &str, named: &str) -> String {
+/// The prompt to resolve conflicts in files `named` (Markdown): either the last attempt
+/// left markers or the work was just merged onto the repository's latest commit.
+pub fn markers_prompt(task: &str, named: &str, after_update: bool) -> String {
+    let problem = if after_update {
+        format!(
+            "The repository moved on while you were working. Bringing your work up to date \
+             left conflicts in these files: {named}. Files with text conflicts have conflict \
+             markers (`<<<<<<<`, `=======` and `>>>>>>>`)."
+        )
+    } else {
+        format!(
+            "Your previous attempt at this task left conflict markers (`<<<<<<<`, `=======` and \
+             `>>>>>>>`) in these files: {named}."
+        )
+    };
     let prompt = format!(
-        "Your previous attempt at this task left conflict markers (`<<<<<<<`, `=======` and \
-         `>>>>>>>`) in these files: {named}. Nothing is committed with them: resolve each, \
-         keeping both sides' intent, finish the task, then stop.\n"
+        "{problem} Nothing is committed with them: resolve each, keeping both sides' intent, \
+         finish the task, then stop.\n"
     );
     let task = task
         .strip_prefix(crate::boundary::DIRECTIVE)

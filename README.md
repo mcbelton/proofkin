@@ -1506,8 +1506,10 @@ ship after ok pr @alice:shop
   waits, and on a tracked run its issue is **In review**. Merging is up to the
   repository's reviewers: branch protection still decides what merging needs. A
   `timeout=` on the step stops the wait; the pull request stays open.
-- If GitHub says the open pull request has conflicts, the folder's agent fetches and
-  merges its base branch into the pull request's branch, at most once per base commit.
+- Bringing the task's work up to date before checks doesn't cover commits that land
+  during checks or sign-off. If GitHub says the open pull request has conflicts,
+  the folder's agent fetches and merges its base branch into the pull request's branch,
+  at most once per base commit.
   A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
   conflicts, the agent gives its model just those files to resolve, with two attempts
   and the `verify=` checks of the step that made the branch's work. It won't commit
@@ -2314,6 +2316,15 @@ when GitHub can't be reached, it has another branch checked out, its branch has 
 repository's hasn't, or the update would overwrite local changes: the task then starts from the
 clone's commit, and its result says which one and why. `repo sync` (**Sync** in the web UI)
 updates it by hand.
+
+After the model runs in a linked folder's worktree, the agent fetches the repository's
+branch again before running checks. If it moved ahead, the agent merges the task's changes
+onto the new commit. The model gets any conflicts to resolve within the same attempt, and
+an attempt that leaves conflict markers fails. The checks run on the updated work, and the
+new commit is the base of the task's commit and signed record. Progress and the result say
+`brought up to date with the repository's latest commit 1a2b3c4 (3 newer commits)`. If the
+fetch fails or Git can't prepare the merge (for example, on Git older than 2.38), the work
+is checked and committed on its current base. Progress and the result say why.
 
 `repo pr` pushes the task branch (only `p2p/...` branches) and opens a pull request into
 the repository's default branch with the profile's account. In the web UI the **GitHub**
