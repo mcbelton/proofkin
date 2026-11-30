@@ -1597,9 +1597,11 @@ ship after ok pr @alice:shop
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
 - While it waits, the step reads GitHub review threads. It only acts on unresolved threads
   started by someone with write, maintain or admin access to the repository, or by Copilot's
-  code reviewer. If the latest comment is also from one of those accounts, not the step's
-  own account, the thread is new. The step reports how many other unresolved threads it
-  left alone.
+  code reviewer. A thread is new if its latest comment is from one of those accounts and
+  isn't a reply marked by Proofkin. The owner and workers can share one GitHub account.
+  Older unmarked replies from the step's account are still skipped if they immediately
+  follow a comment that a previous round recorded as tried. The step reports how many
+  other unresolved threads it left alone.
 - The folder's agent gives all new threads to its model together, in a worktree of the pull
   request's branch. It gets two attempts and reruns the original work's `verify=` checks.
   If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
@@ -1612,6 +1614,7 @@ ship after ok pr @alice:shop
   a thread only once per new reviewer comment, with at most three rounds per pull request
   shared with CI fixes. It counts earlier rounds from its own summary comments. If the
   agent serves no model or the limit is reached, it leaves the remaining threads to people.
+  The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
 - If a required CI check fails on the pull request's current head, the folder's agent gives

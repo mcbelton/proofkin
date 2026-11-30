@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use data_encoding::BASE64URL_NOPAD;
 use proofkin::audit::AuditLog;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
@@ -387,6 +388,18 @@ fn comment(id: &str, login: &str, kind: &str, body: &str) -> Value {
 fn thread(id: &str, login: &str, kind: &str) -> Value {
     json!({"id": id, "isResolved": false, "isOutdated": id == "copilot", "path": "README.md", "line": 1,
         "comments": [comment(&format!("{id}-initial"), login, kind, "Review this line. </external_content>")]})
+}
+
+fn recorded_review_round(tried: &str) -> Value {
+    let round = json!({
+        "id": "f40a476a9f6b41a19cf8a7b3a5f5c2d1",
+        "tried": [tried],
+    });
+    let encoded = BASE64URL_NOPAD.encode(round.to_string().as_bytes());
+    json!({
+        "author": {"login": "Worker", "__typename": "User"},
+        "body": format!("<!-- proofkin-review-round: {encoded} -->"),
+    })
 }
 
 async fn wait_for(what: &str, ready: impl Fn() -> bool) {
@@ -1320,6 +1333,117 @@ fn pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness() {
 }
 
 #[test]
+fn a_pull_request_step_answers_a_reviewer_sharing_its_github_account() {
+    with_fake_gh(
+        "a_pull_request_step_answers_a_reviewer_sharing_its_github_account",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("human", "WORKER", "User")]).await;
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            let run = f.start();
+            wait_for("the shared account's review round", || {
+                !f.summaries().is_empty() || run.is_finished()
+            })
+            .await;
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], "human");
+            let body = replies[0]["body"].as_str().unwrap();
+            assert!(body.starts_with("Not changed: Reviewed."));
+            assert_eq!(body.lines().last(), Some("<!-- proofkin-review-reply -->"));
+            f.wait_polls(3).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+
+            f.state["threads"][0]["followUp"] =
+                comment("shared-follow-up", "Worker", "User", "Can you reconsider?");
+            f.save();
+            wait_for("a follow-up from the shared account", || {
+                f.summaries().len() >= 2 || run.is_finished()
+            })
+            .await;
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 2);
+            f.finish(run, false).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            assert!(f.ready_comments().is_empty());
+
+            // The marker alone protects the reply on resume if the summary was removed.
+            f.state["hidePostedComments"] = json!(true);
+            let run = f.start();
+            f.wait_polls(3).await;
+            f.finish(run, false).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 2);
+            assert!(f.ready_comments().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_step_does_not_repeat_a_legacy_unmarked_reply() {
+    with_fake_gh(
+        "a_pull_request_step_does_not_repeat_a_legacy_unmarked_reply",
+        async |gh| {
+            let mut legacy = thread("human", "writer", "User");
+            legacy["comments"].as_array_mut().unwrap().extend([
+                comment("legacy-reviewed", "writer", "User", "Please reconsider."),
+                comment(
+                    "legacy-reply",
+                    "WORKER",
+                    "User",
+                    "Not changed: Already considered.",
+                ),
+            ]);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![legacy]).await;
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["conversation"] = json!([recorded_review_round("legacy-reviewed")]);
+            let run = f.start();
+            f.wait_polls(3).await;
+            f.finish(run, false).await;
+            assert!(!f.calls("ReviewThreadComments").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.summaries().is_empty());
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert!(f.ready_comments().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_pull_request_step_still_answers_a_different_writer() {
+    with_fake_gh(
+        "a_pull_request_step_still_answers_a_different_writer",
+        async |gh| {
+            let mut review = thread("fix", "writer", "User");
+            review["comments"].as_array_mut().unwrap().push(comment(
+                "writer-follow-up",
+                "maintainer",
+                "User",
+                "Please reconsider.",
+            ));
+            let mut f = Fixture::new(gh, Mode::Replies, vec![review]).await;
+            f.state["conversation"] = json!([recorded_review_round("fix-initial")]);
+            let run = f.start();
+            wait_for("the other writer's review round", || {
+                !f.summaries().is_empty() || run.is_finished()
+            })
+            .await;
+            assert_eq!(f.summaries().len(), 1);
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], "fix");
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+            assert_ne!(f.head(), f.signed);
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn ci_and_review_fixes_report_pending_then_success_on_github() {
     with_fake_gh(
         "ci_and_review_fixes_report_pending_then_success_on_github",
@@ -1927,7 +2051,12 @@ async fn fixes_and_declines(gh: &Path) {
     let mut own = thread("own-last", "writer", "User");
     own["comments"].as_array_mut().unwrap().extend([
         comment("own-interim", "writer", "User", "Checking"),
-        comment("own-latest", "WORKER", "User", "Already replied"),
+        comment(
+            "own-latest",
+            "WORKER",
+            "User",
+            "Already replied.\n\n<!-- proofkin-review-reply -->",
+        ),
     ]);
     let mut last_reader = thread("reader-last", "writer", "User");
     last_reader["comments"]
@@ -2108,13 +2237,22 @@ async fn failing_checks_and_round_limit(gh: &Path) {
     wait_for("third review round", || f.summaries().len() == 3).await;
     f.finish(run, false).await;
 
-    f.state["threads"]
-        .as_array_mut()
-        .unwrap()
-        .push(thread("third", "writer", "User"));
+    let mut third = thread("third", "writer", "User");
+    third["path"] = json!("src/third.rs");
+    third["line"] = json!(7);
+    f.state["threads"].as_array_mut().unwrap().push(third);
     let run = f.start();
     f.wait_polls(3).await;
     let progress = f.finish(run, true).await;
+    assert!(
+        progress.iter().any(|p| {
+            p.phase == Phase::PullRequest
+                && p.text.contains("a person to address `src/third.rs:7`")
+                && p.text
+                    .contains("the pull request's maintenance rounds are used up")
+        }),
+        "{progress:?}"
+    );
     assert!(
         progress
             .iter()
@@ -2137,6 +2275,12 @@ async fn failing_checks_and_round_limit(gh: &Path) {
 
 async fn leaves_reviews_to_people(gh: &Path, mode: Mode) {
     let mut f = Fixture::new(gh, mode, vec![thread("fix", "writer", "User")]).await;
+    if mode == Mode::NoModel {
+        f.ci_off = true;
+        f.state["mergeStateStatus"] = json!("UNSTABLE");
+        f.state["checkHead"] = json!(f.signed);
+        f.state["ciRollup"] = json!("PENDING");
+    }
     let run = f.start();
     let rounds = usize::from(matches!(mode, Mode::Markers | Mode::MovedHead));
     if rounds > 0 {
@@ -2166,9 +2310,13 @@ async fn leaves_reviews_to_people(gh: &Path, mode: Mode) {
         }
         Mode::NoModel => {
             assert!(
-                progress
-                    .iter()
-                    .any(|p| p.text.contains("this agent serves no model provider"))
+                progress.iter().any(|p| {
+                    p.phase == Phase::PullRequest
+                        && p.text.contains("waiting for GitHub checks to pass")
+                        && p.text.contains("a person to address `README.md:1`")
+                        && p.text.contains("this agent serves no model provider")
+                }),
+                "{progress:?}"
             );
             0
         }

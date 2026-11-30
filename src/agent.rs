@@ -4527,6 +4527,7 @@ impl Inner {
                         &mut review_note,
                         snapshot,
                         &mut statuses,
+                        &mut waiting,
                     )
                     .await
                 {
@@ -4740,6 +4741,7 @@ impl Inner {
         last_note: &mut String,
         reviews: &ReviewThreads,
         statuses: &mut PullStatuses<'_>,
+        waiting: &mut Vec<String>,
     ) -> Result<Option<String>, RetryWait> {
         let ignored = match reviews.ignored {
             0 => String::new(),
@@ -4755,7 +4757,7 @@ impl Inner {
             }
         };
         let pending: Vec<_> = reviews
-            .new
+            .candidates
             .iter()
             .filter(|thread| !rounds.tried(thread))
             .collect();
@@ -4764,24 +4766,36 @@ impl Inner {
             1 => "1 review thread needs you".to_owned(),
             n => format!("{n} review threads need you"),
         };
-        if rounds.exhausted() || pending.is_empty() {
+        if pending.is_empty() {
             if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
                 report(&manual);
             }
             return Ok(None);
         }
-        if !owns_head {
+        let blocked = if rounds.exhausted() {
+            Some("the pull request's maintenance rounds are used up")
+        } else if !owns_head {
             report(&format!(
                 "{manual}: the pull request's head isn't the step's work"
             ));
             return Ok(None);
-        }
-        if self
+        } else if self
             .executor
             .as_deref()
             .is_none_or(|e| e.providers().is_empty())
         {
-            report("review comments need a person: this agent serves no model provider");
+            Some("this agent serves no model provider")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            let locations: Vec<_> = pending.iter().map(|thread| thread.location()).collect();
+            let note = format!(
+                "a person to address {} ({reason})",
+                conflicts_named(&locations)
+            );
+            waiting.push(crate::redact::redact(&note).0);
+            report(&manual);
             return Ok(None);
         }
         let retry = rounds.review_retry(&pending);
@@ -4885,7 +4899,10 @@ impl Inner {
             .review_threads(&share.name, &tip.id, false)
             .await?
             .context("the pull request's review threads are no longer available")?;
-        if !threads.iter().all(|thread| current.new.contains(thread)) {
+        if !threads
+            .iter()
+            .all(|thread| current.candidates.contains(thread))
+        {
             bail!("the threads changed while the model was addressing them");
         }
         let (still_allowed, _) = self.pull_update_access(id, share)?;
@@ -4925,10 +4942,7 @@ impl Inner {
         let mut declined = Vec::new();
         let mut declined_human = false;
         for (thread, answer) in threads.iter().zip(result.answers) {
-            let location = match thread.line {
-                Some(line) => format!("{}:{line}", thread.path),
-                None => thread.path.clone(),
-            };
+            let location = thread.location();
             let reply = answer.reply.trim();
             let (body, resolve) = match answer.answer {
                 Decision::Fixed => {
