@@ -1067,4 +1067,9 @@ mod tests {
             "{body}"
         );
     }
+
+    #[test]
+    fn live_check_ci_fix_20261129_2251() {
+        assert_eq!(2 + 2, 4);
+    }
 }
