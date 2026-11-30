@@ -594,6 +594,12 @@ worker's defaults. Without a name, Proofkin generates one. Invites normally last
 the limit is 7 days. For a boss using `--network local`, issue the invite after the boss
 starts so it has its address.
 
+If the checks use Rust, install rustup and prepare the toolchain before joining:
+
+```powershell
+rustup toolchain install stable --profile minimal -c clippy -c rustfmt --no-self-update
+```
+
 On the worker, install Git and sign a fresh profile in to a provider. For repositories,
 install the GitHub CLI and sign in. For example, to use Copilot:
 
@@ -609,11 +615,18 @@ Claude, then Codex). For repositories it uses the profile's GitHub account if se
 active GitHub CLI account on github.com. The worker uses its own accounts, not the boss's.
 
 Join shows the boss's name and endpoint id, folders, and check commands, then asks before
-setting up anything. Continue only if you trust the boss and the commands. `--yes` skips
-the prompt, not the review or prerequisite checks. If a required tool or sign-in is missing,
-no worker setup is saved. Repositories are linked like `proofkin repo link`, with a worktree
-per editing task and pull request steps enabled. Each invited folder gets the listed checks
-and allows one editing task at a time.
+setting up anything. Continue only if you trust the boss and the commands. After you agree,
+join runs `--version` on the first word of each check command and shows the version beside
+the command. Each probe has 10 seconds. An unclear program, such as a quoted command or
+a shell builtin, is shown as *not checked* and doesn't stop join. For `cargo <subcommand>`,
+join also runs `cargo <subcommand> --version` and tells you how to add missing `clippy` or
+`rustfmt` components. `--yes` skips the prompt, not the review or prerequisite checks.
+
+If a check program can't run `--version` successfully within 10 seconds, join lists it with
+the checks that need it. If a required tool or sign-in is missing, no worker setup is saved.
+Repositories are linked like `proofkin repo link`, with a worktree per editing task and pull
+request steps enabled. Each invited folder gets the listed checks and allows one editing task
+at a time.
 
 The boss admits the worker for chat only. Once the boss accepts, the worker allows the
 boss to delegate tasks with full access in the invited folders only. Join prints the start
