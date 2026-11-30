@@ -97,7 +97,7 @@ pub enum Message {
         /// so another worker may take it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         refused: bool,
-        /// Why the worker stopped after starting the task, rather than finishing it.
+        /// Why the machine stopped the task, rather than the work failing.
         /// Older peers omit this. Any kept patch uses the same `patch` field as a success.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stopped: Option<String>,

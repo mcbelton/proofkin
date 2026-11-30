@@ -9,7 +9,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::auth::{LoginMethod, ProviderTools};
-use proofkin::plan::{ANY_SQUAD, Choice, Plan, SquadStore, StepState, run_plan_with};
+use proofkin::plan::{
+    ANY_SQUAD, Choice, Plan, RunCancellation, SquadStore, StepState, run_plan_with,
+};
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
 use proofkin::upgrade::{Upgrade, Version, try_binary};
@@ -17,7 +19,6 @@ use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, ExecutorConfig, LlmTask, Network, Profile,
     Provider, SdkExecutor, TaskContext, Ticket, TrustedPeer,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 const COMMANDS: &str = "\
 commands:
@@ -131,8 +132,7 @@ enum Command {
     /// verify=spec:api,design:threats,...), or import a Spec Kit or OpenSpec spec as a plan.
     #[command(subcommand)]
     Spec(SpecCommand),
-    /// Plans: have the profile's model draft one from a goal or an issue, for you to
-    /// review and run.
+    /// Draft plans and change what the boss does when they run.
     #[command(subcommand, visible_alias = "plans")]
     Plan(PlanCommand),
     /// The design package (architecture, ADRs, diagrams, data dictionary, data flows,
@@ -1031,6 +1031,13 @@ Open <out>/index.html in a browser. For PowerPoint, the decks are Marp Markdown:
 enum PlanCommand {
     /// Turn plan retrospectives on or off for this profile.
     Retro {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Turn automatic resumes of plans stopped by the machine on or off.
+    AutoResume {
         #[arg(value_enum)]
         setting: Switch,
         #[command(flatten)]
@@ -2554,9 +2561,35 @@ fn share_extras(share: &proofkin::shares::Share) -> String {
     extras
 }
 
+fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::automatic::Retrier {
+    let work_agent = agent.clone();
+    let runs = profile.runs_dir();
+    proofkin::resume::automatic::Retrier::new(
+        agent.clone(),
+        profile.clone(),
+        move |retries, ready| {
+            let agent = work_agent.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                let run = ready.run(&agent, print_step).await;
+                println!("Evidence run {}: {}", run.id, run.verdict_line());
+                if runs.join(&run.id).join("run.json").is_file() {
+                    retries.saved(&run);
+                }
+            });
+            Ok(())
+        },
+        |line| eprintln!("{line}"),
+    )
+}
+
 /// Runs the profile's scheduled plans in the background while the agent runs (the
 /// web UI runs its own, so their steps show up there).
-fn start_schedules(profile: &Profile, agent: &Agent) -> Result<()> {
+fn start_schedules(
+    profile: &Profile,
+    agent: &Agent,
+    retries: proofkin::resume::automatic::Retrier,
+) -> Result<()> {
     use proofkin::schedule::{Launch, Outcome, Schedule, ScheduleStore, Scheduler};
     let store = ScheduleStore::load(&profile.schedules_path())?;
     if !store.schedules.is_empty() {
@@ -2579,9 +2612,14 @@ fn start_schedules(profile: &Profile, agent: &Agent) -> Result<()> {
     let launch: Launch = Arc::new(move |s: Schedule| {
         let ready = proofkin::plan::start(&agent, &owner, &s.plan)?;
         let agent = agent.clone();
+        let retries = retries.clone();
+        let runs = owner.runs_dir();
         Ok(Box::pin(async move {
             println!("=== scheduled plan '{}' started ({}) ===", s.name, s.when);
             let run = ready.run(&agent, print_step).await;
+            if runs.join(&run.id).join("run.json").is_file() {
+                retries.saved(&run);
+            }
             println!(
                 "=== scheduled plan '{}' finished: {} (runs show {}) ===",
                 s.name,
@@ -3678,6 +3716,13 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             let state = if enabled { "on" } else { "off" };
             println!("Plan retrospectives are {state} for '{}'.", profile.name);
         }
+        PlanCommand::AutoResume { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_auto_resume(enabled)?;
+            let state = if enabled { "on" } else { "off" };
+            println!("Automatic plan resumes are {state} for '{}'.", profile.name);
+        }
         PlanCommand::Draft(args) => {
             let PlanDraftArgs {
                 goal,
@@ -4406,7 +4451,17 @@ async fn resume_run(
         );
     }
     let answering = tokio::spawn(answer_signoffs(agent.clone()));
-    let run = ready.run(&agent, print_step).await;
+    let cancellation = RunCancellation::default();
+    let run = ready.run_cancellable(&agent, cancellation.clone(), print_step);
+    tokio::pin!(run);
+    let run = tokio::select! {
+        run = &mut run => run,
+        interrupted = tokio::signal::ctrl_c() => {
+            interrupted?;
+            cancellation.request(agent.name());
+            run.await
+        }
+    };
     answering.abort();
     println!(
         "=== run {} (resumes run {id}) finished: {} ===",
@@ -4425,22 +4480,25 @@ async fn resume_run(
     Ok(())
 }
 
-/// Shows on this terminal each sign-off asked of `agent`'s user while a run goes (`proofkin
-/// runs resume`), and answers it as typed: `/approve N [note]`, `/reject N <why>` or
-/// `/changes N <what>`.
-async fn answer_signoffs(agent: Agent) {
-    // Read on a thread of its own: a read waiting for a line never holds up the exit.
-    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+/// A read waiting for a line must not hold up the exit after Ctrl+C.
+fn terminal_lines() -> tokio::sync::mpsc::UnboundedReceiver<std::io::Result<String>> {
+    let (tx, lines) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if tx.send(line).is_err() {
+            let failed = line.is_err();
+            if tx.send(line).is_err() || failed {
                 break;
             }
         }
     });
+    lines
+}
+
+/// Shows on this terminal each sign-off asked of `agent`'s user while a run goes (`proofkin
+/// runs resume`), and answers it as typed: `/approve N [note]`, `/reject N <why>` or
+/// `/changes N <what>`.
+async fn answer_signoffs(agent: Agent) {
+    let mut lines = terminal_lines();
     let mut shown = std::collections::HashSet::new();
     let mut open = true;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -4467,7 +4525,11 @@ async fn answer_signoffs(agent: Agent) {
                 }
             }
             line = lines.recv(), if open => match line {
-                Some(line) => answer_signoff(&agent, &line).await,
+                Some(Ok(line)) => answer_signoff(&agent, &line).await,
+                Some(Err(e)) => {
+                    eprintln!("could not read the terminal: {e}");
+                    open = false;
+                }
                 None => open = false,
             },
         }
@@ -5936,7 +5998,9 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         interrupted?;
         return Ok(());
     }
-    start_schedules(&profile, &agent)?;
+    let retries = automatic_resumes(&profile, &agent);
+    retries.restore();
+    start_schedules(&profile, &agent, retries.clone())?;
     // The agent factory's releases waiting for sign-offs, and deployments for their canary.
     if profile.config.owner.is_none() {
         let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|name: &str| {
@@ -6072,13 +6136,23 @@ async fn run_agent(args: RunArgs) -> Result<()> {
 
     let tasks = RunningTasks::default();
     let mut m365 = None;
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = stdin.next_line().await? {
+    let mut stdin = terminal_lines();
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    let stopped = loop {
+        let line = tokio::select! {
+            stopped = &mut interrupt => break stopped,
+            line = stdin.recv() => match line {
+                Some(Ok(line)) => line,
+                Some(Err(e)) => break Err(e),
+                None => break Ok(()),
+            },
+        };
         let line = line.trim();
         let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         match command {
             "" => {}
-            "/quit" => break,
+            "/quit" => break Ok(()),
             "/help" => println!("{COMMANDS}"),
             "/tasks" => {
                 let running = tasks.list();
@@ -6090,9 +6164,10 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 }
             }
             "/cancel" => match rest.trim().parse::<u64>() {
-                Ok(n) => match tasks.cancel(n) {
-                    Some(label) => println!("=== {label} cancelled (task {n})"),
-                    None => eprintln!("no running task {n}; see /tasks"),
+                Ok(n) => match tasks.cancel(n, agent.name()).await {
+                    Ok(Some(label)) => println!("=== {label} cancelled (task {n})"),
+                    Ok(None) => eprintln!("no running task {n}; see /tasks"),
+                    Err(e) => eprintln!("{e}"),
                 },
                 Err(_) => eprintln!("usage: /cancel <n> (see /tasks)"),
             },
@@ -6266,12 +6341,19 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     Ok((text, plan, ready, work, track_plan)) => {
                         let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
                         let agent = agent.clone();
+                        let retries = retries.clone();
                         let runs_dir = profile.runs_dir();
                         // Known from the start: each step's peer, and a sign-off's notice,
                         // are told it.
                         let run_id = proofkin::runs::new_run_id();
+                        let cancellation = RunCancellation::default();
+                        let (saved, wait_for_save) = tokio::sync::oneshot::channel();
                         let n = tasks.spawn(
                             format!("plan {file} ({} steps)", plan.steps.len()),
+                            Some(RunningPlan {
+                                cancellation: cancellation.clone(),
+                                saved: wait_for_save,
+                            }),
                             async move {
                                 let started = proofkin::runs::unix_now();
                                 // Terminal plans that don't use repository addressing keep
@@ -6308,6 +6390,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                     work_context: work,
                                     notices: proofkin::plan::notices(&profile, &plan),
                                     retro: proofkin::retro::Trace::new(&plan),
+                                    cancellation,
                                     ..Default::default()
                                 };
                                 let states =
@@ -6345,19 +6428,31 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                         claim.claim.text
                                     );
                                 }
-                                match run.save(&runs_dir) {
-                                    Ok(report) => println!("  report: {}", report.display()),
-                                    Err(e) => eprintln!("could not save the run: {e:#}"),
+                                let receipt = run
+                                    .save(&runs_dir)
+                                    .map(|report| {
+                                        println!("  report: {}", report.display());
+                                        run.cancelled()
+                                    })
+                                    .map_err(|e| format!("could not save the run: {e:#}"));
+                                if let Err(e) = &receipt
+                                    && !run.cancelled()
+                                {
+                                    eprintln!("{e}");
                                 }
-                                let saved = proofkin::plan::save_knowledge(
+                                let knowledge = proofkin::plan::save_knowledge(
                                     &kb,
                                     &proofkin::plan::with_actual_labels(&plan, &ctx.work_log),
                                     &states,
                                     &run.id,
                                 );
-                                if !saved.is_empty() {
-                                    println!("  knowledge saved: {}", saved.join(", "));
+                                if !knowledge.is_empty() {
+                                    println!("  knowledge saved: {}", knowledge.join(", "));
                                 }
+                                if receipt.is_ok() {
+                                    retries.saved(&run);
+                                }
+                                let _ = saved.send(receipt);
                                 proofkin::retro::finish(
                                     agent.local_executor(),
                                     &profile,
@@ -6462,7 +6557,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     let executor = executor.clone();
                     let label = format!("{} (local)", task.provider);
                     let ctx = local.clone();
-                    tasks.spawn(label.clone(), async move {
+                    tasks.spawn(label.clone(), None, async move {
                         print_result(&label, executor.execute(&task, &ctx).await);
                     });
                 }
@@ -6487,7 +6582,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                         };
                         let (provider, name, short) =
                             (task.provider, peer.name.clone(), peer.id.fmt_short());
-                        let n = tasks.spawn(label.clone(), async move {
+                        let n = tasks.spawn(label.clone(), None, async move {
                             let (ran_on, result) =
                                 delegate_cli(&agent, &squads, squad.as_deref(), peer, task).await;
                             let label = match ran_on {
@@ -6510,11 +6605,13 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 agent.broadcast(line);
             }
         }
-    }
+    };
+    tasks.stop_plans(agent.name()).await;
     if let Some(workers) = &workers {
         workers.stop_all().await;
     }
     agent.shutdown().await;
+    stopped?;
     Ok(())
 }
 
@@ -6702,11 +6799,27 @@ async fn delegate_cli(
     }
 }
 
-/// Last task number, and running tasks by number with their label and abort handle.
-type TaskTable = (
-    u64,
-    std::collections::BTreeMap<u64, (String, tokio::task::AbortHandle)>,
-);
+enum TaskControl {
+    Standalone(tokio::task::AbortHandle),
+    Plan(RunningPlan),
+}
+
+struct RunningPlan {
+    cancellation: RunCancellation,
+    /// Whether the saved run was cancelled, or an answer won the race.
+    saved: tokio::sync::oneshot::Receiver<Result<bool, String>>,
+}
+
+impl RunningPlan {
+    async fn saved(self) -> Result<bool, String> {
+        self.saved
+            .await
+            .map_err(|_| "the plan stopped before its run was saved".to_owned())?
+    }
+}
+
+/// Last task number, and running tasks by number with their label and cancel handle.
+type TaskTable = (u64, std::collections::BTreeMap<u64, (String, TaskControl)>);
 
 /// Tasks started from the prompt, numbered so `/cancel <n>` can stop them.
 #[derive(Clone, Default)]
@@ -6718,6 +6831,7 @@ impl RunningTasks {
     fn spawn(
         &self,
         label: String,
+        plan: Option<RunningPlan>,
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> u64 {
         let mut guard = self.inner.lock().unwrap();
@@ -6728,7 +6842,11 @@ impl RunningTasks {
             task.await;
             this.inner.lock().unwrap().1.remove(&n);
         });
-        guard.1.insert(n, (label, handle.abort_handle()));
+        let control = match plan {
+            Some(plan) => TaskControl::Plan(plan),
+            None => TaskControl::Standalone(handle.abort_handle()),
+        };
+        guard.1.insert(n, (label, control));
         n
     }
 
@@ -6741,11 +6859,38 @@ impl RunningTasks {
             .collect()
     }
 
-    /// Aborts task `n`; dropping a delegation tells the peer to stop it.
-    fn cancel(&self, n: u64) -> Option<String> {
-        let (label, handle) = self.inner.lock().unwrap().1.remove(&n)?;
-        handle.abort();
-        Some(label)
+    /// Stops task `n`, waiting for a plan's final record before returning to the prompt.
+    async fn cancel(&self, n: u64, by: &str) -> Result<Option<String>, String> {
+        let Some((label, control)) = self.inner.lock().unwrap().1.remove(&n) else {
+            return Ok(None);
+        };
+        match control {
+            TaskControl::Standalone(handle) => handle.abort(),
+            TaskControl::Plan(plan) => {
+                plan.cancellation.request(by);
+                if !plan.saved().await? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(label))
+    }
+
+    /// Terminal plans aren't journaled. Stop and save them before leaving the prompt.
+    async fn stop_plans(&self, by: &str) {
+        let running = std::mem::take(&mut self.inner.lock().unwrap().1);
+        for (_, control) in running.values() {
+            if let TaskControl::Plan(plan) = control {
+                plan.cancellation.request(by);
+            }
+        }
+        for (label, control) in running.into_values() {
+            if let TaskControl::Plan(plan) = control
+                && let Err(e) = plan.saved().await
+            {
+                eprintln!("{label}: {e}");
+            }
+        }
     }
 }
 
@@ -6803,6 +6948,7 @@ fn print_step(id: &str, state: &StepState) {
             verified,
             model,
             note,
+            machine_stop: _,
         } => {
             println!(
                 "=== step {id}{}{} failed: {error}",
@@ -6818,6 +6964,7 @@ fn print_step(id: &str, state: &StepState) {
             print_note(note.as_deref());
         }
         StepState::Skipped { reason } => println!("  step {id}: skipped ({reason})"),
+        StepState::Cancelled { by, .. } => println!("  step {id}: cancelled by {by}"),
     }
 }
 

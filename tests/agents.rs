@@ -5093,6 +5093,119 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
     );
 }
 
+/// Cancelling the second step at the prompt leaves a verifiable record; `runs resume`
+/// takes the first step's signed approval as it was and asks for only the second.
+#[tokio::test]
+async fn the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+
+    async fn line_starting_with(
+        lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,
+        prefix: &str,
+    ) -> String {
+        timeout(wait(), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    return rest.to_owned();
+                }
+            }
+            panic!("the terminal stopped before {prefix:?}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the terminal didn't say {prefix:?}"))
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    std::fs::write(
+        home.path().join("two.plan"),
+        "retro: off\nfirst approve @me Agree first\nsecond after first approve @me Agree second\n",
+    )
+    .unwrap();
+    let (mut boss, mut lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let prefix = "  see it with /approvals, then /approve ";
+    let stdin = boss.stdin.as_mut().unwrap();
+    stdin.write_all(b"/plan two.plan\n").await.unwrap();
+    let first = line_starting_with(&mut lines, prefix).await;
+    let (first, _) = first.split_once(' ').unwrap();
+    stdin
+        .write_all(format!("/approve {first} approved first\n").as_bytes())
+        .await
+        .unwrap();
+    let second = line_starting_with(&mut lines, prefix).await;
+    assert_ne!(second.split_once(' ').unwrap().0, first);
+    stdin.write_all(b"/cancel 1\n").await.unwrap();
+    line_starting_with(&mut lines, "=== plan two.plan (2 steps) cancelled (task 1)").await;
+    stop_join_agent(&mut boss).await;
+
+    let runs = profile.runs_dir();
+    let listed = RunRecord::list(&runs).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let run = RunRecord::load(&runs, &listed[0].id).unwrap();
+    assert!(matches!(
+        state_in(&run, "first"),
+        StepState::Done {
+            evidence: Some(_),
+            verified: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        state_in(&run, "second"),
+        StepState::Cancelled { by, .. } if by == "boss"
+    ));
+    let report = std::fs::read_to_string(runs.join(&run.id).join("report.md")).unwrap();
+    assert!(report.contains("Verdict: CANCELLED"), "{report}");
+    assert!(report.contains("Cancelled by boss."), "{report}");
+    let checks = run.verify(Some(&runs.join(&run.id)));
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].0, "first");
+    assert!(checks[0].1.is_ok(), "{checks:?}");
+
+    let mut resumed = join_command(
+        home.path(),
+        &[
+            "runs",
+            "resume",
+            &run.id,
+            "--profile",
+            "boss",
+            "--network",
+            "local",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut lines = BufReader::new(resumed.stdout.take().unwrap()).lines();
+    let what_runs = line_starting_with(&mut lines, &format!("resuming run {}: ", run.id)).await;
+    assert_eq!(what_runs, "reusing first; running second");
+    let open = line_starting_with(&mut lines, "=== /approve ").await;
+    let (open, _) = open.split_once(' ').unwrap();
+    resumed
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("/approve {open} approved second\n").as_bytes())
+        .await
+        .unwrap();
+    stop_join_agent(&mut resumed).await;
+    let listed = RunRecord::list(&runs).unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let resumed = listed
+        .iter()
+        .find(|new| new.resumes.as_deref() == Some(run.id.as_str()))
+        .unwrap();
+    let resumed = RunRecord::load(&runs, &resumed.id).unwrap();
+    assert_eq!(state_in(&resumed, "first"), state_in(&run, "first"));
+    assert!(matches!(
+        state_in(&resumed, "second"),
+        StepState::Done { output, verified: true, .. } if output.ends_with("approved second")
+    ));
+}
+
 fn join_command(home: &std::path::Path, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
     command
@@ -7738,6 +7851,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
         evidence: _,
         model: _,
         note: _,
+        machine_stop: _,
     } = &states["ok"]
     else {
         panic!("{:?}", states["ok"]);
@@ -9635,6 +9749,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             verified: true,
             model: None,
             note: None,
+            machine_stop: None,
         }
     };
     let names: Vec<&str> = checks.iter().map(|&(name, ..)| name).collect();

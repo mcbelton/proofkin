@@ -1,0 +1,213 @@
+//! The boss's pending automatic resumes. A ticket outlives the agent, but the normal
+//! resume checkpoint owns the run once it has started.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::time::{Instant, sleep_until};
+
+use super::{Ask, Automatic, ReadyResume, prepare, ready_with, still_going};
+use crate::Agent;
+use crate::plan::{Plan, SquadStore, Target};
+use crate::profile::Profile;
+use crate::runs::{RunRecord, unix_now};
+
+const PEER_WAIT: Duration = Duration::from_secs(60 * 60);
+
+fn ticket(profile: &Profile, id: &str) -> PathBuf {
+    profile.runs_dir().join(id).join("auto-resume.pending")
+}
+
+pub(crate) fn pending(profile: &Profile, id: &str) -> bool {
+    ticket(profile, id).is_file()
+}
+
+/// A manual resume supersedes a pending automatic one as soon as its checkpoint is saved.
+pub(crate) fn clear(profile: &Profile, id: &str) -> Result<()> {
+    match std::fs::remove_file(ticket(profile, id)) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+type Launch = dyn Fn(Retrier, ReadyResume) -> Result<()> + Send + Sync;
+type Warn = dyn Fn(String) + Send + Sync;
+
+#[derive(Clone)]
+pub struct Retrier {
+    agent: Agent,
+    profile: Profile,
+    launch: Arc<Launch>,
+    warn: Arc<Warn>,
+}
+
+impl Retrier {
+    pub fn new(
+        agent: Agent,
+        profile: Profile,
+        launch: impl Fn(Self, ReadyResume) -> Result<()> + Send + Sync + 'static,
+        warn: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            agent,
+            profile,
+            launch: Arc::new(launch),
+            warn: Arc::new(warn),
+        }
+    }
+
+    /// Picks up tickets not yet consumed when the boss last stopped.
+    pub fn restore(&self) {
+        let entries = match std::fs::read_dir(self.profile.runs_dir()) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => {
+                (self.warn)(format!("Could not read pending automatic resumes: {err}"));
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !pending(&self.profile, &id) {
+                continue;
+            }
+            match RunRecord::load(&self.profile.runs_dir(), &id) {
+                Ok(run) if run.id == id => self.queue(
+                    &run,
+                    Duration::from_secs(unix_now().saturating_sub(run.finished_unix)),
+                    true,
+                ),
+                Ok(_) => {
+                    self.failed(&id, "the evidence record has a different run id");
+                    self.clear(&id);
+                }
+                Err(err) => {
+                    self.failed(&id, err);
+                    self.clear(&id);
+                }
+            }
+        }
+    }
+
+    /// Called only for a plan and after its evidence record has been saved.
+    pub fn saved(&self, run: &RunRecord) {
+        self.queue(run, Duration::ZERO, false);
+    }
+
+    fn queue(&self, run: &RunRecord, elapsed: Duration, restoring: bool) {
+        let decision = || -> Result<Option<Automatic>> {
+            if self.profile.reload()?.config.auto_resume_off
+                || Plan::parse(&run.plan_text)?.resume_off
+            {
+                return Ok(None);
+            }
+            Automatic::after(run).map_err(anyhow::Error::msg)
+        };
+        let automatic = match decision() {
+            Ok(Some(automatic)) => automatic,
+            Ok(None) => {
+                if restoring {
+                    self.clear(&run.id);
+                }
+                return;
+            }
+            Err(err) => {
+                (self.warn)(err.to_string());
+                if restoring {
+                    self.clear(&run.id);
+                }
+                return;
+            }
+        };
+        let id = run.id.clone();
+        if !restoring && let Err(err) = std::fs::write(ticket(&self.profile, &id), b"") {
+            self.failed(&id, err);
+            return;
+        }
+        let boss = self.clone();
+        let now = Instant::now();
+        let due = now + automatic.delay().saturating_sub(elapsed);
+        let deadline = now + PEER_WAIT.saturating_sub(elapsed);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = boss.agent.wait_stopped() => {} // Leave the ticket for the next start.
+                result = boss.retry(&id, automatic, due, deadline) => {
+                    if let Err(err) = result {
+                        boss.failed(&id, err);
+                    }
+                    boss.clear(&id);
+                }
+            }
+        });
+    }
+
+    async fn retry(
+        &self,
+        id: &str,
+        automatic: Automatic,
+        due: Instant,
+        deadline: Instant,
+    ) -> Result<()> {
+        sleep_until(due).await;
+        let profile = self.profile.reload()?;
+        let dir = profile.runs_dir();
+        if !pending(&profile, id)
+            || profile.config.auto_resume_off
+            || still_going(&profile.runs_in_progress_dir(), id).is_some()
+            || RunRecord::list(&dir)?
+                .iter()
+                .any(|r| r.resumes.as_deref() == Some(id))
+        {
+            return Ok(());
+        }
+        let resumed = prepare(&dir, id, &self.agent.id().to_string(), &Ask::default())?;
+        let running = resumed.running_plan();
+        loop {
+            if !pending(&profile, id) || self.profile.reload()?.config.auto_resume_off {
+                return Ok(());
+            }
+            let peers = self.agent.peers();
+            let missing = running.steps.iter().find_map(|step| match &step.target {
+                Target::Peer(name) if name != "me" && !peers.iter().any(|p| &p.name == name) => {
+                    Some(name)
+                }
+                _ => None,
+            });
+            if Instant::now() >= deadline {
+                bail!(
+                    "{}",
+                    missing.map_or_else(
+                        || "the time to resume passed".to_owned(),
+                        |name| format!("{name} did not connect again within an hour")
+                    )
+                );
+            }
+            if missing.is_none() {
+                break;
+            }
+            sleep_until((Instant::now() + Duration::from_secs(1)).min(deadline)).await;
+        }
+        let profile = self.profile.reload()?;
+        let squads = SquadStore::load(&profile.squads_path())?;
+        let ready = ready_with(&self.agent, &profile, squads, resumed, Some(automatic))?;
+        (self.launch)(self.clone(), ready).context("starting the resumed run")
+    }
+
+    fn clear(&self, id: &str) {
+        if let Err(err) = clear(&self.profile, id) {
+            (self.warn)(format!(
+                "Could not clear the pending automatic resume of run {id}: {err}"
+            ));
+        }
+    }
+
+    fn failed(&self, id: &str, err: impl std::fmt::Display) {
+        (self.warn)(format!(
+            "run {id} needs the owner: could not resume automatically: {err}"
+        ));
+    }
+}

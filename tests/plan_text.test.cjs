@@ -35,6 +35,9 @@ const cases = [
   ["A retrospective line in a continuation is task text",
     planText.formatPlan(planText.parsePlan("a @x Do it\n  retro: off")).text,
     "a @x Do it\n  retro: off"],
+  ["Builder preserves the automatic resume opt-out",
+    planText.formatPlan(planText.parsePlan("resume: off\na @x Do it")).text,
+    "resume: off\n\na @x Do it"],
   // Skills clicked in an empty plan start a step, then add up.
   ["skill in an empty plan", part("|", "skill=adr"), "step1 @worker:repo skill=adr [What to do]"],
   ["a second skill", part("step1 @worker:repo skill=adr |What to do", "skill=api-contract"),

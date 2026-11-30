@@ -3441,6 +3441,588 @@ async fn a_signoff_with_no_earlier_work_lists_no_changes() {
     server.stopped().await.unwrap();
 }
 
+struct StoppingProvider;
+
+#[async_trait]
+impl Executor for StoppingProvider {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        anyhow::bail!("the provider is unavailable")
+    }
+}
+
+async fn auto_resume_worker(
+    profile: &Profile,
+    name: &str,
+    key: SecretKey,
+    executor: impl Executor + 'static,
+) -> (Agent, tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>) {
+    let mut config = AgentConfig::new(name, key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        profile.identity().unwrap().public(),
+        Access::Full,
+    ));
+    config.executor = Some(Arc::new(executor));
+    let folder = profile.dir.join(format!("app-{name}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    config
+        .shares
+        .add_with(
+            "app",
+            &folder,
+            Access::Full,
+            [("broken".into(), "exit 1".into())].into(),
+            false,
+        )
+        .unwrap();
+    Agent::bind(config).await.unwrap()
+}
+
+async fn connect_resume_worker(page: &ChatPage, name: &str, worker: &Agent) {
+    page.agent
+        .allow(signoff_peer_with(name, worker.id(), Access::Full));
+    page.agent.connect(worker.addr()).await.unwrap();
+    wait_until("the worker is connected", || {
+        page.agent.peers().iter().any(|peer| {
+            peer.id == worker.id() && peer.shares.iter().any(|share| share.name == "app")
+        })
+    })
+    .await;
+}
+
+async fn auto_resume_plan(page: &ChatPage, text: &str) {
+    let text = format!("retro: off\n{text}");
+    let answer = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+}
+
+async fn advance_resume_wait(seconds: u64) {
+    // Keep clocks real for the network I/O; only advance the boss's retry timer here.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn saved_resume_run(page: &ChatPage, count: usize) -> Vec<Value> {
+    runs_listed(page.port, &page.token, count).await
+}
+
+async fn resume_feed(page: &ChatPage) -> Vec<String> {
+    page.call("GET", "/api/state", None).await.json()["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (original, mut events) =
+        auto_resume_worker(&profile, "original", SecretKey::generate(), Echo).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "original", &original).await;
+    // The pinned first result is signed; only the squad step gets a task again.
+    auto_resume_plan(&page, "first approve @me Ready?\nwork #any:app hang").await;
+    let signoff = open_signoff(&page).await;
+    let answer = page
+        .call("POST", &signoff, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    tokio::time::timeout(wait(), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, proofkin::Event::TaskReceived { .. }) {
+                return;
+            }
+        }
+        panic!("the original peer did not start its squad step");
+    })
+    .await
+    .expect("the original peer started its squad step");
+    original.shutdown().await;
+    let runs = saved_resume_run(&page, 1).await;
+    let id = runs[0]["id"].as_str().unwrap();
+    let earlier = RunRecord::load(&profile.runs_dir(), id).unwrap();
+
+    let works = Gated {
+        gates: Default::default(),
+        started: Default::default(),
+        ended: Default::default(),
+    };
+    let (replacement, _) =
+        auto_resume_worker(&profile, "replacement", SecretKey::generate(), works).await;
+    connect_resume_worker(&page, "replacement", &replacement).await;
+    advance_resume_wait(4 * 60).await;
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+    assert!(
+        !resume_feed(&page)
+            .await
+            .iter()
+            .any(|line| line.starts_with("resumed run "))
+    );
+
+    advance_resume_wait(61).await;
+    let runs = saved_resume_run(&page, 2).await;
+    let next = runs.iter().find(|r| r["resumes"] == id).unwrap();
+    let next_id = next["id"].as_str().unwrap();
+    let next_record = RunRecord::load(&profile.runs_dir(), next_id).unwrap();
+    assert_eq!(next_record.steps[0].state, earlier.steps[0].state);
+    assert_eq!(next_record.summary().steps_done, 2);
+    assert_eq!(
+        next_record.steps[1].step.target,
+        earlier.steps[1].step.target
+    );
+    assert!(
+        matches!(&next_record.steps[1].state, proofkin::plan::StepState::Done { peer, .. } if peer == "replacement")
+    );
+    let source = runs.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(source["resumed_by"], json!([next_id]));
+    let message = next_record.automatic_resume.unwrap().message;
+    assert!(message.starts_with(&format!(
+        "resumed run {id} automatically: work stopped on original: "
+    )));
+    assert!(message.ends_with("; try 1 of 2"));
+    assert!(resume_feed(&page).await.contains(&message));
+    let details = page
+        .call("GET", &format!("/api/runs/{next_id}"), None)
+        .await
+        .json();
+    assert!(details["report"].as_str().unwrap().contains(&message));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    replacement.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_boss_does_not_resume_checks_that_failed_all_attempts() {
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _) = auto_resume_worker(&profile, "worker", SecretKey::generate(), Echo).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(&page, "check @worker:app verify=broken attempts=2 Do it").await;
+    let runs = saved_resume_run(&page, 1).await;
+    let id = runs[0]["id"].as_str().unwrap();
+    let run = RunRecord::load(&profile.runs_dir(), id).unwrap();
+    assert!(
+        matches!(
+            &run.steps[0].state,
+            StepState::Failed { machine_stop: None, evidence: Some(e), .. }
+                if e.attempts == 2 && !e.checks_passed()
+        ),
+        "{run:?}"
+    );
+    assert!(
+        !profile
+            .runs_dir()
+            .join(id)
+            .join("auto-resume.pending")
+            .exists()
+    );
+    advance_resume_wait(301).await;
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+    assert!(
+        !resume_feed(&page)
+            .await
+            .iter()
+            .any(|line| line.starts_with("resumed run "))
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_third_machine_stop_needs_the_owner_after_two_automatic_resumes() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), StoppingProvider).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    let runs = saved_resume_run(&page, 1).await;
+    let mut source = runs[0]["id"].as_str().unwrap().to_owned();
+    for (count, delay) in [(2, 5), (3, 20)] {
+        advance_resume_wait((delay - 1) * 60).await;
+        assert_eq!(saved_resume_run(&page, count - 1).await.len(), count - 1);
+        advance_resume_wait(61).await;
+        let runs = saved_resume_run(&page, count).await;
+        let next = runs.iter().find(|r| r["resumes"] == source).unwrap();
+        source = next["id"].as_str().unwrap().to_owned();
+        let run = RunRecord::load(&profile.runs_dir(), &source).unwrap();
+        assert_eq!(run.automatic_resume.unwrap().try_number, count - 1);
+    }
+    let feed = resume_feed(&page).await;
+    assert!(
+        feed.iter()
+            .any(|line| line.starts_with(&format!("run {source} needs the owner:")))
+    );
+    advance_resume_wait(1201).await;
+    assert_eq!(saved_resume_run(&page, 3).await.len(), 3);
+    assert!(
+        !profile
+            .runs_dir()
+            .join(source)
+            .join("auto-resume.pending")
+            .exists()
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_and_owner_opt_outs_leave_machine_stops_for_the_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), StoppingProvider).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    let setting = "/api/plans/auto-resume";
+    assert_eq!(
+        page.call("GET", setting, None).await.json(),
+        json!({ "enabled": true })
+    );
+    auto_resume_plan(&page, "resume: off\nwork @worker:app Do it").await;
+    saved_resume_run(&page, 1).await;
+    advance_resume_wait(301).await;
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+
+    let answer = page
+        .call("PUT", setting, Some(json!({ "enabled": false })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(profile.reload().unwrap().config.auto_resume_off);
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    let runs = saved_resume_run(&page, 2).await;
+    for run in &runs {
+        let id = run["id"].as_str().unwrap();
+        assert!(
+            !profile
+                .runs_dir()
+                .join(id)
+                .join("auto-resume.pending")
+                .exists()
+        );
+        let detail = page
+            .call("GET", &format!("/api/runs/{id}"), None)
+            .await
+            .json();
+        assert_eq!(detail["resume"]["runs"], json!(["work"]));
+    }
+    advance_resume_wait(301).await;
+    assert_eq!(saved_resume_run(&page, 2).await.len(), 2);
+    assert!(
+        !resume_feed(&page)
+            .await
+            .iter()
+            .any(|line| line.starts_with("resumed run "))
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_pending_automatic_resume_survives_a_restart_and_waits_for_its_named_peer() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let key = SecretKey::generate();
+    let (worker, _) = auto_resume_worker(&profile, "worker", key.clone(), StoppingProvider).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    let listed = saved_resume_run(&page, 1).await;
+    let id = listed[0]["id"].as_str().unwrap();
+    let ticket = profile.runs_dir().join(id).join("auto-resume.pending");
+    assert!(ticket.is_file());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    advance_resume_wait(301).await;
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+    assert!(ticket.is_file(), "the boss is waiting for its named peer");
+    let (worker, _) = auto_resume_worker(&profile, "worker", key, Echo).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    let runs = saved_resume_run(&page, 2).await;
+    let resumed = runs.iter().find(|r| r["resumes"] == id).unwrap();
+    assert_eq!(resumed["steps_done"], 1);
+    assert!(!ticket.exists());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_named_peer_still_away_after_an_hour_needs_the_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), StoppingProvider).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    let runs = saved_resume_run(&page, 1).await;
+    let id = runs[0]["id"].as_str().unwrap();
+    let ticket = profile.runs_dir().join(id).join("auto-resume.pending");
+    worker.shutdown().await;
+    wait_until("the worker went away", || page.agent.peers().is_empty()).await;
+    advance_resume_wait(59 * 60).await;
+    assert!(ticket.is_file());
+    advance_resume_wait(61).await;
+    wait_until("the retry expired", || !ticket.exists()).await;
+    let feed = resume_feed(&page).await;
+    assert!(feed.iter().any(|line| {
+        line.starts_with(&format!("run {id} needs the owner:"))
+            && line.contains("worker did not connect again within an hour")
+    }));
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Cancelling an open step saves the same run with the first step's signed answer intact.
+/// Both cards link to it, and Resume… can run just the cancelled step.
+#[tokio::test]
+async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text = [
+        "retro: off",
+        "claim: FIRST First checked",
+        "claim: SECOND Second checked",
+        "first approve @me claims=FIRST First",
+        "second after first approve @me claims=SECOND Second",
+    ]
+    .join("\n");
+    let plan = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let progress = profile
+        .runs_in_progress_dir()
+        .join(format!("{}.json", plan["plan"]));
+    let first = open_signoff(&page).await;
+    let approved = page
+        .call(
+            "POST",
+            &first,
+            Some(json!({ "approved": true, "note": "keep this" })),
+        )
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_ne!(open_signoff(&page).await, first);
+    let kept: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
+    let id = kept["run_id"].as_str().unwrap();
+
+    let task = format!("/api/tasks/{}", plan["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert!(!progress.exists());
+    let runs = profile.runs_dir();
+    let run = RunRecord::load(&runs, id).unwrap();
+    assert!(matches!(
+        &run.steps[0].state,
+        StepState::Done {
+            evidence: Some(_),
+            verified: true,
+            ..
+        }
+    ));
+    assert!(matches!(&run.steps[1].state, StepState::Cancelled { by, .. } if by == "boss"));
+    let checks = run.verify(Some(&runs.join(id)));
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].0, "first");
+    assert!(checks[0].1.is_ok(), "{checks:?}");
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["approvals"], json!([]));
+    let tasks = state["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{state}");
+    assert!(tasks.iter().all(|task| task["run"] == id), "{state}");
+    assert_eq!(tasks[0]["status"], "done");
+    assert_eq!(tasks[1]["status"], "cancelled");
+    let path = format!("/api/runs/{id}");
+    let details = page.call("GET", &path, None).await.json();
+    assert_eq!(details["resume"]["reused"], json!(["first"]), "{details}");
+    assert_eq!(details["resume"]["runs"], json!(["second"]), "{details}");
+    assert_eq!(details["resume"]["steps"][1]["status"], "cancelled");
+    assert_eq!(
+        details["verdict"],
+        "CANCELLED: 1/2 claims proven, 1/2 steps done"
+    );
+
+    let started = page
+        .call("POST", &format!("{path}/resume"), Some(json!({})))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let open = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &open, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    let listed = runs_listed(page.port, &page.token, 2).await;
+    let new = listed.iter().find(|new| new["resumes"] == id).unwrap();
+    let new = RunRecord::load(&runs, new["id"].as_str().unwrap()).unwrap();
+    assert_eq!(new.steps[0].state, run.steps[0].state);
+    assert!(matches!(
+        new.steps[1].state,
+        StepState::Done { verified: true, .. }
+    ));
+    assert!(new.passed());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// A peer can finish as Cancel is sent. Only one result wins and a late reply cannot
+/// save or change the run again.
+#[tokio::test]
+async fn a_peer_reply_racing_cancellation_only_saves_the_plan_once() {
+    use proofkin::Event;
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let gates = ["held", "racing"].map(|prompt| (prompt, Arc::new(Semaphore::new(0))));
+    let worked = Arc::new(Gated {
+        gates: gates
+            .iter()
+            .map(|(prompt, gate)| (prompt.to_string(), gate.clone()))
+            .collect(),
+        started: Default::default(),
+        ended: Default::default(),
+    });
+    let mut worker = AgentConfig::new("worker", SecretKey::generate());
+    worker.network = Network::Local;
+    worker.bind = Some("127.0.0.1:0".parse().unwrap());
+    worker
+        .trust
+        .allow(signoff_peer("boss", profile.identity().unwrap().public()));
+    worker.executor = Some(worked.clone());
+    worker.shares = ShareStore::with_data(home.path().join("data"));
+    let app = home.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    worker
+        .shares
+        .add_with("app", &app, Access::ReadOnly, Default::default(), false)
+        .unwrap();
+    let (worker, mut events) = Agent::bind(worker).await.unwrap();
+    let (page, server) = signoff_page(profile.clone(), Some(&worker)).await;
+    let runs = profile.runs_dir();
+    for (count, (prompt, gate)) in gates.into_iter().enumerate() {
+        let mut text = format!("retro: off\nreply @worker:app {prompt}");
+        if prompt == "held" {
+            text.push_str("\nlater after reply @worker:app Don't start this");
+        }
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let plan = plan.json();
+        let progress = profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", plan["plan"]));
+        tokio::time::timeout(wait(), async {
+            while !worked
+                .started
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|text| text == prompt)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer started answering");
+        let kept: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
+        let id = kept["run_id"].as_str().unwrap();
+        let step = if prompt == "held" { "later" } else { "reply" };
+        let path = format!("/api/tasks/{}", plan["steps"][step]);
+        let cancel = page.call("DELETE", &path, None);
+        let finish = async {
+            gate.add_permits(1);
+            while let Some(event) = events.recv().await {
+                if matches!(event, Event::TaskCompleted { .. }) {
+                    return;
+                }
+            }
+            panic!("the peer didn't finish answering");
+        };
+        let response = tokio::time::timeout(wait(), async {
+            if prompt == "held" {
+                let response = cancel.await;
+                finish.await;
+                response
+            } else {
+                tokio::join!(cancel, finish).0
+            }
+        })
+        .await
+        .expect("the cancellation and the peer's answer settled");
+        assert!(matches!(response.status, 200 | 409), "{}", response.body);
+        let listed = runs_listed(page.port, &page.token, count + 1).await;
+        assert_eq!(listed.len(), count + 1, "{listed:?}");
+        let run = RunRecord::load(&runs, id).unwrap();
+        match &run.steps[0].state {
+            StepState::Cancelled { by, .. } => {
+                assert_eq!(by, "boss");
+                assert_eq!(response.status, 200);
+                if prompt == "held" {
+                    assert!(matches!(
+                        &run.steps[1].state,
+                        StepState::Cancelled { peer: None, by } if by == "boss"
+                    ));
+                }
+            }
+            StepState::Done { verified: true, .. } => {
+                assert_eq!(prompt, "racing");
+                assert_eq!(response.status, 409);
+            }
+            other => panic!("unexpected final state: {other:?}"),
+        }
+        assert!(!progress.exists());
+        assert_eq!(page.call("DELETE", &path, None).await.status, 409);
+        let state = page.call("GET", "/api/state", None).await.json();
+        assert_eq!(
+            state["feed"]
+                .to_string()
+                .matches(&format!("Evidence run {id}:"))
+                .count(),
+            1
+        );
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
 /// A run that stopped resumes through the API: its details say what resuming it reuses and
 /// runs, each step as it ended and the steps it runs after, which step its failed review can
 /// send its work back to and what would run then, and the other folders the plan check

@@ -1128,7 +1128,7 @@ async fn call_tool(s: &AppState, params: &Value) -> Result<Value, String> {
             }
             Err(e) => Err(e),
         },
-        "cancel_task" => cancel_task(s, &args),
+        "cancel_task" => cancel_task(s, &args).await,
         "check_plan" => match text_arg(&args, "plan") {
             Ok(plan) => Ok(plan_check(s, &plan).await),
             Err(error) => Err(error),
@@ -1403,13 +1403,18 @@ async fn wait(s: &Shared, job: &Job, limit: Duration) {
 }
 
 /// Cancels `job`'s running work; false if nothing was running.
-fn cancel_job(s: &Shared, job: &Job, why: &str) -> bool {
+async fn cancel_job(shared: &Shared, job: &Job, by: &str) -> Result<bool, String> {
     let ids: Vec<u64> = match &job.work {
         Work::Task(id) => vec![*id],
         Work::Plan { steps, .. } => steps.iter().map(|(_, id)| *id).collect(),
         Work::Rejected(_) => Vec::new(),
     };
-    ids.into_iter().any(|id| cancel_running(s, id, why).is_ok())
+    for id in ids {
+        if cancel_running(shared, id, by).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A job for an MCP client.
@@ -1515,9 +1520,9 @@ fn start_job(s: &AppState, name: &str, args: &Value) -> Result<Job, String> {
     }
 }
 
-fn cancel_task(s: &Shared, args: &Value) -> Result<Value, String> {
+async fn cancel_task(s: &Shared, args: &Value) -> Result<Value, String> {
     let job = find_job(s, &text_arg(args, "task_id")?)?;
-    if !cancel_job(s, &job, "Cancelled by the agent that asked for it (MCP).") {
+    if !cancel_job(s, &job, "the agent that asked for it (MCP)").await? {
         return Err(format!(
             "task {} isn't running ({})",
             job.id,
@@ -1736,7 +1741,7 @@ pub(super) async fn a2a(
         "SendMessage" => send_message(&s, &params).await,
         "GetTask" => a2a_get_task(&s, &params),
         "ListTasks" => list_tasks(&s, &params),
-        "CancelTask" => a2a_cancel_task(&s, &params),
+        "CancelTask" => a2a_cancel_task(&s, &params).await,
         "CreateTaskPushNotificationConfig"
         | "GetTaskPushNotificationConfig"
         | "ListTaskPushNotificationConfigs"
@@ -2104,11 +2109,17 @@ fn a2a_get_task(s: &Shared, params: &Value) -> Result<Value, A2aError> {
     Ok(a2a_task(s, &job, history, true))
 }
 
-fn a2a_cancel_task(s: &Shared, params: &Value) -> Result<Value, A2aError> {
+async fn a2a_cancel_task(s: &Shared, params: &Value) -> Result<Value, A2aError> {
     let id = task_id(params)?;
     let job = lookup(s, &id).ok_or_else(|| A2aError::not_found(&id))?;
     if job_state(s, &job) != JobState::Working
-        || !cancel_job(s, &job, "Cancelled by the agent that asked for it (A2A).")
+        || !cancel_job(s, &job, "the agent that asked for it (A2A)")
+            .await
+            .map_err(|message| A2aError {
+                code: -32603,
+                message,
+                reason: None,
+            })?
     {
         return Err(A2aError {
             code: -32002,

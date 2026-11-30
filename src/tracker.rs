@@ -3567,6 +3567,7 @@ impl Run {
                 verified,
                 model,
                 note,
+                machine_stop: _,
             } => {
                 let who = peer
                     .as_deref()
@@ -3593,6 +3594,19 @@ impl Run {
                     safe(reason, 500)
                 )));
                 (Status::Todo, self.planned_agent(step), issue.open)
+            }
+            StepState::Cancelled { peer, by } => {
+                let who = peer
+                    .as_deref()
+                    .map(|p| self.person(p))
+                    .unwrap_or_else(|| self.planned_agent(step));
+                ops.push(comment(format!(
+                    "Step `{}` of run `{}` was cancelled by {}. This issue is back to do.",
+                    step.id,
+                    self.run_id,
+                    safe(by, 100)
+                )));
+                (Status::Todo, who, issue.open)
             }
         };
         if let Some(item) = &issue.item {
@@ -4093,6 +4107,7 @@ fn run_comment(run: &RunRecord, steps: &BTreeMap<String, StepIssue>, login: &str
             StepState::Done { peer, .. } => format!("done by {peer}"),
             StepState::Failed { .. } => "failed".to_owned(),
             StepState::Skipped { .. } => "skipped".to_owned(),
+            StepState::Cancelled { by, .. } => format!("cancelled by {}", safe(by, 100)),
             _ => "unfinished".to_owned(),
         };
         md += &format!(
@@ -5954,6 +5969,7 @@ mod tests {
             verified: false,
             model: None,
             note: None,
+            machine_stop: None,
         };
         let mut states = BTreeMap::new();
         for (id, state) in [
@@ -6390,6 +6406,7 @@ mod tests {
             verified: false,
             model: None,
             note: Some(note.into()),
+            machine_stop: None,
         };
         let states = BTreeMap::from([
             ("make".to_owned(), done("worker", None)),

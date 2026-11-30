@@ -692,6 +692,9 @@ pub struct Plan {
     /// Don't write a retrospective for this run (`retro: off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retro_off: bool,
+    /// Don't automatically resume this plan (`resume: off`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_off: bool,
     /// The model for model steps that don't set `model=`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -720,6 +723,7 @@ impl Plan {
         let mut track = None;
         let mut tracker = None;
         let mut retro_off = false;
+        let mut resume_off = false;
         let mut model = None;
         let mut effort = None;
         let mut kind = None;
@@ -755,6 +759,17 @@ impl Plan {
                 }
             } else if let Some(rest) = line.strip_prefix("retro:") {
                 crate::retro::parse_setting(rest, &mut retro_off)
+            } else if let Some(rest) = line.strip_prefix("resume:") {
+                if resume_off {
+                    Err(anyhow!("resume: is given twice; a plan has one"))
+                } else if !rest.trim().eq_ignore_ascii_case("off") {
+                    Err(anyhow!(
+                        "resume: only takes 'off'; leave it out to use the profile setting"
+                    ))
+                } else {
+                    resume_off = true;
+                    Ok(())
+                }
             } else if let Some(rest) = line.strip_prefix("model:") {
                 if model.is_some() {
                     Err(anyhow!("model: is given twice; a plan has one"))
@@ -803,6 +818,7 @@ impl Plan {
             tracker,
             track,
             retro_off,
+            resume_off,
             model,
             effort,
             kind,
@@ -1479,6 +1495,7 @@ pub const FORMAT: &str = "\
 One setting, claim, step or comment per line:
 - `// comment`: ignored.
 - `retro: off`: don't write planning lessons after this run; at most one.
+- `resume: off`: leave a run stopped for the owner, even if it stopped for a machine reason.
 - `kind: bug|feature|enhancement|docs|task`: what kind of work the plan is, at most one, \
 before the claims and steps: `bug` (something that works wrong), `feature` (something new), \
 `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
@@ -2224,9 +2241,17 @@ pub enum StepState {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// A stop reported by the runtime or transport, not inferred from task output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_stop: Option<String>,
     },
     Skipped {
         reason: String,
+    },
+    Cancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        by: String,
     },
 }
 
@@ -2243,6 +2268,21 @@ impl StepState {
             verified: false,
             model: None,
             note: None,
+            machine_stop: None,
+        }
+    }
+
+    fn from_error(peer: Option<String>, error: &anyhow::Error) -> Self {
+        StepState::Failed {
+            peer,
+            error: format!("{error:#}"),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: error
+                .downcast_ref::<crate::agent::PeerGone>()
+                .map(ToString::to_string),
         }
     }
 
@@ -2293,6 +2333,25 @@ impl StepState {
                 note: None,
             };
         }
+        let machine_stop = if problem.is_none()
+            && !d.ok
+            && !d
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.kind == crate::evidence::EvidenceKind::Approval)
+        {
+            // Older peers sent a refusal with this fixed message when they shut down.
+            d.stopped.or_else(|| {
+                (d.refused
+                    && d.evidence.is_none()
+                    && d.output
+                        .strip_suffix(" stopped before it finished the task")
+                        .is_some_and(crate::profile::name_ok))
+                .then(|| d.output.clone())
+            })
+        } else {
+            None
+        };
         StepState::Failed {
             peer: Some(peer),
             error: match problem {
@@ -2303,6 +2362,7 @@ impl StepState {
             verified: d.verified,
             model: d.model,
             note: None,
+            machine_stop,
         }
     }
 }
@@ -3309,7 +3369,7 @@ fn choose_peer_with(
             let peer = peers
                 .iter()
                 .find(|p| &p.name == name)
-                .ok_or_else(|| anyhow!("{name} is not connected"))?;
+                .ok_or_else(|| crate::agent::PeerGone(format!("{name} is not connected")))?;
             if let Some(why) = refusal(peer) {
                 bail!("{why}");
             }
@@ -3323,6 +3383,12 @@ fn choose_peer_with(
             let online = squads
                 .online(name, peers)
                 .ok_or_else(|| anyhow!("there is no squad named {name}"))?;
+            if online.is_empty() {
+                return Err(crate::agent::PeerGone(format!(
+                    "no online member of squad #{name} can run it"
+                ))
+                .into());
+            }
             let able: Vec<&PeerInfo> = online
                 .iter()
                 .copied()
@@ -4014,6 +4080,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         tracker: None,
         track: None,
         retro_off: false,
+        resume_off: false,
         model: None,
         effort: None,
         kind: None,
@@ -4306,6 +4373,37 @@ pub async fn execute(
     Ok(start(agent, profile, text)?.run(agent, on_update).await)
 }
 
+/// Stops a plan without dropping its runner, so the caller still gets its final states.
+#[derive(Debug, Clone)]
+pub struct RunCancellation(tokio::sync::watch::Sender<Option<String>>);
+
+impl Default for RunCancellation {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(None))
+    }
+}
+
+impl RunCancellation {
+    /// Requests cancellation by `by`. The first request wins.
+    pub fn request(&self, by: &str) -> bool {
+        self.0.send_if_modified(|asked| {
+            if asked.is_some() {
+                return false;
+            }
+            *asked = Some(by.to_owned());
+            true
+        })
+    }
+
+    fn requested(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let _ = self.0.subscribe().wait_for(Option::is_some).await;
+    }
+}
+
 /// What a plan run is part of: its id and, for a lead's team run, the agents the work
 /// came down from (see [`run_plan_with`]).
 #[derive(Debug, Clone, Default)]
@@ -4335,6 +4433,8 @@ pub struct RunContext {
     /// Told each step's work as it is sent, so the run can go on after a restart (see
     /// [`SentStep`]); with one, that work is also left running when the agent stops.
     pub journal: Option<Journal>,
+    /// Explicit cancellation (as opposed to a restart, which leaves journaled work running).
+    pub cancellation: RunCancellation,
     /// Where each `approve @me` sign-off is also told in Microsoft 365, when the profile
     /// turned that on (see [`notices`]).
     pub notices: Option<Arc<Notifier>>,
@@ -4394,6 +4494,8 @@ pub enum SentWork {
 pub struct Resume {
     pub finished: BTreeMap<String, StepState>,
     pub sent: BTreeMap<String, SentStep>,
+    /// The peer an automatically resumed squad step must not go back to.
+    pub avoid: BTreeMap<String, String>,
     /// Steps done again from their earlier work when they start (see [`Rework`]): a resumed
     /// run's steps whose work a failed step sent back (see [`crate::resume`]).
     pub redo: BTreeMap<String, Rework>,
@@ -5099,6 +5201,31 @@ pub fn with_actual_labels(plan: &Plan, log: &WorkLog) -> Plan {
     plan
 }
 
+/// A stopped squad step needs another member, not merely a connected squad.
+pub(crate) fn check_resume_members(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    avoid: &BTreeMap<String, String>,
+) -> Result<()> {
+    for step in &plan.steps {
+        if let (Target::Squad(squad), Some(stopped)) = (&step.target, avoid.get(&step.id)) {
+            let able = squads.online(squad, peers).is_some_and(|members| {
+                members.into_iter().any(|peer| {
+                    &peer.name != stopped && admits_step(peer, step) && unable(step, peer).is_none()
+                })
+            });
+            if !able {
+                bail!(
+                    "step {}: no other online member of #{squad} can run it",
+                    step.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Picks from connected peers, except those that handed this work down or already tried it.
 #[allow(clippy::too_many_arguments)]
 fn pick_peer(
@@ -5128,6 +5255,12 @@ fn pick_peer(
         .into_iter()
         .filter(|p| !ctx.chain.contains(&p.id))
         .filter(|p| !route.is_some_and(|route| route.tried.contains(&p.name)))
+        .filter(|p| {
+            ctx.resume
+                .avoid
+                .get(&step.id)
+                .is_none_or(|avoid| &p.name != avoid && admits_step(p, step))
+        })
         .filter(|p| {
             kept.is_none_or(|work| {
                 let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
@@ -5347,19 +5480,24 @@ pub(crate) async fn run_plan_reporting(
     // changes only if your signed answer is for a request that showed exactly them (see
     // [`signed_changes`]).
     let mut asked_texts: HashMap<String, String> = HashMap::new();
-    loop {
+    'run: loop {
         // Skip steps whose prerequisites failed; start steps whose prerequisites are done.
         let mut changed = true;
         while changed {
             changed = false;
             for step in &plan.steps {
+                if ctx.cancellation.requested() {
+                    break 'run;
+                }
                 if states[&step.id] != StepState::Waiting {
                     continue;
                 }
                 if let Some(dep) = step.after.iter().find(|d| {
                     matches!(
                         states[*d],
-                        StepState::Failed { .. } | StepState::Skipped { .. }
+                        StepState::Failed { .. }
+                            | StepState::Skipped { .. }
+                            | StepState::Cancelled { .. }
                     )
                 }) {
                     let state = StepState::Skipped {
@@ -5588,7 +5726,7 @@ pub(crate) async fn run_plan_reporting(
                             )
                         }
                         Err(e) => {
-                            let state = fail(format!("{e:#}"));
+                            let state = StepState::from_error(None, &e);
                             on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
@@ -5668,7 +5806,7 @@ pub(crate) async fn run_plan_reporting(
                             choice.peer
                         }
                         Err(e) => {
-                            let state = fail(format!("{e:#}"));
+                            let state = StepState::from_error(None, &e);
                             on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
@@ -5857,7 +5995,7 @@ pub(crate) async fn run_plan_reporting(
                     let delegation = match agent.send_task(peer.id, task, Some(origin)) {
                         Ok(delegation) => delegation,
                         Err(e) => {
-                            let state = StepState::failed(Some(peer.name), format!("{e:#}"));
+                            let state = StepState::from_error(Some(peer.name), &e);
                             on_update(&step.id, &state, None);
                             states.insert(step.id.clone(), state);
                             changed = true;
@@ -5920,6 +6058,8 @@ pub(crate) async fn run_plan_reporting(
             break;
         }
         tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => break,
             joined = running.join_next() => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
@@ -6029,7 +6169,7 @@ pub(crate) async fn run_plan_reporting(
                         Some(why) => StepState::failed(Some(peer), why),
                         None => StepState::from_delivered(peer, step, delivered),
                     },
-                    Err(e) => StepState::failed(Some(peer), format!("{e:#}")),
+                    Err(e) => StepState::from_error(Some(peer), &e),
                 };
                 let note = notes.remove(&id);
                 let handoff = routes.get(&id).and_then(|route| route.handoff.as_ref());
@@ -6067,6 +6207,25 @@ pub(crate) async fn run_plan_reporting(
                     on_update(&id, &state, None);
                     states.insert(id, state);
                 }
+            }
+        }
+    }
+    let cancelled_by = ctx.cancellation.0.borrow().clone();
+    if let Some(by) = cancelled_by {
+        // Drop the outstanding delegations (sending TaskCancel or withdrawing sign-offs).
+        // Results not yet taken by the runner cannot change the run after this point.
+        running.shutdown().await;
+        for (id, state) in &mut states {
+            if !state.finished() {
+                let peer = match state {
+                    StepState::Running { peer, .. } => Some(peer.clone()),
+                    _ => None,
+                };
+                *state = StepState::Cancelled {
+                    peer,
+                    by: by.clone(),
+                };
+                on_update(id, state, None);
             }
         }
     }
@@ -6279,7 +6438,7 @@ fn choose_approver(step: &Step, peers: &[PeerInfo]) -> Result<(Option<iroh::Endp
             .iter()
             .find(|p| &p.name == name)
             .map(|p| (Some(p.id), p.name.clone()))
-            .ok_or_else(|| anyhow!("{name} is not connected")),
+            .ok_or_else(|| crate::agent::PeerGone(format!("{name} is not connected")).into()),
         Target::Squad(_) | Target::Workiq => bail!("approvals need a person: @name or @me"),
     }
 }
@@ -9372,6 +9531,7 @@ p after a pr @bob:app {option}"
             verified: true,
             model: None,
             note: None,
+            machine_stop: None,
         };
         assert_eq!(result_labels(&failed), list(&["Confidential"]));
         assert_eq!(result_labels(&StepState::failed(None, "x".into())), None);

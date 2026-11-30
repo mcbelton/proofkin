@@ -276,7 +276,7 @@ impl Schedule {
             "no-claims"
         } else if r.starts_with("missed") {
             "missed"
-        } else if r.starts_with("cancelled") {
+        } else if r.starts_with("cancelled") || r.starts_with("CANCELLED:") {
             "cancelled"
         } else {
             "not-run"
@@ -737,6 +737,9 @@ mod tests {
             (hourly.last_status(), hourly.last_run_id.as_deref()),
             (Some("passed"), Some("run-hourly"))
         );
+        let mut cancelled = hourly.clone();
+        cancelled.last_result = Some("CANCELLED: 1/2 claims proven, 1/2 steps done".into());
+        assert_eq!(cancelled.last_status(), Some("cancelled"));
         assert_eq!(
             saved.get("boom").unwrap().last_status(),
             Some("cancelled"),

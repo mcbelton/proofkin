@@ -23,14 +23,17 @@ use serde_json::{Value, json};
 use crate::agent::{Agent, Network, PeerInfo};
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::plan::{
-    self, ANY_SQUAD, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework, RunContext,
-    SquadStore, Step, StepState, Target, WorkLog, WorkRecord, cut_text, result_labels,
+    self, ANY_SQUAD, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework,
+    RunCancellation, RunContext, SquadStore, Step, StepState, Target, WorkLog, WorkRecord,
+    cut_text, result_labels,
 };
 use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::runs::{RunRecord, context_path};
 use crate::tracker::TrackedRun;
 use crate::workiq::context::WorkContext;
 use crate::workiq::notice::Notifier;
+
+pub mod automatic;
 
 /// The longest note the owner may add for the steps a failed step's work goes back to, in
 /// characters.
@@ -153,6 +156,77 @@ pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
     None
 }
 
+const AUTO_DELAYS: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(20 * 60)];
+
+/// The automatic resume's record, kept in its checkpoint and its evidence run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Automatic {
+    pub try_number: usize,
+    pub message: String,
+    /// Squad steps stay in their squads, but don't go back to these members.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub avoid: BTreeMap<String, String>,
+}
+
+impl Automatic {
+    /// Only runs whose failures are all machine stops can be resumed unattended.
+    pub(crate) fn after(run: &RunRecord) -> Result<Option<Self>, String> {
+        let mut first = None;
+        let mut avoid = BTreeMap::new();
+        for record in &run.steps {
+            match &record.state {
+                StepState::Done { .. } | StepState::Skipped { .. } => {}
+                StepState::Failed {
+                    peer,
+                    machine_stop: Some(why),
+                    ..
+                } => {
+                    let step = &record.step;
+                    if let (Target::Squad(_), Some(peer)) = (&step.target, peer) {
+                        avoid.insert(step.id.clone(), peer.clone());
+                    }
+                    let peer = peer.clone().unwrap_or_else(|| match &step.target {
+                        Target::Peer(name) => name.clone(),
+                        target => target.to_string(),
+                    });
+                    first.get_or_insert_with(|| {
+                        format!(
+                            "{} stopped on {peer}: {}",
+                            step.id,
+                            crate::runs::one_line(why)
+                        )
+                    });
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(reason) = first else { return Ok(None) };
+        let max = AUTO_DELAYS.len();
+        let try_number = run
+            .automatic_resume
+            .as_ref()
+            .map_or(1, |a| a.try_number.saturating_add(1));
+        if try_number > max {
+            return Err(format!(
+                "run {} needs the owner: {reason}; {max} automatic resumes already tried",
+                run.id
+            ));
+        }
+        Ok(Some(Self {
+            try_number,
+            message: format!(
+                "resumed run {} automatically: {reason}; try {try_number} of {max}",
+                run.id
+            ),
+            avoid,
+        }))
+    }
+
+    pub(crate) fn delay(&self) -> Duration {
+        AUTO_DELAYS[self.try_number - 1]
+    }
+}
+
 /// What a run that resumes another is kept with while it goes (so that after its agent
 /// restarts it goes on as it started): the run it resumes, the steps it reuses from it, the
 /// steps it runs elsewhere than the plan put them, and those it does again first.
@@ -165,6 +239,8 @@ pub struct Resuming {
     pub moved: BTreeMap<String, String>,
     #[serde(default)]
     pub redo: BTreeMap<String, Rework>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<Automatic>,
 }
 
 /// Puts the steps of `plan` that `moved` names where it says they run now (`@peer:folder`,
@@ -537,6 +613,7 @@ impl Resumed {
         Resume {
             finished: self.finished.clone(),
             sent: BTreeMap::new(),
+            avoid: BTreeMap::new(),
             redo: self.redo.clone(),
         }
     }
@@ -567,6 +644,7 @@ impl Resumed {
             reused: self.reused.clone(),
             moved: self.moved.clone(),
             redo: self.redo.clone(),
+            automatic: None,
         }
     }
 
@@ -608,6 +686,7 @@ impl Resumed {
                     Some(StepState::Done { .. }) => "done",
                     Some(StepState::Failed { .. }) => "failed",
                     Some(StepState::Skipped { .. }) => "skipped",
+                    Some(StepState::Cancelled { .. }) => "cancelled",
                     _ => "unfinished",
                 };
                 json!({ "step": s.id, "status": status, "after": s.after })
@@ -809,6 +888,7 @@ pub struct ReadyResume {
     pub profile: Profile,
     pub work: Option<Arc<dyn WorkContext>>,
     pub notices: Option<Arc<Notifier>>,
+    pub(crate) automatic: Option<Automatic>,
 }
 
 /// Run `id` of `profile`, made ready to resume as `ask` asks (see [`prepare`]) and checked as
@@ -831,22 +911,30 @@ pub fn start_with(
         bail!("{why}");
     }
     let resumed = prepare(&profile.runs_dir(), id, &agent.id().to_string(), ask)?;
+    ready_with(agent, profile, squads, resumed, None)
+}
+
+pub(crate) fn ready_with(
+    agent: &Agent,
+    profile: &Profile,
+    squads: SquadStore,
+    resumed: Resumed,
+    automatic: Option<Automatic>,
+) -> Result<ReadyResume> {
     let kb = profile.knowledge();
     let skills = profile.skills();
     let recipients = Recipients::of(agent, profile);
-    let problems = plan::preflight(
-        &resumed.plan,
-        &agent.peers(),
-        &squads,
-        &kb,
-        &skills,
-        &recipients,
-    );
+    let peers = agent.peers();
+    let problems = plan::preflight(&resumed.plan, &peers, &squads, &kb, &skills, &recipients);
+    let id = &resumed.earlier.id;
     let errors = resumed.errors(&problems);
     if !errors.is_empty() {
         bail!("run {id} was not resumed: {}", errors.join("; "));
     }
     let ready = resumed.plan.prepare(&kb, &skills)?;
+    if let Some(automatic) = &automatic {
+        plan::check_resume_members(&ready, &peers, &squads, &automatic.avoid)?;
+    }
     let running = resumed.running_plan();
     let work = plan::work_context(profile, &running)?;
     let notices = plan::notices(profile, &running);
@@ -859,6 +947,7 @@ pub fn start_with(
         profile: profile.clone(),
         work,
         notices,
+        automatic,
     })
 }
 
@@ -867,12 +956,24 @@ impl ReadyResume {
     /// saves its evidence record, which says which run it resumes, and the knowledge the
     /// steps that ran produced. Returns the run (saved unless saving failed, which is
     /// printed, like tracking problems).
-    pub async fn run(
+    pub async fn run(self, agent: &Agent, on_update: impl FnMut(&str, &StepState)) -> RunRecord {
+        self.run_cancellable(agent, RunCancellation::default(), on_update)
+            .await
+    }
+
+    /// As [`Self::run`], with explicit cancellation that still saves the run.
+    pub async fn run_cancellable(
         self,
         agent: &Agent,
+        cancellation: RunCancellation,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> RunRecord {
         let resumed = &self.resumed;
+        let mut resume = resumed.resume();
+        if let Some(automatic) = &self.automatic {
+            println!("{}", automatic.message);
+            resume.avoid.clone_from(&automatic.avoid);
+        }
         let run_id = crate::runs::new_run_id();
         let tracking = match resumed.tracked() {
             None => None,
@@ -915,7 +1016,8 @@ impl ReadyResume {
             recipients: self.recipients.clone(),
             work_context: self.work.clone(),
             work_log: WorkLog::with(resumed.workiq.clone()),
-            resume: resumed.resume(),
+            resume,
+            cancellation,
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.ready),
             ..RunContext::default()
@@ -947,6 +1049,7 @@ impl ReadyResume {
         run.peer_ids = crate::runs::peer_ids(agent);
         run.workiq = ctx.work_log.records();
         resumed.mark(&mut run);
+        run.automatic_resume = self.automatic;
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = t.finish(&run).await;
@@ -967,15 +1070,19 @@ impl ReadyResume {
             &states,
             &run.id,
         );
-        crate::retro::finish(
-            agent.local_executor(),
-            &self.profile,
-            &self.ready,
-            &ctx.retro,
-            &mut run,
-            |line| eprintln!("{line}"),
-        )
-        .await;
+        // Ctrl+C after the run is saved needn't wait for its retrospective.
+        tokio::select! {
+            biased;
+            _ = ctx.cancellation.cancelled() => {},
+            _ = crate::retro::finish(
+                agent.local_executor(),
+                &self.profile,
+                &self.ready,
+                &ctx.retro,
+                &mut run,
+                |line| eprintln!("{line}"),
+            ) => {},
+        }
         run
     }
 }

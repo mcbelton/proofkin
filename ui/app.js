@@ -1837,12 +1837,53 @@ async function loadRuns() {
   }
   for (const r of res.runs.slice(0, 20)) {
     const verdict = r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
-    const links = [r.resumes ? ` · resumes ${r.resumes}` : "", r.resumed_by?.length ? ` · resumed by ${r.resumed_by.join(", ")}` : ""].join("");
+    const links = [];
+    if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
+    if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
     list.append(el("li", { class: "run-item" },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
         el("span", { class: "task-title", text: r.title || r.id }),
         el("span", { class: `status ${r.passed ? "done" : r.claims ? "failed" : "skipped"}`, text: verdict })),
-      el("div", { class: "task-meta", text: `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done${links}` })));
+      el("div", { class: "task-meta" }, `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
+  }
+}
+
+// ---------- plan settings ----------
+let autoResumeEnabled;
+let savingAutoResume = false;
+
+function renderAutoResume() {
+  const btn = $("#plan-auto-resume");
+  btn.disabled = savingAutoResume || autoResumeEnabled === undefined;
+  btn.textContent = savingAutoResume ? "Saving…" : autoResumeEnabled === undefined ? "Loading…"
+    : autoResumeEnabled ? "Turn off automatic resumes" : "Turn on automatic resumes";
+}
+
+async function loadAutoResume() {
+  try {
+    const { enabled } = await api("/api/plans/auto-resume");
+    if (!savingAutoResume) autoResumeEnabled = enabled;
+    $("#plan-auto-resume-error").textContent = "";
+  } catch (err) {
+    $("#plan-auto-resume-error").textContent = err.message;
+  }
+  renderAutoResume();
+}
+
+async function changeAutoResume() {
+  savingAutoResume = true;
+  $("#plan-auto-resume-error").textContent = "";
+  renderAutoResume();
+  try {
+    const { enabled } = await api("/api/plans/auto-resume", {
+      method: "PUT", body: JSON.stringify({ enabled: !autoResumeEnabled }),
+    });
+    autoResumeEnabled = enabled;
+  } catch (err) {
+    $("#plan-auto-resume-error").textContent = err.message;
+  } finally {
+    savingAutoResume = false;
+    renderAutoResume();
   }
 }
 
@@ -5314,7 +5355,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
 }
 
@@ -5339,6 +5380,7 @@ function connectEvents() {
     else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
     else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
     else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
+    else if (msg.type === "plan-settings") loadAutoResume();
     else if (msg.type === "tools") {
       loadTools().catch((err) => toast(err.message, "error"));
       // Skills and agents changed: a plan naming them is checked again.
@@ -5569,6 +5611,7 @@ function init() {
   $("#team-remove").addEventListener("click", removeTeamPlan);
   $("#team-who").addEventListener("change", showTeamBy);
   $("#clear-tasks-btn").addEventListener("click", clearTasks);
+  $("#plan-auto-resume").addEventListener("click", changeAutoResume);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

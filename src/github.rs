@@ -83,6 +83,21 @@ static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PUSH_RETRY_DELAYS: &[u64] = &[5, 15, 45];
 
+/// A transient push refusal that lasted through all the push's own retries.
+#[derive(Debug)]
+pub(crate) struct PushRefused {
+    pub reason: String,
+    stderr: String,
+}
+
+impl std::fmt::Display for PushRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "git push failed: {}", self.stderr)
+    }
+}
+
+impl std::error::Error for PushRefused {}
+
 tokio::task_local! {
     /// Retry notices belong to the current pull request step, not to concurrent pushes.
     pub(crate) static PUSH_PROGRESS: Box<dyn Fn(String) + Send + Sync>;
@@ -224,15 +239,22 @@ impl GithubCredentials {
                 return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let Some((secs, reason)) = delays
-                .next()
-                .and_then(|secs| push_retry_reason(&stderr).map(|reason| (secs, reason)))
+            let Some(reason) = (!retry_delays.is_empty())
+                .then(|| push_retry_reason(&stderr))
+                .flatten()
             else {
                 bail!(
                     "git {} failed: {}",
                     args.first().copied().unwrap_or_default(),
                     stderr.trim()
                 );
+            };
+            let Some(secs) = delays.next() else {
+                return Err(PushRefused {
+                    reason,
+                    stderr: stderr.trim().to_owned(),
+                }
+                .into());
             };
             let _ = PUSH_PROGRESS.try_with(|report| {
                 report(format!(

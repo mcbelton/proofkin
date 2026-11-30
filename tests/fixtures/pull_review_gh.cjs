@@ -16,7 +16,7 @@ if (args[0] === "-C") {
     const attempts = path.join(__dirname, "pushes");
     const first = !fs.existsSync(attempts);
     fs.appendFileSync(attempts, String(process.hrtime.bigint()) + String.fromCharCode(10));
-    if (first) {
+    if (first || state.alwaysRefusePush) {
       if (state.moveHeadOnRefusal) {
         execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
       }

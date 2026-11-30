@@ -93,6 +93,11 @@ assert.strictEqual(resumeStaysText(check), "It runs on @worker:app again: only a
 assert.strictEqual(resumeStaysText({ ...check, movable: true }),
   "It runs on @worker:app again: no other peer or folder passes the plan check for it now.");
 
+assert.deepStrictEqual(resumeLists({
+  steps: [{ step: "first", status: "done" }, { step: "second", status: "cancelled" }],
+  reused: ["first"], runs: ["second"], failed: [],
+}), { reused: ["first"], runs: [{ step: "second", why: "cancelled: runs again" }] });
+
 // A plan's card in Tasks: Resume… once its run ended with a step failed, cancelled or not
 // run; while a run resuming it goes, it says so; once that one ended, it links it.
 const step = (s, status, more = {}) => ({ plan: 1, step: s, status, run: "r1", ...more });

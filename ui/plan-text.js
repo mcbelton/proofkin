@@ -121,6 +121,7 @@ const planText = (() => {
     const t = line.trim();
     return !t ? "empty" : t.startsWith("//") ? "comment" : t.startsWith("claim:") ? "claim"
       : t.startsWith("tracker:") ? "tracker" : t.startsWith("track:") ? "track" : t.startsWith("retro:") ? "retro" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
+        : t.startsWith("resume:") ? "resume"
         : MODEL_HEADERS.find((key) => t.startsWith(`${key}:`)) ?? "step";
   }
 
@@ -439,7 +440,7 @@ const planText = (() => {
   /// and steps, with their comments. Lenient, like the palette: a half-written line is
   /// a step with parts missing.
   function parsePlan(text) {
-    const plan = { notes: [], track: null, trackerLines: [], retroLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
+    const plan = { notes: [], track: null, trackerLines: [], retroLines: [], resumeLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
     let comments = [];
     const all = linesOf(text);
     for (const [index, { line, kind: lineKind }] of all.entries()) {
@@ -451,11 +452,12 @@ const planText = (() => {
         comments.push(t.replace(/^\/\/ ?/, ""));
         continue;
       }
-      if (["tracker", "track", "retro", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
+      if (["tracker", "track", "retro", "resume", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
         if (kind === "track") plan.track = t.slice("track:".length).trim();
         // Keep invalid lines, too, so unrelated Builder changes don't silently fix them.
         else if (kind === "tracker") plan.trackerLines.push(t);
         else if (kind === "retro") plan.retroLines.push(t);
+        else if (kind === "resume") plan.resumeLines.push(t);
         else if (kind === "kind") plan.kindLines.push(t);
         else if (kind === "about") plan.aboutLines.push(t, ...indented(continuedOf(all, index)));
         else plan.modelLines.push(t);
@@ -497,6 +499,7 @@ const planText = (() => {
     for (const line of plan.trackerLines ?? []) add(line);
     if (plan.track) add(`track: ${plan.track}`);
     for (const line of plan.retroLines ?? []) add(line);
+    for (const line of plan.resumeLines ?? []) add(line);
     for (const key of MODEL_HEADERS) {
       for (const line of plan.modelLines ?? []) if (line.startsWith(`${key}:`)) add(line);
     }

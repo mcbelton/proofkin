@@ -884,6 +884,36 @@ fn a_pull_request_step_retries_an_unexplained_push_refusal_and_opens_its_pull_re
 }
 
 #[test]
+fn an_exhausted_transient_push_is_reported_as_a_machine_stop() {
+    with_fake_github(
+        "an_exhausted_transient_push_is_reported_as_a_machine_stop",
+        true,
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["pushRefusal"] = json!("failed");
+            f.state["alwaysRefusePush"] = json!(true);
+            let (done, progress) = timeout(TEST_WAIT, f.start()).await.unwrap().unwrap();
+            assert!(!done.ok, "{}", done.output);
+            assert_eq!(
+                done.stopped.as_deref(),
+                Some("GitHub refused the push (failed) after retries")
+            );
+            assert_eq!(push_attempts(gh).len(), 4);
+            assert!(f.calls("OpenPullRequest").is_empty());
+            assert_eq!(
+                progress
+                    .iter()
+                    .filter(|p| p.text.contains("trying again in"))
+                    .count(),
+                3
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_pull_request_step_fails_without_retrying_a_non_fast_forward_push() {
     with_fake_github(
         "a_pull_request_step_fails_without_retrying_a_non_fast_forward_push",
@@ -902,6 +932,10 @@ fn a_pull_request_step_fails_without_retrying_a_non_fast_forward_push() {
             );
             assert!(f.calls("OpenPullRequest").is_empty());
             assert_eq!(push_attempts(gh).len(), 1);
+            assert!(
+                done.stopped.is_none(),
+                "a permanent refusal is not a machine stop"
+            );
             assert!(
                 progress.iter().all(|p| !p.text.contains("trying again in")),
                 "{progress:?}"
