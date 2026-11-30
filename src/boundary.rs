@@ -47,12 +47,24 @@ fn label(source: &str) -> String {
 /// `body` in an `<external_content source="...">` envelope. Tags inside it that
 /// would close (or open) an envelope are neutralized, so the content can't break out.
 pub fn wrap(source: &str, body: &str) -> String {
+    wrap_content(source, body, None)
+}
+
+/// Like [`wrap`], but caps the escaped body at `max_chars` characters.
+pub(crate) fn wrap_limited(source: &str, body: &str, max_chars: usize) -> String {
+    wrap_content(source, body, Some(max_chars))
+}
+
+fn wrap_content(source: &str, body: &str, max_chars: Option<usize>) -> String {
     let body = CLOSING_TAG.replace_all(body, format!("<\\/{TAG}>"));
     let body = OPENING_TAG.replace_all(&body, format!("<\\{TAG}"));
+    let end = max_chars
+        .and_then(|limit| body.char_indices().nth(limit))
+        .map_or(body.len(), |(end, _)| end);
     format!(
         "<{TAG} source=\"{}\">\n{}\n</{TAG}>",
         label(source),
-        body.trim_end()
+        body[..end].trim_end()
     )
 }
 

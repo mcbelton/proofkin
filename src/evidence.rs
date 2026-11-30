@@ -762,6 +762,27 @@ pub fn retry_prompt(task: &str, checks: &[CheckResult]) -> String {
     crate::boundary::guard(&(prompt + "\n---\nThe task:\n" + task))
 }
 
+pub(crate) const NO_CHANGES: &str = "the model changed nothing, and step ";
+
+/// The prompt for another attempt when a step needs to leave work for a later step.
+pub(crate) fn no_changes_prompt(task: &str, reason: &str, reply: &str) -> String {
+    let reply = crate::redact::redact(reply).0;
+    let reply = crate::boundary::wrap_limited("previous attempt reply", &reply, 2_000);
+    let task = task
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(task);
+    crate::boundary::guard(&format!(
+        "Your previous attempt failed: {reason}. Change the files needed to finish the task.
+
+Your previous reply:
+{reply}
+
+---
+The task:
+{task}"
+    ))
+}
+
 /// The prompt for another attempt after the model's last run on the task stopped before it
 /// finished (`why`: it ran out of time, or its provider failed): go on from the work it left.
 pub fn resume_prompt(

@@ -106,6 +106,7 @@ pub enum AttemptEnd {
     ModelStopped,
     ModelTimedOut,
     ConflictMarkers,
+    NoChanges,
     Interrupted,
 }
 
@@ -150,6 +151,7 @@ impl Observation {
                     AttemptEnd::ModelStopped => "the model stopped before it finished",
                     AttemptEnd::ModelTimedOut => "the model ran out of time",
                     AttemptEnd::ConflictMarkers => "conflict markers were left in the work",
+                    AttemptEnd::NoChanges => "the model changed nothing",
                     AttemptEnd::Interrupted => "the attempt was interrupted",
                 }
                 .to_owned(),
