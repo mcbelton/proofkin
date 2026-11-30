@@ -576,8 +576,39 @@ pub fn set_budget(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::profile::Profile;
+
+    #[test]
+    fn a_fetch_call_is_audited_without_result_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let audit = Audit::new(root.path().join(FILE), "alice", WorkIqBudget::default());
+        let result = ToolResult {
+            content: Vec::new(),
+            structured_content: Some(json!({
+                "results": [{ "data": { "displayName": "Inbox" }, "statusCode": 200 }],
+            })),
+            is_error: false,
+            ids: RequestIds::default(),
+        };
+        audit
+            .begin(
+                &CallContext::local(Purpose::Gateway),
+                "fetch",
+                &json!({ "entityUrls": ["/me/mailFolders/inbox"] }),
+            )
+            .unwrap()
+            .finish(&Ok(result));
+
+        let log = std::fs::read_to_string(audit.path()).unwrap();
+        let entry: Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(entry["tool"], "fetch");
+        assert_eq!(entry["outcome"], "ok");
+        assert!(entry.get("results").is_none());
+        assert!(entry.get("withheld").is_none());
+    }
 
     #[test]
     fn budgets_are_saved_in_profile_json_and_a_limit_left_out_keeps_its_value() {
