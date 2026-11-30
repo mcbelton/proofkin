@@ -3891,6 +3891,7 @@ fn pr_ask(
         comments_off: step.comments_off,
         ci_off: step.ci_off,
         draft: step.draft,
+        retry_profile: None,
     })
 }
 
@@ -4223,6 +4224,7 @@ pub fn run_pull_request(
         comments_off: true,
         ci_off: true,
         draft: false,
+        retry_profile: None,
     };
     Ok((work, ask))
 }

@@ -14,11 +14,13 @@ use async_trait::async_trait;
 use common::wait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
+use proofkin::plan::{Plan, StepState};
 use proofkin::profile::GithubAuth;
 use proofkin::protocol::{Origin, Phase};
 use proofkin::pulls::{
     Asked, CommitStatus, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, Status,
 };
+use proofkin::runs::{RunRecord, unix_now};
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -29,6 +31,7 @@ use tokio::time::{sleep, timeout};
 
 const BRANCH: &str = "p2p/boss/1";
 const CHECK: &str = "both-intents";
+const RUN: &str = "retry-test";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -38,6 +41,9 @@ enum Case {
     StatusRefused,
     Markers,
     CheckFailure,
+    CheckTimeout,
+    ManualRetry,
+    ResumeStopped,
     RetryOnNewBase,
     Off,
     NoModel,
@@ -98,6 +104,18 @@ impl Executor for Resolver {
                 }
                 fs::write(readme, readme_with("not fixed", "last"))?;
             }
+            Case::CheckTimeout => {
+                let text = if n == 0 { "slow-check" } else { "both intents" };
+                fs::write(readme, readme_with(text, "last"))?;
+            }
+            Case::ManualRetry | Case::ResumeStopped => {
+                let text = match n {
+                    0 => "broken-lib::merge::keeps_ours",
+                    1 => "broken-lib::merge::keeps_theirs",
+                    _ => "both intents",
+                };
+                fs::write(readme, readme_with(text, "last"))?;
+            }
             Case::Markers | Case::RetryOnNewBase => {
                 if !n.is_multiple_of(2) {
                     assert!(task.prompt.contains("left conflict markers"));
@@ -115,6 +133,7 @@ impl Executor for Resolver {
 // Real GitHub adapter with short polls and counters so the test doesn't need fixed sleeps.
 struct FastPulls {
     inner: ProfilePulls,
+    case: Case,
     polled: AtomicUsize,
     commented: AtomicUsize,
 }
@@ -169,6 +188,18 @@ impl PullRequests for FastPulls {
 
     fn poll(&self) -> Duration {
         Duration::from_millis(50)
+    }
+
+    fn maintenance_retry_delays(&self) -> [Duration; 2] {
+        [Duration::from_secs(2), Duration::from_secs(3)]
+    }
+
+    fn maintenance_check_timeout(&self) -> Duration {
+        if self.case == Case::CheckTimeout {
+            Duration::from_secs(3)
+        } else {
+            proofkin::evidence::CHECK_TIMEOUT
+        }
     }
 }
 
@@ -428,6 +459,30 @@ fn failed_conflict_updates_retry_only_when_the_fetched_base_moves() {
     );
 }
 
+#[test]
+fn a_conflict_update_retries_the_same_base_after_a_check_timeout() {
+    with_fake_gh(
+        "a_conflict_update_retries_the_same_base_after_a_check_timeout",
+        &[Case::CheckTimeout],
+    );
+}
+
+#[test]
+fn two_bad_conflict_resolutions_report_the_failed_tests_and_pr_retry_tries_again() {
+    with_fake_gh(
+        "two_bad_conflict_resolutions_report_the_failed_tests_and_pr_retry_tries_again",
+        &[Case::ManualRetry],
+    );
+}
+
+#[test]
+fn pr_retry_resumes_the_stopped_run_that_opened_the_pull_request() {
+    with_fake_gh(
+        "pr_retry_resumes_the_stopped_run_that_opened_the_pull_request",
+        &[Case::ResumeStopped],
+    );
+}
+
 async fn run_case(gh: &Path, case: Case) {
     let temp = tempfile::tempdir().unwrap();
     let origin = temp.path().join("origin");
@@ -471,21 +526,31 @@ async fn run_case(gh: &Path, case: Case) {
     );
     git(&clone, &["config", "core.autocrlf", "false"]);
     let initial = git(&clone, &["rev-parse", "HEAD"]);
-    let check = if cfg!(windows) {
-        r#"findstr /c:"both intents" README.md"#
-    } else {
-        "grep -F 'both intents' README.md"
+    let check = match case {
+        Case::CheckTimeout | Case::ManualRetry | Case::ResumeStopped => concat!(
+            r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
+            "if (text.startsWith('slow-check')) setTimeout(() => {}, 60000);",
+            "else if (text.startsWith('broken-')) {",
+            "const line = text.split(String.fromCharCode(10))[0].trim();",
+            "console.log('  TEST FAILED            ' + line.slice(7));",
+            "process.exitCode = 1;",
+            r#"} else if (!text.startsWith('both intents')) process.exitCode = 1;""#,
+        ),
+        _ if cfg!(windows) => r#"findstr /c:"both intents" README.md"#,
+        _ => "grep -F 'both intents' README.md",
     };
     let wt = Worktree::create(&clone, &temp.path().join("worktrees"), BRANCH)
         .await
         .unwrap();
     fs::write(wt.path.join("README.md"), readme_with("ours", "last")).unwrap();
-    let (worked, _) = wt.commit("Signed work").await.unwrap();
+    let (worked, patch) = wt.commit("Signed work").await.unwrap();
     // The branch has an open PR before GitHub starts reporting conflicts. Start from it,
     // so the fake GitHub CLI only needs to accept stdin JSON, not multiline argv on Windows.
     git(&clone, &["push", "-q", "origin", BRANCH]);
     let signed = worked.commit.as_ref().unwrap().clone();
-    let boss_key = SecretKey::generate();
+    let home = temp.path().join("home");
+    let boss_profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+    let boss_key = boss_profile.identity().unwrap();
     let worker_key = SecretKey::generate();
     let mut record = Evidence::new(
         EvidenceKind::Task,
@@ -509,7 +574,7 @@ async fn run_case(gh: &Path, case: Case) {
     wt.note(&signed, &note).await.unwrap();
     drop(wt);
 
-    let mut profile = Profile::open_in(&temp.path().join("home"), "worker").unwrap();
+    let mut profile = Profile::open_in(&home, "worker").unwrap();
     profile.config.github = Some(GithubAuth::Gh {
         user: "worker".into(),
         host: "github.com".into(),
@@ -528,6 +593,7 @@ async fn run_case(gh: &Path, case: Case) {
     .unwrap();
     let pulls = Arc::new(FastPulls {
         inner: ProfilePulls::new(profile),
+        case,
         polled: AtomicUsize::new(0),
         commented: AtomicUsize::new(0),
     });
@@ -555,7 +621,7 @@ async fn run_case(gh: &Path, case: Case) {
         .unwrap();
     worker.shares.set_pull_requests("app", true, false).unwrap();
     worker.trust.allow(TrustedPeer {
-        name: "boss".into(),
+        name: "requester-alias".into(),
         id: boss_key.public(),
         addrs: Default::default(),
         can_delegate: true,
@@ -568,6 +634,8 @@ async fn run_case(gh: &Path, case: Case) {
     });
     let mut boss = AgentConfig::new("boss", boss_key);
     boss.network = Network::Local;
+    boss.pull_retries = Some(boss_profile.clone());
+    boss.task_ids = Some(boss_profile.task_ids_path());
     boss.trust.allow(TrustedPeer {
         name: "worker".into(),
         id: worker.secret_key.public(),
@@ -605,6 +673,7 @@ async fn run_case(gh: &Path, case: Case) {
         comments_off: true,
         ci_off: false,
         draft: false,
+        retry_profile: None,
     }));
     let original_ask = task.clone();
     let pending = boss
@@ -612,7 +681,8 @@ async fn run_case(gh: &Path, case: Case) {
             worker.id(),
             task,
             Some(Origin {
-                run: None,
+                run: matches!(case, Case::ManualRetry | Case::ResumeStopped)
+                    .then(|| RUN.to_owned()),
                 step: Some("ship".into()),
                 task: None,
             }),
@@ -682,7 +752,7 @@ async fn run_case(gh: &Path, case: Case) {
 
     let should_push = matches!(
         case,
-        Case::Clean | Case::Resolved | Case::StaleBase | Case::StatusRefused
+        Case::Clean | Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::CheckTimeout
     );
     let head = bare_git(&origin, &["rev-parse", BRANCH]);
     let posted = comments(gh);
@@ -708,7 +778,7 @@ async fn run_case(gh: &Path, case: Case) {
         let description = terminal["description"].as_str().unwrap();
         match case {
             Case::Clean => assert_eq!(description, "Merged main cleanly"),
-            Case::Resolved | Case::StaleBase | Case::StatusRefused => {
+            Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::CheckTimeout => {
                 assert_eq!(description, format!("Merged main; {CHECK} passed"));
             }
             Case::Retargeted => assert!(description.contains("out of date")),
@@ -788,7 +858,12 @@ async fn run_case(gh: &Path, case: Case) {
         resolver.calls.load(Ordering::SeqCst),
         match case {
             Case::Resolved | Case::StaleBase | Case::StatusRefused | Case::Retargeted => 1,
-            Case::Markers | Case::CheckFailure | Case::RetryOnNewBase => 2,
+            Case::Markers
+            | Case::CheckFailure
+            | Case::CheckTimeout
+            | Case::ManualRetry
+            | Case::ResumeStopped
+            | Case::RetryOnNewBase => 2,
             _ => 0,
         },
         "{case:?}"
@@ -816,6 +891,142 @@ async fn run_case(gh: &Path, case: Case) {
         None
     };
 
+    if case == Case::ResumeStopped {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let text = concat!(
+            "make @worker:app Signed work",
+            "\n",
+            "ship after make pr @worker:app comments=off reviewers=none",
+        );
+        let plan = Plan::parse(text).unwrap();
+        let states = [
+            (
+                "make".to_owned(),
+                StepState::Done {
+                    peer: "worker".into(),
+                    output: "Signed work".into(),
+                    evidence: Some(record),
+                    verified: true,
+                    patch,
+                    model: None,
+                    note: None,
+                },
+            ),
+            (
+                "ship".to_owned(),
+                StepState::Cancelled {
+                    peer: Some("worker".into()),
+                    by: "boss".into(),
+                },
+            ),
+        ]
+        .into();
+        let mut run = RunRecord::new(
+            "boss",
+            &boss.id().to_string(),
+            text,
+            &plan,
+            &states,
+            unix_now(),
+        );
+        run.id = RUN.into();
+        run.peer_ids = proofkin::runs::peer_ids(&boss);
+        run.save(&boss_profile.runs_dir()).unwrap();
+        let mut trust = boss.trusted();
+        let mut opener = trust.get(&worker.id()).unwrap().clone();
+        opener.addrs = worker.addr().addrs;
+        trust.allow(opener);
+        trust.save(&boss_profile.trust_path()).unwrap();
+        boss.shutdown().await;
+
+        let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+        tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+        let child = cli
+            .args([
+                "pr",
+                "retry",
+                "7",
+                "--profile",
+                "boss",
+                "--network",
+                "local",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        wait_for(case, "the resumed step to update its original PR", || {
+            commented() == 2
+        })
+        .await;
+        let retried = bare_git(&origin, &["rev-parse", BRANCH]);
+        assert_eq!(
+            bare_git(&origin, &["show", "-s", "--format=%P", &retried]),
+            format!("{signed} {base}")
+        );
+        reply(gh, "MERGED", "UNKNOWN", &base, &retried);
+        let answer = timeout(wait(), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            answer.status.success(),
+            "{}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&answer.stdout)
+                .contains("resuming run retry-test: reusing make; running ship")
+        );
+        let runs = RunRecord::list(&boss_profile.runs_dir()).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().any(|run| run.id != RUN && run.passed));
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        worker.shutdown().await;
+        return;
+    }
+
+    let head = if case == Case::ManualRetry {
+        let body = &posted[0];
+        assert!(
+            body.contains("Attempt 1: checks failed: `both-intents` (`lib::merge::keeps_ours`)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("Attempt 2: checks failed: `both-intents` (`lib::merge::keeps_theirs`)"),
+            "{body}"
+        );
+        assert!(
+            body.ends_with("`proofkin pr retry 7 --profile boss`"),
+            "{body}"
+        );
+        let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+        tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+        let answer = cli
+            .args(["pr", "retry", "7", "--profile", "boss"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            answer.status.success(),
+            "{}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
+        assert!(String::from_utf8_lossy(&answer.stdout).contains("Asked the pull request step"));
+        wait_for(case, "the manually requested update", || commented() == 2).await;
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        let retried = bare_git(&origin, &["rev-parse", BRANCH]);
+        assert_eq!(
+            bare_git(&origin, &["show", "-s", "--format=%P", &retried]),
+            format!("{signed} {base}")
+        );
+        retried
+    } else {
+        head
+    };
+
     reply(gh, "MERGED", "UNKNOWN", &base, &head);
     let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
     assert!(done.ok, "{case:?}: {}", done.output);
@@ -824,11 +1035,40 @@ async fn run_case(gh: &Path, case: Case) {
         .filter(|p| p.phase == Phase::PullRequest)
         .map(|p| p.text.as_str())
         .collect();
+    if case == Case::CheckTimeout {
+        let waiting = updates.iter().position(|text| {
+            text.contains("trying again at ")
+                && text.contains("UTC: the last try stopped for the machine: check both-intents timed out after 3s")
+        }).expect("the progress didn't show the check's timeout and retry time");
+        assert!(
+            updates[waiting + 1..]
+                .iter()
+                .any(|text| text.contains("merging main"))
+        );
+        assert_eq!(
+            progress
+                .iter()
+                .filter(|p| p.phase == Phase::Running)
+                .map(|p| p.attempt)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(1)],
+            "a machine stop must not spend an attempt",
+        );
+        assert!(
+            status_calls(gh)
+                .iter()
+                .all(|(_, status)| status["state"] != "failure")
+        );
+    }
     for base in std::iter::once(&base).chain(retry_base.iter()) {
         let start = format!("merging main at `{base}` into {BRANCH}");
         assert_eq!(
             updates.iter().filter(|text| text.contains(&start)).count(),
-            usize::from(case != Case::Off),
+            match case {
+                Case::CheckTimeout | Case::ManualRetry => 2,
+                Case::Off => 0,
+                _ => 1,
+            },
             "{updates:?}"
         );
     }

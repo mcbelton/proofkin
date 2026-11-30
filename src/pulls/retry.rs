@@ -1,0 +1,218 @@
+//! The boss keeps which run follows each pull request, including after the run stops.
+//! A live delegation holds a file lock, so the owner can reach it from another process.
+
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use super::Opened;
+use crate::Profile;
+use crate::plan::StepState;
+use crate::runs::RunRecord;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PullRef {
+    pub number: u64,
+    pub url: String,
+}
+
+impl From<&Opened> for PullRef {
+    fn from(opened: &Opened) -> Self {
+        Self {
+            number: opened.number,
+            url: opened.url.clone(),
+        }
+    }
+}
+
+fn pull_url(text: &str) -> Option<(reqwest::Url, u64)> {
+    let url = reqwest::Url::parse(text.trim_end_matches('/')).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let mut segments = url.path_segments()?;
+    let number: u64 = segments.next_back()?.parse().ok()?;
+    (number > 0 && segments.next_back() == Some("pull")).then_some((url, number))
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Receipt {
+    run: String,
+    step: String,
+    task: u64,
+    pull: PullRef,
+}
+
+fn receipt_path(dir: &Path, task: u64) -> PathBuf {
+    dir.join(format!("{task}.json"))
+}
+
+pub(crate) struct Watching {
+    _lock: File,
+    request: PathBuf,
+}
+
+impl Watching {
+    pub(crate) fn keep(
+        dir: &Path,
+        run: &str,
+        step: &str,
+        task: u64,
+        pull: &PullRef,
+    ) -> Result<Self> {
+        crate::profile::validate_name(run)?;
+        crate::profile::validate_name(step)?;
+        let (_, number) =
+            pull_url(&pull.url).context("the peer didn't report a pull request URL")?;
+        if number != pull.number {
+            bail!("the peer reported a different pull request number than its URL");
+        }
+        let receipt = Receipt {
+            run: run.to_owned(),
+            step: step.to_owned(),
+            task,
+            pull: pull.clone(),
+        };
+        std::fs::create_dir_all(dir)?;
+        let path = receipt_path(dir, task);
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("live"))?;
+        lock.try_lock()?;
+        crate::store::write_atomic(&path, &serde_json::to_vec(&receipt)?)?;
+        Ok(Self {
+            _lock: lock,
+            request: path.with_extension("retry"),
+        })
+    }
+
+    pub(crate) fn asked(&self) -> bool {
+        self.request.is_file()
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Err(error) = std::fs::remove_file(&self.request)
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("could not clear the pull request retry: {error}");
+        }
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub enum Requested {
+    Live(PullRef),
+    Stopped { run: String, pull: PullRef },
+}
+
+/// Send a live step a retry, or find the stopped run to resume. Pull request numbers
+/// are unique only within a repository; a URL also works and resolves any ambiguity.
+pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
+    let pr = pr.trim();
+    let (url, number) = if let Some((url, number)) = pull_url(pr) {
+        (Some(url), number)
+    } else {
+        let number = pr
+            .trim_start_matches('#')
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0);
+        (
+            None,
+            number.context("give a pull request number or its HTTPS URL")?,
+        )
+    };
+    let missing = || {
+        anyhow::anyhow!(
+            "no pull request step for {pr} in profile '{}'",
+            profile.name
+        )
+    };
+    let dir = profile.pull_retries_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
+        Err(error) => return Err(error).context("reading the profile's pull request steps"),
+    };
+    let mut matches = Vec::new();
+    let mut urls = BTreeSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let receipt: Receipt = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("reading pull request step in {}", path.display()))?;
+        if receipt.pull.number != number {
+            continue;
+        }
+        let Some((saved, _)) = pull_url(&receipt.pull.url) else {
+            continue;
+        };
+        if url.as_ref().is_some_and(|url| url != &saved) {
+            continue;
+        }
+        urls.insert(saved.to_string());
+        let lock = OpenOptions::new()
+            .write(true)
+            .open(path.with_extension("live"))?;
+        let live = match lock.try_lock() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(error)) => return Err(error).context("checking the live step"),
+        };
+        matches.push((live, receipt));
+    }
+    if urls.len() > 1 {
+        let urls: Vec<_> = urls.into_iter().collect();
+        bail!(
+            "pull request #{number} is in more than one repository; give its URL: {}",
+            urls.join(", ")
+        );
+    }
+    let (live, receipt) = matches
+        .into_iter()
+        .max_by_key(|(live, receipt)| (*live, receipt.task))
+        .ok_or_else(missing)?;
+    if live {
+        let path = receipt_path(&dir, receipt.task).with_extension("retry");
+        crate::store::write_atomic(&path, b"retry")?;
+        return Ok(Requested::Live(receipt.pull));
+    }
+    let run = RunRecord::load(&profile.runs_dir(), &receipt.run).with_context(|| {
+        format!(
+            "the pull request step is not running and run {} is not saved",
+            receipt.run
+        )
+    })?;
+    if !run.steps.iter().any(|record| {
+        record.step.id == receipt.step
+            && record.step.pr
+            && !matches!(record.state, StepState::Done { .. })
+    }) {
+        bail!(
+            "the pull request step of run {} already finished",
+            receipt.run
+        );
+    }
+    Ok(Requested::Stopped {
+        run: receipt.run,
+        pull: receipt.pull,
+    })
+}

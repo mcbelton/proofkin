@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::github::{GithubCredentials, Repo};
+use crate::pulls::maintenance::RetryRound;
 use crate::tracker::{Api, GhApi, Reply};
 
 const MAX_ROUNDS: usize = 3;
@@ -329,6 +330,8 @@ pub(crate) struct MaintenanceRounds {
     ids: HashSet<String>,
     tried: HashSet<String>,
     ci_heads: HashSet<String>,
+    pub(crate) ci_retries: HashMap<String, RetryRound>,
+    review_retries: HashMap<Vec<String>, RetryRound>,
     pub(crate) loaded: bool,
     pub(crate) ready: HashSet<String>,
 }
@@ -375,11 +378,16 @@ impl MaintenanceRounds {
             && !self.exhausted()
             && self.ci_heads.len() < MAX_CI_ROUNDS
             && !self.ci_heads.contains(head)
+            && !self.ci_retries.get(head).is_some_and(|retry| retry.done)
     }
 
-    pub(crate) fn start_ci(&mut self, head: &str) -> String {
+    pub(crate) fn record_ci(&mut self, head: &str) {
+        self.ci_retries.remove(head);
         self.ci_heads.insert(head.to_owned());
-        format!("{CI_MARKER}{head} -->")
+    }
+
+    pub(crate) fn review_retry(&mut self, threads: &[&ReviewThread]) -> &mut RetryRound {
+        self.review_retries.entry(review_key(threads)).or_default()
     }
 
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
@@ -387,13 +395,28 @@ impl MaintenanceRounds {
     }
 
     pub(crate) fn start(&mut self, threads: &[&ReviewThread]) -> ReviewRound {
+        let tried = review_key(threads);
+        self.review_retries.remove(&tried);
         let round = ReviewRound {
             id: uuid::Uuid::new_v4().simple().to_string(),
-            tried: threads.iter().map(|t| t.latest().to_owned()).collect(),
+            tried,
         };
         self.remember(&round);
         round
     }
+}
+
+pub(crate) fn ci_marker(head: &str) -> String {
+    format!("{CI_MARKER}{head} -->")
+}
+
+fn review_key(threads: &[&ReviewThread]) -> Vec<String> {
+    let mut ids: Vec<_> = threads
+        .iter()
+        .map(|thread| thread.latest().to_owned())
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn is_commit(head: &str) -> bool {

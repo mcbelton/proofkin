@@ -150,6 +150,10 @@ pub enum Message {
     TaskCancel {
         task_id: u64,
     },
+    /// Ask this pull request step to try its conflict update again.
+    PullRetry {
+        task_id: u64,
+    },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
         shares: Vec<ShareInfo>,
@@ -338,6 +342,9 @@ pub struct Progress {
     pub run: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<SubStep>,
+    /// The open pull request that this step can be asked to update again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<crate::pulls::retry::PullRef>,
 }
 
 impl Progress {

@@ -24,6 +24,7 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{ALPN, MachineInfo, Message, Origin, Phase, Progress, write_message};
+use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait, failed_checks};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
     CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
@@ -186,6 +187,8 @@ pub struct AgentConfig {
     /// restart (none: they start at 1). A peer still running a task from before must
     /// never take a new task for it, nor a plan resumed after a restart a new one's.
     pub task_ids: Option<PathBuf>,
+    /// Where this profile keeps the pull request steps it can ask to try again.
+    pub pull_retries: Option<crate::profile::Profile>,
     /// What it remembers when it serves tasks: the knowledge put in front of each, and
     /// the lessons its verified tasks teach it (see [`crate::factory::memory`]).
     pub memory: Option<Arc<crate::factory::memory::WorkerMemory>>,
@@ -226,6 +229,7 @@ impl AgentConfig {
             workiq_gateway: None,
             task_grace: TASK_GRACE,
             task_ids: None,
+            pull_retries: None,
             memory: None,
             owner_id: None,
             deployed: None,
@@ -677,6 +681,8 @@ struct ServedTasks {
     /// Keep a stopping task here (without its sender) until its result is ready.
     running: HashMap<TaskKey, Option<oneshot::Sender<TaskStop>>>,
     recent: HashMap<TaskKey, RecentResult>,
+    // Only the requester of a currently open pull request step can wake it.
+    pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>)>,
 }
 
 /// What serving a peer's task produced.
@@ -718,6 +724,46 @@ struct CancelOnDrop {
     armed: bool,
 }
 
+impl CancelOnDrop {
+    fn pull_run(&self) -> Option<(PathBuf, String, String)> {
+        let profile = self.inner.pull_retries.as_ref()?;
+        let pending = self.inner.pending.lock().unwrap();
+        let request = pending.get(&self.task_id)?.request.as_ref()?;
+        if let Message::TaskRequest {
+            task_id: _,
+            task,
+            origin: Some(origin),
+        } = request
+            && task
+                .pull_request
+                .as_ref()
+                .is_some_and(|ask| !ask.update_off)
+        {
+            return Some((
+                profile.pull_retries_dir(),
+                origin.run.clone()?,
+                origin.step.clone()?,
+            ));
+        }
+        None
+    }
+
+    fn send_pull_retry(&self) -> bool {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.peer)
+            .is_some_and(|peer| {
+                peer.tx
+                    .send(Message::PullRetry {
+                        task_id: self.task_id,
+                    })
+                    .is_ok()
+            })
+    }
+}
+
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if !self.armed {
@@ -756,15 +802,41 @@ impl Delegation {
 
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
     pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
+        let mut run = self.guard.pull_run();
+        let task = self.guard.task_id;
+        let mut keep = |progress: &Progress| {
+            let pull = progress.pull.as_ref()?;
+            let (dir, run, step) = run.take()?;
+            match crate::pulls::retry::Watching::keep(&dir, &run, &step, task, pull) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    eprintln!(
+                        "could not keep the pull request for run {run}, step {step}: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        let mut watch: Option<crate::pulls::retry::Watching> = None;
+        let mut retry = tokio::time::interval(Duration::from_secs(1));
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
-                Some(progress) = self.progress.recv() => on_progress(progress),
+                Some(progress) = self.progress.recv() => {
+                    watch = watch.or_else(|| keep(&progress));
+                    on_progress(progress);
+                }
+                _ = retry.tick(), if watch.is_some() => {
+                    if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
+                        watch.clear();
+                    }
+                }
             }
         };
         // The reply and progress use separate channels. Deliver facts already queued
         // for this task even when the reply was selected first.
         while let Ok(progress) = self.progress.try_recv() {
+            watch = watch.or_else(|| keep(&progress));
             on_progress(progress);
         }
         self.guard.armed = false;
@@ -1035,6 +1107,7 @@ struct Inner {
     /// file always ends up with the latest value.
     task_ids: Option<PathBuf>,
     task_ids_write: Mutex<()>,
+    pull_retries: Option<crate::profile::Profile>,
     /// Tasks (and approval requests) left running when this agent stops (see
     /// [`Agent::keep_on_exit`]).
     kept: Mutex<HashSet<u64>>,
@@ -1160,6 +1233,7 @@ impl Agent {
             next_task_id: AtomicU64::new(first_task_id(config.task_ids.as_deref())),
             task_ids: config.task_ids,
             task_ids_write: Mutex::new(()),
+            pull_retries: config.pull_retries,
             kept: Mutex::new(HashSet::new()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
@@ -1913,7 +1987,7 @@ impl Agent {
     pub fn send_task(
         &self,
         peer: EndpointId,
-        task: LlmTask,
+        mut task: LlmTask,
         origin: Option<Origin>,
     ) -> Result<Delegation> {
         let task_id = self.inner.new_task_id();
@@ -1947,6 +2021,7 @@ impl Agent {
                 handle.name
             );
         }
+        self.name_pull_retry_profile(&mut task);
         let request = Message::TaskRequest {
             task_id,
             task: Box::new(task),
@@ -2104,6 +2179,14 @@ impl Agent {
         self.await_reply(target, task_id, rx).await
     }
 
+    fn name_pull_retry_profile(&self, task: &mut LlmTask) {
+        if let Some(ask) = &mut task.pull_request
+            && let Some(profile) = &self.inner.pull_retries
+        {
+            ask.retry_profile = Some(profile.name.clone());
+        }
+    }
+
     /// Waits again for task `task_id`, which this agent gave `peer` before it restarted
     /// (see [`crate::plan::Resume`]): the same request goes to `peer` again, now or when
     /// it connects, and `peer` answers it as a re-sent request: it goes on with the task
@@ -2113,9 +2196,10 @@ impl Agent {
         &self,
         peer: EndpointId,
         task_id: u64,
-        task: LlmTask,
+        mut task: LlmTask,
         origin: Option<Origin>,
     ) -> Delegation {
+        self.name_pull_retry_profile(&mut task);
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
@@ -3109,6 +3193,7 @@ impl Inner {
             .retain(|_, (_, _, at)| at.elapsed() < RECENT_RESULTS);
         served.recent.insert(key, (task, result, Instant::now()));
         served.running.remove(&key);
+        served.pulls.remove(&key);
     }
 
     /// Stops the tasks `peer` asked this agent to run (its task grace expired).
@@ -3176,7 +3261,14 @@ impl Inner {
     }
 
     /// Reports progress to the requester and keeps the last live update for a reconnect.
-    fn send_progress(&self, peer: &EndpointId, task_id: u64, progress: Progress) {
+    fn send_progress(&self, peer: &EndpointId, task_id: u64, mut progress: Progress) {
+        progress.pull = self
+            .served
+            .lock()
+            .unwrap()
+            .pulls
+            .get(&(*peer, task_id))
+            .map(|(pull, _)| pull.clone());
         if progress.retro.is_none() {
             self.last_progress
                 .lock()
@@ -3981,6 +4073,7 @@ impl Inner {
                     &signed,
                     head,
                     &reviewing,
+                    ask.retry_profile.as_deref().unwrap_or(from),
                 )
                 .await;
             let merged = state == "MERGED";
@@ -4079,9 +4172,18 @@ impl Inner {
         signed: &Evidence,
         mut head: String,
         reviewing: &[&str],
+        boss: &str,
     ) -> String {
         if matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
             return opened.state.clone();
+        }
+        let retry_signal = Arc::new(Notify::new());
+        if !ask.update_off {
+            self.served
+                .lock()
+                .unwrap()
+                .pulls
+                .insert((*id, task_id), (opened.into(), Arc::clone(&retry_signal)));
         }
         self.send_progress(
             id,
@@ -4119,7 +4221,7 @@ impl Inner {
         let mut copilot_head = head.clone();
         let mut copilot_done = None;
         let mut unasked_push = false;
-        let mut tried = HashSet::new();
+        let mut tried: HashMap<String, RetryRound> = HashMap::new();
         let mut round_watch = None;
         let mut review_note = String::new();
         let mut ci_note = String::new();
@@ -4131,8 +4233,18 @@ impl Inner {
             report: &progress,
             warned: false,
         };
+        let report_retry = |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration| {
+            report(last_wait, &wait.message());
+            *poll_after = (*poll_after).min(wait.remaining());
+        };
+        let mut poll_after = pulls.poll();
+        let mut retry_requested = false;
         loop {
-            tokio::time::sleep(pulls.poll()).await;
+            retry_requested |= tokio::select! {
+                () = tokio::time::sleep(poll_after) => false,
+                () = retry_signal.notified() => true,
+            };
+            poll_after = pulls.poll();
             let now = match pulls.status(&share.name, opened.number).await {
                 Ok(now) => now,
                 Err(error) => {
@@ -4235,23 +4347,38 @@ impl Inner {
             {
                 // GitHub's baseRefOid need not follow the base branch's head.
                 match self.fetch_pull_base(pulls, id, share, &conflict.base).await {
-                    Ok(base) if tried.insert(base.commit.clone()) => {
-                        last_wait.clear();
-                        pushed = self
-                            .update_pull_branch(
-                                pulls,
-                                id,
-                                task_id,
-                                share,
-                                opened,
-                                conflict,
-                                base,
-                                signed,
-                                &mut statuses,
-                            )
-                            .await;
+                    Ok(base) => {
+                        let retry = tried.entry(base.commit.clone()).or_default();
+                        if std::mem::take(&mut retry_requested) && retry.already_tried() {
+                            *retry = RetryRound::default();
+                        }
+                        if let Some(wait) = retry.waiting() {
+                            report_retry(wait, &mut last_wait, &mut poll_after);
+                            continue;
+                        }
+                        if !retry.done {
+                            last_wait.clear();
+                            pushed = self
+                                .update_pull_branch(
+                                    pulls,
+                                    id,
+                                    task_id,
+                                    share,
+                                    opened,
+                                    conflict,
+                                    base,
+                                    signed,
+                                    retry,
+                                    boss,
+                                    &mut statuses,
+                                )
+                                .await;
+                            if !retry.done {
+                                report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
+                                continue;
+                            }
+                        }
                     }
-                    Ok(_) => (),
                     Err(error) => waiting.push(
                         crate::redact::redact(&format!(
                             "the base branch `{}` to be fetched ({error:#})",
@@ -4260,13 +4387,15 @@ impl Inner {
                         .0,
                     ),
                 }
+            } else {
+                retry_requested = false;
             }
             if pushed.is_none()
                 && !ask.comments_off
                 && let Some(snapshot) = &snapshot
             {
                 let before = review_note.clone();
-                pushed = self
+                match self
                     .poll_pull_reviews(
                         pulls,
                         id,
@@ -4281,7 +4410,14 @@ impl Inner {
                         snapshot,
                         &mut statuses,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(commit) => pushed = commit,
+                    Err(wait) => {
+                        report_retry(&wait, &mut last_wait, &mut poll_after);
+                        continue;
+                    }
+                }
                 if before != review_note {
                     last_wait.clear();
                 }
@@ -4294,7 +4430,11 @@ impl Inner {
             {
                 match pulls.failed_check(&share.name, opened.number, &head).await {
                     Ok(Some(check)) => {
-                        let marker = rounds.start_ci(&head);
+                        let retry = rounds.ci_retries.entry(head.clone()).or_default();
+                        if let Some(wait) = retry.waiting() {
+                            report_retry(wait, &mut last_wait, &mut poll_after);
+                            continue;
+                        }
                         pushed = self
                             .fix_pull_ci(
                                 pulls,
@@ -4305,10 +4445,17 @@ impl Inner {
                                 tip,
                                 signed,
                                 &check,
-                                &marker,
+                                retry,
                                 &mut statuses,
                             )
                             .await;
+                        if !retry.done {
+                            report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
+                            continue;
+                        }
+                        if !retry.machine_exhausted() {
+                            rounds.record_ci(&head);
+                        }
                         last_wait.clear();
                     }
                     Ok(None) => ci_note.clear(),
@@ -4469,7 +4616,7 @@ impl Inner {
         last_note: &mut String,
         reviews: &ReviewThreads,
         statuses: &mut PullStatuses<'_>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, RetryWait> {
         let ignored = match reviews.ignored {
             0 => String::new(),
             1 => "; 1 review thread from another account left alone".into(),
@@ -4497,13 +4644,13 @@ impl Inner {
             if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
                 report(&manual);
             }
-            return None;
+            return Ok(None);
         }
         if !owns_head {
             report(&format!(
                 "{manual}: the pull request's head isn't the step's work"
             ));
-            return None;
+            return Ok(None);
         }
         if self
             .executor
@@ -4511,32 +4658,45 @@ impl Inner {
             .is_none_or(|e| e.providers().is_empty())
         {
             report("review comments need a person: this agent serves no model provider");
-            return None;
+            return Ok(None);
         }
-        let round = rounds.start(&pending);
+        let retry = rounds.review_retry(&pending);
+        if let Some(wait) = retry.waiting() {
+            return Err(wait.clone());
+        }
+        if retry.done {
+            return Ok(None);
+        }
         report(&format!("addressing {} review comments", pending.len()));
-        let (head, summary) = match self
+        let (head, summary, count) = match self
             .address_pull_reviews(
-                pulls, id, task_id, share, opened, tip, signed, &pending, statuses,
+                pulls, id, task_id, share, opened, tip, signed, &pending, retry, statuses,
             )
             .await
         {
-            Ok(result) => result,
+            Ok((head, summary)) => (head, summary, true),
+            Err(error) if retry.defer(&error, pulls) => {
+                return Err(retry.scheduled().clone());
+            }
             Err(error) => {
                 let summary = format!("review comments need a person: {error:#}");
                 statuses
                     .set(&tip.commit, CommitStatus::Failure, &summary)
                     .await;
-                (None, summary)
+                (None, summary, !error.is::<MachineStop>())
             }
         };
         let summary = crate::redact::redact(&summary).0;
-        let body = format!("{summary}\n\n{}", round.marker());
+        let body = if count {
+            format!("{summary}\n\n{}", rounds.start(&pending).marker())
+        } else {
+            summary.clone()
+        };
         match pulls.comment(&share.name, &tip.id, &body).await {
             Ok(()) => report(&summary),
             Err(error) => report(&format!("{summary}; couldn't comment on GitHub: {error:#}")),
         }
-        head
+        Ok(head)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4550,6 +4710,7 @@ impl Inner {
         tip: &PullHead,
         signed: &Evidence,
         threads: &[&ReviewThread],
+        retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
     ) -> Result<(Option<String>, String)> {
         let plural = if threads.len() == 1 { "" } else { "s" };
@@ -4587,6 +4748,8 @@ impl Inner {
                 &wt,
                 PullTask::Reviews(threads),
                 signed,
+                retry,
+                pulls.maintenance_check_timeout(),
             )
             .await?;
 
@@ -4720,7 +4883,7 @@ impl Inner {
         tip: &PullHead,
         signed: &Evidence,
         check: &FailedCheck,
-        marker: &str,
+        retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
@@ -4755,7 +4918,17 @@ impl Inner {
             .await?;
             let prompt = check.prompt(&check.log(&repo, &creds).await?);
             let fixed = self
-                .run_pull_task(id, task_id, access, &active, &wt, PullTask::Ci(&prompt), signed)
+                .run_pull_task(
+                    id,
+                    task_id,
+                    access,
+                    &active,
+                    &wt,
+                    PullTask::Ci(&prompt),
+                    signed,
+                    retry,
+                    pulls.maintenance_check_timeout(),
+                )
                 .await?;
             let current = pulls.status(&share.name, opened.number).await?;
             if current.head.as_ref() != Some(tip) {
@@ -4803,6 +4976,13 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             Ok::<_, anyhow::Error>((commit, summary))
         }
         .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| retry.defer(error, pulls))
+        {
+            return None;
+        }
+        retry.done = true;
         let (head, summary) = match result {
             Ok((commit, summary)) => {
                 statuses
@@ -4818,11 +4998,16 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 (None, summary)
             }
         };
-        let body = format!(
-            "{summary}
+        let body = if retry.machine_exhausted() {
+            summary.clone()
+        } else {
+            let marker = reviews::ci_marker(&tip.commit);
+            format!(
+                "{summary}
 
 {marker}"
-        );
+            )
+        };
         match pulls.comment(&share.name, &tip.id, &body).await {
             Ok(()) => report(&summary),
             Err(error) => {
@@ -4880,6 +5065,8 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         conflict: &Conflict,
         fetched: FetchedPullBase,
         signed: &Evidence,
+        retry: &mut RetryRound,
+        boss: &str,
         statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let FetchedPullBase {
@@ -4891,6 +5078,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         let base = &conflict.base;
         let target = format!("{base} at `{fetched}`");
         let branch = &conflict.branch;
+        retry.done = true;
         let original = signed.git.as_ref().and_then(|git| git.commit.as_deref())?;
         progress(&format!("merging {target} into {branch}"));
         statuses
@@ -4949,6 +5137,8 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         &wt,
                         PullTask::Conflicts(&merge),
                         signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
                     )
                     .await?;
                 (
@@ -4989,6 +5179,13 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             Ok::<_, anyhow::Error>(Some((commit, note, local)))
         }
         .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| retry.defer(error, pulls))
+        {
+            return None;
+        }
+        let failures = std::mem::take(&mut retry.failures);
         let (head, comment, report) = match result {
             Ok(Some((commit, note, local))) => {
                 let report = match local {
@@ -5031,7 +5228,35 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     )
                     .await;
                 let note = format!("conflicts with {target}{where_}: they need resolving by hand");
-                (None, note.clone(), format!("{note} ({error:#})"))
+                let mut comment = note.clone();
+                for (index, failure) in failures.into_iter().enumerate() {
+                    comment += &format!(
+                        "
+
+Attempt {}: {failure}.",
+                        index + 1
+                    );
+                }
+                if error.is::<MachineStop>() {
+                    comment += &format!(
+                        "
+
+All three machine tries stopped. The last stopped because {}.",
+                        crate::runs::one_line(&format!("{error:#}")),
+                    );
+                }
+                let boss = if crate::profile::name_ok(boss) {
+                    boss
+                } else {
+                    "<boss>"
+                };
+                comment += &format!(
+                    "
+
+Try again: `proofkin pr retry {} --profile {boss}`",
+                    opened.number
+                );
+                (None, comment, format!("{note} ({error:#})"))
             }
         };
         let report = crate::redact::redact(&report).0;
@@ -5075,6 +5300,8 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         wt: &Worktree,
         work: PullTask<'_>,
         signed: &Evidence,
+        retry: &mut RetryRound,
+        check_timeout: Duration,
     ) -> Result<VerifiedPullTask> {
         let executor = self
             .executor
@@ -5155,8 +5382,12 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         } else {
             None
         };
+        let first = 1 + u32::try_from(retry.failures.len()).expect("at most two attempts");
+        if let Some(failure) = retry.failures.last() {
+            task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
+        }
         let work = async {
-            for used in 1..=attempts {
+            for used in first..=attempts {
                 let progress = Progress {
                     attempt: Some(used),
                     attempts: Some(attempts),
@@ -5188,7 +5419,14 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 };
                 let ran = match ran {
                     Ok(ran) => ran,
+                    Err(error)
+                        if error.is::<crate::llm::ModelTimeout>()
+                            || error.is::<tokio::time::error::Elapsed>() =>
+                    {
+                        return Err(MachineStop(format!("the model timed out: {error:#}")).into());
+                    }
                     Err(error) if used < attempts => {
+                        retry.failures.push("the model didn't finish".to_owned());
                         let changes = if activity.is_some() {
                             match wt.diff_stat().await {
                                 Ok(stat) => Some(stat),
@@ -5215,13 +5453,18 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         );
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        retry.failures.push("the model didn't finish".to_owned());
+                        return Err(error);
+                    }
                 };
                 let (changed, markers) = work.stage(wt, &workspace).await?;
                 if !markers.is_empty() {
                     let named = markers_named(&markers);
+                    let why = format!("conflict markers are left in {named}");
+                    retry.failures.push(why.clone());
                     if used == attempts {
-                        bail!("conflict markers are left in {named}");
+                        bail!("{why}");
                     }
                     task.prompt = crate::evidence::markers_prompt(&asked, &named, false);
                     continue;
@@ -5229,6 +5472,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 let answers = match work.answers(&ran.output, changed) {
                     Ok(answers) => answers,
                     Err(error) if used < attempts => {
+                        retry.failures.push(format!("{error:#}"));
                         task.prompt = crate::evidence::resume_prompt(
                             &asked,
                             &format!("{error:#}"),
@@ -5238,23 +5482,30 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                         );
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        retry.failures.push(format!("{error:#}"));
+                        return Err(error);
+                    }
                 };
                 let tree = wt.resolution_tree().await?;
                 let results = self
-                    .run_task_checks(id, task_id, &ctx.workspace, &checks, used, attempts)
+                    .run_task_checks(
+                        id,
+                        task_id,
+                        &ctx.workspace,
+                        &checks,
+                        (used, attempts),
+                        check_timeout,
+                    )
                     .await;
                 if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
-                    bail!("{why}");
+                    return Err(MachineStop(why).into());
                 }
                 if results.iter().any(|r| !r.passed) {
+                    let why = failed_checks(&results);
+                    retry.failures.push(why.clone());
                     if used == attempts {
-                        let failed = results
-                            .iter()
-                            .filter(|r| !r.passed)
-                            .map(|r| r.name.as_str())
-                            .collect::<Vec<_>>();
-                        bail!("checks failed: {}", failed.join(", "));
+                        bail!("{why}");
                     }
                     task.prompt = retry_prompt(&asked, &results);
                     continue;
@@ -5289,8 +5540,10 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
             tokio::time::timeout(Duration::from_secs(limit), work)
                 .await
-                .with_context(|| {
-                    format!("the model's {label} task reached the agent's time limit")
+                .map_err(|_| {
+                    MachineStop(format!(
+                        "the model's {label} task reached the agent's time limit"
+                    ))
                 })?
         } else {
             work.await
@@ -5781,9 +6034,10 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         task_id: u64,
         workspace: &Path,
         checks: &[(&String, Option<&String>)],
-        used: u32,
-        attempts: u32,
+        attempt: (u32, u32),
+        timeout: Duration,
     ) -> Vec<CheckResult> {
+        let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
         for (i, (name, command)) in checks.iter().enumerate() {
             let mut text = match attempts {
@@ -5814,7 +6068,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             };
             let result = match command {
                 Some(command) => {
-                    run_check_reporting(name, command, workspace, CHECK_TIMEOUT, |state| {
+                    run_check_reporting(name, command, workspace, timeout, |state| {
                         report(match state {
                             CheckProgress::Waiting(n) => crate::check_slots::waiting_text(n),
                             CheckProgress::Starting => text.clone(),
@@ -6205,7 +6459,14 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 }
             }
             results = self
-                .run_task_checks(id, task_id, &ctx.workspace, &checks, used, attempts)
+                .run_task_checks(
+                    id,
+                    task_id,
+                    &ctx.workspace,
+                    &checks,
+                    (used, attempts),
+                    CHECK_TIMEOUT,
+                )
                 .await;
             for result in &results {
                 report(
@@ -6914,6 +7175,13 @@ async fn run_connection(
                         .and_then(Option::take);
                     if let Some(cancel) = cancel {
                         let _ = cancel.send(TaskStop::Requested);
+                    }
+                }
+                Message::PullRetry { task_id } => {
+                    if let Some((_, signal)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        signal.notify_one();
                     }
                 }
                 Message::TaskResult {
