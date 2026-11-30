@@ -372,17 +372,19 @@ pub struct Summary {
     pub labels: Vec<String>,
 }
 
-/// How many results a `retrieve` result holds, how many `audience` would not get, and their
-/// labels. `None` when the result has no results list (an `ask` answer, an error).
+/// How many retrieval hits the answer holds, how many `audience` would not get, and their
+/// labels. Entries with `statusCode` but no `contentProtection` are `fetch` entries, not hits.
+/// `None` when there is no results list or a nonempty list has no hits.
 pub fn summarize(result: &ToolResult, audience: &Audience) -> Option<Summary> {
     let structured = result.structured_content.as_ref()?;
     let inner = vendor_object(structured).unwrap_or(structured);
     let results = inner.get("results")?.as_array()?;
-    let mut summary = Summary {
-        results: results.len(),
-        ..Summary::default()
-    };
+    let mut summary = Summary::default();
     for value in results {
+        if value.get("statusCode").is_some() && value.get("contentProtection").is_none() {
+            continue;
+        }
+        summary.results += 1;
         let label = label_of(value);
         let allowed =
             protection(value, audience) == Protection::Allowed && audience.allows_label(&label);
@@ -395,7 +397,7 @@ pub fn summarize(result: &ToolResult, audience: &Audience) -> Option<Summary> {
         }
     }
     summary.labels.sort();
-    Some(summary)
+    (results.is_empty() || summary.results > 0).then_some(summary)
 }
 
 /// The prompt section for a `retrieve` result, for `audience`, with at most `cap` characters
@@ -1009,6 +1011,42 @@ mod tests {
         let missing = tool_result(json!({ (RETRIEVAL_TYPE): { "stoppedReason": "completed" } }));
         let section = retrieval_section(&missing, &Audience::Local, DEFAULT_CAP).unwrap();
         assert!(section.text.is_empty());
+    }
+
+    #[test]
+    fn a_fetch_answer_has_no_retrieval_summary() {
+        let result = tool_result(json!({
+            "results": [{ "data": { "displayName": "Inbox" }, "statusCode": 200 }],
+            "@workiq.untrustedContent": "Untrusted source content.",
+            "sessionId": "fetch-1",
+        }));
+        assert_eq!(summarize(&result, &Audience::Local), None);
+    }
+
+    #[test]
+    fn only_retrieval_hits_are_counted_in_a_mixed_results_list() {
+        let result = retrieval(json!([
+            { "data": { "displayName": "Inbox" }, "statusCode": 200 },
+            { "statusCode": 200, "contentProtection": "allowed", "sensitivityLabel": "General" },
+            document("missing", None, Some("Public"), 0.9),
+        ]));
+        assert_eq!(
+            summarize(&result, &Audience::Local),
+            Some(Summary {
+                results: 2,
+                withheld: 1,
+                labels: vec!["General".into(), "Public".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_results_list_counts_zero_results() {
+        let result = retrieval(json!([]));
+        assert_eq!(
+            summarize(&result, &Audience::Local),
+            Some(Summary::default())
+        );
     }
 
     #[test]

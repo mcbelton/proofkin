@@ -700,20 +700,23 @@ fn shown(name: &str, result: &ToolResult, audience: &Audience) -> Result<String>
     }
 }
 
-/// Whether a result anywhere says it may not be handed out: a `contentProtection` other than
-/// `allowed`, or results the content policy would withhold.
+/// Whether the answer has a `contentProtection` mark other than `allowed` anywhere (even
+/// inside fetched entities), or contains retrieval hits the content policy would withhold.
 fn withheld_anywhere(result: &ToolResult) -> bool {
-    fn protected(value: &Value) -> bool {
+    fn has_withholding_mark(value: &Value) -> bool {
         match value {
             Value::Object(map) => map.iter().any(|(key, v)| {
                 (key == "contentProtection" && v.as_str().map(str::trim) != Some("allowed"))
-                    || protected(v)
+                    || has_withholding_mark(v)
             }),
-            Value::Array(items) => items.iter().any(protected),
+            Value::Array(items) => items.iter().any(has_withholding_mark),
             _ => false,
         }
     }
-    result.structured_content.as_ref().is_some_and(protected)
+    result
+        .structured_content
+        .as_ref()
+        .is_some_and(has_withholding_mark)
         || summarize(result, &Audience::Local).is_some_and(|s| s.withheld > 0)
 }
 
@@ -749,6 +752,43 @@ mod tests {
         let named = vec!["ask".to_owned(), "do_action".to_owned()];
         assert_eq!(session_tools(&named, &Audience::Local, true), named);
         assert_eq!(session_tools(&named, &Audience::Local, false), ["ask"]);
+    }
+
+    fn inbox_fetch_answer() -> ToolResult {
+        ToolResult {
+            content: Vec::new(),
+            structured_content: Some(json!({
+                "results": [{
+                    "data": {
+                        "@odata.context": "$metadata#mailFolders/$entity",
+                        "id": "folder-inbox",
+                        "displayName": "Inbox",
+                        "unreadItemCount": 3,
+                        "totalItemCount": 12,
+                    },
+                    "statusCode": 200,
+                }],
+                "@workiq.untrustedContent": "Untrusted source content.",
+                "sessionId": "fetch-1",
+            })),
+            is_error: false,
+            ids: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_unmarked_fetch_answer_reaches_the_owners_task() {
+        let text = shown("fetch", &inbox_fetch_answer(), &Audience::Local).unwrap();
+        assert!(text.contains("Inbox"), "{text}");
+    }
+
+    #[test]
+    fn a_block_inside_fetched_data_withholds_the_answer() {
+        let mut result = inbox_fetch_answer();
+        let structured = result.structured_content.as_mut().unwrap();
+        structured["results"][0]["data"]["contentProtection"] = json!("blocked");
+        let error = shown("fetch", &result, &Audience::Local).unwrap_err();
+        assert!(error.to_string().contains("contentProtection"), "{error}");
     }
 
     #[tokio::test]
