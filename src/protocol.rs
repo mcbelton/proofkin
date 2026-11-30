@@ -94,6 +94,10 @@ pub enum Message {
         /// so another worker may take it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         refused: bool,
+        /// Why the worker stopped after starting the task, rather than finishing it.
+        /// Older peers omit this. Any kept patch uses the same `patch` field as a success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped: Option<String>,
         /// The model that did the work, as its provider said (older peers don't say).
         /// The worker also names it in the signed output's evidence summary.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +120,9 @@ pub enum Message {
         slots: u32,
         #[serde(default)]
         yours: u32,
+        /// Shared by the agents using this Proofkin home. Older agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<MachineInfo>,
     },
     /// Asks a team member to approve a plan step; answered with `TaskResult`
     /// (`ok` = approved) and withdrawn with `TaskCancel`.
@@ -176,6 +183,36 @@ pub enum Message {
     /// A message type from a newer version; ignored so mixed versions keep working.
     #[serde(other)]
     Unknown,
+}
+
+/// A report for one Proofkin home, not just for the peer sending it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    /// A randomly generated UUID, not a host name or address.
+    pub id: String,
+    pub tasks_running: u32,
+    pub checks_running: u32,
+    pub checks_waiting: u32,
+}
+
+impl MachineInfo {
+    /// Running checks may already be part of running tasks. Only the wait adds load.
+    pub(crate) fn load(&self) -> u64 {
+        u64::from(self.tasks_running) + u64::from(self.checks_waiting)
+    }
+
+    pub fn summary(&self) -> String {
+        let plural = |n| if n == 1 { "" } else { "s" };
+        let tasks = self.tasks_running;
+        let running = self.checks_running;
+        let waiting = self.checks_waiting;
+        format!(
+            "{tasks} task{} running, {running} check{} running, {waiting} check{} waiting for a slot",
+            plural(tasks),
+            plural(running),
+            plural(waiting)
+        )
+    }
 }
 
 /// A factory release a peer publishes, as its catalog lists it: what it is for, the most
@@ -495,6 +532,7 @@ mod tests {
             serde_json::from_str::<Message>(old).unwrap(),
             Message::TaskResult {
                 refused: false,
+                stopped: None,
                 model: None,
                 usage: None,
                 ..
@@ -507,6 +545,7 @@ mod tests {
             evidence: None,
             patch: None,
             refused: false,
+            stopped: None,
             model: Some("claude-sonnet-5.5".into()),
             usage: Some(Usage {
                 input_tokens: Some(1200),
@@ -529,9 +568,41 @@ mod tests {
                 running: 2,
                 queued: 1,
                 slots: 2,
-                yours: 0
+                yours: 0,
+                machine: None,
             }
         );
+    }
+
+    #[test]
+    fn a_stopped_result_carries_its_patch_outside_the_signed_record() {
+        let key = iroh::SecretKey::generate();
+        let output = "check test timed out after 1800s";
+        let evidence = Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            "worker",
+            key.public(),
+            key.public(),
+            1,
+        )
+        .sign(output, &key);
+        let message = Message::TaskResult {
+            task_id: 1,
+            ok: false,
+            output: output.into(),
+            evidence: Some(Box::new(evidence)),
+            patch: Some("diff of kept changes".into()),
+            refused: false,
+            stopped: Some(output.into()),
+            model: None,
+            usage: None,
+        };
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["stopped"], output);
+        assert_eq!(json["patch"], "diff of kept changes");
+        assert!(json["evidence"].get("stopped").is_none());
+        assert!(json["evidence"].get("patch").is_none());
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), message);
     }
 
     #[test]

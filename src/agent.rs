@@ -16,12 +16,13 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 
 use crate::audit::{AuditEntry, AuditLog, Outcome, QuestionFailure};
 use crate::chat_context as context;
+use crate::check_slots::{Machine, RunningTask, machine_id};
 use crate::evidence::{
-    CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, MAX_ATTEMPTS, retry_prompt,
-    run_built_in, run_check_reporting, sha256_hex,
+    CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit, MAX_ATTEMPTS,
+    retry_prompt, run_built_in, run_check_reporting, sha256_hex,
 };
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
+use crate::protocol::{ALPN, MachineInfo, Message, Origin, Phase, Progress, write_message};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
     CheckedWork, Conflict, CopilotReview, FailedCheck, Opened, PullHead, PullRequestAsk,
@@ -76,6 +77,8 @@ struct VerifiedPullTask {
 
 /// Maximum number of peer-delegated tasks an agent runs at once; more are queued.
 pub const MAX_CONCURRENT_TASKS: usize = 2;
+/// Check slots and other profiles' running tasks can change between our own tasks.
+const MACHINE_LOAD_INTERVAL: Duration = Duration::from_secs(1);
 const HOUR: Duration = Duration::from_secs(3600);
 /// How long a dropped peer may take to reconnect before `PeerDisconnected` is reported.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
@@ -125,6 +128,9 @@ pub struct AgentConfig {
     pub shares: ShareStore,
     /// The profile's repository links, if any, to describe those folders to peers.
     pub repos_path: Option<PathBuf>,
+    /// The Proofkin home shared by check slots and machine load reports. None for agents
+    /// that don't use a Proofkin home.
+    pub machine_home: Option<PathBuf>,
     /// For a digital worker: the owner profile, shown to peers.
     pub owner: Option<String>,
     /// What this agent is for, shown to peers.
@@ -180,6 +186,7 @@ impl AgentConfig {
             audit: None,
             shares: ShareStore::default(),
             repos_path: None,
+            machine_home: None,
             owner: None,
             role: None,
             models: crate::models::Models::new(),
@@ -213,7 +220,7 @@ pub enum Event {
     PeerRejected {
         id: EndpointId,
     },
-    /// A peer's load changed (see [`PeerInfo::load`]).
+    /// A peer's load or its machine's load changed (see [`PeerInfo::load`]).
     PeerBusy {
         id: EndpointId,
     },
@@ -555,6 +562,8 @@ pub struct PeerInfo {
     pub agent: Option<String>,
     /// How busy it says it is (newer peers report it).
     pub load: Option<PeerLoad>,
+    /// The machine it shares with other profiles in its Proofkin home, if it says.
+    pub machine: Option<MachineInfo>,
     /// Its providers' default models and the ones tasks may ask for (empty: it didn't
     /// say, as older peers don't, or any model).
     pub models: crate::models::Models,
@@ -573,6 +582,7 @@ struct PeerHandle {
     role: Option<String>,
     agent: Option<String>,
     load: Option<PeerLoad>,
+    machine: Option<MachineInfo>,
     models: crate::models::Models,
     offers: crate::models::Offers,
     private_chat: bool,
@@ -627,6 +637,7 @@ struct Served {
     patch: Option<String>,
     /// It did what was asked: every check passed (or the team run passed).
     ok: bool,
+    stopped: Option<String>,
     /// The model that did the work, if the provider said (none for a team step).
     model: Option<String>,
     /// What its model runs used, as the provider reported it (all its attempts').
@@ -733,10 +744,17 @@ struct WaitingTask {
     ready: oneshot::Sender<()>,
 }
 
+struct HeldTask {
+    folder: Option<String>,
+    _machine: Option<RunningTask>,
+}
+
 #[derive(Default)]
 struct Slots {
     queue: VecDeque<WaitingTask>,
-    holding: HashMap<TaskId, Option<String>>,
+    holding: HashMap<TaskId, HeldTask>,
+    machine: Option<MachineInfo>,
+    machine_load_failed: bool,
 }
 
 impl Slots {
@@ -746,12 +764,12 @@ impl Slots {
         let editing = self
             .holding
             .values()
-            .filter(|f| f.as_deref() == Some(folder))
+            .filter(|task| task.folder.as_deref() == Some(folder))
             .count();
         (editing >= limit.get() as usize).then_some(folder)
     }
 
-    fn fill(&mut self, shares: &ShareStore) {
+    fn fill(&mut self, shares: &ShareStore, machine: Option<&Machine>) {
         while self.holding.len() < MAX_CONCURRENT_TASKS {
             // Take the oldest runnable task without reserving a slot for a blocked folder.
             let Some(index) = self
@@ -763,9 +781,43 @@ impl Slots {
             };
             let task = self.queue.remove(index).expect("index in the queue");
             if task.ready.send(()).is_ok() {
-                self.holding.insert(task.id, task.folder);
+                let running = machine.and_then(|m| match m.start_task() {
+                    Ok(running) => Some(running),
+                    Err(error) => {
+                        eprintln!("could not track a task's machine load: {error:#}");
+                        None
+                    }
+                });
+                self.holding.insert(
+                    task.id,
+                    HeldTask {
+                        folder: task.folder,
+                        _machine: running,
+                    },
+                );
             }
         }
+    }
+
+    fn refresh_machine(&mut self, machine: Option<&Machine>) -> bool {
+        let Some(machine) = machine else { return false };
+        let next = match machine.load() {
+            Ok(Some(load)) => {
+                self.machine_load_failed = false;
+                Some(load)
+            }
+            Ok(None) => return false,
+            Err(error) => {
+                if !self.machine_load_failed {
+                    eprintln!("could not read machine load: {error:#}");
+                    self.machine_load_failed = true;
+                }
+                None
+            }
+        };
+        let changed = self.machine != next;
+        self.machine = next;
+        changed
     }
 
     fn queue_reports(&self, shares: &ShareStore, agent: &str) -> Vec<(TaskId, String)> {
@@ -795,7 +847,7 @@ impl Slots {
             .collect()
     }
 
-    fn load_for(&self, peer: &EndpointId) -> Message {
+    fn load_for(&self, peer: &EndpointId, serves: bool) -> Message {
         let yours = self
             .queue
             .iter()
@@ -806,8 +858,13 @@ impl Slots {
         Message::Load {
             running: self.holding.len() as u32,
             queued: self.queue.len() as u32,
-            slots: MAX_CONCURRENT_TASKS as u32,
+            slots: if serves {
+                MAX_CONCURRENT_TASKS as u32
+            } else {
+                0
+            },
             yours: yours as u32,
+            machine: self.machine.clone(),
         }
     }
 }
@@ -937,6 +994,7 @@ struct Inner {
     approvals: Mutex<BTreeMap<u64, IncomingApproval>>,
     /// Peers' tasks waiting for a slot and holding one.
     slots: Mutex<Slots>,
+    machine: Option<Machine>,
     /// What each served task last reported, by (peer, task id): sent again when its
     /// requester asks again after a reconnect.
     last_progress: Mutex<HashMap<(EndpointId, u64), Progress>>,
@@ -1009,6 +1067,16 @@ impl Agent {
                 .map_err(|e| anyhow!("invalid bind address {addr}: {e}"))?;
         }
         let endpoint = builder.bind().await.context("starting the iroh endpoint")?;
+        let machine = config
+            .machine_home
+            .as_deref()
+            .and_then(|home| match Machine::open(home) {
+                Ok(machine) => Some(machine),
+                Err(error) => {
+                    eprintln!("could not set up machine load reports: {error:#}");
+                    None
+                }
+            });
         let (events, rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             name: config.name,
@@ -1047,6 +1115,7 @@ impl Agent {
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
             slots: Mutex::new(Slots::default()),
+            machine,
             last_progress: Mutex::new(HashMap::new()),
             team: config.team,
             pulls: config.pulls,
@@ -1062,6 +1131,9 @@ impl Agent {
             catalogs: Mutex::new(BTreeMap::new()),
             bundles: Mutex::new(HashMap::new()),
         });
+        if inner.machine.is_some() {
+            tokio::spawn(inner.clone().watch_machine());
+        }
         tokio::spawn(accept_loop(inner.clone(), invites));
         Ok((Self { inner }, rx))
     }
@@ -1183,10 +1255,27 @@ impl Agent {
                 role: p.role.clone(),
                 agent: p.agent.clone(),
                 load: p.load,
+                machine: p.machine.clone(),
                 models: p.models.clone(),
                 offers: p.offers.clone(),
             })
             .collect();
+        // Reports from one machine can arrive at different times. Use the busier report
+        // until they agree, never the sum, so its peers get the same machine load.
+        let mut machines = HashMap::new();
+        for machine in peers.iter().filter_map(|p| p.machine.as_ref()) {
+            let report = machines
+                .entry(machine.id.clone())
+                .or_insert_with(|| machine.clone());
+            if (machine.load(), machine.checks_running) > (report.load(), report.checks_running) {
+                *report = machine.clone();
+            }
+        }
+        for peer in &mut peers {
+            if let Some(machine) = &mut peer.machine {
+                *machine = machines[&machine.id].clone();
+            }
+        }
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         peers
     }
@@ -2151,6 +2240,7 @@ impl Agent {
                 evidence: Some(Box::new(evidence)),
                 patch: None,
                 refused: false,
+                stopped: None,
                 model: None,
                 usage: None,
             };
@@ -3023,6 +3113,7 @@ impl Inner {
                         evidence: None,
                         patch: None,
                         refused: true,
+                        stopped: None,
                         model: None,
                         usage: None,
                     })
@@ -3433,7 +3524,9 @@ impl Inner {
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
         let refused = granted.is_none() && stop.is_none();
         let unsuccessful = match &result {
-            Ok(served) if !served.ok => Some(if served.evidence.team.is_some() {
+            Ok(served) if !served.ok => Some(if let Some(why) = &served.stopped {
+                anyhow!("{why}")
+            } else if served.evidence.team.is_some() {
                 anyhow!("the team run did not pass")
             } else if task.pull_request.is_some() {
                 anyhow!("its pull request was closed without being merged")
@@ -3907,6 +4000,7 @@ impl Inner {
                 output,
                 evidence,
                 patch: None,
+                stopped: None,
                 model: None,
                 usage: None,
             })
@@ -4924,6 +5018,9 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 let results = self
                     .run_task_checks(id, task_id, &ctx.workspace, &checks, used, attempts)
                     .await;
+                if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+                    bail!("{why}");
+                }
                 if results.iter().any(|r| !r.passed) {
                     if used == attempts {
                         let failed = results
@@ -5148,6 +5245,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             output,
             patch: outcome.patch,
             ok: outcome.ok,
+            stopped: None,
             model: None,
             usage: None,
         })
@@ -5307,16 +5405,39 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         if !slots.queue.is_empty() {
             let reports = {
                 let shares = self.shares.lock().unwrap();
-                slots.fill(&shares);
+                slots.fill(&shares, self.machine.as_ref());
                 slots.queue_reports(&shares, &self.name)
             };
             for ((peer, task_id), text) in reports {
                 self.send_progress(&peer, task_id, Progress::new(Phase::Queued, text));
             }
         }
-        if self.executor.is_some() {
+        slots.refresh_machine(self.machine.as_ref());
+        self.announce_load(&slots);
+    }
+
+    fn announce_load(&self, slots: &Slots) {
+        let serves = self.executor.is_some();
+        if serves || self.machine.is_some() {
             for (peer, handle) in self.peers.lock().unwrap().iter() {
-                let _ = handle.tx.send(slots.load_for(peer));
+                let _ = handle.tx.send(slots.load_for(peer, serves));
+            }
+        }
+    }
+
+    async fn watch_machine(self: Arc<Self>) {
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopping| *stopping) => return,
+                () = tokio::time::sleep(MACHINE_LOAD_INTERVAL) => {}
+            }
+            if self.peers.lock().unwrap().is_empty() {
+                continue;
+            }
+            let mut slots = self.slots.lock().unwrap();
+            if slots.refresh_machine(self.machine.as_ref()) {
+                self.announce_load(&slots);
             }
         }
     }
@@ -5414,7 +5535,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     },
                 );
             };
-            results.push(match command {
+            let result = match command {
                 Some(command) => {
                     run_check_reporting(name, command, workspace, CHECK_TIMEOUT, |state| {
                         report(match state {
@@ -5429,7 +5550,12 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     report(text);
                     run_built_in(name, workspace).await
                 }
-            });
+            };
+            let stopped = result.stop_reason().is_some();
+            results.push(result);
+            if stopped {
+                break;
+            }
         }
         results
     }
@@ -5602,6 +5728,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         let mut failed_before = Vec::<String>::new();
         // The last attempt ended because the model's run stopped, not because checks failed.
         let mut stopped_before = false;
+        let mut stopped = None;
         // The model that did the work, and its effort: the latest attempt's, as its
         // provider says. What the attempts used, added up.
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
@@ -5698,25 +5825,10 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                             reason: AttemptEnd::stopped(&e),
                         },
                     );
-                    let mut why = format!("{e:#}");
-                    // What the model changed stays on the task's branch, to look at or go on from.
-                    if let Some(wt) = &worktree {
-                        why += &keep_unfinished_work(
-                            wt,
-                            task,
-                            task_id,
-                            from,
-                            &self.name,
-                            "the model's run stopped before it finished",
-                        )
-                        .await;
-                    }
-                    // The Microsoft 365 changes it made are named, however the run ended.
-                    let made = changes_made(&workiq_sessions);
-                    if !made.is_empty() {
-                        why += &format!("\n\n{made}");
-                    }
-                    bail!("{why}");
+                    stopped = Some(format!("the model's run stopped: {e:#}"));
+                    reports.push(format!("{e:#}"));
+                    results.clear();
+                    break;
                 }
             };
             model = ran.model.or(model);
@@ -5778,6 +5890,27 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 );
             }
             let passed = results.iter().all(|r| r.passed);
+            failed_before = results
+                .iter()
+                .filter(|r| !r.passed && r.stop_reason().is_none())
+                .map(|r| r.name.clone())
+                .collect();
+            // Only a check that found a problem in the work costs a retry. If the machine
+            // stopped the checks, send the work back so a squad can finish it elsewhere.
+            if failed_before.is_empty()
+                && let Some(why) = results.iter().find_map(CheckResult::stop_reason)
+            {
+                report(
+                    used,
+                    Observation::AttemptEnded {
+                        reason: AttemptEnd::Interrupted,
+                    },
+                );
+                used -= 1;
+                reports.push(format!("The task stopped: {why}"));
+                stopped = Some(why);
+                break;
+            }
             report(
                 used,
                 Observation::AttemptEnded {
@@ -5791,11 +5924,6 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             if passed {
                 break;
             }
-            failed_before = results
-                .iter()
-                .filter(|r| !r.passed)
-                .map(|r| r.name.clone())
-                .collect();
             stopped_before = false;
             if used < attempts {
                 reports.push(format!(
@@ -5851,8 +5979,6 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
         }
-        // Results leave this machine: secrets the model or a check printed stay here.
-        output = crate::redact::redact_with_note(&output, &self.name);
         for r in &mut results {
             r.output = crate::redact::redact(&r.output).0;
         }
@@ -5918,14 +6044,29 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                     message += &format!("\nRefs: {r}");
                 }
             }
-            let (mut commit, text) = wt.commit(&message).await?;
-            // It says when the earlier work it started from was merged onto the repository.
-            commit.merged = applied.merged.then_some(crate::evidence::Merged {
-                conflicts: applied.conflicts,
-            });
-            evidence.git = Some(commit);
-            patch = text;
+            if stopped.is_some() {
+                message = unfinished_message(task, task_id, from, &self.name, "the task stopped");
+            }
+            match wt.commit(&message).await {
+                Ok((mut commit, text)) => {
+                    if stopped.is_some() {
+                        output += &unfinished_location(&commit);
+                    }
+                    // It says when earlier work was merged onto the repository.
+                    commit.merged = applied.merged.then_some(crate::evidence::Merged {
+                        conflicts: applied.conflicts,
+                    });
+                    evidence.git = Some(commit);
+                    patch = text;
+                }
+                Err(e) if stopped.is_some() => {
+                    output += &format!("\n\nCouldn't commit the kept work: {e:#}");
+                }
+                Err(e) => return Err(e),
+            }
         }
+        // Results leave this machine: secrets the model or a check printed stay here.
+        output = crate::redact::redact_with_note(&output, &self.name);
         // The model is named in the signed output, with its reasoning effort, so the
         // record vouches for them too (older requesters verify it as before: it is part
         // of the output's hash).
@@ -5954,18 +6095,21 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
         let evidence = evidence.sign(&output, self.endpoint.secret_key());
         // The signed record stays with the commit, so a pull request from the branch
         // can carry it. Best effort: the requester has the record either way.
-        if let (Some(wt), Some(commit)) = (
-            &worktree,
-            evidence.git.as_ref().and_then(|g| g.commit.as_deref()),
-        ) && let Ok(record) = serde_json::to_string(&evidence)
+        if stopped.is_none()
+            && let (Some(wt), Some(commit)) = (
+                &worktree,
+                evidence.git.as_ref().and_then(|g| g.commit.as_deref()),
+            )
+            && let Ok(record) = serde_json::to_string(&evidence)
         {
             let _ = wt.note(commit, &record).await;
         }
         Ok(Served {
-            ok: evidence.checks_passed(),
+            ok: stopped.is_none() && evidence.checks_passed(),
             output,
             evidence,
             patch,
+            stopped: stopped.map(|why| clean_stop_reason(&why)),
             // Results name the model with its effort: every version shows it as it is.
             model: crate::models::with_effort(model, effort.as_deref()),
             usage,
@@ -5991,22 +6135,40 @@ async fn keep_unfinished_work(
     name: &str,
     why: &str,
 ) -> String {
+    let message = unfinished_message(task, task_id, from, name, why);
+    match wt.commit(&message).await {
+        Ok((record, _)) => unfinished_location(&record),
+        Err(_) => String::new(),
+    }
+}
+
+fn unfinished_message(task: &LlmTask, task_id: u64, from: &str, name: &str, why: &str) -> String {
     let (subject, own) = commit_subject(task);
-    let message = format!(
+    format!(
         "{subject} (unfinished)\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
          Proofkin.",
         own.map(|o| format!("{o}\n\n")).unwrap_or_default()
-    );
-    if let Ok((record, _)) = wt.commit(&message).await
-        && let Some(commit) = record.commit
-    {
+    )
+}
+
+fn unfinished_location(record: &GitCommit) -> String {
+    if let Some(commit) = &record.commit {
         return format!(
             " (what it changed is on branch {}, commit {})",
-            wt.branch,
+            record.branch,
             commit.chars().take(12).collect::<String>()
         );
     }
     String::new()
+}
+
+fn clean_stop_reason(why: &str) -> String {
+    let why = crate::redact::redact(why).0;
+    crate::runs::one_line(&why)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(500)
+        .collect()
 }
 
 /// The subject of the commit of `task`'s work, and the line under it, if any: the title of
@@ -6208,6 +6370,7 @@ async fn run_connection(
         role,
         agent: agent.filter(|a| a.len() <= 140 && !a.chars().any(char::is_control)),
         load: None,
+        machine: None,
         models: clean_models(models),
         private_chat,
         exact_effort,
@@ -6245,8 +6408,13 @@ async fn run_connection(
         }
     });
     let _ = tx.send(Message::Peers { addrs: known });
-    if inner.executor.is_some() {
-        let _ = tx.send(inner.slots.lock().unwrap().load_for(&peer_id));
+    if inner.executor.is_some() || inner.machine.is_some() {
+        let mut slots = inner.slots.lock().unwrap();
+        if slots.refresh_machine(inner.machine.as_ref()) {
+            inner.announce_load(&slots);
+        } else {
+            let _ = tx.send(slots.load_for(&peer_id, inner.executor.is_some()));
+        }
     }
     // Requests still waiting for this peer may have been queued on a connection that
     // was replaced: send them again (the peer ignores ones it already has).
@@ -6332,6 +6500,7 @@ async fn run_connection(
                                 evidence: Some(Box::new(served.evidence)),
                                 patch: served.patch,
                                 refused: false,
+                                stopped: served.stopped,
                                 model: served.model,
                                 usage: served.usage,
                             },
@@ -6342,6 +6511,7 @@ async fn run_connection(
                                 evidence: None,
                                 patch: None,
                                 refused,
+                                stopped: None,
                                 model: None,
                                 usage: None,
                             },
@@ -6383,6 +6553,7 @@ async fn run_connection(
                             evidence: None,
                             patch: None,
                             refused: true,
+                            stopped: None,
                             model: None,
                             usage: None,
                         };
@@ -6409,6 +6580,7 @@ async fn run_connection(
                     evidence,
                     patch,
                     refused,
+                    stopped: _,
                     model,
                     usage,
                 } => {
@@ -6458,6 +6630,7 @@ async fn run_connection(
                     queued,
                     slots,
                     yours,
+                    machine,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -6468,8 +6641,13 @@ async fn run_connection(
                             slots,
                             yours,
                         });
-                        if handle.load != load {
+                        let machine = machine.and_then(|mut report| {
+                            report.id = machine_id(&report.id)?;
+                            Some(report)
+                        });
+                        if handle.load != load || handle.machine != machine {
                             handle.load = load;
+                            handle.machine = machine;
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
                     }
@@ -6593,6 +6771,58 @@ mod tests {
             github: None,
             agents: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn peers_report_check_pressure_even_without_a_task_change() {
+        let home = tempfile::tempdir().unwrap();
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        worker.machine_home = Some(home.path().to_path_buf());
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        worker
+            .trust
+            .allow(grant("boss", boss.secret_key.public(), DATA_SHARE));
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+
+        let view = &boss;
+        let wait_for = |running, waiting| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if view.peers().iter().any(|peer| {
+                        peer.machine.as_ref().is_some_and(|m| {
+                            m.tasks_running == 0
+                                && m.checks_running == running
+                                && m.checks_waiting == waiting
+                        })
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the machine report reflects the check queue");
+        };
+        wait_for(0, 0).await;
+        let slots = crate::check_slots::CheckSlots {
+            home: home.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+        };
+        let check = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let mut waiting = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        wait_for(1, 1).await;
+        drop(waiting);
+        wait_for(1, 0).await;
+        drop(check);
+        wait_for(0, 0).await;
+        boss.shutdown().await;
+        worker.shutdown().await;
     }
 
     async fn assert_context_revocation(
@@ -6813,6 +7043,7 @@ mod tests {
                     queued: 0,
                     slots: 1,
                     yours: 0,
+                    machine: None,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {
@@ -6940,6 +7171,7 @@ mod tests {
                     role: None,
                     agent: None,
                     load: None,
+                    machine: None,
                     models: Default::default(),
                     offers: Default::default(),
                     private_chat: false,

@@ -335,6 +335,7 @@ struct Node {
     shares: ShareStore,
     owner: Option<String>,
     role: Option<String>,
+    machine_home: Option<std::path::PathBuf>,
     /// How long its tasks wait for a dropped peer (short, so tests don't wait long).
     grace: Duration,
     team: Option<Arc<proofkin::team::TeamRunner>>,
@@ -360,6 +361,7 @@ impl Node {
             shares: ShareStore::with_data(data_folder(name)),
             owner: None,
             role: None,
+            machine_home: None,
             grace: Duration::from_secs(2),
             team: None,
             pulls: None,
@@ -414,6 +416,7 @@ impl Node {
         config.shares = self.shares;
         config.owner = self.owner;
         config.role = self.role;
+        config.machine_home = self.machine_home;
         config.models = self.models;
         config.task_grace = self.grace;
         config.team = self.team;
@@ -2869,6 +2872,16 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
         .split_once(" (what it changed is on branch ")
         .unwrap_or_else(|| panic!("{}", failed.output));
     assert!(!failed.ok);
+    assert!(failed.verified);
+    let patch = failed
+        .patch
+        .as_deref()
+        .expect("the stopped result carries the patch");
+    assert!(
+        patch.contains("+++ b/started.txt") && patch.contains("+started"),
+        "{patch}"
+    );
+    assert_eq!(failed.evidence.as_ref().unwrap().attempts, 1);
     assert_eq!(why, "Copilot task failed: timed out after 1200s");
     let branch = kept.split_once(", commit ").unwrap().0;
     assert!(branch.starts_with("p2p/boss/"), "{branch}");
@@ -2879,6 +2892,80 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&shown.stdout), "started\n");
+}
+
+#[tokio::test]
+async fn a_machine_check_failure_stops_and_keeps_work_without_spending_an_attempt() {
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker.grant("boss", Access::Full, &["app"]);
+    let checks = [
+        (
+            "disk",
+            "No space left on device",
+            Some("ran out of disk space"),
+        ),
+        (
+            "memory",
+            "Cannot allocate memory",
+            Some("ran out of memory"),
+        ),
+        ("test", "assertion failed", None),
+    ];
+    let separator = if cfg!(windows) { "&" } else { ";" };
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::Full,
+            checks
+                .iter()
+                .map(|(name, output, _)| {
+                    ((*name).into(), format!("echo {output} {separator} exit 1"))
+                })
+                .collect(),
+            true,
+        )
+        .unwrap();
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    for (name, _, stopped) in checks {
+        let task = LlmTask::new(Provider::Copilot, "create started.txt")
+            .in_share("app")
+            .with_checks(vec![name.into()], Some(2));
+        let result = boss.delegate_verified(worker.id(), task).await.unwrap();
+        assert!(!result.ok && result.verified, "{result:?}");
+        let evidence = result.evidence.unwrap();
+        assert_eq!(evidence.checks[0].exit_code, Some(1));
+        if let Some(why) = stopped {
+            assert!(
+                result
+                    .output
+                    .contains(&format!("The task stopped: check {name} {why}"))
+            );
+            assert_eq!(evidence.attempts, 0);
+            assert!(!result.output.contains("Attempt 2"), "{}", result.output);
+            assert!(result.patch.unwrap().contains("+made by the model"));
+        } else {
+            assert!(
+                !result.output.contains("The task stopped"),
+                "{}",
+                result.output
+            );
+            assert_eq!(evidence.attempts, 2);
+            assert!(
+                result
+                    .output
+                    .contains("Attempt 2 of 2, after these checks failed: test")
+            );
+        }
+    }
 }
 
 /// A started node: its agent and its events.
@@ -8009,9 +8096,10 @@ async fn failed_chat_questions_audit_a_fixed_reason_instead_of_provider_text() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].outcome, Outcome::Failed);
     assert_eq!(entries[0].error.as_deref(), Some("the provider failed"));
+    // An ordinary task's audit says its model's run stopped, with the provider's words.
     assert_eq!(
         entries[1].error.as_deref(),
-        Some("provider error for: ordinary task")
+        Some("the model's run stopped: provider error for: ordinary task")
     );
     assert!(
         !std::fs::read_to_string(&audit)
@@ -8511,6 +8599,85 @@ async fn squad_steps_go_to_the_member_least_busy_with_everyones_tasks() {
         "m1 (first by name) is busy with another peer's task: {:?}",
         states["work"]
     );
+}
+
+#[tokio::test]
+async fn a_squad_step_prefers_the_less_loaded_machine_and_says_why() {
+    let local = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    boss.machine_home = Some(local.path().to_path_buf());
+    let mut workers = Vec::new();
+    for (name, home) in [
+        ("local-a", &local),
+        ("local-b", &local),
+        ("remote", &remote),
+    ] {
+        let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+        worker.machine_home = Some(home.path().to_path_buf());
+        mutual(&mut worker, &mut boss);
+        workers.push(worker);
+    }
+    let (boss, _be) = boss.start().await;
+    let mut running = Vec::new();
+    for worker in workers {
+        let (worker, events) = worker.start().await;
+        boss.connect(worker.addr()).await.unwrap();
+        running.push((worker, events));
+    }
+    wait_for_peers(&boss, 3).await;
+    let busy: Vec<_> = running
+        .iter()
+        .map(|(worker, _)| {
+            boss.send_task(worker.id(), LlmTask::new(Provider::Copilot, "hang"), None)
+                .unwrap()
+        })
+        .collect();
+    wait_until(|| {
+        let peers = boss.peers();
+        peers.len() == 3
+            && peers.iter().all(|p| {
+                p.load.is_some_and(|l| l.running == 1)
+                    && p.machine
+                        .as_ref()
+                        .is_some_and(|m| m.tasks_running == if p.name == "remote" { 1 } else { 2 })
+            })
+    })
+    .await;
+    let peers = boss.peers();
+    assert_eq!(peers[0].machine, peers[1].machine);
+    assert_ne!(
+        peers[0].machine.as_ref().unwrap().id,
+        peers[2].machine.as_ref().unwrap().id
+    );
+
+    // Both local workers have a free slot, and each member is running one task.
+    // Task count alone would break the tie by name, sending the step to local-a.
+    let squads = SquadStore::default();
+    let plan = Plan::parse("work #any do it").unwrap();
+    let mut progress = Vec::new();
+    let states = run_plan(&boss, &squads, &plan, |_, state| {
+        if let StepState::Running {
+            progress: Some(p), ..
+        } = state
+        {
+            progress.push(p.text.clone());
+        }
+    })
+    .await;
+    assert!(matches!(&states["work"], StepState::Done { peer, .. } if peer == "remote"));
+    assert!(
+        progress.iter().any(|p| {
+            p.starts_with("on remote: this machine has less work than local-a's")
+                && p.contains("1 task running")
+        }),
+        "{progress:?}"
+    );
+
+    let named = Plan::parse("work @local-a do it").unwrap();
+    let states = run_plan(&boss, &squads, &named, |_, _| {}).await;
+    assert!(matches!(&states["work"], StepState::Done { peer, .. } if peer == "local-a"));
+    drop(busy);
 }
 
 /// A squad step that checks another step's work (`apply=`) goes to a member other than the

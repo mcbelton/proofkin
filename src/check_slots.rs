@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::protocol::MachineInfo;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HISTORY_LEN: usize = 5;
 const DEFAULT_QUICK_SECS: u64 = 30;
@@ -29,6 +31,99 @@ pub(crate) struct CheckSlots {
 pub(crate) struct Slot {
     pub waited: Option<Duration>,
     _lock: Lock,
+}
+
+/// Agents using the same Proofkin home share both the check queue and this load report.
+pub(crate) struct Machine {
+    dir: PathBuf,
+    id: String,
+}
+
+pub(crate) struct RunningTask {
+    _lock: Lock,
+}
+
+impl Machine {
+    pub fn open(home: &Path) -> Result<Self> {
+        let home = std::path::absolute(home).context("resolving Proofkin home for machine load")?;
+        let dir = home.join("check-slots");
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = home.join("machine-id");
+        let id = if let Some(id) = read_machine_id(&path)? {
+            id
+        } else {
+            let _lock = crate::store::FileLock::acquire(&path)?;
+            if let Some(id) = read_machine_id(&path)? {
+                id
+            } else {
+                let id = Uuid::new_v4().to_string();
+                crate::store::write_atomic(&path, id.as_bytes())?;
+                id
+            }
+        };
+        Ok(Self { dir, id })
+    }
+
+    /// Like the check slots, these files stay in place and only a held lock counts.
+    /// A task finishing, being cancelled, or losing its process releases its lock.
+    pub fn start_task(&self) -> Result<RunningTask> {
+        for number in 1u64.. {
+            if let Some(lock) = try_lock(&self.dir.join(format!("task-{number}.lock")))? {
+                return Ok(RunningTask { _lock: lock });
+            }
+        }
+        unreachable!("a machine cannot run u64::MAX tasks")
+    }
+
+    /// Holding the queue lock lets us inspect slot and ticket locks without racing admission.
+    pub fn load(&self) -> Result<Option<MachineInfo>> {
+        let Some(_queue) = try_lock_queue(&self.dir)? else {
+            return Ok(None);
+        };
+        let mut load = MachineInfo {
+            id: self.id.clone(),
+            tasks_running: 0,
+            checks_running: 0,
+            checks_waiting: 0,
+        };
+        let entries =
+            fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let count = if lock_number(name, "task-").is_some() {
+                &mut load.tasks_running
+            } else if lock_number(name, "slot-").is_some() {
+                &mut load.checks_running
+            } else if ticket_number(name).is_some() {
+                &mut load.checks_waiting
+            } else {
+                continue;
+            };
+            let path = entry.path();
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            if try_lock_file(file, &path, File::try_lock_shared)?.is_none() {
+                *count += 1;
+            }
+        }
+        Ok(Some(load))
+    }
+}
+
+fn read_machine_id(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => machine_id(text.trim())
+            .map(Some)
+            .with_context(|| format!("invalid machine id in {}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub(crate) fn machine_id(text: &str) -> Option<String> {
+    let id = Uuid::parse_str(text).ok()?;
+    (id.get_version_num() == 4).then(|| id.to_string())
 }
 
 pub(crate) struct CheckHistory {
@@ -306,7 +401,11 @@ fn ticket_path(dir: &Path, number: u64) -> PathBuf {
 }
 
 fn ticket_number(name: &str) -> Option<u64> {
-    let number = name.strip_prefix("ticket-")?.strip_suffix(".lock")?;
+    lock_number(name, "ticket-")
+}
+
+fn lock_number(name: &str, prefix: &str) -> Option<u64> {
+    let number = name.strip_prefix(prefix)?.strip_suffix(".lock")?;
     if number.starts_with('0') || !number.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
@@ -324,7 +423,15 @@ fn try_lock(path: &Path) -> Result<Option<Lock>> {
         .write(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
-    match file.try_lock() {
+    try_lock_file(file, path, File::try_lock)
+}
+
+fn try_lock_file(
+    file: File,
+    path: &Path,
+    lock: impl FnOnce(&File) -> std::result::Result<(), TryLockError>,
+) -> Result<Option<Lock>> {
+    match lock(&file) {
         Ok(()) => Ok(Some(Lock(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
@@ -350,6 +457,53 @@ mod tests {
             limit: NonZeroUsize::MIN,
             quick_secs: DEFAULT_QUICK_SECS,
         }
+    }
+
+    #[test]
+    fn machine_ids_are_random_and_scoped_to_the_proofkin_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("example-host.local");
+        let first = Machine::open(&home).unwrap();
+        let same_home = Machine::open(&home).unwrap();
+        let other_home = Machine::open(&root.path().join("elsewhere")).unwrap();
+        assert_eq!(first.id, same_home.id);
+        assert_ne!(first.id, other_home.id);
+        assert_eq!(Uuid::parse_str(&first.id).unwrap().get_version_num(), 4);
+        assert!(!first.id.contains("example-host"));
+        assert!(machine_id("example-host.local").is_none());
+        assert!(machine_id("127.0.0.1").is_none());
+        assert_eq!(
+            fs::read_to_string(home.join("machine-id")).unwrap(),
+            first.id
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn machine_load_counts_only_live_tasks_check_slots_and_waiters() {
+        let home = tempfile::tempdir().unwrap();
+        let a = Machine::open(home.path()).unwrap();
+        let b = Machine::open(home.path()).unwrap();
+        let (one, two) = (a.start_task().unwrap(), b.start_task().unwrap());
+        let slots = one_slot(home.path());
+        let check = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let mut waiting = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
+        let mut cancelled = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+
+        let counts = || {
+            let load = a.load().unwrap().unwrap();
+            assert_eq!(load.id, b.id);
+            (load.tasks_running, load.checks_running, load.checks_waiting)
+        };
+        assert_eq!(counts(), (2, 1, 2));
+        drop(cancelled);
+        drop(one);
+        assert_eq!(counts(), (1, 1, 1), "an unlocked ticket no longer counts");
+        drop(waiting);
+        drop(two);
+        drop(check);
+        assert_eq!(counts(), (0, 0, 0));
     }
 
     #[tokio::test]
