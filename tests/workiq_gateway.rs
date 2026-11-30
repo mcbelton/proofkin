@@ -440,6 +440,18 @@ async fn a_tasks_session_offers_only_read_tools_and_its_model_never_gets_the_tok
         text_of(&hinted).contains("says its search_paths changes things"),
         "{hinted}"
     );
+    let (_, unlisted) = send(
+        &server,
+        Some(&bearer),
+        false,
+        &call(5, "get_schema", json!({})),
+    )
+    .await;
+    assert_eq!(unlisted["result"]["isError"], true, "{unlisted}");
+    assert!(
+        text_of(&unlisted).contains("does not offer the get_schema tool"),
+        "{unlisted}"
+    );
     assert!(
         fake.calls.lock().unwrap().is_empty(),
         "it never reached Work IQ"
@@ -749,6 +761,54 @@ async fn change_tools_go_only_to_the_owners_task_with_changes_on_in_profile_and_
         .await
         .unwrap();
     assert_eq!(listed(&fewer).await, ["ask", "do_action"]);
+    let (_, refused) = send(
+        &fewer,
+        Some(&bearer_for(&fewer)),
+        false,
+        &call(4, "create_entity", booking()),
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(owner.asked.lock().unwrap().len(), 1);
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+    let update = json!({
+        "entityUrl": "/me/events/AAMk9",
+        "jsonBody": { "subject": "Rescheduled meeting" }
+    });
+    let delete = json!({ "entityUrl": "/me/events/AAMk9" });
+    let action_path = "/me/messages/AAMk9/send";
+    let action = json!({ "actionUrl": action_path });
+    for (name, args) in [
+        ("update_entity", &update),
+        ("delete_entity", &delete),
+        ("do_action", &action),
+    ] {
+        let (_, made) = send(
+            &on,
+            Some(&bearer_for(&on)),
+            false,
+            &call(5, name, args.clone()),
+        )
+        .await;
+        assert_eq!(made["result"]["isError"], false, "{made}");
+        if name == "do_action" {
+            assert!(text_of(&made).contains("accepted (202)"), "{made}");
+        }
+    }
+    {
+        let asked = owner.asked.lock().unwrap();
+        assert_eq!(asked.len(), 4);
+        assert!(asked[3].1.contains(action_path));
+    }
+    assert_eq!(
+        &fake.calls.lock().unwrap()[1..],
+        &[
+            ("update_entity".into(), update),
+            ("delete_entity".into(), delete),
+            ("do_action".into(), action),
+        ]
+    );
 }
 
 /// Work IQ's schemas ask for a `sessionId` with every call, and give `ask` and the change

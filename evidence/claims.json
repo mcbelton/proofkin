@@ -1888,9 +1888,10 @@
     {
       "id": "WIQ-19",
       "area": "work-iq",
-      "claim": "Importing Microsoft's Work IQ plugin (the shape of microsoft/work-iq:plugins/workiq: .github/plugin/plugin.json, skills/, and a .mcp.json whose server is the hosted https://workiq.svc.cloud.microsoft/mcp with oauthClientId) keeps its skills and makes its MCP server a Work IQ template: its own connection and sign-in settings are dropped, the review notes that it is offered through this agent's own Work IQ sign-in and gateway with only its tools that read, and offering it in a folder gives the agent's workiq server (no URL, command or headers; it must be named workiq). The Work IQ CLI's server (npx @microsoft/workiq mcp, or workiq mcp) is recognized the same way; other servers are not.",
+      "claim": "Importing Microsoft's Work IQ plugin (the shape of microsoft/work-iq:plugins/workiq: .github/plugin/plugin.json, skills/, and a .mcp.json whose server is the hosted https://workiq.svc.cloud.microsoft/mcp with oauthClientId) keeps its skills and makes its MCP server a Work IQ template: its own connection and sign-in settings are dropped, the review notes that it is offered through this agent's own Work IQ sign-in and gateway with only its tools that read, and offering it in a folder gives the agent's workiq server (no URL, command or headers; it must be named workiq). The Work IQ CLI's server (npx @microsoft/workiq mcp, or workiq mcp) is recognized the same way; other servers are not. An explicit tool subset is restricted to supported read tools; if none remain, the server is left out rather than defaulting to all read tools.",
       "tests": [
-        "lib::plugins::microsofts_work_iq_plugin_offers_work_iq_through_the_agents_own_gateway"
+        "lib::plugins::microsofts_work_iq_plugin_offers_work_iq_through_the_agents_own_gateway",
+        "lib::mcp::importing_a_workiq_tool_subset_never_falls_back_to_all_reads"
       ]
     },
     {

@@ -425,10 +425,36 @@ function templateOf(s) {
   return tools.plugins.find((p) => p.name === s.plugin.plugin)?.mcp.find((m) => m.name === s.plugin.server) ?? null;
 }
 
+function workiqPicker(selected, changes = false) {
+  const inputs = [];
+  const catalog = tools.mcp.workiq ?? {};
+  const node = el("div", { class: "offer-from" },
+    ...[["discovery", "Discovery"], ["read", "Read"], ["write", "Write"], ["actions", "Actions"]].map(([key, title]) =>
+      el("fieldset", { class: "field" },
+        el("legend", { text: title }),
+        ...(catalog[key] ?? []).map((name) => {
+          const input = el("input", { type: "checkbox", value: name });
+          const needsApproval = key === "write" || key === "actions";
+          input.checked = selected.length ? selected.includes(name) : !needsApproval || changes;
+          inputs.push({ input, needsApproval });
+          return el("label", { class: "check" }, input, el("span", { class: "mono", text: name }));
+        }))),
+    el("p", { class: "muted small", text: "Writes and actions only work in a digital worker's task for its owner. The owner's Work IQ changes must be on, and each call needs approval. Peer tasks can use only eligible read tools." }));
+  return {
+    node,
+    selection() {
+      const checked = inputs.filter(({ input }) => input.checked);
+      if (!checked.length) throw new Error("Select at least one Work IQ tool. To disable them all, pause the server.");
+      return { tools: checked.map(({ input }) => input.value), changes: checked.some(({ needsApproval }) => needsApproval) };
+    },
+  };
+}
+
 function editServer(item, sh, s, path) {
   tools.editing = `${sh.name}/${s.name}`;
   const access = accessSelect(s.access);
   const toolList = el("input", { type: "text", value: s.tools.join(", "), spellcheck: "false", autocomplete: "off", placeholder: "all of its tools…" });
+  const workiqTools = s.workiq ? workiqPicker(s.tools, s.changes) : null;
   const description = el("input", { type: "text", value: s.description, maxlength: "200", autocomplete: "off" });
   const inputs = templateOf(s)?.inputs ?? [];
   const values = (s.plugin?.values ?? []).map((name) => {
@@ -445,7 +471,16 @@ function editServer(item, sh, s, path) {
     class: "tool-form inline-edit", novalidate: true,
     onsubmit: async (e) => {
       e.preventDefault();
+      error.textContent = "";
       const body = { access: access.value, tools: splitList(toolList.value), description: description.value };
+      if (workiqTools) {
+        try {
+          Object.assign(body, workiqTools.selection());
+        } catch (err) {
+          error.textContent = err.message;
+          return;
+        }
+      }
       if (values.length) body.values = Object.fromEntries(values.map(([k, input]) => [k, input.value]));
       save.disabled = true;
       save.textContent = "Saving…";
@@ -462,7 +497,7 @@ function editServer(item, sh, s, path) {
     },
   },
   field("Least access a peer's task needs to use it", access),
-  field("Tools tasks may call", toolList, "Separate with commas; blank allows all of its tools."),
+  workiqTools?.node ?? field("Tools tasks may call", toolList, "Separate with commas; blank allows all of its tools."),
   field("What it is for (peers see this)", description),
   ...values.map(([name, input]) => field(name, input, "Leave blank to keep the current value.")),
   error,
@@ -516,11 +551,12 @@ function buildOfferForm() {
   f.share = el("select", { id: "offer-share" });
   f.name = el("input", { type: "text", id: "offer-name", maxlength: "64", spellcheck: "false", autocomplete: "off", placeholder: "e.g. browser…" });
   f.from = el("div", { class: "segmented", role: "radiogroup", "aria-label": "Where the server comes from" },
-    ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"]].map(([value, label]) =>
+    ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"], ["workiq", "Work IQ"]].map(([value, label]) =>
       el("button", { type: "button", role: "radio", "data-from": value, "aria-checked": String(value === tools.from), tabindex: value === tools.from ? "0" : "-1" }, label)));
   radioGroup(f.from, (btn) => {
     tools.from = btn.dataset.from;
     tools.fromChosen = true;
+    f.error.textContent = "";
     syncOfferFrom();
   });
 
@@ -578,18 +614,21 @@ function buildOfferForm() {
 
   f.access = accessSelect("full");
   f.tools = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "all of its tools…" });
+  f.nameField = field("Name tasks use", f.name);
+  f.toolField = field("Tools tasks may call", f.tools, "Separate with commas; blank allows all of its tools.");
+  f.workiqBox = el("div", { class: "offer-from", hidden: true });
   f.description = el("input", { type: "text", maxlength: "200", autocomplete: "off", placeholder: "e.g. A headless browser for checking pages…" });
   f.error = el("p", { class: "form-error", role: "alert" });
   f.submit = el("button", { type: "submit", class: "btn primary" }, "Offer server");
   const form = el("form", { id: "offer-form", class: "tool-form", novalidate: true, onsubmit: submitOffer },
     el("div", { class: "form-row" },
       field("Folder", f.share),
-      field("Name tasks use", f.name)),
+      f.nameField),
     el("div", { class: "field" }, el("span", { text: "Where it comes from" }), f.from),
     f.pluginBox, f.configBox, f.handBox,
     field("Least access a peer's task needs to use it", f.access,
       "A server runs with your rights and may reach the network: Full lets only the tasks you trust most use it."),
-    field("Tools tasks may call", f.tools, "Separate with commas; blank allows all of its tools."),
+    f.toolField, f.workiqBox,
     field("What it is for", f.description, "One line. Peers see it next to the name."),
     f.error,
     el("div", { class: "form-actions" }, f.submit));
@@ -607,7 +646,22 @@ function syncOfferFrom() {
   f.pluginBox.hidden = tools.from !== "plugin";
   f.configBox.hidden = tools.from !== "config";
   f.handBox.hidden = tools.from !== "hand";
-  f.error.textContent = "";
+  const workiq = tools.from === "workiq";
+  if (workiq && f.otherAccess === undefined) {
+    f.otherAccess = f.access.value;
+    f.access.value = f.workiqAccess ?? "read-only";
+  } else if (!workiq && f.otherAccess !== undefined) {
+    f.workiqAccess = f.access.value;
+    f.access.value = f.otherAccess;
+    f.otherAccess = undefined;
+  }
+  f.nameField.hidden = f.toolField.hidden = workiq;
+  f.workiqBox.hidden = !workiq;
+  if (workiq && (!f.workiqPicker || (!f.workiqCatalog && tools.mcp.workiq))) {
+    f.workiqCatalog = tools.mcp.workiq;
+    f.workiqPicker = workiqPicker([]);
+    f.workiqBox.replaceChildren(f.workiqPicker.node);
+  }
 }
 
 function syncHandKind() {
@@ -677,8 +731,8 @@ function refreshOfferForm() {
   if (f.template.value !== template) onTemplateChange();
   if (!tools.fromChosen) {
     tools.from = templates.length ? "plugin" : "config";
-    syncOfferFrom();
   }
+  syncOfferFrom();
   $("#offer-section").hidden = !tools.mcp.shares.length;
   f.submit.disabled = !tools.mcp.shares.length;
 }
@@ -744,7 +798,7 @@ async function submitOffer(e) {
   f.error.textContent = "";
   const body = {
     share: f.share.value,
-    name: f.name.value.trim(),
+    name: tools.from === "workiq" ? "workiq" : f.name.value.trim(),
     access: f.access.value,
     tools: splitList(f.tools.value),
     description: f.description.value.trim(),
@@ -756,7 +810,9 @@ async function submitOffer(e) {
   if (!body.share) return fail("Share a folder first.", f.share);
   if (!body.name) return fail("Give the server the name tasks use.", f.name);
   try {
-    if (tools.from === "plugin") {
+    if (tools.from === "workiq") {
+      Object.assign(body, { workiq: true, ...f.workiqPicker.selection() });
+    } else if (tools.from === "plugin") {
       const [plugin, server] = f.template.value.split("/");
       if (!plugin) return fail("Import a plugin with MCP servers first, or pick another source.");
       Object.assign(body, { plugin, server, values: inputValues(f.pluginInputs) });
@@ -778,7 +834,8 @@ async function submitOffer(e) {
   f.submit.textContent = "Offering…";
   try {
     await api("/api/mcp", { method: "POST", body: JSON.stringify(body) });
-    toast(`${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
+    toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
+    if (body.workiq) f.workiqPicker = null;
     for (const field of [f.name, f.tools, f.description, f.command, f.url]) field.value = "";
     f.pairs.replaceChildren();
     addPairRow(false);

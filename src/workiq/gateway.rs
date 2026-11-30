@@ -48,14 +48,16 @@ pub const SERVER: &str = "workiq";
 /// The tools the gateway offers, all of them only reading; a server may name fewer.
 /// `call_function` reads too: Work IQ annotates it read only (CLI 1.0.1), and like any tool
 /// it is refused if its annotations ever say it changes things.
+pub const DISCOVERY_TOOLS: [&str; 3] = ["search_paths", "get_schema", "list_agents"];
+pub const READ_TOOLS: [&str; 4] = ["retrieve", "ask", "fetch", "call_function"];
 pub const DEFAULT_TOOLS: [&str; 7] = [
-    "retrieve",
-    "ask",
-    "fetch",
-    "search_paths",
-    "get_schema",
-    "list_agents",
-    "call_function",
+    READ_TOOLS[0],
+    READ_TOOLS[1],
+    READ_TOOLS[2],
+    DISCOVERY_TOOLS[0],
+    DISCOVERY_TOOLS[1],
+    DISCOVERY_TOOLS[2],
+    READ_TOOLS[3],
 ];
 /// The tools whose results carry sensitivity labels, so the content policy can hold them to
 /// a peer's grant. The others go only to the owner's own tasks.
@@ -472,11 +474,11 @@ impl Session {
         if self.signs_off(name) {
             return self.change(name, params).await;
         }
-        let changes = match self.client.list_tools().await {
-            Ok(tools) => tools.iter().any(|t| t.name == name && t.says_it_changes()),
+        let offered = match self.client.offered_tool(name).await {
+            Ok(tool) => tool,
             Err(e) => return tool_error(format!("{e:#}")),
         };
-        if changes {
+        if offered.says_it_changes() {
             return tool_error(format!(
                 "Work IQ says its {name} changes things, so it isn't offered to this task"
             ));

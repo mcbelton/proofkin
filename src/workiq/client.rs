@@ -1053,7 +1053,7 @@ impl Client {
         self.call_tool_in(context, name, arguments).await
     }
 
-    async fn offered_tool(&self, name: &str) -> Result<Tool> {
+    pub(super) async fn offered_tool(&self, name: &str) -> Result<Tool> {
         let mut tools = self.tools_for(Some(name)).await?;
         if let Some(index) = tools.iter().position(|tool| tool.name == name) {
             return Ok(tools.swap_remove(index));
