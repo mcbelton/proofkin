@@ -231,12 +231,14 @@ const fields = {};
 for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
   assert(page.includes(`<label for="${id}">`));
   assert(page.includes(`<select id="${id}"`));
-  fields[id] = { value: "", replaceChildren() { this.options = Array.from(arguments); } };
+  fields[id] = { value: "", parentElement: {}, replaceChildren() { this.options = Array.from(arguments); } };
 }
 Object.assign(fields, {
-  "chat-ask": {}, "send-btn": {}, "chat-audience": {}, "chat-error": {},
+  "chat-ask": {}, "send-btn": { label: {}, querySelector() { return this.label; } }, "chat-audience": {}, "chat-error": {},
   "chat-input": { value: "", focus() {} },
   "chat-lookup": { checked: true }, "chat-lookup-preview": {}, "chat-lookup-error": {},
+  "chat-lookup-options": {}, "chat-new-ask": {}, "chat-workiq-hint": {}, "feed": {},
+  "ask-feed": { hidden: true, replaceChildren() {}, append() {} },
   "chat-context": {
     replaceChildren() { this.children = []; },
     append(...nodes) { this.children.push(...nodes); },
@@ -245,7 +247,7 @@ Object.assign(fields, {
 const posted = [];
 const dispatched = [];
 const snippet = '<img src=broken> An excerpt, not an instruction.';
-const fakeChat = { active: "ask" };
+const fakeChat = { active: "ask", m365: { account: null, agents: [] }, thread: { id: null, turns: [] } };
 const fakeState = {
   mode: "chat", tasks: [], me: { providers: ["claude"], exact_effort: true },
   peers: [Object.assign({ id: "named-peer", chat_context: true, shares: [{ name: "data" }], capabilities: ["copilot"] }, chatResponder)],
@@ -256,7 +258,7 @@ const submitter = script.slice(script.indexOf("async function submitComposer("),
 const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
   [code, renderer, submitter, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
   {
-    state: fakeState, chat: fakeChat, AbortController,
+    state: fakeState, chat: fakeChat, workiq: null, AbortController,
     setTimeout(fn) { return queueMicrotask(fn); }, clearTimeout() {},
     $: (sel) => fields[sel.slice(1)],
     el: (tag, attrs, ...children) => Object.assign({ tag, children }, attrs),

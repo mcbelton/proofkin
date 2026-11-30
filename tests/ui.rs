@@ -2835,13 +2835,17 @@ const SIGNOFF_PLAN: &str = "impl @worker:app build it
 ok after impl approve @me Sign it";
 
 fn signoff_peer(name: &str, id: iroh::EndpointId) -> TrustedPeer {
+    signoff_peer_with(name, id, Access::WorkspaceWrite)
+}
+
+fn signoff_peer_with(name: &str, id: iroh::EndpointId, access: Access) -> TrustedPeer {
     TrustedPeer {
         name: name.into(),
         id,
         addrs: Default::default(),
         can_delegate: true,
         tasks_per_hour: 100,
-        access: Access::WorkspaceWrite,
+        access,
         shares: vec!["app".into()],
         m365: None,
         github: None,
@@ -2850,12 +2854,23 @@ fn signoff_peer(name: &str, id: iroh::EndpointId) -> TrustedPeer {
 }
 
 async fn signoff_worker(profile: &Profile, repo: &std::path::Path) -> (Agent, Arc<Semaphore>) {
+    signoff_worker_with(profile, repo, Access::WorkspaceWrite).await
+}
+
+/// [`signoff_worker`], giving the boss `access` to `app` (its own checks need full access).
+async fn signoff_worker_with(
+    profile: &Profile,
+    repo: &std::path::Path,
+    access: Access,
+) -> (Agent, Arc<Semaphore>) {
     let mut config = AgentConfig::new("worker", SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
-    config
-        .trust
-        .allow(signoff_peer("boss", profile.identity().unwrap().public()));
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        profile.identity().unwrap().public(),
+        access,
+    ));
     let redo = Arc::new(Semaphore::new(0));
     config.executor = Some(Arc::new(Builder(redo.clone())));
     config.worktrees_dir = profile.dir.join("worktrees");
@@ -2864,7 +2879,7 @@ async fn signoff_worker(profile: &Profile, repo: &std::path::Path) -> (Agent, Ar
         .add_with(
             "app",
             repo,
-            Access::WorkspaceWrite,
+            access,
             [("repo".into(), "git status --short".into())].into(),
             true,
         )
@@ -3021,7 +3036,7 @@ final after review approve @me Sign off the review"
 async fn the_plan_card_distinguishes_a_review_redo_from_its_waiting_signoff() {
     let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
     let profile = Profile::open_in(home.path(), "boss").unwrap();
-    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    let (worker, redo) = signoff_worker_with(&profile, repo.path(), Access::Full).await;
     let (page, server) = signoff_page(profile, Some(&worker)).await;
     let first = start_signoff(
         &page,

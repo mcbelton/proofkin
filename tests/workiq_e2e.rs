@@ -551,7 +551,17 @@ async fn terminal_microsoft_365_ask_follows_up_and_starts_fresh() {
         "alice",
     ])
     .await;
-    let mut agent = Repl::start(&env, &["--name", "alice", "--network", "local"]);
+    let mut agent = Repl::start(
+        &env,
+        &[
+            "--name",
+            "alice",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+        ],
+    );
     let first = "What changed in the launch plan?";
     let follow = "Who announced it?";
     let fresh = "When is the next meeting?";
@@ -584,7 +594,7 @@ async fn terminal_microsoft_365_ask_follows_up_and_starts_fresh() {
     );
     assert_eq!(arguments(2), &json!({"question": fresh}));
 
-    let profile = proofkin::Profile::open_in(home.path(), "alice").unwrap();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
     let entries = read(&profile.dir.join(proofkin::workiq::audit::FILE)).unwrap();
     assert_eq!(entries.len(), 3);
     for (entry, question) in entries.iter().zip([first, follow, fresh]) {
