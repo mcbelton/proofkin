@@ -2631,7 +2631,11 @@ pub fn work_repo_warning(
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Option<Problem> {
-    if plan.tracker.is_some() || plan.track == Some(Track::Off) || plan.kind == Some(Kind::Task) {
+    // A plan that names its repository (tracker:, or track: owner/repo#N) chose it.
+    if plan.tracking_repo().is_some()
+        || plan.track == Some(Track::Off)
+        || plan.kind == Some(Kind::Task)
+    {
         return None;
     }
     let (host, work) = crate::plan::work_repo(plan, peers, squads)?;
@@ -5093,6 +5097,7 @@ mod tests {
         }
         for text in [
             line(&["tracker: acme/app", doc]),
+            line(&["track: acme/other#7", doc]),
             line(&["track: off", doc]),
             line(&["kind: task", doc]),
             line(&[doc, "app @worker:app Update the app"]),
@@ -5103,32 +5108,27 @@ mod tests {
         ] {
             assert_eq!(check(&text), None, "{text}");
         }
-        for (track, tracked) in [
-            ("track: #7", "acme/app"),
-            ("track: acme/other#7", "acme/other"),
-        ] {
-            let named = "docs @worker:docs issue=#12 Revise the docs";
-            let warning = check(&line(&[track, named])).unwrap();
-            let fix = &warning.fixes[0];
-            assert_eq!(fix.label, "Track on a new issue in acme/docs");
-            assert_eq!(
-                fix.edits,
-                [
-                    Edit::SetHeader {
-                        header: "tracker",
-                        value: Some("acme/docs".into()),
-                    },
-                    Edit::SetHeader {
-                        header: "track",
-                        value: None,
-                    },
-                    Edit::Add {
-                        step: "docs".into(),
-                        option: format!("issue={tracked}#12"),
-                    },
-                ]
-            );
-        }
+        let named = "docs @worker:docs issue=#12 Revise the docs";
+        let warning = check(&line(&["track: #7", named])).unwrap();
+        let fix = &warning.fixes[0];
+        assert_eq!(fix.label, "Track on a new issue in acme/docs");
+        assert_eq!(
+            fix.edits,
+            [
+                Edit::SetHeader {
+                    header: "tracker",
+                    value: Some("acme/docs".into()),
+                },
+                Edit::SetHeader {
+                    header: "track",
+                    value: None,
+                },
+                Edit::Add {
+                    step: "docs".into(),
+                    option: "issue=acme/app#12".into(),
+                },
+            ]
+        );
         let plan = Plan::parse(doc).unwrap();
         let (_, chosen) = Slot::for_plan(&profile, &plan).unwrap().unwrap();
         assert_eq!(chosen.repo, "acme/app", "the warning never moves tracking");

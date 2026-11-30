@@ -2345,8 +2345,9 @@ used by default. With no link and no repository named for the run, it stays untr
 If all work folders that report a repository name the same one on your GitHub host and
 it's different from the tracking repository, the plan check warns and offers to add
 `tracker: owner/repo`. Sign-offs, `@workiq` and team steps, and steps with no named folder
-are ignored. The check doesn't suggest a move for `track: off`, a plan with `tracker:`,
-or `kind: task`, which may belong in a private tracker. The fix preserves any existing
+are ignored. The check doesn't suggest a move for `track: off`, a plan that names its
+repository (`tracker:`, or `track: owner/repo#N`), or `kind: task`, which may belong in a
+private tracker. The fix preserves any existing
 step issue references. If the run names an existing issue, the fix says it will track on a
 new issue instead. Tracking never moves unless you change the plan: check who can read
 that repository before accepting the fix, because the issues will contain the plan's text.
