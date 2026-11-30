@@ -1928,9 +1928,11 @@ review @alice:app verify=test Check the change:
   earlier results and checks, and signed patches. Work is treated as external content and
   clipped with a note when too long. The model reviews read-only in an empty folder with
   no tools. It can approve with a note or ask for specific changes within `changes=`.
-  It never rejects. You can answer first. If the model fails, doesn't give a valid answer,
-  or asks for changes after the last round, the card says why it still needs you. Use
-  `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
+  It never rejects. You can answer first. The boss gives the review up to 10 minutes,
+  not counting time its computer is asleep. If the model times out, fails, doesn't give
+  a valid answer, or asks for changes after the last round, the card says why it still
+  needs you. Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to
+  keep it for you.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
