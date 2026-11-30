@@ -4,16 +4,17 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
+use proofkin::llm::ActivityReporter;
 use proofkin::profile::GithubAuth;
-use proofkin::protocol::{Phase, Progress};
+use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
 use proofkin::pulls::{
     Asked, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
     ReviewThreads, Status,
@@ -24,6 +25,7 @@ use proofkin::{
     TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -34,9 +36,15 @@ const CI_CONTENT_SOURCE: &str = r#"<external_content source="GitHub Actions fail
 const TEST_WAIT: Duration = Duration::from_secs(120);
 const REDACTED_SAMPLE: &str = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
 
+const STOP_REASON: &str = "the fake model stopped";
+const STOP_NOTE: &str = "Found the formatting problem";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Replies,
+    ManyCiFiles,
+    ReportActivity,
+    StopOnce,
     FailingCheck,
     Markers,
     MovedHead,
@@ -49,6 +57,8 @@ struct Reviewer {
     origin: PathBuf,
     initial: String,
     calls: AtomicUsize,
+    ci_output: OnceLock<String>,
+    release_run: Notify,
 }
 
 #[async_trait]
@@ -70,6 +80,10 @@ impl Executor for Reviewer {
             assert!(after.trim().is_empty(), "the log cannot close its envelope");
             assert!(!task.prompt.contains(REDACTED_SAMPLE));
             assert!(task.prompt.contains("do not skip, weaken, or delete it"));
+            assert!(
+                task.prompt
+                    .contains("Reason: <what failed and what you changed, in one sentence>")
+            );
             assert!(body.contains(&format!("Failed job: {JOB}")));
             let log: Vec<_> = body
                 .lines()
@@ -85,19 +99,46 @@ impl Executor for Reviewer {
                 git(&ctx.workspace, &["rev-parse", "--abbrev-ref", "HEAD"]),
                 "HEAD"
             );
+            if self.mode == Mode::StopOnce && attempt == 2 {
+                assert!(task.prompt.contains(STOP_REASON));
+                let (_, handoff) = task
+                    .prompt
+                    .split_once(r#"<external_content source="previous attempt activity">"#)
+                    .expect("missing the stopped run's handoff");
+                let (handoff, _) = handoff.split_once("</external_content>").unwrap();
+                for expected in [
+                    "Files changed in the worktree so far:",
+                    "README.md",
+                    &format!("- {CHECK}: failed"),
+                    STOP_NOTE,
+                ] {
+                    assert!(handoff.contains(expected), "missing {expected}: {handoff}");
+                }
+                let previous = fs::read_to_string(ctx.workspace.join("README.md"))?;
+                assert_eq!(previous.trim_end(), "valid CI fix 1");
+            }
             let text = if self.mode == Mode::FailingCheck {
                 "broken".to_owned()
             } else {
                 format!("valid CI fix {attempt}")
             };
             writeln!(fs::File::create(ctx.workspace.join("README.md"))?, "{text}")?;
+            if self.mode == Mode::ManyCiFiles && attempt == 1 {
+                for number in 10..=40 {
+                    fs::write(ctx.workspace.join(format!("fix-{number}.txt")), "CI fix")?;
+                }
+            }
             if self.mode == Mode::MovedHead {
                 bare_git(
                     &self.origin,
                     &["update-ref", &format!("refs/heads/{BRANCH}"), &self.initial],
                 );
             }
-            return Ok(Ran::new("Fixed formatting", Some("fake-model".into())));
+            let output = self
+                .ci_output
+                .get()
+                .map_or("Fixed formatting", String::as_str);
+            return Ok(Ran::new(output, Some("fake-model".into())));
         }
         let (_, content) = task
             .prompt
@@ -134,8 +175,10 @@ impl Executor for Reviewer {
                 Mode::Markers => "<<<<<<< HEAD",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
                 Mode::Replies if ids.iter().any(|id| id == "third") => "valid third review",
-                Mode::Replies | Mode::MovedHead => "valid reviewed work",
-                Mode::NoModel | Mode::Off => panic!("the model shouldn't run"),
+                Mode::Replies | Mode::ReportActivity | Mode::MovedHead => "valid reviewed work",
+                Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
+                    panic!("the model shouldn't run")
+                }
             };
             fs::write(ctx.workspace.join("README.md"), format!("{text}\n"))?;
         }
@@ -151,6 +194,38 @@ impl Executor for Reviewer {
             json!(answers).to_string(),
             Some("fake-model".into()),
         ))
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> Result<Ran> {
+        let ran = self.execute(task, ctx).await?;
+        match self.mode {
+            Mode::ReportActivity => {
+                assert_eq!(task.provider, Provider::Copilot);
+                activity.unwrap().record(None, |summary| {
+                    summary.tool_calls = 1;
+                    summary.edits = 1;
+                    summary.files.push("README.md".into());
+                });
+                // The requester has to see the summary before the model finishes.
+                self.release_run.notified().await;
+            }
+            Mode::StopOnce if self.calls.load(Ordering::SeqCst) == 1 => {
+                activity.unwrap().record(Some(STOP_NOTE), |summary| {
+                    summary.checks.push(ActivityCheck {
+                        name: CHECK.into(),
+                        status: ActivityCheckStatus::Failed,
+                    });
+                });
+                bail!(STOP_REASON);
+            }
+            _ => {}
+        }
+        Ok(ran)
     }
 }
 
@@ -292,6 +367,33 @@ fn check_runs(progress: &[Progress]) -> usize {
         .count()
 }
 
+fn assert_live_activity(progress: &[Progress], action: &str) {
+    let (i, update) = progress
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.activity.is_some())
+        .expect("missing live model activity");
+    assert_eq!(update.phase, Phase::Running);
+    assert_eq!(
+        update.text,
+        format!("attempt 1 of 2: the model is {action}")
+    );
+    assert_eq!(update.attempt, Some(1));
+    assert_eq!(update.attempts, Some(2));
+    let activity = update.activity.as_ref().unwrap();
+    assert_eq!(activity.tool_calls, 1);
+    assert_eq!(activity.edits, 1);
+    assert_eq!(activity.files, ["README.md"]);
+
+    let following = &progress[i + 1..];
+    let next = following.first().expect("missing progress after the run");
+    assert_eq!(next.phase, Phase::Checking);
+    assert!(
+        following.iter().all(|p| p.activity.is_none()),
+        "{following:?}"
+    );
+}
+
 type Run = JoinHandle<(bool, Vec<Progress>)>;
 
 struct Fixture {
@@ -411,6 +513,8 @@ impl Fixture {
             origin: origin.clone(),
             initial,
             calls: AtomicUsize::new(0),
+            ci_output: OnceLock::new(),
+            release_run: Notify::new(),
         });
         let mut worker = AgentConfig::new("worker", worker_key);
         worker.network = Network::Local;
@@ -511,11 +615,15 @@ impl Fixture {
             draft: self.draft,
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
+        let reviewer = self.reviewer.clone();
         tokio::spawn(async move {
             let mut progress = Vec::new();
             let done = wait
                 .finish(|p| {
                     eprintln!("{}", p.text);
+                    if p.activity.is_some() {
+                        reviewer.release_run.notify_one();
+                    }
                     progress.push(p);
                 })
                 .await
@@ -825,11 +933,187 @@ fn a_pull_request_step_fixes_a_failed_check_when_github_requires_none() {
 }
 
 #[test]
+fn a_ci_fix_comment_and_progress_name_the_changed_files_and_last_reason() {
+    with_fake_gh(
+        "a_ci_fix_comment_and_progress_name_the_changed_files_and_last_reason",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let reason = "Reason: The formatting check failed, so I reformatted README.md.";
+            f.reviewer
+                .ci_output
+                .set(format!(
+                    "Reason: My first guess was wrong.
+Fixed formatting.
+{reason}"
+                ))
+                .unwrap();
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            let expected = format!("Fixed CI: `{JOB}`. Changed files: `README.md`.");
+            assert_eq!(comments[0].lines().next().unwrap(), expected);
+            assert!(comments[0].lines().any(|line| line == reason));
+            assert!(!comments[0].contains("My first guess"));
+
+            let progress = f.finish(run, true).await;
+            let (summary, _) = comments[0].rsplit_once("<!-- proofkin-ci-round:").unwrap();
+            assert!(
+                progress.iter().any(|p| {
+                    p.phase == Phase::PullRequest && p.text.contains(summary.trim_end())
+                })
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_comment_redacts_and_limits_the_reason_to_300_characters() {
+    with_fake_gh(
+        "a_ci_fix_comment_redacts_and_limits_the_reason_to_300_characters",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let token = format!("ghp_{}", "a1B2".repeat(9));
+            let prefix = char::from(0xe9_u8).to_string().repeat(273);
+            f.reviewer
+                .ci_output
+                .set(format!("Reason: {prefix} {token} is not safe to post"))
+                .unwrap();
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            let reason = comments[0]
+                .lines()
+                .find_map(|line| line.strip_prefix("Reason: "))
+                .unwrap();
+            assert_eq!(reason.chars().count(), 300);
+            assert_eq!(reason, format!("{prefix} [REDACTED:github-token] is"));
+            assert!(!comments[0].contains("ghp_"));
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_comment_says_when_the_model_gave_no_reason() {
+    with_fake_gh(
+        "a_ci_fix_comment_says_when_the_model_gave_no_reason",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert!(f.ci_comments()[0].contains("The model gave no reason."));
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_comment_lists_up_to_30_paths_changed_from_the_previous_head() {
+    with_fake_gh(
+        "a_ci_fix_comment_lists_up_to_30_paths_changed_from_the_previous_head",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::ManyCiFiles, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the first CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            let prefix = format!("Fixed CI: `{JOB}`. Changed files: ");
+            let names = comments[0]
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix(&prefix)
+                .unwrap();
+            let paths: Vec<_> = names.split(", ").collect();
+            assert_eq!(paths.len(), 31);
+            assert_eq!(paths[0], "`README.md`");
+            for (number, path) in (10..=38).zip(&paths[1..30]) {
+                assert_eq!(*path, format!("`fix-{number}.txt`"));
+            }
+            assert_eq!(paths[30], "and 2 more.");
+
+            f.fail_ci_here();
+            wait_for("the second CI fix comment", || f.ci_comments().len() == 2).await;
+            let comments = f.ci_comments();
+            assert_eq!(
+                comments[1].lines().next().unwrap(),
+                format!("{prefix}`README.md`.")
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_reports_live_model_activity_until_the_run_ends() {
+    with_fake_gh(
+        "a_ci_fix_reports_live_model_activity_until_the_run_ends",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::ReportActivity, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let progress = f.finish(run, true).await;
+            assert_live_activity(&progress, "fixing a failed pull request check");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_review_fix_reports_live_model_activity_until_the_run_ends() {
+    with_fake_gh(
+        "a_review_fix_reports_live_model_activity_until_the_run_ends",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::ReportActivity,
+                vec![thread("fix", "writer", "User")],
+            )
+            .await;
+            let run = f.start();
+            wait_for("the review fix summary", || f.summaries().len() == 1).await;
+            let progress = f.finish(run, true).await;
+            assert_live_activity(&progress, "addressing pull request review comments");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_stopped_ci_fix_resumes_with_its_changes_and_activity() {
+    with_fake_gh(
+        "a_stopped_ci_fix_resumes_with_its_changes_and_activity",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::StopOnce, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the resumed CI fix", || f.ci_comments().len() == 1).await;
+            assert!(f.ci_comments()[0].starts_with("Fixed CI:"));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
     with_fake_gh(
         "a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::FailingCheck, Vec::new()).await;
+            f.reviewer
+                .ci_output
+                .set("Reason: This fix did not pass the checks.".to_owned())
+                .unwrap();
             f.fail_ci_here();
             let run = f.start();
             wait_for("the failed CI round", || f.ci_comments().len() == 1).await;
@@ -839,6 +1123,8 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             let comments = f.ci_comments();
             assert!(comments[0].starts_with(&format!("CI needs a person: `{JOB}`")));
             assert!(comments[0].contains(&format!("checks failed: {CHECK}")));
+            assert!(!comments[0].contains("Changed files:"));
+            assert!(!comments[0].contains("Reason:"));
             assert_eq!(f.head(), f.signed);
 
             let run = f.start();

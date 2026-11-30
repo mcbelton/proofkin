@@ -480,6 +480,28 @@ impl Worktree {
         self.commit_pull_tree(tree, None, message).await
     }
 
+    /// The files changed by a pull request update, relative to its pinned head.
+    pub(crate) async fn pull_changed_files(&self, commit: &str) -> Result<Vec<String>> {
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &self.base,
+                commit,
+                "--",
+            ],
+        )
+        .await?;
+        Ok(paths
+            .split_terminator(char::from(0u8))
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub(crate) async fn commit_merge(
         &self,
         tree: &str,
