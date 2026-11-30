@@ -1232,6 +1232,7 @@ mod tests {
             patch: None,
             verified: true,
             refused: false,
+            stopped: None,
             model: Some("claude-sonnet-5.5".into()),
             usage: None,
         };
@@ -1285,6 +1286,7 @@ mod tests {
             patch: None,
             verified: true,
             refused: false,
+            stopped: None,
             model: None,
             usage: None,
         };

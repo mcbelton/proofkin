@@ -896,12 +896,12 @@ report after api,tests @helper Write a one-paragraph status report
 
 - `@peer` runs on that peer; `#squad` picks an online member that serves the provider and
   shares the folder. It compares **machines first**: tasks running across their peers,
-  plus checks waiting for a shared check slot. Two peers running one task each on the
-  same machine count as two, so another machine running one task gets the step. If the
-  other machine is busier, the step stays here. Among equally loaded machines it compares
-  the members' own tasks as before: what each peer runs or queues for others, plus your
-  own tasks waiting on it. If a peer doesn't report its machine, its own task count stands
-  in for machine load. `:folder` defaults to `data` and `using` to `copilot`.
+  plus checks waiting for a shared check slot and your pending tasks sent to any peer on
+  that machine. The pending tasks count as soon as they are sent, before another machine
+  report arrives. Among equally loaded machines it compares the members' own tasks: what
+  each peer runs or queues for others, plus your own tasks waiting on it. If a peer
+  doesn't report its machine, its own task count stands in for machine load.
+  `:folder` defaults to `data` and `using` to `copilot`.
   A member that runs no providers (an agent that only delegates) never gets a squad's
   steps, except team steps when a folder it shares has a team plan; sign-offs
   (`approve`) need a person (`@name` or `@me`), not a squad (`#any` included).
@@ -925,9 +925,15 @@ report after api,tests @helper Write a one-paragraph status report
 - If a squad member turns a step down (it is over your hourly limit, or stopping) or goes
   away for good, the step moves to another member that can take it, and its task says
   **moved here** and why. A step on a named `@peer` fails instead.
-  If a member's model stops on its last attempt, or the machine stops a check, the
-  worker's result says why and sends a patch if it kept work in a worktree. The step
-  still fails on that member; this isn't a refusal before running.
+- **A member that stops hands on its work.** If the model stops on its last attempt or
+  a check times out or hits a known machine failure, a squad step (including `#any`)
+  can go once to another member that can run it. The next member starts with the patch
+  of any work the first kept, merged onto the current repository if it has moved on,
+  and is told why the first member stopped. The card says **handed on** and why. The
+  run's report lists that stop, but the step's evidence comes from the member that
+  took over. If there is no eligible member, the worker didn't report a stop, the
+  checks ran and found problems in the work, or the step is on a named `@peer` or has
+  already been handed on, it fails instead.
 - **A step that checks another step's work goes to another member.** A step with `apply=X`
   checks X's work if it has no `issue=` or names the same issue as X. If it names an issue
   X does not, it builds new work instead. There's no same-peer warning, and a squad picks
@@ -1810,11 +1816,13 @@ review @alice:app verify=test Check the change:
   with that error. The worker marks the result as stopped and, in a worktree, commits what
   the model changed to the task's branch if it can. The error names the branch and commit,
   and the result carries the patch when it can be sent, alongside the signed evidence.
-  A check that times out or reports that the machine ran out of disk space or memory also
-  stops the task without spending an attempt on it. If another check found a problem in
-  the work, a retry is told only about that problem, not told to fix the machine. Checks
-  that run and fail on the work still use an attempt. A task that stops before its work is committed in any
-  other way (it is cancelled, or its agent stops) keeps it too: what the model changed is
+  In a squad, another eligible member can take the step once and go on from that work
+  (see [Squads and plans](#squads-and-plans)). A check that times out or reports that the
+  machine ran out of disk space or memory also stops the task without spending an attempt.
+  If another check found a problem in the work, a retry is told only about that problem,
+  not told to fix the machine. Checks that run and fail on the work still use an attempt.
+  A task that stops another way (it is cancelled, or its agent stops) also keeps what the
+  model changed before its work was committed: it is
   committed to the task's branch as "… (unfinished)", without build and tool caches.
 - **Checks while it works**: a step's model (Copilot or Claude) can run the step's checks
   itself while it works, with the `run_check` tool its worker gives it (MCP server
