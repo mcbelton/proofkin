@@ -1592,11 +1592,8 @@ proofkin share add app D:\src\app --access full --worktrees `
 proofkin peers allow <boss-ticket> --profile alice --delegate --access full --share data,app
 ```
 
-If the checks share build output across worktrees (for example through `CARGO_TARGET_DIR`),
-add `--tasks 1` when you share the folder, or set it with `proofkin share tasks app 1
---profile alice`. This keeps editing tasks from overwriting or using each other's build
-output. The alternative is a build folder per task (no shared `CARGO_TARGET_DIR`): that
-also keeps the builds separate, but builds from scratch each time.
+Checks in worktrees can reuse their build caches. See **Worktrees** below for where the
+caches live and which settings to use.
 
 **2. The boss writes a plan with claims.**
 
@@ -1713,6 +1710,18 @@ review @alice:app verify=test Check the change:
   first line of its own words, at most 100 characters), followed by who asked and who did it.
   A plan step that works on an issue (`issue=#N` or `issue=owner/repo#N`) is committed with the issue's title as the
   subject instead, its own title under it.
+  Within the profile's worktrees directory, tasks and pull request worktrees use
+  `<folder>/<peer>/<number>` (`1`, `2`, and so on), using the peer named in the branch.
+  Each takes the lowest free number. When a worktree is removed, only its untracked
+  top-level cache folders, such as `target/`, `node_modules/` and `.venv/`, are moved to
+  `.cache/<number>/` beside it. They move back into the next checkout at that number,
+  unless it tracks that name, in which case the saved cache is deleted. Different peers
+  don't share caches. If a stopped agent left a worktree behind, Proofkin skips that
+  number and leaves its files alone. After saving any work you want from it, run
+  `git worktree remove <path>` from the shared repository to free the number.
+  For Rust checks, leave `CARGO_TARGET_DIR` unset so each path uses its own `target/`.
+  If a task and a pull request step share one target directory, builds from their two
+  paths invalidate each other's incremental caches.
   The task's report names the files the commit has (the first 20, then how many more).
   New files of build and tool caches the model made while trying things stay out of it
   (`__pycache__/`, `*.pyc`, `node_modules/`, `.pytest_cache/`, `.venv/`, a top-level

@@ -131,7 +131,7 @@ pub struct AgentConfig {
     /// Its providers' models: the defaults and the ones tasks may ask for, told to peers
     /// (and, see [`crate::models`], the reason a task asking for another is refused).
     pub models: crate::models::Models,
-    /// Where per-task git worktrees are created (folders shared with `--worktrees`).
+    /// Where folders shared with `--worktrees` keep their numbered worktrees and caches.
     pub worktrees_dir: PathBuf,
     /// Runs the team plans of team steps peers hand this agent (none: it refuses them).
     pub team: Option<Arc<crate::team::TeamRunner>>,
@@ -4359,9 +4359,13 @@ impl Inner {
         if repo.path.canonicalize()? != share.path.canonicalize()? {
             bail!("the linked clone isn't the shared folder");
         }
-        let wt =
-            Worktree::for_pull_request(&repo.path, &self.worktrees_dir, &tip.branch, &tip.commit)
-                .await?;
+        let wt = Worktree::for_pull_request(
+            &repo.path,
+            &self.worktrees_dir.join(&share.name),
+            &tip.branch,
+            &tip.commit,
+        )
+        .await?;
         let result = self
             .run_pull_task(
                 id,
@@ -4498,7 +4502,7 @@ impl Inner {
             }
             let wt = Worktree::for_pull_request(
                 &repo.path,
-                &self.worktrees_dir,
+                &self.worktrees_dir.join(&share.name),
                 &tip.branch,
                 &tip.commit,
             )
@@ -4598,7 +4602,7 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
             }
             let wt = Worktree::for_pull_request(
                 &repo.path,
-                &self.worktrees_dir,
+                &self.worktrees_dir.join(&share.name),
                 branch,
                 &conflict.head_commit,
             )
@@ -5389,9 +5393,13 @@ The signed work is the earlier commit `{original}`. Commit `{commit}` came after
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let branch = format!("p2p/{}/{task_id}-{stamp}", branch_part(from));
-            let mut wt = Worktree::create_unique(&share.path, &self.worktrees_dir, &branch)
-                .await
-                .context("creating the task's worktree")?;
+            let mut wt = Worktree::create_unique(
+                &share.path,
+                &self.worktrees_dir.join(&share.name),
+                &branch,
+            )
+            .await
+            .context("creating the task's worktree")?;
             // If the task stops before its work is committed (it is cancelled, or this agent
             // stops), what the model changed stays on the task's branch.
             let (subject, own) = commit_subject(task);
