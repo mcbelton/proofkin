@@ -4009,8 +4009,9 @@ nor does a peer's, whatever its grant.
   the item's id, ETag and web link when Work IQ gives them, so the model can use the ETag for
   an update or delete without fetching the item first. A 202 means *accepted*. As in plans,
   a 4xx status means *failed* and a status of 500 or more means *outcome unknown*. Both are
-  tool errors for the model. When Work IQ reports an error with a status, the model also gets
-  its error code and the first sentence of its message, redacted and shortened.
+  tool errors for the model, including when the Work IQ CLI reports the failure without text.
+  The model gets the status, error code and first sentence of the message when available, redacted
+  and shortened.
   Rejected, or asked for changes, nothing is sent, and the model gets your note. Not answered
   in time, the request is withdrawn, and a late answer makes nothing. A change is never sent
   again: the same call again is a sign-off of its own.

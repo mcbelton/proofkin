@@ -445,18 +445,30 @@ impl ChangeApprover for Owner {
     }
 }
 
-/// Send a signed-off change through the gateway against a fake Work IQ that answers in JSON text.
+enum ChangeReply {
+    Text { is_error: bool },
+    StructuredError,
+}
+
+/// Send a signed-off change through the gateway against a fake Work IQ with a canned reply.
 async fn signed_change(
     tool: &str,
     arguments: Value,
     answer: Value,
-    is_error: bool,
+    shape: ChangeReply,
 ) -> (Value, Vec<String>) {
-    let (fake, endpoints) = start_with_change_reply(Some(json!({
-        "content": [{ "type": "text", "text": answer.to_string() }],
-        "isError": is_error,
-    })))
-    .await;
+    let result = match shape {
+        ChangeReply::Text { is_error } => json!({
+            "content": [{ "type": "text", "text": answer.to_string() }],
+            "isError": is_error,
+        }),
+        ChangeReply::StructuredError => json!({
+            "content": [],
+            "structuredContent": answer,
+            "isError": true,
+        }),
+    };
+    let (fake, endpoints) = start_with_change_reply(Some(result)).await;
     let root = tempfile::tempdir().unwrap();
     let mut profile = signed_in(root.path());
     profile.config.workiq_changes = Some(WorkIqChanges::default());
@@ -500,7 +512,7 @@ async fn a_signed_off_create_gives_the_model_the_id_etag_and_link_from_data() {
             "create_entity",
             booking(),
             json!({ "statusCode": 201, "data": data, "sessionId": "session-1" }),
-            false,
+            ChangeReply::Text { is_error: false },
         )
         .await;
         let line = format!("Create /me/events: done (201); id AAMk1; etag W/\"1\"; {link}");
@@ -520,6 +532,15 @@ fn move_meeting() -> Value {
 
 #[tokio::test]
 async fn a_412_tool_error_tells_the_model_the_status_code_and_first_sentence() {
+    check_412_tool_error(ChangeReply::Text { is_error: true }).await;
+}
+
+#[tokio::test]
+async fn a_structured_412_tool_error_tells_the_model_it_failed_and_why() {
+    check_412_tool_error(ChangeReply::StructuredError).await;
+}
+
+async fn check_412_tool_error(shape: ChangeReply) {
     let (reply, changes) = signed_change(
         "update_entity",
         move_meeting(),
@@ -532,7 +553,7 @@ async fn a_412_tool_error_tells_the_model_the_status_code_and_first_sentence() {
                 "innererror": { "message": "Internal trace" },
             } },
         }),
-        true,
+        shape,
     )
     .await;
     let line = text_of(&reply);
@@ -556,6 +577,15 @@ async fn a_412_tool_error_tells_the_model_the_status_code_and_first_sentence() {
 
 #[tokio::test]
 async fn a_503_tool_error_leaves_the_change_outcome_unknown() {
+    check_503_tool_error(ChangeReply::Text { is_error: true }).await;
+}
+
+#[tokio::test]
+async fn a_structured_503_tool_error_leaves_the_change_outcome_unknown() {
+    check_503_tool_error(ChangeReply::StructuredError).await;
+}
+
+async fn check_503_tool_error(shape: ChangeReply) {
     let token = format!("ghp_{}", "z".repeat(36));
     let (reply, changes) = signed_change(
         "update_entity",
@@ -568,7 +598,7 @@ async fn a_503_tool_error_leaves_the_change_outcome_unknown() {
                 "message": format!("Temporarily unavailable for {token}."),
             } },
         }),
-        true,
+        shape,
     )
     .await;
     let line = text_of(&reply);
