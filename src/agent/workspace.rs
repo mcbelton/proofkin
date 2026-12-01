@@ -46,7 +46,7 @@ struct TaskStart {
 
 impl TaskStart {
     fn capture() -> Option<Self> {
-        let seconds = process_clock();
+        let seconds = process_clock()?;
         // sysinfo gives start times in whole seconds. A process in the first second
         // might have been running before the task, even if the timestamps match.
         let running = process_snapshot(UpdateKind::Never)?
@@ -59,18 +59,22 @@ impl TaskStart {
     }
 }
 
-fn process_clock() -> u64 {
+fn process_clock() -> Option<u64> {
+    // On Linux, use the same separately rounded boot time and uptime as process start times.
     #[cfg(target_os = "linux")]
-    {
-        // Use the same separately rounded boot time and uptime as process start times.
-        System::boot_time() + System::uptime()
-    }
+    let clock =
+        System::boot_time().and_then(|boot_time| System::uptime().map(|uptime| boot_time + uptime));
     #[cfg(not(target_os = "linux"))]
-    {
-        std::time::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_secs()
+    let clock = std::time::UNIX_EPOCH
+        .elapsed()
+        .map(|elapsed| elapsed.as_secs());
+
+    match clock {
+        Ok(seconds) => Some(seconds),
+        Err(error) => {
+            eprintln!("could not read process clock for task cleanup: {error}");
+            None
+        }
     }
 }
 
@@ -200,7 +204,7 @@ fn stop_leftovers(
     start: &TaskStart,
     bridge_pid: Option<u32>,
 ) -> Option<WorkspaceProcesses> {
-    let end = process_clock();
+    let end = process_clock()?;
     let mut system = process_snapshot(UpdateKind::Always)?;
     let agent = Pid::from_u32(std::process::id());
     let bridge = bridge_pid.map(Pid::from_u32);
