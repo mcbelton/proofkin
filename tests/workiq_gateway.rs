@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::{BTreeSet, VecDeque};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use common::wait;
+use data_encoding::BASE64;
 use proofkin::agent::Answer;
 use proofkin::evidence::sha256_hex;
 use proofkin::mcp::McpServer;
@@ -45,6 +47,15 @@ const SCRIPT: &str = concat!(
 const MEETING_LINK: &str = "https://outlook.office.com/calendar/item/AAMk9";
 /// The task whose model changes Microsoft 365.
 const PROMPT: &str = "Book my 1:1 with Ana on Friday";
+const WORD_PATH: &str = "/me/drive/items/launch/content";
+const PNG_PATH: &str = "/me/drive/items/pixel/content";
+const FAILED_PNG_PATH: &str = "/me/drive/items/failed-pixel/content";
+const FILE_TEXT: &str = "The briefing starts at noon.";
+const FILE_SECRET: &str = concat!("ghp_", "012345678901234567890123456789012345");
+const PNG_BASE64: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQU",
+    "BAScY42YAAAAASUVORK5CYII=",
+);
 
 /// A fake Work IQ that also offers a change tool, and remembers every call.
 #[derive(Default)]
@@ -81,8 +92,55 @@ fn file(id: &str, protection: &str, label: &str, text: &str) -> Value {
     })
 }
 
+fn blob_answer(arguments: &Value) -> Value {
+    let (name, mime, bytes) = match arguments["path"].as_str().unwrap() {
+        WORD_PATH => {
+            let mut file = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            file.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            write!(
+                file,
+                "<document><body><p><r><t>{FILE_TEXT} {FILE_SECRET}</t></r></p></body></document>",
+            )
+            .unwrap();
+            (
+                "Launch.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                file.finish().unwrap().into_inner(),
+            )
+        }
+        PNG_PATH => (
+            "Pixel.png",
+            "image/png",
+            BASE64.decode(PNG_BASE64.as_bytes()).unwrap(),
+        ),
+        FAILED_PNG_PATH => {
+            return json!({
+                "content": [{ "type": "text", "text": PNG_BASE64 }],
+                "isError": true,
+            });
+        }
+        path => panic!("unexpected blob path {path}"),
+    };
+    let blob = json!({
+        "statusCode": 200,
+        "blobName": name,
+        "contentType": mime,
+        "sizeBytes": bytes.len(),
+        "base64Content": BASE64.encode(&bytes),
+    });
+    json!({
+        "content": [{ "type": "text", "text": blob.to_string() }],
+        "structuredContent": blob,
+        "isError": false,
+    })
+}
+
 /// What a tool answers, in the shapes Work IQ (CLI 1.0.1) uses.
-fn answer(name: &str) -> Value {
+fn answer(name: &str, arguments: &Value) -> Value {
     let (structured, text) = match name {
         "retrieve" => (
             json!({
@@ -108,6 +166,7 @@ fn answer(name: &str) -> Value {
             Value::Null,
             json!([{ "agentId": "sales:1", "name": "Sales", "provider": "Contoso" }]).to_string(),
         ),
+        "fetch_blob" => return blob_answer(arguments),
         // A change: its status, and a created entity's id and link.
         "create_entity" => (
             json!({ "statusCode": 201, "id": "AAMk9", "webLink": MEETING_LINK }),
@@ -132,6 +191,7 @@ fn input_schema(name: &str) -> Value {
         "update_entity" | "delete_entity" => "entityUrl",
         "do_action" => "actionUrl",
         "ask" => "question",
+        "fetch_blob" => "path",
         _ => "query",
     };
     let mut schema = json!({
@@ -192,6 +252,7 @@ async fn mcp(
                 "send_mail",
                 "list_agents",
                 "fetch",
+                "fetch_blob",
                 "search_paths",
                 "create_entity",
                 "update_entity",
@@ -202,6 +263,8 @@ async fn mcp(
                 let mut tool = json!({ "name": name, "inputSchema": input_schema(name) });
                 if name == "search_paths" || CHANGE_TOOLS.contains(&name) {
                     tool["annotations"] = json!({ "readOnlyHint": false, "destructiveHint": true });
+                } else if name == "fetch_blob" {
+                    tool["annotations"] = json!({ "readOnlyHint": true });
                 }
                 tool
             });
@@ -209,15 +272,18 @@ async fn mcp(
         }
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap().to_owned();
-            let arguments = message["params"]["arguments"].clone();
-            let notice = is_notice(&arguments);
-            fake.calls.lock().unwrap().push((name.clone(), arguments));
+            let arguments = &message["params"]["arguments"];
+            let notice = is_notice(arguments);
+            fake.calls
+                .lock()
+                .unwrap()
+                .push((name.clone(), arguments.clone()));
             if notice {
                 let delay = *fake.notice_delay.lock().unwrap();
                 tokio::time::sleep(delay).await;
                 fake.notices_sent.fetch_add(1, Ordering::SeqCst);
             }
-            answer(&name)
+            answer(&name, arguments)
         }
         other => panic!("unexpected method {other}"),
     };
@@ -412,7 +478,7 @@ async fn a_tasks_session_offers_only_read_tools_and_its_model_never_gets_the_tok
         .collect();
     assert_eq!(
         names,
-        ["retrieve", "ask", "list_agents", "fetch"],
+        ["retrieve", "ask", "list_agents", "fetch", "fetch_blob"],
         "send_mail changes things, and Work IQ says search_paths does"
     );
 
@@ -477,6 +543,110 @@ async fn a_tasks_session_offers_only_read_tools_and_its_model_never_gets_the_tok
     assert!(err.to_string().contains("only tools that read"), "{err}");
     let err = McpServer::workiq(Vec::new()).validate("m365").unwrap_err();
     assert!(err.to_string().contains("is called 'workiq'"), "{err}");
+}
+
+#[tokio::test]
+async fn fetch_blob_gives_the_owners_task_word_text_and_only_metadata_for_an_image() {
+    let (_fake, endpoints) = start().await;
+    let root = tempfile::tempdir().unwrap();
+    let alice = signed_in(root.path());
+    let gateway = Gateway::with_endpoints(alice.clone(), endpoints);
+    let def = McpServer::workiq(vec!["fetch_blob".into()]);
+    def.validate("workiq").unwrap();
+    let (server, _session) = gateway.open(&def, gateway_call(), None).await.unwrap();
+    assert_eq!(listed(&server).await, ["fetch_blob"]);
+    let bearer = bearer_for(&server);
+
+    let (_, word) = send(
+        &server,
+        Some(&bearer),
+        false,
+        &call(2, "fetch_blob", json!({ "path": WORD_PATH })),
+    )
+    .await;
+    assert_eq!(word["result"]["isError"], false, "{word}");
+    let text = text_of(&word);
+    assert!(text.starts_with(r#"<external_content source="workiq:fetch_blob">"#));
+    assert!(text.contains(FILE_TEXT) && text.contains("[REDACTED:github-token]"));
+    assert!(text.ends_with("</external_content>"));
+    let raw = word.to_string();
+    assert!(
+        !raw.contains(FILE_SECRET) && !raw.contains("UEsDB"),
+        "{word}"
+    );
+    assert!(!raw.contains("base64Content"), "{word}");
+
+    let (_, png) = send(
+        &server,
+        Some(&bearer),
+        false,
+        &call(3, "fetch_blob", json!({ "path": PNG_PATH })),
+    )
+    .await;
+    assert_eq!(png["result"]["isError"], false, "{png}");
+    let text = text_of(&png);
+    assert!(
+        text.contains("Pixel.png (image/png, 68 bytes) can't be read as text."),
+        "{png}"
+    );
+    let raw = png.to_string();
+    assert!(
+        !raw.contains(PNG_BASE64) && !raw.contains("base64Content"),
+        "{png}"
+    );
+
+    let (_, failed) = send(
+        &server,
+        Some(&bearer),
+        false,
+        &call(4, "fetch_blob", json!({ "path": FAILED_PNG_PATH })),
+    )
+    .await;
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    assert!(
+        text_of(&failed).contains("fetch_blob call failed"),
+        "{failed}"
+    );
+    assert!(!failed.to_string().contains(PNG_BASE64));
+
+    let audited = read(&alice.dir.join("workiq-audit.jsonl")).unwrap();
+    let calls: Vec<_> = audited
+        .iter()
+        .map(|e| (e.tool.as_str(), e.purpose.as_str(), e.audience.as_str()))
+        .collect();
+    assert_eq!(calls, [("fetch_blob", "gateway", "local"); 3]);
+}
+
+#[tokio::test]
+async fn a_peers_task_with_m365_tools_cannot_list_or_call_fetch_blob() {
+    let (fake, endpoints) = start().await;
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Gateway::with_endpoints(signed_in(root.path()), endpoints);
+    for (tools, expected) in [
+        (Vec::new(), vec!["retrieve", "ask"]),
+        (vec!["ask".into(), "fetch_blob".into()], vec!["ask"]),
+    ] {
+        let peer = CallContext::peer("bob", vec!["General".into()], Purpose::Gateway);
+        let (server, _session) = gateway
+            .open(&McpServer::workiq(tools), peer, None)
+            .await
+            .unwrap();
+        assert_eq!(server.tools, expected);
+        assert_eq!(listed(&server).await, expected);
+        let (_, refused) = send(
+            &server,
+            Some(&bearer_for(&server)),
+            false,
+            &call(2, "fetch_blob", json!({ "path": WORD_PATH })),
+        )
+        .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(text_of(&refused).contains("isn't offered to this task"));
+    }
+    assert!(
+        fake.calls.lock().unwrap().is_empty(),
+        "nothing reached Work IQ"
+    );
 }
 
 #[tokio::test]
@@ -695,6 +865,7 @@ async fn change_tools_go_only_to_the_owners_task_with_changes_on_in_profile_and_
             "ask",
             "list_agents",
             "fetch",
+            "fetch_blob",
             "create_entity",
             "update_entity",
             "delete_entity",
@@ -869,7 +1040,7 @@ async fn a_session_lists_its_change_tools_without_work_iqs_session_id_and_agent_
         }
     }
     // The read tools' schemas stay as Work IQ gives them, ask's agentId too.
-    for name in ["retrieve", "ask", "list_agents", "fetch"] {
+    for name in ["retrieve", "ask", "list_agents", "fetch", "fetch_blob"] {
         assert_eq!(schema(name), input_schema(name), "{name}");
     }
     assert!(schema("ask")["properties"]["agentId"].is_object());
@@ -1109,6 +1280,8 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     });
     helper.allow(granted);
     let out = partner.delegate(helper.id(), task).await.unwrap();
+    let server = model.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(server.tools, ["retrieve", "ask"]);
     assert!(out.starts_with("tools: retrieve, ask\n"), "{out}");
     assert!(
         !out.contains("Launch budget notes from the CLI."),
@@ -1191,7 +1364,7 @@ async fn only_a_workers_owner_gets_read_only_work_iq_for_chat_questions() {
         if uses_workiq {
             assert_eq!(
                 reply.lines().next(),
-                Some("tools: retrieve, ask, list_agents, fetch"),
+                Some("tools: retrieve, ask, list_agents, fetch, fetch_blob"),
                 "{reply}"
             );
             assert!(reply.contains("Board-only numbers."), "{reply}");
