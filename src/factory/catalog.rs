@@ -879,6 +879,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 0,
             access: crate::llm::Access::ReadOnly,
             shares: Vec::new(),

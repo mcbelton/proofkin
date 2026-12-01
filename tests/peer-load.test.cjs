@@ -60,4 +60,14 @@ assert.equal(loadBadge({ ...peer, load: idle }).text, "waiting");
 state.tasks = [{ ...openPr, progress: { text: "fixing CI" } }];
 assert(loadBadge({ ...peer, load: busy }).title.includes("step open-pr: fixing CI"));
 
+const paused = { ...idle, paused: true, running: 1, waiting: { github: 1 } };
+assert(show(paused, [openPr], "paused", "paused · finishing 2").startsWith("Paused by its owner"));
+assert(show({ ...idle, paused: true }, [], "paused", "paused").startsWith("Paused by its owner"));
+const locallyPaused = { ...peer, paused: true, load: null };
+assert.equal(peerState(locallyPaused, [openPr]).text, "paused · finishing 1");
+assert.equal(peerState(locallyPaused, []).text, "paused");
+assert.equal(peerState(locallyPaused, []).title, "Paused by you");
+assert.equal(loadBadge(locallyPaused).class, "badge paused");
+assert.equal(loadBadge(locallyPaused).hidden, false);
+
 console.log("ok: peer load and its own task progress");

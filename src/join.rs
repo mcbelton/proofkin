@@ -204,6 +204,7 @@ impl JoinArgs {
                 addrs: invite.boss.addr.addrs.clone(),
                 can_delegate: true,
                 can_upgrade,
+                paused: false,
                 tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
                 access: Access::Full,
                 shares: invite.setup.shares.iter().map(|f| f.name.clone()).collect(),

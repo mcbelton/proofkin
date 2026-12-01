@@ -70,6 +70,8 @@ function renderWorkers() {
   list.replaceChildren(...workerState.list.map(workerNode));
 }
 
+const workerPausePending = new Set();
+
 function workerNode(w) {
   const [text, kind] = workerStatus(w);
   const phase = w.process?.state ?? "off";
@@ -82,6 +84,7 @@ function workerNode(w) {
     avatar(w.name, workerOnline(w)),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: w.name }), el("span", { class: `status ${kind}`, text })),
+      w.paused ? el("span", { class: "role", text: "Paused: not taking new work" }) : null,
       w.role ? el("span", { class: "role", text: w.role }) : null,
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,
       el("span", { class: "sub", text: `${runs} · ${where}` }),
@@ -93,6 +96,14 @@ function workerNode(w) {
           type: "button", class: "btn small", "aria-label": `${here ? "Stop" : "Start"} ${w.name}`,
           onclick: (e) => (here ? stopWorker(w, e.currentTarget) : startWorker(w, e.currentTarget)),
         }, here ? "Stop" : "Start"),
+        here ? el("button", {
+          id: `worker-pause-${w.name}`,
+          type: "button", class: "btn small", disabled: workerPausePending.has(w.name),
+          "aria-label": `${w.paused ? "Resume" : "Pause"} worker ${w.name}`,
+          title: w.paused ? "Let this worker take new work again"
+            : "Let this worker finish accepted work without taking more",
+          onclick: () => changeWorkerPause(w),
+        }, workerPausePending.has(w.name) ? "Saving…" : w.paused ? "Resume" : "Pause") : null,
         w.providers.length ? el("button", {
           type: "button", class: "btn small", "aria-label": `Models for ${w.name}`,
           title: Object.keys(w.models ?? {}).length
@@ -144,6 +155,22 @@ async function stopWorker(w, button) {
   }
   await loadWorkers().catch(() => {});
   refocusWorker(w.name);
+}
+
+async function changeWorkerPause(worker) {
+  workerPausePending.add(worker.name);
+  renderWorkers();
+  try {
+    const action = worker.paused ? "resume" : "pause";
+    await api(`/api/workers/${encodeURIComponent(worker.name)}/${action}`, { method: "POST" });
+    await loadWorkers();
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    workerPausePending.delete(worker.name);
+    renderWorkers();
+    if (focusLost()) document.getElementById(`worker-pause-${worker.name}`)?.focus();
+  }
 }
 
 async function setStartWithOwner(w, input) {

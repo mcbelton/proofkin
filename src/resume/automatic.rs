@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{Ask, Automatic, ReadyResume, prepare, ready_with, still_going};
 use crate::Agent;
-use crate::plan::{Plan, SquadStore, Target};
+use crate::plan::{Plan, SquadStore, Target, admits_step, choose_peer, pause_wait};
 use crate::profile::Profile;
 use crate::runs::{RunRecord, unix_now};
 
@@ -171,22 +171,48 @@ impl Retrier {
                 return Ok(());
             }
             let peers = self.agent.peers();
-            let missing = running.steps.iter().find_map(|step| match &step.target {
-                Target::Peer(name) if name != "me" && !peers.iter().any(|p| &p.name == name) => {
-                    Some(name)
+            let squads = SquadStore::load(&profile.squads_path())?;
+            let unavailable = running.steps.iter().find_map(|step| match &step.target {
+                Target::Peer(name) if name != "me" => {
+                    match peers.iter().find(|peer| &peer.name == name) {
+                        Some(peer) if !step.approve => peer.pause().map(|pause| pause.waiting()),
+                        Some(_) => None,
+                        None => Some(format!("{name} did not connect again within an hour")),
+                    }
+                }
+                Target::Squad(_) => {
+                    // The member that stopped can't unblock this retry by itself.
+                    let candidates;
+                    let peers = if let Some(stopped) = automatic.avoid.get(&step.id) {
+                        candidates = peers
+                            .iter()
+                            .filter(|peer| &peer.name != stopped && admits_step(peer, step))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        &candidates
+                    } else {
+                        &peers
+                    };
+                    choose_peer(
+                        step,
+                        peers,
+                        &squads,
+                        &Default::default(),
+                        None,
+                        &Default::default(),
+                    )
+                    .err()
+                    .and_then(|error| pause_wait(&error))
                 }
                 _ => None,
             });
             if Instant::now() >= deadline {
                 bail!(
                     "{}",
-                    missing.map_or_else(
-                        || "the time to resume passed".to_owned(),
-                        |name| format!("{name} did not connect again within an hour")
-                    )
+                    unavailable.unwrap_or_else(|| "the time to resume passed".into())
                 );
             }
-            if missing.is_none() {
+            if unavailable.is_none() {
                 break;
             }
             sleep_until((Instant::now() + Duration::from_secs(1)).min(deadline)).await;

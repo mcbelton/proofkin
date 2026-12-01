@@ -44,13 +44,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::agent::{Agent, ApprovalSteps, Delivered, PeerInfo};
+use crate::agent::{Agent, ApprovalSteps, Delivered, PauseSource, PeerGone, PeerInfo, PeerPaused};
 use crate::check_history::{CheckHistory, sooner_text, timed_out_text};
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, check_topics, labels_of_mark, union_labels, with_mark};
@@ -2274,6 +2275,9 @@ fn with_agent(step: &Step, plan: &Plan, skills: &Skills) -> Result<Step> {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum StepState {
     Waiting,
+    WaitingForPeer {
+        progress: Progress,
+    },
     Running {
         peer: String,
         /// What the peer's runtime last said it is doing (newer peers report it).
@@ -2326,7 +2330,10 @@ pub enum StepState {
 
 impl StepState {
     pub fn finished(&self) -> bool {
-        !matches!(self, StepState::Waiting | StepState::Running { .. })
+        !matches!(
+            self,
+            Self::Waiting | Self::WaitingForPeer { .. } | Self::Running { .. }
+        )
     }
 
     pub fn failed(peer: Option<String>, error: String) -> Self {
@@ -3038,7 +3045,16 @@ pub fn preflight(
             Target::Peer(name) => {
                 let found: Vec<&PeerInfo> = peers.iter().filter(|p| &p.name == name).collect();
                 if found.is_empty() {
-                    report(Some(step), true, format!("{name} is not connected"));
+                    if !step.approve && recipients.trust.get_by_name(name).is_some_and(|p| p.paused)
+                    {
+                        let pause = PeerPaused {
+                            name: name.clone(),
+                            source: PauseSource::You,
+                        };
+                        report(Some(step), false, pause.waiting());
+                    } else {
+                        report(Some(step), true, format!("{name} is not connected"));
+                    }
                     continue;
                 }
                 found
@@ -3289,7 +3305,7 @@ pub fn preflight(
     problems
 }
 
-fn admits_step(peer: &PeerInfo, step: &Step) -> bool {
+pub(crate) fn admits_step(peer: &PeerInfo, step: &Step) -> bool {
     peer.models
         .get(&step.provider)
         .is_none_or(|choice| choice.admits(step.model.as_deref(), step.effort.as_deref()))
@@ -3420,6 +3436,25 @@ pub fn choose_peer(
     )
 }
 
+#[derive(Debug)]
+struct PausedSquad(String);
+
+impl std::fmt::Display for PausedSquad {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PausedSquad {}
+
+pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
+    if let Some(pause) = error.downcast_ref::<PeerPaused>() {
+        Some(pause.waiting())
+    } else {
+        error.downcast_ref::<PausedSquad>().map(ToString::to_string)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_peer_with(
     step: &Step,
@@ -3431,15 +3466,23 @@ fn choose_peer_with(
     history: &CheckHistory,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
-    let refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
+    let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
+    let refusal = |peer: &PeerInfo| {
+        peer.pause()
+            .map(|pause| pause.to_string())
+            .or_else(|| other_refusal(peer))
+    };
     match &step.target {
         Target::Workiq => bail!("@workiq steps are asked of Work IQ, never sent to a peer"),
         Target::Peer(name) => {
             let peer = peers
                 .iter()
                 .find(|p| &p.name == name)
-                .ok_or_else(|| crate::agent::PeerGone(format!("{name} is not connected")))?;
-            if let Some(why) = refusal(peer) {
+                .ok_or_else(|| PeerGone(format!("{name} is not connected")))?;
+            if let Some(pause) = peer.pause() {
+                return Err(pause.into());
+            }
+            if let Some(why) = other_refusal(peer) {
                 bail!("{why}");
             }
             Ok(Choice {
@@ -3471,6 +3514,22 @@ fn choose_peer_with(
                 pool.retain(|p| p.name != by);
             }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
+            let paused: Vec<String> = online
+                .iter()
+                .filter_map(|peer| peer.pause().map(|pause| pause.to_string()))
+                .collect();
+            if best.is_none()
+                && (paused.len() == online.len()
+                    || online
+                        .iter()
+                        .any(|peer| peer.pause().is_some() && other_refusal(peer).is_none()))
+            {
+                return Err(PausedSquad(format!(
+                    "waiting for a member of #{name} to resume: {}",
+                    paused.join("; ")
+                ))
+                .into());
+            }
             let (peer, why) = best.ok_or_else(|| {
                 let reasons: Vec<String> = online.iter().filter_map(|p| refusal(p)).collect();
                 anyhow!(
@@ -3488,6 +3547,14 @@ fn choose_peer_with(
                     .filter(|by| *by == peer.name)
                     .map(same_peer_note)
             });
+            let why = if paused.is_empty() {
+                why
+            } else {
+                Some(why.map_or_else(
+                    || paused.join("; "),
+                    |why| format!("{why}; {}", paused.join("; ")),
+                ))
+            };
             Ok(Choice { peer, note, why })
         }
     }
@@ -4793,7 +4860,9 @@ pub fn movable(result: &Result<Delivered>) -> Option<String> {
                 .unwrap_or("it refused the step")
                 .to_owned(),
         ),
-        Err(e) if e.downcast_ref::<crate::agent::PeerGone>().is_some() => Some(format!("{e:#}")),
+        Err(error) if error.is::<PeerGone>() || error.is::<PeerPaused>() => {
+            Some(format!("{error:#}"))
+        }
         _ => None,
     }
 }
@@ -5397,6 +5466,12 @@ fn pick_peer(
 ) -> Result<Choice> {
     let all = agent.peers();
     if let Target::Peer(name) = &step.target
+        && !all.iter().any(|peer| &peer.name == name)
+        && let Some(pause) = agent.local_peer_pause(name)
+    {
+        return Err(pause.into());
+    }
+    if let Target::Peer(name) = &step.target
         && let Some(peer) = all.iter().find(|p| &p.name == name)
         && ctx.chain.contains(&peer.id)
     {
@@ -5543,6 +5618,21 @@ pub async fn run_plan_with(
     .await
 }
 
+fn wait_for_peer(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let waiting = StepState::WaitingForPeer {
+        progress: Progress::new(Phase::PeerPaused, text),
+    };
+    if states[id] != waiting {
+        on_update(id, &waiting, None);
+        states.insert(id.to_owned(), waiting);
+    }
+}
+
 /// Reports a change request with the updates to the sign-off and each step it needs
 /// to see again. Callers using that information don't need the old progress lines.
 pub(crate) async fn run_plan_reporting(
@@ -5648,7 +5738,10 @@ pub(crate) async fn run_plan_reporting(
                 if ctx.cancellation.requested() {
                     break 'run;
                 }
-                if states[&step.id] != StepState::Waiting {
+                if !matches!(
+                    states[&step.id],
+                    StepState::Waiting | StepState::WaitingForPeer { .. }
+                ) {
                     continue;
                 }
                 if let Some(dep) = step.after.iter().find(|d| {
@@ -5987,6 +6080,17 @@ pub(crate) async fn run_plan_reporting(
                             reason = choice.why;
                             choice.peer
                         }
+                        Err(error) if pause_wait(&error).is_some() => {
+                            let text = pause_wait(&error).expect("paused peer");
+                            wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        Err(error)
+                            if error.is::<PeerGone>()
+                                && matches!(states[&step.id], StepState::WaitingForPeer { .. }) =>
+                        {
+                            continue;
+                        }
                         Err(e) => {
                             let state = StepState::from_error(None, &e);
                             on_update(&step.id, &state, None);
@@ -6127,9 +6231,9 @@ pub(crate) async fn run_plan_reporting(
                             again = Some(rework_progress(rework));
                         }
                     }
-                    let route = routes.get_mut(&step.id);
-                    let handoff = route.as_ref().and_then(|route| route.handoff.clone());
-                    if let Some(kept) = route.and_then(|route| route.kept.take())
+                    let route = routes.get(&step.id);
+                    let handoff = route.and_then(|route| route.handoff.clone());
+                    if let Some(kept) = route.and_then(|route| route.kept.as_ref())
                         && let Some(handoff) = &handoff
                     {
                         task.prompt = format!(
@@ -6138,7 +6242,7 @@ pub(crate) async fn run_plan_reporting(
                             handoff.prompt(kept.patch.is_some())
                         );
                         // Its diff includes any earlier work applied to the stopped task.
-                        task.patch = kept.patch.or(task.patch.take());
+                        task.patch = kept.patch.clone().or(task.patch.take());
                     }
                     if rework.is_some() || handoff.is_some() {
                         let guarded = crate::boundary::guard(&task.prompt);
@@ -6195,6 +6299,11 @@ pub(crate) async fn run_plan_reporting(
                     let sent_work = keep_work.then(|| (task.clone(), origin.clone()));
                     let delegation = match agent.send_task(peer.id, task, Some(origin)) {
                         Ok(delegation) => delegation,
+                        Err(error) if error.is::<PeerPaused>() => {
+                            let text = pause_wait(&error).expect("paused peer");
+                            wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
                         Err(e) => {
                             let state = StepState::from_error(Some(peer.name), &e);
                             on_update(&step.id, &state, None);
@@ -6203,6 +6312,9 @@ pub(crate) async fn run_plan_reporting(
                             continue;
                         }
                     };
+                    if let Some(route) = routes.get_mut(&step.id) {
+                        route.kept = None;
+                    }
                     if let Some((task, origin)) = sent_work {
                         let sent = SentStep {
                             peer: peer.name.clone(),
@@ -6257,20 +6369,38 @@ pub(crate) async fn run_plan_reporting(
                 running.spawn(async move { (id, peer_name, within(timeout, work).await) });
             }
         }
-        if running.is_empty() {
+        let waiting = states
+            .values()
+            .any(|state| matches!(state, StepState::WaitingForPeer { .. }));
+        if running.is_empty() && !waiting {
             break;
         }
         merges.start_ready(agent, ctx, plan, &states);
         tokio::select! {
             biased;
             _ = ctx.cancellation.cancelled() => break,
-            joined = running.join_next() => {
+            () = tokio::time::sleep(Duration::from_secs(1)), if waiting => {}
+            joined = running.join_next(), if !running.is_empty() => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
                 };
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 merges.stop(&id);
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
+                // A pause can arrive between choosing and the worker receiving the task.
+                let paused = !step.approve && result.as_ref().is_ok_and(|delivered| {
+                    delivered.refused && delivered.output
+                        .strip_suffix(" is paused by its owner")
+                        .is_some_and(crate::profile::name_ok)
+                });
+                let paused_msg = || PeerPaused {
+                    name: peer.clone(),
+                    source: PauseSource::Owner,
+                }.waiting();
+                if paused && matches!(step.target, Target::Peer(_)) {
+                    wait_for_peer(&id, &mut states, paused_msg(), &mut on_update);
+                    continue;
+                }
                 let handed = routes.get(&id).is_some_and(|route| route.handoff.is_some());
                 if let Some(movement) = step_move(step, &result, handed) {
                     let route = routes.entry(id.clone()).or_default();
@@ -6297,6 +6427,12 @@ pub(crate) async fn run_plan_reporting(
                         continue;
                     }
                     route.kept = None;
+                    if paused {
+                        // If there is no other member, this one may take it after resuming.
+                        route.tried.remove(&peer);
+                        wait_for_peer(&id, &mut states, paused_msg(), &mut on_update);
+                        continue;
+                    }
                 }
                 reworks.remove(&id);
                 let state = match result {
@@ -7352,6 +7488,7 @@ mod tests {
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -7475,6 +7612,7 @@ mod tests {
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models,
             offers: Default::default(),
@@ -7633,6 +7771,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: BTreeMap::from([(
                 Provider::Copilot,
@@ -7877,6 +8016,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -8177,6 +8317,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -8292,6 +8433,7 @@ send after ok @workiq apply=work",
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -8558,6 +8700,7 @@ p after a pr @bob:app {option}"
                 addrs: Default::default(),
                 can_delegate: false,
                 can_upgrade: false,
+                paused: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
                 shares: Vec::new(),
@@ -8887,6 +9030,7 @@ p after a pr @bob:app {option}"
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 5,
             access: Access::ReadOnly,
             shares: Vec::new(),
@@ -9011,6 +9155,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -9147,9 +9292,59 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why() {
+        let peer = |name| any_peer(name, vec![Provider::Copilot], &["data"]);
+        let mut alice = peer("alice");
+        alice.paused = true;
+        let mut bob = peer("bob");
+        bob.load = Some(crate::agent::PeerLoad {
+            paused: true,
+            ..Default::default()
+        });
+        let peers = [alice, bob, peer("carol")];
+        let squads = SquadStore {
+            squads: vec![Squad {
+                name: "dev".into(),
+                members: peers.iter().map(|p| p.name.clone()).collect(),
+            }],
+        };
+        for target in ["#dev", "#any"] {
+            let step = Plan::parse(&format!("work {target} fix it"))
+                .unwrap()
+                .steps
+                .remove(0);
+            let choose = |peers: &[PeerInfo]| {
+                choose_peer(
+                    &step,
+                    peers,
+                    &squads,
+                    &HashMap::from([("carol".to_owned(), 3)]),
+                    None,
+                    &CheckHistory::default(),
+                )
+            };
+            let selected = choose(&peers).unwrap();
+            assert_eq!(selected.peer.name, "carol");
+            let why = selected.why.unwrap();
+            assert!(why.contains("alice is paused by you"), "{why}");
+            assert!(why.contains("bob is paused by its owner"), "{why}");
+            let waiting = pause_wait(&choose(&peers[..2]).unwrap_err()).unwrap();
+            assert!(
+                waiting.starts_with(&format!("waiting for a member of {target} to resume")),
+                "{waiting}"
+            );
+            assert!(
+                waiting.contains("alice is paused by you")
+                    && waiting.contains("bob is paused by its owner")
+            );
         }
     }
 
@@ -10188,6 +10383,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10199,6 +10395,7 @@ p after a pr @bob:app {option}"
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 5,
             access: Access::ReadOnly,
             shares: vec![crate::shares::DATA_SHARE.into()],
@@ -10421,6 +10618,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10440,6 +10638,7 @@ p after a pr @bob:app {option}"
                 addrs: Default::default(),
                 can_delegate: false,
                 can_upgrade: false,
+                paused: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
                 shares: vec![crate::shares::DATA_SHARE.into()],
@@ -10553,6 +10752,7 @@ p after a pr @bob:app {option}"
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10578,6 +10778,7 @@ p after a pr @bob:app {option}"
                 addrs: Default::default(),
                 can_delegate: false,
                 can_upgrade: false,
+                paused: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
                 shares: vec![crate::shares::DATA_SHARE.into()],

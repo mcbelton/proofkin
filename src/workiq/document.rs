@@ -1051,6 +1051,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 5,
             access: crate::llm::Access::ReadOnly,
             shares: vec![crate::shares::DATA_SHARE.into()],

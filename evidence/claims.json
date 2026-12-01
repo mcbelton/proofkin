@@ -1473,6 +1473,22 @@
       ]
     },
     {
+      "id": "LIVE-3",
+      "area": "live status",
+      "claim": "An agent paused by its owner refuses new work, including model-backed questions, without interrupting running or queued tasks, pull request upkeep, or team runs. It answers replays of accepted tasks and still takes sign-offs. Pause survives restart and pause and resume are audited. A boss can independently stop sending new work to any allowlisted peer. Named and squad steps wait for paused peers without sending them work; squads skip them and explain why when another member can take the step. A waiting run can be cancelled and moved, reusing finished steps, and automatic resume waits for paused peers. Older peers can still exchange Load messages. Connected peers and Squads say who paused a peer and show the work it is finishing. A supervised digital worker paused from the Workers card refuses new work until resumed.",
+      "tests": [
+        "agents::a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_restart",
+        "agents::a_paused_agent_keeps_following_its_pull_request",
+        "agents::named_and_squad_steps_wait_until_both_kinds_of_pause_clear",
+        "lib::plan::squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why",
+        "lib::protocol::load_announces_pause_and_older_load_defaults_to_unpaused",
+        "ui::peer_badges_show_work_waiting_outside_task_slots",
+        "ui::the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link",
+        "ui::web_pause_controls_refuse_new_work_and_let_a_waiting_step_move",
+        "workers::a_worker_paused_from_the_workers_card_refuses_work_until_resumed"
+      ]
+    },
+    {
       "id": "NET-7",
       "area": "network",
       "claim": "A dropped connection doesn't fail ordinary tasks at once: they say they are reconnecting, and run once through repeated reconnects and replacements within the task grace (60 s of awake time by default, NET-8), their results arriving over the new connection. A requester that stays gone stops its ordinary tasks with 'stopped: boss was gone for 60 s' (using its name and grace); a TaskCancel says 'cancelled by boss', and the worker's activity reports the same reason. An agent that stops on purpose tells its peers first: the tasks it runs for them fail at once, saying it stopped, and the tasks it gave them are cancelled except steps kept for restart (PLAN-2).",

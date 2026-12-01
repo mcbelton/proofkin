@@ -132,6 +132,9 @@ pub enum Message {
         /// Tasks waiting outside a slot, without any task details.
         #[serde(default, skip_serializing_if = "WaitCounts::is_empty")]
         waiting: WaitCounts,
+        /// The sender is finishing accepted work and not taking new work.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused: bool,
         /// Shared by the agents using this Proofkin home. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<MachineInfo>,
@@ -347,6 +350,8 @@ pub enum Phase {
     PullRequest,
     /// The connection to the worker dropped; waiting for it to come back.
     Reconnecting,
+    /// The task has not been sent: its peer is paused.
+    PeerPaused,
     /// A phase from a newer version.
     Other,
 }
@@ -361,6 +366,7 @@ impl<'de> Deserialize<'de> for Phase {
             "team" => Phase::Team,
             "pull_request" => Phase::PullRequest,
             "reconnecting" => Phase::Reconnecting,
+            "peer_paused" => Phase::PeerPaused,
             _ => Phase::Other,
         })
     }
@@ -664,6 +670,7 @@ mod tests {
                 slots: 2,
                 yours: 0,
                 waiting: WaitCounts::default(),
+                paused: false,
                 machine: None,
             }
         );
@@ -680,6 +687,7 @@ mod tests {
                 owner: 1,
                 team: 3,
             },
+            paused: false,
             machine: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
@@ -688,6 +696,27 @@ mod tests {
             serde_json::json!({"github": 2, "owner": 1, "team": 3})
         );
         assert_eq!(serde_json::from_value::<Message>(json).unwrap(), with_waits);
+    }
+
+    #[test]
+    fn load_announces_pause_and_older_load_defaults_to_unpaused() {
+        let old = serde_json::json!({"type":"load", "running":1, "queued":2, "slots":2});
+        let load = |value| serde_json::from_value::<Message>(value).unwrap();
+        let unpaused = load(old.clone());
+        assert!(matches!(unpaused, Message::Load { paused: false, .. }));
+        assert!(
+            serde_json::to_value(unpaused)
+                .unwrap()
+                .get("paused")
+                .is_none()
+        );
+        let mut new = old;
+        new["paused"] = serde_json::json!(true);
+        let paused = load(new);
+        assert!(matches!(paused, Message::Load { paused: true, .. }));
+        let wire = serde_json::to_value(&paused).unwrap();
+        assert_eq!(wire["paused"], true);
+        assert_eq!(load(wire), paused);
     }
 
     #[test]

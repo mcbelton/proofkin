@@ -37,6 +37,9 @@ pub struct TrustedPeer {
     /// Whether this authenticated peer may ask us to install a newer Proofkin release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_upgrade: bool,
+    /// Do not send new work to this peer. The peer is not told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     #[serde(default = "default_tasks_per_hour")]
     pub tasks_per_hour: u32,
     /// Most a delegated task from this peer may do; capped by each shared folder's maximum.
@@ -263,7 +266,9 @@ impl TrustStore {
     }
 
     /// Adds or updates a peer; an existing entry with the same id or name is replaced.
-    pub fn allow(&mut self, peer: TrustedPeer) {
+    pub fn allow(&mut self, mut peer: TrustedPeer) {
+        // Updating grants does not resume a peer.
+        peer.paused |= self.get(&peer.id).is_some_and(|p| p.paused);
         self.ignored.remove(&peer.id);
         self.peers
             .retain(|p| p.id != peer.id && p.name != peer.name);
@@ -337,6 +342,7 @@ mod tests {
             addrs: BTreeSet::new(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
             access: Access::ReadOnly,
             shares: default_shares(),
