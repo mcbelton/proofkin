@@ -814,7 +814,8 @@ records nothing, not zero. The requester gets it with the result, and the web UI
 on the finished task.
 
 The boss also records each delegated sign-off in `audit.jsonl`, with the provider, model,
-decision, and note. Its review prompt is not stored.
+decision, and note. If a blocked or unreadable reply leaves the sign-off for you, the log
+records why instead. Its review prompt is not stored.
 
 ```text
 > proofkin audit --profile worker
@@ -2087,10 +2088,15 @@ review @alice:app verify=test Check the change:
   starts with a numbered list of what must change, then says what was checked. Notes
   are at most 8,000 characters: checked details are cut first, and a list too long to
   keep whole leaves the sign-off for you. The model never rejects. You can answer first.
-  The boss gives the review up to 10 minutes, not counting time its computer is asleep.
-  If the model times out, fails, doesn't give a valid answer, or asks for changes after
-  the last round, the card says why it still needs you. Use `delegate=off` on a sign-off
-  or `delegate: off` for the whole plan to keep it for you.
+  The review asks for a supported reasoning effort below the model's maximum when it can,
+  or asks for `high` if the supported efforts aren't known. Your profile's chosen effort
+  takes precedence. The boss gives the whole review up to 10 minutes, not counting time its
+  computer is asleep. If the reply is unreadable or Copilot's content filtering blocks it,
+  the boss tries once more in a new session, asking for file names and line numbers instead
+  of quoting code. If it still can't use the answer, the card and audit log say why, with
+  up to 200 characters of the reply, redacted and without control characters. The card also
+  says if the model times out, fails, or asks for changes after the last round.
+  Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
