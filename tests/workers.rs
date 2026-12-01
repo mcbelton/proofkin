@@ -216,7 +216,15 @@ async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
         .await
         .unwrap()
         .unwrap();
-    assert!(answer.ends_with("|accept this"), "{answer}");
+    assert_eq!(
+        answer.lines().collect::<Vec<_>>(),
+        [
+            "codex|read-only|true|accept this",
+            "",
+            "---",
+            "**Model** `codex-default-model` (codex)",
+        ]
+    );
     supervisor.stop_all().await;
     agent.shutdown().await;
 }

@@ -9414,6 +9414,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
     };
     high.connect(low.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
+    let boss_load = Event::PeerBusy { id: boss.id() };
+    next_matching(&mut events, |event| event == &boss_load).await;
     let task = || LlmTask::new(Provider::Copilot, "hold slot");
     let accepted: Vec<_> = (0..3)
         .map(|_| boss.send_task(worker.id(), task(), None).unwrap())
@@ -9450,6 +9452,9 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
     refused(question).await;
 
     low.reconnect(high.id()).await.unwrap();
+    // Reconnect only opens the transport; the idle boss's next load report
+    // proves both peers have registered the replacement connection.
+    next_matching(&mut events, |event| event == &boss_load).await;
     let approval = tokio::spawn({
         let boss = boss.clone();
         let peer = worker.id();
