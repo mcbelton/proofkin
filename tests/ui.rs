@@ -10548,6 +10548,61 @@ async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
 }
 
 #[tokio::test]
+async fn chat_responders_mark_a_worker_that_offers_its_owner_work_iq() {
+    use proofkin::shares::DATA_SHARE;
+    use proofkin::workiq::gateway::Gateway;
+
+    let home = tempfile::tempdir().unwrap();
+    let owner = Profile::open_in(home.path(), "boss").unwrap();
+    owner.save().unwrap();
+    let (boss, _server) = signoff_page(owner.clone(), None).await;
+    for (name, enabled, gateway) in [
+        ("m365-reader", true, true),
+        ("plain-worker", false, true),
+        ("no-gateway", true, false),
+    ] {
+        let mut profile = owner.create_digital_worker(name, None).unwrap();
+        profile.config.workiq_from_owner = enabled;
+        profile.save().unwrap();
+        let mut config = AgentConfig::new(name, profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.executor = Some(Arc::new(ChatResponder::default()));
+        config.owner = Some(owner.name.clone());
+        config.owner_id = Some(boss.agent.id());
+        config.shares = profile.shares().unwrap();
+        config.workiq_gateway = gateway.then(|| Gateway::new(profile));
+        let mut peer = signoff_peer_with("boss", boss.agent.id(), Access::ReadOnly);
+        peer.shares = vec![DATA_SHARE.into()];
+        config.trust.allow(peer);
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        boss.agent.allow(signoff_peer(name, worker.id()));
+        boss.agent.connect(worker.addr()).await.unwrap();
+        tokio::time::timeout(wait(), async {
+            while !boss.agent.peers().iter().any(|peer| peer.id == worker.id()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("worker appeared in the owner's peer list");
+        let state = boss.call("GET", "/api/state", None).await.json();
+        let responder = state["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|peer| peer["id"] == worker.id().to_string())
+            .unwrap();
+        assert_eq!(responder["chat_context"], true);
+        assert_eq!(responder["chat_workiq"], enabled && gateway, "{responder}");
+        worker.shutdown().await;
+    }
+    let app = boss.call("GET", "/app.js", None).await.body;
+    assert!(app.contains("uses Microsoft 365 (Work IQ)"));
+    assert!(app.contains(r#"agent?.chat_workiq && provider !== "codex""#));
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
     let home = tempfile::tempdir().unwrap();
     let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

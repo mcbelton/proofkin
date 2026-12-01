@@ -131,7 +131,7 @@
     {
       "id": "CHAT-3",
       "area": "chat",
-      "claim": "Ask an agent in the chat composer offers its responder's default model and reasoning, and compatible choices from that responder's capabilities. The chosen values reach the named responder and are checked again when the question runs; unsupported or withdrawn choices fail rather than being replaced with defaults. A failed question records a fixed audit reason, never the provider error text. All Peers and private messages do not use or require model settings. A Copilot question's model gets its own instructions in place of the CLI's system message: it has no tools and is told nothing about the responder's machine, so it answers in words rather than writing tool calls.",
+      "claim": "Ask an agent in the chat composer offers its responder's default model and reasoning, and compatible choices from that responder's capabilities. The chosen values reach the named responder and are checked again when the question runs; unsupported or withdrawn choices fail rather than being replaced with defaults. A failed question records a fixed audit reason, never the provider error text. All Peers and private messages do not use or require model settings. A Copilot question's model gets its own instructions in place of the CLI's system message. It is told which tools it may use, if any (CHAT-6), and nothing about the responder's machine, so it answers in words rather than writing tool calls.",
       "tests": [
         "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
         "ui::chat_asks_the_selected_responder_with_exact_choices_or_its_defaults",
@@ -167,6 +167,17 @@
         "ui::microsoft_365_ask_uses_the_owners_account_budget_and_content_policy",
         "workiq_e2e::terminal_microsoft_365_ask_follows_up_and_starts_fresh",
         "lib::workiq::conversation::ask_context_keeps_only_recent_turns_within_the_count_and_size_limits"
+      ]
+    },
+    {
+      "id": "CHAT-6",
+      "area": "chat",
+      "claim": "A question-only Copilot or Claude task from a digital worker's owner, identified by endpoint id, gets a read-only workiq MCP session if the worker has opted in to its owner's Work IQ and runs a Work IQ gateway. It needs no folder offer and gets no built-in tools, change tools, or sign-offs. The gateway applies the Local content policy and audits reads with purpose chat-ask. Other peers, including ones granted Microsoft 365 tools, Codex questions, and workers without the opt-in or the gateway get no Work IQ session. Ask an agent marks eligible worker options for the owner with uses Microsoft 365 (Work IQ).",
+      "tests": [
+        "ui::chat_responders_mark_a_worker_that_offers_its_owner_work_iq",
+        "workiq_gateway::only_a_workers_owner_gets_read_only_work_iq_for_chat_questions",
+        "lib::llm::copilot::a_chat_question_with_work_iq_is_told_to_use_only_read_only_work_iq_tools",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
       ]
     },
     {
@@ -1884,6 +1895,7 @@
         "workiq_gateway::what_a_session_sees_goes_through_the_content_policy_for_its_audience_and_is_audited",
         "workiq_gateway::a_session_needs_its_bearer_takes_no_browser_and_closes_with_its_task",
         "workiq_gateway::a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_its_grant",
+        "workiq_gateway::only_a_workers_owner_gets_read_only_work_iq_for_chat_questions",
         "lib::plan::steps_with_microsoft_365_content_are_marked_through_context_and_after"
       ]
     },

@@ -913,10 +913,18 @@ struct Model {
 #[async_trait]
 impl Executor for Model {
     fn providers(&self) -> Vec<Provider> {
-        vec![Provider::Copilot]
+        vec![Provider::Copilot, Provider::Codex]
     }
 
-    async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.question_only {
+            assert_eq!(ctx.access, Access::ReadOnly);
+            assert!(ctx.workspace.read_dir()?.next().is_none());
+            if ctx.mcp.is_empty() {
+                return Ok(Ran::new("no tools", None));
+            }
+            assert_eq!(ctx.mcp.len(), 1);
+        }
         let server = ctx
             .mcp
             .get("workiq")
@@ -946,6 +954,19 @@ impl Executor for Model {
             .collect();
         let query = call(3, "retrieve", json!({ "query": "launch budget" }));
         let (_, found) = send(&server, Some(&bearer), false, &query).await;
+        if task.question_only {
+            assert_eq!(server.tools, DEFAULT_TOOLS.map(String::from));
+            assert_eq!(server.timeout_secs, None);
+            let (_, refused) = send(
+                &server,
+                Some(&bearer),
+                false,
+                &call(4, "create_entity", booking()),
+            )
+            .await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            assert!(text_of(&refused).contains("isn't offered to this task"));
+        }
         Ok(Ran::new(
             format!("tools: {}\n{}", names.join(", "), text_of(&found)),
             None,
@@ -1097,6 +1118,96 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     let audited = read(&dir.path().join("profiles/helper/workiq-audit.jsonl")).unwrap();
     let audiences: Vec<&str> = audited.iter().map(|e| e.audience.as_str()).collect();
     assert_eq!(audiences, ["local", "partner"], "the peer is named");
+    for agent in [&boss, &partner, &helper] {
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_workers_owner_gets_read_only_work_iq_for_chat_questions() {
+    let (fake, endpoints) = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    let mut owner = signed_in_as(&profiles, "boss");
+    owner.config.workiq_changes = Some(WorkIqChanges::default());
+    owner.save().unwrap();
+    let mut worker = Profile::open_in(&profiles, "helper").unwrap();
+    worker.config.owner = Some(owner.name.clone());
+    worker.config.workiq_from_owner = true;
+    worker.save().unwrap();
+    let gateway = Gateway::with_endpoints(worker.clone(), endpoints);
+
+    let boss_key = owner.identity().unwrap();
+    let partner_key = SecretKey::generate();
+    let mut config = AgentConfig::new("helper", worker.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.owner = Some(owner.name.clone());
+    config.owner_id = Some(boss_key.public());
+    config.trust.allow(trusted("boss-alias", boss_key.public()));
+    let mut peer = trusted("partner", partner_key.public());
+    peer.m365 = Some(M365Grant {
+        labels: vec!["General".into()],
+        tools: true,
+    });
+    config.trust.allow(peer);
+    config.executor = Some(Arc::new(Model::default()));
+    // Chat does not need a folder to offer the Work IQ MCP server.
+    config.shares = ShareStore::with_data(worker.data_folder());
+    config.workiq_gateway = Some(gateway.clone());
+    let (helper, _events) = Agent::bind(config).await.unwrap();
+
+    let mut trusts_helper = TrustStore::default();
+    trusts_helper.allow(trusted("helper", helper.id()));
+    let boss = agent("boss", boss_key, trusts_helper.clone()).await;
+    let partner = agent("partner", partner_key, trusts_helper).await;
+    for asker in [&boss, &partner] {
+        asker.connect(helper.addr()).await.unwrap();
+    }
+    tokio::time::timeout(wait(), async {
+        while boss.peers().is_empty() || partner.peers().is_empty() || helper.peers().len() != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("boss and partner connected to the helper");
+
+    for (asker, provider, enabled, uses_workiq) in [
+        (&boss, Provider::Copilot, true, true),
+        (&partner, Provider::Copilot, true, false),
+        (&boss, Provider::Codex, true, false),
+        (&boss, Provider::Copilot, false, false),
+    ] {
+        if !enabled {
+            worker.config.workiq_from_owner = false;
+            worker.save().unwrap();
+        }
+        let mut task = LlmTask::new(provider, "find the launch budget");
+        task.question_only = true;
+        let reply = tokio::time::timeout(wait(), asker.delegate(helper.id(), task))
+            .await
+            .expect("the question finished without a sign-off")
+            .unwrap();
+        if uses_workiq {
+            assert_eq!(
+                reply.lines().next(),
+                Some("tools: retrieve, ask, list_agents, fetch"),
+                "{reply}"
+            );
+            assert!(reply.contains("Board-only numbers."), "{reply}");
+        } else {
+            assert_eq!(reply, "no tools");
+        }
+        assert_eq!(gateway.open_sessions(), 0, "closed when the question ended");
+    }
+    assert!(boss.approvals().is_empty());
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    let audited = read(&worker.dir.join("workiq-audit.jsonl")).unwrap();
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0].tool, "retrieve");
+    assert_eq!(audited[0].purpose, "chat-ask");
+    assert_eq!(audited[0].audience, "local");
+
     for agent in [&boss, &partner, &helper] {
         agent.shutdown().await;
     }

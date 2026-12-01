@@ -460,6 +460,10 @@ of its log), with **Start**/**Stop**, **Starts with this agent** and **Delete**.
 - It has **no accounts**: Copilot, Claude and Codex run with the owner's sign-in, in the
   worker's own private provider homes. `auth login`/`logout` are refused for workers, and
   `auth status` shows whose accounts they use. A worker can't own another worker.
+- With `worker create --workiq`, the worker can use the owner's
+  [Work IQ](#microsoft-365-work-context-work-iq) sign-in. While it serves tasks, its owner can
+  ask it questions in **Chat** without setting up a folder's MCP server. The worker can read
+  Microsoft 365 for those questions, but can't make changes.
 - Peers see `[digital worker of alice: test engineer for the parser]` next to it, and the
   role is given to the model with every task the worker runs.
 - `worker create` allowlists the owner on the worker (tasks in its data folder, and in the
@@ -3206,13 +3210,18 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   other choices it allows and its model supports. If a model or reasoning level you selected
   is withdrawn after you ask, the question fails rather than substituting another choice.
   Update peers before choosing them as chat responders. Only the typed question goes
-  to the chosen model provider, in an empty workspace without peer memory or task tools.
+  to the chosen model provider, in an empty workspace without peer memory or built-in tools.
   A Copilot question's model gets its own short instructions instead of the CLI's: it is
-  told it has no tools and is told nothing about the responder's machine.
+  told it has no tools unless it can use Work IQ, and is told nothing about the responder's machine.
   Its reply is kept under **Tasks**, not in a chat feed. For a failed question, the
   responder's audit log records a fixed reason, not the provider's error text.
   Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
   A model provider configured there, such as Azure OpenAI, does not apply to questions.
+
+  A digital worker you've enabled for Work IQ is marked **uses Microsoft 365 (Work IQ)** for
+  Copilot and Claude when its gateway is on. For your questions it can use the read-only Work IQ
+  tools, without a folder's `workiq` server. Calls are audited as `chat-ask`; no changes are
+  offered and no sign-offs are requested. Other peers and Codex questions get no Work IQ tools.
 
   To ask Microsoft 365, sign in to [Work IQ](#microsoft-365-work-context-work-iq), then pick
   **Microsoft 365 Copilot (Work IQ)** or one of your organization's named agents in
@@ -3909,7 +3918,11 @@ draft @my-worker:app mcp=workiq Write the launch FAQ from what my mail and files
   tasks. A `fetch` answer can go to your own tasks without a `contentProtection` mark.
   If it contains a mark other than `allowed`, even inside a fetched entity, the whole
   answer is withheld. Secrets are redacted, and results are wrapped in the external-content
-  envelope. Every call is audited (purpose `gateway`) and held to the daily budget.
+  envelope. Every call is held to the daily budget and audited (purpose `gateway` for
+  folder offers).
+- In **Chat**, your Work IQ worker also uses this gateway for your Copilot and Claude
+  questions, without a folder offer. These sessions are always read-only and use the audit
+  purpose `chat-ask`.
 - Your own tasks get it (a digital worker's owner's). A peer's task gets it only when you
   granted that peer `--m365-tools` (`proofkin peers allow <peer> --m365 Public,General
   --m365-tools`): then only `retrieve` and `ask`, and only results with the labels you

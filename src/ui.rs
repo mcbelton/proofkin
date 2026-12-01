@@ -560,6 +560,7 @@ impl Shared {
         let peers = self.agent.peers();
         let exact_effort = self.agent.exact_effort_peers();
         let chat_context = self.agent.chat_context_peers();
+        let chat_workiq = self.agent.chat_workiq_peers();
         let peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -572,6 +573,7 @@ impl Shared {
                     "private_chat": private_chat.contains(&p.id),
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
+                    "chat_workiq": chat_context.contains(&p.id) && chat_workiq.contains(&p.id),
                     "capabilities": p.capabilities,
                     "owner": p.owner,
                     "role": p.role,

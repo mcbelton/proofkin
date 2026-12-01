@@ -203,6 +203,17 @@ impl Gateway {
         })
     }
 
+    /// Whether this worker is opted in to its owner's Work IQ, as configured now.
+    pub(crate) fn owner_workiq_enabled(&self) -> bool {
+        match self.profile.reload() {
+            Ok(profile) => profile.config.owner.is_some() && profile.config.workiq_from_owner,
+            Err(error) => {
+                eprintln!("  workiq: could not read worker settings: {error:#}");
+                false
+            }
+        }
+    }
+
     /// How many tasks have a session open now.
     pub fn open_sessions(&self) -> usize {
         self.sessions
