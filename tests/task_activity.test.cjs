@@ -5,7 +5,8 @@ const vm = require("node:vm");
 
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declarations = ["el", "progressParts", "taskActivityNode", "taskNode"].map((name) => {
+const declarations = ["el", "progressParts", "taskActivityNode",
+  "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
   assert.ok(body, `app.js defines ${name}`);
@@ -23,6 +24,7 @@ class Node {
 }
 const card = vm.runInNewContext(`${declarations.join(eol)}; taskNode`, {
   Node,
+  state: { runs: [] },
   document: {
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => new Node(null, text),

@@ -1666,11 +1666,13 @@ ship after ok pr @alice:shop
   the checks that passed. If the resolution fails or the agent serves no model provider,
   they say which conflicts need resolving by hand, and the comment lists what failed
   in each attempt, including the failing tests named in the check output. The step waits
-  for the head or base to change, or for a person to resolve the conflicts. To ask for
-  another update on the same base, use **Try again** on the step's card or run
-  `proofkin pr retry <PR> --profile <boss>`. Give the pull request's URL if its number
-  matches more than one repository. If the step stopped, this resumes its saved run,
-  like `proofkin runs resume`, and the step finds the same pull request on its peer.
+  for the head or base to change, or for a person to resolve the conflicts. When a running
+  step needs a person after failed conflict resolution, a failed CI fix or review threads
+  it couldn't address, its card offers **Try another round**. There is no button while
+  the model works or while the step is only waiting for checks or a merge. You can also
+  run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
+  matches more than one repository. If the step stopped, **Try again** or `proofkin pr retry`
+  resumes its saved run, and the step finds the same pull request on its peer.
   The signed work is still the earlier commit: the comment makes clear that the base
   update came after the sign-offs. Updating the branch doesn't itself merge the pull
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
@@ -1692,9 +1694,10 @@ ship after ok pr @alice:shop
   nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
 - A failed round says why a person is needed and the pull request stays open. The step tries
-  a thread only once per new reviewer comment, with at most three rounds per pull request
-  shared with CI fixes. It counts earlier rounds from its own summary comments. If the
-  agent serves no model or the limit is reached, it leaves the remaining threads to people.
+  a thread automatically only once per new reviewer comment, with at most three automatic
+  rounds per pull request shared with CI fixes. It counts earlier rounds from its own summary
+  comments. If the agent serves no model or the limit is reached, it leaves the remaining
+  threads to people. If it serves a model, you can ask for another round for open threads.
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
@@ -1712,8 +1715,9 @@ ship after ok pr @alice:shop
   characters). If the model gave no reason, they say so. They also name the job, model
   and passed checks and say the commit came after the sign-offs.
   If it can't make a checked fix (including when the log isn't available), it comments
-  `CI needs a person: <job>` and keeps waiting. It tries a failed head only once and
-  uses at most two of the three shared rounds for CI. Use `ci=off` (the builder's **Leave
+  `CI needs a person: <job>` and keeps waiting. It tries a failed head only once automatically
+  and uses at most two of the three shared rounds for CI. You can ask for another round on the
+  failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
 - A check that times out or runs out of disk space or memory, or a model that runs out of
   time, doesn't spend a conflict, CI or review attempt. The step says when and why it
@@ -3488,8 +3492,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   out), the dialog says why in the agent's words, naming the step. A run's plan card and
   evidence run link the run it resumes and the run that resumes it, and the **Evidence
   runs** list says so too. A run that another run resumed shows that link instead of
-  **Resume…**, so you go on from the newest run. A team run you led for a peer's team step
-  is that peer's to resume, with the plan the step is in.
+  **Resume…**, so you go on from the newest run. On a failed or cancelled step of a stopped
+  run, **Try again** resumes it with the default choices. The button says **Resuming…**
+  while the request runs. If the run is still going or has no saved record, the card says
+  why you can't retry. Once resumed, the step says **Resumed in run** and links to the new
+  run, adding how the same step ended there when known (for example, *pull request #646
+  merged*). A team run you led for a peer's team step is that peer's to resume, with the
+  plan the step is in.
 - **Audit log**: peer tasks on agents with `--serve` and the boss's delegated sign-offs,
   updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in

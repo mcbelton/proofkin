@@ -83,6 +83,7 @@ struct VerifiedPullTask {
 
 enum ReviewPoll {
     NoChange,
+    NeedsPerson,
     Pushed(String),
     RefreshHead,
 }
@@ -870,10 +871,7 @@ impl CancelOnDrop {
             task,
             origin: Some(origin),
         } = request
-            && task
-                .pull_request
-                .as_ref()
-                .is_some_and(|ask| !ask.update_off)
+            && task.pull_request.is_some()
         {
             return Some((
                 profile.pull_retries_dir(),
@@ -4847,13 +4845,11 @@ impl Inner {
             return opened.state.clone();
         }
         let retry_signal = Arc::new(Notify::new());
-        if !ask.update_off {
-            self.served
-                .lock()
-                .unwrap()
-                .pulls
-                .insert((*id, task_id), (opened.into(), Arc::clone(&retry_signal)));
-        }
+        self.served
+            .lock()
+            .unwrap()
+            .pulls
+            .insert((*id, task_id), (opened.into(), Arc::clone(&retry_signal)));
         self.send_progress(
             id,
             task_id,
@@ -4896,6 +4892,7 @@ impl Inner {
         let mut ci_note = String::new();
         let mut last_wait = String::new();
         let mut ready_head = String::new();
+        let mut retrying_reviews = false;
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let mut statuses = PullStatuses {
             pulls,
@@ -4952,6 +4949,7 @@ impl Inner {
                     Ok(Some(author)) => {
                         head.clone_from(&tip.commit);
                         unasked_push = false;
+                        retrying_reviews = false;
                         let short: String = head.chars().take(7).collect();
                         let note = format!("adopted head {short} pushed by {author}");
                         progress(&crate::redact::redact(&note).0);
@@ -5024,6 +5022,9 @@ impl Inner {
                     let note =
                         crate::redact::redact(&format!("couldn't read review comments: {error:#}"))
                             .0;
+                    if review_note != note {
+                        last_wait.clear();
+                    }
                     report(&mut review_note, &note);
                     None
                 }
@@ -5044,6 +5045,7 @@ impl Inner {
             }
             let mut pushed = None;
             let mut waiting = Vec::new();
+            let mut can_retry = false;
             if !ask.update_off
                 && let Some(conflict) = &now.conflict
                 && conflict.head_commit == head
@@ -5057,7 +5059,8 @@ impl Inner {
                         let retry = tried
                             .entry((head.clone(), base.commit.clone()))
                             .or_default();
-                        if std::mem::take(&mut retry_requested) && retry.already_tried() {
+                        if retry_requested && retry.already_tried() {
+                            retry_requested = false;
                             *retry = RetryRound::default();
                         }
                         if let Some(wait) = retry.waiting() {
@@ -5087,6 +5090,7 @@ impl Inner {
                                 continue;
                             }
                         }
+                        can_retry = retry.needs_person;
                     }
                     Err(error) => waiting.push(
                         crate::redact::redact(&format!(
@@ -5096,8 +5100,6 @@ impl Inner {
                         .0,
                     ),
                 }
-            } else {
-                retry_requested = false;
             }
             if pushed.is_none()
                 && !ask.comments_off
@@ -5119,10 +5121,13 @@ impl Inner {
                         snapshot,
                         &mut statuses,
                         &mut waiting,
+                        &mut retry_requested,
+                        &mut retrying_reviews,
                     )
                     .await
                 {
                     Ok(ReviewPoll::NoChange) => {}
+                    Ok(ReviewPoll::NeedsPerson) => can_retry = true,
                     Ok(ReviewPoll::Pushed(commit)) => pushed = Some(commit),
                     Ok(ReviewPoll::RefreshHead) => continue,
                     Err(wait) => {
@@ -5134,14 +5139,22 @@ impl Inner {
                     last_wait.clear();
                 }
             }
+            let ci_stalled = rounds.ci_needs_person(&head);
+            let mut ci_needs_person = false;
             if pushed.is_none()
                 && !ask.ci_off
                 && now.checks_pending_or_failed
-                && rounds.can_fix_ci(&head)
+                && (rounds.can_fix_ci(&head) || ci_stalled)
             {
                 match pulls.failed_check(&share.name, opened.number, &head).await {
+                    // A particular failed check can need a person even while other checks run.
+                    Ok(Some(_)) if ci_stalled && !retry_requested => ci_needs_person = true,
                     Ok(Some(check)) => {
                         let retry = rounds.ci_retries.entry(head.clone()).or_default();
+                        if ci_stalled {
+                            *retry = RetryRound::requested();
+                        }
+                        retry_requested = false;
                         if let Some(wait) = retry.waiting() {
                             report_retry(wait, &mut last_wait, &mut poll_after);
                             continue;
@@ -5165,6 +5178,7 @@ impl Inner {
                             report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
                             continue;
                         }
+                        ci_needs_person = retry.needs_person;
                         if !retry.machine_exhausted() {
                             rounds.record_ci(&head);
                         }
@@ -5176,10 +5190,18 @@ impl Inner {
                             "couldn't read the pull request's required checks: {error:#}"
                         ))
                         .0;
+                        if ci_note != note {
+                            last_wait.clear();
+                        }
                         report(&mut ci_note, &note);
                     }
                 }
             }
+            if ci_needs_person {
+                can_retry = true;
+                waiting.push("a person to fix CI".to_owned());
+            }
+            retry_requested = false;
             if let Some(commit) = pushed {
                 head = commit;
                 if rounds.loaded {
@@ -5193,6 +5215,7 @@ impl Inner {
                     unasked_push = true;
                 }
                 last_wait.clear();
+                retrying_reviews = false;
                 continue; // Never report readiness from the snapshot before a push.
             }
 
@@ -5206,6 +5229,9 @@ impl Inner {
             }
             if let Some(why) = copilot_wait {
                 waiting.push(why);
+            }
+            if can_retry && waiting.is_empty() {
+                waiting.push("a person after the last maintenance round".to_owned());
             }
             let promote = ask.draft && now.can_mark_ready() && waiting.is_empty();
             let merge_wait = now.merge_wait();
@@ -5243,10 +5269,14 @@ impl Inner {
                 waiting.insert(0, why.to_owned());
             }
             if !waiting.is_empty() {
-                report(
-                    &mut last_wait,
-                    &format!("waiting for {}", waiting.join("; ")),
-                );
+                let mut note = format!("waiting for {}", waiting.join("; "));
+                if can_retry {
+                    note.push_str("; you can ask for another round");
+                }
+                if last_wait != note {
+                    self.pull_retry_progress(id, task_id, opened, &note, can_retry);
+                    last_wait = note;
+                }
                 continue;
             }
             if announce {
@@ -5316,7 +5346,25 @@ impl Inner {
     }
 
     fn pull_progress(&self, id: &EndpointId, task_id: u64, opened: &Opened, note: &str) {
-        self.send_progress(id, task_id, pull_request_progress(opened, note));
+        self.pull_retry_progress(id, task_id, opened, note, false);
+    }
+
+    fn pull_retry_progress(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        opened: &Opened,
+        note: &str,
+        retry: bool,
+    ) {
+        self.send_progress(
+            id,
+            task_id,
+            Progress {
+                retry,
+                ..pull_request_progress(opened, note)
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5335,6 +5383,8 @@ impl Inner {
         reviews: &ReviewThreads,
         statuses: &mut PullStatuses<'_>,
         waiting: &mut Vec<String>,
+        retry_requested: &mut bool,
+        retrying: &mut bool,
     ) -> Result<ReviewPoll, RetryWait> {
         let ignored = match reviews.ignored {
             0 => String::new(),
@@ -5349,29 +5399,42 @@ impl Inner {
                 *last_note = note;
             }
         };
-        let pending: Vec<_> = reviews
+        let mut pending: Vec<_> = reviews
             .candidates
             .iter()
             .filter(|thread| !rounds.tried(thread))
             .collect();
-        let manual = match reviews.unresolved {
+        let needs_you = match reviews.unresolved {
             0 => "waiting for it to be merged".to_owned(),
             1 => "1 review thread needs you".to_owned(),
             n => format!("{n} review threads need you"),
         };
-        if pending.is_empty() {
-            if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
-                report(&manual);
-            }
-            return Ok(ReviewPoll::NoChange);
-        }
-        let blocked = if rounds.exhausted() {
-            Some("the pull request's maintenance rounds are used up")
-        } else if self
+        let exhausted = rounds.exhausted();
+        let no_model = self
             .executor
             .as_deref()
-            .is_none_or(|e| e.providers().is_empty())
-        {
+            .is_none_or(|e| e.providers().is_empty());
+        let can_retry =
+            !no_model && (!reviews.candidates.is_empty() || !reviews.replied.is_empty());
+        let stalled = pending.is_empty() || exhausted || rounds.review_retry(&pending).done;
+        let manual = *retrying || (*retry_requested && can_retry && stalled);
+        if manual {
+            pending = reviews.candidates.iter().chain(&reviews.replied).collect();
+        }
+        if pending.is_empty() {
+            *retrying = false;
+            if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
+                report(&needs_you);
+            }
+            return Ok(if can_retry {
+                ReviewPoll::NeedsPerson
+            } else {
+                ReviewPoll::NoChange
+            });
+        }
+        let blocked = if exhausted && !manual {
+            Some("the pull request's maintenance rounds are used up")
+        } else if no_model {
             Some("this agent serves no model provider")
         } else {
             None
@@ -5383,15 +5446,26 @@ impl Inner {
                 conflicts_named(&locations)
             );
             waiting.push(crate::redact::redact(&note).0);
-            report(&manual);
-            return Ok(ReviewPoll::NoChange);
+            report(&needs_you);
+            *retrying = false;
+            return Ok(if no_model {
+                ReviewPoll::NoChange
+            } else {
+                ReviewPoll::NeedsPerson
+            });
         }
         let retry = rounds.review_retry(&pending);
+        if manual && !*retrying {
+            *retry = RetryRound::default();
+            *retrying = true;
+            *retry_requested = false;
+        }
         if let Some(wait) = retry.waiting() {
             return Err(wait.clone());
         }
         if retry.done {
-            return Ok(ReviewPoll::NoChange);
+            *retrying = false;
+            return Ok(ReviewPoll::NeedsPerson);
         }
         // The head and threads are read separately; a push can land between them.
         match pulls.status(&share.name, opened.number).await {
@@ -5408,13 +5482,13 @@ impl Inner {
             }
         }
         report(&format!("addressing {} review comments", pending.len()));
-        let (head, summary, count) = match self
+        let (head, summary, count, needs_person) = match self
             .address_pull_reviews(
                 pulls, id, task_id, share, opened, tip, original, signed, &pending, retry, statuses,
             )
             .await
         {
-            Ok((head, summary)) => (head, summary, true),
+            Ok((head, summary, needs_person)) => (head, summary, true, needs_person),
             Err(error) if retry.defer(&error, pulls) => {
                 return Err(retry.scheduled().clone());
             }
@@ -5423,9 +5497,10 @@ impl Inner {
                 statuses
                     .set(&tip.commit, CommitStatus::Failure, &summary)
                     .await;
-                (None, summary, !error.is::<MachineStop>())
+                (None, summary, !error.is::<MachineStop>(), true)
             }
         };
+        *retrying = false;
         let basis = pull_work_basis(original, &tip.commit, head.as_deref());
         let summary = format!("{summary}\n\n{basis}");
         let summary = crate::redact::redact(&summary).0;
@@ -5438,7 +5513,11 @@ impl Inner {
             Ok(()) => report(&summary),
             Err(error) => report(&format!("{summary}; couldn't comment on GitHub: {error:#}")),
         }
-        Ok(head.map_or(ReviewPoll::NoChange, ReviewPoll::Pushed))
+        Ok(match head {
+            Some(commit) => ReviewPoll::Pushed(commit),
+            None if needs_person => ReviewPoll::NeedsPerson,
+            None => ReviewPoll::NoChange,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5455,7 +5534,7 @@ impl Inner {
         threads: &[&ReviewThread],
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Result<(Option<String>, String)> {
+    ) -> Result<(Option<String>, String, bool)> {
         let plural = if threads.len() == 1 { "" } else { "s" };
         statuses
             .set(
@@ -5501,7 +5580,7 @@ impl Inner {
             .context("the pull request's review threads are no longer available")?;
         if !threads
             .iter()
-            .all(|thread| current.candidates.contains(thread))
+            .all(|thread| current.candidates.contains(thread) || current.replied.contains(thread))
         {
             bail!("the threads changed while the model was addressing them");
         }
@@ -5602,7 +5681,7 @@ impl Inner {
         } else if !problems.is_empty() {
             summary += &format!("\n\nreview comments need a person: {}", problems.join("; "));
         }
-        Ok((commit, summary))
+        Ok((commit, summary, !problems.is_empty()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5726,6 +5805,7 @@ impl Inner {
                 (None, summary)
             }
         };
+        retry.needs_person = head.is_none();
         let marker = reviews::ci_marker(&tip.commit);
         let basis = pull_work_basis(original, &tip.commit, head.as_deref());
         let summary = format!("{summary}\n\n{basis}");
@@ -5988,6 +6068,7 @@ All three machine tries stopped. The last stopped because {}.",
                 (None, comment, format!("{note} ({error:#})"))
             }
         };
+        retry.needs_person = head.is_none();
         let report = crate::redact::redact(&report).0;
         progress(&report);
         let mut basis = pull_work_basis(original, &conflict.head_commit, head.as_deref());

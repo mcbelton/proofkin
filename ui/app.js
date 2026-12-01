@@ -1094,6 +1094,68 @@ function taskStatusText(t) {
   return STATUS_TEXT[t.status] ?? t.status;
 }
 
+/** What a step can do now, or where its run went on. Active resumptions have a plan card
+ * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
+function stepRetryChoice(task, progress, runs) {
+  if (task.plan == null) return null;
+  if (task.status === "running") {
+    const pr = progress?.pull?.url ?? task.pull?.url;
+    return task.pull_request && progress?.retry === true && pr
+      ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
+  }
+  if (task.status !== "failed" && task.status !== "cancelled") return null;
+  const run = runs.find((r) => r.id === task.run);
+  const active = task.run && runs.find((r) => r.plan != null && r.resumes === task.run);
+  const resumed = run?.resumed_by?.[0] ?? active?.id;
+  if (resumed) {
+    const next = runs.find((r) => r.id === resumed);
+    const outcome = next?.step_outcomes?.[task.step];
+    return { kind: "resumed", run: resumed, plan: next?.plan ?? null,
+      outcome: typeof outcome === "string" ? outcome : null };
+  }
+  if (task.for_peer) return { kind: "unavailable", reason: `${task.for_peer} can resume the plan that this team step is in.` };
+  if (task.planGoing) return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
+  if (!run) return { kind: "unavailable", reason: "This run has no saved record to resume." };
+  if (task.pull_request) return { kind: "resume", url: "/api/pr/retry", body: { run: run.id } };
+  return { kind: "resume", url: `/api/runs/${encodeURIComponent(run.id)}/resume`, body: {} };
+}
+
+const stepRetryRequests = new Set();
+const stepRetryErrors = new Map();
+
+function stepRetryKey(t, choice) {
+  return choice.kind === "resume" ? `run:${t.run}` : `step:${t.id}`;
+}
+
+function stepRetryNode(t, choice) {
+  if (!choice) return null;
+  if (choice.kind === "resumed") {
+    const plan = choice.plan ?? state.tasks.find((s) => s.run === choice.run)?.plan;
+    const link = el("a", {
+      href: plan == null ? `#run-${choice.run}` : `#plan-${plan}`,
+      "aria-label": `Open run ${choice.run}`,
+      onclick: (event) => {
+        if (plan != null && document.getElementById(`plan-${plan}`)) return;
+        event.preventDefault();
+        openRun(choice.run);
+      },
+    }, choice.run);
+    return el("p", { class: "task-meta", role: "status" }, "Resumed in run ", link,
+      choice.outcome ? ` · ${choice.outcome}` : null);
+  }
+  if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
+  const round = choice.kind === "round";
+  const busy = stepRetryRequests.has(stepRetryKey(t, choice));
+  const label = round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+  return el("div", { class: "task-actions" },
+    el("button", {
+      type: "button", class: "btn small", disabled: busy,
+      title: round ? "Ask this pull request step to try another round" : "Resume the run this step is in",
+      onclick: () => retryStep(t, choice),
+    }, label),
+    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) }));
+}
+
 function reviewText(t) {
   if (t.approval_wait?.kind === "redo") return t.approval_wait.text;
   return t.redo ? `Redoing for review (round ${t.redo.round} of ${t.redo.allowed})` : "";
@@ -1189,7 +1251,8 @@ function taskActivityNode(activity) {
   return el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
 }
 
-function taskNode(t) {
+function taskNode(t, planGoing = false) {
+  const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
   const runs = (label) => t.model ? `${label} · ${t.model}` : label;
@@ -1224,7 +1287,7 @@ function taskNode(t) {
         text: t.redo ? (t.evidence === "verified" ? "Signed (earlier result)" : "Unverified (earlier result)")
           : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
-      statusNode(t.status, taskStatusText(t))),
+      retry?.kind === "resumed" ? statusNode("resumed", "Resumed") : statusNode(t.status, taskStatusText(t))),
     promptNode(t),
     meta);
   const review = reviewText(t);
@@ -1243,15 +1306,8 @@ function taskNode(t) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
     if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
   }
-  if (t.plan && t.pull && ["running", "failed", "cancelled"].includes(t.status)) {
-    const error = el("p", { class: "form-error", role: "alert" });
-    node.append(el("div", { class: "task-actions" },
-      el("button", {
-        type: "button", class: "btn small",
-        "aria-label": `Try the update for pull request #${t.pull.number} again`,
-        onclick: (e) => retryPullRequest(t.pull, e.currentTarget, error),
-      }, "Try again"), error));
-  }
+  const retryNode = stepRetryNode(t, retry);
+  if (retryNode) node.append(retryNode);
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
@@ -1392,9 +1448,11 @@ function planNode(planId, steps) {
   const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
   const details = el("details", { class: "plan-steps", open: open || undefined },
     el("summary", { text: `Steps (${steps.length})` }),
-    el("ol", { class: "task-list" }, ...steps.map(taskNode)));
+    el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended))));
   details.addEventListener("toggle", () => openPlans.set(planId, details.open));
-  return el("li", { class: `plan-group${ended ? " ended" : ""}`, "data-plan": planId },
+  return el("li", {
+    class: `plan-group${ended ? " ended" : ""}`, "data-plan": planId, id: `plan-${planId}`, tabindex: "-1",
+  },
     head, el("p", { class: "task-meta", text: lead ? `${words}. Your team runs it; ${lead} sees each step as it goes.` : words }),
     resumeCardLine(resume), bar, graph, details);
 }
@@ -1777,21 +1835,26 @@ async function cancelTask(t, button) {
   }
 }
 
-async function retryPullRequest(pull, button, error) {
-  button.disabled = true;
-  button.textContent = "Asking…";
-  error.textContent = "";
+async function retryStep(t, choice) {
+  const key = stepRetryKey(t, choice);
+  if (stepRetryRequests.has(key)) return;
+  stepRetryRequests.add(key);
+  stepRetryErrors.delete(t.id);
+  renderTasks();
   try {
-    const result = await api("/api/pr/retry", {
-      method: "POST",
-      body: JSON.stringify({ pr: pull.url }),
-    });
-    toast(result.message);
+    const result = await api(choice.url, { method: "POST", body: JSON.stringify(choice.body) });
+    if (choice.kind === "resume") {
+      if (result.run && !state.runs.some((r) => r.id === result.run)) {
+        state.runs.push({ id: result.run, resumes: t.run, plan: result.plan });
+        renderTasks();
+      }
+      await loadRuns().catch((err) => toast(err.message, "error"));
+    } else if (result.message) toast(result.message);
   } catch (err) {
-    error.textContent = err.message;
+    stepRetryErrors.set(t.id, err.message);
   } finally {
-    button.disabled = false;
-    button.textContent = "Try again";
+    stepRetryRequests.delete(key);
+    renderTasks();
   }
 }
 
@@ -1917,13 +1980,16 @@ function renderApprovals() {
 }
 
 // ---------- evidence runs ----------
+let runsRequest = 0;
 async function loadRuns() {
+  const request = ++runsRequest;
   const res = await api("/api/runs");
+  if (request !== runsRequest) return;
   const list = $("#runs-list");
-  // A plan's card says which run resumes its run, also when the terminal resumed it.
-  const resumed = (runs) => JSON.stringify(runs.map((r) => r.resumed_by ?? []));
-  const changed = resumed(res.runs) !== resumed(state.runs);
-  state.runs = res.runs;
+  // Keep active resumptions for their step links, but only list saved evidence runs here.
+  const runs = [...res.runs, ...(res.resuming ?? [])];
+  const changed = JSON.stringify(runs) !== JSON.stringify(state.runs);
+  state.runs = runs;
   if (changed) renderTasks();
   $("#runs-count").textContent = res.runs.length;
   list.replaceChildren();
@@ -1938,7 +2004,7 @@ async function loadRuns() {
     const links = [];
     if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
     if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
-    list.append(el("li", { class: "run-item" },
+    list.append(el("li", { class: "run-item", id: `run-${r.id}` },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
         el("span", { class: "task-title", text: r.title || r.id }),
         el("span", { class: `status ${status}`, text: verdict })),

@@ -43,6 +43,7 @@ enum Case {
     CheckFailure,
     CheckTimeout,
     ManualRetry,
+    RetryProgress,
     ResumeStopped,
     RetryOnNewBase,
     RetryOnNewHead,
@@ -110,7 +111,7 @@ impl Executor for Resolver {
                 let text = if n == 0 { "slow-check" } else { "both intents" };
                 fs::write(readme, readme_with(text, "last"))?;
             }
-            Case::ManualRetry | Case::ResumeStopped => {
+            Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
                 let text = match n {
                     0 => "broken-lib::merge::keeps_ours",
                     1 => "broken-lib::merge::keeps_theirs",
@@ -489,6 +490,14 @@ fn two_bad_conflict_resolutions_report_the_failed_tests_and_pr_retry_tries_again
 }
 
 #[test]
+fn conflict_retry_progress_is_set_while_waiting_and_cleared_on_the_next_round() {
+    with_fake_gh(
+        "conflict_retry_progress_is_set_while_waiting_and_cleared_on_the_next_round",
+        &[Case::RetryProgress],
+    );
+}
+
+#[test]
 fn pr_retry_resumes_the_stopped_run_that_opened_the_pull_request() {
     with_fake_gh(
         "pr_retry_resumes_the_stopped_run_that_opened_the_pull_request",
@@ -548,15 +557,17 @@ async fn run_case(gh: &Path, case: Case) {
     git(&clone, &["config", "core.autocrlf", "false"]);
     let initial = git(&clone, &["rev-parse", "HEAD"]);
     let check = match case {
-        Case::CheckTimeout | Case::ManualRetry | Case::ResumeStopped => concat!(
-            r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
-            "if (text.startsWith('slow-check')) setTimeout(() => {}, 60000);",
-            "else if (text.startsWith('broken-')) {",
-            "const line = text.split(String.fromCharCode(10))[0].trim();",
-            "console.log('  TEST FAILED            ' + line.slice(7));",
-            "process.exitCode = 1;",
-            r#"} else if (!text.startsWith('both intents')) process.exitCode = 1;""#,
-        ),
+        Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
+            concat!(
+                r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
+                "if (text.startsWith('slow-check')) setTimeout(() => {}, 60000);",
+                "else if (text.startsWith('broken-')) {",
+                "const line = text.split(String.fromCharCode(10))[0].trim();",
+                "console.log('  TEST FAILED            ' + line.slice(7));",
+                "process.exitCode = 1;",
+                r#"} else if (!text.startsWith('both intents')) process.exitCode = 1;""#,
+            )
+        }
         _ if cfg!(windows) => r#"findstr /c:"both intents" README.md"#,
         _ => "grep -F 'both intents' README.md",
     };
@@ -704,8 +715,11 @@ async fn run_case(gh: &Path, case: Case) {
             worker.id(),
             task,
             Some(Origin {
-                run: matches!(case, Case::ManualRetry | Case::ResumeStopped)
-                    .then(|| RUN.to_owned()),
+                run: matches!(
+                    case,
+                    Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped
+                )
+                .then(|| RUN.to_owned()),
                 step: Some("ship".into()),
                 task: None,
             }),
@@ -936,6 +950,7 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::CheckFailure
             | Case::CheckTimeout
             | Case::ManualRetry
+            | Case::RetryProgress
             | Case::ResumeStopped
             | Case::RetryOnNewBase
             | Case::RetryOnNewHead => 2,
@@ -1062,12 +1077,13 @@ async fn run_case(gh: &Path, case: Case) {
         assert_eq!(resumed.resumes.as_deref(), Some(RUN));
         assert!(resumed.passed, "{resumed:?}");
         assert_eq!(resumed.steps_done, 2);
+        assert_eq!(resumed.step_outcomes["ship"], "pull request #7 merged");
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
         worker.shutdown().await;
         return;
     }
 
-    let head = if case == Case::ManualRetry {
+    let head = if matches!(case, Case::ManualRetry | Case::RetryProgress) {
         let body = &posted[0];
         assert!(
             body.contains("Attempt 1: checks failed: `both-intents` (`lib::merge::keeps_ours`)"),
@@ -1081,19 +1097,29 @@ async fn run_case(gh: &Path, case: Case) {
             body.ends_with("`proofkin pr retry 7 --profile boss`"),
             "{body}"
         );
-        let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
-        tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
-        let answer = cli
-            .args(["pr", "retry", "7", "--profile", "boss"])
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            answer.status.success(),
-            "{}",
-            String::from_utf8_lossy(&answer.stderr)
-        );
-        assert!(String::from_utf8_lossy(&answer.stdout).contains("Asked the pull request step"));
+        if case == Case::RetryProgress {
+            use proofkin::pulls::retry::{Requested, request};
+            let Requested::Live(pull) = request(&boss_profile, "7").unwrap() else {
+                panic!("the new round must be requested on the live step");
+            };
+            assert_eq!(pull.number, 7);
+        } else {
+            let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+            tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+            let answer = cli
+                .args(["pr", "retry", "7", "--profile", "boss"])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                answer.status.success(),
+                "{}",
+                String::from_utf8_lossy(&answer.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&answer.stdout).contains("Asked the pull request step")
+            );
+        }
         wait_for(case, "the manually requested update", || commented() == 2).await;
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
         let retried = bare_git(&origin, &["rev-parse", BRANCH]);
@@ -1142,6 +1168,32 @@ async fn run_case(gh: &Path, case: Case) {
     reply(gh, "MERGED", "UNKNOWN", &base, &head);
     let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
     assert!(done.ok, "{case:?}: {}", done.output);
+    if case == Case::RetryProgress {
+        let stalled = progress
+            .iter()
+            .position(|p| p.retry)
+            .expect("a failed round needs a person");
+        assert_eq!(progress[stalled].phase, Phase::PullRequest);
+        assert!(progress[stalled].pull.is_some());
+        assert_eq!(
+            progress[..stalled]
+                .iter()
+                .filter(|p| p.phase == Phase::Running)
+                .map(|p| p.attempt)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2)],
+            "the step waits only after both attempts fail",
+        );
+        let next = progress
+            .iter()
+            .enumerate()
+            .skip(stalled + 1)
+            .find(|(_, p)| p.text.contains("merging main"))
+            .map(|(i, _)| i)
+            .expect("a fresh round was requested");
+        assert!(progress[stalled..next].iter().all(|p| p.retry));
+        assert!(progress[next..].iter().all(|p| !p.retry));
+    }
     let updates: Vec<_> = progress
         .iter()
         .filter(|p| p.phase == Phase::PullRequest)
@@ -1177,7 +1229,10 @@ async fn run_case(gh: &Path, case: Case) {
         assert_eq!(
             updates.iter().filter(|text| text.contains(&start)).count(),
             match case {
-                Case::CheckTimeout | Case::ManualRetry | Case::RetryOnNewHead => 2,
+                Case::CheckTimeout
+                | Case::ManualRetry
+                | Case::RetryProgress
+                | Case::RetryOnNewHead => 2,
                 Case::Off => 0,
                 _ => 1,
             },
@@ -1234,7 +1289,7 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::Retargeted
             | Case::RetryOnNewHead => 1,
             Case::CheckFailure | Case::CheckTimeout => 2,
-            Case::ManualRetry => 3,
+            Case::ManualRetry | Case::RetryProgress => 3,
             _ => 0,
         },
         "{case:?}"

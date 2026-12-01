@@ -23,6 +23,8 @@ pub(crate) struct RetryRound {
     stops: usize,
     wait: Option<RetryWait>,
     pub(crate) done: bool,
+    pub(crate) needs_person: bool,
+    pub(crate) requested: bool,
 }
 
 #[derive(Clone)]
@@ -47,6 +49,13 @@ impl RetryWait {
 }
 
 impl RetryRound {
+    pub(crate) fn requested() -> Self {
+        Self {
+            requested: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn waiting(&self) -> Option<&RetryWait> {
         self.wait
             .as_ref()

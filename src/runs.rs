@@ -110,11 +110,43 @@ pub struct RunSummary {
     pub claims: usize,
     pub steps: usize,
     pub steps_done: usize,
+    /// How each step of a resumed run ended, without including its output.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_outcomes: BTreeMap<String, String>,
     /// The run it resumes, and the runs that resume it (see [`crate::resume`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resumes: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resumed_by: Vec<String>,
+}
+
+pub(crate) fn step_outcome(state: &StepState, pull_request: bool) -> Option<String> {
+    let (status, text) = match state {
+        StepState::Done { output, .. } => ("step finished", Some(output.as_str())),
+        StepState::Failed { error, .. } => ("step failed", Some(error.as_str())),
+        StepState::Skipped { .. } => ("step skipped", None),
+        StepState::Cancelled { .. } => ("step cancelled", None),
+        _ => return None,
+    };
+    if pull_request
+        && let Some(line) = text.and_then(|text| text.lines().next())
+        && let Some((number, ending)) = line
+            .strip_prefix("Pull request #")
+            .and_then(|line| line.split_once(" was "))
+        && let Ok(number) = number.parse::<u64>()
+    {
+        let ending = ending.split_once(':').map_or(ending, |(ending, _)| ending);
+        match ending {
+            "merged" => return Some(format!("pull request #{number} merged")),
+            "closed without being merged" => {
+                return Some(format!(
+                    "pull request #{number} closed without being merged"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Some(status.to_owned())
 }
 
 pub fn unix_now() -> u64 {
@@ -321,6 +353,17 @@ impl RunRecord {
                 .iter()
                 .filter(|s| matches!(s.state, StepState::Done { .. }))
                 .count(),
+            step_outcomes: if self.resumes.is_some() {
+                self.steps
+                    .iter()
+                    .filter_map(|s| {
+                        step_outcome(&s.state, s.step.pr)
+                            .map(|outcome| (s.step.id.clone(), outcome))
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             resumes: self.resumes.clone(),
             resumed_by: Vec::new(),
         }
