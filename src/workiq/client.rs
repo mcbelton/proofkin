@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::audit::{Audit, CallContext};
-use super::document::number;
+use super::changes;
+use super::document::{failure, number};
 
 /// Work IQ's hosted MCP endpoint.
 pub const DEFAULT_URL: &str = "https://workiq.svc.cloud.microsoft/mcp";
@@ -146,6 +147,8 @@ pub enum WorkIqErrorKind {
     Protocol,
     /// The tool ran and reported a failure.
     Tool,
+    /// The tool answered with this status, distinct from the MCP transport's HTTP status.
+    ToolStatus(u16),
     /// The call was refused before it was sent, because a budget is used up.
     Budget,
 }
@@ -165,7 +168,7 @@ pub enum Class {
     Throttled(Option<Duration>),
     /// A failure that may pass: 5xx, timeouts, lost connections.
     Transient,
-    /// A change that timed out or lost its connection: it may or may not have been made.
+    /// A change whose outcome is unknown: a server error, timeout or lost connection.
     UncertainChange,
     /// Any other error from the tool or the protocol.
     Tool,
@@ -207,7 +210,7 @@ pub struct WorkIqError {
     pub message: String,
     pub fix: Fix,
     pub ids: RequestIds,
-    /// What the tool said when it reported the failure itself (`isError`, `stoppedReason:
+    /// What the tool said for a free-text failure (`isError`, `stoppedReason:
     /// "error"`): on one line, redacted, at most 300 characters; empty when it said nothing.
     /// `None` for any other failure.
     pub tool_text: Option<String>,
@@ -234,9 +237,13 @@ impl WorkIqError {
     ) -> Self {
         let source_line = one_line(source);
         let reason = without_eula_footer(&source_line);
-        let (class, message, fix) = if requires_eula(reason) {
-            let detail = first_reported_sentence(&redacted_line(source));
-            let message = format!("{EULA_MESSAGE}: {detail}");
+        let (class, message, fix) = if class != Class::UncertainChange && requires_eula(reason) {
+            let message = if matches!(kind, WorkIqErrorKind::ToolStatus(_)) {
+                one_line(message.as_ref())
+            } else {
+                let detail = first_reported_sentence(&redacted_line(source));
+                format!("{EULA_MESSAGE}: {detail}")
+            };
             let fix = Fix {
                 who: Who::User,
                 action: "run `workiq accept-eula` yourself; Proofkin never accepts it for you"
@@ -310,16 +317,40 @@ impl WorkIqError {
         )
     }
 
-    /// A failed status inside a tool's answer (`fetch` gives one per entity), classified as
-    /// an HTTP answer with that status would be.
-    pub(crate) fn entity(tool: &str, status: u16, detail: &str, ids: RequestIds) -> Self {
-        let class = class_of_status(status, &one_line(detail), &Payload::default(), None);
-        let sentence = first_reported_sentence(&redacted_line(detail));
+    /// A failed status inside a tool's answer (`fetch` gives one per entity). A server error
+    /// for a change leaves it unknown whether the change was made.
+    pub(crate) fn entity(tool: &str, status: u16, answer: &Value, ids: RequestIds) -> Self {
+        let (code, detail) = if let Some(error) = answer.pointer("/error/error") {
+            let code = error.get("code").and_then(Value::as_str);
+            let detail = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (code, Cow::Borrowed(detail))
+        } else {
+            (None, Cow::Owned(failure(answer)))
+        };
+        let source = format!("{} {detail}", code.unwrap_or_default());
+        let class = if status >= 500 && changes::TOOLS.contains(&tool) {
+            Class::UncertainChange
+        } else {
+            class_of_status(status, &one_line(&source), &Payload::default(), None)
+        };
         let mut message = format!("the {tool} tool answered {status}");
+        if let Some(code) = code.map(redacted_line).filter(|code| !code.is_empty()) {
+            message.push_str(&format!(" ({})", error_snippet(&code)));
+        }
+        let sentence = first_reported_sentence(&redacted_line(&detail));
         if !sentence.is_empty() {
             message.push_str(&format!(": {sentence}"));
         }
-        Self::with_source(WorkIqErrorKind::Tool, class, message, detail, ids)
+        Self::with_source(
+            WorkIqErrorKind::ToolStatus(status),
+            class,
+            message,
+            &source,
+            ids,
+        )
     }
 }
 
@@ -777,10 +808,7 @@ impl ToolResult {
     pub(crate) fn answer_with_status(&self) -> (Cow<'_, Value>, Option<u16>) {
         let answer = match &self.structured_content {
             Some(answer) => Cow::Borrowed(answer),
-            None => self
-                .content
-                .iter()
-                .filter_map(|item| item.get("text")?.as_str())
+            None => text_parts(&self.content)
                 .find_map(|text| serde_json::from_str(text).ok())
                 .map_or(Cow::Borrowed(&Value::Null), Cow::Owned),
         };
@@ -1358,8 +1386,8 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 /// A tool result that says the call failed (`isError`, or `stoppedReason: "error"` in the
-/// payload) is an error, classified from its text and payload fields, that keeps what the
-/// tool said (`tool_text`).
+/// payload) is an error. For a change with a status, keep that status and reason; otherwise
+/// classify the error from its text and payload fields and keep what the tool said (`tool_text`).
 fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) -> Result<()> {
     let payload = Payload::of(result.get("structuredContent"));
     let is_error = result
@@ -1374,6 +1402,18 @@ fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) -> Result<()>
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    if is_error && changes::TOOLS.contains(&tool) {
+        // A change can report its Graph status and reason as JSON in the MCP tool error.
+        for answer in
+            text_parts(content).filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        {
+            let status =
+                number(answer.get("statusCode")).and_then(|status| u16::try_from(status).ok());
+            if let Some(status @ 400..) = status {
+                return Err(WorkIqError::entity(tool, status, &answer, ids.clone()).into());
+            }
+        }
+    }
     let source = content_text(content);
     let text = redacted_line(&source);
     let detail = first_reported_sentence(&text);
@@ -1428,11 +1468,11 @@ fn error_snippet(text: &str) -> String {
 
 /// The text parts of a tool's `content`, joined with spaces.
 fn content_text(content: &[Value]) -> String {
-    content
-        .iter()
-        .filter_map(|item| item.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
+    text_parts(content).collect::<Vec<_>>().join(" ")
+}
+
+fn text_parts(content: &[Value]) -> impl Iterator<Item = &str> {
+    content.iter().filter_map(|item| item.get("text")?.as_str())
 }
 
 #[cfg(test)]

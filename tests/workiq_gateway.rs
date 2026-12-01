@@ -50,6 +50,8 @@ const PROMPT: &str = "Book my 1:1 with Ana on Friday";
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<(String, Value)>>,
+    /// An alternative reply for change tools, as an MCP tool result.
+    change_reply: Option<Value>,
     /// How long Work IQ takes to send a sign-off's notice (a mail, or a Teams message).
     notice_delay: Mutex<Duration>,
     /// How many notices it has sent.
@@ -217,7 +219,11 @@ async fn mcp(
                 tokio::time::sleep(delay).await;
                 fake.notices_sent.fetch_add(1, Ordering::SeqCst);
             }
-            answer(&name)
+            fake.change_reply
+                .as_ref()
+                .filter(|_| CHANGE_TOOLS.contains(&name.as_str()))
+                .cloned()
+                .unwrap_or_else(|| answer(&name))
         }
         other => panic!("unexpected method {other}"),
     };
@@ -226,7 +232,14 @@ async fn mcp(
 }
 
 async fn start() -> (Arc<Fake>, Endpoints) {
-    let fake = Arc::new(Fake::default());
+    start_with_change_reply(None).await
+}
+
+async fn start_with_change_reply(change_reply: Option<Value>) -> (Arc<Fake>, Endpoints) {
+    let fake = Arc::new(Fake {
+        change_reply,
+        ..Fake::default()
+    });
     let app = Router::new()
         .route("/{tenant}/oauth2/v2.0/token", post(token))
         .route("/mcp", post(mcp))
@@ -364,6 +377,149 @@ impl ChangeApprover for Owner {
         self.asked.lock().unwrap().push(asked);
         self.answer.clone()
     }
+}
+
+/// Send a signed-off change through the gateway against a fake Work IQ that answers in JSON text.
+async fn signed_change(
+    tool: &str,
+    arguments: Value,
+    answer: Value,
+    is_error: bool,
+) -> (Value, Vec<String>) {
+    let (fake, endpoints) = start_with_change_reply(Some(json!({
+        "content": [{ "type": "text", "text": answer.to_string() }],
+        "isError": is_error,
+    })))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = signed_in(root.path());
+    profile.config.workiq_changes = Some(WorkIqChanges::default());
+    profile.save().unwrap();
+    let gateway = Gateway::with_endpoints(profile, endpoints);
+    let owner = Arc::new(Owner {
+        answer: Approval::Approved,
+        asked: Mutex::default(),
+    });
+    let sign_off = ChangeSignOff {
+        approver: owner.clone(),
+        worker: "helper".into(),
+        task: None,
+        prompt: PROMPT.into(),
+    };
+    let mut definition = McpServer::workiq(Vec::new());
+    definition.changes = true;
+    let (server, session) = gateway
+        .open(&definition, gateway_call(), Some(sign_off))
+        .await
+        .unwrap();
+    let request = call(1, tool, arguments.clone());
+    let (status, reply) = send(&server, Some(&bearer_for(&server)), false, &request).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(owner.asked.lock().unwrap().len(), 1);
+    assert_eq!(*fake.calls.lock().unwrap(), [(tool.to_owned(), arguments)]);
+    (reply, session.changes())
+}
+
+#[tokio::test]
+async fn a_signed_off_create_gives_the_model_the_id_etag_and_link_from_data() {
+    let link = MEETING_LINK.replace("AAMk9", "AAMk1");
+    for key in ["webLink", "webUrl"] {
+        let mut data = json!({
+            "id": "AAMk1",
+            "@odata.etag": "W/\"1\"",
+            "subject": "Private meeting title",
+        });
+        data[key] = json!(link);
+        let (reply, changes) = signed_change(
+            "create_entity",
+            booking(),
+            json!({ "statusCode": 201, "data": data, "sessionId": "session-1" }),
+            false,
+        )
+        .await;
+        let line = format!("Create /me/events: done (201); id AAMk1; etag W/\"1\"; {link}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(text_of(&reply), line);
+        assert_eq!(changes, [line]);
+    }
+}
+
+fn move_meeting() -> Value {
+    json!({
+        "entityUrl": "/me/events/AAMk1",
+        "jsonBody": { "subject": "Rescheduled meeting" },
+        "headers": { "If-Match": "W/\"1\"" },
+    })
+}
+
+#[tokio::test]
+async fn a_412_tool_error_tells_the_model_the_status_code_and_first_sentence() {
+    let (reply, changes) = signed_change(
+        "update_entity",
+        move_meeting(),
+        json!({
+            "statusCode": 412,
+            "data": null,
+            "error": { "error": {
+                "code": "ErrorIrresolvableConflict",
+                "message": "The change key does not match. Additional diagnostic text.",
+                "innererror": { "message": "Internal trace" },
+            } },
+        }),
+        true,
+    )
+    .await;
+    let line = text_of(&reply);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        line.starts_with(concat!(
+            "Update /me/events/AAMk1: failed: Work IQ: the update_entity tool answered 412 ",
+            "(ErrorIrresolvableConflict): The change key does not match."
+        )),
+        "{line}"
+    );
+    for hidden in [
+        "Additional diagnostic text",
+        "Internal trace",
+        "Rescheduled meeting",
+    ] {
+        assert!(!line.contains(hidden), "{line}");
+    }
+    assert_eq!(changes, [line]);
+}
+
+#[tokio::test]
+async fn a_503_tool_error_leaves_the_change_outcome_unknown() {
+    let token = format!("ghp_{}", "z".repeat(36));
+    let (reply, changes) = signed_change(
+        "update_entity",
+        move_meeting(),
+        json!({
+            "statusCode": 503,
+            "data": null,
+            "error": { "error": {
+                "code": "ErrorServiceUnavailable",
+                "message": format!("Temporarily unavailable for {token}."),
+            } },
+        }),
+        true,
+    )
+    .await;
+    let line = text_of(&reply);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        line.starts_with(concat!(
+            "Update /me/events/AAMk1: outcome unknown: Work IQ: the update_entity tool answered 503 ",
+            "(ErrorServiceUnavailable): Temporarily unavailable for [REDACTED:github-token]."
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains("Check in Microsoft 365 whether it was made before trying again"),
+        "{line}"
+    );
+    assert!(!line.contains(&token), "{line}");
+    assert_eq!(changes, [line]);
 }
 
 #[tokio::test]

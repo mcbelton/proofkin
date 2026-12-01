@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::audit::{Audit, CallContext, Purpose};
 use super::changes::{self, Change};
 use super::client::{Client, ToolResult, WorkIqError};
-use super::document::{failure, number};
+use super::document::number;
 use super::{Endpoints, connect_at};
 use crate::profile::{Profile, WorkIqNotices};
 use crate::redact::redact;
@@ -279,7 +279,7 @@ fn first_entity(result: &ToolResult) -> Result<&Value> {
 
 fn failed_entity(status: u64, entity: &Value, result: &ToolResult) -> anyhow::Error {
     let status = u16::try_from(status).unwrap_or(u16::MAX);
-    WorkIqError::entity("fetch", status, &failure(entity), result.ids.clone()).into()
+    WorkIqError::entity("fetch", status, entity, result.ids.clone()).into()
 }
 
 /// Fails if Work IQ answered a notice's `tool` call with a failed status (a call it reported
@@ -288,7 +288,7 @@ fn check_sent(tool: &str, result: &ToolResult) -> Result<()> {
     let (answer, status) = result.answer_with_status();
     match status {
         Some(status @ 400..) => {
-            Err(WorkIqError::entity(tool, status, &failure(&answer), result.ids.clone()).into())
+            Err(WorkIqError::entity(tool, status, &answer, result.ids.clone()).into())
         }
         _ => Ok(()),
     }

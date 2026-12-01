@@ -305,7 +305,7 @@ fn check_status(tool: &str, value: &Value, ids: &RequestIds) -> Result<()> {
         Some(200) => Ok(()),
         Some(status) => {
             let status = u16::try_from(status).unwrap_or(u16::MAX);
-            Err(WorkIqError::entity(tool, status, &failure(value), ids.clone()).into())
+            Err(WorkIqError::entity(tool, status, value, ids.clone()).into())
         }
         None => bail!("Work IQ's {tool} tool gave no statusCode for the document"),
     }

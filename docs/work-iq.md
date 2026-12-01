@@ -385,12 +385,13 @@ send after ok @workiq apply=draft
   now; otherwise it makes none. Then it calls each change once, in order, through the audited
   client (purpose `step`, within the run's budgets), and stops at the first one that fails or
   whose outcome isn't certain (a timeout, or a failure after it was sent). Its result lists
-  each change and its outcome: *done* (a created entity's id and web link, when Work IQ gives
-  them), *accepted* (202: Microsoft 365 finishes it later), *failed* (the classified error and
-  its fix; a policy denial names where an admin changes it) or *outcome unknown* (check in
-  Microsoft 365 before trying again), then the changes not made. A status of 400 to 499 in
-  Work IQ's answer means *failed*; a status of 500 or more means *outcome unknown*, even if
-  Work IQ didn't flag the call as an error. A change is never sent again: if the agent stops
+  each change and its outcome: *done* (the item's id, ETag and web link, when Work IQ gives
+  them), *accepted* (202: Microsoft 365 finishes it later), *failed* (the classified error
+  and its fix) or *outcome unknown* (check in Microsoft 365 before trying again), then the
+  changes not made. A status of 400 to 499 means *failed*; a status of 500 or more means
+  *outcome unknown*, whether Work IQ gives it in an answer or in a tool error. The report
+  includes the status, error code and first sentence of the error message when available,
+  redacted and shortened. A change is never sent again: if the agent stops
   while the step runs, the run that goes on fails the step instead of making any again.
 - **The plan check** refuses an apply step, naming the fix, unless it runs after STEP through
   an `approve @me` step that runs after STEP, the profile allows changes and has the Work IQ
@@ -429,9 +430,12 @@ sign-off of exactly that change:
 - **Approved** (a verified approval signed by you, approving, whose `prompt_sha256` is the
   SHA-256 of the request's text): the change is made once, with exactly the call's arguments
   but `sessionId` and `agentId`, through the session's audited client. The model gets its
-  outcome: *done* (a created entity's id and link), *accepted* (202), *failed*, or *outcome
-  unknown*. As in plans, an answer with a 4xx status fails; with 5xx or higher, the outcome
-  is unknown. The model gets either as a tool error, with the change's outcome.
+  outcome: *done* (the item's id, ETag and web link, when Work IQ gives them), *accepted*
+  (202), *failed*, or *outcome unknown*. The ETag lets the model update or delete the item
+  without fetching it first. As in plans, a 4xx status means *failed* and a status of 500 or
+  more means *outcome unknown*, including when the status comes in a Work IQ tool error. The
+  model gets either as a tool error with the status, error code and the first sentence of
+  the error message when available, redacted and shortened.
 - **Rejected, or asked for changes:** nothing is sent to Work IQ. The model gets *You didn't
   approve this change, so nothing was changed*, then your note.
 - **No answer in time:** the request is withdrawn from your agent, so a late answer finds no
