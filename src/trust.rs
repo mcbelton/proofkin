@@ -34,6 +34,9 @@ pub struct TrustedPeer {
     /// Whether this peer may delegate LLM tasks to us (spending our accounts).
     #[serde(default)]
     pub can_delegate: bool,
+    /// Whether this authenticated peer may ask us to install a newer Proofkin release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_upgrade: bool,
     #[serde(default = "default_tasks_per_hour")]
     pub tasks_per_hour: u32,
     /// Most a delegated task from this peer may do; capped by each shared folder's maximum.
@@ -323,6 +326,7 @@ mod tests {
             id: SecretKey::generate().public(),
             addrs: BTreeSet::new(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
             access: Access::ReadOnly,
             shares: default_shares(),

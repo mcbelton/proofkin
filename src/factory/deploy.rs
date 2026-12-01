@@ -1376,6 +1376,7 @@ mod tests {
                 id: f.owner.public(),
                 addrs: Default::default(),
                 can_delegate: true,
+                can_upgrade: false,
                 tasks_per_hour: 20,
                 access: Access::ReadOnly,
                 shares: vec![DATA_SHARE.into()],

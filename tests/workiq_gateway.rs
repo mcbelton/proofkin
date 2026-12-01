@@ -1337,6 +1337,7 @@ fn trusted(name: &str, id: EndpointId) -> TrustedPeer {
         id,
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned(), "app".to_owned()],

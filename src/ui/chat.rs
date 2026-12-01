@@ -258,6 +258,7 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
         return Err(bad_request("Enter a question for Microsoft 365."));
     }
     let agent = body.target.strip_prefix("workiq:");
+    let _work = app.agent.try_work_in_progress().map_err(bad_request)?;
     let failed = |error: anyhow::Error| bad_request(crate::redact::redact(&format!("{error:#}")).0);
     // Serialize local Asks so simultaneous tabs can't race the chat history or the budget.
     let mut conversations = app.workiq_chat.lock().await;

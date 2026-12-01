@@ -1050,6 +1050,7 @@ mod tests {
             id: iroh::SecretKey::generate().public(),
             addrs: Default::default(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: 5,
             access: crate::llm::Access::ReadOnly,
             shares: vec![crate::shares::DATA_SHARE.into()],

@@ -19,11 +19,29 @@
         "upgrade::an_archive_with_only_a_nested_binary_is_refused",
         "upgrade::a_failed_try_or_wrong_version_removes_the_candidate",
         "upgrade::a_failed_swap_keeps_the_old_executable_at_its_path",
+        "upgrade::simultaneous_upgrades_cannot_replace_each_others_verified_candidate",
         "upgrade::a_staged_binary_left_by_an_interrupted_upgrade_is_replaced",
         {"test": "upgrade::a_windows_binary_in_use_is_replaced_and_cleaned_up_next_time", "os": "windows"},
         {"test": "upgrade::upgrading_through_a_symlink_replaces_its_target_not_the_link", "os": "unix"},
         "upgrade::running_profiles_are_named_in_the_restart_notice",
         "upgrade::default_try_reads_the_real_version_and_rejects_non_programs"
+      ]
+    },
+    {
+      "id": "UPG-2",
+      "area": "network",
+      "claim": "The owner can allow an authenticated allowlisted peer to request upgrades (off by default and explicit in join). The boss's one-shot command and peer card request its exact newer release; when automatic peer upgrades are on, it asks only older peers that allow it, once per announced version. The worker keeps serving while it waits for idle, for up to six hours. It refuses unauthorized, older or equal, source-build and failed downloads without replacing the executable. It verifies and tries the release before replacing the binary, then starts the same executable path with the same arguments before stopping. Both feeds show upgrade activity, the card shows when it is waiting, and the restarted agent reconnects on the new version.",
+      "tests": [
+        "upgrade::cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss",
+        "upgrade::peer_upgrade_refuses_without_consent_a_newer_version_or_a_release_updater",
+        "agents::a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiting",
+        "lib::agent::peer_upgrade::a_busy_agent_waits_six_hours_then_refuses_the_upgrade",
+        "upgrade::peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal",
+        "upgrade::peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap",
+        "ui::plans_ask_allowed_older_peers_once_per_version_and_cards_can_ask_once",
+        "agents::join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check",
+        "agents::join_resumes_after_a_later_repository_cannot_be_cloned",
+        {"test": "lib::workers::supervision_keeps_the_replacement_workers_input_open", "os": "unix"}
       ]
     },
     {
