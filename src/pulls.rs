@@ -188,6 +188,40 @@ pub struct Opened {
     pub proof: bool,
 }
 
+/// GitHub's check results for the head of a merged pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedPullRequest {
+    pub number: u64,
+    pub head: String,
+    pub checks: Vec<PullRequestCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub required: bool,
+    /// The conclusion of a completed check, its current status, or a commit status state.
+    pub result: String,
+}
+
+impl MergedPullRequest {
+    pub(crate) fn has_passing_checks(&self) -> bool {
+        // Proofkin's own maintenance status isn't CI evidence on its own.
+        self.checks
+            .iter()
+            .any(|c| !c.name.eq_ignore_ascii_case(STATUS_CONTEXT))
+            && checks_passed(&self.checks)
+    }
+}
+
+fn checks_passed(checks: &[PullRequestCheck]) -> bool {
+    let any_required = checks.iter().any(|check| check.required);
+    checks
+        .iter()
+        .filter(|check| check.required || !any_required)
+        .all(|check| matches!(check.result.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED"))
+}
+
 /// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
 #[derive(Debug, Default)]
 pub struct Status {
@@ -288,6 +322,16 @@ pub trait PullRequests: Send + Sync {
 
     /// State and mergeability of pull request `number` of folder `share`'s repository.
     async fn status(&self, share: &str, number: u64) -> Result<Status>;
+
+    /// Confirms the merged pull request's head and reads its passing checks, if any.
+    async fn merged_evidence(
+        &self,
+        _share: &str,
+        _number: u64,
+        _branch: &str,
+    ) -> Result<Option<MergedPullRequest>> {
+        Ok(None)
+    }
 
     /// The review threads and, when needed, the step's earlier comments on a pull request.
     async fn review_threads(
@@ -712,6 +756,17 @@ impl PullRequests for ProfilePulls {
                 && checks["state"].as_str() != Some("SUCCESS"),
             checks_failed: matches!(checks["state"].as_str(), Some("FAILURE" | "ERROR")),
         })
+    }
+
+    async fn merged_evidence(
+        &self,
+        share: &str,
+        number: u64,
+        branch: &str,
+    ) -> Result<Option<MergedPullRequest>> {
+        let (repo, creds) = self.linked(share)?;
+        let api = crate::tracker::GhApi::new(creds);
+        ci::merged_evidence(&api, &repo.slug, number, branch).await
     }
 
     async fn review_threads(

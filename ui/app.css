@@ -253,6 +253,9 @@ textarea { resize: vertical; }
 .sys-action .form-error { flex-basis: 100%; }
 .sys-action .form-error:empty { display: none; }
 .sys time, .msg time { font-variant-numeric: tabular-nums; }
+.sys:has(.feed-peer-actions) { flex-wrap: wrap; justify-content: center; }
+.feed-peer-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
+.feed-peer-actions .form-error:empty { display: none; }
 .feed-empty { margin: auto; text-align: center; color: var(--muted); max-width: 380px; }
 .feed-empty svg { width: 40px; height: 40px; stroke: var(--accent); margin-bottom: 8px; }
 .feed-empty h2 { font-size: 15px; color: var(--text); margin-bottom: 4px; }

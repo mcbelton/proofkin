@@ -14,6 +14,7 @@
 //! re-check every signature (`proofkin runs verify`), without trusting the boss.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::plan::{ClaimDef, Plan, Step, StepState};
+use crate::pulls::MergedPullRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +104,8 @@ pub struct RunSummary {
     pub title: String,
     pub started_unix: u64,
     pub passed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pull_request_checks_passed: bool,
     pub proven: usize,
     pub claims: usize,
     pub steps: usize,
@@ -305,6 +309,7 @@ impl RunRecord {
             title: self.title(),
             started_unix: self.started_unix,
             passed: self.passed(),
+            pull_request_checks_passed: self.checked_pull_request().is_some(),
             proven: results
                 .iter()
                 .filter(|r| r.verdict == Verdict::Proven)
@@ -476,12 +481,42 @@ impl RunRecord {
                 .is_some_and(|g| g.commit.is_some())
     }
 
+    /// Run evidence from GitHub instead of claims, attested by the pull request worker.
+    pub(crate) fn checked_pull_request(&self) -> Option<&MergedPullRequest> {
+        if !self.claims.is_empty() || self.cancelled() {
+            return None;
+        }
+        self.steps.iter().filter(|s| s.step.pr).find_map(|s| {
+            let StepState::Done {
+                evidence: Some(evidence),
+                verified: true,
+                peer: _,
+                output: _,
+                patch: _,
+                model: _,
+                note: _,
+            } = &s.state
+            else {
+                return None;
+            };
+            evidence
+                .pull_request
+                .as_ref()
+                .filter(|pull| pull.has_passing_checks())
+        })
+    }
+
     pub fn verdict_line(&self) -> String {
         let s = self.summary();
         if self.cancelled() {
             format!(
                 "CANCELLED: {}/{} claims proven, {}/{} steps done",
                 s.proven, s.claims, s.steps_done, s.steps
+            )
+        } else if let Some(pull) = self.checked_pull_request() {
+            format!(
+                "no claims; pull request #{} merged at {} with its checks passed",
+                pull.number, pull.head
             )
         } else if s.claims == 0 {
             format!(
@@ -648,7 +683,14 @@ impl RunRecord {
         }
         md += "## Claims\n\n";
         let results = self.claim_results();
-        if results.is_empty() {
+        if self.checked_pull_request().is_some() {
+            writeln!(
+                md,
+                "No claims; GitHub checks are recorded with the pull request step below."
+            )
+            .expect("writing to a String");
+            writeln!(md).expect("writing to a String");
+        } else if results.is_empty() {
             md += "No claims. Add `claim: ID what must be true` lines and `claims=ID` on the steps that prove them.\n\n";
         } else {
             md += "| Claim | Statement | Verdict | Steps |\n| --- | --- | --- | --- |\n";
@@ -794,6 +836,19 @@ impl RunRecord {
                 );
                 for t in &run.steps {
                     md += &format!("  - {}\n", team_line(t));
+                }
+            } else if let Some(pull) = &e.pull_request {
+                writeln!(
+                    md,
+                    "- GitHub checks for pull request #{} merged at `{}`:",
+                    pull.number, pull.head
+                )
+                .expect("writing to a String");
+                for check in &pull.checks {
+                    let name = one_line(&check.name).replace('`', "'");
+                    let required = if check.required { " (required)" } else { "" };
+                    let result = one_line(&check.result);
+                    writeln!(md, "  - `{name}`{required}: {result}").expect("writing to a String");
                 }
             } else if e.kind == EvidenceKind::Task {
                 md += &format!(

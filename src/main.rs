@@ -1737,7 +1737,14 @@ agent's own --access.")]
         #[arg(long)]
         no_agents: bool,
     },
-    /// List allowlisted peers.
+    /// Refuse connections from a peer without a notice.
+    Ignore {
+        /// Peer's full endpoint id.
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List allowlisted and ignored peers.
     List {
         #[command(flatten)]
         profile: ProfileArg,
@@ -5598,6 +5605,17 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 ticket.addr.id.fmt_short()
             );
         }
+        PeersCommand::Ignore { id, profile } => {
+            let id = id
+                .parse::<iroh::EndpointId>()
+                .map_err(|_| anyhow::anyhow!("not a full endpoint id: {id}"))?;
+            let profile = Profile::open(&profile.name)?;
+            profile.update_trust(|trust| {
+                trust.ignore(id);
+                Ok(())
+            })?;
+            println!("profile '{}': ignored {id}", profile.name);
+        }
         PeersCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
             let trust = profile.trust()?;
@@ -5633,6 +5651,9 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     "  {:<16} {}  {rights}; upgrades {upgrades}{m365}{github}{agents}",
                     p.name, p.id
                 );
+            }
+            for id in trust.ignored {
+                println!("  {:<16} {id}", "ignored");
             }
         }
         PeersCommand::Upgrades {
@@ -6257,13 +6278,25 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             }
         });
     }
+    let refusal_profile = profile.clone();
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {
                 Event::PeerConnected { name, id } => println!("+ {name} ({})", id.fmt_short()),
                 Event::PeerDisconnected { name, id } => println!("- {name} ({})", id.fmt_short()),
-                Event::PeerRejected { id } => {
-                    println!("! refused connection from {id} (not on the allowlist)")
+                Event::PeerRejected { id, count } => {
+                    if refusal_profile
+                        .trust()
+                        .is_ok_and(|trust| trust.ignored.contains(&id))
+                    {
+                        continue;
+                    }
+                    match count {
+                        None => println!("! refused connection from {id} (not on the allowlist)"),
+                        Some(count) => println!(
+                            "! refused {count} connections from {id} in the last hour (not on the allowlist)"
+                        ),
+                    }
                 }
                 Event::Chat { from, text } => println!("<{from}> {text}"),
                 Event::PrivateChat(_) => {}

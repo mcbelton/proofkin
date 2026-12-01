@@ -183,6 +183,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
             github: None,
             agents: Vec::new(),
         }],
+        ..Default::default()
     }
     .save(&profile.trust_path())
     .unwrap();

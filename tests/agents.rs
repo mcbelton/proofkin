@@ -675,7 +675,13 @@ async fn rejects_peers_that_are_not_allowlisted() {
     // stranger trusts a, but a does not trust stranger: a drops the connection.
     let _ = stranger.connect(a.addr()).await;
     let event = next_matching(&mut a_events, |e| matches!(e, Event::PeerRejected { .. })).await;
-    assert_eq!(event, Event::PeerRejected { id: stranger.id() });
+    assert_eq!(
+        event,
+        Event::PeerRejected {
+            id: stranger.id(),
+            count: None,
+        }
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(a.peers().is_empty());
     assert!(stranger.peers().is_empty());

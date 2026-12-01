@@ -165,6 +165,10 @@ pub struct LlmTask {
     /// running a model (see [`crate::pulls`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<Box<crate::pulls::PullRequestAsk>>,
+    /// Ask for signed pull request CI evidence, including in a team's run. Older
+    /// requesters don't know about that signed field, so peers send it only on request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_pull_request_checks: bool,
     /// The agent the task acts as, as its requester resolved it (`agent=` on a plan step):
     /// a factory agent's `name@version`, else the agent's name. The worker's signed evidence
     /// and its audit name it (a deployed agent names its own release instead). Older
@@ -233,6 +237,7 @@ impl LlmTask {
             m365: Vec::new(),
             issues: Vec::new(),
             pull_request: None,
+            record_pull_request_checks: false,
             agent: None,
         }
     }

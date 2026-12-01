@@ -268,7 +268,7 @@ impl Schedule {
         let r = self.last_result.as_deref()?;
         Some(if r == "running" {
             "running"
-        } else if r.starts_with("PASS") {
+        } else if r.starts_with("PASS") || r.starts_with("no claims; pull request #") {
             "passed"
         } else if r.starts_with("FAIL") {
             "failed"

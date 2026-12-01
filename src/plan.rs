@@ -4537,6 +4537,8 @@ pub struct RunContext {
     /// The agents the work came down from, top first: no step runs on one of them, and
     /// team steps pass the chain on (with this agent added), so work never loops.
     pub chain: Vec<EndpointId>,
+    /// For team runs, whether the requester understands signed pull request check evidence.
+    pub record_pull_request_checks: bool,
     /// The issues each step's task carries, by step (`owner/repo#N`, see
     /// [`crate::tracker`]): its commit references them, a pull request closes them.
     pub issues: HashMap<String, Vec<String>>,
@@ -5621,6 +5623,7 @@ pub(crate) async fn run_plan_reporting(
     let mut notes: HashMap<String, String> = HashMap::new();
     let mut chain: Vec<String> = ctx.chain.iter().map(ToString::to_string).collect();
     chain.push(agent.id().to_string());
+    let record_pull_request_checks = ctx.chain.is_empty() || ctx.record_pull_request_checks;
     // The rounds of changes each sign-off's approver asked for, the note of their last
     // one, and the steps to do again for them (see [`Step::changes`]).
     let mut rounds: HashMap<String, u32> = HashMap::new();
@@ -6151,6 +6154,7 @@ pub(crate) async fn run_plan_reporting(
                             chain: chain.clone(),
                             brief: step.own_text().to_owned(),
                         });
+                        task.record_pull_request_checks = record_pull_request_checks;
                     }
                     if step.pr {
                         match pr_ask(plan, step, &states, &peer.name) {
@@ -6169,6 +6173,8 @@ pub(crate) async fn run_plan_reporting(
                                 task.context.clear();
                                 task.title = Some(ask.title.clone());
                                 task.pull_request = Some(Box::new(ask));
+                                task.record_pull_request_checks =
+                                    record_pull_request_checks && plan.claims.is_empty();
                             }
                             Err(e) => {
                                 let state = StepState::failed(Some(peer.name), format!("{e:#}"));

@@ -20,9 +20,11 @@ use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
 use proofkin::profile::{GithubAuth, PlanMerge};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
 use proofkin::pulls::{
-    Asked, CommitStatus, CopilotReview, FailedCheck, Opened, ProfilePulls, PullRequestAsk,
-    PullRequests, Review, ReviewThreads, Status,
+    Asked, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened, ProfilePulls,
+    PullRequestAsk, PullRequests, Review, ReviewThreads, Status,
 };
+use proofkin::runs::{self, RunRecord};
+use proofkin::ui::{self, UiInfo};
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
     Access, Agent, AgentConfig, Delivered, Event, Executor, LlmTask, Network, Profile, Provider,
@@ -279,6 +281,15 @@ impl PullRequests for FastPulls {
             pause.resume.notified().await;
         }
         Ok(current)
+    }
+
+    async fn merged_evidence(
+        &self,
+        share: &str,
+        number: u64,
+        branch: &str,
+    ) -> Result<Option<MergedPullRequest>> {
+        self.0.merged_evidence(share, number, branch).await
     }
 
     async fn review_threads(
@@ -1062,6 +1073,186 @@ impl Fixture {
 }
 
 #[test]
+fn no_claims_runs_report_passing_merged_pr_checks_or_warn() {
+    with_fake_gh(
+        "no_claims_runs_report_passing_merged_pr_checks_or_warn",
+        async |gh| {
+            for (state, result, stale_head, proves) in [
+                ("MERGED", "SUCCESS", false, true),
+                ("CLOSED", "SUCCESS", false, false),
+                ("MERGED", "FAILURE", false, false),
+                ("MERGED", "SUCCESS", true, false),
+            ] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                f.state["state"] = json!(state);
+                f.state["checkHead"] = json!(f.signed);
+                if stale_head {
+                    f.state["checkCommitOverride"] = json!(f.reviewer.initial);
+                }
+                // The required result is on the second page; the optional failure is kept.
+                f.state["checks"] = json!([
+                    {"context": "optional", "state": "FAILURE", "isRequired": false},
+                    {"context": "claims", "state": "SUCCESS", "isRequired": true},
+                    {"name": "tests", "status": "COMPLETED", "conclusion": result, "isRequired": true},
+                ]);
+                f.save();
+
+                // Reuse the implementation already signed by the worker.
+                let profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+                let text = [
+                    "track: off",
+                    "retro: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr @worker:app update=off comments=off ci=off Ship it",
+                ]
+                .join(&char::from(10).to_string());
+                let states = BTreeMap::from([(
+                    "impl".into(),
+                    StepState::Done {
+                        peer: "worker".into(),
+                        output: "Signed work".into(),
+                        evidence: Some(f.signed_work.clone()),
+                        verified: true,
+                        patch: None,
+                        model: None,
+                        note: None,
+                    },
+                )]);
+                let mut earlier = RunRecord::new(
+                    "boss",
+                    &f.boss.id().to_string(),
+                    &text,
+                    &Plan::parse(&text).unwrap(),
+                    &states,
+                    f.signed_work.finished_unix,
+                );
+                earlier.peer_ids = runs::peer_ids(&f.boss);
+                earlier.save(&profile.runs_dir()).unwrap();
+                let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
+                let page = ui::start(
+                    f.boss.clone(),
+                    events,
+                    UiInfo {
+                        profile: profile.clone(),
+                        network: Network::Local,
+                        serving: false,
+                        access: Access::ReadOnly,
+                        workspace: profile.dir.clone(),
+                        providers: Vec::new(),
+                        accounts: Vec::new(),
+                        workers: None,
+                    },
+                    None,
+                    "127.0.0.1:0".parse().unwrap(),
+                )
+                .await
+                .unwrap();
+                let (url, token) = page.url.split_once("/#t=").unwrap();
+                let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+                let http = reqwest::Client::builder()
+                    .tls_backend_preconfigured(tls)
+                    .no_proxy()
+                    .build()
+                    .unwrap();
+                let response = http
+                    .post(format!("{url}/api/runs/{}/resume", earlier.id))
+                    .bearer_auth(token)
+                    .header("content-type", "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap();
+                let status = response.status();
+                assert!(
+                    status.is_success(),
+                    "{status}: {}",
+                    response.text().await.unwrap()
+                );
+                let entry = timeout(TEST_WAIT, async {
+                    loop {
+                        let dashboard = http
+                            .get(format!("{url}/api/state"))
+                            .bearer_auth(token)
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                        let data: Value =
+                            serde_json::from_str(&dashboard.text().await.unwrap()).unwrap();
+                        if let Some(entry) = data["feed"].as_array().unwrap().iter().find(|entry| {
+                            entry["text"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with("Evidence run "))
+                        }) {
+                            return entry.clone();
+                        }
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the PR step finished and recorded its run");
+                let (id, verdict) = entry["text"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("Evidence run ")
+                    .unwrap()
+                    .split_once(": ")
+                    .unwrap();
+                let dir = profile.runs_dir().join(id);
+                let record: Value =
+                    serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+                let pull = &record["steps"][1]["state"]["evidence"]["pull_request"];
+                if proves {
+                    assert_eq!(entry["level"], "info");
+                    assert_eq!(
+                        verdict,
+                        format!(
+                            "no claims; pull request #7 merged at {} with its checks passed",
+                            f.signed
+                        )
+                    );
+                    assert_eq!(
+                        pull,
+                        &json!({"number": 7, "head": f.signed, "checks": [
+                            {"name": "optional", "result": "FAILURE", "required": false},
+                            {"name": "claims", "result": "SUCCESS", "required": true},
+                            {"name": "tests", "result": "SUCCESS", "required": true},
+                        ]})
+                    );
+                    assert_eq!(f.calls("MergedPullRequestChecks").len(), 2);
+                    let run = RunRecord::load(&profile.runs_dir(), id).unwrap();
+                    let checks = run.verify(Some(&dir));
+                    assert_eq!(checks.len(), 2);
+                    assert!(checks.iter().all(|(_, check)| check.is_ok()), "{checks:?}");
+                    assert!(
+                        run.render_markdown()
+                            .contains("`tests` (required): SUCCESS")
+                    );
+                } else {
+                    let done = if state == "CLOSED" { 1 } else { 2 };
+                    assert_eq!(entry["level"], "warn");
+                    assert_eq!(
+                        verdict,
+                        format!(
+                            "NO CLAIMS: {done}/2 steps done (add claim: lines to prove something)"
+                        )
+                    );
+                    assert!(pull.is_null());
+                }
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
 fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head() {
     with_fake_gh(
         "the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
@@ -1073,6 +1264,8 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
                 {"context": "optional-two", "state": "PENDING", "isRequired": false},
                 {"name": "required", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true},
             ]);
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = f.state["bossChecks"].clone();
             let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", true);
             run.says("ready to merge; waiting for a person").await;
             let ready = run
@@ -1104,6 +1297,7 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
             assert_eq!(f.calls("BossPullRequestFailedChecks").len(), 2);
+            assert_eq!(f.calls("MergedPullRequestChecks").len(), 2);
             let comments = f.calls("BossPullRequestUpdateComment");
             assert_eq!(comments.len(), 1);
             assert!(

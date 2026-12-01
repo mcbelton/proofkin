@@ -78,9 +78,6 @@ const KEPT_TASKS: usize = 200;
 const KEPT_OUTPUT: usize = 32_000;
 /// Why a task that was running when the agent stopped shows as cancelled.
 const STOPPED: &str = "The agent stopped before this finished.";
-/// How long a refused key that keeps dialing goes unreported after it was reported.
-const REFUSED_AGAIN_AFTER: Duration = Duration::from_secs(600);
-
 /// What the UI shows about this agent besides live state.
 pub struct UiInfo {
     pub profile: Profile,
@@ -659,7 +656,13 @@ impl Shared {
             let names: Vec<&str> = s.members.iter().map(String::as_str).collect();
             squads.push(json!({ "name": s.name, "members": listed(&names) }));
         }
-        json!({ "peers": peers_json, "trusted": trusted, "squads": squads })
+        let ignored: Vec<String> = allowlist.ignored.iter().map(ToString::to_string).collect();
+        json!({
+            "peers": peers_json,
+            "trusted": trusted,
+            "ignored": ignored,
+            "squads": squads,
+        })
     }
 
     fn broadcast_peers(&self) {
@@ -1155,9 +1158,6 @@ async fn start_inner(
 
     let pump = shared.clone();
     tokio::spawn(async move {
-        // When each key was last reported refused: one that keeps dialing (a teammate who
-        // allowlisted this agent first) is reported again only after a while.
-        let mut refused: HashMap<iroh::EndpointId, std::time::Instant> = HashMap::new();
         // A CLI edit doesn't change connections or emit an agent event. Refresh the
         // recipient list on already-open pages without reloading the live allowlist.
         let mut chat_grants = tokio::time::interval(Duration::from_secs(1));
@@ -1198,23 +1198,27 @@ async fn start_inner(
                     pump.system("leave", format!("{name} disconnected"));
                     pump.broadcast_peers();
                 }
-                Event::PeerRejected { id }
-                    if refused
-                        .get(&id)
-                        .is_some_and(|at| at.elapsed() < REFUSED_AGAIN_AFTER) => {}
-                Event::PeerRejected { id } => {
-                    if refused.len() >= 1024 {
-                        refused.retain(|_, at| at.elapsed() < REFUSED_AGAIN_AFTER);
+                Event::PeerRejected { id, count } => {
+                    // CLI edits don't reload live grants, but can silence a refused peer now.
+                    if pump
+                        .info
+                        .profile
+                        .trust()
+                        .is_ok_and(|trust| trust.ignored.contains(&id))
+                    {
+                        continue;
                     }
-                    refused.insert(id, std::time::Instant::now());
+                    let short = id.fmt_short();
+                    let text = match count {
+                        None => format!("Refused a connection from {short} (not on the allowlist)"),
+                        Some(count) => format!(
+                            "Refused {count} connections from {short} in the last hour (not on the allowlist)"
+                        ),
+                    };
                     pump.push_feed(json!({
                         "kind": "system",
                         "level": "warn",
-                        "text": format!(
-                            "Refused a connection from {} (not on the allowlist)",
-                            id.fmt_short()
-                        ),
-                        // So the page can offer to allowlist it (its endpoint id is enough).
+                        "text": text,
                         "peer": id.to_string(),
                     }));
                 }
@@ -1528,6 +1532,7 @@ async fn start_inner(
         )
         .route("/api/trust", post(allow_peer))
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
+        .route("/api/trust/{id}/ignore", post(ignore_peer))
         .route("/api/invites", get(invites::list).post(invites::create))
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
@@ -3523,6 +3528,7 @@ async fn run_plan_here(
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
         chain: Vec::new(),
+        record_pull_request_checks: true,
         issues: tracking
             .as_ref()
             .map(|t| t.refs.clone())
@@ -3638,8 +3644,13 @@ async fn run_plan_here(
             {
                 shared.system("warn", format!("Could not remove {}: {e}", path.display()));
             }
+            let level = if run.passed() || run.checked_pull_request().is_some() {
+                "info"
+            } else {
+                "warn"
+            };
             shared.system(
-                if run.passed() { "info" } else { "warn" },
+                level,
                 format!("Evidence run {}: {}", run.id, run.verdict_line()),
             );
             Ok(run.id.clone())
@@ -5960,6 +5971,28 @@ async fn allow_peer(
     );
     s.broadcast_peers();
     Ok(Json(json!({ "name": name })))
+}
+
+async fn ignore_peer(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = id
+        .parse::<iroh::EndpointId>()
+        .map_err(|_| bad_request("give the peer's full endpoint id"))?;
+    if id == s.agent.id() {
+        return Err(bad_request("that is this agent's own endpoint id"));
+    }
+    s.edit_trust(
+        |trust| {
+            trust.ignore(id);
+            Ok(id)
+        },
+        |agent, id| agent.ignore_peer(*id),
+    )
+    .map_err(trust_edit_error)?;
+    s.broadcast_peers();
+    Ok(Json(json!({ "ignored": true })))
 }
 
 /// The folders a peer's grant names (default: the `data` share), each one this agent

@@ -594,7 +594,8 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
-| `proofkin peers list --profile P` | List allowlisted peers and their rights, including upgrade requests |
+| `proofkin peers list --profile P` | List allowlisted peers and their rights (including upgrade permissions), plus ignored peer IDs |
+| `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
@@ -2075,6 +2076,13 @@ review @alice:app verify=test Check the change:
 A run **passes** only if every claim is proven. Runs are saved in the boss's profile under
 `runs/<id>/`: `run.json`, a Markdown `report.md`, and `<step>.patch` for each commit.
 
+A plan that relies on pull request CI can leave out `claim:` lines. If its pull request
+is merged by the boss or by a person and the required checks pass (all checks if none are
+required), the worker records the pull request number, merged head and check results in
+its signed step evidence. The feed reports this as info instead of warning about missing
+claims. If the pull request wasn't merged, had no checks, or GitHub can't confirm they
+passed, the missing-claims warning still applies.
+
 A task you run on its own (not in a plan) is saved as a one-step run too when there is
 something to prove: it asked for checks (**Verify with** in the web UI's **Run task**), or
 its peer committed work. With checks, the run claims they pass after the task (`T-1`), so
@@ -3189,6 +3197,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   ask to review), change what one may do or its GitHub account (**Change…**: it stays
   connected), or remove one; changes are saved to the profile's `peers.json` and take
   effect at once (removed peers are disconnected).
+
+  The feed reports a refused connection from an unknown peer once when it first tries
+  after each agent start, then at most once an hour with a count of the retries. Choose
+  **Ignore** next to **Allowlist…** to keep refusing it without notices. The web action
+  takes effect at once. `proofkin peers ignore <id>` also silences the feed for a refused
+  peer and saves the change in the profile. `proofkin peers list` shows ignored IDs.
+  Allowlisting a peer clears its ignore.
 
   The same dialog sets a peer's Microsoft 365 grant, as `peers allow --m365` does: tick
   **Let this peer receive Microsoft 365 content (Work IQ)** and enter the sensitivity labels

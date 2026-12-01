@@ -181,6 +181,9 @@ impl TrustedPeer {
 pub struct TrustStore {
     #[serde(default)]
     pub peers: Vec<TrustedPeer>,
+    /// Keys this profile refuses without a notice.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ignored: BTreeSet<EndpointId>,
 }
 
 impl TrustStore {
@@ -261,10 +264,17 @@ impl TrustStore {
 
     /// Adds or updates a peer; an existing entry with the same id or name is replaced.
     pub fn allow(&mut self, peer: TrustedPeer) {
+        self.ignored.remove(&peer.id);
         self.peers
             .retain(|p| p.id != peer.id && p.name != peer.name);
         self.peers.push(peer);
         self.peers.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    /// Refuses a key without notices, taking back any allowlist entry for that key.
+    pub fn ignore(&mut self, id: EndpointId) {
+        self.peers.retain(|p| p.id != id);
+        self.ignored.insert(id);
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.

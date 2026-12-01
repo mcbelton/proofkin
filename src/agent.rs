@@ -309,9 +309,11 @@ pub enum Event {
         name: String,
         id: EndpointId,
     },
-    /// A connection from (or to) a key that is not on the allowlist was refused.
+    /// The first refused connection from a peer, or a batch of its later refusals.
     PeerRejected {
         id: EndpointId,
+        /// None for the first refusal, otherwise the number not yet reported.
+        count: Option<u64>,
     },
     /// A peer's load or its machine's load changed (see [`PeerInfo::load`]).
     PeerBusy {
@@ -1203,6 +1205,7 @@ struct Inner {
     upgrades: peer_upgrade::Upgrades,
     endpoint: Endpoint,
     trust: Mutex<TrustStore>,
+    refusals: Mutex<HashMap<EndpointId, Refusals>>,
     peers: Mutex<HashMap<EndpointId, PeerHandle>>,
     /// Peers being dialed, until the connection's handshake ends (see [`Dialing`]).
     dialing: Mutex<HashSet<EndpointId>>,
@@ -1282,6 +1285,11 @@ struct Inner {
     bundles: Mutex<HashMap<u64, BundleWait>>,
 }
 
+struct Refusals {
+    next_report: tokio::time::Instant,
+    pending: u64,
+}
+
 struct Outage {
     conn_id: u64,
     /// Dropped on reconnect to end the old outage's timers.
@@ -1356,6 +1364,7 @@ impl Agent {
             ),
             endpoint,
             trust: Mutex::new(config.trust),
+            refusals: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
             handshaking: Mutex::new(HashMap::new()),
@@ -1886,6 +1895,14 @@ impl Agent {
         tokio::spawn(async move {
             let _ = dial(inner, addr).await;
         });
+    }
+
+    /// Ignores a peer live. Persisting the ignore is up to the caller.
+    pub fn ignore_peer(&self, id: EndpointId) {
+        self.inner.trust.lock().unwrap().ignore(id);
+        if let Some(peer) = self.inner.peers.lock().unwrap().get(&id) {
+            peer.close.notify_one();
+        }
     }
 
     /// Removes a peer (by name or id) from the allowlist and disconnects it.
@@ -2913,8 +2930,7 @@ async fn accept_loop(inner: Arc<Inner>, invites: Option<crate::invite::Acceptor>
                 return;
             }
             let id = conn.remote_id();
-            if !inner.is_trusted(&id) {
-                let _ = inner.events.send(Event::PeerRejected { id });
+            if !inner.admit_connection(id) {
                 conn.close(1u32.into(), b"not on allowlist");
                 return;
             }
@@ -3308,6 +3324,63 @@ impl Inner {
         self.trust.lock().unwrap().get(id).is_some()
     }
 
+    fn admit_connection(self: &Arc<Self>, id: EndpointId) -> bool {
+        use std::collections::hash_map::Entry;
+
+        let trust = self.trust.lock().unwrap();
+        if trust.ignored.contains(&id) {
+            return false;
+        }
+        if trust.get(&id).is_some() {
+            return true;
+        }
+        match self.refusals.lock().unwrap().entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Refusals {
+                    next_report: tokio::time::Instant::now() + HOUR,
+                    pending: 0,
+                });
+                let _ = self.events.send(Event::PeerRejected { id, count: None });
+            }
+            Entry::Occupied(mut entry) => {
+                let refused = entry.get_mut();
+                refused.pending = refused.pending.saturating_add(1);
+                if refused.pending == 1 {
+                    let deadline = refused.next_report;
+                    let inner = Arc::downgrade(self);
+                    let mut shutdown = self.shutdown.subscribe();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.wait_for(|stopped| *stopped) => return,
+                            () = tokio::time::sleep_until(deadline) => {}
+                        }
+                        if let Some(inner) = inner.upgrade() {
+                            inner.report_refusals(id);
+                        }
+                    });
+                }
+            }
+        }
+        false
+    }
+
+    fn report_refusals(&self, id: EndpointId) {
+        let trust = self.trust.lock().unwrap();
+        let mut refusals = self.refusals.lock().unwrap();
+        let Some(refused) = refusals.get_mut(&id) else {
+            return;
+        };
+        let count = std::mem::take(&mut refused.pending);
+        if count > 0 && !trust.ignored.contains(&id) && trust.get(&id).is_none() {
+            refused.next_report = tokio::time::Instant::now() + HOUR;
+            let _ = self.events.send(Event::PeerRejected {
+                id,
+                count: Some(count),
+            });
+        }
+    }
+
     /// Chat requires membership in the live and saved allowlists. A read failure
     /// denies chat; it does not change the live grants used for other peer work.
     fn with_chat_allowlist<T>(
@@ -3380,7 +3453,12 @@ impl Inner {
         outbound: bool,
     ) -> Registration {
         let me = self.endpoint.id();
+        let trust = self.trust.lock().unwrap();
+        if trust.ignored.contains(&id) {
+            return Registration::Rejected;
+        }
         let mut peers = self.peers.lock().unwrap();
+        drop(trust);
         let outcome = match peers.get(&id) {
             None => Registration::New,
             Some(old) => {
@@ -4687,7 +4765,7 @@ impl Inner {
             if let Some(approval) = &asked.approval {
                 notes.push(format!("{} approved opening it", approval.by));
             }
-            let output = format!(
+            let mut output = format!(
                 "Pull request #{} {}: {}\n\nIt has the work of branch `{}` (commit `{}`){}{}.{}",
                 opened.number,
                 if merged {
@@ -4715,6 +4793,21 @@ impl Inner {
             );
             evidence.share = Some(share.name.clone());
             evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
+            if merged && task.record_pull_request_checks {
+                match pulls
+                    .merged_evidence(&share.name, opened.number, &ask.branch)
+                    .await
+                {
+                    Ok(pull) => evidence.pull_request = pull,
+                    Err(error) => {
+                        let detail = crate::redact::redact(&format!("{error:#}")).0;
+                        output += &format!(
+                            " Couldn't verify the merged head's checks: {}",
+                            crate::runs::one_line(&detail)
+                        );
+                    }
+                }
+            }
             let evidence = evidence.sign(&output, self.endpoint.secret_key());
             Ok(Served {
                 ok: merged,

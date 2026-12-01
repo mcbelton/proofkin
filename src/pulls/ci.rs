@@ -1,4 +1,4 @@
-//! Failed required checks on a pull request's head and their GitHub Actions logs.
+//! Check results on a pull request's head, and GitHub Actions logs for failures.
 
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
@@ -11,15 +11,16 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::reviews::{Page, confirmed};
+use super::{MergedPullRequest, PullRequestCheck, checks_passed};
 use crate::github::{GithubCredentials, Repo, gh_program};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::tracker::{Api, GhApi};
 
-const CHECKS: &str = "query PullRequestFailedChecks(
+const CHECKS: &str = "(
     $owner: String!, $name: String!, $number: Int!, $after: String
 ) {
     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-        headRefOid
+        state headRefOid headRefName isCrossRepository
         commits(last: 1) { nodes { commit { oid statusCheckRollup {
             contexts(first: 100, after: $after) {
                 pageInfo { hasNextPage endCursor }
@@ -37,13 +38,19 @@ const CHECKS: &str = "query PullRequestFailedChecks(
     } }
 }";
 
-async fn check_page(api: &GhApi, slug: &str, number: u64, after: Option<&str>) -> Result<Value> {
+async fn check_page(
+    api: &GhApi,
+    slug: &str,
+    number: u64,
+    after: Option<&str>,
+    operation: &str,
+) -> Result<Value> {
     let (owner, name) = slug
         .split_once('/')
         .context("expected a GitHub owner/repo")?;
     confirmed(
         api.graphql(
-            CHECKS,
+            &format!("query {operation}{CHECKS}"),
             json!({ "owner": owner, "name": name, "number": number, "after": after }),
         )
         .await?,
@@ -77,7 +84,14 @@ pub(super) async fn failed_check(
     let mut optional = None;
     let mut optional_without_log = None;
     loop {
-        let data = check_page(&api, &repo.slug, number, after.as_deref()).await?;
+        let data = check_page(
+            &api,
+            &repo.slug,
+            number,
+            after.as_deref(),
+            "PullRequestFailedChecks",
+        )
+        .await?;
         let pr = &data["repository"]["pullRequest"];
         let commit = &pr["commits"]["nodes"][0]["commit"];
         if pr["headRefOid"].as_str() != Some(head) || commit["oid"].as_str() != Some(head) {
@@ -147,44 +161,105 @@ pub(crate) async fn require_passed_checks(
     number: u64,
     head: &str,
 ) -> Result<()> {
+    let (_, checks) = check_results(api, slug, number, CheckedHead::Ready(head)).await?;
+    anyhow::ensure!(checks_passed(&checks), "not all GitHub checks passed");
+    Ok(())
+}
+
+pub(super) async fn merged_evidence(
+    api: &GhApi,
+    slug: &str,
+    number: u64,
+    branch: &str,
+) -> Result<Option<MergedPullRequest>> {
+    let (head, checks) = check_results(api, slug, number, CheckedHead::Merged(branch)).await?;
+    let pull = MergedPullRequest {
+        number,
+        head,
+        checks,
+    };
+    Ok(pull.has_passing_checks().then_some(pull))
+}
+
+enum CheckedHead<'a> {
+    Ready(&'a str),
+    Merged(&'a str),
+}
+
+async fn check_results(
+    api: &GhApi,
+    slug: &str,
+    number: u64,
+    expected: CheckedHead<'_>,
+) -> Result<(String, Vec<PullRequestCheck>)> {
     let mut after = None;
-    let mut any_required = false;
-    let mut required_blocked = false;
-    let mut other_blocked = false;
+    let mut head = match expected {
+        CheckedHead::Ready(head) => head.to_owned(),
+        CheckedHead::Merged(_) => String::new(),
+    };
+    let mut checks = Vec::new();
+    let operation = match expected {
+        CheckedHead::Ready(_) => "PullRequestFailedChecks",
+        CheckedHead::Merged(_) => "MergedPullRequestChecks",
+    };
     loop {
-        let data = check_page(api, slug, number, after.as_deref()).await?;
+        let data = check_page(api, slug, number, after.as_deref(), operation).await?;
         let pr = &data["repository"]["pullRequest"];
         let commit = &pr["commits"]["nodes"][0]["commit"];
-        if pr["headRefOid"].as_str() != Some(head) || commit["oid"].as_str() != Some(head) {
-            bail!("GitHub didn't report checks for the ready head; the head may have changed");
+        if let CheckedHead::Merged(branch) = expected {
+            anyhow::ensure!(
+                pr["state"].as_str() == Some("MERGED")
+                    && pr["headRefName"].as_str() == Some(branch)
+                    && pr["isCrossRepository"].as_bool() == Some(false),
+                "GitHub didn't confirm a merged pull request for this step's branch"
+            );
+            if head.is_empty() {
+                let merged = pr["headRefOid"]
+                    .as_str()
+                    .filter(|oid| {
+                        matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
+                    .context("GitHub didn't identify the merged head")?;
+                head = merged.to_owned();
+            }
         }
+        anyhow::ensure!(
+            pr["headRefOid"].as_str() == Some(head.as_str())
+                && commit["oid"].as_str() == Some(head.as_str()),
+            "GitHub didn't report checks for the expected head; the head may have changed"
+        );
         let rollup = commit
             .get("statusCheckRollup")
             .context("GitHub didn't report check results")?;
         if rollup.is_null() && after.is_none() {
-            return Ok(()); // GitHub reported that this head has no check runs or statuses.
+            return Ok((head, checks)); // GitHub reported no checks for this head.
         }
         let page = contexts(rollup)?;
         for check in page.nodes {
             let required = check["isRequired"]
                 .as_bool()
                 .context("GitHub didn't say whether a check was required")?;
-            let passed = check["state"].as_str() == Some("SUCCESS")
-                || (check["status"].as_str() == Some("COMPLETED")
-                    && matches!(
-                        check["conclusion"].as_str(),
-                        Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
-                    ));
-            any_required |= required;
-            required_blocked |= required && !passed;
-            other_blocked |= !required && !passed;
+            let (name, result) = if let Some(status) = check["status"].as_str() {
+                let result = if status == "COMPLETED" {
+                    check["conclusion"].as_str().unwrap_or(status)
+                } else {
+                    status
+                };
+                (check["name"].as_str(), Some(result))
+            } else {
+                (check["context"].as_str(), check["state"].as_str())
+            };
+            checks.push(PullRequestCheck {
+                name: crate::redact::redact(name.context("GitHub didn't name a check")?).0,
+                required,
+                result: result
+                    .context("GitHub didn't report a check's result")?
+                    .to_owned(),
+            });
         }
         after = page.page_info.next(after.as_deref())?;
         if after.is_none() {
-            if required_blocked || (!any_required && other_blocked) {
-                bail!("not all GitHub checks passed");
-            }
-            return Ok(());
+            return Ok((head, checks));
         }
     }
 }
