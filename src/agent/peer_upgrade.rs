@@ -7,15 +7,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc, watch};
 use tokio::time::Instant;
 
-use super::{Agent, Event, Inner, PeerHandle};
+use super::{Agent, Event, Inner, PeerHandle, PeerInfo};
 use crate::Profile;
 use crate::protocol::{Message, UpgradeStatus};
 use crate::trust::TrustStore;
 use crate::upgrade::{PeerUpdater, Version};
 
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
 const HISTORY_LIMIT: usize = 100;
 const COMMAND_WAIT: Duration = Duration::from_secs(5);
@@ -35,6 +37,7 @@ pub(super) struct Upgrades {
     updater: Option<Arc<dyn PeerUpdater>>,
     pub(super) work: Arc<RwLock<()>>,
     attempts: Mutex<Attempts>,
+    runtime: Handle,
     pub(super) restarting: watch::Sender<bool>,
 }
 
@@ -43,6 +46,9 @@ struct Attempts {
     #[serde(skip)]
     active: bool,
     asked: HashMap<String, Asked>,
+    // A changed announcement can replace `asked` while an earlier request is still in flight.
+    #[serde(skip)]
+    unanswered: HashMap<(EndpointId, u64), Instant>,
     automatic: HashSet<(EndpointId, Version, Version)>,
     history: VecDeque<UpgradeActivity>,
     // Keep reports through a disconnect and through the restart they announce.
@@ -83,14 +89,17 @@ struct Asked {
     phase: Option<UpgradeStatus>,
 }
 
-impl Asked {
-    fn pending(&self) -> bool {
-        let limit = if self.phase.is_some() {
-            MAX_IDLE_WAIT.as_secs() + 1800
+impl Attempts {
+    fn pending(&self, peer: EndpointId, asked: &Asked) -> bool {
+        if let Some(deadline) = self.unanswered.get(&(peer, asked.request_id)) {
+            return Instant::now() < *deadline;
+        }
+        let limit = if asked.phase.is_some() {
+            MAX_IDLE_WAIT + Duration::from_secs(1800)
         } else {
-            10
+            ANSWER_WAIT
         };
-        crate::runs::unix_now().saturating_sub(self.at) < limit
+        crate::runs::unix_now().saturating_sub(asked.at) < limit.as_secs()
     }
 }
 
@@ -130,6 +139,7 @@ impl Upgrades {
             updater,
             work: Arc::default(),
             attempts: Mutex::new(attempts),
+            runtime: Handle::current(),
             restarting: watch::Sender::new(false),
         }
     }
@@ -220,6 +230,16 @@ impl Agent {
         &self.inner.upgrades.version
     }
 
+    /// Whether this peer has told us it allows upgrade requests from this agent.
+    pub fn peer_can_upgrade(&self, peer: EndpointId) -> bool {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|handle| handle.can_upgrade)
+    }
+
     pub fn peer_upgrade_status(&self, peer: EndpointId) -> Option<&'static str> {
         let observed = self
             .inner
@@ -233,7 +253,7 @@ impl Agent {
         let asked = attempts
             .asked
             .get(&peer.to_string())
-            .filter(|a| a.pending() && Some(a.observed) == version(&observed))?;
+            .filter(|a| attempts.pending(peer, a) && Some(a.observed) == version(&observed))?;
         match asked.phase.as_ref()? {
             UpgradeStatus::Waiting => Some("waiting"),
             UpgradeStatus::Installing | UpgradeStatus::Installed => Some("installing"),
@@ -274,8 +294,21 @@ impl Agent {
     }
 }
 
+impl PeerInfo {
+    pub(crate) fn takes_upgrade_requests(&self) -> bool {
+        self.version
+            .as_deref()
+            .and_then(version)
+            .is_some_and(takes_upgrade_requests)
+    }
+}
+
 fn version(text: &str) -> Option<Version> {
     (text.len() <= 64).then(|| text.parse().ok()).flatten()
+}
+
+fn takes_upgrade_requests(release: Version) -> bool {
+    release >= "0.39.0".parse().expect("valid release version")
 }
 
 impl Inner {
@@ -316,7 +349,7 @@ impl Inner {
             }
     }
 
-    fn request_peer_upgrade(&self, name_or_id: &str) -> Result<()> {
+    fn request_peer_upgrade(self: &Arc<Self>, name_or_id: &str) -> Result<()> {
         let peers = self.peers.lock().unwrap();
         let (&id, peer) = peers
             .iter()
@@ -325,7 +358,12 @@ impl Inner {
         self.ask_upgrade(id, peer, false)
     }
 
-    fn ask_upgrade(&self, id: EndpointId, peer: &PeerHandle, automatic: bool) -> Result<()> {
+    fn ask_upgrade(
+        self: &Arc<Self>,
+        id: EndpointId,
+        peer: &PeerHandle,
+        automatic: bool,
+    ) -> Result<()> {
         let requested = version(&self.upgrades.version).context("not running a release version")?;
         let observed = peer
             .version
@@ -337,6 +375,17 @@ impl Inner {
             "{} is not older than v{requested}",
             peer.name
         );
+        if !automatic {
+            ensure!(
+                takes_upgrade_requests(observed),
+                "Run `proofkin --upgrade` on this peer, then restart its agent."
+            );
+            ensure!(
+                peer.can_upgrade,
+                "To let this boss upgrade it, run `proofkin peers upgrades {} on` on it.",
+                self.name
+            );
+        }
         let mut attempts = self.upgrades.attempts.lock().unwrap();
         let key = (id, observed, requested);
         if automatic && (!peer.can_upgrade || attempts.automatic.contains(&key)) {
@@ -344,10 +393,9 @@ impl Inner {
         }
         let endpoint = id.to_string();
         ensure!(
-            !attempts
-                .asked
-                .get(&endpoint)
-                .is_some_and(|a| a.observed == observed && a.requested == requested && a.pending()),
+            !attempts.asked.get(&endpoint).is_some_and(|a| {
+                a.observed == observed && a.requested == requested && attempts.pending(id, a)
+            }),
             "{} already has a request to upgrade to v{requested}",
             peer.name
         );
@@ -358,6 +406,8 @@ impl Inner {
                 version: requested.to_string(),
             })
             .with_context(|| format!("connection to {} closed", peer.name))?;
+        let deadline = Instant::now() + ANSWER_WAIT;
+        attempts.unanswered.insert((id, request_id), deadline);
         attempts.asked.insert(
             endpoint,
             Asked {
@@ -376,7 +426,41 @@ impl Inner {
             false,
             format!("Asked {} to upgrade to v{requested}", peer.name),
         );
+        self.watch_upgrade_answer(id, request_id, peer.name.clone(), deadline);
         Ok(())
+    }
+
+    fn watch_upgrade_answer(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        request_id: u64,
+        name: String,
+        deadline: Instant,
+    ) {
+        let inner = Arc::downgrade(self);
+        self.upgrades.runtime.spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let mut attempts = inner.upgrades.attempts.lock().unwrap();
+            if attempts.unanswered.remove(&(peer, request_id)).is_none() {
+                return;
+            }
+            let endpoint = peer.to_string();
+            if attempts
+                .asked
+                .get(&endpoint)
+                .is_some_and(|a| a.request_id == request_id)
+            {
+                attempts.asked.remove(&endpoint);
+            }
+            inner.note_upgrade(
+                &mut attempts,
+                true,
+                format!("{name} didn't answer the upgrade request: run `proofkin --upgrade` on it"),
+            );
+        });
     }
 
     pub(super) fn upgrade_permission(&self, peer: EndpointId, conn_id: u64, allowed: bool) {
@@ -398,6 +482,13 @@ impl Inner {
             return;
         };
         let mut attempts = self.upgrades.attempts.lock().unwrap();
+        let key = (peer, request_id);
+        if let Some(deadline) = attempts.unanswered.get(&key) {
+            if Instant::now() >= *deadline {
+                return; // The answer deadline passed; the timer reports it once.
+            }
+            attempts.unanswered.remove(&key);
+        }
         let endpoint = peer.to_string();
         let Some(asked) = attempts
             .asked
@@ -631,7 +722,7 @@ impl Inner {
         }
     }
 
-    fn read_upgrade_commands(&self, profile: &Profile) {
+    fn read_upgrade_commands(self: &Arc<Self>, profile: &Profile) {
         let Ok(entries) = fs::read_dir(inbox(profile)) else {
             return;
         };

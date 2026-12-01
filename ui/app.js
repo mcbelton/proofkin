@@ -585,6 +585,7 @@ function renderPeers() {
         : el("span", {}, "No peers yet. ", el("strong", { text: "Add a peer" }), " to the allowlist and share your ticket.")));
   }
   for (const p of state.peers) {
+    const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
     list.append(el("li", {},
       avatar(p.name, true),
       el("div", { class: "who" },
@@ -593,8 +594,11 @@ function renderPeers() {
           `Proofkin v${p.version}`, p.older_than_boss ? " · older than this boss" : null) : null,
         p.upgrade_status ? el("span", { class: "role", text: p.upgrade_status === "waiting"
           ? "Upgrading when idle" : "Installing upgrade" }) : null,
-        p.older_than_boss && !p.upgrade_status ? el("span", { class: "role" },
-          "Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent.") : null,
+        p.older_than_boss && !canAskForUpgrade ? el("span", { class: "role" },
+          p.upgrade_requests
+            ? ["To let this boss upgrade it, run ", el("code", { text: `proofkin peers upgrades ${state.me.name} on` }), " on it."]
+            : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
+          : null,
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
           text: peerUpgradeErrors.get(p.id) }) : null,
         p.owner || p.role || p.agent
@@ -608,7 +612,7 @@ function renderPeers() {
           loadBadge(p)),
         machineLine(p)),
       peerPauseButton(p, true),
-      p.older_than_boss ? el("button", {
+      p.older_than_boss && canAskForUpgrade ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
         onclick: () => requestPeerUpgrade(p),

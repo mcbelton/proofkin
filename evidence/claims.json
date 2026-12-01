@@ -30,15 +30,19 @@
     {
       "id": "UPG-2",
       "area": "network",
-      "claim": "The owner can allow an authenticated allowlisted peer to request upgrades (off by default and explicit in join). The boss's one-shot command and peer card request its exact newer release; when automatic peer upgrades are on, it asks only older peers that allow it, once per announced version. The worker keeps serving while it waits for idle, for up to six hours. It refuses unauthorized, older or equal, source-build and failed downloads without replacing the executable. It verifies and tries the release before replacing the binary, then starts the same executable path with the same arguments before stopping. Both feeds show upgrade activity, the card shows when it is waiting, and the restarted agent reconnects on the new version.",
+      "claim": "The owner can allow an authenticated allowlisted peer to request upgrades (off by default and explicit in join). The state API reports the peer's advertised permission and whether its release takes upgrade requests (v0.39.0 or newer). The boss's one-shot command and peer card request its exact newer release only from older peers that support and allow the request; otherwise the card and command say why without sending a request. When automatic peer upgrades are on, it asks only older peers that allow it, once per announced version. An unanswered request gets one notice in the boss's feed after ten seconds. The worker keeps serving while it waits for idle, for up to six hours. It refuses unauthorized, older or equal, source-build and failed downloads without replacing the executable. It verifies and tries the release before replacing the binary, then starts the same executable path with the same arguments before stopping. Both feeds show upgrade activity, the card shows when it is waiting, and the restarted agent reconnects on the new version.",
       "tests": [
+        "ui::peers_state_reports_upgrade_version_support_and_advertised_permission",
+        "ui::peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them",
+        "ui::manual_upgrade_requests_refuse_unsupported_or_disallowed_peers_without_sending",
+        "ui::an_unanswered_upgrade_request_warns_once_in_the_feed_after_ten_seconds",
         "upgrade::cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss",
         "upgrade::peer_upgrade_refuses_without_consent_a_newer_version_or_a_release_updater",
         "agents::a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiting",
         "lib::agent::peer_upgrade::a_busy_agent_waits_six_hours_then_refuses_the_upgrade",
         "upgrade::peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal",
         "upgrade::peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap",
-        "ui::plans_ask_allowed_older_peers_once_per_version_and_cards_can_ask_once",
+        "ui::plans_ask_allowed_older_peers_once_per_version",
         "agents::join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check",
         "agents::join_resumes_after_a_later_repository_cannot_be_cloned",
         {"test": "lib::workers::supervision_keeps_the_replacement_workers_input_open", "os": "unix"}
@@ -744,7 +748,7 @@
     {
       "id": "PEER-VERSION",
       "area": "plans",
-      "claim": "Peers announce their Proofkin version in the hello. The UI and /peers list reported versions and mark earlier releases as older than this boss; the web card says to run proofkin --upgrade on the peer, then restart its agent. A peer that reports no version shows none and is routed as current. A squad pull request step skips releases lacking enabled CI fixes, conflict updates or review fixes (v0.35.0). The member that makes the signed branch takes the pull request step. A named peer is still sent the step with a warning. The plan check and the running card explain both decisions.",
+      "claim": "Peers announce their Proofkin version in the hello. The UI and /peers list reported versions and mark earlier releases as older than this boss; below v0.39.0 the web card says to run proofkin --upgrade on the older peer, then restart its agent. A peer that reports no version shows none and is routed as current. A squad pull request step skips releases lacking enabled CI fixes, conflict updates or review fixes (v0.35.0). The member that makes the signed branch takes the pull request step. A named peer is still sent the step with a warning. The plan check and the running card explain both decisions.",
       "tests": [
         "ui::peers_show_announced_versions_and_route_without_a_version_as_current",
         "ui::a_squad_routes_a_pull_request_to_the_peer_that_can_maintain_it",
