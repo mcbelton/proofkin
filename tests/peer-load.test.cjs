@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const app = fs.readFileSync(process.argv[2], "utf8");
-const start = app.indexOf("function peerState(");
+const start = app.indexOf("function availabilityNotice(");
 const end = app.indexOf("function machineLine(", start);
 assert(start >= 0 && end > start, "read the web UI's peer state and badge");
 const state = { tasks: [] };

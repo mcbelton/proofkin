@@ -281,10 +281,21 @@ pub struct PauseRecord {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct ControlRecord {
+    pub ts_ms: u64,
+    pub requested_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester: Option<iroh::EndpointId>,
+    pub state: crate::protocol::ControlState,
+    pub status: crate::protocol::ControlStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AuditRecord {
     Task(Box<AuditEntry>),
     Pause(PauseRecord),
+    Control(ControlRecord),
 }
 
 impl AuditLog {
@@ -314,6 +325,24 @@ impl AuditLog {
             } else {
                 PauseEvent::Resume
             },
+        });
+    }
+
+    pub(crate) fn record_control(
+        &self,
+        requested_by: &str,
+        requester: Option<iroh::EndpointId>,
+        state: crate::protocol::ControlState,
+        status: crate::protocol::ControlStatus,
+    ) {
+        self.append(&ControlRecord {
+            ts_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            requested_by: requested_by.into(),
+            requester,
+            state,
+            status,
         });
     }
 

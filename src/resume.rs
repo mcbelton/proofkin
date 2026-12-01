@@ -1446,6 +1446,8 @@ review after impl @w:app apply=impl check it";
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),

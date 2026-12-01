@@ -312,6 +312,13 @@ impl KeepAwake {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvailabilityChoice {
+    Owner,
+    Peer,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +347,11 @@ pub struct ProfileConfig {
     /// Finish accepted work, but do not take new work from peers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standby: bool,
+    /// An absent choice with `paused` set is an owner pause from an older profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_choice: Option<AvailabilityChoice>,
     /// Who merges ready pull requests from this profile's own plan runs.
     #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
     pub plan_merge: PlanMerge,
@@ -571,12 +583,89 @@ impl Profile {
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
+        use crate::protocol::ControlState;
+
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
-        if profile.config.paused != paused {
-            profile.config.paused = paused;
+        let standby = paused && profile.config.standby;
+        let changed = profile.config.paused != paused || profile.config.standby != standby;
+        if !changed && profile.config.availability_choice == Some(AvailabilityChoice::Owner) {
+            return Ok(());
+        }
+        profile.config.paused = paused;
+        profile.config.standby = standby;
+        profile.config.availability_choice = Some(AvailabilityChoice::Owner);
+        profile.write_config()?;
+        if changed {
+            let log = crate::audit::AuditLog::new(self.audit_path());
+            log.record_pause(paused);
+            log.record_control(
+                &self.name,
+                None,
+                if paused {
+                    ControlState::Paused
+                } else {
+                    ControlState::Online
+                },
+                crate::protocol::ControlStatus::Applied,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_availability(
+        &self,
+        state: crate::protocol::ControlState,
+        owner: bool,
+        finishing_drain: bool,
+        draining: bool,
+    ) -> Result<()> {
+        use crate::protocol::ControlState;
+
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let c = &mut profile.config;
+        let current = if c.standby {
+            ControlState::Offline
+        } else if c.paused {
+            ControlState::Paused
+        } else {
+            ControlState::Online
+        };
+        let owner_choice = match c.availability_choice {
+            Some(choice) => choice == AvailabilityChoice::Owner,
+            None => c.paused || c.standby,
+        };
+        anyhow::ensure!(
+            !c.standby || state != ControlState::Paused,
+            "bring this agent online first"
+        );
+        if (finishing_drain || !owner) && owner_choice {
+            anyhow::ensure!(
+                current == state && !draining,
+                "the owner chose to stay {}",
+                current.label()
+            );
+            return Ok(());
+        }
+        c.paused = state != ControlState::Online;
+        c.standby = state == ControlState::Offline;
+        c.availability_choice = Some(if owner && !draining {
+            AvailabilityChoice::Owner
+        } else {
+            AvailabilityChoice::Peer
+        });
+        profile.write_config()
+    }
+
+    /// Granting control while explicitly online lets controllers choose again.
+    pub fn release_online_choice(&self) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let c = &mut profile.config;
+        if !c.paused && !c.standby && c.availability_choice == Some(AvailabilityChoice::Owner) {
+            c.availability_choice = None;
             profile.write_config()?;
-            crate::audit::AuditLog::new(self.audit_path()).record_pause(paused);
         }
         Ok(())
     }

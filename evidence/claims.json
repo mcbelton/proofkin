@@ -1493,6 +1493,24 @@
       ]
     },
     {
+      "id": "LIVE-4",
+      "area": "live status",
+      "claim": "An allowlisted peer can grant its boss one-way control over availability (off by default); a digital worker grants it to its owner. An unauthorized request is refused, and a controller cannot override a local owner's choice. Offline when idle pauses the peer and waits on the work lock for up to six hours (otherwise it stays paused), then only controllers stay connected. Standby refuses work and chat and survives restart until Online. Offline now stops a step as a machine stop, so the boss automatically resumes its run. A digital worker exits after draining and starts again on Online. The peer audits the actor and outcome and the boss sees the results in its feed. The cards share an Online, Pause, Offline menu and confirm an immediate stop with the step names. Older peers ignore the new messages.",
+      "tests": [
+        "control::a_request_without_control_permission_is_refused_on_the_wire",
+        "control::offline_when_idle_finishes_the_step_and_disconnects_only_noncontrollers",
+        "control::standby_survives_restart_until_the_owner_brings_it_online",
+        "control::the_owners_pause_cancels_a_drain_and_cannot_be_undone_by_a_controller",
+        "lib::agent::peer_control::a_drain_that_cannot_finish_within_six_hours_stays_paused",
+        "control::offline_now_reports_a_machine_stop_before_saying_goodbye",
+        "lib::protocol::peer_control_round_trips_and_older_peers_ignore_it",
+        "ui::taking_a_peer_offline_now_stops_its_step_and_auto_resumes_after_online",
+        "ui::standby_stops_the_agents_own_run_until_it_comes_online",
+        "ui::peer_and_worker_menus_show_availability_and_confirm_offline_now",
+        "workers::a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again"
+      ]
+    },
+    {
       "id": "NET-7",
       "area": "network",
       "claim": "A dropped connection doesn't fail ordinary tasks at once: they say they are reconnecting, and run once through repeated reconnects and replacements within the task grace (60 s of awake time by default, NET-8), their results arriving over the new connection. A requester that stays gone stops its ordinary tasks with 'stopped: boss was gone for 60 s' (using its name and grace); a TaskCancel says 'cancelled by boss', and the worker's activity reports the same reason. An agent that stops on purpose tells its peers first: the tasks it runs for them fail at once, saying it stopped, and the tasks it gave them are cancelled except steps kept for restart (PLAN-2).",

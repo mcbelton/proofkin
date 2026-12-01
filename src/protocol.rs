@@ -67,6 +67,9 @@ pub enum Message {
         /// Asymmetric: this sender lets the receiver ask it to upgrade.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_upgrade: bool,
+        /// Asymmetric: this sender lets the receiver set its availability.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_control: bool,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -211,6 +214,23 @@ pub enum Message {
         request_id: u64,
         status: UpgradeStatus,
     },
+    ControlRequest {
+        request_id: u64,
+        state: ControlState,
+        now: bool,
+    },
+    ControlStatus {
+        request_id: u64,
+        status: ControlStatus,
+    },
+    ControlPermission {
+        allowed: bool,
+    },
+    ControlAvailability {
+        availability: PeerAvailability,
+    },
+    /// The connection is closing deliberately, not waiting on a network recovery.
+    Goodbye,
     /// A message type from a newer version; ignored so mixed versions keep working.
     #[serde(other)]
     Unknown,
@@ -225,6 +245,44 @@ pub enum UpgradeStatus {
     Installed,
     Restarting,
     RestartFailed { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlState {
+    Online,
+    Paused,
+    Offline,
+}
+
+impl ControlState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Paused => "paused",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ControlStatus {
+    Applied,
+    Waiting { steps_left: usize },
+    TimedOut,
+    Refused { reason: String },
+}
+
+/// A separate snapshot for controllers, including when there was no request on
+/// this connection (e.g. the peer started up on standby).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAvailability {
+    pub standby: bool,
+    pub waiting_for_idle: Option<usize>,
+    /// Step identifiers, not prompts, results or task details.
+    pub steps: Vec<String>,
+    pub steps_left: usize,
 }
 
 /// Counts of tasks waiting for something outside the serving agent, by kind.
@@ -749,6 +807,56 @@ mod tests {
         assert!(json["evidence"].get("patch").is_none());
         assert_eq!(serde_json::from_value::<Message>(json).unwrap(), message);
     }
+    #[test]
+    fn peer_control_round_trips_and_older_peers_ignore_it() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            Chat {
+                text: String,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+
+        assert_eq!(
+            serde_json::from_str::<Older>(r#"{"type":"chat","text":"hi"}"#).unwrap(),
+            Older::Chat { text: "hi".into() }
+        );
+        let messages = [
+            Message::ControlRequest {
+                request_id: 17,
+                state: ControlState::Offline,
+                now: true,
+            },
+            Message::ControlStatus {
+                request_id: 17,
+                status: ControlStatus::Applied,
+            },
+            Message::ControlStatus {
+                request_id: 17,
+                status: ControlStatus::Waiting { steps_left: 1 },
+            },
+            Message::ControlStatus {
+                request_id: 17,
+                status: ControlStatus::TimedOut,
+            },
+            Message::ControlStatus {
+                request_id: 17,
+                status: ControlStatus::Refused {
+                    reason: "owner chose pause".into(),
+                },
+            },
+        ];
+        for message in messages {
+            let wire = serde_json::to_string(&message).unwrap();
+            assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
+            assert_eq!(
+                serde_json::from_str::<Older>(&wire).unwrap(),
+                Older::Unknown
+            );
+        }
+    }
 
     #[test]
     fn hello_with_addresses_round_trips() {
@@ -790,6 +898,7 @@ mod tests {
             chat_context: true,
             chat_workiq: true,
             can_upgrade: true,
+            can_control: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -805,6 +914,7 @@ mod tests {
             .replace(r#","chat_context":true"#, "")
             .replace(r#","chat_workiq":true"#, "")
             .replace(r#","can_upgrade":true"#, "")
+            .replace(r#","can_control":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -818,6 +928,7 @@ mod tests {
             chat_context,
             chat_workiq,
             can_upgrade,
+            can_control,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -832,6 +943,7 @@ mod tests {
                 && !chat_context
                 && !chat_workiq
                 && !can_upgrade
+                && !can_control
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

@@ -928,6 +928,8 @@ mod tests {
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),

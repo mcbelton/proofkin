@@ -391,6 +391,7 @@ impl Node {
             addrs: BTreeSet::new(),
             can_delegate: delegate.is_some(),
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: delegate.unwrap_or(0),
             access: Access::ReadOnly,
@@ -785,6 +786,7 @@ async fn a_peer_being_dialed_is_not_dialed_again_until_its_handshake_ends() {
         addrs: BTreeSet::new(),
         can_delegate: false,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
@@ -5637,6 +5639,7 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
         addrs: worker.addr().addrs.into_iter().collect(),
         can_delegate: false,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
@@ -7343,6 +7346,7 @@ async fn a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sen
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -9532,7 +9536,7 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
         .into_iter()
         .filter_map(|record| match record {
             AuditRecord::Pause(record) => Some(record.event),
-            AuditRecord::Task(_) => None,
+            AuditRecord::Task(_) | AuditRecord::Control(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);
@@ -10874,6 +10878,7 @@ fn the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first() {
             addrs: BTreeSet::new(),
             can_delegate: false,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 0,
             access: Access::ReadOnly,
@@ -11481,6 +11486,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -11544,6 +11550,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -11758,6 +11765,7 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::WorkspaceWrite,

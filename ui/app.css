@@ -476,6 +476,9 @@ textarea { resize: vertical; }
 .worker-head .name { min-width: 0; }
 .worker .sub { margin-top: 2px; }
 .worker-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; }
+.availability-control { display: grid; justify-items: start; gap: 4px; min-width: 0; }
+.availability-control select { padding: 4px 8px; font-size: 13px; max-width: 100%; }
+.availability-control .form-error { margin: 0; }
 .check.small { font-size: 12.5px; align-items: center; color: var(--muted); }
 .pr-toggles { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .run-pulls { display: grid; gap: 6px; margin: 10px 0; }

@@ -358,6 +358,7 @@ async function changeAgentPause() {
       method: "PUT", body: JSON.stringify({ paused: !state.me.paused }),
     });
     state.me.paused = changed.paused;
+    state.me.standby = changed.standby;
   } catch (err) {
     toast(err.message, "error");
   } finally {
@@ -390,13 +391,13 @@ function renderMe() {
   fact("Profile", me.profile);
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
   fact("Work from peers", el("div", { class: "row-actions" },
-    el("span", { role: "status", text: me.paused ? "Paused" : "Not paused" }),
+    el("span", { role: "status", text: me.standby ? "Offline (standby)" : me.paused ? "Paused" : "Not paused" }),
     el("button", {
       id: "pause-agent", type: "button", class: "btn small", disabled: savingPause,
-      "aria-label": me.paused ? "Resume this agent" : "Pause this agent",
+      "aria-label": me.standby ? "Bring this agent online" : me.paused ? "Resume this agent" : "Pause this agent",
       title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
       onclick: changeAgentPause,
-    }, savingPause ? "Saving…" : me.paused ? "Resume" : "Pause")));
+    }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
   if (me.providers.length) {
     fact("Providers", me.providers.map(providerLabel).join(", "));
     for (const a of me.accounts) fact(providerLabel(a.provider), a.account);
@@ -463,7 +464,15 @@ function renderMe() {
 }
 
 /** How busy the peer says it is, with the latest progress of our own tasks there. */
+function availabilityNotice(availability) {
+  if (availability?.standby) return "offline (standby)";
+  const n = availability?.waiting_for_idle;
+  return n == null ? null : `going offline when idle · ${n} ${n === 1 ? "step" : "steps"} left`;
+}
+
 function peerState(peer, tasks) {
+  const control = availabilityNotice(peer.availability);
+  if (control) return { kind: "paused", text: control, squad: control, title: control };
   const load = peer.load ?? {};
   const { running = 0, queued = 0, slots = 0, yours = 0, waiting } = load;
   const own = tasks.filter((t) => t.status === "running" && !t.workiq && t.target.split(":", 1)[0] === peer.name);
@@ -573,6 +582,75 @@ async function changePeerPause(peer, buttonId) {
   }
 }
 
+const availabilityPending = new Set();
+const availabilityErrors = new Map();
+
+function availabilityMenu({ name, key, route, availability, paused, offline, disabled, render, refresh }) {
+  const pending = availabilityPending.has(key);
+  const draining = availability?.waiting_for_idle != null;
+  const current = offline ? "off" : draining ? "offline" : paused ? "paused" : "online";
+  const select = el("select", {
+    id: key, "aria-label": `Availability for ${name}`, disabled: pending || disabled,
+    onchange: (event) => {
+      const choice = event.currentTarget.value;
+      event.currentTarget.value = current;
+      return setAvailability({ name, key, route, availability, render, refresh }, choice);
+    },
+  }, pending ? el("option", { value: "saving", text: "Saving…" }) : [
+    offline ? el("option", { value: "off", text: "Offline", hidden: true, disabled: true }) : null,
+    el("option", { value: "online", text: "Online" }),
+    el("option", { value: "paused", text: "Pause", disabled: offline }),
+    el("optgroup", { label: "Offline" },
+      el("option", { value: "offline", text: "When idle", disabled: offline }),
+      el("option", { value: "now", text: "Now…", disabled: offline })),
+  ]);
+  select.value = pending ? "saving" : current;
+  return el("div", { class: "availability-control" }, select,
+    availabilityErrors.has(key) ? el("span", {
+      class: "form-error", role: "alert", text: availabilityErrors.get(key),
+    }) : null);
+}
+
+function offlineNowText(name, availability) {
+  const steps = availability?.steps ?? [];
+  const other = Math.max(0, (availability?.steps_left ?? 0) - steps.length);
+  const work = steps.length ? ` This stops ${steps.join(", ")}${other ? ` and ${other} more` : ""}.`
+    : " This stops any work still running there.";
+  return `${name} will go offline now.${work} Auto-resume picks up interrupted runs when a worker can take them.`;
+}
+
+async function setAvailability({ name, key, route, availability, render, refresh }, choice) {
+  const now = choice === "now";
+  if (now && !await confirmDialog({
+    title: `Take ${name} offline now?`, body: offlineNowText(name, availability),
+    confirm: "Take offline now", danger: true,
+  })) return;
+  availabilityErrors.delete(key);
+  availabilityPending.add(key);
+  render();
+  try {
+    await api(route, {
+      method: "POST", body: JSON.stringify({ state: now ? "offline" : choice, now }),
+    });
+    if (refresh) await refresh();
+  } catch (err) {
+    availabilityErrors.set(key, err.message);
+  } finally {
+    availabilityPending.delete(key);
+    render();
+    if (focusLost()) document.getElementById(key)?.focus();
+  }
+}
+
+function peerAvailabilityMenu(peer) {
+  if (!peer.can_control) return peerPauseButton(peer, true);
+  return availabilityMenu({
+    name: peer.name, key: `peer-control-${peer.id}`, route: `/api/peers/${encodeURIComponent(peer.id)}/control`,
+    availability: peer.availability, paused: peer.load?.paused, offline: peer.availability?.standby,
+    render: renderPeers,
+  });
+}
+
 function renderPeers() {
   const list = $("#peer-list");
   list.replaceChildren();
@@ -587,7 +665,7 @@ function renderPeers() {
   for (const p of state.peers) {
     const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
     list.append(el("li", {},
-      avatar(p.name, true),
+      avatar(p.name, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "name", text: p.name }),
         p.version ? el("span", { class: "role" },
@@ -611,8 +689,9 @@ function renderPeers() {
             : el("span", { class: "badge neutral", text: "no providers" }),
           loadBadge(p)),
         machineLine(p)),
-      peerPauseButton(p, true),
-      p.older_than_boss && canAskForUpgrade ? el("button", {
+      peerAvailabilityMenu(p),
+      p.can_control && p.paused ? peerPauseButton(p, true) : null,
+      p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
         onclick: () => requestPeerUpgrade(p),
@@ -5135,6 +5214,18 @@ async function loadAudit() {
     list.append(el("li", { class: "empty", text: "No peer has run a task on this agent yet." }));
   }
   for (const e of res.entries) {
+    if (e.requested_by || e.event) {
+      const status = e.status;
+      const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
+        : status.state === "applied" ? `${e.requested_by} set this agent to ${e.state}`
+        : status.state === "waiting" ? `${e.requested_by} asked to go offline when idle`
+        : status.state === "timed_out" ? `${e.requested_by} asked to go offline: not idle within 6 hours`
+        : `${e.requested_by} asked to go ${e.state}: ${status.reason}`;
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     const access = e.access ? ACCESS_SHORT[e.access] ?? e.access : "no access";
     // A plan the profile's model drafted (Plan › Draft with a model…) is no peer's task.
     const draft = e.origin === "a plan draft";
@@ -5172,7 +5263,7 @@ function renderTaskOptions() {
   const provider = providerSel.value;
   const targets = [];
   if (provider && state.me?.providers.includes(provider)) targets.push(["local", "This agent"]);
-  const serving = state.peers.filter((p) => p.capabilities.includes(provider));
+  const serving = state.peers.filter((p) => !p.availability?.standby && p.capabilities.includes(provider));
   if (serving.length > 1) targets.push(["auto", "Any peer"]);
   // A deployed factory agent says which release it runs: "fin-analyst (1.2.0)".
   const release = (p) => (!p.agent ? "" : p.agent.startsWith(`${p.name}@`) ? ` (${p.agent.slice(p.name.length + 1)})` : ` (${p.agent})`);

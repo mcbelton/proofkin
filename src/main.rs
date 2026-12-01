@@ -13,6 +13,7 @@ use proofkin::plan::{
     ANY_SQUAD, Choice, Plan, RunCancellation, SquadStore, StepState, run_plan_with,
 };
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
+use proofkin::protocol::ControlState;
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
 use proofkin::upgrade::{Upgrade, Version, try_binary};
 use proofkin::{
@@ -89,6 +90,11 @@ enum Command {
     },
     /// Take new work from peers again.
     Resume {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Bring this agent online from standby, or resume it if paused.
+    Online {
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1761,15 +1767,23 @@ agent's own --access.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Stop sending new work to this peer, without telling it.
-    Pause {
+    /// Pause a peer that grants control; otherwise only stop sending it new work.
+    Pause(PeerStateArgs),
+    /// Bring an allowed peer out of standby, resume it, or start a digital worker.
+    Online(PeerStateArgs),
+    /// Take an allowed peer or digital worker offline after accepted work finishes.
+    Offline(PeerStateArgs),
+    /// Let this peer take new work from this agent again.
+    Resume {
         peer: String,
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Let this peer take new work from this agent again.
-    Resume {
+    /// Allow or refuse control requests from an allowlisted peer (default: off).
+    Control {
         peer: String,
+        #[arg(value_enum)]
+        setting: Switch,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2052,6 +2066,17 @@ async fn run_open(name: &str, print: bool, sign_out: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(ClapArgs)]
+struct PeerStateArgs {
+    /// The peer's name or endpoint id.
+    peer: String,
+    /// When taking it offline, stop running work immediately.
+    #[arg(long)]
+    now: bool,
+    #[command(flatten)]
+    profile: ProfileArg,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -2069,6 +2094,11 @@ async fn main() -> Result<()> {
         Some(Command::Resume { profile }) => {
             Profile::open(&profile.name)?.set_paused(false)?;
             println!("Resumed {}: it can take new work from peers", profile.name);
+            Ok(())
+        }
+        Some(Command::Online { profile }) => {
+            Profile::open(&profile.name)?.set_paused(false)?;
+            println!("{} is set to online", profile.name);
             Ok(())
         }
         Some(Command::Invite(args)) => args.run(),
@@ -2204,6 +2234,19 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                     PauseEvent::Resume => "Resumed by its owner",
                 };
                 println!("{:<20} {text}", timestamp(record.ts_ms));
+                continue;
+            }
+            AuditRecord::Control(record) => {
+                let text = proofkin::agent::describe_control_status(
+                    "This agent",
+                    record.state,
+                    &record.status,
+                );
+                println!(
+                    "{:<20} {} asked: {text}",
+                    timestamp(record.ts_ms),
+                    record.requested_by
+                );
                 continue;
             }
         };
@@ -5514,6 +5557,21 @@ fn print_plugin(p: &proofkin::plugins::Plugin, profile: &Profile) -> Result<()> 
     Ok(())
 }
 
+async fn change_peer_state(args: PeerStateArgs, state: ControlState) -> Result<()> {
+    let profile = Profile::open(&args.profile.name)?;
+    if state == ControlState::Paused && !profile.is_running() {
+        let name = profile.set_peer_paused(&args.peer, true)?;
+        println!("{}", proofkin::agent::PauseSource::You.notice(&name, true));
+        return Ok(());
+    }
+    let status = Agent::request_running_peer_control(&profile, &args.peer, state, args.now).await?;
+    println!(
+        "{}",
+        proofkin::agent::describe_control_status(&args.peer, state, &status)
+    );
+    Ok(())
+}
+
 async fn run_peers(command: PeersCommand) -> Result<()> {
     match command {
         PeersCommand::Id { profile } => {
@@ -5632,6 +5690,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     addrs: ticket.addr.addrs,
                     can_delegate: delegate,
                     can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
+                    can_control: trust.get(&ticket.addr.id).is_some_and(|p| p.can_control),
                     paused: false,
                     tasks_per_hour,
                     access,
@@ -5699,6 +5758,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     format!("; factory agents {}", p.agents.join(","))
                 };
                 let upgrades = if p.can_upgrade { "on" } else { "off" };
+                let control = if p.can_control { "on" } else { "off" };
                 let pause = match (p.paused, advertised.contains(&p.id)) {
                     (true, true) => "; paused by you and by its owner",
                     (true, false) => "; paused by you",
@@ -5706,7 +5766,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, false) => "",
                 };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}{m365}{github}{agents}{pause}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{pause}",
                     p.name, p.id
                 );
             }
@@ -5714,13 +5774,36 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                 println!("  {:<16} {id}", "ignored");
             }
         }
-        PeersCommand::Pause { peer, profile } => {
-            let name = Profile::open(&profile.name)?.set_peer_paused(&peer, true)?;
-            println!("{}", proofkin::agent::PauseSource::You.notice(&name, true));
-        }
+        PeersCommand::Pause(args) => change_peer_state(args, ControlState::Paused).await?,
+        PeersCommand::Online(args) => change_peer_state(args, ControlState::Online).await?,
+        PeersCommand::Offline(args) => change_peer_state(args, ControlState::Offline).await?,
         PeersCommand::Resume { peer, profile } => {
             let name = Profile::open(&profile.name)?.set_peer_paused(&peer, false)?;
             println!("{}", proofkin::agent::PauseSource::You.notice(&name, false));
+        }
+        PeersCommand::Control {
+            peer,
+            setting,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            let (name, _) = profile.update_trust(|trust| {
+                let entry = trust
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                    .with_context(|| {
+                        format!("no allowlisted peer {peer} in profile '{}'", profile.name)
+                    })?;
+                entry.can_control = enabled;
+                Ok(entry.name.clone())
+            })?;
+            if enabled {
+                profile.release_online_choice()?;
+            }
+            let state = if enabled { "on" } else { "off" };
+            println!("profile '{}': control from {name} is {state}", profile.name);
         }
         PeersCommand::Upgrades {
             peer,
@@ -6236,6 +6319,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         )),
         _ => None,
     };
+    agent.watch_peer_control_commands(profile.clone(), workers.clone());
     if let Some(workers) = &workers {
         for (name, started) in workers.start_all() {
             match started {
@@ -6294,6 +6378,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         let interrupted = tokio::select! {
             interrupted = tokio::signal::ctrl_c() => interrupted,
             _ = agent.wait_restarting() => Ok(()),
+            _ = agent.wait_worker_offline() => Ok(()),
         };
         if let Some(workers) = &workers {
             workers.stop_all().await;
@@ -6374,6 +6459,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 Event::Chat { from, text } => println!("<{from}> {text}"),
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
+                Event::PeerControl { warn: _, text } => println!("{text}"),
                 Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::ModelsChanged => {}
                 Event::PauseChanged { paused } => println!(
                     "{}",
@@ -6496,6 +6582,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         let line = tokio::select! {
             stopped = &mut interrupt => break stopped,
             _ = agent.wait_restarting() => break Ok(()),
+            _ = agent.wait_worker_offline() => break Ok(()),
             line = async {
                 match &mut stdin {
                     Some(lines) => lines.recv().await,
@@ -6926,7 +7013,9 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 } else {
                     match agent.try_work_in_progress() {
                         Ok(_work) => {
-                            if let Err(failure) = ask_m365(&profile, &mut m365, rest).await {
+                            let _label = agent.name_active_work("Microsoft 365 chat".into());
+                            let ask = ask_m365(&profile, &mut m365, rest);
+                            if let Err(failure) = agent.while_online(ask).await {
                                 eprintln!(
                                     "{}",
                                     proofkin::redact::redact(&format!("{failure:#}")).0
@@ -6951,9 +7040,12 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                             continue;
                         }
                     };
+                    let agent = agent.clone();
                     tasks.spawn(label.clone(), None, async move {
                         let _work = work;
-                        print_result(&label, executor.execute(&task, &ctx).await);
+                        let _label = agent.name_active_work(label.clone());
+                        let ran = agent.while_online(executor.execute(&task, &ctx)).await;
+                        print_result(&label, ran);
                     });
                 }
             },

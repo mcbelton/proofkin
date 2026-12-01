@@ -96,21 +96,38 @@ impl Agent {
         peer_pause(&entry.name, entry.paused, None)
     }
 
-    fn refresh_pause(&self, profile: &Profile) -> Result<()> {
+    pub(super) fn refresh_pause(&self, profile: &Profile) -> Result<()> {
+        let _transition = self.inner.controls.transition.lock().unwrap();
         // Serialize the read and broadcast with other Load updates, including on connect.
         let slots = self.inner.slots.lock().unwrap();
-        let paused = profile.reload()?.config.paused;
-        if self.paused() == paused {
-            return Ok(());
-        }
+        let config = profile.reload()?.config;
+        let paused = config.paused || config.standby;
         // begin_serving uses this lock too: the announcement goes out before a refusal.
         let peers = self.inner.peers.lock().unwrap();
-        self.inner.paused.store(paused, Ordering::Relaxed);
-        let serves = self.inner.executor.is_some();
-        for (peer, handle) in peers.iter() {
-            let _ = handle.tx.send(slots.load_for(peer, serves, paused));
+        let changed = self.inner.controls.standby.send_if_modified(|standby| {
+            let old = *standby;
+            *standby = config.standby;
+            old != *standby
+        });
+        if changed && config.standby {
+            self.inner.controls.work_stopped.send_replace(());
         }
-        let _ = self.inner.events.send(Event::PauseChanged { paused });
+        if self.inner.paused.swap(paused, Ordering::Relaxed) != paused {
+            let serves = self.inner.executor.is_some();
+            for (peer, handle) in peers.iter() {
+                let _ = handle.tx.send(slots.load_for(peer, serves, paused));
+            }
+            let _ = self.inner.events.send(Event::PauseChanged { paused });
+        }
+        drop(peers);
+        drop(slots);
+        if changed {
+            if config.standby {
+                self.inner.entered_standby();
+            } else {
+                self.inner.left_standby();
+            }
+        }
         Ok(())
     }
 

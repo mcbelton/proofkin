@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc, watch};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, watch};
 use tokio::time::Instant;
 
 use super::{Agent, Event, Inner, PeerHandle, PeerInfo};
@@ -22,6 +22,24 @@ const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
 const HISTORY_LIMIT: usize = 100;
 const COMMAND_WAIT: Duration = Duration::from_secs(5);
 pub(super) const UPGRADING: &str = "This agent is installing a Proofkin upgrade; try again shortly";
+
+pub(super) struct IdleDeadline {
+    instant: Instant,
+    wall: SystemTime,
+}
+
+impl IdleDeadline {
+    pub(super) fn new() -> Self {
+        Self {
+            instant: Instant::now() + MAX_IDLE_WAIT,
+            wall: SystemTime::now() + MAX_IDLE_WAIT,
+        }
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        Instant::now() >= self.instant || SystemTime::now() >= self.wall
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpgradeActivity {
@@ -142,6 +160,11 @@ impl Upgrades {
             runtime: Handle::current(),
             restarting: watch::Sender::new(false),
         }
+    }
+
+    /// Do not queue a writer: accepted work can still need to take another read lock.
+    pub(super) fn try_idle(&self) -> Option<OwnedRwLockWriteGuard<()>> {
+        self.work.clone().try_write_owned().ok()
     }
 
     pub(super) fn managed(&self) -> bool {
@@ -280,17 +303,26 @@ impl Agent {
 
     /// Held through local task execution and plan bookkeeping, not just model calls.
     pub async fn work_in_progress(&self) -> OwnedRwLockReadGuard<()> {
-        self.inner.upgrades.work.clone().read_owned().await
+        loop {
+            self.wait_online().await;
+            let work = self.inner.upgrades.work.clone().read_owned().await;
+            if !self.standby() {
+                return work;
+            }
+        }
     }
 
     /// Keep a starting task from racing the swap, without waiting behind it.
     pub fn try_work_in_progress(&self) -> Result<OwnedRwLockReadGuard<()>> {
-        self.inner
+        let work = self
+            .inner
             .upgrades
             .work
             .clone()
             .try_read_owned()
-            .map_err(|_| anyhow::anyhow!("{UPGRADING}"))
+            .map_err(|_| anyhow::anyhow!("{UPGRADING}"))?;
+        self.inner.controls.admit_new_work()?;
+        Ok(work)
     }
 }
 
@@ -364,6 +396,12 @@ impl Inner {
         peer: &PeerHandle,
         automatic: bool,
     ) -> Result<()> {
+        if peer.availability.standby {
+            if automatic {
+                return Ok(());
+            }
+            bail!("{} is offline (standby)", peer.name);
+        }
         let requested = version(&self.upgrades.version).context("not running a release version")?;
         let observed = peer
             .version
@@ -644,8 +682,7 @@ impl Inner {
         version: Version,
         updater: &dyn PeerUpdater,
     ) -> Result<()> {
-        let deadline = Instant::now() + MAX_IDLE_WAIT;
-        let wall_deadline = SystemTime::now() + MAX_IDLE_WAIT;
+        let deadline = IdleDeadline::new();
         self.report_upgrade(request, UpgradeStatus::Waiting);
         let mut shutdown = self.shutdown.subscribe();
         let mut poll = tokio::time::interval(Duration::from_millis(200));
@@ -654,19 +691,18 @@ impl Inner {
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => bail!("this agent stopped"),
-                _ = tokio::time::sleep_until(deadline) => bail!("this agent did not become idle within 6 hours"),
+                _ = tokio::time::sleep_until(deadline.instant) => bail!("this agent did not become idle within 6 hours"),
                 _ = poll.tick() => {}
             }
             ensure!(
-                SystemTime::now() < wall_deadline,
+                !deadline.expired(),
                 "this agent did not become idle within 6 hours"
             );
             ensure!(
                 self.allows_peer_upgrade(&request.addr.id),
                 "upgrade permission was withdrawn"
             );
-            // Do not queue a writer: new tasks may still take the shared lock while we wait.
-            if let Ok(exclusive) = self.upgrades.work.clone().try_write_owned() {
+            if let Some(exclusive) = self.upgrades.try_idle() {
                 break exclusive;
             }
         };
@@ -818,6 +854,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: true,
+            can_control: false,
             paused: false,
             tasks_per_hour: 0,
             access: crate::Access::ReadOnly,

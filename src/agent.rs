@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -38,8 +38,10 @@ use crate::upgrade::PeerUpdater;
 use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, markers_named};
 
 mod pause;
+mod peer_control;
 mod peer_upgrade;
 pub use pause::{PauseSource, PeerPaused};
+pub use peer_control::describe_status as describe_control_status;
 pub use peer_upgrade::UpgradeActivity;
 
 #[derive(Clone, Copy)]
@@ -334,6 +336,10 @@ pub enum Event {
         name: String,
         paused: bool,
         source: PauseSource,
+    },
+    PeerControl {
+        warn: bool,
+        text: String,
     },
     /// A request, decision or result in either direction.
     PeerUpgrade(UpgradeActivity),
@@ -706,6 +712,10 @@ pub struct PeerInfo {
     pub load: Option<PeerLoad>,
     /// Whether this agent's owner has stopped sending it new work.
     pub paused: bool,
+    /// Whether this peer lets us control its availability.
+    pub can_control: bool,
+    /// What it reports to controllers (as opposed to its normal peer load).
+    pub availability: crate::protocol::PeerAvailability,
     /// The machine it shares with other profiles in its Proofkin home, if it says.
     pub machine: Option<MachineInfo>,
     /// Its providers' default models and the ones tasks may ask for (empty: it didn't
@@ -742,6 +752,11 @@ struct PeerHandle {
     /// The permission it advertised to us, and what we last advertised to it.
     can_upgrade: bool,
     advertised_upgrade: bool,
+    can_control: bool,
+    advertised_control: bool,
+    availability: crate::protocol::PeerAvailability,
+    sent_availability: Option<crate::protocol::PeerAvailability>,
+    standby_goodbye: bool,
     addr: EndpointAddr,
     capabilities: Vec<Provider>,
     shares: Vec<ShareInfo>,
@@ -819,12 +834,14 @@ enum TaskStop {
     RequesterGone,
     RequesterAbsent,
     NotReplayed,
+    Standby,
 }
 
 struct ServedTask {
     /// Keep a stopping task (without its sender) until its result is ready.
     cancel: Option<oneshot::Sender<TaskStop>>,
     plan_step: bool,
+    label: Option<String>,
     /// The reconnect that started the wait for the requester to ask again.
     awaiting_replay: Option<u64>,
 }
@@ -1268,6 +1285,7 @@ impl Drop for OfferListRun {
 struct Inner {
     name: String,
     upgrades: peer_upgrade::Upgrades,
+    controls: peer_control::Controls,
     endpoint: Endpoint,
     trust: Mutex<TrustStore>,
     refusals: Mutex<HashMap<EndpointId, Refusals>>,
@@ -1415,7 +1433,9 @@ impl Agent {
             .as_ref()
             .map(crate::profile::Profile::reload)
             .transpose()?;
-        let paused = pause_profile.as_ref().is_some_and(|p| p.config.paused);
+        let paused = pause_profile
+            .as_ref()
+            .is_some_and(|p| p.config.paused || p.config.standby);
         let machine = config
             .machine_home
             .as_deref()
@@ -1434,6 +1454,7 @@ impl Agent {
                 config.upgrade_profile,
                 config.updater,
             ),
+            controls: peer_control::Controls::new(pause_profile.clone()),
             endpoint,
             trust: Mutex::new(config.trust),
             refusals: Mutex::new(HashMap::new()),
@@ -1513,6 +1534,7 @@ impl Agent {
         if let Some(profile) = pause_profile {
             agent.watch_pause(profile);
         }
+        tokio::spawn(inner.clone().watch_controls());
         tokio::spawn(accept_loop(inner, invites));
         Ok((agent, rx))
     }
@@ -1644,6 +1666,8 @@ impl Agent {
                 agent: p.agent.clone(),
                 load: p.load,
                 paused: trust.get(id).is_some_and(|entry| entry.paused),
+                can_control: p.can_control,
+                availability: p.availability.clone(),
                 machine: p.machine.clone(),
                 models: p.models.clone(),
                 offers: p.offers.clone(),
@@ -2036,7 +2060,12 @@ impl Agent {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(id, peer)| peer.private_chat && !peer.tx.is_closed() && allowed(id))
+                .filter(|(id, peer)| {
+                    peer.private_chat
+                        && !peer.availability.standby
+                        && !peer.tx.is_closed()
+                        && allowed(id)
+                })
                 .map(|(id, _)| *id)
                 .collect()
         })
@@ -2064,6 +2093,9 @@ impl Agent {
                 let Some(peer) = peers.get(id).filter(|peer| !peer.tx.is_closed()) else {
                     bail!("A selected recipient is not connected.");
                 };
+                if peer.availability.standby {
+                    bail!("{} is offline (standby).", peer.name);
+                }
                 if !peer.private_chat {
                     bail!("A selected recipient doesn't support private chat.");
                 }
@@ -2089,6 +2121,9 @@ impl Agent {
     /// connects (the last [`HELD_ALERTS`], up to [`HOLD_ALERTS_FOR`] old, while this
     /// agent runs). Returns how many peers it was sent to now.
     pub fn alert(&self, text: impl Into<String>) -> usize {
+        if self.standby() {
+            return 0;
+        }
         let text = text.into();
         let allowlisted: Vec<EndpointId> = self
             .inner
@@ -2302,6 +2337,10 @@ impl Agent {
             .clone()
             .try_read_owned()
             .map_err(|_| anyhow!("{}", peer_upgrade::UPGRADING))?;
+        ensure!(!self.standby(), "{}", peer_control::STANDBY);
+        if !is_plan_step(origin.as_ref()) {
+            self.inner.controls.admit_new_work()?;
+        }
         let task_id = self.inner.new_task_id();
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
@@ -2319,6 +2358,9 @@ impl Agent {
             return Err(paused.into());
         }
         let peers = self.inner.peers.lock().unwrap();
+        if self.standby() {
+            return Err(self.work_stopped());
+        }
         let handle = peers
             .get(&peer)
             .ok_or_else(|| PeerGone(format!("not connected to {}", peer.fmt_short())))?;
@@ -2457,6 +2499,7 @@ impl Agent {
         steps: Option<ApprovalSteps>,
         review: Option<crate::signoff::Review>,
     ) -> Result<Delivered> {
+        ensure!(!self.standby(), "{}", peer_control::STANDBY);
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
         let me = self.id();
@@ -2661,6 +2704,10 @@ impl Agent {
             origin,
         };
         let peers = self.inner.peers.lock().unwrap();
+        if self.standby() {
+            let _ = reply.send(Err(self.work_stopped().to_string()));
+            return delegation;
+        }
         let handle = peers.get(&peer);
         let rejoining = plan_step && handle.is_none();
         self.inner.pending.lock().unwrap().insert(
@@ -2979,7 +3026,7 @@ impl Agent {
     /// and those it was running for them stop (reported as not done here, so another
     /// worker may take them).
     pub async fn shutdown(&self) {
-        if self.inner.say_goodbye() || *self.inner.upgrades.restarting.borrow() {
+        if self.standby() || self.inner.say_goodbye() || *self.inner.upgrades.restarting.borrow() {
             // Let the connections' writers send it before they close.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -3007,7 +3054,9 @@ async fn accept_loop(inner: Arc<Inner>, invites: Option<crate::invite::Acceptor>
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
             if conn.alpn() == crate::invite::ALPN {
-                if let Some(invites) = invites {
+                if let Some(invites) = invites
+                    && !inner.controls.is_standby()
+                {
                     invites
                         .accept(conn, move |profile, id, secret| {
                             crate::invite::redeem(profile, &inner.trust, id, secret)
@@ -3052,6 +3101,11 @@ fn dial_with(
         if !inner.is_trusted(&id) {
             bail!("{id} is not on the allowlist; add it with: proofkin peers allow <ticket-or-id>");
         }
+        ensure!(
+            !inner.controls.is_standby() || inner.allows_peer_control(&id),
+            "{}",
+            peer_control::STANDBY
+        );
         let Some(dialing) = Dialing::begin(&inner, id) else {
             return Ok(());
         };
@@ -3124,9 +3178,10 @@ impl Inner {
         let trust = self.trust.lock().unwrap();
         let shares = self.shares.lock().unwrap();
         let peers = self.peers.lock().unwrap();
-        if !peers
-            .get(&requester)
-            .is_some_and(|peer| peer.conn_id == conn_id && live_context(peer))
+        if self.controls.is_standby()
+            || !peers
+                .get(&requester)
+                .is_some_and(|peer| peer.conn_id == conn_id && live_context(peer))
         {
             return use_roots(context::Roots::new());
         }
@@ -3419,7 +3474,7 @@ impl Inner {
             return false;
         }
         if trust.get(&id).is_some() {
-            return true;
+            return self.standby_admits(&trust, &id);
         }
         match self.refusals.lock().unwrap().entry(id) {
             Entry::Vacant(entry) => {
@@ -3477,7 +3532,8 @@ impl Inner {
         let live = self.trust.lock().unwrap();
         let saved = self.chat_context_profile.as_ref().map(|p| p.trust());
         use_list(&|id| {
-            live.get(id).is_some()
+            !self.controls.is_standby()
+                && live.get(id).is_some()
                 && saved
                     .as_ref()
                     .is_none_or(|saved| saved.as_ref().is_ok_and(|trust| trust.get(id).is_some()))
@@ -3545,6 +3601,9 @@ impl Inner {
             return Registration::Rejected;
         }
         let mut peers = self.peers.lock().unwrap();
+        if !self.standby_admits(&trust, &id) {
+            return Registration::Rejected;
+        }
         drop(trust);
         let outcome = match peers.get(&id) {
             None => Registration::New,
@@ -3570,6 +3629,7 @@ impl Inner {
         }
         let conn_id = handle.conn_id;
         self.replay_upgrade_reports(id, &handle.tx);
+        self.replay_control_report(id, &handle);
         peers.insert(id, handle);
         // A requester can reconnect by replacing a connection whose old reader
         // hasn't noticed it went away yet. It still needs to re-send its steps.
@@ -3577,16 +3637,25 @@ impl Inner {
         outcome
     }
 
-    fn unregister(&self, id: EndpointId, conn_id: u64) -> Option<oneshot::Receiver<()>> {
+    fn unregister(self: &Arc<Self>, id: EndpointId, conn_id: u64) -> Option<oneshot::Receiver<()>> {
         let mut peers = self.peers.lock().unwrap();
-        if peers.get(&id).is_some_and(|p| p.conn_id == conn_id) {
-            let mut left = self.left.lock().unwrap();
-            peers.remove(&id);
-            let (end, ended) = oneshot::channel();
-            left.insert(id, Outage { conn_id, _end: end });
-            return Some(ended);
+        peers.get(&id).filter(|p| p.conn_id == conn_id)?;
+        let handle = peers.remove(&id).expect("connection is still registered");
+        let (end, ended) = oneshot::channel();
+        self.left
+            .lock()
+            .unwrap()
+            .insert(id, Outage { conn_id, _end: end });
+        // Online may have tried to dial before our Goodbye closed the previous link.
+        let redial = handle.standby_goodbye && !self.controls.is_standby();
+        drop(peers);
+        if redial {
+            let inner = self.clone();
+            tokio::spawn(async move {
+                let _ = dial(inner, handle.addr).await;
+            });
         }
-        None
+        Some(ended)
     }
 
     fn report_disconnected(&self, id: EndpointId, conn_id: u64, name: &str) -> bool {
@@ -3805,6 +3874,12 @@ impl Inner {
         let handle = peers
             .get(&key.0)
             .filter(|handle| handle.conn_id == conn_id)?;
+        if self.controls.is_standby() {
+            let _ = handle
+                .tx
+                .send(refused_task(key.1, peer_control::STANDBY.into()));
+            return None;
+        }
         let mut served = self.served.lock().unwrap();
         if let Some(running) = served.running.get_mut(&key) {
             running.awaiting_replay = None;
@@ -3825,17 +3900,8 @@ impl Inner {
             return None;
         }
         if self.paused.load(Ordering::Relaxed) {
-            let _ = handle.tx.send(Message::TaskResult {
-                task_id: key.1,
-                ok: false,
-                output: format!("{} is {}", self.name, PauseSource::Owner.reason()),
-                evidence: None,
-                patch: None,
-                refused: true,
-                stopped: None,
-                model: None,
-                usage: None,
-            });
+            let why = format!("{} is {}", self.name, PauseSource::Owner.reason());
+            let _ = handle.tx.send(refused_task(key.1, why));
             return None;
         }
         let (cancel, stop) = oneshot::channel();
@@ -3844,6 +3910,9 @@ impl Inner {
             ServedTask {
                 cancel: Some(cancel),
                 plan_step: is_plan_step(origin),
+                label: origin
+                    .and_then(Origin::describe)
+                    .map(|label| peer_control::clean_label(&label)),
                 awaiting_replay: None,
             },
         );
@@ -4045,6 +4114,9 @@ impl Inner {
             };
         {
             let mut approvals = self.approvals.lock().unwrap();
+            if self.controls.is_standby() {
+                return None;
+            }
             // A re-sent request (after a connection was replaced) is already queued.
             if let Some(existing) = approvals
                 .values()
@@ -4370,10 +4442,11 @@ impl Inner {
         task: LlmTask,
         origin: Option<Origin>,
         cancel: oneshot::Receiver<TaskStop>,
-    ) -> (Result<Served>, bool) {
+    ) -> (Result<Served>, bool, Option<String>) {
         let clock = std::time::SystemTime::now();
         let mut granted = None;
         let mut stop = None;
+        let mut machine_stop = None;
         // Dropping the work stops the provider run, team run, or pull request wait,
         // as well as any check and worktree it owns.
         let result = tokio::select! {
@@ -4398,6 +4471,11 @@ impl Inner {
                     }
                     Ok(TaskStop::NotReplayed) => {
                         format!("stopped: {from} no longer waits for it")
+                    }
+                    Ok(TaskStop::Standby) => {
+                        let reason = format!("{} went offline before it finished the task", self.name);
+                        machine_stop = Some(reason.clone());
+                        reason
                     }
                     Err(_) => "stopped: the worker lost its handle on the task".to_owned(),
                 };
@@ -4480,7 +4558,7 @@ impl Inner {
             },
         };
         let _ = self.events.send(event);
-        (result, refused)
+        (result, refused, machine_stop)
     }
 
     fn peer_task_in_progress(&self) -> crate::keep_awake::WorkGuard {
@@ -7862,6 +7940,7 @@ async fn run_connection(
     let mut lines = BufReader::new(recv).lines();
 
     let advertised_upgrade = inner.allows_peer_upgrade(&peer_id);
+    let advertised_control = inner.allows_peer_control(&peer_id);
     let hello = Message::Hello {
         name: inner.name.clone(),
         version: Some(inner.upgrades.version.clone()),
@@ -7883,6 +7962,7 @@ async fn run_connection(
         chat_context: true,
         chat_workiq: inner.chat_workiq_gateway(&peer_id).is_some(),
         can_upgrade: advertised_upgrade,
+        can_control: advertised_control,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -7913,6 +7993,7 @@ async fn run_connection(
         chat_context,
         chat_workiq,
         can_upgrade,
+        can_control,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -7938,6 +8019,11 @@ async fn run_connection(
             .filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control)),
         can_upgrade,
         advertised_upgrade,
+        can_control,
+        advertised_control,
+        availability: Default::default(),
+        sent_availability: None,
+        standby_goodbye: false,
         addr,
         offers: crate::models::clean_offers(offers, &capabilities),
         capabilities,
@@ -7972,6 +8058,7 @@ async fn run_connection(
     }
 
     let writer = inner.clone();
+    let writer_close = close.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if matches!(msg, Message::Chat { .. } | Message::PrivateChat { .. })
@@ -7980,6 +8067,13 @@ async fn run_connection(
                 continue;
             }
             if write_message(&mut send, &msg).await.is_err() {
+                break;
+            }
+            if matches!(msg, Message::Goodbye) {
+                let _ = send.finish();
+                // Give older peers time to see the FIN.
+                let _ = tokio::time::timeout(Duration::from_millis(200), send.stopped()).await;
+                writer_close.notify_one();
                 break;
             }
         }
@@ -8036,7 +8130,12 @@ async fn run_connection(
                 _ = close.notified() => break,
             };
             let Some(line) = line else { break };
-            match serde_json::from_str::<Message>(&line)? {
+            let message = serde_json::from_str::<Message>(&line)?;
+            if inner.controls.is_standby() && !peer_control::accept_in_standby(&message, &tx) {
+                continue;
+            }
+            match message {
+                Message::Goodbye => break,
                 Message::Chat { from, text } => inner.with_chat_allowlist(|allowed| {
                     if allowed(&peer_id) {
                         let _ = inner.events.send(Event::Chat { from, text });
@@ -8064,6 +8163,36 @@ async fn run_connection(
                 }
                 Message::UpgradeStatus { request_id, status } => {
                     inner.upgrade_status(peer_id, request_id, status);
+                }
+                Message::ControlRequest { request_id, state, now } => {
+                    inner.receive_control(peer_id, conn_id, request_id, state, now);
+                }
+                Message::ControlStatus { request_id, status } => {
+                    inner.control_status(peer_id, conn_id, request_id, status);
+                }
+                Message::ControlPermission { allowed } => {
+                    if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
+                        && handle.conn_id == conn_id && handle.can_control != allowed
+                    {
+                        handle.can_control = allowed;
+                        if !allowed {
+                            handle.availability = Default::default();
+                        }
+                        let _ = inner.events.send(Event::PeerBusy { id: peer_id });
+                    }
+                }
+                Message::ControlAvailability { mut availability } => {
+                    availability.steps.truncate(100);
+                    for step in &mut availability.steps {
+                        *step = peer_control::clean_label(step);
+                    }
+                    if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
+                        && handle.conn_id == conn_id && handle.can_control
+                        && handle.availability != availability
+                    {
+                        handle.availability = availability;
+                        let _ = inner.events.send(Event::PeerBusy { id: peer_id });
+                    }
                 }
                 Message::TaskRequest {
                     task_id,
@@ -8094,7 +8223,7 @@ async fn run_connection(
                     let original = task.clone();
                     tokio::spawn(async move {
                         let _work = work;
-                        let (result, refused) = inner
+                        let (result, refused, machine_stop) = inner
                             .serve_task(&peer_id, &from, task_id, task, origin, cancel_rx)
                             .await;
                         let msg = match result {
@@ -8116,9 +8245,9 @@ async fn run_connection(
                                 evidence: None,
                                 patch: None,
                                 refused,
-                                stopped: e.downcast_ref::<crate::github::PushRefused>().map(|e| {
+                                stopped: machine_stop.or_else(|| e.downcast_ref::<crate::github::PushRefused>().map(|e| {
                                     format!("GitHub refused the push ({}) after retries", e.reason)
-                                }),
+                                })),
                                 model: None,
                                 usage: None,
                             },
@@ -8153,6 +8282,10 @@ async fn run_connection(
                         .add_approval(peer_id, name.clone(), task_id, ask, None)
                         .is_none()
                     {
+                        if inner.controls.is_standby() {
+                            let _ = tx.send(refused_task(task_id, peer_control::STANDBY.into()));
+                            continue;
+                        }
                         let msg = Message::TaskResult {
                             task_id,
                             ok: false,
@@ -8357,6 +8490,20 @@ async fn run_connection(
     result
 }
 
+fn refused_task(task_id: u64, output: String) -> Message {
+    Message::TaskResult {
+        task_id,
+        ok: false,
+        output,
+        evidence: None,
+        patch: None,
+        refused: true,
+        stopped: None,
+        model: None,
+        usage: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8375,6 +8522,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: true,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 10,
             access: Access::ReadOnly,
@@ -8779,6 +8927,11 @@ mod tests {
                 version: None,
                 can_upgrade: false,
                 advertised_upgrade: false,
+                can_control: false,
+                advertised_control: false,
+                availability: Default::default(),
+                sent_availability: None,
+                standby_goodbye: false,
                 addr: EndpointAddr::new(peer),
                 capabilities: vec![Provider::Copilot],
                 shares: Vec::new(),

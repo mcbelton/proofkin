@@ -5643,6 +5643,7 @@ pub(crate) async fn run_plan_reporting(
     legacy_review_progress: bool,
     mut on_update: impl FnMut(&str, &StepState, Option<&ReviewRound>),
 ) -> BTreeMap<String, StepState> {
+    let mut interruption = agent.work_interruption();
     // A caller can run a parsed plan without prepare(); routing and dispatch both need
     // its defaults. A prepared plan already has them and needs no copy.
     let resolved = plan
@@ -5735,7 +5736,7 @@ pub(crate) async fn run_plan_reporting(
         while changed {
             changed = false;
             for step in &plan.steps {
-                if ctx.cancellation.requested() {
+                if ctx.cancellation.requested() || interruption.stopped() || agent.standby() {
                     break 'run;
                 }
                 if !matches!(
@@ -6366,7 +6367,17 @@ pub(crate) async fn run_plan_reporting(
                 states.insert(step.id.clone(), state);
                 let (id, timeout) = (step.id.clone(), step.timeout);
                 ctx.retro.started(&id, &peer_name);
-                running.spawn(async move { (id, peer_name, within(timeout, work).await) });
+                let label = step.is_workiq().then(|| {
+                    let run = ctx
+                        .run_id
+                        .as_deref()
+                        .map_or_else(String::new, |run| format!(" of run {run}"));
+                    agent.name_active_work(format!("step {id}{run}"))
+                });
+                running.spawn(async move {
+                    let _label = label;
+                    (id, peer_name, within(timeout, work).await)
+                });
             }
         }
         let waiting = states
@@ -6379,6 +6390,7 @@ pub(crate) async fn run_plan_reporting(
         tokio::select! {
             biased;
             _ = ctx.cancellation.cancelled() => break,
+            () = interruption.wait() => break,
             () = tokio::time::sleep(Duration::from_secs(1)), if waiting => {}
             joined = running.join_next(), if !running.is_empty() => {
                 let Some(Ok((id, peer, result))) = joined else {
@@ -6574,6 +6586,16 @@ pub(crate) async fn run_plan_reporting(
                     peer,
                     by: by.clone(),
                 };
+                on_update(id, state, None);
+            }
+        }
+    } else if interruption.stopped() || agent.standby() {
+        running.shutdown().await;
+        let stopped = agent.work_stopped();
+        for (id, state) in &mut states {
+            if !state.finished() {
+                // This agent, not a chosen squad member, stopped the run.
+                *state = StepState::from_error(None, &stopped);
                 on_update(id, state, None);
             }
         }
@@ -7489,6 +7511,8 @@ mod tests {
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -7613,6 +7637,8 @@ mod tests {
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models,
             offers: Default::default(),
@@ -7772,6 +7798,8 @@ send after ok @workiq apply=work",
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: BTreeMap::from([(
                 Provider::Copilot,
@@ -8017,6 +8045,8 @@ send after ok @workiq apply=work",
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -8318,6 +8348,8 @@ send after ok @workiq apply=work",
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -8434,6 +8466,8 @@ send after ok @workiq apply=work",
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -8700,6 +8734,7 @@ p after a pr @bob:app {option}"
                 addrs: Default::default(),
                 can_delegate: false,
                 can_upgrade: false,
+                can_control: false,
                 paused: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
@@ -9030,6 +9065,7 @@ p after a pr @bob:app {option}"
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 5,
             access: Access::ReadOnly,
@@ -9156,6 +9192,8 @@ p after a pr @bob:app {option}"
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -9293,6 +9331,8 @@ p after a pr @bob:app {option}"
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10384,6 +10424,8 @@ p after a pr @bob:app {option}"
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10395,6 +10437,7 @@ p after a pr @bob:app {option}"
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 5,
             access: Access::ReadOnly,
@@ -10619,6 +10662,8 @@ p after a pr @bob:app {option}"
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10638,6 +10683,7 @@ p after a pr @bob:app {option}"
                 addrs: Default::default(),
                 can_delegate: false,
                 can_upgrade: false,
+                can_control: false,
                 paused: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
@@ -10753,6 +10799,8 @@ p after a pr @bob:app {option}"
             agent: None,
             load: None,
             paused: false,
+            can_control: false,
+            availability: Default::default(),
             machine: None,
             models: Default::default(),
             offers: Default::default(),
@@ -10778,6 +10826,7 @@ p after a pr @bob:app {option}"
                 addrs: Default::default(),
                 can_delegate: false,
                 can_upgrade: false,
+                can_control: false,
                 paused: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,

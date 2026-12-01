@@ -17,7 +17,7 @@ const start = app.indexOf("function renderSquads() {");
 const card = app.slice(start, app.indexOf("\n}\n", start) + 3);
 assert(start > 0 && card.endsWith("\n}\n"), "app.js renders the Squads card in renderSquads");
 
-const peerStateCode = app.slice(app.indexOf("function peerState("), app.indexOf("function loadBadge("));
+const peerStateCode = app.slice(app.indexOf("function availabilityNotice("), app.indexOf("function loadBadge("));
 vm.runInThisContext(peerStateCode);
 
 // The page as renderSquads sees it: the list it fills, elements as plain objects.

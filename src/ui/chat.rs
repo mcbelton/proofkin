@@ -259,6 +259,7 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
     }
     let agent = body.target.strip_prefix("workiq:");
     let _work = app.agent.try_work_in_progress().map_err(bad_request)?;
+    let _label = app.agent.name_active_work("Microsoft 365 chat".into());
     let failed = |error: anyhow::Error| bad_request(crate::redact::redact(&format!("{error:#}")).0);
     // Serialize local Asks so simultaneous tabs can't race the chat history or the budget.
     let mut conversations = app.workiq_chat.lock().await;
@@ -274,18 +275,17 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
         })
         .transpose()?;
     let started_ms = now_ms();
-    let (thread, answer) = if let Some(index) = previous {
-        let answer = conversations[index]
-            .1
-            .ask(&holder, prompt)
-            .await
-            .map_err(failed)?;
-        (conversations.remove(index).unwrap().1, answer)
-    } else {
-        let mut thread = Conversation::new(&holder, account, agent).map_err(failed)?;
-        let answer = thread.ask(&holder, prompt).await.map_err(failed)?;
-        (thread, answer)
+    let ask = async {
+        if let Some(index) = previous {
+            let answer = conversations[index].1.ask(&holder, prompt).await?;
+            Ok((conversations.remove(index).unwrap().1, answer))
+        } else {
+            let mut thread = Conversation::new(&holder, account, agent)?;
+            let answer = thread.ask(&holder, prompt).await?;
+            Ok((thread, answer))
+        }
     };
+    let (thread, answer) = app.agent.while_online(ask).await.map_err(failed)?;
     let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
     conversations.push_back((id, thread));
     if conversations.len() > MAX_CONVERSATIONS {

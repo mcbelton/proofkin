@@ -1,5 +1,7 @@
 // Stand-in for bridge/index.mjs speaking the same JSON-lines protocol, so the
 // Rust bridge client can be tested without Claude/Codex credentials.
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const cancelled = [];
@@ -13,6 +15,18 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, provider, prompt, access, cwd, model, effort } = message;
   if (prompt === "exit") process.exit(0);
   if (prompt === "hang") return;
+  if (prompt === "hold for worker release") {
+    writeFileSync(join(cwd, "worker-ready"), "ready");
+    const timer = setInterval(() => {
+      if (cancelled.includes(id)) {
+        clearInterval(timer);
+      } else if (existsSync(join(cwd, "worker-release"))) {
+        clearInterval(timer);
+        process.stdout.write(JSON.stringify({ id, ok: true, text: "finished before going offline" }) + String.fromCharCode(10));
+      }
+    }, 20);
+    return;
+  }
   if (prompt === "cancelled?") {
     process.stdout.write(JSON.stringify({ id, ok: true, text: cancelled.join(",") }) + "\n");
     return;
