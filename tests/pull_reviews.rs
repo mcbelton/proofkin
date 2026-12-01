@@ -2081,6 +2081,11 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             f.wait_polls(3).await;
             let progress = f.finish(run, false).await;
             assert_eq!(check_runs(&progress), 2);
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| { p.retry && p.text.contains("a person to fix CI") })
+            );
             let comments = f.ci_comments();
             assert!(comments[0].starts_with(&format!("CI needs a person: `{JOB}`")));
             assert!(comments[0].contains(&format!("checks failed: {CHECK}")));
@@ -2371,6 +2376,7 @@ async fn failing_checks_and_round_limit(gh: &Path) {
     assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
     let progress = f.finish(run, false).await;
     assert_eq!(check_runs(&progress), 2);
+    assert!(progress.iter().any(|p| p.retry));
     assert!(progress.iter().any(|p| {
         p.text
             .contains("review comments need a person: checks failed")

@@ -5231,6 +5231,12 @@ async fn a_stopped_run_resumes_through_the_api() {
         .filter(|t| t["resumes"] == id.as_str())
         .count();
     assert_eq!(resuming, 2, "{state}");
+    let active = get("/api/runs".into()).await;
+    let next = &active["resuming"][0];
+    assert_eq!(next["id"], started["run"], "{active}");
+    assert_eq!(next["resumes"], id.as_str(), "{active}");
+    assert_eq!(next["plan"], started["plan"], "{active}");
+    assert_eq!(next["step_outcomes"]["review"], Value::Null, "{active}");
 
     // impl writes the changelog; the review passes on its new work.
     gate.add_permits(1);
@@ -5239,6 +5245,14 @@ async fn a_stopped_run_resumes_through_the_api() {
     let old = runs.iter().find(|r| r["id"] == id.as_str()).unwrap();
     assert_eq!(new["resumes"], id.as_str(), "{runs:?}");
     assert_eq!(new["steps_done"], 2, "{runs:?}");
+    assert_eq!(new["id"], started["run"], "{runs:?}");
+    assert_eq!(new["step_outcomes"]["review"], "step finished", "{runs:?}");
+    let repeat = post(path, json!({})).await;
+    assert_eq!(repeat.status, 409, "{}", repeat.body);
+    let response = repeat.json();
+    let why = response["error"].as_str().unwrap();
+    assert!(why.contains(&format!("run {id}")), "{why}");
+    assert!(why.contains(new["id"].as_str().unwrap()), "{why}");
     assert_eq!(
         old["resumed_by"],
         Value::Array(vec![new["id"].clone()]),
@@ -8575,6 +8589,21 @@ fn the_signoff_card_lists_work_and_renders_the_patch_as_text() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the sign-off changes tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn step_cards_offer_the_right_retry_or_link_to_the_resumed_run() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_retry.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step retry tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

@@ -2,7 +2,7 @@
 //! 127.0.0.1 only, guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2586,6 +2586,7 @@ async fn create_plan(
 /// A plan started by [`start_plan`].
 struct StartedPlan {
     plan: u64,
+    run: String,
     steps: HashMap<String, u64>,
     /// The saved run's verdict line and id, when the plan ends.
     done: tokio::task::JoinHandle<crate::schedule::Outcome>,
@@ -2876,9 +2877,10 @@ fn start_plan(
         s.add_task(view.clone());
         s.send(json!({ "type": "task", "task": view }));
     }
+    let run = crate::runs::new_run_id();
     let progress = PlanProgress {
         // The run's id is known from the start: each step's peer is told it.
-        run_id: crate::runs::new_run_id(),
+        run_id: run.clone(),
         text,
         started: crate::runs::unix_now(),
         plan: plan_id,
@@ -2904,6 +2906,7 @@ fn start_plan(
     );
     Ok(StartedPlan {
         plan: plan_id,
+        run,
         steps: ids,
         done,
     })
@@ -3064,7 +3067,10 @@ fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryPullRequest {
-    pr: String,
+    pr: Option<String>,
+    // A stopped step's card names its run, even if it failed before opening a PR.
+    // Never redirect that request to another step now following the same PR.
+    run: Option<String>,
 }
 
 async fn retry_pull_request(
@@ -3072,20 +3078,30 @@ async fn retry_pull_request(
     Json(ask): Json<RetryPullRequest>,
 ) -> Result<Json<Value>, ApiError> {
     use crate::pulls::retry::{Requested, request};
-    let message = match request(&s.profile_now(), &ask.pr)
-        .map_err(|error| bad_request(format!("{error:#}")))?
-    {
-        Requested::Live(pull) => format!(
-            "Asked the pull request step for #{} to try again.",
-            pull.number
-        ),
-        Requested::Stopped { run, pull } => {
-            let message = format!("Resumed run {run} for pull request #{}.", pull.number);
-            let _ = resume_run(State(s), Path(run), Json(crate::resume::Ask::default())).await?;
-            message
+    let (run, message) = if let Some(run) = ask.run {
+        let message = format!("Resumed run {run}.");
+        (run, message)
+    } else {
+        let pr = ask
+            .pr
+            .as_deref()
+            .ok_or_else(|| bad_request("give a pull request number or its HTTPS URL"))?;
+        match request(&s.profile_now(), pr).map_err(|error| bad_request(format!("{error:#}")))? {
+            Requested::Live(pull) => {
+                return Ok(Json(json!({ "message": format!(
+                    "Asked the pull request step for #{} to try again.", pull.number
+                ) })));
+            }
+            Requested::Stopped { run, pull } => {
+                let message = format!("Resumed run {run} for pull request #{}.", pull.number);
+                (run, message)
+            }
         }
     };
-    Ok(Json(json!({ "message": message })))
+    let Json(mut started) =
+        resume_run(State(s), Path(run), Json(crate::resume::Ask::default())).await?;
+    started["message"] = json!(message);
+    Ok(Json(started))
 }
 
 /// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
@@ -3117,9 +3133,11 @@ async fn resume_run(
     let ready = crate::resume::start_with(&s.agent, &profile, squads, &id, &ask)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let started = start_resumed(&s, ready).map_err(going)?;
-    Ok(Json(
-        json!({ "plan": started.plan, "steps": started.steps }),
-    ))
+    Ok(Json(json!({
+        "plan": started.plan,
+        "steps": started.steps,
+        "run": started.run,
+    })))
 }
 
 /// Starts the run that resumes a stopped one (`ready`, see [`resume_run`]): its reused steps
@@ -3149,8 +3167,9 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
             (step.id.clone(), id)
         })
         .collect();
+    let run = crate::runs::new_run_id();
     let mut progress = PlanProgress {
-        run_id: crate::runs::new_run_id(),
+        run_id: run.clone(),
         text: resumed.earlier.plan_text.clone(),
         // Its reused steps' evidence falls within it.
         started: resumed.earlier.started_unix,
@@ -3173,6 +3192,16 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         let dir = profile.runs_in_progress_dir();
         if let Some(why) = crate::resume::still_going(&dir, &earlier) {
             return Err(why);
+        }
+        if let Some(next) = RunRecord::list(&profile.runs_dir())
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|r| r.resumes.as_deref() == Some(earlier.as_str()))
+        {
+            return Err(format!(
+                "run {earlier} was already resumed in run {}",
+                next.id
+            ));
         }
         if automatic.is_some()
             && (!crate::resume::automatic::pending(profile, &earlier)
@@ -3205,6 +3234,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         s.add_task(view.clone());
         s.send(json!({ "type": "task", "task": view }));
     }
+    s.runs_changed();
     let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
     let done = spawn_plan(
         s,
@@ -3228,6 +3258,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     }
     Ok(StartedPlan {
         plan: plan_id,
+        run,
         steps: ids,
         done,
     })
@@ -3596,6 +3627,9 @@ async fn run_plan_here(
                 let mut kept = progress.lock().unwrap();
                 kept.step(step, state);
                 kept.save(&dir);
+                if resuming.is_some() {
+                    shared.runs_changed();
+                }
             }
         },
     )
@@ -5397,15 +5431,58 @@ struct AuditQuery {
     limit: Option<usize>,
 }
 
-/// Saved evidence runs, newest first.
+#[derive(Serialize)]
+struct ResumingRun {
+    id: String,
+    resumes: String,
+    plan: u64,
+    step_outcomes: BTreeMap<String, String>,
+}
+
+/// Saved evidence runs, newest first, and the runs resuming them now.
 async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let runs = RunRecord::list(&s.info.profile.runs_dir()).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("{e:#}") })),
-        )
-    })?;
-    Ok(Json(json!({ "runs": runs })))
+    let profile = &s.info.profile;
+    let saved = || {
+        RunRecord::list(&profile.runs_dir()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{e:#}") })),
+            )
+        })
+    };
+    // If a checkpoint disappears during the read, its saved run follows.
+    let mut resuming: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            let kept: PlanProgress = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            let earlier = kept.resumes?;
+            let plan = Plan::parse(&kept.text).ok()?;
+            let step_outcomes: BTreeMap<_, _> = plan
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    let state = kept.finished.get(&s.id)?;
+                    let outcome = crate::runs::step_outcome(state, s.pr)?;
+                    Some((s.id.clone(), outcome))
+                })
+                .collect();
+            Some(ResumingRun {
+                id: kept.run_id,
+                resumes: earlier.run,
+                plan: kept.plan,
+                step_outcomes,
+            })
+        })
+        .collect();
+    let runs = saved()?;
+    resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
+    Ok(Json(json!({ "runs": runs, "resuming": resuming })))
 }
 
 /// One run: its summary, the Markdown report and a fresh signature check.

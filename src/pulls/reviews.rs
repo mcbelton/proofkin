@@ -25,6 +25,8 @@ pub struct ReviewThreads {
     pub(crate) unresolved: usize,
     pub(crate) ignored: usize,
     pub(crate) candidates: Vec<ReviewThread>,
+    /// Open threads already replied to, eligible only for a round a person requested.
+    pub(crate) replied: Vec<ReviewThread>,
     rounds: Vec<ReviewRound>,
     ci_heads: Vec<String>,
     ready: Vec<String>,
@@ -271,11 +273,11 @@ pub(super) async fn read(
                 after = more.page_info.next(Some(previous))?;
             }
             if let Some(last) = comments.last()
-                && !last.body.trim_end().ends_with(REPLY_MARKER)
                 && let Some(author) = &last.author
                 && author.counts(repo, creds, &mut checked).await?
             {
-                reviews.candidates.push(ReviewThread {
+                let replied = last.body.trim_end().ends_with(REPLY_MARKER);
+                let thread = ReviewThread {
                     id: thread.id,
                     path: thread.path,
                     line: thread.line,
@@ -283,7 +285,12 @@ pub(super) async fn read(
                     copilot,
                     latest_from_worker: author.login.eq_ignore_ascii_case(&creds.user),
                     comments,
-                });
+                };
+                if replied {
+                    reviews.replied.push(thread);
+                } else {
+                    reviews.candidates.push(thread);
+                }
             }
         }
         cursor = threads.page_info.next(cursor.as_deref())?;
@@ -416,15 +423,22 @@ impl MaintenanceRounds {
     }
 
     pub(crate) fn can_fix_ci(&self, head: &str) -> bool {
-        self.loaded
-            && !self.exhausted()
-            && self.ci_heads.len() < MAX_CI_ROUNDS
-            && !self.ci_heads.contains(head)
-            && !self.ci_retries.get(head).is_some_and(|retry| retry.done)
+        let retry = self.ci_retries.get(head);
+        retry.is_some_and(|r| r.requested && !r.done)
+            || (self.loaded
+                && !self.exhausted()
+                && self.ci_heads.len() < MAX_CI_ROUNDS
+                && !self.ci_heads.contains(head)
+                && !retry.is_some_and(|r| r.done))
+    }
+
+    pub(crate) fn ci_needs_person(&self, head: &str) -> bool {
+        self.ci_retries
+            .get(head)
+            .map_or_else(|| self.ci_heads.contains(head), |retry| retry.needs_person)
     }
 
     pub(crate) fn record_ci(&mut self, head: &str) {
-        self.ci_retries.remove(head);
         self.ci_heads.insert(head.to_owned());
     }
 
@@ -436,11 +450,10 @@ impl MaintenanceRounds {
         // Before replies were marked, a reply followed the comment the round tried.
         self.tried.contains(thread.latest())
             || (thread.latest_from_worker
-                && thread
-                    .comments
-                    .iter()
-                    .nth_back(1)
-                    .is_some_and(|previous| self.tried.contains(&previous.id)))
+                && thread.comments.iter().nth_back(1).is_some_and(|previous| {
+                    !previous.body.trim_end().ends_with(REPLY_MARKER)
+                        && self.tried.contains(&previous.id)
+                }))
     }
 
     pub(crate) fn start(&mut self, threads: &[&ReviewThread]) -> ReviewRound {
