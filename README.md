@@ -530,9 +530,12 @@ its handshake is waited for first, up to 10 seconds). A plan checked or started 
 the same 10 seconds, instead of finding it not connected.
 
 Connected peers show the Proofkin version they announce in the web UI's **Peers** list
-and in `/peers`. An earlier release is marked **older than this boss**. On the boss,
-choose **Upgrade to vVERSION** or run `proofkin peers upgrade <name> --profile boss`
-to ask it once to install the boss's exact version.
+and in `/peers`. An earlier release is marked **older than this boss**. For an older
+peer running v0.39.0 or later that allows requests from this boss, choose
+**Upgrade to vVERSION** or run `proofkin peers upgrade <name> --profile boss` to ask
+it once to install the boss's exact version. If the peer hasn't allowed the boss,
+the card and command say how to turn on permission. On a peer from before v0.39.0,
+run `proofkin --upgrade` on the peer, then restart its agent instead.
 
 On the other machine, `proofkin peers upgrades boss on --profile worker` allows that
 boss to ask. Only allowlisted peers can get this right. It's off by default, including
@@ -541,9 +544,9 @@ An allowed peer keeps taking tasks while it waits for an idle moment, for up to 
 It checks the release download for its platform, tries the new binary, and restarts with
 the same arguments. A terminal agent keeps serving after the shell takes back its input;
 it prints its new process ID. You'll see **Upgrading when idle** on its card and the request,
-result and restart in both feeds. Source builds can't replace themselves. On a peer
-that doesn't support upgrade requests yet, run `proofkin --upgrade` and restart the agent
-yourself. Peers that don't report a version are treated as up to date for routing.
+result and restart in both feeds. If the peer doesn't answer within 10 seconds, the boss's
+feed says so and tells you to run `proofkin --upgrade` on the peer. Source builds can't
+replace themselves. Peers that don't report a version are treated as up to date for routing.
 
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so

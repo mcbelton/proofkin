@@ -353,7 +353,7 @@ impl ReleasePeer {
             let first = reader.next_line().await.unwrap().unwrap();
             let boss_hello: Value = serde_json::from_str(&first).unwrap();
             assert_eq!(boss_hello["type"], "hello");
-            assert_eq!(boss_hello["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(boss_hello["version"], boss.agent.version());
             let mut hello = json!({
                 "type": "hello", "name": name, "addr": addr, "capabilities": ["copilot"],
                 "can_upgrade": can_upgrade,
@@ -578,6 +578,7 @@ async fn peers_show_announced_versions_and_route_without_a_version_as_current() 
     assert_eq!(peers[0]["older_than_boss"], true);
     assert!(peers[1]["version"].is_null());
     assert_eq!(peers[1]["older_than_boss"], false);
+    assert_eq!(peers[1]["upgrade_requests"], false);
     let app = boss.call("GET", "/app.js", None).await.body;
     assert!(app.contains("older than this boss") && app.contains("proofkin --upgrade"));
     run_release_plan(&boss, &mut silent, "#any", OLD_CI_WARNING).await;
@@ -585,7 +586,201 @@ async fn peers_show_announced_versions_and_route_without_a_version_as_current() 
 }
 
 #[tokio::test]
-async fn plans_ask_allowed_older_peers_once_per_version_and_cards_can_ask_once() {
+async fn peers_state_reports_upgrade_version_support_and_advertised_permission() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, server) = signoff_page(profile, None).await;
+    let cases = [
+        ("legacy", "0.38.0", false, false),
+        ("no-consent", "0.39.0", false, true),
+        ("opted-in", "0.39.0", true, true),
+    ];
+    let mut connections = Vec::new();
+    for (name, version, can_upgrade, _) in cases {
+        connections.push(
+            ReleasePeer::connect_with_upgrade(
+                &boss,
+                name,
+                Some(version),
+                SecretKey::generate(),
+                can_upgrade,
+            )
+            .await,
+        );
+    }
+    let response = boss.call("GET", "/api/state", None).await;
+    assert_eq!(response.status, 200);
+    let state = response.json();
+    let peers = state["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), cases.len());
+    for (peer, (name, version, can_upgrade, upgrade_requests)) in peers.iter().zip(cases) {
+        assert_eq!(peer["name"], name);
+        assert_eq!(peer["version"], version);
+        assert_eq!(peer["can_upgrade"], can_upgrade, "{peer}");
+        assert_eq!(peer["upgrade_requests"], upgrade_requests, "{peer}");
+    }
+    boss.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_upgrade_requests_refuse_unsupported_or_disallowed_peers_without_sending() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, server) = signoff_page_with_config(profile, None, None, |config| {
+        config.version = "0.40.0".into();
+        config.name = "release-boss".into();
+    })
+    .await;
+    let mut peers = Vec::new();
+    for (name, release, can_upgrade, reason) in [
+        (
+            "legacy",
+            "0.38.0",
+            true,
+            "Run `proofkin --upgrade` on this peer, then restart its agent.",
+        ),
+        (
+            "no-consent",
+            "0.39.0",
+            false,
+            "To let this boss upgrade it, run `proofkin peers upgrades release-boss on` on it.",
+        ),
+    ] {
+        let peer = ReleasePeer::connect_with_upgrade(
+            &boss,
+            name,
+            Some(release),
+            SecretKey::generate(),
+            can_upgrade,
+        )
+        .await;
+        let reply = boss
+            .call(
+                "POST",
+                "/api/peers/upgrade",
+                Some(json!({"peer": peer.signer.public().to_string()})),
+            )
+            .await;
+        assert_eq!(reply.status, 400, "{}", reply.body);
+        assert_eq!(reply.json(), json!({"error": reason}));
+        peers.push(peer);
+    }
+    // Chat goes through the same writer, so anything sent by a request would precede it.
+    assert_eq!(boss.agent.broadcast("after the refusals"), peers.len());
+    for peer in &mut peers {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let line = peer.reader.next_line().await.unwrap().unwrap();
+                match serde_json::from_str::<proofkin::Message>(&line).unwrap() {
+                    proofkin::Message::UpgradeRequest {
+                        request_id,
+                        version,
+                    } => {
+                        panic!("sent upgrade request {request_id} for {version}")
+                    }
+                    proofkin::Message::Chat { text, from: _ } if text == "after the refusals" => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(boss.agent.upgrade_activity().is_empty());
+    boss.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unanswered_upgrade_request_warns_once_in_the_feed_after_ten_seconds() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, server) = signoff_page_with_config(profile, None, None, |config| {
+        config.version = "0.40.0".into();
+    })
+    .await;
+    let mut answering = ReleasePeer::connect_with_upgrade(
+        &boss,
+        "answering",
+        Some("0.39.0"),
+        SecretKey::generate(),
+        true,
+    )
+    .await;
+    let _silent = ReleasePeer::connect_with_upgrade(
+        &boss,
+        "silent",
+        Some("0.39.0"),
+        SecretKey::generate(),
+        true,
+    )
+    .await;
+    let reply = boss
+        .call(
+            "POST",
+            "/api/peers/upgrade",
+            Some(json!({"peer": "answering"})),
+        )
+        .await;
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let (request_id, version) = tokio::time::timeout(wait(), answering.upgrade_request())
+        .await
+        .unwrap();
+    assert_eq!(version, boss.agent.version());
+    answering
+        .send(proofkin::Message::UpgradeStatus {
+            request_id,
+            status: proofkin::protocol::UpgradeStatus::Waiting,
+        })
+        .await;
+    wait_until("answering accepted the request", || {
+        boss.agent.peer_upgrade_status(answering.signer.public()) == Some("waiting")
+    })
+    .await;
+
+    let warning = "silent didn't answer the upgrade request: run `proofkin --upgrade` on it";
+    tokio::time::pause();
+    boss.agent.request_peer_upgrade("silent").unwrap();
+    tokio::time::sleep(Duration::from_millis(9900)).await;
+    assert!(!boss.agent.upgrade_activity().iter().any(|note| note.warn));
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while !boss
+            .agent
+            .upgrade_activity()
+            .iter()
+            .any(|note| note.text == warning)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the unanswered request expires at 10 seconds");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    tokio::time::resume();
+
+    let state = boss.call("GET", "/api/state", None).await.json();
+    let warnings: Vec<_> = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("didn't answer the upgrade request"))
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["text"], warning);
+    assert_eq!(warnings[0]["level"], "warn");
+    boss.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn plans_ask_allowed_older_peers_once_per_version() {
     use proofkin::protocol::UpgradeStatus;
 
     let home = tempfile::tempdir().unwrap();
@@ -694,19 +889,6 @@ async fn plans_ask_allowed_older_peers_once_per_version_and_cards_can_ask_once()
         ReleasePeer::connect_with_upgrade(&boss, "allowed", Some("0.34.1"), allowed_key, true)
             .await;
     let (_, version) = tokio::time::timeout(wait(), allowed.upgrade_request())
-        .await
-        .unwrap();
-    assert_eq!(version, boss_version);
-
-    let reply = boss
-        .call(
-            "POST",
-            "/api/peers/upgrade",
-            Some(json!({"peer": denied.signer.public().to_string()})),
-        )
-        .await;
-    assert_eq!(reply.status, 204, "{}", reply.body);
-    let (_, version) = tokio::time::timeout(wait(), denied.upgrade_request())
         .await
         .unwrap();
     assert_eq!(version, boss_version);
@@ -9095,6 +9277,22 @@ fn peer_badges_show_work_waiting_outside_task_slots() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the peer badge tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-upgrade.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer upgrade card tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

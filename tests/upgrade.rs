@@ -35,6 +35,10 @@ const LATEST: &str = "/repos/test/proofkin/releases/latest";
 const NAMED: &str = "/repos/test/proofkin/releases/tags/v0.0.2";
 const OLD: &[u8] = b"the previously installed binary";
 const NEW: &[u8] = b"proofkin 0.0.2";
+const PEER_CURRENT: &str = "0.39.0";
+const PEER_UPGRADE: &str = "0.40.0";
+const PEER_NAMED: &str = "/repos/test/proofkin/releases/tags/v0.40.0";
+const PEER_NEW: &[u8] = b"proofkin 0.40.0";
 
 fn archive_name() -> String {
     let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
@@ -91,6 +95,13 @@ impl Release {
             archive: Some(archive),
             sums: Some(sums),
         }
+    }
+
+    fn for_peer() -> Self {
+        let path = if cfg!(windows) { BINARY } else { "./proofkin" };
+        let mut release = Self::new(path, PEER_NEW);
+        release.tag = "v0.40.0";
+        release
     }
 }
 
@@ -169,7 +180,7 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
         .unwrap()
         .push((uri.path().to_owned(), agent.to_owned()));
     match uri.path() {
-        LATEST | NAMED => {
+        LATEST | NAMED | PEER_NAMED => {
             if !server.release.status.is_success() {
                 return server.release.status.into_response();
             }
@@ -233,8 +244,8 @@ async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
     let worker_profile = Profile::open_in(&profiles, "worker").unwrap();
     let boss_profile = Profile::open_in(&profiles, "boss").unwrap();
     let _running = boss_profile.lock_instance().unwrap();
-    let mut worker = peer_config("worker", "0.0.1");
-    let mut boss = peer_config("boss", "0.0.2");
+    let mut worker = peer_config("worker", PEER_CURRENT);
+    let mut boss = peer_config("boss", PEER_UPGRADE);
     worker
         .trust
         .allow(allow("boss", boss.secret_key.public(), false));
@@ -269,8 +280,30 @@ async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
+    let wait_for_consent = async |allowed| {
+        tokio::time::timeout(PEER_WAIT, async {
+            while boss.peer_can_upgrade(worker.id()) != allowed {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let assert_denied = |output: std::process::Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(
+                "To let this boss upgrade it, run `proofkin peers upgrades boss on` on it."
+            ),
+            "{stderr}"
+        );
+    };
     let list = ["peers", "list", "--profile", "worker"];
     assert!(stdout(cli(&list).output().await.unwrap()).contains("upgrades off"));
+    let ask = ["peers", "upgrade", "worker", "--profile", "boss"];
+    assert_denied(cli(&ask).output().await.unwrap());
+    assert!(boss.upgrade_activity().is_empty());
     stdout(
         cli(&["peers", "upgrades", "boss", "on", "--profile", "worker"])
             .output()
@@ -278,7 +311,7 @@ async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
             .unwrap(),
     );
     assert!(stdout(cli(&list).output().await.unwrap()).contains("upgrades on"));
-    let ask = ["peers", "upgrade", "worker", "--profile", "boss"];
+    wait_for_consent(true).await;
     assert!(stdout(cli(&ask).output().await.unwrap()).contains("Asked worker"));
     peer_report(&boss, "no release updater").await;
     stdout(
@@ -288,14 +321,14 @@ async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
             .unwrap(),
     );
     assert!(stdout(cli(&list).output().await.unwrap()).contains("upgrades off"));
-    assert!(stdout(cli(&ask).output().await.unwrap()).contains("Asked worker"));
-    peer_report(&boss, "does not allow upgrade requests from boss").await;
+    wait_for_consent(false).await;
+    assert_denied(cli(&ask).output().await.unwrap());
     assert_eq!(
         boss.upgrade_activity()
             .iter()
-            .filter(|note| note.text == "Asked worker to upgrade to v0.0.2")
+            .filter(|note| note.text == "Asked worker to upgrade to v0.40.0")
             .count(),
-        2
+        1
     );
 
     assert!(!boss_profile.reload().unwrap().config.upgrade_peers);
@@ -434,14 +467,14 @@ struct FakePeerUpdater {
 impl PeerUpdater for FakePeerUpdater {
     async fn install(&self, version: Version) -> Result<proofkin::upgrade::Restart> {
         self.github
-            .upgrade(&self.command.exe, "0.0.1")
+            .upgrade(&self.command.exe, PEER_CURRENT)
             .run(Some(version), read_fake_version)
             .await?;
         let restart = self.command.clone();
         let spawned = self.spawned.clone();
         Ok(Box::new(move || {
             restart.spawn_with(|command| {
-                assert_eq!(fs::read(&restart.exe)?, NEW);
+                assert_eq!(fs::read(&restart.exe)?, PEER_NEW);
                 spawned.lock().unwrap().push((
                     PathBuf::from(command.get_program()),
                     command.get_args().map(ToOwned::to_owned).collect(),
@@ -453,9 +486,9 @@ impl PeerUpdater for FakePeerUpdater {
 }
 
 async fn start_upgrade_pair(updater: Arc<FakePeerUpdater>, profile: &Profile) -> (Agent, Agent) {
-    let mut worker = peer_config("worker", "0.0.1");
+    let mut worker = peer_config("worker", PEER_CURRENT);
     worker.secret_key = profile.identity().unwrap();
-    let mut boss = peer_config("boss", "0.0.2");
+    let mut boss = peer_config("boss", PEER_UPGRADE);
     worker
         .trust
         .allow(allow("boss", boss.secret_key.public(), true));
@@ -482,11 +515,9 @@ async fn peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal() {
     let (_dir, exe) = installed();
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "worker").unwrap();
-    let github = GitHub::start(Release {
-        sums: Some(format!("{}  {}", "00".repeat(32), archive_name()).into_bytes()),
-        ..Release::default()
-    })
-    .await;
+    let mut release = Release::for_peer();
+    release.sums = Some(format!("{}  {}", "00".repeat(32), archive_name()).into_bytes());
+    let github = GitHub::start(release).await;
     let updater = Arc::new(FakePeerUpdater {
         github,
         command: RestartCommand {
@@ -498,7 +529,7 @@ async fn peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal() {
     });
     let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
     boss.request_peer_upgrade("worker").unwrap();
-    let why = "doesn't match v0.0.2's SHA256SUMS; nothing was changed";
+    let why = "doesn't match v0.40.0's SHA256SUMS; nothing was changed";
     peer_report(&boss, why).await;
     peer_report(&worker, why).await;
     assert_only_binary(&exe, OLD);
@@ -509,7 +540,7 @@ async fn peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal() {
     assert!(updater.spawned.lock().unwrap().is_empty());
     assert_eq!(
         updater.github.paths(),
-        [NAMED, "/archive", "/download", "/SHA256SUMS"]
+        [PEER_NAMED, "/archive", "/download", "/SHA256SUMS"]
     );
     worker.shutdown().await;
     boss.shutdown().await;
@@ -525,7 +556,7 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
         .map(OsString::from)
         .collect();
     let updater = Arc::new(FakePeerUpdater {
-        github: GitHub::start(Release::default()).await,
+        github: GitHub::start(Release::for_peer()).await,
         command: RestartCommand {
             exe: exe.clone(),
             args: args.clone(),
@@ -536,7 +567,7 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
     let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
     let active = worker.try_work_in_progress().unwrap();
     boss.request_peer_upgrade("worker").unwrap();
-    peer_report(&boss, "worker will upgrade to v0.0.2 when idle").await;
+    peer_report(&boss, "worker will upgrade to v0.40.0 when idle").await;
     assert!(boss.disconnect(worker.id()));
     tokio::time::timeout(PEER_WAIT, async {
         while !worker.peers().is_empty() {
@@ -550,10 +581,10 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
         .await
         .unwrap();
     assert_eq!(*updater.spawned.lock().unwrap(), [(exe.clone(), args)]);
-    assert_only_binary(&exe, NEW);
-    peer_report(&worker, "This agent upgraded to v0.0.2").await;
+    assert_only_binary(&exe, PEER_NEW);
+    peer_report(&worker, "This agent upgraded to v0.40.0").await;
     worker.shutdown().await;
-    let mut replacement = peer_config("worker", "0.0.2");
+    let mut replacement = peer_config("worker", PEER_UPGRADE);
     replacement.secret_key = profile.identity().unwrap();
     replacement.trust = profile.trust().unwrap();
     replacement.upgrade_profile = Some(profile);
@@ -561,24 +592,22 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
     // Both allowlists had just the endpoint ID. The local port changed at restart.
     replacement.keep_connected(Duration::from_secs(30));
     tokio::time::timeout(PEER_WAIT, async {
-        while !boss
-            .peers()
-            .iter()
-            .any(|peer| peer.id == replacement.id() && peer.version.as_deref() == Some("0.0.2"))
-        {
+        while !boss.peers().iter().any(|peer| {
+            peer.id == replacement.id() && peer.version.as_deref() == Some(PEER_UPGRADE)
+        }) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
     for text in [
-        "Asked worker to upgrade to v0.0.2",
-        "worker upgraded to v0.0.2",
-        "worker is restarting on v0.0.2",
+        "Asked worker to upgrade to v0.40.0",
+        "worker upgraded to v0.40.0",
+        "worker is restarting on v0.40.0",
     ] {
         peer_report(&boss, text).await;
     }
-    peer_report(&replacement, "This agent is restarting on v0.0.2").await;
+    peer_report(&replacement, "This agent is restarting on v0.40.0").await;
     replacement.shutdown().await;
     boss.shutdown().await;
 }

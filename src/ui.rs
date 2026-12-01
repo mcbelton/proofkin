@@ -583,6 +583,8 @@ impl Shared {
                     "name": p.name,
                     "version": p.version,
                     "older_than_boss": p.older_than(self.agent.version()),
+                    "can_upgrade": self.agent.peer_can_upgrade(p.id),
+                    "upgrade_requests": p.takes_upgrade_requests(),
                     "upgrade_to": self.agent.version(),
                     "upgrade_status": self.agent.peer_upgrade_status(p.id),
                     "private_chat": private_chat.contains(&p.id),

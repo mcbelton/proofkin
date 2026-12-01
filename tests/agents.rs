@@ -1695,7 +1695,7 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
     #[async_trait]
     impl PeerUpdater for Updater {
         async fn install(&self, version: Version) -> anyhow::Result<Restart> {
-            assert_eq!(version.to_string(), "0.0.2");
+            assert_eq!(version.to_string(), "0.40.0");
             self.0.notify_one();
             Ok(Box::new(|| Ok(())))
         }
@@ -1711,12 +1711,12 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
     let updater = Arc::new(Updater::default());
     let (worker, _we) = worker
         .start_with(|config| {
-            config.version = "0.0.1".into();
+            config.version = "0.39.0".into();
             config.updater = Some(updater.clone());
         })
         .await;
     let (boss, mut events) = boss
-        .start_with(|config| config.version = "0.0.2".into())
+        .start_with(|config| config.version = "0.40.0".into())
         .await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
