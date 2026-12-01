@@ -2102,7 +2102,7 @@ async fn refused_peer_notices_are_counted_hourly_and_ignore_stops_them() {
 #[test]
 fn the_cli_saves_lists_and_clears_ignored_peers() {
     let home = tempfile::tempdir().unwrap();
-    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
     let key = SecretKey::generate().public();
     let id = key.to_string();
     let peers = |args: &[&str]| {
