@@ -10432,6 +10432,7 @@ async fn chat_responders_mark_a_worker_that_offers_its_owner_work_iq() {
 
     let home = tempfile::tempdir().unwrap();
     let owner = Profile::open_in(home.path(), "boss").unwrap();
+    owner.save().unwrap();
     let (boss, _server) = signoff_page(owner.clone(), None).await;
     for (name, enabled, gateway) in [
         ("m365-reader", true, true),
