@@ -420,10 +420,29 @@ fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct ChatListing {
+    private_chat: HashSet<iroh::EndpointId>,
+    ignored: HashSet<String>,
+}
+
+impl ChatListing {
+    fn prune_ignored_refusals(&self, feed: &mut VecDeque<Value>) {
+        if !self.ignored.is_empty() {
+            // Only refusal notices have a `peer` field.
+            feed.retain(|item| {
+                item["peer"]
+                    .as_str()
+                    .is_none_or(|id| !self.ignored.contains(id))
+            });
+        }
+    }
+}
+
 struct Shared {
     agent: Agent,
     trust_edits: Mutex<()>,
-    listed_chat_peers: Mutex<HashSet<iroh::EndpointId>>,
+    listed_chat: Mutex<ChatListing>,
     can_invite: bool,
     info: UiInfo,
     executor: Option<Arc<dyn Executor>>,
@@ -569,7 +588,19 @@ impl Shared {
         self.push_feed(json!({ "kind": "system", "level": level, "text": text.into() }));
     }
 
-    fn peers_json(&self, private_chat: &HashSet<iroh::EndpointId>) -> Value {
+    fn chat_listing(&self) -> ChatListing {
+        // The CLI changes the saved ignores without reloading the live allowlist.
+        let saved = self.info.profile.trust().unwrap_or_else(|error| {
+            eprintln!("could not read saved ignores, using the live allowlist: {error:#}");
+            self.agent.trusted()
+        });
+        ChatListing {
+            private_chat: self.agent.private_chat_peers(),
+            ignored: saved.ignored.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn peers_json(&self, chat: &ChatListing) -> Value {
         let peers = self.agent.peers();
         let exact_effort = self.agent.exact_effort_peers();
         let chat_context = self.agent.chat_context_peers();
@@ -587,7 +618,7 @@ impl Shared {
                     "upgrade_requests": p.takes_upgrade_requests(),
                     "upgrade_to": self.agent.version(),
                     "upgrade_status": self.agent.peer_upgrade_status(p.id),
-                    "private_chat": private_chat.contains(&p.id),
+                    "private_chat": chat.private_chat.contains(&p.id),
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
                     "chat_workiq": chat_context.contains(&p.id) && chat_workiq.contains(&p.id),
@@ -666,11 +697,10 @@ impl Shared {
             let names: Vec<&str> = s.members.iter().map(String::as_str).collect();
             squads.push(json!({ "name": s.name, "members": listed(&names) }));
         }
-        let ignored: Vec<String> = allowlist.ignored.iter().map(ToString::to_string).collect();
         json!({
             "peers": peers_json,
             "trusted": trusted,
-            "ignored": ignored,
+            "ignored": chat.ignored,
             "squads": squads,
         })
     }
@@ -688,15 +718,16 @@ impl Shared {
     }
 
     fn publish_peers(&self, chat_changes_only: bool) {
-        let mut listed = self.listed_chat_peers.lock().unwrap();
-        let private_chat = self.agent.private_chat_peers();
-        if chat_changes_only && *listed == private_chat {
+        let mut listed = self.listed_chat.lock().unwrap();
+        let chat = self.chat_listing();
+        if chat_changes_only && *listed == chat {
             return;
         }
-        let mut msg = self.peers_json(&private_chat);
+        chat.prune_ignored_refusals(&mut self.feed.lock().unwrap());
+        let mut msg = self.peers_json(&chat);
         msg["type"] = json!("peers");
         self.send(msg);
-        *listed = private_chat;
+        *listed = chat;
     }
 
     /// This agent changed (e.g. its models): pages show it again.
@@ -1106,7 +1137,7 @@ async fn start_inner(
     let shared = Arc::new(Shared {
         agent,
         trust_edits: Mutex::new(()),
-        listed_chat_peers: Mutex::default(),
+        listed_chat: Mutex::default(),
         can_invite: invites.is_some() && info.profile.config.owner.is_none(),
         info,
         executor,
@@ -1170,8 +1201,8 @@ async fn start_inner(
 
     let pump = shared.clone();
     tokio::spawn(async move {
-        // A CLI edit doesn't change connections or emit an agent event. Refresh the
-        // recipient list on already-open pages without reloading the live allowlist.
+        // A CLI edit doesn't emit an agent event. Refresh chat recipients and ignored
+        // refusals on open pages without reloading the live allowlist.
         let mut chat_grants = tokio::time::interval(Duration::from_secs(1));
         chat_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1997,9 +2028,14 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
 }
 
 async fn state(State(s): State<AppState>) -> Json<Value> {
-    let mut v = s.peers_json(&s.agent.private_chat_peers());
+    let chat = s.chat_listing();
+    let mut v = s.peers_json(&chat);
     v["me"] = s.me_json();
-    v["feed"] = json!(s.feed.lock().unwrap().iter().cloned().collect::<Vec<_>>());
+    v["feed"] = {
+        let mut feed = s.feed.lock().unwrap();
+        chat.prune_ignored_refusals(&mut feed);
+        json!(*feed)
+    };
     v["tasks"] = json!(s.tasks.lock().unwrap().clone());
     v["approvals"] = approvals_json(&s);
     v["builtin_checks"] = crate::spec::BUILT_IN_CHECKS

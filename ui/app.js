@@ -749,6 +749,14 @@ function resolvedRefusal(peer) {
 }
 
 function hideResolvedRefusals() {
+  if (state.ignored.length) {
+    const remaining = state.feed.filter((item) => !state.ignored.includes(item.peer));
+    if (remaining.length !== state.feed.length) {
+      state.feed = remaining;
+      renderFeed();
+      return;
+    }
+  }
   for (const actions of document.querySelectorAll("#feed .feed-peer-actions")) {
     if (resolvedRefusal(actions.dataset.peer)) actions.remove();
   }
@@ -817,6 +825,7 @@ function renderFeed() {
 }
 
 function appendFeed(item) {
+  if (state.ignored.includes(item.peer)) return;
   state.feed.push(item);
   const feed = $("#feed");
   const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
@@ -833,7 +842,7 @@ function appendFeed(item) {
 // ---------- chat conversations ----------
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
-  source: null, lookup: null,
+  source: null, ask: null, lookup: null, lookupTexts: new Map(),
   m365: { account: null, agents: [] }, thread: { id: null, turns: [] },
 };
 const PRIVATE_CHAT = "/api/private-chat";
@@ -981,6 +990,17 @@ function renderWorkiqConversation() {
   log.scrollTop = log.scrollHeight;
 }
 
+const chatOptionSignatures = new WeakMap();
+
+function syncChatOptions(select, options, value) {
+  const signature = JSON.stringify(options);
+  if (chatOptionSignatures.get(select) !== signature) {
+    select.replaceChildren(...modelOptionNodes(options));
+    chatOptionSignatures.set(select, signature);
+  }
+  if (select.value !== value) select.value = value;
+}
+
 function renderChatAsk() {
   const targets = chatAskTargets();
   const responder = $("#chat-responder");
@@ -988,43 +1008,41 @@ function renderChatAsk() {
   const effort = $("#chat-effort");
   const key = responder.value;
   const chosen = targets.get(key);
-  const m365 = chosen?.workiq;
-  const options = [el("option", { value: "", text: targets.size ? "Choose a responder" : "No responders available" })];
+  const m365 = Boolean(chosen?.workiq);
+  const options = [{ value: "", text: targets.size ? "Choose a responder" : "No responders available" }];
   for (const [value, { agent, name, provider, workiq }] of targets) {
     const note = agent?.chat_workiq && provider !== "codex" ? " - uses Microsoft 365 (Work IQ)" : "";
-    options.push(el("option", { value, text: workiq ? name : `${name} (${providerLabel(provider)})${note}` }));
+    options.push({ value, text: workiq ? name : `${name} (${providerLabel(provider)})${note}` });
   }
   if (key && !chosen && !isWorkiqResponder(key)) {
     const [target, provider] = key.split(":");
     const name = target === "local" ? "This agent" : chatName(target);
-    options.push(el("option", { value: key, text: `${name} (${providerLabel(provider)}, unavailable)`, disabled: true }));
+    options.push({ value: key, text: `${name} (${providerLabel(provider)}, unavailable)`, disabled: true });
   }
-  responder.replaceChildren(...options);
-  responder.value = m365 || !isWorkiqResponder(key) ? key : "";
+  syncChatOptions(responder, options, m365 || !isWorkiqResponder(key) ? key : "");
   const pick = chosen && !m365 && chatModelOptions(chosen.agent, chosen.provider, { model: model.value, effort: effort.value });
   if (pick) {
-    model.replaceChildren(...modelOptionNodes(pick.models));
-    model.value = pick.model;
-    effort.replaceChildren(...modelOptionNodes(pick.efforts));
-    effort.value = pick.effort;
+    syncChatOptions(model, pick.models, pick.model);
+    syncChatOptions(effort, pick.efforts, pick.effort);
   }
   const busy = authLost || composerBusy;
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
-  model.parentElement.hidden = effort.parentElement.hidden = Boolean(m365);
+  model.parentElement.hidden = effort.parentElement.hidden = m365;
   const newConversation = $("#chat-new-ask");
   newConversation.hidden = !m365;
   newConversation.disabled = busy || chat.thread.id === null;
-  $("#chat-lookup-options").hidden = Boolean(m365) || authLost;
-  if (m365) clearChatLookup();
-  const previewReady = m365 || updateChatLookup(chosen?.target);
-  const send = $("#send-btn");
-  send.disabled = busy || !(m365 || pick?.valid) || !previewReady;
-  send.querySelector("span").textContent = composerBusy ? (m365 ? "Asking…" : "Sending…")
-    : m365 ? "Ask Microsoft 365" : "Ask agent";
+  $("#chat-lookup-options").hidden = m365 || authLost;
+  $("#chat-lookup").disabled = busy;
+  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: m365 || pick.valid } : null;
+  if (m365) {
+    cancelChatLookup();
+    showChatLookup("");
+  }
+  updateChatQuestion();
   const log = $("#ask-feed");
-  const show = Boolean(m365) && !authLost;
+  const show = m365 && !authLost;
   const opening = show && log.hidden;
   log.hidden = !show;
   $("#feed").hidden = show;
@@ -1046,62 +1064,87 @@ function renderChatAsk() {
   if (note.textContent !== audience) note.textContent = audience;
 }
 
-function clearChatLookup() {
+function updateChatQuestion(typing = false) {
+  const { responder, target, m365, canAsk } = chat.ask ?? {};
+  const { ready, pending } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
+  const send = $("#send-btn");
+  const label = send.querySelector("span");
+  const text = composerBusy ? (m365 ? "Asking…" : "Sending…")
+    : m365 ? "Ask Microsoft 365" : pending ? "Checking…" : "Ask agent";
+  send.disabled = authLost || composerBusy || !canAsk || !ready;
+  if (label.textContent !== text) label.textContent = text;
+}
+
+function cancelChatLookup() {
   if (!chat.lookup) return;
   clearTimeout(chat.lookup.timer);
   chat.lookup.controller.abort();
   chat.lookup = null;
-  $("#chat-lookup-preview").textContent = "";
-  $("#chat-lookup-error").textContent = "";
-  $("#chat-lookup-error").hidden = true;
 }
 
-function updateChatLookup(target) {
-  const box = $("#chat-lookup");
+function clearChatLookup() {
+  cancelChatLookup();
+  chat.lookupTexts.clear();
+  showChatLookup("");
+}
+
+function showChatLookup(message, updating = false, problem = "") {
   const note = $("#chat-lookup-preview");
   const errorNote = $("#chat-lookup-error");
-  box.disabled = composerBusy || authLost;
-  const prompt = $("#chat-input").value.trim();
-  let message = "Choose a responder and write a question to see what the lookup sends.";
-  let problem = "";
-  let ready = true;
-  if (!box.checked || !prompt || !target || authLost) {
-    clearChatLookup();
-    if (!box.checked) message = "No peer will receive a context lookup.";
-  } else {
-    if (chat.lookup?.target !== target || chat.lookup?.prompt !== prompt || chat.lookup?.peers !== state.peers) {
-      clearChatLookup();
-      const preview = { target, prompt, peers: state.peers, controller: new AbortController() };
-      chat.lookup = preview;
-      preview.timer = setTimeout(async () => {
-        try {
-          preview.result = await api("/api/chat/context-preview", {
-            method: "POST",
-            body: JSON.stringify({ target, prompt }),
-            signal: preview.controller.signal,
-          });
-        } catch (error) {
-          preview.error = error.message;
-        }
-        if (chat.lookup === preview) renderChatAsk();
-      }, 250);
-    }
-    const { result, error } = chat.lookup;
-    ready = Boolean(result);
-    if (result?.peers.length) {
-      message = `Looks up context: the hashed words ${result.words.join(", ")} go to ${result.peers.map(chatName).join(", ")}. A peer can guess common words from them.`;
-    } else if (result) {
-      message = result.words.length ? "No connected peers are available for this context lookup."
-        : "No words to look up in this question.";
-    } else {
-      message = error ? "Untick the lookup to ask without it, or tick it again to retry." : "Checking what the lookup sends...";
-      problem = error ?? "";
-    }
-  }
   if (note.textContent !== message) note.textContent = message;
+  const busy = String(updating);
+  if (note.ariaBusy !== busy) note.ariaBusy = busy;
   if (errorNote.textContent !== problem) errorNote.textContent = problem;
   errorNote.hidden = !problem;
-  return ready;
+}
+
+function updateChatLookup(responder, target, typing) {
+  const checked = $("#chat-lookup").checked;
+  const prompt = $("#chat-input").value.trim();
+  if (!checked || !prompt || !target || authLost) {
+    cancelChatLookup();
+    showChatLookup(checked ? "Choose a responder and write a question to see what the lookup sends."
+      : "No peer will receive a context lookup.");
+    return { ready: true, pending: false };
+  }
+  // Context sources need not be responders: even a peer without a data share may be asked.
+  const peers = state.peers.filter((peer) => peer.chat_context).map((peer) => peer.id).sort().join(",");
+  const current = chat.lookup;
+  if (!current || current.responder !== responder || current.prompt !== prompt || current.peers !== peers
+      || (typing && current.timer !== null)) {
+    cancelChatLookup();
+    const preview = { responder, target, prompt, peers, controller: new AbortController() };
+    chat.lookup = preview;
+    preview.timer = setTimeout(async () => {
+      preview.timer = null;
+      try {
+        preview.result = await api("/api/chat/context-preview", {
+          method: "POST",
+          body: JSON.stringify({ target, prompt }),
+          signal: preview.controller.signal,
+        });
+      } catch (error) {
+        preview.error = error.message;
+      }
+      if (chat.lookup === preview) updateChatQuestion();
+    }, 400);
+  }
+  const { result, error } = chat.lookup;
+  const pending = !result && error === undefined;
+  if (result) {
+    const message = result.peers.length
+      ? `Looks up context: the hashed words ${result.words.join(", ")} go to ${result.peers.map(chatName).join(", ")}. A peer can guess common words from them.`
+      : result.words.length ? "No connected peers are available for this context lookup."
+        : "No words to look up in this question.";
+    chat.lookupTexts.set(responder, message);
+    showChatLookup(message);
+  } else if (pending) {
+    const last = chat.lookupTexts.get(responder);
+    showChatLookup(last ?? "Checking what the lookup sends...", last !== undefined);
+  } else {
+    showChatLookup("Untick the lookup to ask without it, or tick it again to retry.", false, error);
+  }
+  return { ready: Boolean(result), pending };
 }
 
 // Only populate this panel from the one response. It never feeds history or a later question.
@@ -5445,9 +5488,11 @@ function updateComposer() {
       ? "No provider here yet: connect a peer that runs one, or create a digital worker (it runs on your own sign-ins)"
       : "Describe the task, e.g. “Add unit tests for the parser module”";
   $("#composer-label").textContent = plan ? "Plan" : "Task prompt";
-  $("#send-btn").querySelector("span").textContent = plan ? "Run plan" : task ? "Run"
-    : composerBusy ? "Sending…" : asking ? "Ask agent" : "Send";
-  $("#send-btn").disabled = authLost || composerBusy || noProviders || (task && !$("#target").value);
+  if (!asking) {
+    $("#send-btn").querySelector("span").textContent = plan ? "Run plan" : task ? "Run"
+      : composerBusy ? "Sending…" : "Send";
+    $("#send-btn").disabled = authLost || composerBusy || noProviders || (task && !$("#target").value);
+  }
   if (chatting) {
     renderChatPicker();
     renderChatRecipients();
@@ -6109,7 +6154,7 @@ function init() {
     updateChatAudience();
   });
   $("#chat-input").addEventListener("input", () => {
-    if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
+    if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
   });
   $("#chat-input").addEventListener("keydown", (press) => {
     const { key: pressed, isComposing, shiftKey } = press;

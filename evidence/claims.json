@@ -61,10 +61,12 @@
     {
       "id": "NET-REFUSALS",
       "area": "network",
-      "claim": "The first refused connection from a peer gets an activity notice per agent start. Further refusals are counted and reported at most hourly. Ignore in the feed and proofkin peers ignore save the key as ignored, peers list shows it, and allowing it clears the ignore. An ignored peer's ordinary connections are refused without notices.",
+      "claim": "The first refused connection from a peer gets an activity notice per agent start. Further refusals are counted and reported at most hourly. Ignore in the feed and proofkin peers ignore save the key as ignored, peers list shows it, and allowing it clears the ignore. An ignored peer's ordinary connections are refused without notices, and its earlier refusals leave open pages and later state snapshots. Other entries stay. Allowlisting leaves the peer's existing refusal entries in the feed but removes their buttons.",
       "tests": [
         "ui::refused_peer_notices_are_counted_hourly_and_ignore_stops_them",
-        "ui::the_cli_saves_lists_and_clears_ignored_peers"
+        "ui::the_cli_saves_lists_and_clears_ignored_peers",
+        "ui::cli_ignore_removes_refusals_from_state_and_updates_open_pages",
+        "ui::the_feed_removes_ignored_refusals_but_keeps_allowlisted_ones_without_buttons"
       ]
     },
     {
@@ -175,7 +177,7 @@
     {
       "id": "CHAT-4",
       "area": "chat",
-      "claim": "Ask an agent previews the words it would hash and the peers it would ask, warns that peers can guess common words from the hashes, and sends no query when the lookup is off. It searches opted-in text on connected source peers, shows only relevant lines with authorized source references, and checks the requester and selected responder against live and saved grants and shares at the source, including just before releasing excerpts, without an owner exception. Missing, revoked, or offline context is unavailable and is never replayed, stored, announced, logged, or dispatched to a model. Codex questions skip the profile's Codex config, keep its sign-in, and use a read-only sandbox without shell, patch, web search, or network access; ordinary Codex tasks are unchanged.",
+      "claim": "Ask an agent previews the words it would hash and the peers it would ask, warns that peers can guess common words from the hashes, and sends no query when the lookup is off. Typing keeps the dropdowns in place and the last preview marked as updating. It checks 400 ms after the last edit, only refreshes on peer updates that change the connected context-source IDs, and sends only with a preview for the current question when lookup is on. It searches opted-in text on connected source peers, shows only relevant lines with authorized source references, and checks the requester and selected responder against live and saved grants and shares at the source, including just before releasing excerpts, without an owner exception. Missing, revoked, or offline context is unavailable and is never replayed, stored, announced, logged, or dispatched to a model. Codex questions skip the profile's Codex config, keep its sign-in, and use a read-only sandbox without shell, patch, web search, or network access; ordinary Codex tasks are unchanged.",
       "tests": [
         "bridge::codex_questions_ignore_user_config_without_changing_tasks",
         "ui::chat_context_preview_shows_the_words_to_hash_and_the_candidate_peers",

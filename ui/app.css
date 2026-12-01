@@ -300,6 +300,8 @@ textarea { resize: vertical; }
 #chat-recipient-options { display: flex; max-height: 6rem; overflow-y: auto; padding: 3px; }
 #chat-recipient-options .mcp-chip { overflow-wrap: anywhere; }
 .chat-audience { max-height: 4.5rem; overflow-y: auto; overflow-wrap: anywhere; }
+.chat-lookup-status { visibility: hidden; }
+#chat-lookup-options:has(#chat-lookup-preview[aria-busy="true"]) .chat-lookup-status { visibility: visible; }
 .chat-ask-options { padding: 2px 0; }
 .chat-ask-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
 .chat-ask-field select { max-width: 100%; text-overflow: ellipsis; }

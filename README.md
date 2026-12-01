@@ -3261,10 +3261,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   The feed reports a refused connection from an unknown peer once when it first tries
   after each agent start, then at most once an hour with a count of the retries. Choose
-  **Ignore** next to **Allowlist…** to keep refusing it without notices. The web action
-  takes effect at once. `proofkin peers ignore <id>` also silences the feed for a refused
-  peer and saves the change in the profile. `proofkin peers list` shows ignored IDs.
-  Allowlisting a peer clears its ignore.
+  **Ignore** next to **Allowlist…** to remove that peer's refusals from the feed and keep
+  refusing it without notices. `proofkin peers ignore <id>` does the same on open pages
+  and when you reload. `proofkin peers list` shows ignored IDs. Allowlisting a peer clears
+  its ignore; existing refusal notices for a peer you haven't ignored stay in the feed,
+  but lose their buttons.
 
   The same dialog sets a peer's Microsoft 365 grant, as `peers allow --m365` does: tick
   **Let this peer receive Microsoft 365 content (Work IQ)** and enter the sensitivity labels
@@ -3388,10 +3389,15 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   worker that you allowed to use Work IQ, it uses your account, not the worker's.
 
   For model responders, **Look up context in peers' shared notes** is on by default.
-  Before you send, the composer lists the words it hashes and the peers it would ask. Eligible sources get
-  unsalted SHA-256 hashes of up to 16 topic words, not the full question or any chat
-  history. A peer can guess common words by hashing a word list. Untick the box to ask
-  without the lookup; no peer gets a context query.
+  After you pause typing for 400 ms, the composer previews the words it hashes and the
+  peers it would ask. The responder, model and reasoning choices stay in place as you type.
+  The last preview for the responder stays visible, marked **Updating…**, and the button
+  says **Checking…** while the new preview loads. With lookup on, you can send only after
+  the preview matches your question. A change to which connected peers can receive the lookup
+  refreshes the preview; a change in peer load doesn't.
+  Eligible sources get unsalted SHA-256 hashes of up to 16 topic words, not the full
+  question or any chat history. A peer can guess common words by hashing a word list.
+  Untick the box to ask without the lookup; no peer gets a context query.
 
   To make notes searchable, put UTF-8 `.txt` or `.md` files directly in a `chat-context`
   folder at the root of a share (including `data`). Publish only notes suitable for that
