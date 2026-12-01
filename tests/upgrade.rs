@@ -1,9 +1,11 @@
 use std::convert::Infallible;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::body::Body;
@@ -11,11 +13,15 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Json, Router};
-use proofkin::Profile;
-use proofkin::upgrade::{Upgrade, try_binary};
+use iroh::SecretKey;
+use iroh::endpoint::presets;
+use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
+use proofkin::upgrade::{PeerUpdater, RestartCommand, Upgrade, Version, try_binary};
+use proofkin::{Access, Agent, AgentConfig, Network, Profile, TrustedPeer};
 use reqwest::Url;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
 const TARGET: &str = env!("PROOFKIN_TARGET");
@@ -202,9 +208,11 @@ fn installed() -> (tempfile::TempDir, PathBuf) {
 
 fn assert_only_binary(exe: &Path, contents: &[u8]) {
     assert_eq!(fs::read(exe).unwrap(), contents);
+    let lease = format!("{BINARY}.upgrade.lock");
     let files: Vec<_> = fs::read_dir(exe.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != &lease)
         .collect();
     assert_eq!(files, [BINARY]);
 }
@@ -216,6 +224,362 @@ async fn read_fake_version(path: &Path) -> Result<String> {
 
 async fn unexpected_try(_: &Path) -> Result<String> {
     panic!("the candidate should not be run")
+}
+
+#[tokio::test]
+async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    let worker_profile = Profile::open_in(&profiles, "worker").unwrap();
+    let boss_profile = Profile::open_in(&profiles, "boss").unwrap();
+    let _running = boss_profile.lock_instance().unwrap();
+    let mut worker = peer_config("worker", "0.0.1");
+    let mut boss = peer_config("boss", "0.0.2");
+    worker
+        .trust
+        .allow(allow("boss", boss.secret_key.public(), false));
+    boss.trust
+        .allow(allow("worker", worker.secret_key.public(), false));
+    worker.trust.save(&worker_profile.trust_path()).unwrap();
+    boss.trust.save(&boss_profile.trust_path()).unwrap();
+    worker.upgrade_profile = Some(worker_profile.clone());
+    boss.upgrade_profile = Some(boss_profile.clone());
+    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
+    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    tokio::time::timeout(PEER_WAIT, async {
+        while boss.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let cli = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(EXE);
+        command.env("PROOFKIN_HOME", home.path());
+        command.args(args).kill_on_drop(true);
+        command
+    };
+    let stdout = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let list = ["peers", "list", "--profile", "worker"];
+    assert!(stdout(cli(&list).output().await.unwrap()).contains("upgrades off"));
+    stdout(
+        cli(&["peers", "upgrades", "boss", "on", "--profile", "worker"])
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert!(stdout(cli(&list).output().await.unwrap()).contains("upgrades on"));
+    let ask = ["peers", "upgrade", "worker", "--profile", "boss"];
+    assert!(stdout(cli(&ask).output().await.unwrap()).contains("Asked worker"));
+    peer_report(&boss, "no release updater").await;
+    stdout(
+        cli(&["peers", "upgrades", "boss", "off", "--profile", "worker"])
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert!(stdout(cli(&list).output().await.unwrap()).contains("upgrades off"));
+    assert!(stdout(cli(&ask).output().await.unwrap()).contains("Asked worker"));
+    peer_report(&boss, "does not allow upgrade requests from boss").await;
+    assert_eq!(
+        boss.upgrade_activity()
+            .iter()
+            .filter(|note| note.text == "Asked worker to upgrade to v0.0.2")
+            .count(),
+        2
+    );
+
+    assert!(!boss_profile.reload().unwrap().config.upgrade_peers);
+    stdout(
+        cli(&["plans", "upgrade-peers", "on", "--profile", "boss"])
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert!(boss_profile.reload().unwrap().config.upgrade_peers);
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+const PEER_WAIT: Duration = Duration::from_secs(15);
+
+fn peer_config(name: &str, version: &str) -> AgentConfig {
+    let mut config = AgentConfig::new(name, SecretKey::generate());
+    config.version = version.into();
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config
+}
+
+fn allow(name: &str, id: iroh::EndpointId, can_upgrade: bool) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: true,
+        can_upgrade,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+async fn peer_report(agent: &Agent, text: &str) {
+    tokio::time::timeout(PEER_WAIT, async {
+        while !agent
+            .upgrade_activity()
+            .iter()
+            .any(|note| note.text.contains(text))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {text:?} in {:?}", agent.upgrade_activity()));
+}
+
+#[tokio::test]
+async fn peer_upgrade_refuses_without_consent_a_newer_version_or_a_release_updater() {
+    let key = SecretKey::generate();
+    let mut config = peer_config("worker", "0.0.1");
+    config.trust.allow(allow("boss", key.public(), false));
+    let (worker, _events) = Agent::bind(config).await.unwrap();
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(key.clone())
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let conn = tokio::time::timeout(PEER_WAIT, endpoint.connect(worker.addr(), ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let hello = serde_json::from_value(json!({
+        "type": "hello", "name": "boss", "addr": endpoint.addr(), "version": "0.0.2",
+    }))
+    .unwrap();
+    write_message(&mut send, &hello).await.unwrap();
+    let mut lines = BufReader::new(recv).lines();
+    for (request_id, (version, reason)) in [
+        ("0.0.2", "does not allow upgrade requests from boss"),
+        ("0.0.0", "not newer than v0.0.1"),
+        ("v0.0.1", "not newer than v0.0.1"),
+        ("0.0.2", "no release updater"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request_id = request_id as u64;
+        if request_id == 1 {
+            worker.allow(allow("boss", key.public(), true));
+        }
+        write_message(
+            &mut send,
+            &Message::UpgradeRequest {
+                request_id,
+                version: version.into(),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(PEER_WAIT, async {
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                if let Message::UpgradeStatus {
+                    request_id: got,
+                    status,
+                } = serde_json::from_str(&line).unwrap()
+                {
+                    assert_eq!(got, request_id);
+                    let UpgradeStatus::Refused { reason: text } = status else {
+                        panic!("unexpected status: {status:?}");
+                    };
+                    assert!(text.contains(reason), "{text}");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        peer_report(&worker, reason).await;
+    }
+    worker.shutdown().await;
+    endpoint.close().await;
+}
+
+type Spawned = (PathBuf, Vec<OsString>);
+
+struct FakePeerUpdater {
+    github: GitHub,
+    command: RestartCommand,
+    spawned: Arc<Mutex<Vec<Spawned>>>,
+}
+
+#[async_trait::async_trait]
+impl PeerUpdater for FakePeerUpdater {
+    async fn install(&self, version: Version) -> Result<proofkin::upgrade::Restart> {
+        self.github
+            .upgrade(&self.command.exe, "0.0.1")
+            .run(Some(version), read_fake_version)
+            .await?;
+        let restart = self.command.clone();
+        let spawned = self.spawned.clone();
+        Ok(Box::new(move || {
+            restart.spawn_with(|command| {
+                assert_eq!(fs::read(&restart.exe)?, NEW);
+                spawned.lock().unwrap().push((
+                    PathBuf::from(command.get_program()),
+                    command.get_args().map(ToOwned::to_owned).collect(),
+                ));
+                Ok(())
+            })
+        }))
+    }
+}
+
+async fn start_upgrade_pair(updater: Arc<FakePeerUpdater>, profile: &Profile) -> (Agent, Agent) {
+    let mut worker = peer_config("worker", "0.0.1");
+    worker.secret_key = profile.identity().unwrap();
+    let mut boss = peer_config("boss", "0.0.2");
+    worker
+        .trust
+        .allow(allow("boss", boss.secret_key.public(), true));
+    boss.trust
+        .allow(allow("worker", worker.secret_key.public(), false));
+    worker.trust.save(&profile.trust_path()).unwrap();
+    worker.upgrade_profile = Some(profile.clone());
+    worker.updater = Some(updater);
+    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
+    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    tokio::time::timeout(PEER_WAIT, async {
+        while boss.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (boss, worker)
+}
+
+#[tokio::test]
+async fn peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let github = GitHub::start(Release {
+        sums: Some(format!("{}  {}", "00".repeat(32), archive_name()).into_bytes()),
+        ..Release::default()
+    })
+    .await;
+    let updater = Arc::new(FakePeerUpdater {
+        github,
+        command: RestartCommand {
+            exe: exe.clone(),
+            args: Vec::new(),
+            profile: profile.name.clone(),
+        },
+        spawned: Arc::default(),
+    });
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    let why = "doesn't match v0.0.2's SHA256SUMS; nothing was changed";
+    peer_report(&boss, why).await;
+    peer_report(&worker, why).await;
+    assert_only_binary(&exe, OLD);
+    assert!(
+        !exe.with_file_name(format!("{BINARY}.upgrade.lock"))
+            .exists()
+    );
+    assert!(updater.spawned.lock().unwrap().is_empty());
+    assert_eq!(
+        updater.github.paths(),
+        [NAMED, "/archive", "/download", "/SHA256SUMS"]
+    );
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let args: Vec<OsString> = ["--name", "worker", "--workspace", "some folder", "--serve"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let updater = Arc::new(FakePeerUpdater {
+        github: GitHub::start(Release::default()).await,
+        command: RestartCommand {
+            exe: exe.clone(),
+            args: args.clone(),
+            profile: profile.name.clone(),
+        },
+        spawned: Arc::default(),
+    });
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    let active = worker.try_work_in_progress().unwrap();
+    boss.request_peer_upgrade("worker").unwrap();
+    peer_report(&boss, "worker will upgrade to v0.0.2 when idle").await;
+    assert!(boss.disconnect(worker.id()));
+    tokio::time::timeout(PEER_WAIT, async {
+        while !worker.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(active);
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    assert_eq!(*updater.spawned.lock().unwrap(), [(exe.clone(), args)]);
+    assert_only_binary(&exe, NEW);
+    peer_report(&worker, "This agent upgraded to v0.0.2").await;
+    worker.shutdown().await;
+    let mut replacement = peer_config("worker", "0.0.2");
+    replacement.secret_key = profile.identity().unwrap();
+    replacement.trust = profile.trust().unwrap();
+    replacement.upgrade_profile = Some(profile);
+    let (replacement, _events) = Agent::bind(replacement).await.unwrap();
+    // Both allowlists had just the endpoint ID. The local port changed at restart.
+    replacement.keep_connected(Duration::from_secs(30));
+    tokio::time::timeout(PEER_WAIT, async {
+        while !boss
+            .peers()
+            .iter()
+            .any(|peer| peer.id == replacement.id() && peer.version.as_deref() == Some("0.0.2"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for text in [
+        "Asked worker to upgrade to v0.0.2",
+        "worker upgraded to v0.0.2",
+        "worker is restarting on v0.0.2",
+    ] {
+        peer_report(&boss, text).await;
+    }
+    peer_report(&replacement, "This agent is restarting on v0.0.2").await;
+    replacement.shutdown().await;
+    boss.shutdown().await;
 }
 
 #[tokio::test]
@@ -454,6 +818,40 @@ async fn a_failed_swap_keeps_the_old_executable_at_its_path() {
 }
 
 #[tokio::test]
+async fn simultaneous_upgrades_cannot_replace_each_others_verified_candidate() {
+    let (_dir, exe) = installed();
+    let first = GitHub::start(Release::default()).await;
+    let second = GitHub::start(Release::default()).await;
+    let (trying, candidate_ready) = tokio::sync::oneshot::channel();
+    let (release, can_install) = tokio::sync::oneshot::channel();
+    let first = first.upgrade(&exe, "0.0.1").run(None, async move |path| {
+        trying.send(()).unwrap();
+        can_install.await.unwrap();
+        read_fake_version(path).await
+    });
+    let second = async {
+        candidate_ready.await.unwrap();
+        let error = second
+            .upgrade(&exe, "0.0.1")
+            .run(None, unexpected_try)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("being upgraded by another proofkin process")
+        );
+        assert_eq!(fs::read(&exe).unwrap(), OLD);
+        release.send(()).unwrap();
+    };
+    let (installed, ()) = tokio::time::timeout(PEER_WAIT, async { tokio::join!(first, second) })
+        .await
+        .unwrap();
+    installed.unwrap();
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
 async fn a_staged_binary_left_by_an_interrupted_upgrade_is_replaced() {
     let (_dir, exe) = installed();
     fs::write(
@@ -493,7 +891,7 @@ async fn a_windows_binary_in_use_is_replaced_and_cleaned_up_next_time() {
         .unwrap()
         .map(|entry| entry.unwrap())
         .collect();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3); // the executable, backup and install lock
     let backup = entries
         .into_iter()
         .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))

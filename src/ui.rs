@@ -541,9 +541,23 @@ impl Shared {
             .unwrap_or_else(|_| self.info.profile.clone())
     }
 
-    fn push_feed(&self, mut item: Value) {
+    fn push_feed(&self, item: Value) {
+        self.push_feed_at(item, now_ms());
+    }
+
+    fn upgrade_feed(&self, activity: crate::agent::UpgradeActivity) {
+        self.push_feed_at(
+            json!({
+                "kind": "system", "level": if activity.warn { "warn" } else { "info" },
+                "text": activity.text,
+            }),
+            activity.at,
+        );
+    }
+
+    fn push_feed_at(&self, mut item: Value, at: u128) {
         item["id"] = json!(self.next_feed_id.fetch_add(1, Ordering::Relaxed));
-        item["ts"] = json!(now_ms());
+        item["ts"] = json!(at);
         {
             let mut feed = self.feed.lock().unwrap();
             feed.push_back(item.clone());
@@ -571,7 +585,9 @@ impl Shared {
                     "short": p.id.fmt_short().to_string(),
                     "name": p.name,
                     "version": p.version,
-                    "older_than_boss": p.older_than_boss(),
+                    "older_than_boss": p.older_than(self.agent.version()),
+                    "upgrade_to": self.agent.version(),
+                    "upgrade_status": self.agent.peer_upgrade_status(p.id),
                     "private_chat": private_chat.contains(&p.id),
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
@@ -1105,6 +1121,11 @@ async fn start_inner(
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
     });
+    let history = shared.agent.upgrade_activity();
+    let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
+    for event in history {
+        shared.upgrade_feed(event);
+    }
     let retries = automatic_resumes(&shared);
     let _ = shared.auto_resumes.set(retries.clone());
     watch_keep_awake(&shared);
@@ -1205,6 +1226,12 @@ async fn start_inner(
                 }
                 Event::PeerBusy { .. } | Event::PeerModels { .. } => pump.broadcast_peers(),
                 Event::ModelsChanged => pump.broadcast_me(),
+                Event::PeerUpgrade(activity) => {
+                    if activity.sequence > last_upgrade_event {
+                        pump.upgrade_feed(activity);
+                    }
+                    pump.broadcast_peers();
+                }
                 Event::Catalog { name, entries, .. } => {
                     if entries > 0 {
                         pump.system(
@@ -1357,7 +1384,12 @@ async fn start_inner(
         .route("/api/tasks", post(create_task).delete(clear_tasks))
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/audit", get(audit))
+        .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/plans", post(create_plan))
+        .route(
+            "/api/plans/upgrade-peers",
+            get(upgrade_peers_setting).put(change_upgrade_peers_setting),
+        )
         .route(
             "/api/plans/keep-awake",
             get(keep_awake_setting).put(change_keep_awake_setting),
@@ -2139,6 +2171,7 @@ fn start_task_with(
             Route::Peer(peer.id, peer.name)
         }
     };
+    let active = s.agent.try_work_in_progress().map_err(bad_request)?;
     let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let target = match &route {
         Route::Local(_) => "this agent".to_owned(),
@@ -2159,6 +2192,7 @@ fn start_task_with(
 
     let shared = s.clone();
     let handle = tokio::spawn(async move {
+        let _work = active;
         let started = crate::runs::unix_now();
         let settled = match route {
             Route::Local(executor) => {
@@ -2802,6 +2836,10 @@ fn start_plan(
     text: String,
     via: Option<&'static str>,
 ) -> Result<StartedPlan, String> {
+    let active = s
+        .agent
+        .try_work_in_progress()
+        .map_err(|error| error.to_string())?;
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();
     tracker::check_plan(&profile, &plan).map_err(|err| format!("{err:#}"))?;
@@ -2847,7 +2885,15 @@ fn start_plan(
         steps: ids.clone(),
         ..PlanProgress::default()
     };
-    let done = spawn_plan(s, plan, ready, recipients, work, progress, false);
+    let done = spawn_plan(
+        s,
+        plan,
+        ready,
+        recipients,
+        work,
+        progress,
+        PlanStart::New(active),
+    );
     s.system(
         "task",
         format!(
@@ -2867,6 +2913,39 @@ fn start_plan(
 #[serde(deny_unknown_fields)]
 struct PlanSetting {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerUpgradeBody {
+    peer: String,
+}
+
+async fn request_peer_upgrade(
+    State(s): State<AppState>,
+    Json(body): Json<PeerUpgradeBody>,
+) -> Result<StatusCode, ApiError> {
+    s.agent
+        .request_peer_upgrade(&body.peer)
+        .map_err(bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn upgrade_peers_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.upgrade_peers })))
+}
+
+async fn change_upgrade_peers_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_upgrade_peers(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
 async fn auto_resume_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -3047,6 +3126,10 @@ async fn resume_run(
 /// show as they ended there, the others as they go. Refused if the stopped run is being
 /// resumed already.
 fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<StartedPlan, String> {
+    let active = s
+        .agent
+        .try_work_in_progress()
+        .map_err(|error| error.to_string())?;
     let crate::resume::ReadyResume {
         resumed,
         ready,
@@ -3123,7 +3206,15 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         s.send(json!({ "type": "task", "task": view }));
     }
     let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
-    let done = spawn_plan(s, resumed.plan, ready, recipients, work, progress, false);
+    let done = spawn_plan(
+        s,
+        resumed.plan,
+        ready,
+        recipients,
+        work,
+        progress,
+        PlanStart::New(active),
+    );
     if let Some(automatic) = automatic {
         s.system("task", automatic.message);
     } else {
@@ -3142,10 +3233,15 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
     })
 }
 
+enum PlanStart {
+    New(tokio::sync::OwnedRwLockReadGuard<()>),
+    Restarted,
+}
+
 struct PlanLaunch {
     cancellation: RunCancellation,
     saved: watch::Sender<Option<Result<PlanEnd, String>>>,
-    restarted: bool,
+    start: PlanStart,
 }
 
 /// Registers Cancel for every unfinished step before its runner can finish any of them.
@@ -3156,7 +3252,7 @@ fn spawn_plan(
     recipients: crate::plan::Recipients,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     progress: PlanProgress,
-    restarted: bool,
+    start: PlanStart,
 ) -> tokio::task::JoinHandle<crate::schedule::Outcome> {
     let cancellation = RunCancellation::default();
     // If the agent stopped while a cancellation's record was being saved, finish that
@@ -3192,7 +3288,7 @@ fn spawn_plan(
         PlanLaunch {
             cancellation,
             saved,
-            restarted,
+            start,
         },
     ))
 }
@@ -3304,12 +3400,16 @@ async fn run_plan_here(
     progress: PlanProgress,
     launch: PlanLaunch,
 ) -> crate::schedule::Outcome {
-    let _awake = shared.agent.plan_in_progress();
     let PlanLaunch {
         cancellation,
         saved,
-        restarted,
+        start,
     } = launch;
+    let (_work, restarted) = match start {
+        PlanStart::New(active) => (active, false),
+        PlanStart::Restarted => (shared.agent.work_in_progress().await, true),
+    };
+    let _awake = shared.agent.plan_in_progress();
     let dir = shared.info.profile.runs_in_progress_dir();
     let (run_id, text, started, plan_id) = (
         progress.run_id.clone(),
@@ -3715,7 +3815,15 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
         progress.finished.len(),
         progress.steps.len(),
     );
-    spawn_plan(shared, plan, ready, recipients, work, progress, true);
+    spawn_plan(
+        shared,
+        plan,
+        ready,
+        recipients,
+        work,
+        progress,
+        PlanStart::Restarted,
+    );
     shared.system(
         "task",
         format!("Plan run {run_id} goes on after the restart: {ended} of {all} steps had ended"),
@@ -5821,6 +5929,7 @@ async fn allow_peer(
                     id: ticket.addr.id,
                     addrs: ticket.addr.addrs,
                     can_delegate: body.delegate,
+                    can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
                     tasks_per_hour: body
                         .tasks_per_hour
                         .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),

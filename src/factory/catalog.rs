@@ -878,6 +878,7 @@ mod tests {
             id: SecretKey::generate().public(),
             addrs: Default::default(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: 0,
             access: crate::llm::Access::ReadOnly,
             shares: Vec::new(),

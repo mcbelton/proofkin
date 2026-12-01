@@ -390,6 +390,7 @@ impl Node {
             id: other.id(),
             addrs: BTreeSet::new(),
             can_delegate: delegate.is_some(),
+            can_upgrade: false,
             tasks_per_hour: delegate.unwrap_or(0),
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.to_owned()],
@@ -776,6 +777,7 @@ async fn a_peer_being_dialed_is_not_dialed_again_until_its_handshake_ends() {
         id: key.public(),
         addrs: BTreeSet::new(),
         can_delegate: false,
+        can_upgrade: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: Vec::new(),
@@ -1657,6 +1659,101 @@ fn step_origin(step: &str) -> Option<Origin> {
         step: Some(step.into()),
         task: None,
     })
+}
+
+#[tokio::test]
+async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiting() {
+    struct Gated(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+    #[async_trait]
+    impl Executor for Gated {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+            let (finish, wait) = oneshot::channel();
+            self.0.send(finish).unwrap();
+            wait.await?;
+            Ok(Ran::new(task.prompt.clone(), None))
+        }
+    }
+
+    #[derive(Default)]
+    struct Updater(Notify);
+
+    use proofkin::upgrade::{PeerUpdater, Restart, Version};
+
+    #[async_trait]
+    impl PeerUpdater for Updater {
+        async fn install(&self, version: Version) -> anyhow::Result<Restart> {
+            assert_eq!(version.to_string(), "0.0.2");
+            self.0.notify_one();
+            Ok(Box::new(|| Ok(())))
+        }
+    }
+
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut worker = Node::new("worker");
+    worker.executor = Some(Arc::new(Gated(started)));
+    let mut boss = Node::new("boss");
+    boss.trusts(&worker, None);
+    worker.trusts(&boss, Some(10));
+    worker.trust.peers[0].can_upgrade = true;
+    let updater = Arc::new(Updater::default());
+    let (worker, _we) = worker
+        .start_with(|config| {
+            config.version = "0.0.1".into();
+            config.updater = Some(updater.clone());
+        })
+        .await;
+    let (boss, mut events) = boss
+        .start_with(|config| config.version = "0.0.2".into())
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let job = |prompt| {
+        boss.send_task(worker.id(), LlmTask::new(Provider::Copilot, prompt), None)
+            .unwrap()
+    };
+    let first = job("first");
+    let finish_first = timeout(wait(), starts.recv()).await.unwrap().unwrap();
+    boss.request_peer_upgrade("worker").unwrap();
+    next_matching(
+        &mut events,
+        |event| matches!(event, Event::PeerUpgrade(note) if note.text.contains("when idle")),
+    )
+    .await;
+    assert_eq!(boss.peer_upgrade_status(worker.id()), Some("waiting"));
+    let second = job("second");
+    let finish_second = timeout(wait(), starts.recv()).await.unwrap().unwrap();
+    finish_first.send(()).unwrap();
+    assert_eq!(
+        timeout(wait(), first.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap()
+            .output,
+        "first"
+    );
+    assert!(
+        timeout(Duration::from_millis(450), updater.0.notified())
+            .await
+            .is_err()
+    );
+    finish_second.send(()).unwrap();
+    assert_eq!(
+        timeout(wait(), second.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap()
+            .output,
+        "second"
+    );
+    timeout(wait(), updater.0.notified()).await.unwrap();
+    timeout(wait(), worker.wait_restarting()).await.unwrap();
+    worker.shutdown().await;
+    boss.shutdown().await;
 }
 
 #[tokio::test]
@@ -5466,6 +5563,7 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
         id: worker.id(),
         addrs: worker.addr().addrs.into_iter().collect(),
         can_delegate: false,
+        can_upgrade: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -5919,13 +6017,20 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     let profile = join_test_provider(home.path(), "dev-laptop");
     let mut worker = join_repo_command(
         home.path(),
-        &["join", &code, "--profile", "dev-laptop", "--yes", "--start"],
+        &["join", &code, "--profile", "dev-laptop", "--start"],
         &git_config,
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
     .spawn()
     .unwrap();
+    worker
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"y\ny\n")
+        .await
+        .unwrap();
     // A connection also proves that the boss added the worker to its live allowlist.
     timeout(wait(), async {
         let mut joined = false;
@@ -5950,6 +6055,10 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
     let grant = profile.trust().unwrap();
     let grant = grant.get(&boss_ticket.addr.id).unwrap();
     assert!(grant.can_delegate && grant.access == Access::Full);
+    assert!(
+        grant.can_upgrade,
+        "the separate upgrade prompt was accepted"
+    );
     assert_eq!(grant.name, "boss");
     assert_eq!(grant.shares, ["app", "scratch"]);
     assert_eq!(grant.addrs, boss_ticket.addr.addrs);
@@ -6272,6 +6381,7 @@ async fn join_resumes_after_a_later_repository_cannot_be_cloned() {
     let trust = profile.trust().unwrap();
     let grant = trust.get(&invite.boss.addr.id).unwrap();
     assert!(grant.can_delegate && grant.access == Access::Full);
+    assert!(!grant.can_upgrade, "--yes leaves upgrade requests off");
     assert_eq!(grant.shares, ["app", "api"]);
     stop_join_agent(&mut boss).await;
 }
@@ -7158,6 +7268,7 @@ async fn a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sen
         id: worker_id,
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -10450,6 +10561,7 @@ fn the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first() {
             id: SecretKey::generate().public(),
             addrs: BTreeSet::new(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: 0,
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.to_owned()],
@@ -11055,6 +11167,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         id: reviewer_id,
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -11116,6 +11229,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         id: partner_id,
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -11328,6 +11442,7 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
         id: boss_id,
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::WorkspaceWrite,
         shares: vec![DATA_SHARE.to_owned(), "app".into(), "hr".into()],

@@ -334,6 +334,9 @@ pub struct ProfileConfig {
     /// Let the boss's model answer local plan sign-offs for the owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate_signoffs: bool,
+    /// Ask older peers that allow upgrades to install this agent's release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upgrade_peers: bool,
     /// Who merges ready pull requests from this profile's own plan runs.
     #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
     pub plan_merge: PlanMerge,
@@ -554,6 +557,13 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.delegate_signoffs = enabled;
+        profile.write_config()
+    }
+
+    pub fn set_upgrade_peers(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.upgrade_peers = enabled;
         profile.write_config()
     }
 

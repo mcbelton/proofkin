@@ -1,0 +1,770 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use iroh::{EndpointAddr, EndpointId};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc, watch};
+use tokio::time::Instant;
+
+use super::{Agent, Event, Inner, PeerHandle};
+use crate::Profile;
+use crate::protocol::{Message, UpgradeStatus};
+use crate::trust::TrustStore;
+use crate::upgrade::{PeerUpdater, Version};
+
+const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
+const HISTORY_LIMIT: usize = 100;
+const COMMAND_WAIT: Duration = Duration::from_secs(5);
+pub(super) const UPGRADING: &str = "This agent is installing a Proofkin upgrade; try again shortly";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeActivity {
+    pub sequence: u64,
+    pub at: u128,
+    pub warn: bool,
+    pub text: String,
+}
+
+pub(super) struct Upgrades {
+    pub(super) version: String,
+    profile: Option<Profile>,
+    updater: Option<Arc<dyn PeerUpdater>>,
+    pub(super) work: Arc<RwLock<()>>,
+    attempts: Mutex<Attempts>,
+    pub(super) restarting: watch::Sender<bool>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Attempts {
+    #[serde(skip)]
+    active: bool,
+    asked: HashMap<String, Asked>,
+    automatic: HashSet<(EndpointId, Version, Version)>,
+    history: VecDeque<UpgradeActivity>,
+    // Keep reports through a disconnect and through the restart they announce.
+    reports: VecDeque<Report>,
+    // The allowlist can contain only the boss's ID, with no route to dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_peer: Option<RestartPeer>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RestartPeer {
+    version: Version,
+    addr: EndpointAddr,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Report {
+    peer: EndpointId,
+    request_id: u64,
+    status: UpgradeStatus,
+}
+
+impl Report {
+    fn message(&self) -> Message {
+        Message::UpgradeStatus {
+            request_id: self.request_id,
+            status: self.status.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Asked {
+    request_id: u64,
+    observed: Version,
+    requested: Version,
+    at: u64,
+    phase: Option<UpgradeStatus>,
+}
+
+impl Asked {
+    fn pending(&self) -> bool {
+        let limit = if self.phase.is_some() {
+            MAX_IDLE_WAIT.as_secs() + 1800
+        } else {
+            10
+        };
+        crate::runs::unix_now().saturating_sub(self.at) < limit
+    }
+}
+
+struct Incoming {
+    addr: EndpointAddr,
+    name: String,
+    request_id: u64,
+    version: Option<Version>,
+}
+
+impl Incoming {
+    fn release(&self) -> String {
+        self.version
+            .map_or_else(|| "an invalid release version".into(), |v| format!("v{v}"))
+    }
+}
+
+impl Upgrades {
+    pub(super) fn new(
+        version: String,
+        profile: Option<Profile>,
+        updater: Option<Arc<dyn PeerUpdater>>,
+    ) -> Self {
+        let attempts =
+            profile.as_ref().map_or_else(Attempts::default, |profile| {
+                match load_attempts(profile) {
+                    Ok(attempts) => attempts,
+                    Err(error) => {
+                        eprintln!("could not read peer upgrade history: {error:#}");
+                        Attempts::default()
+                    }
+                }
+            });
+        Self {
+            version,
+            profile,
+            updater,
+            work: Arc::default(),
+            attempts: Mutex::new(attempts),
+            restarting: watch::Sender::new(false),
+        }
+    }
+
+    pub(super) fn managed(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    pub(super) fn boss_to_reconnect(&self) -> Option<EndpointAddr> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .restart_peer
+            .as_ref()
+            .filter(|boss| Some(boss.version) == version(&self.version))
+            .map(|boss| boss.addr.clone())
+    }
+}
+
+fn attempts_path(profile: &Profile) -> PathBuf {
+    profile.dir.join("peer-upgrades.json")
+}
+
+fn load_attempts(profile: &Profile) -> Result<Attempts> {
+    match fs::read(attempts_path(profile)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Attempts::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn inbox(profile: &Profile) -> PathBuf {
+    profile.dir.join("peer-upgrade-requests")
+}
+
+#[derive(Deserialize, Serialize)]
+struct Command {
+    peer: String,
+    expires: u64,
+}
+
+impl Agent {
+    /// Ask an older connected peer once, with this agent's own release version.
+    pub fn request_peer_upgrade(&self, name_or_id: &str) -> Result<()> {
+        self.inner.request_peer_upgrade(name_or_id)
+    }
+
+    /// Ask through the running profile's connections, including without a web UI.
+    pub async fn request_running_peer_upgrade(profile: &Profile, peer: &str) -> Result<()> {
+        ensure!(
+            profile.is_running(),
+            "profile '{}' is not running",
+            profile.name
+        );
+        let file = inbox(profile).join(uuid::Uuid::new_v4().to_string());
+        let request = file.with_extension("request");
+        let reply = file.with_extension("reply");
+        let command = Command {
+            peer: peer.to_owned(),
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        crate::store::write_atomic_private(&request, &serde_json::to_vec(&command)?)?;
+        let result = tokio::time::timeout(COMMAND_WAIT, async {
+            loop {
+                match fs::read(&reply) {
+                    Ok(bytes) => {
+                        break serde_json::from_slice::<Option<String>>(&bytes)
+                            .context("reading the agent's upgrade reply");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("reading the agent's upgrade reply"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let _ = fs::remove_file(request);
+        let _ = fs::remove_file(reply);
+        if let Some(error) =
+            result.context("the running agent did not answer the upgrade command")??
+        {
+            bail!("{error}");
+        }
+        Ok(())
+    }
+
+    pub fn version(&self) -> &str {
+        &self.inner.upgrades.version
+    }
+
+    pub fn peer_upgrade_status(&self, peer: EndpointId) -> Option<&'static str> {
+        let observed = self
+            .inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)?
+            .version
+            .clone()?;
+        let attempts = self.inner.upgrades.attempts.lock().unwrap();
+        let asked = attempts
+            .asked
+            .get(&peer.to_string())
+            .filter(|a| a.pending() && Some(a.observed) == version(&observed))?;
+        match asked.phase.as_ref()? {
+            UpgradeStatus::Waiting => Some("waiting"),
+            UpgradeStatus::Installing | UpgradeStatus::Installed => Some("installing"),
+            _ => None,
+        }
+    }
+
+    pub fn upgrade_activity(&self) -> Vec<UpgradeActivity> {
+        self.inner
+            .upgrades
+            .attempts
+            .lock()
+            .unwrap()
+            .history
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn wait_restarting(&self) {
+        let mut restarting = self.inner.upgrades.restarting.subscribe();
+        let _ = restarting.wait_for(|restarting| *restarting).await;
+    }
+
+    /// Held through local task execution and plan bookkeeping, not just model calls.
+    pub async fn work_in_progress(&self) -> OwnedRwLockReadGuard<()> {
+        self.inner.upgrades.work.clone().read_owned().await
+    }
+
+    /// Keep a starting task from racing the swap, without waiting behind it.
+    pub fn try_work_in_progress(&self) -> Result<OwnedRwLockReadGuard<()>> {
+        self.inner
+            .upgrades
+            .work
+            .clone()
+            .try_read_owned()
+            .map_err(|_| anyhow::anyhow!("{UPGRADING}"))
+    }
+}
+
+fn version(text: &str) -> Option<Version> {
+    (text.len() <= 64).then(|| text.parse().ok()).flatten()
+}
+
+impl Inner {
+    fn note_upgrade(&self, attempts: &mut Attempts, warn: bool, text: String) {
+        let activity = UpgradeActivity {
+            sequence: attempts.history.back().map_or(1, |a| a.sequence + 1),
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            warn,
+            text,
+        };
+        attempts.history.push_back(activity.clone());
+        if attempts.history.len() > HISTORY_LIMIT {
+            attempts.history.pop_front();
+        }
+        if let Some(profile) = &self.upgrades.profile {
+            let saved = serde_json::to_vec(attempts)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| {
+                    crate::store::write_atomic_private(&attempts_path(profile), &bytes)
+                });
+            if let Err(error) = saved {
+                eprintln!("could not keep the peer upgrade feed: {error:#}");
+            }
+        }
+        let _ = self.events.send(Event::PeerUpgrade(activity));
+    }
+
+    pub(super) fn allows_peer_upgrade(&self, id: &EndpointId) -> bool {
+        let trust = self.trust.lock().unwrap();
+        let allows = |trust: &TrustStore| trust.get(id).is_some_and(|p| p.can_upgrade);
+        trust.get(id).is_some()
+            && match &self.upgrades.profile {
+                Some(profile) => profile.trust().is_ok_and(|saved| allows(&saved)),
+                None => allows(&trust),
+            }
+    }
+
+    fn request_peer_upgrade(&self, name_or_id: &str) -> Result<()> {
+        let peers = self.peers.lock().unwrap();
+        let (&id, peer) = peers
+            .iter()
+            .find(|(id, peer)| peer.name == name_or_id || id.to_string() == name_or_id)
+            .with_context(|| format!("{name_or_id} is not connected"))?;
+        self.ask_upgrade(id, peer, false)
+    }
+
+    fn ask_upgrade(&self, id: EndpointId, peer: &PeerHandle, automatic: bool) -> Result<()> {
+        let requested = version(&self.upgrades.version).context("not running a release version")?;
+        let observed = peer
+            .version
+            .as_deref()
+            .and_then(version)
+            .with_context(|| format!("{} has not announced a release version", peer.name))?;
+        ensure!(
+            observed < requested,
+            "{} is not older than v{requested}",
+            peer.name
+        );
+        let mut attempts = self.upgrades.attempts.lock().unwrap();
+        let key = (id, observed, requested);
+        if automatic && (!peer.can_upgrade || attempts.automatic.contains(&key)) {
+            return Ok(());
+        }
+        let endpoint = id.to_string();
+        ensure!(
+            !attempts
+                .asked
+                .get(&endpoint)
+                .is_some_and(|a| a.observed == observed && a.requested == requested && a.pending()),
+            "{} already has a request to upgrade to v{requested}",
+            peer.name
+        );
+        let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
+        peer.tx
+            .send(Message::UpgradeRequest {
+                request_id,
+                version: requested.to_string(),
+            })
+            .with_context(|| format!("connection to {} closed", peer.name))?;
+        attempts.asked.insert(
+            endpoint,
+            Asked {
+                request_id,
+                observed,
+                requested,
+                at: crate::runs::unix_now(),
+                phase: None,
+            },
+        );
+        if automatic {
+            attempts.automatic.insert(key);
+        }
+        self.note_upgrade(
+            &mut attempts,
+            false,
+            format!("Asked {} to upgrade to v{requested}", peer.name),
+        );
+        Ok(())
+    }
+
+    pub(super) fn upgrade_permission(&self, peer: EndpointId, conn_id: u64, allowed: bool) {
+        if let Some(handle) = self.peers.lock().unwrap().get_mut(&peer)
+            && handle.conn_id == conn_id
+        {
+            handle.can_upgrade = allowed;
+        }
+    }
+
+    pub(super) fn upgrade_status(&self, peer: EndpointId, request_id: u64, status: UpgradeStatus) {
+        let Some(name) = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let mut attempts = self.upgrades.attempts.lock().unwrap();
+        let endpoint = peer.to_string();
+        let Some(asked) = attempts
+            .asked
+            .get_mut(&endpoint)
+            .filter(|a| a.request_id == request_id)
+        else {
+            return;
+        };
+        if asked
+            .phase
+            .as_ref()
+            .is_some_and(|seen| order(seen) >= order(&status))
+        {
+            return; // A report replayed on reconnect.
+        }
+        let (warn, text) = describe_status(&name, &format!("v{}", asked.requested), &status);
+        match status {
+            UpgradeStatus::Waiting | UpgradeStatus::Installing | UpgradeStatus::Installed => {
+                asked.phase = Some(status);
+            }
+            _ => {
+                attempts.asked.remove(&endpoint);
+            }
+        }
+        self.note_upgrade(&mut attempts, warn, text);
+    }
+
+    pub(super) fn replay_upgrade_reports(
+        &self,
+        id: EndpointId,
+        tx: &mpsc::UnboundedSender<Message>,
+    ) {
+        let attempts = self.upgrades.attempts.lock().unwrap();
+        for report in &attempts.reports {
+            if report.peer == id {
+                let _ = tx.send(report.message());
+            }
+        }
+    }
+
+    pub(super) fn receive_upgrade(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        conn_id: u64,
+        request_id: u64,
+        requested: &str,
+    ) {
+        let Some((name, addr)) = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .filter(|handle| handle.conn_id == conn_id)
+            .map(|p| (p.name.clone(), p.addr.clone()))
+        else {
+            return;
+        };
+        let request = Incoming {
+            addr,
+            name,
+            request_id,
+            version: version(requested),
+        };
+        self.note_upgrade(
+            &mut self.upgrades.attempts.lock().unwrap(),
+            false,
+            format!(
+                "{} asked this agent to upgrade to {}",
+                request.name,
+                request.release()
+            ),
+        );
+        let accepted = (|| {
+            ensure!(
+                self.allows_peer_upgrade(&peer),
+                "this agent does not allow upgrade requests from {}",
+                request.name
+            );
+            let version = request
+                .version
+                .context("invalid release version; expected X.Y.Z")?;
+            let current = self.upgrades.version.parse::<Version>()?;
+            ensure!(version > current, "v{version} is not newer than v{current}");
+            let updater = self
+                .upgrades
+                .updater
+                .clone()
+                .context("this build has no release updater (built from source)")?;
+            let mut attempts = self.upgrades.attempts.lock().unwrap();
+            ensure!(
+                !attempts.active,
+                "this agent already has an upgrade request"
+            );
+            attempts.active = true;
+            Ok((version, updater))
+        })();
+        let inner = self.clone();
+        tokio::spawn(async move {
+            let (version, updater) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => return inner.refuse_upgrade(&request, error),
+            };
+            let result = inner.perform_upgrade(&request, version, &*updater).await;
+            inner.upgrades.attempts.lock().unwrap().active = false;
+            if let Err(error) = result {
+                inner.refuse_upgrade(&request, error);
+            }
+        });
+    }
+
+    fn report_upgrade(&self, request: &Incoming, status: UpgradeStatus) {
+        let (warn, text) = describe_status("This agent", &request.release(), &status);
+        let text = if warn {
+            format!("{text} (request from {})", request.name)
+        } else {
+            text
+        };
+        let report = Report {
+            peer: request.addr.id,
+            request_id: request.request_id,
+            status,
+        };
+        let peers = self.peers.lock().unwrap();
+        let mut attempts = self.upgrades.attempts.lock().unwrap();
+        let boss = peers.get(&request.addr.id);
+        if matches!(report.status, UpgradeStatus::Restarting)
+            && let Some(version) = request.version
+        {
+            attempts.restart_peer = Some(RestartPeer {
+                version,
+                addr: boss.map_or_else(|| request.addr.clone(), |peer| peer.addr.clone()),
+            });
+        }
+        let message = report.message();
+        attempts.reports.push_back(report);
+        if attempts.reports.len() > HISTORY_LIMIT {
+            attempts.reports.pop_front();
+        }
+        self.note_upgrade(&mut attempts, warn, text);
+        if let Some(peer) = boss {
+            let _ = peer.tx.send(message);
+        }
+    }
+
+    fn refuse_upgrade(&self, request: &Incoming, error: anyhow::Error) {
+        let reason = crate::redact::redact(&format!("{error:#}")).0;
+        self.report_upgrade(request, UpgradeStatus::Refused { reason });
+    }
+
+    async fn perform_upgrade(
+        &self,
+        request: &Incoming,
+        version: Version,
+        updater: &dyn PeerUpdater,
+    ) -> Result<()> {
+        let deadline = Instant::now() + MAX_IDLE_WAIT;
+        let wall_deadline = SystemTime::now() + MAX_IDLE_WAIT;
+        self.report_upgrade(request, UpgradeStatus::Waiting);
+        let mut shutdown = self.shutdown.subscribe();
+        let mut poll = tokio::time::interval(Duration::from_millis(200));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let _exclusive = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => bail!("this agent stopped"),
+                _ = tokio::time::sleep_until(deadline) => bail!("this agent did not become idle within 6 hours"),
+                _ = poll.tick() => {}
+            }
+            ensure!(
+                SystemTime::now() < wall_deadline,
+                "this agent did not become idle within 6 hours"
+            );
+            ensure!(
+                self.allows_peer_upgrade(&request.addr.id),
+                "upgrade permission was withdrawn"
+            );
+            // Do not queue a writer: new tasks may still take the shared lock while we wait.
+            if let Ok(exclusive) = self.upgrades.work.clone().try_write_owned() {
+                break exclusive;
+            }
+        };
+        self.report_upgrade(request, UpgradeStatus::Installing);
+        let restart = updater.install(version).await?;
+        self.report_upgrade(request, UpgradeStatus::Installed);
+        if let Err(error) = restart() {
+            let reason = crate::redact::redact(&format!("{error:#}")).0;
+            self.report_upgrade(request, UpgradeStatus::RestartFailed { reason });
+            return Ok(());
+        }
+        self.report_upgrade(request, UpgradeStatus::Restarting);
+        self.upgrades.restarting.send_replace(true);
+        // Keep task admission closed until the old agent stops.
+        let _ = shutdown.wait_for(|stopped| *stopped).await;
+        Ok(())
+    }
+
+    pub(super) async fn watch_peer_upgrades(self: Arc<Self>) {
+        let Some(profile) = self.upgrades.profile.as_ref() else {
+            return;
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                _ = tick.tick() => {}
+            }
+            let saved = profile.trust().unwrap_or_default();
+            let automatic = profile.reload().is_ok_and(|p| p.config.upgrade_peers);
+            {
+                let live = self.trust.lock().unwrap();
+                for (id, peer) in self.peers.lock().unwrap().iter_mut() {
+                    let allowed =
+                        live.get(id).is_some() && saved.get(id).is_some_and(|p| p.can_upgrade);
+                    if peer.advertised_upgrade != allowed
+                        && peer.tx.send(Message::UpgradePermission { allowed }).is_ok()
+                    {
+                        peer.advertised_upgrade = allowed;
+                    }
+                    if automatic
+                        && live.get(id).is_some()
+                        && saved.get(id).is_some()
+                        && peer.can_upgrade
+                    {
+                        let _ = self.ask_upgrade(*id, peer, true);
+                    }
+                }
+            }
+            self.read_upgrade_commands(profile);
+        }
+    }
+
+    fn read_upgrade_commands(&self, profile: &Profile) {
+        let Ok(entries) = fs::read_dir(inbox(profile)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file = entry.path();
+            if file.extension().is_none_or(|ext| ext != "request") {
+                continue;
+            }
+            let command = fs::read(&file)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Command>(&bytes).ok());
+            if fs::remove_file(&file).is_err() {
+                continue;
+            }
+            let Some(command) = command.filter(|c| crate::runs::unix_now() <= c.expires) else {
+                continue;
+            };
+            let error = self
+                .request_peer_upgrade(&command.peer)
+                .err()
+                .map(|error| format!("{error:#}"));
+            let saved = serde_json::to_vec(&error)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| {
+                    crate::store::write_atomic_private(&file.with_extension("reply"), &bytes)
+                });
+            if let Err(error) = saved {
+                eprintln!("could not answer the peer upgrade command: {error:#}");
+            }
+        }
+    }
+}
+
+fn order(status: &UpgradeStatus) -> u8 {
+    match status {
+        UpgradeStatus::Waiting => 1,
+        UpgradeStatus::Installing => 2,
+        UpgradeStatus::Installed => 3,
+        _ => 4,
+    }
+}
+
+fn describe_status(name: &str, version: &str, status: &UpgradeStatus) -> (bool, String) {
+    let clean = |why: &str| {
+        why.chars()
+            .filter(|c| !c.is_control())
+            .take(1000)
+            .collect::<String>()
+    };
+    let (warn, action) = match status {
+        UpgradeStatus::Waiting => (false, format!("will upgrade to {version} when idle")),
+        UpgradeStatus::Installing => (false, format!("is installing {version}")),
+        UpgradeStatus::Refused { reason } => (
+            true,
+            format!("refused the upgrade to {version}: {}", clean(reason)),
+        ),
+        UpgradeStatus::Installed => (false, format!("upgraded to {version}")),
+        UpgradeStatus::Restarting => (false, format!("is restarting on {version}")),
+        UpgradeStatus::RestartFailed { reason } => (
+            true,
+            format!(
+                "upgraded to {version} but could not restart: {}",
+                clean(reason)
+            ),
+        ),
+    };
+    (warn, format!("{name} {action}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AgentConfig, Network, SecretKey};
+
+    struct NoInstall;
+
+    #[async_trait::async_trait]
+    impl PeerUpdater for NoInstall {
+        async fn install(&self, _: Version) -> Result<crate::upgrade::Restart> {
+            panic!("the agent never became idle")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_agent_waits_six_hours_then_refuses_the_upgrade() {
+        let boss = SecretKey::generate().public();
+        let mut config = AgentConfig::new("worker", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust.allow(crate::TrustedPeer {
+            name: "boss".into(),
+            id: boss,
+            addrs: Default::default(),
+            can_delegate: false,
+            can_upgrade: true,
+            tasks_per_hour: 0,
+            access: crate::Access::ReadOnly,
+            shares: Vec::new(),
+            m365: None,
+            github: None,
+            agents: Vec::new(),
+        });
+        let (worker, mut events) = Agent::bind(config).await.unwrap();
+        let busy = worker.try_work_in_progress().unwrap();
+        let request = Incoming {
+            addr: EndpointAddr::new(boss),
+            name: "boss".into(),
+            request_id: 1,
+            version: Some("1.0.0".parse().unwrap()),
+        };
+        tokio::time::pause();
+        let inner = worker.inner.clone();
+        let upgrade = tokio::spawn(async move {
+            inner
+                .perform_upgrade(&request, request.version.unwrap(), &NoInstall)
+                .await
+        });
+        loop {
+            if matches!(events.recv().await.unwrap(), Event::PeerUpgrade(_)) {
+                break;
+            }
+        }
+        let six_hours = Duration::from_secs(6 * 3600);
+        tokio::time::advance(six_hours - Duration::from_secs(1)).await;
+        assert!(!upgrade.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = upgrade.await.unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this agent did not become idle within 6 hours"
+        );
+        drop(busy);
+        tokio::time::resume();
+        worker.shutdown().await;
+    }
+}

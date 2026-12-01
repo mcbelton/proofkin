@@ -480,6 +480,7 @@ async fn helper(boss: EndpointId, dir: &Path) -> (Agent, Arc<Model>) {
         id: boss,
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
