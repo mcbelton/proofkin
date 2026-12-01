@@ -256,7 +256,7 @@ async function api(path, options = {}) {
 }
 
 // ---------- state ----------
-const state = { me: null, peers: [], trusted: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
+const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
 
 function hue(text) {
   let h = 0;
@@ -530,12 +530,47 @@ function renderPeers() {
   }
   // The first steps are done once a peer is on the allowlist, online or not.
   if (state.trusted.length && $("#feed .get-started")) renderFeed();
-  // Refused peers that are allowlisted now need no button to allowlist them.
-  for (const b of document.querySelectorAll("#feed button[data-peer]")) {
-    if (state.trusted.some((t) => t.id === b.dataset.peer)) b.remove();
-  }
+  hideResolvedRefusals();
   renderTaskOptions();
   syncEditorModels();
+}
+
+function resolvedRefusal(peer) {
+  return state.ignored.includes(peer) || state.trusted.some((t) => t.id === peer);
+}
+
+function hideResolvedRefusals() {
+  for (const actions of document.querySelectorAll("#feed .feed-peer-actions")) {
+    if (resolvedRefusal(actions.dataset.peer)) actions.remove();
+  }
+}
+
+function refusalActions(peer) {
+  const error = el("span", { class: "form-error", role: "alert" });
+  const ignore = el("button", {
+    type: "button", class: "btn small", title: "Refuse this peer without showing notices",
+    onclick: async () => {
+      ignore.disabled = true;
+      ignore.textContent = "Saving…";
+      error.textContent = "";
+      try {
+        await api(`/api/trust/${encodeURIComponent(peer)}/ignore`, { method: "POST" });
+        if (!state.ignored.includes(peer)) state.ignored.push(peer);
+        hideResolvedRefusals();
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        ignore.disabled = false;
+        ignore.textContent = "Ignore";
+      }
+    },
+  }, "Ignore");
+  return el("span", { class: "feed-peer-actions", "data-peer": peer },
+    el("button", {
+      type: "button", class: "btn small",
+      title: "Open Add peer with its endpoint id. Only allowlist someone you know: compare it with what they sent you.",
+      onclick: () => openAddDialog(peer),
+    }, "Allowlist…"), ignore, error);
 }
 
 function feedNode(item) {
@@ -548,14 +583,7 @@ function feedNode(item) {
   }
   return el("div", { class: "sys", "data-level": item.level },
     el("span", { text: item.text }), el("time", { text: stamp(item.ts) }),
-    // A refused peer may be a teammate who allowlisted you first.
-    item.peer && !state.trusted.some((t) => t.id === item.peer)
-      ? el("button", {
-        type: "button", class: "btn small", "data-peer": item.peer,
-        title: "Open Add peer with its endpoint id. Only allowlist someone you know: compare it with what they sent you.",
-        onclick: () => openAddDialog(item.peer),
-      }, "Allowlist…")
-      : null);
+    item.peer && !resolvedRefusal(item.peer) ? refusalActions(item.peer) : null);
 }
 
 function renderFeed() {
@@ -1874,14 +1902,16 @@ async function loadRuns() {
       " with claim: lines and verify= checks to collect evidence."));
   }
   for (const r of res.runs.slice(0, 20)) {
-    const verdict = r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
+    const verdict = r.pull_request_checks_passed ? "PR checks passed"
+      : r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
+    const status = r.passed || r.pull_request_checks_passed ? "done" : r.claims ? "failed" : "skipped";
     const links = [];
     if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
     if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
     list.append(el("li", { class: "run-item" },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
         el("span", { class: "task-title", text: r.title || r.id }),
-        el("span", { class: `status ${r.passed ? "done" : r.claims ? "failed" : "skipped"}`, text: verdict })),
+        el("span", { class: `status ${status}`, text: verdict })),
       el("div", { class: "task-meta" }, `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
   }
 }
@@ -2379,7 +2409,7 @@ async function openRun(id) {
     $("#run-download").hidden = false;
     $("#run-download").onclick = (e) => downloadRun(id, e.currentTarget);
     $("#run-verdict").textContent = run.verdict;
-    $("#run-verdict").dataset.pass = String(run.summary.passed);
+    $("#run-verdict").dataset.pass = String(Boolean(run.summary.passed || run.summary.pull_request_checks_passed));
     const tracked = run.tracked;
     $("#run-tracked").hidden = !tracked?.issue;
     $("#run-tracked").replaceChildren(...(tracked?.issue ? [
@@ -5533,6 +5563,7 @@ async function loadState() {
   const s = await api("/api/state");
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
+    ignored: s.ignored,
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
   });
   renderMe();
@@ -5613,6 +5644,7 @@ function connectEvents() {
     else if (msg.type === "peers") {
       state.peers = msg.peers;
       state.trusted = msg.trusted;
+      state.ignored = msg.ignored;
       state.squads = msg.squads;
       renderPeers();
       renderSquads();

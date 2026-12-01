@@ -1034,7 +1034,7 @@ mod tests {
         let event = timeout(Duration::from_secs(10), events.recv())
             .await
             .unwrap();
-        assert_eq!(event, Some(Event::PeerRejected { id }));
+        assert_eq!(event, Some(Event::PeerRejected { id, count: None }));
         assert!(agent.trusted().peers.is_empty());
 
         assert_eq!(

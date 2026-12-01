@@ -163,14 +163,16 @@ switch (op) {
       isCrossRepository: false } } });
     break;
   }
-  case "PullRequestFailedChecks": {
+  case "PullRequestFailedChecks":
+  case "MergedPullRequestChecks": {
     assert.equal(variables.number, 7);
     assert.ok(query.includes("contexts(first: 100, after: $after)"));
     assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
     const current = head();
     const oid = state.checkCommitOverride ?? current;
     const checks = boss && state.bossChecks ? state.bossChecks : state.checkHead === current ? state.checks : [];
-    data({ repository: { pullRequest: { headRefOid: current,
+    data({ repository: { pullRequest: { state: pullState(prior), headRefOid: current,
+      headRefName: state.branch, isCrossRepository: false,
       commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },
     } } });
     break;

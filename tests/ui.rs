@@ -1990,6 +1990,154 @@ async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setu
 }
 
 #[tokio::test]
+async fn refused_peer_notices_are_counted_hourly_and_ignore_stops_them() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let id = endpoint.id();
+    let refuse = || async {
+        tokio::time::timeout(wait(), async {
+            if let Ok(conn) = endpoint
+                .connect(agent.addr(), proofkin::protocol::ALPN)
+                .await
+            {
+                let why = conn.closed().await;
+                assert!(why.to_string().contains("not on allowlist"), "{why}");
+            }
+        })
+        .await
+        .expect("the peer's connection was refused");
+    };
+    let get = || async {
+        call_ui(port, Some(&token), "GET", "/api/state", Value::Null)
+            .await
+            .json()
+    };
+    let feed = || async {
+        get().await["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["peer"] == id.to_string())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let at_least = |count| async move {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let notices = feed().await;
+                if notices.len() >= count {
+                    break notices;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the refusal appeared in the feed")
+    };
+    let advance = |secs| async move {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::time::resume();
+    };
+
+    for _ in 0..5 {
+        refuse().await;
+    }
+    let short = id.fmt_short();
+    let notices = at_least(1).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["level"], "warn");
+    assert_eq!(
+        notices[0]["text"],
+        format!("Refused a connection from {short} (not on the allowlist)")
+    );
+    advance(59 * 60).await;
+    assert_eq!(feed().await.len(), 1);
+    advance(2 * 60).await;
+    let notices = at_least(2).await;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(
+        notices[1]["text"],
+        format!("Refused 4 connections from {short} in the last hour (not on the allowlist)")
+    );
+    assert_eq!(notices[1]["level"], "warn");
+
+    // Ignoring also silences a count already waiting to be reported.
+    refuse().await;
+    let path = format!("/api/trust/{id}/ignore");
+    let response = call_ui(port, Some(&token), "POST", &path, Value::Null).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(profile.trust().unwrap().ignored.contains(&id));
+    assert_eq!(get().await["ignored"], json!([id.to_string()]));
+    refuse().await;
+    advance(61 * 60).await;
+    assert_eq!(feed().await, notices);
+    assert!(agent.peers().is_empty());
+
+    let response = call_ui(
+        port,
+        Some(&token),
+        "POST",
+        "/api/trust",
+        json!({"ticket": id.to_string(), "name": "worker"}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(profile.trust().unwrap().ignored.is_empty());
+    let state = get().await;
+    assert_eq!(state["ignored"], json!([]));
+    assert_eq!(state["trusted"][0]["id"], id.to_string());
+    endpoint.close().await;
+    agent.shutdown().await;
+}
+
+#[test]
+fn the_cli_saves_lists_and_clears_ignored_peers() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let key = SecretKey::generate().public();
+    let id = key.to_string();
+    let peers = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .arg("peers")
+            .args(args)
+            .args(["--profile", "boss"])
+            .envs([("PROOFKIN_HOME", home.path())])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    peers(&["ignore", &id]);
+    let saved = profile.trust().unwrap();
+    assert!(saved.ignored.contains(&key));
+    assert!(saved.get(&key).is_none());
+    let listed = peers(&["list"]);
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.split_whitespace().eq(["ignored", id.as_str()]))
+    );
+    peers(&["allow", &id, "--name", "worker"]);
+    let saved = profile.trust().unwrap();
+    assert!(saved.ignored.is_empty());
+    assert!(saved.get(&key).is_some());
+    assert!(!peers(&["list"]).contains("ignored"));
+}
+
+#[tokio::test]
 async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     let home = tempfile::tempdir().unwrap();
     // The models it sets are what its digital workers run; the page selects them.

@@ -290,6 +290,9 @@ pub struct Evidence {
     /// The model used for a delegated sign-off, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// On a pull request step, the GitHub checks observed for the merged head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<crate::pulls::MergedPullRequest>,
     /// Ed25519 signature (hex) over everything above.
     #[serde(default)]
     pub signature: String,
@@ -326,6 +329,7 @@ impl Evidence {
             agent: None,
             delegated: false,
             model: None,
+            pull_request: None,
             signature: String::new(),
         }
     }

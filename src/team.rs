@@ -569,6 +569,7 @@ impl TeamRunner {
         let ctx = RunContext {
             run_id: Some(run_id.clone()),
             chain,
+            record_pull_request_checks: task.record_pull_request_checks,
             // The team's commits reference the issues of the step they do together.
             issues: plan
                 .steps

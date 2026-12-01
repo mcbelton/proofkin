@@ -37,6 +37,15 @@
       "live": ["worker1 refused intruder", "intruder has no peers"]
     },
     {
+      "id": "NET-REFUSALS",
+      "area": "network",
+      "claim": "The first refused connection from a peer gets an activity notice per agent start. Further refusals are counted and reported at most hourly. Ignore in the feed and proofkin peers ignore save the key as ignored, peers list shows it, and allowing it clears the ignore. An ignored peer's ordinary connections are refused without notices.",
+      "tests": [
+        "ui::refused_peer_notices_are_counted_hourly_and_ignore_stops_them",
+        "ui::the_cli_saves_lists_and_clears_ignored_peers"
+      ]
+    },
+    {
       "id": "INVITE-1",
       "area": "network",
       "claim": "A boss issues a signed, expiring, single-use machine invite with the setup and its ticket, keeps only the secret hash and invite status, and can revoke it. An isolated, rate-limited exchange reports acceptance or refusal to the boss and admits only the joining key, with chat but no delegation.",
@@ -561,6 +570,15 @@
         "lib::worktree::caches_a_task_made_stay_out_of_its_commit_and_its_report_names_both"
       ],
       "live": ["worker committed the task on its own branch and returned the patch"]
+    },
+    {
+      "id": "EDD-PR-CI",
+      "area": "evidence",
+      "claim": "A no-claims plan can use a merged pull request's CI as evidence. The worker signs the pull request number, its merged head and the checks with their results after GitHub confirms the merge and passing required checks (all checks if none are required). The feed reports this as info without proving any plan claims. Without confirmed passing checks on the merged head the run still warns about having no claims.",
+      "tests": [
+        "pull_reviews::no_claims_runs_report_passing_merged_pr_checks_or_warn",
+        "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head"
+      ]
     },
     {
       "id": "EDD-4",
