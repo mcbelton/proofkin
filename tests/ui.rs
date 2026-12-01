@@ -10052,6 +10052,7 @@ async fn a_run_answers_its_steps_microsoft_365_sources_but_never_what_they_said(
             grounding_fallback: true,
             sha256: proofkin::evidence::sha256_hex(context.as_bytes()),
             text: context.into(),
+            ..WorkRecord::default()
         },
     );
     run.save(&profile.runs_dir()).unwrap();

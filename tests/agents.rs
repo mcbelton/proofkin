@@ -7151,16 +7151,15 @@ async fn a_local_step_gets_the_work_iq_section_in_front_of_its_task() {
         workiq_file("f2", "General", "Launch is in May.", 0.5),
     ]);
     let ctx = workiq_run(helper_id, work.clone());
-    let plan = Plan::parse("a @helper workiq=email,files Find the launch budget").unwrap();
+    let task = "Find the launch budget. Reply in one line.";
+    let plan = Plan::parse(&format!("a @helper workiq=email,files {task}")).unwrap();
     let states = run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}).await;
 
     let output = done_output(&states, "a");
     let section = output
         .find("## Work context from Microsoft 365")
         .expect(&output);
-    let task = output
-        .find("Your task:\nFind the launch budget")
-        .expect(&output);
+    let task = output.find(&format!("Your task:\n{task}")).expect(&output);
     assert!(
         section < task,
         "the section comes before the task: {output}"
@@ -7172,11 +7171,11 @@ async fn a_local_step_gets_the_work_iq_section_in_front_of_its_task() {
         "the prompt stays guarded: {output}"
     );
 
-    // It asked for the step's own words, for the owner's worker, in this run and step.
+    // It searched for the first sentence, for the owner's worker, in this run and step.
     assert_eq!(
         work.asks(),
         [WorkAsk {
-            query: "Find the launch budget".into(),
+            query: "Find the launch budget.".into(),
             strategy: "grounding".into(),
             capabilities: vec!["Email".into(), "OneDriveAndSharePoint".into()],
             peer: None,
@@ -7196,6 +7195,60 @@ async fn a_local_step_gets_the_work_iq_section_in_front_of_its_task() {
         record.sources[0].link.as_deref(),
         Some("https://contoso.example/files/f1")
     );
+}
+
+#[tokio::test]
+async fn an_empty_workiq_search_that_found_items_reports_it_and_still_runs() {
+    let (boss, _agents, helper_id) = boss_with_helper_and_partner(&["General"]).await;
+    let mut work = FakeWork::new(Vec::new());
+    let reply = &mut Arc::get_mut(&mut work).unwrap().reply;
+    let report = "Search found 90 meetings";
+    reply["application/vnd.ms-workiq.retrieval"]["searchMetadata"] =
+        serde_json::json!({ "totalResults": report });
+    let ctx = workiq_run(helper_id, work.clone());
+    let task = "What meetings do I have this week? Reply with a count.";
+    let text = format!("find @helper workiq=meetings {task}");
+    let plan = Plan::parse(&text).unwrap();
+    let mut progress = Vec::new();
+    let states = run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |id, state| {
+        if let StepState::Running {
+            peer,
+            progress: Some(update),
+        } = state
+        {
+            progress.push((id.to_owned(), peer.clone(), update.text.clone()));
+        }
+    })
+    .await;
+
+    let asks = work.asks();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].query, "What meetings do I have this week?");
+    let note = concat!(
+        "Work IQ returned no results, though it reported: Search found 90 meetings. ",
+        "Work IQ searches with the step's first sentence; start the step with what to find",
+    );
+    assert!(
+        progress.contains(&("find".into(), "helper".into(), note.into())),
+        "{progress:?}"
+    );
+    let output = done_output(&states, "find");
+    assert!(output.contains(task), "{output}");
+    assert!(
+        !output.contains("Work context from Microsoft 365"),
+        "{output}"
+    );
+    assert!(!output.contains(report), "{output}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = RunRecord::new("boss", &boss.id().to_string(), &text, &plan, &states, 0);
+    run.workiq = ctx.work_log.records();
+    run.save(dir.path()).unwrap();
+    let saved = RunRecord::load(dir.path(), &run.id).unwrap();
+    let record = &saved.workiq["find"];
+    assert_eq!(record.no_results_note.as_deref(), Some(note));
+    assert_eq!((record.kept, record.withheld), (0, 0));
+    assert!(record.text.is_empty() && record.sha256.is_empty());
 }
 
 #[tokio::test]
@@ -7763,7 +7816,7 @@ async fn kb_import_reports_and_audits_the_grounding_fallback_for_all_and_mixed_s
     let (fake, audit, work) =
         failing_workiq(dir.path().join("audit.jsonl"), generic_copilot_error).await;
     let kb = KnowledgeBase::new(dir.path().join("knowledge"));
-    let query = "launch budget";
+    let query = "Find the launch budget. Include the approval date.";
     for (topic, from) in [("launch", "all"), ("launch-files", "files,connectors")] {
         let done = import_knowledge(work.as_ref(), &kb, topic, query, Some(from), false)
             .await

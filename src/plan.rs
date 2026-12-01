@@ -480,10 +480,22 @@ impl Step {
         workiq_request_for(&self.workiq)
     }
 
-    /// What the step's agent searches Work IQ for: its own words, cut to a size Work IQ
-    /// takes.
+    /// What the step searches Work IQ for: the first sentence of its own words, capped.
     pub fn workiq_query(&self) -> String {
-        self.own_text().chars().take(WORKIQ_QUERY_CHARS).collect()
+        let line = self.own_text().lines().next().unwrap_or_default();
+        let end = line
+            .match_indices(['?', '!', '.'])
+            .map(|(i, punctuation)| i + punctuation.len())
+            .find(|&end| {
+                let rest = &line[end..];
+                rest.is_empty() || rest.starts_with(char::is_whitespace)
+            })
+            .unwrap_or(line.len());
+        line[..end]
+            .trim()
+            .chars()
+            .take(WORKIQ_QUERY_CHARS)
+            .collect()
     }
 }
 impl Step {
@@ -4631,6 +4643,9 @@ pub struct WorkRecord {
     pub kept: usize,
     pub withheld: usize,
     pub request_ids: String,
+    /// What Work IQ reported when it found items but returned none, with a query hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_results_note: Option<String>,
     /// The copilot search failed with Work IQ's generic error, so grounding was tried.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grounding_fallback: bool,
@@ -5068,6 +5083,20 @@ async fn search_work(
         record.kept = section.kept;
         record.withheld = section.withheld.total();
         record.request_ids = result.ids.to_string();
+        if let Some(reported) = &section.reported_results {
+            let hint =
+                "Work IQ searches with the step's first sentence; start the step with what to find";
+            let note =
+                format!("Work IQ returned no results, though it reported: {reported}. {hint}");
+            on_update(
+                &step.id,
+                &StepState::Running {
+                    peer: peer.name.clone(),
+                    progress: Some(Progress::new(Phase::Running, note.as_str())),
+                },
+            );
+            record.no_results_note = Some(note);
+        }
         if !section.text.is_empty() {
             record.sha256 = crate::evidence::sha256_hex(section.text.as_bytes());
         }
@@ -10166,6 +10195,78 @@ p after a pr @bob:app {option}"
     }
 
     #[test]
+    fn workiq_query_uses_the_steps_first_sentence() {
+        let plan = Plan::parse(concat!(
+            "context @m365-reader:desk workiq=meetings What meetings do I have this week? ",
+            "Reply with exactly one line: RESULTS=<how many Microsoft 365 results you were ",
+            "given above>. Do not repeat them.",
+        ))
+        .unwrap();
+        assert_eq!(
+            plan.steps[0].workiq_query(),
+            "What meetings do I have this week?"
+        );
+
+        let nbsp = char::from(0xa0);
+        let with_nbsp = format!("Find budget.v2!{nbsp}Keep it brief");
+        for (text, expected) in [
+            ("Find budget.v2.\tDo not repeat it", "Find budget.v2."),
+            (with_nbsp.as_str(), "Find budget.v2!"),
+            (
+                "Find the tag ready?now!on-call. Keep it brief",
+                "Find the tag ready?now!on-call.",
+            ),
+            ("Find budget.v2?", "Find budget.v2?"),
+        ] {
+            let plan = Plan::parse(&format!("find @helper workiq=files {text}")).unwrap();
+            assert_eq!(plan.steps[0].workiq_query(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn workiq_query_stops_at_the_first_line_break() {
+        let mut plan = Plan::parse(
+            "find @helper workiq=meetings Find this week's meetings
+             Reply with a count.",
+        )
+        .unwrap();
+        let step = &mut plan.steps[0];
+        assert!(step.own_text().contains("Reply with a count."));
+        assert_eq!(step.workiq_query(), "Find this week's meetings");
+
+        for (text, expected) in [
+            (
+                "Find this week's meetings\r\nReply with a count.",
+                "Find this week's meetings",
+            ),
+            (
+                "What meetings are this week? Keep it brief.\nReply with a count.",
+                "What meetings are this week?",
+            ),
+        ] {
+            step.prompt = text.into();
+            assert_eq!(step.workiq_query(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn workiq_query_trims_the_brief_and_ignores_the_prepared_prompt() {
+        let mut plan = Plan::parse("find @helper workiq=files Prepared instructions.").unwrap();
+        let step = &mut plan.steps[0];
+        step.brief = "   Find budget.v2   ".into();
+        assert_eq!(step.workiq_query(), "Find budget.v2");
+    }
+
+    #[test]
+    fn workiq_query_caps_delimited_and_undelimited_text_at_1000_characters() {
+        let kept = format!("{}{}", "a".repeat(999), char::from(0xe9));
+        for tail in [" more words", ". Then reply."] {
+            let plan = Plan::parse(&format!("find @helper workiq=files {kept}{tail}")).unwrap();
+            assert_eq!(plan.steps[0].workiq_query(), kept, "{tail}");
+        }
+    }
+
+    #[test]
     fn workiq_sources_pick_the_strategy_and_capabilities_and_bad_ones_are_refused() {
         let request = |text: &str| {
             let plan = Plan::parse(text).unwrap();
@@ -10197,10 +10298,6 @@ p after a pr @bob:app {option}"
         );
         let plain = Plan::parse("a @x do").unwrap();
         assert!(plain.steps[0].workiq_request().is_none());
-
-        let long = format!("a @x workiq=all {}", "word ".repeat(400));
-        let plan = Plan::parse(&long).unwrap();
-        assert_eq!(plan.steps[0].workiq_query().chars().count(), 1000);
 
         for (text, expected) in [
             (
