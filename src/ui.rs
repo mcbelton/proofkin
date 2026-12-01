@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,12 +28,14 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, Outcome};
+use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::plan::{ANY_SQUAD, Plan, RunCancellation, SquadStore, StepState};
 use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
 use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
+use crate::workiq::notice::Notifier;
 
 mod chat;
 mod connect;
@@ -927,6 +929,8 @@ fn keep_tasks(shared: &AppState) {
 pub struct UiServer {
     pub url: String,
     task: tokio::task::JoinHandle<Result<()>>,
+    #[cfg(test)]
+    shared: AppState,
 }
 
 impl UiServer {
@@ -1106,6 +1110,7 @@ async fn start_inner(
     });
     let retries = automatic_resumes(&shared);
     let _ = shared.auto_resumes.set(retries.clone());
+    watch_keep_awake(&shared);
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     let stopped = stopped.saturating_sub(resume_plans(&shared));
     retries.restore();
@@ -1128,7 +1133,6 @@ async fn start_inner(
     start_scheduler(&shared);
     settle_tracked_runs(&shared);
     watch_workers(&shared);
-    watch_keep_awake(&shared);
     releases::start(&shared);
 
     let pump = shared.clone();
@@ -1685,7 +1689,12 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
-    Ok(UiServer { url, task })
+    Ok(UiServer {
+        url,
+        task,
+        #[cfg(test)]
+        shared,
+    })
 }
 
 /// Tells the page when a digital worker's process starts or ends, and the feed when
@@ -1721,23 +1730,49 @@ fn watch_workers(shared: &AppState) {
 }
 
 fn watch_keep_awake(shared: &AppState) {
-    let Some(mut updates) = shared
-        .agent
-        .keep_awake()
-        .map(crate::keep_awake::Keeper::subscribe)
-    else {
-        return;
-    };
-    let shared = Arc::downgrade(shared);
-    tokio::spawn(async move {
-        while updates.changed().await.is_ok() {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let status = *updates.borrow_and_update();
-            shared.send(json!({ "type": "keep-awake", "keep_awake": status }));
+    if let Some(keeper) = shared.agent.keep_awake() {
+        tokio::spawn(forward_keep_awake(
+            Arc::downgrade(shared),
+            keeper.watch(),
+            Notifier::of,
+        ));
+    }
+}
+
+async fn forward_keep_awake(
+    shared: Weak<Shared>,
+    mut updates: mpsc::UnboundedReceiver<Snapshot>,
+    mut notices: impl FnMut(&Profile) -> Option<Arc<Notifier>>,
+) {
+    let mut warnings = SleepWarnings::default();
+    while let Some(status) = updates.recv().await {
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        shared.send(json!({ "type": "keep-awake", "keep_awake": status }));
+        let Some(text) = warnings.update(status) else {
+            continue;
+        };
+        shared.push_feed(json!({
+            "kind": "system", "level": "warn", "text": text,
+            "action": "keep-awake-on-battery",
+        }));
+        if let Some(notifier) = notices(&shared.info.profile) {
+            let feed = Arc::downgrade(&shared);
+            tokio::spawn(async move {
+                if let Err(error) = notifier.send_sleep_warning(&text).await
+                    && let Some(shared) = feed.upgrade()
+                {
+                    let error = crate::runs::one_line(&error.to_string());
+                    let (error, _) = crate::redact::redact(&error);
+                    shared.system(
+                        "warn",
+                        format!("The Microsoft 365 sleep warning wasn't sent: {error}"),
+                    );
+                }
+            });
         }
-    });
+    }
 }
 
 async fn ui_page(State(s): State<AppState>) -> Response {
@@ -5996,6 +6031,159 @@ async fn remove_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_feed_and_notice_warn_once_on_battery_and_again_after_holding() {
+        use crate::agent::AgentConfig;
+        use crate::keep_awake::Status;
+        use crate::profile::{WorkIqAccount, WorkIqConnection, WorkIqNotices};
+        use crate::workiq::{Client, FixedToken, Incoming, Outgoing, Transport, WorkIqError};
+
+        struct Mail {
+            calls: mpsc::UnboundedSender<Value>,
+            reply: Arc<tokio::sync::Semaphore>,
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for Mail {
+            async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
+                match outgoing.message["method"].as_str().unwrap() {
+                    "initialize" | "notifications/initialized" => {}
+                    "tools/call" => {
+                        self.calls.send(outgoing.message["params"].clone()).unwrap();
+                        self.reply.acquire().await.unwrap().forget();
+                    }
+                    method => panic!("unexpected method: {method}"),
+                }
+                Ok(Incoming {
+                    body: outgoing
+                        .expect_id
+                        .map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                    session_id: None,
+                    ids: Default::default(),
+                })
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.config.workiq = Some(WorkIqAccount {
+            connection: WorkIqConnection::Cli {
+                account: None,
+                program: None,
+            },
+            upn: "boss@contoso.example".to_owned(),
+            display_name: "Boss".to_owned(),
+            tenant_id: String::new(),
+            added: 0,
+        });
+        profile.config.workiq_notices = Some(WorkIqNotices::Mail);
+        profile.save().unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let (calls, mut mail) = mpsc::unbounded_channel();
+        let reply = Arc::new(tokio::sync::Semaphore::new(0));
+        let transport = Arc::new(Mail {
+            calls,
+            reply: reply.clone(),
+        });
+        let client = Arc::new(Client::with_transport(
+            transport,
+            Arc::new(FixedToken("test".into())),
+        ));
+        let (tx, updates) = mpsc::unbounded_channel();
+        let battery = Snapshot {
+            mode: KeepAwake::PluggedIn,
+            status: Status::Battery,
+            plans: 3,
+            peer_tasks: 0,
+        };
+        let holding = Snapshot {
+            status: Status::Holding,
+            ..battery
+        };
+        for snapshot in [
+            holding,
+            battery,
+            Snapshot {
+                plans: 2,
+                ..battery
+            },
+            holding,
+            battery,
+        ] {
+            tx.send(snapshot).unwrap();
+        }
+        drop(tx);
+        let mut lookups = 0;
+        let timeout = Duration::from_secs(10);
+        // The feed watcher must finish without waiting for Work IQ to answer either notice.
+        tokio::time::timeout(
+            timeout,
+            forward_keep_awake(Arc::downgrade(&server.shared), updates, |profile| {
+                lookups += 1;
+                Notifier::with_client(profile, client.clone())
+            }),
+        )
+        .await
+        .expect("the notices do not hold up the feed");
+
+        let Json(state) = state(State(server.shared.clone())).await;
+        let warnings: Vec<_> = state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["action"] == "keep-awake-on-battery")
+            .collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(lookups, warnings.len());
+        for warning in warnings {
+            assert_eq!(warning["kind"], "system");
+            assert_eq!(warning["level"], "warn");
+            assert_eq!(
+                warning["text"],
+                concat!(
+                    "This machine runs on battery with 3 plans running; it may sleep and stop them. ",
+                    "Plug it in, or keep it awake on battery."
+                )
+            );
+            let call = tokio::time::timeout(timeout, mail.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(call["name"], "do_action");
+            assert_eq!(call["arguments"]["actionUrl"], "/me/sendMail");
+            assert_eq!(
+                call["arguments"]["jsonBody"]["message"]["body"],
+                json!({ "contentType": "Text", "content": warning["text"] })
+            );
+            reply.add_permits(1);
+        }
+        assert!(mail.try_recv().is_err());
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
 
     fn task(id: u64, status: &'static str, plan: Option<u64>) -> TaskView {
         TaskView {

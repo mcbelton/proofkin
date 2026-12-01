@@ -2449,8 +2449,9 @@ impl Agent {
             // The owner took the request before the review could start.
             return Ok(());
         }
+        let input = review.prepare(ask, steps)?;
         let verdict = review
-            .verdict(profile, self.inner.executor.as_deref(), ask, steps)
+            .verdict(profile, self.inner.executor.as_deref(), input, ask.changes)
             .await?;
         let (fresh, _) = self.reload_delegate_setting(&review.profile)?;
         if !fresh.config.delegate_signoffs {

@@ -3262,6 +3262,13 @@ impl Executor for Builder {
             std::fs::write(ctx.workspace.join("changes.txt"), format!("{line}\n"))?;
             return Ok(Ran::new("changed it", None));
         }
+        if task.prompt.ends_with("build oversized patch") {
+            std::fs::write(
+                ctx.workspace.join("big.txt"),
+                "A line added by the worker.\n".repeat(150_000),
+            )?;
+            return Ok(Ran::new("built the large file", None));
+        }
         if task.prompt.ends_with("build it") {
             std::fs::write(ctx.workspace.join("feature.txt"), "built\n")?;
             return Ok(Ran::new("built it", None));
@@ -3444,8 +3451,17 @@ impl Executor for SignoffReviewer {
         assert_eq!(task.provider, Provider::Copilot);
         assert_eq!(task.model.as_deref(), Some("boss-reviewer"));
         assert_eq!(ctx.access, Access::ReadOnly);
-        assert!(task.question_only && task.mcp.is_empty() && ctx.mcp.is_empty());
-        assert_eq!(std::fs::read_dir(&ctx.workspace)?.count(), 0);
+        assert!(ctx.review_files && !task.question_only);
+        assert!(task.mcp.is_empty() && ctx.mcp.is_empty());
+        for dir in ["patches", "results"] {
+            for entry in std::fs::read_dir(ctx.workspace.join(dir))? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let bytes = std::fs::read(entry.path())?.len();
+                let listed = format!("`{dir}/{}` ({bytes} bytes)", name.to_string_lossy());
+                assert!(task.prompt.contains(&listed), "missing file: {listed}");
+            }
+        }
         self.prompts.lock().unwrap().push(task.prompt.clone());
         if let Some(gate) = &self.gate {
             gate.acquire().await.unwrap().forget();
@@ -3983,9 +3999,14 @@ async fn an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reaso
     let model = Arc::new(SignoffReviewer::new([
         Ok("REJECT\nNot allowed."),
         Err("fake model is offline"),
+        Ok("INCOMPLETE\nThe reader couldn't show the rest of the patch."),
     ]));
     let (page, server) = signoff_page_with_executor(profile.clone(), None, Some(model)).await;
-    for reason in ["didn't answer APPROVE or CHANGES", "fake model is offline"] {
+    for reason in [
+        "didn't answer APPROVE or CHANGES",
+        "fake model is offline",
+        "The reader couldn't show the rest of the patch.",
+    ] {
         submit_review_plan(&page, "ok approve @me Review it").await;
         let approval = delegated_handoff(&page, reason).await;
         let result = page
@@ -4000,6 +4021,46 @@ async fn an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reaso
     );
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegated_review_leaves_a_patch_over_four_mb_for_the_owner() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let (worker, _) = signoff_worker(&profile, repo.path()).await;
+    let model = Arc::new(SignoffReviewer::new([]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build oversized patch\nok after impl approve @me changes=3 Review it",
+    )
+    .await;
+    let approval = delegated_handoff(
+        &page,
+        "step impl isn't available for review (limit 4 MB): too large to send",
+    )
+    .await;
+    let shown = get_signoff_changes(&page, &approval).await;
+    assert!(shown["steps"][0]["patch"].is_null());
+    assert_eq!(
+        shown["steps"][0]["reason"],
+        "too large to send: see the branch"
+    );
+    assert!(model.prompts.lock().unwrap().is_empty());
+    assert!(
+        AuditLog::read(&profile.audit_path(), 10)
+            .unwrap()
+            .is_empty()
+    );
+    let response = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
 }
 
 #[tokio::test]
@@ -4269,6 +4330,22 @@ async fn resume_feed(page: &ChatPage) -> Vec<String> {
         .iter()
         .filter_map(|line| line["text"].as_str().map(str::to_owned))
         .collect()
+}
+
+#[test]
+fn the_sleep_warning_button_sets_always_in_the_plans_card() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("keep_awake.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the keep-awake button test");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 #[tokio::test]

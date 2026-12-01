@@ -3758,11 +3758,26 @@ fn delegated_review(
         Some(run) => format!("Delegated sign-off {} of run {run}", step.id),
         None => format!("Delegated sign-off {}", step.id),
     };
+    let pull_request_ci = plan
+        .steps
+        .iter()
+        .any(|pr| pr.pr && ancestors(plan, &pr.id).contains(&step.id));
     Some(crate::signoff::Review {
         profile: profile.clone(),
         origin,
         criteria: step.own_text().to_owned(),
         interrupted: false,
+        pull_request_ci,
+        earlier: plan
+            .steps
+            .iter()
+            .filter(|s| earlier.contains(&s.id))
+            .map(|s| crate::signoff::ReviewStep {
+                id: s.id.clone(),
+                description: s.own_text().to_owned(),
+                checks: s.runs_model().then(|| s.checks.clone()),
+            })
+            .collect(),
     })
 }
 
@@ -10086,6 +10101,31 @@ p after a pr @bob:app {option}"
         );
         assert!(text.contains("Not made, after change 1: 2."), "{text}");
         assert_eq!(work.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn delegated_review_uses_verify_checks_and_only_prs_waiting_for_the_signoff() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(crate::profile::Profile::open_in(home.path(), "boss").unwrap()),
+            ..RunContext::default()
+        };
+        let work = "build @worker:app verify=fmt,clippy Build it\n\
+                    inspect after build @worker:app apply=build Inspect it\n\
+                    ok after inspect approve @me Review it\n\
+                    final after ok approve @me Sign it";
+        for (pr, expected) in [("ship after final", true), ("ship after inspect", false)] {
+            let plan = Plan::parse(&format!("{work}\n{pr} pr @worker:app")).unwrap();
+            let earlier = ancestors(&plan, "ok");
+            let review = delegated_review(&plan, &plan.steps[2], &earlier, &ctx).unwrap();
+            assert_eq!(review.pull_request_ci, expected);
+            assert_eq!(review.earlier.len(), 2);
+            let build = &review.earlier[0];
+            assert_eq!(build.id, "build");
+            assert_eq!(build.description, "Build it");
+            assert_eq!(build.checks.as_deref().unwrap(), ["fmt", "clippy"]);
+            assert_eq!(review.earlier[1].checks.as_deref(), Some([].as_slice()));
+        }
     }
 
     #[test]

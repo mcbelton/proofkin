@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use crate::evidence::sha256_hex;
+use crate::evidence::{GitCommit, sha256_hex};
 use crate::github::{FileChange, MAX_DIFF_BYTES};
 use crate::plan::StepState;
 
@@ -24,7 +24,19 @@ pub(crate) struct StepChanges {
     pub(crate) reason: Option<&'static str>,
 }
 
-pub(crate) fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
+struct CommittedWork<'a> {
+    peer: &'a str,
+    git: &'a GitCommit,
+    patch: Result<&'a str, &'static str>,
+}
+
+/// A patch that matches the step's signed evidence, without the card's display limit.
+/// No committed work is distinct from a commit whose patch is missing or unverified.
+pub(crate) fn signed_patch(state: &StepState) -> Option<Result<&str, &'static str>> {
+    committed_work(state).map(|work| work.patch)
+}
+
+fn committed_work(state: &StepState) -> Option<CommittedWork<'_>> {
     let StepState::Done {
         peer,
         output,
@@ -47,14 +59,24 @@ pub(crate) fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
     let signed = patch
         .as_deref()
         .filter(|p| hash.is_some_and(|h| sha256_hex(p.as_bytes()) == h));
-    let (shown, reason) = match signed {
-        Some(patch) if patch.len() <= MAX_DIFF_BYTES => (Some(patch.to_owned()), None),
-        Some(_) => (None, Some(TOO_LARGE)),
-        // The worker sets the hash even when its size limit prevents sending the patch.
-        None if hash.is_some() && patch.is_none() => (None, Some(TOO_LARGE)),
-        None => (None, Some(NOT_SIGNED)),
+    // The worker sets the hash even when its size limit prevents sending the patch.
+    let patch = signed.ok_or(if hash.is_some() && patch.is_none() {
+        TOO_LARGE
+    } else {
+        NOT_SIGNED
+    });
+    Some(CommittedWork { peer, git, patch })
+}
+
+pub(crate) fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
+    let CommittedWork { peer, git, patch } = committed_work(state)?;
+    let (shown, reason) = match patch {
+        Ok(patch) if patch.len() <= MAX_DIFF_BYTES => (Some(patch.to_owned()), None),
+        Ok(_) => (None, Some(TOO_LARGE)),
+        Err(reason) => (None, Some(reason)),
     };
-    let counts = signed
+    let counts = patch
+        .ok()
         .map(patch_counts)
         .filter(|c| c.len() == git.files.len());
     let files = git
@@ -72,9 +94,9 @@ pub(crate) fn step_changes(id: &str, state: &StepState) -> Option<StepChanges> {
         .collect();
     Some(StepChanges {
         step: id.to_owned(),
-        peer: peer.clone(),
+        peer: peer.to_owned(),
         files,
-        verified: signed.is_some(),
+        verified: patch.is_ok(),
         patch: shown,
         reason,
     })

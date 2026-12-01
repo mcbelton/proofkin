@@ -11,6 +11,9 @@
 //! audited client with purpose `notice` and counts against the budgets, it is sent once, in
 //! the background, and never again, and a failure is told in the activity while the sign-off
 //! still waits.
+//!
+//! The same opt-in also sends the feed's sleep warning, with only the machine's status
+//! and counts of work that might stop.
 
 use std::fmt;
 use std::sync::Arc;
@@ -129,14 +132,17 @@ fn invisible(c: char) -> bool {
 /// account's own (`do_action` on `/me/sendMail`, not kept in Sent Items), or a message in a
 /// Teams chat (`create_entity` on `/chats/{id}/messages`). Plain text either way.
 pub fn change(setting: &WorkIqNotices, address: &str, sign_off: &SignOff) -> Change {
-    let content = sign_off.text();
+    message_change(setting, address, &sign_off.subject(), &sign_off.text())
+}
+
+fn message_change(setting: &WorkIqNotices, address: &str, subject: &str, content: &str) -> Change {
     match setting {
         WorkIqNotices::Mail => Change {
             tool: "do_action".to_owned(),
             path: "/me/sendMail".to_owned(),
             body: Some(json!({
                 "message": {
-                    "subject": sign_off.subject(),
+                    "subject": subject,
                     "body": { "contentType": "Text", "content": content },
                     "toRecipients": [{ "emailAddress": { "address": address } }],
                 },
@@ -294,7 +300,7 @@ fn check_sent(tool: &str, result: &ToolResult) -> Result<()> {
     }
 }
 
-/// Sends the notices of one profile's sign-offs (see [`Notifier::of`]).
+/// Sends one profile's Microsoft 365 notices (see [`Notifier::of`]).
 pub struct Notifier {
     setting: WorkIqNotices,
     /// The audited client of the account notices go from, and the account's own address; or
@@ -362,6 +368,23 @@ impl Notifier {
     /// Sends `sign_off`'s notice: one call of a Work IQ change tool, audited with purpose
     /// `notice`, which is never sent again.
     pub async fn send(&self, sign_off: &SignOff) -> Result<()> {
+        self.send_message(&sign_off.subject(), &sign_off.text(), sign_off.purpose())
+            .await
+    }
+
+    pub(crate) async fn send_sleep_warning(&self, text: &str) -> Result<()> {
+        self.send_message(
+            "Proofkin: this machine may sleep",
+            text,
+            Purpose::Notice {
+                run: None,
+                step: None,
+            },
+        )
+        .await
+    }
+
+    async fn send_message(&self, subject: &str, text: &str, purpose: Purpose) -> Result<()> {
         let (client, address) = self.account.as_ref().map_err(|e| anyhow!("{e}"))?;
         match &self.setting {
             WorkIqNotices::Mail if !address.contains('@') => bail!(
@@ -373,9 +396,9 @@ impl Notifier {
             WorkIqNotices::Mail => {}
             WorkIqNotices::Teams { chat } => check_chat_id(chat).map_err(|e| anyhow!(e))?,
         }
-        let change = change(&self.setting, address, sign_off);
+        let change = message_change(&self.setting, address, subject, text);
         changes::check(&change).map_err(|rule| anyhow!("the notice breaks a rule: {rule}"))?;
-        let context = CallContext::local(sign_off.purpose());
+        let context = CallContext::local(purpose);
         let result = client
             .call_tool_in(&context, &change.tool, change.arguments())
             .await?;

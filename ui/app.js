@@ -581,9 +581,11 @@ function feedNode(item) {
         el("div", { class: "meta" }, item.self ? "You" : item.from, " · ", el("time", { text: stamp(item.ts) })),
         el("div", { class: "bubble", text: item.text })));
   }
-  return el("div", { class: "sys", "data-level": item.level },
+  const sleepWarning = item.action === "keep-awake-on-battery";
+  return el("div", { class: sleepWarning ? "sys sys-action" : "sys", "data-level": item.level },
     el("span", { text: item.text }), el("time", { text: stamp(item.ts) }),
-    item.peer && !resolvedRefusal(item.peer) ? refusalActions(item.peer) : null);
+    sleepWarning ? keepAwakeAction()
+      : item.peer && !resolvedRefusal(item.peer) ? refusalActions(item.peer) : null);
 }
 
 function renderFeed() {
@@ -2051,6 +2053,31 @@ function keepAwakeText({ status, plans, peer_tasks }) {
   }
 }
 
+function renderKeepAwakeButton(button) {
+  const onBattery = keepAwake?.mode === "always";
+  button.disabled = savingKeepAwake || onBattery;
+  button.textContent = savingKeepAwake ? "Saving…"
+    : onBattery ? "Keep awake on battery is on" : "Keep awake on battery";
+}
+
+function keepAwakeAction() {
+  const error = el("p", { class: "form-error", role: "alert" });
+  const button = el("button", {
+    type: "button", class: "btn small keep-awake-action",
+    onclick: async () => {
+      if (savingKeepAwake || keepAwake?.mode === "always") return;
+      error.textContent = "";
+      try {
+        await saveKeepAwake("always");
+      } catch (err) {
+        error.textContent = err.message;
+      }
+    },
+  });
+  renderKeepAwakeButton(button);
+  return [button, error];
+}
+
 function renderKeepAwakeControls() {
   const select = $("#plan-keep-awake");
   select.disabled = savingKeepAwake || !keepAwake;
@@ -2059,6 +2086,9 @@ function renderKeepAwakeControls() {
   const save = $("#plan-keep-awake-save");
   save.disabled = unchanged;
   save.textContent = savingKeepAwake ? "Saving…" : "Save";
+  for (const button of document.querySelectorAll("#feed .keep-awake-action")) {
+    renderKeepAwakeButton(button);
+  }
 }
 
 function showKeepAwake(snapshot, reset = false) {
@@ -2084,9 +2114,17 @@ async function changeKeepAwake(event) {
   event.preventDefault();
   const mode = $("#plan-keep-awake").value;
   if (!keepAwake || mode === keepAwake.mode || savingKeepAwake) return;
-  const before = keepAwake;
   const error = $("#plan-keep-awake-error");
   error.textContent = "";
+  try {
+    await saveKeepAwake(mode);
+  } catch (err) {
+    error.textContent = err.message;
+  }
+}
+
+async function saveKeepAwake(mode) {
+  const before = keepAwake;
   savingKeepAwake = true;
   renderKeepAwakeControls();
   try {
@@ -2094,8 +2132,6 @@ async function changeKeepAwake(event) {
       method: "PUT", body: JSON.stringify({ mode }),
     });
     showKeepAwake(keepAwake !== before && keepAwake.mode === saved.mode ? keepAwake : saved, true);
-  } catch (err) {
-    error.textContent = err.message;
   } finally {
     savingKeepAwake = false;
     renderKeepAwakeControls();

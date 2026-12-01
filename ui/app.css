@@ -249,6 +249,9 @@ textarea { resize: vertical; }
 .sys { align-self: center; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); background: var(--surface-2); border-radius: 999px; padding: 3px 12px; text-align: center; }
 .sys[data-level="join"] { color: var(--success); background: var(--success-soft); }
 .sys[data-level="warn"] { color: var(--warn); background: var(--warn-soft); }
+.sys-action { flex-wrap: wrap; justify-content: center; border-radius: var(--radius); }
+.sys-action .form-error { flex-basis: 100%; }
+.sys-action .form-error:empty { display: none; }
 .sys time, .msg time { font-variant-numeric: tabular-nums; }
 .sys:has(.feed-peer-actions) { flex-wrap: wrap; justify-content: center; }
 .feed-peer-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }

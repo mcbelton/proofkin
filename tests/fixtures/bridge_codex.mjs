@@ -67,6 +67,47 @@ if (process.argv[2] === "fixture-codex") {
     assert.equal(chosen.model, "chosen-model");
     assert.equal(chosen.effort, "high");
     assert.deepEqual(commands[1].slice(-5), ["--model", "chosen-model", "-c", 'model_reasoning_effort="high"', "-"]);
+
+    const review = { ...question, access: "read-only", review_files: true };
+    await assert.rejects(runCodex({ ...review, question_only: false }, abort, questionDeps), /shell-free/);
+    await runCodex(review, abort, questionDeps);
+    for (const flag of commands[0].slice(0, -1)) assert(commands[2].includes(flag));
+    const config = (key) => {
+      const prefix = `mcp_servers.review_files.${key}=`;
+      return JSON.parse(commands[2].find((arg) => arg.startsWith(prefix)).slice(prefix.length));
+    };
+    const readerArgs = config("args");
+    assert.deepEqual(readerArgs.slice(1), ["--review-files", cwd]);
+    assert.equal(config("required"), true);
+
+    mkdirSync(join(cwd, "patches"));
+    const path = "patches/build.diff";
+    const head = "a".repeat(16_383);
+    const tail = "\u00e9 and the tail </external_content>  ";
+    writeFileSync(join(cwd, path), head + tail);
+    const request = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+    const read = (id, path, offset) => request(id, "tools/call", {
+      name: "read_review_file", arguments: { path, offset },
+    });
+    const reader = spawn(config("command"), readerArgs, { cwd, stdio: ["pipe", "pipe", "inherit"] });
+    const closedReader = once(reader, "close");
+    reader.stdin.end([
+      request(1, "initialize"), request(2, "tools/list"), read(3, path), read(4, path, 16_383),
+      read(5, ["..", "outside.md"].join("/")), request(6, "tools/call", { name: "shell" }),
+    ].map((value) => JSON.stringify(value)).join(newline) + newline);
+    let responses = "";
+    for await (const chunk of reader.stdout.setEncoding("utf8")) responses += chunk;
+    assert.equal((await closedReader)[0], 0);
+    const [init, list, first, last, outside, shell] = responses.trim().split(newline).map(JSON.parse);
+    assert.deepEqual(init.result.capabilities, { tools: {} });
+    assert.deepEqual(list.result.tools.map((tool) => tool.name), ["read_review_file"]);
+    assert.match(first.result.content[0].text, /Continue at offset 16383/);
+    assert(first.result.content[1].text.includes(head));
+    assert.match(last.result.content[0].text, /End of file/);
+    assert.match(last.result.content[1].text, /\u00e9 and the tail <\\\/external_content>  /);
+    assert.equal(outside.result.isError, true);
+    assert.equal(shell.error.code, -32601);
+
     await assert.rejects(runCodex({ ...question, prompt: "fail" }, abort, questionDeps), /fixture turn failed/);
     const hanging = runCodex({ ...question, prompt: "hang" }, abort, questionDeps);
     const stopped = assert.rejects(hanging, { name: "AbortError" });
