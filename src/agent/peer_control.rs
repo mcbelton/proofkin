@@ -651,7 +651,18 @@ impl Inner {
                 });
                 handle.sent_availability = Some(availability.clone());
             }
-            if !allowed && availability.standby && !handle.standby_goodbye {
+            // Stopped tasks queue their results after cleaning up, ahead of Goodbye.
+            if !allowed
+                && availability.standby
+                && !handle.standby_goodbye
+                && !self
+                    .served
+                    .lock()
+                    .unwrap()
+                    .running
+                    .keys()
+                    .any(|(peer, _)| peer == id)
+            {
                 handle.standby_goodbye = handle.tx.send(Message::Goodbye).is_ok();
             }
         }
@@ -674,25 +685,7 @@ impl Inner {
 
     pub(super) fn entered_standby(&self) {
         let peers = self.peers.lock().unwrap();
-        for ((peer, task_id), task) in &mut self.served.lock().unwrap().running {
-            if task.cancel.is_some()
-                && let Some(handle) = peers.get(peer)
-            {
-                // Queue the stop before any Goodbye; a grant might have been revoked
-                // since this connection last advertised it.
-                let why = format!("{} went offline before it finished the task", self.name);
-                let _ = handle.tx.send(Message::TaskResult {
-                    task_id: *task_id,
-                    ok: false,
-                    output: why.clone(),
-                    evidence: None,
-                    patch: None,
-                    refused: false,
-                    stopped: Some(why),
-                    model: None,
-                    usage: None,
-                });
-            }
+        for task in self.served.lock().unwrap().running.values_mut() {
             task.stop(TaskStop::Standby);
         }
         let mut pending = self.pending.lock().unwrap();

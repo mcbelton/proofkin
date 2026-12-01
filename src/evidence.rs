@@ -5,6 +5,7 @@
 //! identity key, so the requester, and anyone it later shares a run report with,
 //! can verify who produced it and that the output wasn't changed.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -679,28 +681,114 @@ struct TreeGuard(Option<u32>);
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        let Some(pid) = self.0 else { return };
-        #[cfg(windows)]
-        {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Some(pid) = self.0 {
+            end_processes(&[pid], true);
         }
-        #[cfg(unix)]
+    }
+}
+
+pub(crate) fn process_is_live(process: &Process) -> bool {
+    !matches!(
+        process.status(),
+        ProcessStatus::Zombie | ProcessStatus::Dead
+    )
+}
+
+/// A saved parent PID (particularly on Windows) can refer to an exited parent
+/// or one that has since been reused by a newer process.
+pub(crate) fn live_parent<'a>(system: &'a System, process: &Process) -> Option<&'a Process> {
+    let parent = system.process(process.parent()?)?;
+    (process_is_live(parent)
+        && parent.start_time() != 0
+        && parent.start_time() <= process.start_time())
+    .then_some(parent)
+}
+
+/// A model's processes have no dedicated group. Walk their parent links instead, without
+/// crossing into protected processes' trees or processes outside the task's time window.
+/// Checks still use their own trees directly.
+pub(crate) fn end_process_trees(
+    system: &mut System,
+    roots: &[Pid],
+    protected: &HashSet<Pid>,
+    within_task: impl Fn(&Process) -> bool,
+) -> bool {
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for process in system.processes().values() {
+        if !protected.contains(&process.pid())
+            && process_is_live(process)
+            && within_task(process)
+            && let Some(parent) = live_parent(system, process)
         {
-            // The shell leads its own process group (see `shell`): signal exactly that
-            // group. Never through an external `kill`, whose handling of a negative
-            // id differs between distributions (some signal unrelated processes).
-            if let Ok(pgid) = libc::pid_t::try_from(pid)
-                && pgid > 1
-            {
-                // SAFETY: kill(2) with a negative id only signals that process group.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
+            children
+                .entry(parent.pid())
+                .or_default()
+                .push(process.pid());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut pending = roots.to_vec();
+    let mut pids = Vec::new();
+    while let Some(pid) = pending.pop() {
+        if !protected.contains(&pid) && seen.insert(pid) {
+            pids.push(pid);
+            pending.extend(children.remove(&pid).into_iter().flatten());
+        }
+    }
+    let ids: Vec<_> = pids.iter().map(|pid| pid.as_u32()).collect();
+    end_processes(&ids, false);
+
+    // Killing is asynchronous on some hosts. Wait briefly so the worktree is no longer
+    // in use when it is removed. An exited child may still be a zombie until reaped.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        if pids.iter().all(|pid| {
+            system
+                .process(*pid)
+                .is_none_or(|process| !process_is_live(process))
+        }) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn end_processes(pids: &[u32], owned_tree: bool) {
+    #[cfg(windows)]
+    for batch in pids.chunks(64) {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.arg("/F");
+        if owned_tree {
+            cmd.arg("/T");
+        }
+        for pid in batch {
+            cmd.args(["/PID", &pid.to_string()]);
+        }
+        let _ = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    for &pid in pids {
+        if let Ok(pid) = libc::pid_t::try_from(pid)
+            && pid > 1
+        {
+            // Only checks lead their own process groups (see `shell`). Never send a
+            // group signal for one of the model's processes.
+            let target = if owned_tree { -pid } else { pid };
+            // SAFETY: target is a positive pid or the negative id of a check's group.
+            unsafe {
+                libc::kill(target, libc::SIGKILL);
             }
         }
     }

@@ -2184,6 +2184,7 @@ mod tests {
                 agent: None,
                 attempts: None,
                 checks: None,
+                workspace_processes: None,
                 refused_by: None,
                 approval_note: None,
             };

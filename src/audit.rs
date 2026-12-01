@@ -72,6 +72,9 @@ pub struct AuditEntry {
     /// Its checks, as its runtime ran them after the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<CheckTally>,
+    /// Processes found eligible for cleanup in the workspace when its last task ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_processes: Option<WorkspaceProcesses>,
     /// What refused it, when a deployed agent's rules did: `budget`, `canary`, `stopped`
     /// or `release` (its release can't run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +89,13 @@ pub struct AuditEntry {
 pub struct CheckTally {
     pub passed: u32,
     pub total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcesses {
+    pub count: usize,
+    /// Distinct program names, not their command lines.
+    pub programs: Vec<String>,
 }
 
 /// A task a deployed agent's own rules refused, with what refused it (`budget`, `canary`,
@@ -223,6 +233,7 @@ impl AuditEntry {
             agent: task.agent.clone(),
             attempts: None,
             checks: None,
+            workspace_processes: None,
             refused_by: None,
             approval_note: None,
         }

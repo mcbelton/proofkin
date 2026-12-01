@@ -946,9 +946,11 @@ the connection) without calling Work IQ.
 ### Cancelling tasks
 
 `/cancel <n>` (or **Cancel** in the web UI) stops a task you started. For a delegated task
-the peer is told to stop: it aborts the Copilot session (or the Claude/Codex run), frees the
-task slot and records the task as `cancelled` in its audit log. A dropped connection
-isn't a cancellation; see [Internet P2P](#internet-p2p) for the task grace and stop messages.
+the peer is told to stop: it aborts the Copilot session (or the Claude/Codex run) and stops
+any checks it was running. It cleans up [eligible leftover processes](#the-shell-sandbox-full)
+before removing the worktree, frees the task slot, and records the task as `cancelled` in its
+audit log. A dropped connection isn't a cancellation; see [Internet P2P](#internet-p2p) for
+the task grace and stop messages.
 
 ### Squads and plans
 
@@ -4229,6 +4231,18 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 On top of the sandbox, commands that name a URL, a path outside the workspace, the home
 folder (`~`, `$HOME`, `$env:USERPROFILE`, `%APPDATA%`, ...) or a credential file are refused
 before they run.
+
+When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
+the agent ends leftover processes that started during the task and are still working in
+its own worktree. It also ends their process trees before removing the worktree. It leaves
+the agent, its ancestors, and shared provider processes alone.
+
+In a folder used without a worktree (including read-only tasks), cleanup waits for the
+last task in that folder to end. A working directory in the folder is not enough: a
+process must have started during a task there and still descend through live parents
+from this agent's provider bridge or Copilot runtime. Other processes are left alone,
+including orphans whose parent has exited. The task's audit entry records how many
+eligible leftovers it found and their program names. Checks still stop their own process trees.
 
 Limits to know:
 
