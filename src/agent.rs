@@ -2584,7 +2584,7 @@ impl Agent {
                             result = self.review_approval(id, review, ask, steps, profile) => {
                                 match result {
                                     Ok(()) => return reply.await,
-                                    Err(error) => self.approval_review_failed(id, &error),
+                                    Err(error) => self.approval_review_failed(id, review, &error),
                                 }
                             }
                         }
@@ -2595,7 +2595,7 @@ impl Agent {
                         );
                     }
                 }
-                Err(error) => self.approval_review_failed(id, &error),
+                Err(error) => self.approval_review_failed(id, review, &error),
             }
             just_asked = false;
             // An answer ends this wait; withdrawing the request drops both futures.
@@ -2635,9 +2635,28 @@ impl Agent {
             .await
     }
 
-    fn approval_review_failed(&self, id: u64, error: &anyhow::Error) {
-        let reason = crate::redact::redact(&format!("{error:#}")).0;
-        let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+    fn approval_review_failed(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        error: &anyhow::Error,
+    ) {
+        let task_id = self
+            .inner
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|approval| approval.task_id);
+        let Some(task_id) = task_id else {
+            return;
+        };
+        let reason = review
+            .record_failure(error, self.name(), &self.id(), task_id)
+            .unwrap_or_else(|| {
+                let reason = crate::redact::redact(&format!("{error:#}")).0;
+                crate::plan::cut_text(&crate::runs::one_line(&reason), 300)
+            });
         self.set_approval_review_reason(id, Some(reason));
     }
 

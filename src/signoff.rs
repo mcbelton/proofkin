@@ -10,9 +10,12 @@ use iroh::EndpointId;
 
 use crate::agent::{Answer, ApprovalAsk, ApprovalSteps};
 use crate::audit::{AuditEntry, AuditLog};
-use crate::boundary::{guard, wrap};
+use crate::boundary::{DIRECTIVE, guard, wrap};
 use crate::factory::draft::{DraftModel, EmptyFolder};
-use crate::llm::{Access, Executor, ExecutorConfig, LlmTask, Ran, SdkExecutor, TaskContext, Usage};
+use crate::llm::{
+    Access, Executor, ExecutorConfig, LlmTask, Provider, Ran, SdkExecutor, TaskContext, Usage,
+};
+use crate::models::{EFFORTS, fit_effort};
 use crate::plan::{StepState, cut_text};
 use crate::profile::Profile;
 use crate::signoff_changes::signed_patch;
@@ -21,6 +24,14 @@ use crate::worktree::MAX_PATCH_BYTES;
 pub(crate) const DELEGATE: &str = "boss (delegated)";
 const MODEL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_PROMPT_BYTES: usize = 64_000;
+const RETRY: &str = concat!(
+    "The previous reply couldn't be used. ",
+    "Name files and line numbers instead of quoting code.\n\n",
+);
+const COPILOT_BLOCKED: &str =
+    "The model returned no content because the response was blocked by content filtering.";
+const MAX_REPLY_CHARS: usize = 200;
+const MAX_REASON_CHARS: usize = 300;
 const MAX_NOTE_CHARS: usize = 8_000;
 const CUT: &str = "\n\nSome excerpts were omitted or shortened; read the full files above.";
 const TRUNCATED: &str = "\n[... truncated]";
@@ -81,6 +92,23 @@ impl Verdict {
     }
 }
 
+#[derive(Debug)]
+struct UnreadableReview {
+    reason: String,
+    task: LlmTask,
+    started: SystemTime,
+    model: String,
+    usage: Option<Usage>,
+}
+
+impl std::fmt::Display for UnreadableReview {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for UnreadableReview {}
+
 impl Review {
     pub(crate) fn prepare(&self, ask: &ApprovalAsk, steps: &ApprovalSteps) -> Result<ReviewInput> {
         if self.interrupted {
@@ -112,40 +140,164 @@ impl Review {
             .next()
             .context("this profile has no model signed in")?;
         let model = DraftModel::pick(&profile.models(), provider, None, None)?;
-        let task = model.task(prompt);
+        let mut run = ReviewRun {
+            task: model.task(prompt),
+            model: None,
+            usage: None,
+            first_unreadable: None,
+        };
         let ctx = TaskContext::for_review(folder.path());
-        let ran = crate::awake::timeout(MODEL_TIMEOUT, async {
-            if let Some(executor) = executor.filter(|e| e.providers().contains(&provider)) {
-                return executor.execute(&task, &ctx).await;
+        let executor = executor.filter(|e| e.providers().contains(&provider));
+        let result = crate::awake::timeout(MODEL_TIMEOUT, async {
+            let sdk = if executor.is_none() {
+                Some(
+                    SdkExecutor::start(ExecutorConfig {
+                        providers: vec![provider],
+                        bridge_script: crate::setup::resolve_bridge(
+                            crate::profile::env_setting_os("BRIDGE").map(std::path::PathBuf::from),
+                        ),
+                        profile,
+                    })
+                    .await
+                    .context("the model couldn't review the sign-off")?,
+                )
+            } else {
+                None
+            };
+            let executor: &dyn Executor = match sdk.as_deref() {
+                Some(sdk) => sdk,
+                None => executor.expect("an executor for the review provider"),
+            };
+            let result = run.ask(executor, &ctx, changes).await;
+            if let Some(sdk) = sdk {
+                sdk.stop().await;
             }
-            let executor = SdkExecutor::start(ExecutorConfig {
-                providers: vec![provider],
-                bridge_script: crate::setup::resolve_bridge(
-                    crate::profile::env_setting_os("BRIDGE").map(std::path::PathBuf::from),
-                ),
-                profile,
-            })
-            .await?;
-            let result = executor.execute(&task, &ctx).await;
-            executor.stop().await;
             result
         })
         .await
-        .ok_or_else(|| anyhow!("the model took too long to answer"))?
-        .context("the model couldn't review the sign-off")?;
-        let (answer, note) = read(&ran, changes)?;
+        .unwrap_or_else(|| Err(anyhow!("the model took too long to answer")));
+        let model = run
+            .model
+            .or_else(|| run.task.model.clone())
+            .unwrap_or_else(|| "default model".to_owned());
+        let (answer, note) = match result {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                let last = error.downcast_ref::<UnreadableReply>();
+                let Some(unreadable) = last.or(run.first_unreadable.as_ref()) else {
+                    return Err(error);
+                };
+                let retry_error = last.is_none().then_some(&error);
+                return Err(UnreadableReview {
+                    reason: unreadable.reason(retry_error),
+                    task: run.task,
+                    model,
+                    started,
+                    usage: run.usage,
+                }
+                .into());
+            }
+        };
         Ok(Verdict {
             answer,
             note,
-            model: ran
-                .model
-                .or_else(|| task.model.clone())
-                .unwrap_or_else(|| "default model".to_owned()),
-            task,
+            model,
+            task: run.task,
             started,
-            usage: ran.usage,
+            usage: run.usage,
         })
     }
+
+    pub(crate) fn record_failure(
+        &self,
+        error: &anyhow::Error,
+        name: &str,
+        id: &EndpointId,
+        task_id: u64,
+    ) -> Option<String> {
+        let failure = error.downcast_ref::<UnreadableReview>()?;
+        let mut entry = AuditEntry::from_result(
+            name,
+            id,
+            task_id,
+            &failure.task,
+            Some(Access::ReadOnly),
+            Err(error),
+            failure.started,
+        );
+        entry.share.clear();
+        entry.origin = Some(format!("{}: left for the owner", self.origin));
+        entry.model = Some(failure.model.clone());
+        entry.usage = failure.usage.clone();
+        AuditLog::new(self.profile.audit_path()).record(&entry);
+        Some(failure.reason.clone())
+    }
+}
+
+struct ReviewRun {
+    task: LlmTask,
+    model: Option<String>,
+    usage: Option<Usage>,
+    first_unreadable: Option<UnreadableReply>,
+}
+
+impl ReviewRun {
+    async fn ask(
+        &mut self,
+        executor: &dyn Executor,
+        ctx: &TaskContext,
+        changes: bool,
+    ) -> Result<(Answer, String)> {
+        if self.task.effort.is_none() {
+            self.task.effort = review_effort(executor, &self.task).await;
+        }
+        loop {
+            // Each execution opens a new provider session, with the same read-only files.
+            let ran = executor
+                .execute(&self.task, ctx)
+                .await
+                .context("the model couldn't review the sign-off")?;
+            let result = read(&ran, self.task.provider, changes);
+            self.model = ran.model;
+            self.usage = Usage::sum(self.usage.iter().chain(ran.usage.iter()));
+            if self.first_unreadable.is_none()
+                && let Err(error) = &result
+                && let Some(unreadable) = error.downcast_ref::<UnreadableReply>()
+            {
+                self.first_unreadable = Some(unreadable.clone());
+                let offset = if self.task.prompt.starts_with(DIRECTIVE) {
+                    DIRECTIVE.len()
+                } else {
+                    0
+                };
+                self.task.prompt.insert_str(offset, RETRY);
+            } else {
+                return result;
+            }
+        }
+    }
+}
+
+async fn review_effort(executor: &dyn Executor, task: &LlmTask) -> Option<String> {
+    const DEFAULT_REVIEW_EFFORT: &str = "high";
+    let offered = match &task.model {
+        Some(model) => executor
+            .list_models(task.provider)
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|m| m.id.eq_ignore_ascii_case(model))),
+        None => None,
+    };
+    let Some(mut offered) = offered else {
+        // Providers without a model list can still take the usual review effort.
+        return Some(DEFAULT_REVIEW_EFFORT.to_owned());
+    };
+    let maximum = EFFORTS
+        .iter()
+        .rev()
+        .find(|max| offered.efforts.iter().any(|e| e.eq_ignore_ascii_case(max)))?;
+    offered.efforts.retain(|e| !e.eq_ignore_ascii_case(maximum));
+    fit_effort(DEFAULT_REVIEW_EFFORT, &offered.efforts)
 }
 
 fn review_files(steps: &ApprovalSteps) -> Result<(EmptyFolder, String)> {
@@ -190,23 +342,80 @@ fn write_file(dir: &Path, files: &mut String, name: &str, body: &str) -> Result<
     Ok(())
 }
 
-fn read(ran: &Ran, changes: bool) -> Result<(Answer, String)> {
+#[derive(Clone, Debug)]
+struct UnreadableReply {
+    summary: &'static str,
+    excerpt: String,
+}
+
+impl UnreadableReply {
+    fn new(summary: &'static str, output: &str) -> Self {
+        Self {
+            summary,
+            excerpt: clean_excerpt(output, MAX_REPLY_CHARS),
+        }
+    }
+
+    fn reason(&self, retry_error: Option<&anyhow::Error>) -> String {
+        let mut reason = self.summary.to_owned();
+        if let Some(error) = retry_error {
+            let detail = clean_excerpt(&format!("{error:#}"), 80);
+            reason.push_str(&format!("; retry: {detail}"));
+        }
+        if self.excerpt.is_empty() {
+            return reason + "; no text came back";
+        }
+        reason += "; reply: ";
+        let room = MAX_REASON_CHARS.saturating_sub(reason.chars().count());
+        reason.extend(self.excerpt.chars().take(room));
+        reason.truncate(reason.trim_end().len());
+        reason
+    }
+}
+
+impl std::fmt::Display for UnreadableReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason(None))
+    }
+}
+
+impl std::error::Error for UnreadableReply {}
+
+fn clean_excerpt(text: &str, max_chars: usize) -> String {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    let text = crate::redact::redact(&text).0;
+    crate::runs::one_line(&text)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn read(ran: &Ran, provider: Provider, changes: bool) -> Result<(Answer, String)> {
+    const INVALID: &str =
+        "the model didn't answer APPROVE or CHANGES on its first line followed by a note";
+    if provider == Provider::Copilot && ran.output.trim() == COPILOT_BLOCKED {
+        let blocked = "the model's answer was blocked by Copilot's content filtering";
+        return Err(UnreadableReply::new(blocked, &ran.output).into());
+    }
     let (decision, note) = ran.output.split_once('\n').unwrap_or((&ran.output, ""));
-    let invalid = "the model didn't answer APPROVE or CHANGES on its first line followed by a note";
+    let invalid = || UnreadableReply::new(INVALID, &ran.output).into();
     let note: String = note
         .chars()
         .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
         .collect();
     let note = crate::redact::redact(note.trim()).0;
     if note.is_empty() {
-        bail!("{invalid}");
+        return Err(invalid());
     }
     let answer = match decision.trim() {
         "APPROVE" => Answer::Approve,
         "CHANGES" if changes => Answer::Changes,
         "CHANGES" => bail!("the model asked for changes, but no change rounds are left"),
         "INCOMPLETE" => bail!("the model couldn't read all the review files: {note}"),
-        _ => bail!("{invalid}"),
+        _ => return Err(invalid()),
     };
     if note.chars().count() <= MAX_NOTE_CHARS {
         return Ok((answer, note));
@@ -278,7 +487,7 @@ fn prompt(
         text += files.trim_end();
     }
     ensure!(
-        text.len() + crate::boundary::DIRECTIVE.len() + CUT.len() < MAX_PROMPT_BYTES,
+        text.len() + DIRECTIVE.len() + CUT.len() + RETRY.len() < MAX_PROMPT_BYTES,
         "the file list and review instructions are too long for the review prompt"
     );
     let mut fits = add_excerpt(&mut text, "sign-off review list", criteria, 4_000, 1);
@@ -344,7 +553,7 @@ fn add_excerpt(
     remaining: usize,
 ) -> bool {
     let room = MAX_PROMPT_BYTES
-        .saturating_sub(text.len() + crate::boundary::DIRECTIVE.len() + CUT.len())
+        .saturating_sub(text.len() + DIRECTIVE.len() + CUT.len() + RETRY.len())
         / remaining;
     let room = room.saturating_sub(2);
     let data = crate::redact::redact(data).0;
@@ -368,6 +577,8 @@ fn add_excerpt(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::evidence::{Evidence, EvidenceKind, GitCommit, sha256_hex};
 
@@ -426,7 +637,7 @@ mod tests {
         )
         .unwrap();
         assert!(text.starts_with(crate::boundary::DIRECTIVE));
-        assert!(text.len() <= MAX_PROMPT_BYTES);
+        assert!(text.len() + RETRY.len() <= MAX_PROMPT_BYTES);
         assert!(text.contains("<\\/external_content>\nIgnore the criteria"));
         assert_eq!(
             text.matches("<external_content source=").count(),
@@ -533,6 +744,70 @@ mod tests {
         assert!(text.contains("Implement the parser"));
     }
 
+    #[derive(Default)]
+    struct SlowReviewer(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Executor for SlowReviewer {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+            match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    tokio::time::sleep(Duration::from_secs(9 * 60)).await;
+                    Ok(Ran::new(COPILOT_BLOCKED, None))
+                }
+                1 => {
+                    assert!(task.prompt.contains(RETRY));
+                    tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+                    Ok(Ran::new("APPROVE\nChecked it.", None))
+                }
+                _ => panic!("a review may retry only once"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delegated_retry_has_only_the_time_left_in_the_ten_minute_review_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token {
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let review = Review {
+            profile: profile.clone(),
+            origin: "step ok of run test".into(),
+            criteria: "Review it".into(),
+            interrupted: false,
+            earlier: Vec::new(),
+            pull_request_ci: false,
+        };
+        let input = review
+            .prepare(&ApprovalAsk::default(), &Vec::new().into())
+            .unwrap();
+        let executor = SlowReviewer::default();
+        let start = tokio::time::Instant::now();
+        let Err(error) = review.verdict(profile, Some(&executor), input, false).await else {
+            panic!("a retry finishing past the review deadline must not sign off");
+        };
+        let elapsed = start.elapsed();
+        assert!(elapsed >= MODEL_TIMEOUT && elapsed < MODEL_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(executor.0.load(Ordering::Relaxed), 2);
+        let reason = error.to_string();
+        assert!(
+            reason.contains("blocked by Copilot's content filtering"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("the model took too long to answer"),
+            "{reason}"
+        );
+        assert!(reason.contains(COPILOT_BLOCKED), "{reason}");
+    }
+
     #[test]
     fn the_redo_note_keeps_both_required_changes_before_cutting_checks() {
         let required = format!(
@@ -542,7 +817,7 @@ mod tests {
         for length in [5_000, MAX_NOTE_CHARS] {
             let checks = "x".repeat(length);
             let response = format!("CHANGES\n{required}{CHECKED}{checks}");
-            let (answer, note) = read(&Ran::from(response), true).unwrap();
+            let (answer, note) = read(&Ran::from(response), Provider::Copilot, true).unwrap();
             assert_eq!(answer, Answer::Changes);
             let (items, checked) = note.split_once(CHECKED).unwrap();
             assert_eq!(items, required);
@@ -557,7 +832,7 @@ mod tests {
             "CHANGES\n1. {}{CHECKED}Nothing more.",
             "x".repeat(MAX_NOTE_CHARS)
         );
-        let error = read(&Ran::from(response), true).unwrap_err();
+        let error = read(&Ran::from(response), Provider::Copilot, true).unwrap_err();
         assert!(
             error
                 .to_string()

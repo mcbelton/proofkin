@@ -3876,18 +3876,23 @@ async fn get_signoff_changes(page: &ChatPage, approval: &str) -> Value {
     changes.json()
 }
 
+const FILTERED_REVIEW: &str =
+    "The model returned no content because the response was blocked by content filtering.";
+
 struct SignoffReviewer {
-    replies: Mutex<VecDeque<Result<&'static str, &'static str>>>,
+    replies: Mutex<VecDeque<Result<String, &'static str>>>,
     prompts: Mutex<Vec<String>>,
     gate: Option<Arc<Semaphore>>,
+    expected_effort: &'static str,
 }
 
 impl SignoffReviewer {
     fn new(replies: impl IntoIterator<Item = Result<&'static str, &'static str>>) -> Self {
         Self {
-            replies: Mutex::new(replies.into_iter().collect()),
+            replies: Mutex::new(replies.into_iter().map(|r| r.map(str::to_owned)).collect()),
             prompts: Mutex::default(),
             gate: None,
+            expected_effort: "medium",
         }
     }
 }
@@ -3898,9 +3903,22 @@ impl Executor for SignoffReviewer {
         vec![Provider::Codex, Provider::Copilot]
     }
 
+    async fn list_models(&self, provider: Provider) -> anyhow::Result<Vec<Offered>> {
+        if provider != Provider::Copilot {
+            return Ok(Vec::new());
+        }
+        let offer = Offered::from_json(&json!({
+            "id": "boss-reviewer",
+            "supportedReasoningEfforts": ["high", "low", "medium"],
+        }))
+        .unwrap();
+        Ok(vec![offer])
+    }
+
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
         assert_eq!(task.provider, Provider::Copilot);
         assert_eq!(task.model.as_deref(), Some("boss-reviewer"));
+        assert_eq!(task.effort.as_deref(), Some(self.expected_effort));
         assert_eq!(ctx.access, Access::ReadOnly);
         assert!(ctx.review_files && !task.question_only);
         assert!(task.mcp.is_empty() && ctx.mcp.is_empty());
@@ -4443,18 +4461,17 @@ async fn the_owners_answer_wins_while_the_delegate_is_reviewing() {
 }
 
 #[tokio::test]
-async fn an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reason() {
+async fn a_model_failure_or_incomplete_review_leaves_the_sign_off_open_with_a_reason() {
     let home = tempfile::tempdir().unwrap();
     let profile = signoff_profile(home.path());
     profile.set_delegate_signoffs(true).unwrap();
     let model = Arc::new(SignoffReviewer::new([
-        Ok("REJECT\nNot allowed."),
         Err("fake model is offline"),
         Ok("INCOMPLETE\nThe reader couldn't show the rest of the patch."),
     ]));
-    let (page, server) = signoff_page_with_executor(profile.clone(), None, Some(model)).await;
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
     for reason in [
-        "didn't answer APPROVE or CHANGES",
         "fake model is offline",
         "The reader couldn't show the rest of the patch.",
     ] {
@@ -4465,11 +4482,119 @@ async fn an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reaso
             .await;
         assert_eq!(result.status, 200, "{}", result.body);
     }
+    assert_eq!(model.prompts.lock().unwrap().len(), 2);
     assert!(
         AuditLog::read(&profile.audit_path(), 10)
             .unwrap()
             .is_empty()
     );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_blocked_delegated_review_retries_once_then_names_copilots_filter() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let model = Arc::new(SignoffReviewer::new([
+        Ok(FILTERED_REVIEW),
+        Ok(FILTERED_REVIEW),
+    ]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    submit_review_plan(&page, "ok approve @me Review it").await;
+    let blocked = "the model's answer was blocked by Copilot's content filtering";
+    let approval = delegated_handoff(&page, blocked).await;
+    let prompts = model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    let instruction = "Name files and line numbers instead of quoting code.";
+    assert!(!prompts[0].contains(instruction));
+    assert!(prompts[1].contains(instruction));
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 1);
+    let error = audit[0].error.as_deref().unwrap();
+    assert!(error.starts_with(blocked) && error.contains(FILTERED_REVIEW));
+    let result = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unreadable_delegated_review_shows_a_safe_excerpt_on_the_card_and_in_audit() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let padding = "é".repeat(148);
+    let secret_tail = "a".repeat(36);
+    let reply = format!(
+        "**APPROVE**\nChecked\t{padding} ghp_{esc}{secret_tail}{bell} and more after the limit",
+        esc = char::from(27),
+        bell = char::from(7),
+    );
+    let model = Arc::new(SignoffReviewer::new([]));
+    model
+        .replies
+        .lock()
+        .unwrap()
+        .extend([Ok(reply.clone()), Ok(reply)]);
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    submit_review_plan(&page, "ok approve @me Review it").await;
+    delegated_handoff(&page, "; reply: **APPROVE** Checked").await;
+    assert_eq!(model.prompts.lock().unwrap().len(), 2);
+    let state = page.call("GET", "/api/state", None).await.json();
+    let reason = state["approvals"][0]["delegation_error"].as_str().unwrap();
+    let excerpt = reason.split_once("; reply: ").unwrap().1;
+    assert_eq!(excerpt.chars().count(), 200);
+    assert!(excerpt.contains("[REDACTED:github-token]"), "{excerpt}");
+    assert!(!excerpt.contains("ghp_") && !reason.chars().any(char::is_control));
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].outcome, proofkin::audit::Outcome::Failed);
+    assert_eq!(audit[0].error.as_deref(), Some(reason));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retry_that_approves_signs_as_the_delegate_at_the_owners_effort() {
+    use proofkin::evidence::Evidence;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut profile = signoff_profile(home.path());
+    profile.config.delegate_signoffs = true;
+    profile
+        .config
+        .models
+        .entry(Provider::Copilot)
+        .or_default()
+        .effort = Some("high".into());
+    profile.save().unwrap();
+    let mut model = SignoffReviewer::new([Ok(FILTERED_REVIEW), Ok("APPROVE\nChecked it.")]);
+    model.expected_effort = "high";
+    let model = Arc::new(model);
+    let (page, server) = signoff_page_with_executor(profile, None, Some(model.clone())).await;
+    submit_review_plan(&page, "ok approve @me Review it").await;
+    let runs = runs_listed(page.port, &page.token, 1).await;
+    let id = runs[0]["id"].as_str().unwrap();
+    let saved = page
+        .call("GET", &format!("/api/runs/{id}/file"), None)
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    let step = &saved["steps"][0]["state"];
+    let output = step["output"].as_str().unwrap();
+    assert_eq!(output, "Approved by boss (delegated): Checked it.");
+    assert_eq!(step["verified"], true);
+    let evidence: Evidence = serde_json::from_value(step["evidence"].clone()).unwrap();
+    assert!(evidence.delegated);
+    assert_eq!(evidence.approved, Some(true));
+    evidence.verify(&page.agent.id(), output).unwrap();
+    assert_eq!(model.prompts.lock().unwrap().len(), 2);
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
 }

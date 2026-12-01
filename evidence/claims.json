@@ -2490,7 +2490,7 @@
         "ui::the_plan_parser_requires_off_and_only_sign_offs_take_delegate_options",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::the_owners_answer_wins_while_the_delegate_is_reviewing",
-        "ui::an_invalid_reply_or_model_failure_leaves_the_sign_off_open_with_a_reason",
+        "ui::a_model_failure_or_incomplete_review_leaves_the_sign_off_open_with_a_reason",
         "ui::delegated_review_leaves_a_patch_over_four_mb_for_the_owner",
         "lib::plan::delegated_review_uses_verify_checks_and_only_prs_waiting_for_the_signoff",
         "lib::signoff::the_review_prompt_bounds_and_contains_untrusted_work",
@@ -2500,6 +2500,17 @@
         "lib::signoff::the_review_prompt_names_verify_checks_and_leaves_test_runs_to_pr_ci",
         "lib::signoff::the_redo_note_keeps_both_required_changes_before_cutting_checks",
         "bridge::codex_questions_ignore_user_config_without_changing_tasks"
+      ]
+    },
+    {
+      "id": "EDD-18",
+      "area": "evidence",
+      "claim": "The boss retries a blocked or unreadable delegated sign-off reply just once, in a new read-only session, asking for file names and line numbers instead of code quotes. Both tries share the same ten-minute review budget. If no verdict can be used, the card and audit entry say why with a redacted excerpt of at most 200 characters without control characters, naming Copilot's content filtering when its final message is the known blocking notice. A successful retry signs as the delegate. Unless set by the owner, the review asks for reasoning below the selected model's maximum when supported efforts are known.",
+      "tests": [
+        "ui::a_blocked_delegated_review_retries_once_then_names_copilots_filter",
+        "ui::an_unreadable_delegated_review_shows_a_safe_excerpt_on_the_card_and_in_audit",
+        "ui::a_retry_that_approves_signs_as_the_delegate_at_the_owners_effort",
+        "lib::signoff::a_delegated_retry_has_only_the_time_left_in_the_ten_minute_review_budget"
       ]
     },
     {
