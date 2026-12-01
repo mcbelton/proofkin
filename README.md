@@ -3950,10 +3950,14 @@ draft @my-worker:app mcp=workiq Write the launch FAQ from what my mail and files
   the task ends. The agent calls Work IQ itself with the profile's sign-in (a digital worker
   uses its owner's, when the owner turned that on), so the model never sees a token and a long
   task keeps working as tokens are refreshed.
-- Only tools that read: `retrieve`, `ask`, `fetch`, `search_paths`, `get_schema`,
+- Only tools that read: `retrieve`, `ask`, `fetch`, `fetch_blob`, `search_paths`, `get_schema`,
   `list_agents`, `call_function` (`--tool` offers fewer), and never one Work IQ's own
   annotations say changes things. Without `--changes` (below), a change tool is refused, and
   never reaches Work IQ.
+- `fetch_blob` reads a file's text for your own tasks only, like `fetch`. It returns text from
+  Word, PDF, Markdown and plain-text files, capped at 100,000 characters with a note if cut.
+  PDF text needs `pdftotext` on the agent's `PATH`. Other file types return only the name,
+  type and size and say they can't be read as text. No Base64 is returned.
 - Every result goes through the [content policy](#4-what-keeps-your-work-data-yours).
   `retrieve` keeps results marked `allowed`, plus unmarked People results for your own
   tasks. A `fetch` answer can go to your own tasks without a `contentProtection` mark.
@@ -3961,6 +3965,10 @@ draft @my-worker:app mcp=workiq Write the launch FAQ from what my mail and files
   answer is withheld. Secrets are redacted, and results are wrapped in the external-content
   envelope. Every call is held to the daily budget and audited (purpose `gateway` for
   folder offers).
+- Long `fetch`, `call_function`, `search_paths` and `get_schema` answers are cut at 16,000
+  characters after redaction. A note inside the external-content envelope gives the full
+  character count and suggests `$select` for fewer fields or `$top` for fewer items. The
+  note doesn't count toward the cap.
 - In **Chat**, your Work IQ worker also uses this gateway for your Copilot and Claude
   questions, without a folder offer. These sessions are always read-only and use the audit
   purpose `chat-ask`.

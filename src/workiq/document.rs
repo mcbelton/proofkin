@@ -5,11 +5,18 @@
 //! bytes (`fetch_blob`), as Markdown. Both calls go through the audited client as
 //! `spec-import`, held to the profile's budgets. What the document holds is external
 //! content: its text is redacted here, and it leaves only as a knowledge topic marked with
-//! its label.
+//! its label. The task gateway shares the conversion and also reads PDFs as text.
+
+use std::ffi::OsStr;
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::time::timeout;
 
 use super::audit::{CallContext, Purpose};
 use super::client::{RequestIds, ToolResult, Who, WorkIqError, reported_text};
@@ -21,6 +28,11 @@ pub const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
 /// The fields of the document's driveItem that are read. Graph gives `sensitivityLabel`
 /// only when it is selected.
 const SELECT: &str = "id,name,size,file,webUrl,lastModifiedDateTime,sensitivityLabel";
+
+pub(super) const BLOB_TEXT_CAP: usize = 100_000;
+// Enough UTF-8 bytes for the gateway's character limit, with room for a partial character.
+const MAX_PDF_TEXT_BYTES: u64 = 4 * (BLOB_TEXT_CAP as u64 + 2);
+const PDF_TIMEOUT: Duration = Duration::from_secs(15);
 
 const WORD: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
@@ -38,6 +50,7 @@ const TYPES_READ: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Type {
     Word,
+    Pdf,
     Markdown,
     Text,
 }
@@ -48,6 +61,7 @@ impl Type {
         let mime = mime.split(';').next().unwrap_or_default().trim();
         match mime.to_ascii_lowercase().as_str() {
             WORD => Some(Type::Word),
+            "application/pdf" => Some(Type::Pdf),
             "text/markdown" | "text/x-markdown" => Some(Type::Markdown),
             "text/plain" => Some(Type::Text),
             _ => None,
@@ -59,6 +73,7 @@ impl Type {
         let (_, extension) = name.rsplit_once('.')?;
         match extension.to_ascii_lowercase().as_str() {
             "docx" => Some(Type::Word),
+            "pdf" => Some(Type::Pdf),
             "md" | "markdown" => Some(Type::Markdown),
             "txt" => Some(Type::Text),
             _ => None,
@@ -72,6 +87,35 @@ impl Type {
         let generic = mime.is_empty() || mime.eq_ignore_ascii_case("application/octet-stream");
         Type::of_mime(mime).or_else(|| Type::of_name(name).filter(|_| generic))
     }
+
+    fn for_spec(mime: &str, name: &str) -> Option<Self> {
+        Self::of_file(mime, name).filter(|kind| *kind != Type::Pdf)
+    }
+
+    async fn to_text(
+        self,
+        bytes: Vec<u8>,
+        name: &str,
+        pdf_reader: impl FnOnce() -> Result<Command>,
+    ) -> Result<BlobText> {
+        let text = match self {
+            Type::Word => {
+                crate::docx::to_markdown(&bytes).with_context(|| format!("reading {name}"))?
+            }
+            Type::Pdf => return pdf_text(pdf_reader()?, bytes, name).await,
+            Type::Markdown | Type::Text => text_of(bytes, name)?,
+        };
+        Ok(BlobText {
+            text,
+            truncated: false,
+        })
+    }
+}
+
+pub(super) struct BlobText {
+    pub text: String,
+    /// Whether the PDF reader stopped after getting enough text.
+    pub truncated: bool,
 }
 
 /// A document read for a spec import.
@@ -142,12 +186,12 @@ pub async fn read(work: &dyn WorkContext, url: &str) -> Result<Document> {
         .await
         .map_err(|e| tool_failed("fetch", e))?;
     let item = fetched(&result)?;
-    let name = file_name(item);
+    let name: String = file_name(item.get("name")).chars().take(120).collect();
     let mime = item
         .pointer("/file/mimeType")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if Type::of_file(mime, &name).is_none() {
+    if Type::for_spec(mime, &name).is_none() {
         let what = if mime.trim().is_empty() {
             String::new()
         } else {
@@ -183,11 +227,7 @@ pub async fn read(work: &dyn WorkContext, url: &str) -> Result<Document> {
         .await
         .map_err(|e| tool_failed("fetch_blob", e))?;
     let (kind, bytes) = blob_of(&blob, &name)?;
-    let markdown = if kind == Type::Word {
-        crate::docx::to_markdown(&bytes).with_context(|| format!("reading {name}"))?
-    } else {
-        text_of(bytes, &name)?
-    };
+    let markdown = kind.to_text(bytes, &name, pdf_reader).await?.text;
     let (markdown, _) = crate::redact::redact(&markdown);
     if markdown.trim().is_empty() {
         bail!("{name} has no text to import");
@@ -213,37 +253,88 @@ fn fetched(result: &ToolResult) -> Result<&Value> {
         .and_then(Value::as_array)
         .and_then(|results| results.first())
         .context("Work IQ's fetch tool gave no result for the document")?;
-    check_status("fetch", entity, &result.ids)?;
+    check_status("fetch", entity, &result.ids, true)?;
     entity
         .get("data")
         .filter(|data| data.is_object())
         .context("Work IQ's fetch tool gave no data for the document")
 }
 
-/// The content `fetch_blob` gave, base64-decoded, and its type. It must have a status of
-/// 200, a type that is read (by its `contentType`, as for the metadata), and as many bytes
-/// as its `sizeBytes`.
+/// The gateway reads only the text of a supported file, or its metadata if unsupported.
+/// Work IQ's raw content blocks and error details can echo the blob; never show them.
+pub(super) async fn blob_text(result: &ToolResult) -> Result<BlobText> {
+    blob_text_with_pdf_reader(result, pdf_reader).await
+}
+
+async fn blob_text_with_pdf_reader(
+    result: &ToolResult,
+    pdf_reader: impl FnOnce() -> Result<Command>,
+) -> Result<BlobText> {
+    if result.is_error {
+        return Err(reported("fetch_blob", ""));
+    }
+    let blob = blob_fields(result)?;
+    check_status("fetch_blob", blob, &result.ids, false)?;
+    let name = file_name(blob.get("blobName"));
+    let content_type = blob_type(blob);
+    let Some(kind) = Type::of_file(content_type, &name) else {
+        let mime = one_line(content_type);
+        let mime = if mime.is_empty() {
+            "unknown type"
+        } else {
+            mime.as_str()
+        };
+        let size = blob_size(blob)?;
+        return Ok(BlobText {
+            text: format!("{name} ({mime}, {size} bytes) can't be read as text."),
+            truncated: false,
+        });
+    };
+    let text = kind
+        .to_text(blob_bytes(blob, &name)?, &name, pdf_reader)
+        .await?;
+    if text.text.trim().is_empty() {
+        bail!("{name} has no text to read");
+    }
+    Ok(text)
+}
+
+/// The decoded content and type of a file for a spec import.
 fn blob_of(result: &ToolResult, name: &str) -> Result<(Type, Vec<u8>)> {
     if result.is_error {
         return Err(reported("fetch_blob", &reported_text(&result.content)));
     }
-    let blob = result
-        .structured_content
-        .as_ref()
-        .filter(|blob| blob.is_object())
-        .context("Work IQ's fetch_blob tool gave no content for the document")?;
-    check_status("fetch_blob", blob, &result.ids)?;
-    let content_type = blob
-        .get("contentType")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let Some(kind) = Type::of_file(content_type, name) else {
+    let blob = blob_fields(result)?;
+    check_status("fetch_blob", blob, &result.ids, true)?;
+    let content_type = blob_type(blob);
+    let Some(kind) = Type::for_spec(content_type, name) else {
         bail!(
             "Work IQ gave {name} as {:?}, not as a Word, Markdown or text document: \
              {TYPES_READ}",
             one_line(content_type)
         );
     };
+    Ok((kind, blob_bytes(blob, name)?))
+}
+
+fn blob_fields(result: &ToolResult) -> Result<&Value> {
+    result
+        .structured_content
+        .as_ref()
+        .filter(|blob| blob.is_object())
+        .context("Work IQ's fetch_blob tool gave no content for the document")
+}
+
+fn blob_type(blob: &Value) -> &str {
+    blob["contentType"].as_str().unwrap_or_default()
+}
+
+fn blob_size(blob: &Value) -> Result<u64> {
+    number(blob.get("sizeBytes"))
+        .context("Work IQ's fetch_blob tool gave no sizeBytes for the document")
+}
+
+fn blob_bytes(blob: &Value, name: &str) -> Result<Vec<u8>> {
     let encoded: String = blob
         .get("base64Content")
         .and_then(Value::as_str)
@@ -259,8 +350,7 @@ fn blob_of(result: &ToolResult, name: &str) -> Result<(Type, Vec<u8>)> {
         .decode(encoded.as_bytes())
         .or_else(|_| BASE64_NOPAD.decode(encoded.as_bytes()))
         .context("Work IQ's fetch_blob tool gave content that is not base64")?;
-    let size = number(blob.get("sizeBytes"))
-        .context("Work IQ's fetch_blob tool gave no sizeBytes for the document")?;
+    let size = blob_size(blob)?;
     if bytes.len() as u64 != size {
         bail!(
             "Work IQ gave {} bytes of {name}, but its sizeBytes says {size}: the content is \
@@ -271,7 +361,7 @@ fn blob_of(result: &ToolResult, name: &str) -> Result<(Type, Vec<u8>)> {
     if size > MAX_DOCUMENT {
         return Err(too_big(name, Some(size)));
     }
-    Ok((kind, bytes))
+    Ok(bytes)
 }
 
 /// `error`, a failed call of Work IQ's `tool` for the document. A failure the tool reported
@@ -299,13 +389,14 @@ fn reported(tool: &str, text: &str) -> anyhow::Error {
 }
 
 /// Fails unless `value`'s `statusCode` is 200, with the class of Work IQ's errors for that
-/// status.
-fn check_status(tool: &str, value: &Value, ids: &RequestIds) -> Result<()> {
+/// status. Gateway blob errors omit the response's diagnostic details.
+fn check_status(tool: &str, value: &Value, ids: &RequestIds, include_details: bool) -> Result<()> {
     match number(value.get("statusCode")) {
         Some(200) => Ok(()),
         Some(status) => {
             let status = u16::try_from(status).unwrap_or(u16::MAX);
-            Err(WorkIqError::entity(tool, status, value, ids.clone()).into())
+            let answer = if include_details { value } else { &Value::Null };
+            Err(WorkIqError::entity(tool, status, answer, ids.clone()).into())
         }
         None => bail!("Work IQ's {tool} tool gave no statusCode for the document"),
     }
@@ -336,6 +427,75 @@ pub(crate) fn number(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+fn pdf_reader() -> Result<Command> {
+    pdf_reader_on(std::env::var_os("PATH").as_deref())
+}
+
+fn pdf_reader_on(path: Option<&OsStr>) -> Result<Command> {
+    let exe = if cfg!(windows) {
+        "pdftotext.exe"
+    } else {
+        "pdftotext"
+    };
+    let path = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(exe))
+        .find(|path| path.is_file())
+        .context("reading a PDF as text requires pdftotext on PATH")?;
+    Ok(Command::new(path))
+}
+
+/// Runs the local PDF text reader without a file path or other arguments from the blob.
+async fn pdf_text(mut reader: Command, bytes: Vec<u8>, name: &str) -> Result<BlobText> {
+    let mut child = reader
+        .args(["-enc", "UTF-8", "-eol", "unix", "-nopgbrk", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting pdftotext")?;
+    let mut stdin = child.stdin.take().context("opening pdftotext input")?;
+    let stdout = child.stdout.take().context("opening pdftotext output")?;
+    let send = async move {
+        stdin.write_all(&bytes).await.context("sending the PDF")?;
+        drop(stdin);
+        Ok(())
+    };
+    let receive = async {
+        let mut output = Vec::new();
+        stdout
+            .take(MAX_PDF_TEXT_BYTES)
+            .read_to_end(&mut output)
+            .await
+            .context("reading pdftotext output")?;
+        let truncated = output.len() as u64 == MAX_PDF_TEXT_BYTES;
+        if truncated {
+            if let Err(error) = std::str::from_utf8(&output)
+                && error.error_len().is_none()
+            {
+                output.truncate(error.valid_up_to());
+            }
+        } else {
+            let status = child.wait().await.context("waiting for pdftotext")?;
+            if !status.success() {
+                bail!("pdftotext exited with {status}");
+            }
+        }
+        Ok((output, truncated))
+    };
+    let (_, (output, truncated)) = timeout(PDF_TIMEOUT, async { tokio::try_join!(send, receive) })
+        .await
+        .with_context(|| format!("reading {name} as PDF text took too long"))?
+        .with_context(|| format!("reading {name} as PDF text"))?;
+    Ok(BlobText {
+        text: text_of(output, name)?,
+        truncated,
+    })
+}
+
 /// The text of a Markdown or text document, without a byte order mark and with `\n` line
 /// ends.
 fn text_of(bytes: Vec<u8>, name: &str) -> Result<String> {
@@ -345,10 +505,9 @@ fn text_of(bytes: Vec<u8>, name: &str) -> Result<String> {
     Ok(text.replace("\r\n", "\n"))
 }
 
-/// The driveItem's file name, on one line.
-fn file_name(item: &Value) -> String {
-    let name = item["name"].as_str().unwrap_or_default();
-    let name: String = one_line(name).chars().take(120).collect();
+/// A driveItem or blob's file name, on one line.
+fn file_name(value: Option<&Value>) -> String {
+    let name = one_line(value.and_then(Value::as_str).unwrap_or_default());
     if name.is_empty() {
         "document".to_owned()
     } else {
@@ -1010,9 +1169,9 @@ mod tests {
             Type::of_file("application/octet-stream", "notes.txt"),
             Some(Type::Text)
         );
-        // A type that is not read stays refused, whatever the name says.
-        assert_eq!(Type::of_file("application/pdf", "Spec.docx"), None);
-        assert_eq!(Type::of_file("", "Spec.pdf"), None);
+        // A type that is not read for spec import stays refused, whatever the name says.
+        assert_eq!(Type::for_spec("application/pdf", "Spec.docx"), None);
+        assert_eq!(Type::for_spec("", "Spec.pdf"), None);
         assert_eq!(Type::of_file("", "Spec"), None);
     }
 
@@ -1023,6 +1182,69 @@ mod tests {
             is_error: false,
             ids: RequestIds::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_pdf_blob_returns_only_its_readers_text() {
+        use std::fmt::Write;
+
+        let sentence = "The briefing starts at noon.";
+        let stream = format!("BT /F1 14 Tf 50 700 Td ({sentence}) Tj ET\n");
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                    /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>";
+        let contents = format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len());
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            page,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            contents.as_str(),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut entries = String::from("0000000000 65535 f \n");
+        for (i, object) in objects.into_iter().enumerate() {
+            writeln!(entries, "{:010} 00000 n ", pdf.len()).unwrap();
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1).unwrap();
+        }
+        let start = pdf.len();
+        write!(
+            pdf,
+            "xref\n0 6\n{entries}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+        )
+        .unwrap();
+        let result = blob(file_content(
+            "Briefing.pdf",
+            "application/pdf",
+            pdf.as_bytes(),
+        ));
+        let code = concat!(
+            "import base64, sys; ",
+            "assert sys.argv[2:] == ['-enc', 'UTF-8', '-eol', 'unix', '-nopgbrk', '-', '-']; ",
+            "assert sys.stdin.buffer.read() == base64.b64decode(sys.argv[1]); ",
+            "sys.stdout.write('The briefing starts at noon.')",
+        );
+        let text = blob_text_with_pdf_reader(&result, || {
+            let mut reader = Command::new(if cfg!(windows) { "python" } else { "python3" });
+            reader.args(["-c", code, &BASE64.encode(pdf.as_bytes())]);
+            Ok(reader)
+        })
+        .await
+        .unwrap();
+        assert_eq!(text.text, sentence);
+        assert!(!text.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_pdf_blob_without_pdftotext_explains_what_is_missing() {
+        let result = blob(file_content("Briefing.pdf", "application/pdf", b"%PDF-1.4"));
+        let error = blob_text_with_pdf_reader(&result, || pdf_reader_on(None))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "reading a PDF as text requires pdftotext on PATH"
+        );
     }
 
     #[test]

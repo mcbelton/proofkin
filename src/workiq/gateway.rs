@@ -30,10 +30,11 @@ use tokio::sync::{OnceCell, watch};
 
 use super::audit::{Audit, CallContext};
 use super::changes::{self, Change, Outcome, TOOLS};
-use super::client::{Client, ToolResult};
+use super::client::{Client, ToolResult, WorkIqError};
 use super::content::{
     Audience, DEFAULT_CAP, answer_section, read_agents, retrieval_section, summarize,
 };
+use super::document::{BLOB_TEXT_CAP, blob_text};
 use super::login::random_token;
 use super::notice::{Notifier, SignOff};
 use super::{Endpoints, connect_at};
@@ -49,18 +50,19 @@ pub const SERVER: &str = "workiq";
 /// `call_function` reads too: Work IQ annotates it read only (CLI 1.0.1), and like any tool
 /// it is refused if its annotations ever say it changes things.
 pub const DISCOVERY_TOOLS: [&str; 3] = ["search_paths", "get_schema", "list_agents"];
-pub const READ_TOOLS: [&str; 4] = ["retrieve", "ask", "fetch", "call_function"];
-pub const DEFAULT_TOOLS: [&str; 7] = [
+pub const READ_TOOLS: [&str; 5] = ["retrieve", "ask", "fetch", "fetch_blob", "call_function"];
+pub const DEFAULT_TOOLS: [&str; 8] = [
     READ_TOOLS[0],
     READ_TOOLS[1],
     READ_TOOLS[2],
+    READ_TOOLS[3],
     DISCOVERY_TOOLS[0],
     DISCOVERY_TOOLS[1],
     DISCOVERY_TOOLS[2],
-    READ_TOOLS[3],
+    READ_TOOLS[4],
 ];
 /// The tools whose results carry sensitivity labels, so the content policy can hold them to
-/// a peer's grant. The others go only to the owner's own tasks.
+/// a peer's grant. The others, including `fetch` and `fetch_blob`, are owner-only.
 const LABELED_TOOLS: [&str; 2] = ["retrieve", "ask"];
 const MAX_REQUEST: usize = 256 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -457,7 +459,12 @@ impl Session {
                 };
                 json!({
                     "name": tool.name,
-                    "description": tool.description.clone().unwrap_or_default(),
+                    "description": if tool.name == "fetch_blob" {
+                        "Read a file's text by its Work IQ path (Word, PDF, Markdown, plain text). \
+                         For other file types, return only the name, type and size.".to_owned()
+                    } else {
+                        tool.description.clone().unwrap_or_default()
+                    },
                     "inputSchema": if self.signs_off(&tool.name) {
                         change_schema(schema)
                     } else {
@@ -501,9 +508,22 @@ impl Session {
             .await
         {
             Ok(result) => result,
-            Err(e) => return tool_error(format!("{e:#}")),
+            Err(error) => {
+                let message = if name == "fetch_blob"
+                    && let Some(failure) = error.downcast_ref::<WorkIqError>()
+                {
+                    // Upstream errors can echo the blob. Keep only the kind and fix.
+                    format!(
+                        "Work IQ's fetch_blob call failed ({:?}). Fix ({}): {}",
+                        failure.kind, failure.fix.who, failure.fix.action,
+                    )
+                } else {
+                    format!("{error:#}")
+                };
+                return tool_error(message);
+            }
         };
-        match shown(name, &result, &self.context.audience) {
+        match shown(name, &result, &self.context.audience).await {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
             Err(e) => tool_error(format!("{e:#}")),
         }
@@ -652,7 +672,7 @@ fn tool_error(text: String) -> Value {
 }
 
 /// What `audience` may see of a `name` result, as text in the external-content envelope.
-fn shown(name: &str, result: &ToolResult, audience: &Audience) -> Result<String> {
+async fn shown(name: &str, result: &ToolResult, audience: &Audience) -> Result<String> {
     match name {
         "retrieve" => {
             let section = retrieval_section(result, audience, DEFAULT_CAP)?;
@@ -689,6 +709,18 @@ fn shown(name: &str, result: &ToolResult, audience: &Audience) -> Result<String>
                      (contentProtection), so it was withheld"
                 );
             }
+            if name == "fetch_blob" {
+                let blob = blob_text(result).await?;
+                let mut text = redact(&blob.text).0;
+                let cut = text.char_indices().nth(BLOB_TEXT_CAP);
+                if let Some((end, _)) = cut {
+                    text.truncate(end);
+                }
+                if blob.truncated || cut.is_some() {
+                    text.push_str("\n\n[File text truncated to 100,000 characters.]");
+                }
+                return Ok(boundary::wrap("workiq:fetch_blob", &text));
+            }
             let mut text: Vec<&str> = result
                 .content
                 .iter()
@@ -701,11 +733,15 @@ fn shown(name: &str, result: &ToolResult, audience: &Audience) -> Result<String>
                 structured = serde_json::to_string_pretty(value).unwrap_or_default();
                 text.push(&structured);
             }
-            let text: String = redact(&text.join("\n"))
-                .0
-                .chars()
-                .take(DEFAULT_CAP)
-                .collect();
+            let mut text = redact(&text.join("\n")).0;
+            if let Some((end, _)) = text.char_indices().nth(DEFAULT_CAP) {
+                let total = text.chars().count();
+                text.truncate(end);
+                text.push_str(&format!(
+                    "\n[Work IQ's answer was cut at {DEFAULT_CAP} of {total} characters. \
+                     Ask for fewer fields with $select, or fewer items with $top.]"
+                ));
+            }
             Ok(boundary::wrap(&format!("workiq:{name}"), &text))
         }
     }
@@ -735,7 +771,7 @@ fn withheld_anywhere(result: &ToolResult) -> bool {
 mod tests {
     use super::*;
     use crate::workiq::audit::Purpose;
-    use crate::workiq::client::{FixedToken, Incoming, Outgoing, Transport, WorkIqError};
+    use crate::workiq::client::{FixedToken, Incoming, Outgoing, Transport};
 
     /// The owner's own tasks get every read tool, `call_function` too, and with changes
     /// allowed the change tools; a peer's task gets only the tools whose results carry labels
@@ -755,6 +791,7 @@ mod tests {
         assert_eq!(session_tools(&[], &peer, true), ["retrieve", "ask"]);
         let named = vec![
             "fetch".to_owned(),
+            "fetch_blob".to_owned(),
             "call_function".to_owned(),
             "ask".to_owned(),
         ];
@@ -787,19 +824,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unmarked_fetch_answer_reaches_the_owners_task() {
-        let text = shown("fetch", &inbox_fetch_answer(), &Audience::Local).unwrap();
+    #[tokio::test]
+    async fn an_unmarked_fetch_answer_reaches_the_owners_task() {
+        let text = shown("fetch", &inbox_fetch_answer(), &Audience::Local)
+            .await
+            .unwrap();
         assert!(text.contains("Inbox"), "{text}");
     }
 
-    #[test]
-    fn a_block_inside_fetched_data_withholds_the_answer() {
+    #[tokio::test]
+    async fn a_cut_answer_ends_with_a_note_counting_redacted_characters() {
+        let prefix = "password=[REDACTED:password];";
+        let body = "\u{e9}".repeat(16_000 - prefix.len());
+        let result = ToolResult {
+            content: vec![json!({
+                "type": "text",
+                "text": format!("password=not-a-real-password-value;{body}tail"),
+            })],
+            structured_content: None,
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("call_function", &result, &Audience::Local)
+            .await
+            .unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "<external_content source=\"workiq:call_function\">\n{prefix}{body}\n\
+                 [Work IQ's answer was cut at 16000 of 16004 characters. \
+                 Ask for fewer fields with $select, or fewer items with $top.]\n\
+                 </external_content>"
+            )
+        );
+
+        for name in ["fetch", "search_paths", "get_schema"] {
+            let output = shown(name, &result, &Audience::Local).await.unwrap();
+            assert_eq!(
+                output,
+                text.replacen("workiq:call_function", &format!("workiq:{name}"), 1)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_at_the_cap_has_no_cut_note() {
+        let body = "\u{e9}".repeat(16_000);
+        let result = ToolResult {
+            content: vec![json!({ "type": "text", "text": &body })],
+            structured_content: None,
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("fetch", &result, &Audience::Local).await.unwrap();
+        assert_eq!(
+            text,
+            format!("<external_content source=\"workiq:fetch\">\n{body}\n</external_content>")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_inside_fetched_data_withholds_the_answer() {
         let mut result = inbox_fetch_answer();
         let structured = result.structured_content.as_mut().unwrap();
         structured["results"][0]["data"]["contentProtection"] = json!("blocked");
-        let error = shown("fetch", &result, &Audience::Local).unwrap_err();
-        assert!(error.to_string().contains("contentProtection"), "{error}");
+        for tool in ["fetch", "fetch_blob"] {
+            let error = shown(tool, &result, &Audience::Local).await.unwrap_err();
+            assert!(error.to_string().contains("contentProtection"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_truncates_to_100000_characters_with_a_note() {
+        let bytes = format!("{}Extra text", "\u{e9}".repeat(100_000));
+        let result = ToolResult {
+            content: Vec::new(),
+            structured_content: Some(json!({
+                "statusCode": 200,
+                "blobName": "notes.txt",
+                "contentType": "text/plain",
+                "sizeBytes": bytes.len(),
+                "base64Content": data_encoding::BASE64.encode(bytes.as_bytes()),
+            })),
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("fetch_blob", &result, &Audience::Local)
+            .await
+            .unwrap();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some(r#"<external_content source="workiq:fetch_blob">"#)
+        );
+        let body = lines.next().unwrap();
+        assert_eq!(body.chars().count(), 100_000);
+        assert!(body.chars().all(|c| c == '\u{e9}'));
+        assert_eq!(lines.next(), Some(""));
+        assert_eq!(
+            lines.next(),
+            Some("[File text truncated to 100,000 characters.]")
+        );
+        assert_eq!(lines.next(), Some("</external_content>"));
+        assert_eq!(lines.next(), None);
     }
 
     #[tokio::test]
