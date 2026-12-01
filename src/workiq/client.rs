@@ -1389,7 +1389,8 @@ fn backoff(attempt: u32) -> Duration {
 /// payload) is an error. For a change with a status, keep that status and reason; otherwise
 /// classify the error from its text and payload fields and keep what the tool said (`tool_text`).
 fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) -> Result<()> {
-    let payload = Payload::of(result.get("structuredContent"));
+    let structured = result.get("structuredContent");
+    let payload = Payload::of(structured);
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -1403,9 +1404,14 @@ fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) -> Result<()>
         .map(Vec::as_slice)
         .unwrap_or_default();
     if is_error && changes::TOOLS.contains(&tool) {
-        // A change can report its Graph status and reason as JSON in the MCP tool error.
-        for answer in
-            text_parts(content).filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        // The Work IQ CLI reports the Graph status and reason in structuredContent, without text.
+        let text_answers = text_parts(content)
+            .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+            .map(Cow::Owned);
+        for answer in structured
+            .into_iter()
+            .map(Cow::Borrowed)
+            .chain(text_answers)
         {
             let status =
                 number(answer.get("statusCode")).and_then(|status| u16::try_from(status).ok());
@@ -2379,6 +2385,31 @@ mod tests {
             assert_eq!(run.error().class, Class::Throttled(Some(secs(1))), "{tool}");
             assert!(run.slept().is_empty(), "{tool}");
         }
+    }
+
+    #[test]
+    fn a_change_tool_error_prefers_its_structured_status_and_reason_over_text() {
+        let text = json!({
+            "statusCode": 503,
+            "error": { "error": { "code": "TextError", "message": "Text reason." } },
+        });
+        let result = json!({
+            "content": [{ "type": "text", "text": text.to_string() }],
+            "structuredContent": {
+                "statusCode": 412,
+                "error": { "error": { "code": "StructuredError", "message": "Structured reason." } },
+            },
+            "isError": true,
+        });
+        let error = check_tool_result("update_entity", &result, &RequestIds::default())
+            .unwrap_err()
+            .downcast::<WorkIqError>()
+            .unwrap();
+        assert_eq!(error.kind, WorkIqErrorKind::ToolStatus(412));
+        assert_eq!(
+            error.message,
+            "the update_entity tool answered 412 (StructuredError): Structured reason."
+        );
     }
 
     #[tokio::test]
