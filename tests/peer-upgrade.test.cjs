@@ -47,6 +47,9 @@ const cases = [
     "proofkin peers upgrades release-boss on", []],
   [{ version: "0.39.0", upgrade_requests: true, can_upgrade: true },
     null, null, ["Upgrade to v0.40.0"]],
+  [{ version: "0.39.0", upgrade_requests: true, can_upgrade: true, can_control: true,
+    availability: { standby: true } },
+    null, null, []],
   [{ version: "0.40.0", older_than_boss: false, upgrade_requests: true, can_upgrade: true },
     null, null, []],
 ];

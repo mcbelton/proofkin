@@ -219,6 +219,7 @@ async fn chat_pages<const COUNT: usize>(
                     addrs: Default::default(),
                     can_delegate: false,
                     can_upgrade: false,
+                    can_control: false,
                     paused: false,
                     tasks_per_hour: 0,
                     access: Access::ReadOnly,
@@ -1344,6 +1345,7 @@ async fn model_chat_page(
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
@@ -1927,6 +1929,7 @@ async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offl
         addrs: Default::default(),
         can_delegate: allowed,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
@@ -2554,6 +2557,7 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
         addrs: Default::default(),
         can_delegate: false,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
@@ -3269,6 +3273,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -3658,6 +3663,7 @@ fn signoff_peer_with(name: &str, id: iroh::EndpointId, access: Access) -> Truste
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access,
@@ -5075,6 +5081,190 @@ async fn plan_and_owner_opt_outs_leave_machine_stops_for_the_owner() {
 }
 
 #[tokio::test]
+async fn taking_a_peer_offline_now_stops_its_step_and_auto_resumes_after_online() {
+    use proofkin::protocol::ControlStatus;
+
+    struct FirstCallWaits {
+        started: Arc<Semaphore>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Executor for FirstCallWaits {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.started.add_permits(1);
+                std::future::pending().await
+            } else {
+                Ok(Ran::new("ran after Online", None))
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let worker_profile = Profile::open_in(home.path(), "worker").unwrap();
+    let started = Arc::new(Semaphore::new(0));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut config = AgentConfig::new("worker", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut grant = signoff_peer_with("boss", profile.identity().unwrap().public(), Access::Full);
+    grant.can_control = true;
+    worker_profile
+        .update_trust(|trust| {
+            trust.allow(grant.clone());
+            Ok(())
+        })
+        .unwrap();
+    config.trust.allow(grant);
+    config.pause_profile = Some(worker_profile);
+    config.executor = Some(Arc::new(FirstCallWaits {
+        started: started.clone(),
+        calls: calls.clone(),
+    }));
+    let folder = home.path().join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    config
+        .shares
+        .add_with("app", &folder, Access::Full, Default::default(), false)
+        .unwrap();
+    let (worker, _worker_events) = Agent::bind(config).await.unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    tokio::time::timeout(wait(), started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    let path = format!("/api/peers/{}/control", worker.id());
+    let answer = page
+        .call(
+            "POST",
+            &path,
+            Some(json!({"state": "offline", "now": true})),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(
+        serde_json::from_value::<ControlStatus>(answer.json()).unwrap(),
+        ControlStatus::Applied
+    );
+    assert!(worker.standby());
+    let listed = saved_resume_run(&page, 1).await;
+    let run = listed[0]["id"].as_str().unwrap();
+    let ticket = profile.runs_dir().join(run).join("auto-resume.pending");
+    assert!(ticket.is_file());
+    advance_resume_wait(301).await;
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let answer = page
+        .call("POST", &path, Some(json!({"state": "online"})))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let runs = saved_resume_run(&page, 2).await;
+    let resumed = runs.iter().find(|r| r["resumes"] == run).unwrap();
+    assert_eq!(resumed["steps_done"], 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let feed = resume_feed(&page).await;
+    assert!(feed.iter().any(|text| text == "worker went offline"));
+    assert!(feed.iter().any(|text| text == "worker went online"));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn standby_stops_the_agents_own_run_until_it_comes_online() {
+    use proofkin::protocol::{ControlState, ControlStatus};
+
+    let mut config = AgentConfig::new("controller", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (controller, _events) = Agent::bind(config).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let mut grant = signoff_peer("controller", controller.id());
+    grant.can_control = true;
+    profile
+        .update_trust(|trust| {
+            trust.allow(grant.clone());
+            Ok(())
+        })
+        .unwrap();
+    let (page, server) = signoff_page_with_config(profile.clone(), None, None, |config| {
+        config.pause_profile = Some(profile.clone());
+        config.trust.allow(grant);
+    })
+    .await;
+    controller.allow(signoff_peer("boss", page.agent.id()));
+    controller.connect(page.agent.addr()).await.unwrap();
+    wait_until("the controller can control the boss", || {
+        controller.peers().iter().any(|peer| peer.can_control)
+    })
+    .await;
+    auto_resume_plan(&page, "review approve @me Review this").await;
+    let first = open_signoff(&page).await;
+    wait_until("the confirmation can name the sign-off step", || {
+        controller.peers().iter().any(|peer| {
+            peer.availability
+                .steps
+                .iter()
+                .any(|step| step == "Plan step review")
+        })
+    })
+    .await;
+    assert_eq!(
+        controller
+            .request_peer_control("boss", ControlState::Offline, true)
+            .await
+            .unwrap(),
+        ControlStatus::Applied
+    );
+    let runs = saved_resume_run(&page, 1).await;
+    let run = runs[0]["id"].as_str().unwrap();
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert!(state["approvals"].as_array().unwrap().is_empty());
+    let ticket = profile.runs_dir().join(run).join("auto-resume.pending");
+    assert!(ticket.is_file());
+    advance_resume_wait(301).await;
+    assert!(ticket.is_file(), "automatic retry must wait for this agent");
+
+    assert_eq!(
+        controller
+            .request_peer_control("boss", ControlState::Online, false)
+            .await
+            .unwrap(),
+        ControlStatus::Applied
+    );
+    let next = open_signoff(&page).await;
+    assert_ne!(first, next);
+    let response = page
+        .call(
+            "POST",
+            &next,
+            Some(json!({ "approved": true, "note": "looks good" })),
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let runs = saved_resume_run(&page, 2).await;
+    assert!(
+        runs.iter()
+            .any(|r| r["resumes"] == run && r["steps_done"] == 1)
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    controller.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_pending_automatic_resume_survives_a_restart_and_waits_for_its_named_peer() {
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "boss").unwrap();
@@ -5498,6 +5688,7 @@ async fn a_stopped_run_resumes_through_the_api() {
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access,
@@ -5764,6 +5955,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: per_hour,
         access: Access::ReadOnly,
@@ -5907,6 +6099,7 @@ fn delegating(name: &str, id: iroh::EndpointId) -> TrustedPeer {
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -6136,6 +6329,7 @@ async fn ui_runs_plans_and_shows_squads() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -6697,6 +6891,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
@@ -9301,6 +9496,23 @@ fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn peer_and_worker_menus_show_availability_and_confirm_offline_now() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("availability.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(root.join("ui").join("workers.js"))
+        .output()
+        .expect("node must be installed to run the availability menu tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
 /// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
 /// own named any, saved before `#any` was built in, says it hides it and offers only Remove);
@@ -10358,6 +10570,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
             addrs: Default::default(),
             can_delegate: delegate,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 100,
             access,

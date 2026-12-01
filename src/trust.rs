@@ -37,6 +37,9 @@ pub struct TrustedPeer {
     /// Whether this authenticated peer may ask us to install a newer Proofkin release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_upgrade: bool,
+    /// Let this peer set our availability. The grant is one way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_control: bool,
     /// Do not send new work to this peer. The peer is not told.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
@@ -342,6 +345,7 @@ mod tests {
             addrs: BTreeSet::new(),
             can_delegate: false,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
             access: Access::ReadOnly,

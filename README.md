@@ -451,11 +451,13 @@ proofkin worker remove tester                           # delete it
 In alice's [web UI](#web-ui), **Digital workers** does the same: **New worker** names it,
 says what it's for, picks what it runs on alice's sign-ins (and signs alice in to Copilot
 with a GitHub CLI account if she isn't yet) and the folders of hers it works in. Each
-worker shows whether it is online, starting, stopped or stopped on its own (with the end
-of its log), with **Start**/**Stop**, **Starts with this agent** and **Delete**.
-For a worker this agent started, **Pause** lets it finish accepted work without taking
-anything new. **Resume** lets it take work again. The pause belongs to the worker's
-profile, so stopping and starting it does not resume it.
+worker shows whether it is online, starting, going offline, offline, or stopped on its
+own (with the end of its log). Its availability menu offers **Online**, **Pause** and
+**Offline**. **Offline → When idle** lets accepted work finish before stopping the
+process; **Offline → Now** stops it immediately. **Online** starts it again or resumes
+it if paused. A digital worker always grants its owner control. One explicitly taken
+offline stays stopped even if it is set to **Starts with this agent**; choose **Online**
+to start it again. **Delete** removes the worker and its identity.
 
 - The worker is its own peer: its own key, allowlist, [shared folders](#shared-folders),
   hourly limits and [audit log](#audit-log). Peers allowlist it like any agent, and alice
@@ -601,7 +603,10 @@ with `/ticket`.
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
-| `proofkin peers pause <name> --profile P` | Stop sending new work to that peer from P; the setting is saved in P's allowlist and the peer is not told |
+| `proofkin peers control <name> on\|off --profile P` | Let this peer set P's availability, or withdraw that permission (off by default) |
+| `proofkin peers pause <name> --profile P` | Pause a peer that lets P control it; otherwise stop sending it new work from P, without telling it |
+| `proofkin peers offline <name> [--now] --profile P` | Put a controlled peer on standby or stop a digital worker; finish accepted work first unless `--now` |
+| `proofkin peers online <name> --profile P` | Bring a controlled peer back from standby or pause, or start a digital worker |
 | `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
@@ -763,6 +768,21 @@ sign-offs, messages for its owner and upgrade requests, and reports its status. 
 tasks and model-backed chat questions from peers are refused. The pause survives restart;
 `proofkin audit --profile P` records each pause and resume. Use the same **Pause** and
 **Resume** buttons under **Work from peers** in the agent's web UI.
+
+A control grant is one way: for a boss to control a remote `worker`, run
+`proofkin peers control boss on --profile worker` on the worker. **Pause** then pauses
+the worker for every requester, not just for the boss. **Offline** first pauses it and
+waits for accepted work to finish, for up to six hours. If it is still busy then, it
+stays paused. With `--now`, it stops running work as on a restart and the boss's
+[automatic resume](#what-the-boss-does-by-itself) can pick up the interrupted runs.
+
+An offline remote peer is still running, on **standby**. It disconnects from peers that
+can't control it and refuses new connections from them, as well as work and chat from
+any peer. Standby survives a restart. A controller can choose **Online**, or the owner
+can run `proofkin online --profile worker`. A controller can't override a state the owner
+set; to let peers choose again after you bring it online, grant control again. This
+doesn't start a remote agent whose process isn't running. The peer's audit log records
+who asked and what happened; the boss sees the results in its feed.
 
 Results print when they arrive, so you can keep typing while tasks run.
 
@@ -3225,8 +3245,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   If an older peer reports no work but still has a task of yours, it says "waiting".
   A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
   no work left. Hover to see who paused it; **Squads** shows the same state on each member.
-  A peer card's **Pause**/**Resume** controls only work this agent sends to that peer.
-  The feed reports changes you make and pauses or resumes that peers announce.
+  Without control permission, a peer card's **Pause**/**Resume** affects only work this
+  agent sends to that peer. With permission it offers **Online**, **Pause** and **Offline**
+  (**When idle** or **Now**). It says e.g. "going offline when idle · 1 step left" while
+  draining, and "offline (standby)" afterward. **Now** asks before stopping the named
+  steps. The feed reports requests' outcomes and pauses or resumes that peers announce.
   The machine line still counts tasks and checks running on the machine, and checks
   waiting for a slot.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
@@ -3256,7 +3279,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [Security model](#security-model).
 - **Digital workers**: create [digital workers](#digital-workers) that run on your
   sign-ins (sign in to Copilot right there with a GitHub CLI account), in the folders you
-  pick; start, stop, pause and resume them, choose whether they start with this agent,
+  pick; choose **Online**, **Pause** or **Offline** (when idle or now) with the same menu
+  as peers, choose whether they start with this agent,
   set their **Models…** (your settings, or their own), read why one stopped on its own,
   and delete them (they leave your allowlist and squads).
 - **Your ticket** with a copy button, plus this agent's profile, network, providers, accounts,

@@ -176,6 +176,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
             addrs: Default::default(),
             can_delegate: true,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 20,
             access: Access::Full,

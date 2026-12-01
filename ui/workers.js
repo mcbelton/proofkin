@@ -35,17 +35,26 @@ async function loadWorkers(accounts = false) {
 }
 
 function workerOnline(w) {
-  return !!w.id && state.peers.some((p) => p.id === w.id);
+  const peer = workerPeer(w);
+  return !!peer && !peer.availability?.standby;
+}
+
+function workerPeer(w) {
+  return w.id ? state.peers.find((p) => p.id === w.id) : null;
 }
 
 /// What a worker is doing, in words, and the status chip it shows with.
 function workerStatus(w) {
+  const availability = workerPeer(w)?.availability;
+  if (availability?.standby) return ["Going offline…", "waiting"];
+  const notice = availabilityNotice(availability);
+  if (notice) return [notice, "waiting"];
   const online = workerOnline(w);
   switch (w.process?.state) {
     case "running": return online ? ["Online", "done"] : ["Starting…", "running"];
     case "elsewhere": return online ? ["Online, started outside this agent", "done"] : ["Running outside this agent", "waiting"];
     case "exited": return ["Stopped on its own", "failed"];
-    default: return online ? ["Online", "done"] : ["Stopped", "waiting"];
+    default: return online ? ["Online", "done"] : ["Offline", "waiting"];
   }
 }
 
@@ -70,12 +79,11 @@ function renderWorkers() {
   list.replaceChildren(...workerState.list.map(workerNode));
 }
 
-const workerPausePending = new Set();
-
 function workerNode(w) {
   const [text, kind] = workerStatus(w);
   const phase = w.process?.state ?? "off";
-  const here = phase === "running";
+  const peer = workerPeer(w);
+  const running = !!peer || phase === "running" || phase === "elsewhere";
   const runs = w.providers.length ? `Runs ${w.providers.map(providerLabel).join(", ")}` : "Runs no models";
   const where = `works in ${["its data folder", ...w.folders].join(", ")}`;
   const p = w.process ?? {};
@@ -84,7 +92,7 @@ function workerNode(w) {
     avatar(w.name, workerOnline(w)),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: w.name }), el("span", { class: `status ${kind}`, text })),
-      w.paused ? el("span", { class: "role", text: "Paused: not taking new work" }) : null,
+      workerOnline(w) && w.paused ? el("span", { class: "role", text: "Paused: not taking new work" }) : null,
       w.role ? el("span", { class: "role", text: w.role }) : null,
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,
       el("span", { class: "sub", text: `${runs} · ${where}` }),
@@ -92,18 +100,11 @@ function workerNode(w) {
         el("summary", { text: p.code === null || p.code === undefined ? "Why it stopped" : `Why it stopped (exit code ${p.code})` }),
         el("pre", { tabindex: "0", text: p.log || "Its log is empty." })) : null,
       el("div", { class: "worker-actions" },
-        phase === "elsewhere" ? null : el("button", {
-          type: "button", class: "btn small", "aria-label": `${here ? "Stop" : "Start"} ${w.name}`,
-          onclick: (e) => (here ? stopWorker(w, e.currentTarget) : startWorker(w, e.currentTarget)),
-        }, here ? "Stop" : "Start"),
-        here ? el("button", {
-          id: `worker-pause-${w.name}`,
-          type: "button", class: "btn small", disabled: workerPausePending.has(w.name),
-          "aria-label": `${w.paused ? "Resume" : "Pause"} worker ${w.name}`,
-          title: w.paused ? "Let this worker take new work again"
-            : "Let this worker finish accepted work without taking more",
-          onclick: () => changeWorkerPause(w),
-        }, workerPausePending.has(w.name) ? "Saving…" : w.paused ? "Resume" : "Pause") : null,
+        availabilityMenu({
+          name: w.name, key: `worker-control-${w.name}`, route: `/api/workers/${encodeURIComponent(w.name)}/control`,
+          availability: peer?.availability, paused: peer?.load?.paused ?? w.paused, offline: !running || peer?.availability?.standby,
+          disabled: running && !peer, render: renderWorkers, refresh: loadWorkers,
+        }),
         w.providers.length ? el("button", {
           type: "button", class: "btn small", "aria-label": `Models for ${w.name}`,
           title: Object.keys(w.models ?? {}).length
@@ -123,54 +124,6 @@ function workerNode(w) {
       type: "button", class: "icon-btn", title: `Delete ${w.name}`, "aria-label": `Delete digital worker ${w.name}`,
       onclick: () => deleteWorker(w),
     }, icon(ICONS.trash)));
-}
-
-/// Back on the worker's Start/Stop button once its item is drawn again (a disabled
-/// button loses focus).
-function refocusWorker(name) {
-  if (document.activeElement && document.activeElement !== document.body) return;
-  document.querySelector(`#worker-list [data-worker="${CSS.escape(name)}"] .worker-actions button`)?.focus();
-}
-
-async function startWorker(w, button) {
-  button.disabled = true;
-  button.textContent = "Starting…";
-  try {
-    await api(`/api/workers/${encodeURIComponent(w.name)}/start`, { method: "POST" });
-  } catch (err) {
-    toast(err.message, "error");
-  }
-  await loadWorkers().catch(() => {});
-  refocusWorker(w.name);
-}
-
-async function stopWorker(w, button) {
-  button.disabled = true;
-  button.textContent = "Stopping…";
-  try {
-    await api(`/api/workers/${encodeURIComponent(w.name)}/stop`, { method: "POST" });
-    toast(`Stopped ${w.name}`);
-  } catch (err) {
-    toast(err.message, "error");
-  }
-  await loadWorkers().catch(() => {});
-  refocusWorker(w.name);
-}
-
-async function changeWorkerPause(worker) {
-  workerPausePending.add(worker.name);
-  renderWorkers();
-  try {
-    const action = worker.paused ? "resume" : "pause";
-    await api(`/api/workers/${encodeURIComponent(worker.name)}/${action}`, { method: "POST" });
-    await loadWorkers();
-  } catch (err) {
-    toast(err.message, "error");
-  } finally {
-    workerPausePending.delete(worker.name);
-    renderWorkers();
-    if (focusLost()) document.getElementById(`worker-pause-${worker.name}`)?.focus();
-  }
 }
 
 async function setStartWithOwner(w, input) {

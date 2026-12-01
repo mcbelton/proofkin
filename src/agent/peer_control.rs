@@ -1,0 +1,832 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use iroh::EndpointId;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::peer_upgrade::IdleDeadline;
+use super::{Agent, Delivered, Event, Inner, PeerHandle, TaskStop, dial, refused_task};
+use crate::Profile;
+use crate::audit::AuditLog;
+use crate::profile::AvailabilityChoice;
+use crate::protocol::{ControlState, ControlStatus, Message, PeerAvailability, UpgradeStatus};
+use crate::trust::TrustStore;
+
+pub(super) const STANDBY: &str = "This agent is offline (standby)";
+
+mod command;
+
+pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Message>) -> bool {
+    match message {
+        Message::TaskRequest {
+            task_id,
+            task: _,
+            origin: _,
+        }
+        | Message::ApprovalRequest {
+            task_id,
+            title: _,
+            text: _,
+            preview: _,
+            prototype: _,
+            changes: _,
+        } => {
+            let _ = tx.send(refused_task(*task_id, STANDBY.into()));
+            false
+        }
+        Message::UpgradeRequest {
+            request_id,
+            version: _,
+        } => {
+            let _ = tx.send(Message::UpgradeStatus {
+                request_id: *request_id,
+                status: UpgradeStatus::Refused {
+                    reason: STANDBY.into(),
+                },
+            });
+            false
+        }
+        Message::ControlRequest {
+            request_id: _,
+            state: _,
+            now: _,
+        }
+        | Message::ControlStatus {
+            request_id: _,
+            status: _,
+        }
+        | Message::ControlPermission { allowed: _ }
+        | Message::ControlAvailability { availability: _ }
+        | Message::Load {
+            running: _,
+            queued: _,
+            slots: _,
+            yours: _,
+            waiting: _,
+            paused: _,
+            machine: _,
+        }
+        | Message::Goodbye => true,
+        _ => false,
+    }
+}
+
+pub(super) struct Controls {
+    profile: Option<Profile>,
+    pub(super) transition: Mutex<()>,
+    pub(super) standby: watch::Sender<bool>,
+    pub(super) work_stopped: watch::Sender<()>,
+    labels: Mutex<HashMap<u64, String>>,
+    next_label: AtomicU64,
+    draining: AtomicBool,
+    worker_stopping: watch::Sender<bool>,
+    drain: Mutex<Option<Drain>>,
+    asked: Mutex<HashMap<EndpointId, Asked>>,
+    reports: Mutex<HashMap<EndpointId, (u64, ControlStatus)>>,
+}
+
+struct Request {
+    peer: EndpointId,
+    name: String,
+    id: u64,
+    state: ControlState,
+    owner: bool,
+}
+
+struct Drain {
+    request: Request,
+    deadline: IdleDeadline,
+}
+
+struct Asked {
+    id: u64,
+    state: ControlState,
+    first_report: Option<oneshot::Sender<ControlStatus>>,
+}
+
+impl Controls {
+    pub(super) fn new(profile: Option<Profile>) -> Self {
+        Self {
+            transition: Mutex::default(),
+            standby: watch::Sender::new(profile.as_ref().is_some_and(|p| p.config.standby)),
+            work_stopped: watch::Sender::new(()),
+            labels: Mutex::default(),
+            next_label: AtomicU64::new(0),
+            profile,
+            draining: AtomicBool::new(false),
+            worker_stopping: watch::Sender::new(false),
+            drain: Mutex::default(),
+            asked: Mutex::default(),
+            reports: Mutex::default(),
+        }
+    }
+
+    pub(super) fn is_standby(&self) -> bool {
+        *self.standby.borrow()
+    }
+
+    pub(super) fn admit_new_work(&self) -> Result<()> {
+        ensure!(!self.is_standby(), "{STANDBY}");
+        ensure!(
+            !self.draining.load(Ordering::Acquire),
+            "This agent is going offline when idle"
+        );
+        Ok(())
+    }
+}
+
+impl Agent {
+    pub(crate) fn report_worker_control(&self, text: String) {
+        let _ = self
+            .inner
+            .events
+            .send(Event::PeerControl { warn: false, text });
+    }
+
+    pub fn standby(&self) -> bool {
+        self.inner.controls.is_standby()
+    }
+
+    pub(crate) async fn wait_online(&self) {
+        let mut state = self.inner.controls.standby.subscribe();
+        let _ = state.wait_for(|standby| !*standby).await;
+    }
+
+    pub(crate) fn work_interruption(&self) -> WorkInterruption {
+        WorkInterruption {
+            stop: self.inner.controls.work_stopped.subscribe(),
+            offline: self.standby(),
+        }
+    }
+
+    /// Dropping local work on standby stops it without reporting an owner cancellation.
+    pub async fn while_online<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut interruption = self.work_interruption();
+        tokio::select! {
+            biased;
+            () = interruption.wait() => Err(self.work_stopped()),
+            result = work => result,
+        }
+    }
+
+    pub(crate) fn work_stopped(&self) -> anyhow::Error {
+        super::PeerGone(format!(
+            "{} went offline before it finished the work",
+            self.name()
+        ))
+        .into()
+    }
+
+    pub fn name_active_work(&self, label: String) -> ActiveLabel {
+        let controls = &self.inner.controls;
+        let id = controls.next_label.fetch_add(1, Ordering::Relaxed);
+        controls
+            .labels
+            .lock()
+            .unwrap()
+            .insert(id, clean_label(&label));
+        ActiveLabel {
+            inner: self.inner.clone(),
+            id,
+        }
+    }
+
+    /// An owner-controlled worker exits through the normal agent shutdown path.
+    pub async fn wait_worker_offline(&self) {
+        let mut state = self.inner.controls.worker_stopping.subscribe();
+        let _ = state.wait_for(|stopping| *stopping).await;
+    }
+
+    /// Ask through the authenticated peer connection and wait for its first report.
+    pub async fn request_peer_control(
+        &self,
+        peer: &str,
+        state: ControlState,
+        now: bool,
+    ) -> Result<ControlStatus> {
+        let (id, request, first_report) = self.inner.ask_control(peer, state, now)?;
+        match tokio::time::timeout(Duration::from_secs(5), first_report).await {
+            Ok(Ok(ControlStatus::Refused { reason })) => bail!("{reason}"),
+            Ok(Ok(status)) => Ok(status),
+            _ => {
+                let mut asked = self.inner.controls.asked.lock().unwrap();
+                if asked.get(&id).is_some_and(|a| a.id == request) {
+                    asked.remove(&id);
+                }
+                bail!("{peer} did not answer the control request")
+            }
+        }
+    }
+}
+
+pub(crate) struct WorkInterruption {
+    stop: watch::Receiver<()>,
+    offline: bool,
+}
+
+impl WorkInterruption {
+    pub(crate) fn stopped(&self) -> bool {
+        self.offline || self.stop.has_changed().unwrap_or(true)
+    }
+
+    /// Do not consume the change: a quick Offline then Online still stops old work.
+    pub(crate) async fn wait(&mut self) {
+        if !self.stopped() {
+            let _ = self.stop.changed().await;
+            self.offline = true;
+        }
+    }
+}
+
+/// Keeps the name of local work available for an Offline now confirmation.
+pub struct ActiveLabel {
+    inner: Arc<Inner>,
+    id: u64,
+}
+
+impl Drop for ActiveLabel {
+    fn drop(&mut self) {
+        self.inner.controls.labels.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub fn describe_status(name: &str, state: ControlState, status: &ControlStatus) -> String {
+    match status {
+        ControlStatus::Applied => format!("{name} went {}", state.label()),
+        ControlStatus::Waiting { steps_left: 1 } => {
+            format!("{name} is going offline when idle · 1 step left")
+        }
+        ControlStatus::Waiting { steps_left } => {
+            format!("{name} is going offline when idle · {steps_left} steps left")
+        }
+        ControlStatus::TimedOut => format!("{name} was not idle within 6 hours and stays paused"),
+        ControlStatus::Refused { reason } => {
+            format!("{name} refused to go {}: {reason}", state.label())
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn allows_peer_control(&self, id: &EndpointId) -> bool {
+        self.allows_control_with(&self.trust.lock().unwrap(), id)
+    }
+
+    fn allows_control_with(&self, live: &TrustStore, id: &EndpointId) -> bool {
+        let allows = |store: &TrustStore| {
+            store
+                .get(id)
+                .is_some_and(|p| p.can_control || self.owner_id == Some(*id))
+        };
+        live.get(id).is_some()
+            && self.controls.profile.as_ref().map_or_else(
+                || allows(live),
+                |p| p.trust().is_ok_and(|saved| allows(&saved)),
+            )
+    }
+
+    pub(super) fn standby_admits(&self, live: &TrustStore, id: &EndpointId) -> bool {
+        !self.controls.is_standby() || self.allows_control_with(live, id)
+    }
+
+    fn ask_control(
+        &self,
+        name: &str,
+        state: ControlState,
+        now: bool,
+    ) -> Result<(EndpointId, u64, oneshot::Receiver<ControlStatus>)> {
+        let peers = self.peers.lock().unwrap();
+        let (&id, peer) = peers
+            .iter()
+            .find(|(id, p)| p.name == name || id.to_string() == name)
+            .with_context(|| format!("{name} is not connected"))?;
+        ensure!(
+            peer.can_control,
+            "{} does not allow control from this agent",
+            peer.name
+        );
+        let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
+        let (tx, rx) = oneshot::channel();
+        peer.tx
+            .send(Message::ControlRequest {
+                request_id,
+                state,
+                now,
+            })
+            .with_context(|| format!("connection to {} closed", peer.name))?;
+        self.controls.asked.lock().unwrap().insert(
+            id,
+            Asked {
+                id: request_id,
+                state,
+                first_report: Some(tx),
+            },
+        );
+        Ok((id, request_id, rx))
+    }
+
+    pub(super) fn control_status(
+        &self,
+        peer: EndpointId,
+        conn_id: u64,
+        request_id: u64,
+        status: ControlStatus,
+    ) {
+        let peers = self.peers.lock().unwrap();
+        let Some(handle) = peers.get(&peer).filter(|p| p.conn_id == conn_id) else {
+            return;
+        };
+        let mut asked = self.controls.asked.lock().unwrap();
+        let Some(ask) = asked.get_mut(&peer).filter(|a| a.id == request_id) else {
+            return;
+        };
+        let status = match status {
+            ControlStatus::Refused { reason } => ControlStatus::Refused {
+                reason: crate::redact::redact(&clean_label(&reason)).0,
+            },
+            status => status,
+        };
+        let text = describe_status(&handle.name, ask.state, &status);
+        let warn = matches!(
+            status,
+            ControlStatus::Refused { reason: _ } | ControlStatus::TimedOut
+        );
+        let _ = self.events.send(Event::PeerControl { warn, text });
+        if let Some(reply) = ask.first_report.take() {
+            let _ = reply.send(status.clone());
+        }
+        if !matches!(status, ControlStatus::Waiting { steps_left: _ }) {
+            asked.remove(&peer);
+        }
+    }
+
+    pub(super) fn receive_control(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        conn_id: u64,
+        id: u64,
+        state: ControlState,
+        now: bool,
+    ) {
+        let Some(name) = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .filter(|handle| handle.conn_id == conn_id)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let request = Request {
+            peer,
+            name,
+            id,
+            state,
+            owner: self.owner_id == Some(peer),
+        };
+        let mut drain = self.controls.drain.lock().unwrap();
+        let applied = (|| {
+            ensure!(
+                self.allows_peer_control(&peer),
+                "this agent does not allow control from {}",
+                request.name
+            );
+            ensure!(
+                !*self.controls.worker_stopping.borrow(),
+                "this worker is stopping"
+            );
+            ensure!(
+                state != ControlState::Paused || !self.controls.is_standby(),
+                "bring this agent online first"
+            );
+            let profile = self
+                .controls
+                .profile
+                .as_ref()
+                .context("this agent has no profile for control")?;
+            if state == ControlState::Offline && !now && !self.controls.is_standby() {
+                profile.set_availability(ControlState::Paused, request.owner, false, true)?;
+                self.controls.draining.store(true, Ordering::Release);
+                self.cancel_drain(&mut drain);
+                *drain = Some(Drain {
+                    request,
+                    deadline: IdleDeadline::new(),
+                });
+                self.refresh_control_pause(profile);
+                self.advance_drain(&mut drain);
+                return Ok(());
+            }
+            profile.set_availability(state, request.owner, false, false)?;
+            self.controls.draining.store(false, Ordering::Release);
+            self.cancel_drain(&mut drain);
+            self.refresh_control_pause(profile);
+            self.control_applied(&request);
+            Ok(())
+        })();
+        if let Err(error) = applied {
+            let status = ControlStatus::Refused {
+                reason: crate::redact::redact(&format!("{error:#}")).0,
+            };
+            if let Some(handle) = self.peers.lock().unwrap().get(&peer) {
+                let _ = handle.tx.send(Message::ControlStatus {
+                    request_id: id,
+                    status,
+                });
+            }
+        }
+        self.publish_availability(drain.is_some());
+    }
+
+    fn refresh_control_pause(self: &Arc<Self>, profile: &Profile) {
+        let agent = Agent {
+            inner: self.clone(),
+        };
+        if let Err(error) = agent.refresh_pause(profile) {
+            eprintln!("could not reload the availability setting: {error:#}");
+        }
+    }
+
+    fn report_control(&self, request: &Request, status: ControlStatus) {
+        let peers = self.peers.lock().unwrap();
+        let mut reports = self.controls.reports.lock().unwrap();
+        if reports.get(&request.peer) == Some(&(request.id, status.clone())) {
+            return;
+        }
+        let first = reports.get(&request.peer).is_none_or(|r| r.0 != request.id);
+        if (first || !matches!(status, ControlStatus::Waiting { steps_left: _ }))
+            && let Some(profile) = &self.controls.profile
+        {
+            AuditLog::new(profile.audit_path()).record_control(
+                &request.name,
+                Some(request.peer),
+                request.state,
+                status.clone(),
+            );
+        }
+        reports.insert(request.peer, (request.id, status.clone()));
+        let warn = matches!(
+            status,
+            ControlStatus::Refused { reason: _ } | ControlStatus::TimedOut
+        );
+        let text = format!(
+            "{} asked: {}",
+            request.name,
+            describe_status("This agent", request.state, &status)
+        );
+        let _ = self.events.send(Event::PeerControl { warn, text });
+        if let Some(peer) = peers.get(&request.peer) {
+            let _ = peer.tx.send(Message::ControlStatus {
+                request_id: request.id,
+                status,
+            });
+        }
+    }
+
+    pub(super) fn replay_control_report(&self, id: EndpointId, peer: &PeerHandle) {
+        if peer.advertised_control
+            && let Some((request_id, status)) = self.controls.reports.lock().unwrap().get(&id)
+        {
+            let _ = peer.tx.send(Message::ControlStatus {
+                request_id: *request_id,
+                status: status.clone(),
+            });
+        }
+    }
+
+    fn cancel_drain(&self, drain: &mut Option<Drain>) {
+        if let Some(old) = drain.take() {
+            self.report_control(
+                &old.request,
+                ControlStatus::Refused {
+                    reason: "a newer control request replaced it".into(),
+                },
+            );
+        }
+    }
+
+    fn control_applied(&self, request: &Request) {
+        self.report_control(request, ControlStatus::Applied);
+        if request.owner && request.state == ControlState::Offline {
+            self.controls.worker_stopping.send_replace(true);
+        }
+    }
+
+    fn advance_drain(self: &Arc<Self>, drain: &mut Option<Drain>) {
+        let Some(active) = drain.as_ref() else { return };
+        let profile = self
+            .controls
+            .profile
+            .as_ref()
+            .expect("a drain has a profile");
+        let advance = (|| -> Result<Option<ControlStatus>> {
+            ensure!(
+                self.allows_peer_control(&active.request.peer),
+                "control permission was withdrawn"
+            );
+            let saved = profile.reload()?.config;
+            ensure!(
+                saved.availability_choice == Some(AvailabilityChoice::Peer)
+                    && saved.paused
+                    && !saved.standby,
+                "the owner chose another state"
+            );
+            if active.deadline.expired() {
+                return Ok(Some(ControlStatus::TimedOut));
+            }
+            let Some(_idle) = self.upgrades.try_idle() else {
+                self.report_control(
+                    &active.request,
+                    ControlStatus::Waiting {
+                        steps_left: self.availability(true).steps_left,
+                    },
+                );
+                return Ok(None);
+            };
+            profile.set_availability(ControlState::Offline, active.request.owner, true, false)?;
+            self.refresh_control_pause(profile);
+            Ok(Some(ControlStatus::Applied))
+        })();
+        let status = match advance {
+            Ok(Some(status)) => status,
+            Ok(None) => return,
+            Err(error) => ControlStatus::Refused {
+                reason: crate::redact::redact(&format!("{error:#}")).0,
+            },
+        };
+        let active = drain.take().expect("active drain");
+        self.controls.draining.store(false, Ordering::Release);
+        if status == ControlStatus::Applied {
+            self.control_applied(&active.request);
+        } else {
+            self.report_control(&active.request, status);
+        }
+    }
+
+    fn availability(&self, draining: bool) -> PeerAvailability {
+        if self.controls.is_standby() {
+            return PeerAvailability {
+                standby: true,
+                waiting_for_idle: None,
+                steps: Vec::new(),
+                steps_left: 0,
+            };
+        }
+        let mut steps: Vec<_> = self
+            .controls
+            .labels
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for ((_, id), task) in &self.served.lock().unwrap().running {
+            steps.push(task.label.clone().unwrap_or_else(|| format!("task #{id}")));
+        }
+        let local_signoffs: HashMap<_, _> = self
+            .approvals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|approval| approval.requester == self.endpoint.id())
+            .map(|approval| (approval.task_id, approval.info.title.clone()))
+            .collect();
+        for (id, task) in self.pending.lock().unwrap().iter() {
+            let name = match &task.request {
+                Some(Message::TaskRequest {
+                    origin,
+                    task_id: _,
+                    task: _,
+                }) => origin.as_ref().and_then(|o| o.describe()),
+                Some(Message::ApprovalRequest {
+                    title,
+                    task_id: _,
+                    text: _,
+                    preview: _,
+                    prototype: _,
+                    changes: _,
+                }) => Some(title.clone()),
+                None => local_signoffs.get(id).cloned(),
+                _ => None,
+            };
+            steps.push(name.map_or_else(|| format!("task #{id}"), |s| clean_label(&s)));
+        }
+        let steps_left = steps.len().max(usize::from(draining));
+        steps.sort_unstable();
+        steps.truncate(100);
+        PeerAvailability {
+            standby: false,
+            waiting_for_idle: draining.then_some(steps_left),
+            steps,
+            steps_left,
+        }
+    }
+
+    fn publish_availability(&self, draining: bool) {
+        let _transition = self.controls.transition.lock().unwrap();
+        let live = self.trust.lock().unwrap();
+        let saved = self
+            .controls
+            .profile
+            .as_ref()
+            .map(|p| p.trust().unwrap_or_default());
+        let availability = self.availability(draining);
+        for (id, handle) in self.peers.lock().unwrap().iter_mut() {
+            let allowed = live.get(id).is_some()
+                && saved
+                    .as_ref()
+                    .unwrap_or(&live)
+                    .get(id)
+                    .is_some_and(|p| p.can_control || self.owner_id == Some(*id));
+            if handle.advertised_control != allowed {
+                let _ = handle.tx.send(Message::ControlPermission { allowed });
+                handle.advertised_control = allowed;
+                handle.sent_availability = None;
+            }
+            if allowed && handle.sent_availability.as_ref() != Some(&availability) {
+                let _ = handle.tx.send(Message::ControlAvailability {
+                    availability: availability.clone(),
+                });
+                handle.sent_availability = Some(availability.clone());
+            }
+            if !allowed && availability.standby && !handle.standby_goodbye {
+                handle.standby_goodbye = handle.tx.send(Message::Goodbye).is_ok();
+            }
+        }
+    }
+
+    pub(super) async fn watch_controls(self: Arc<Self>) {
+        let mut shutdown = self.shutdown.subscribe();
+        let mut poll = tokio::time::interval(Duration::from_millis(200));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                _ = poll.tick() => {}
+            }
+            let mut drain = self.controls.drain.lock().unwrap();
+            self.advance_drain(&mut drain);
+            self.publish_availability(drain.is_some());
+        }
+    }
+
+    pub(super) fn entered_standby(&self) {
+        let peers = self.peers.lock().unwrap();
+        for ((peer, task_id), task) in &mut self.served.lock().unwrap().running {
+            if task.cancel.is_some()
+                && let Some(handle) = peers.get(peer)
+            {
+                // Queue the stop before any Goodbye; a grant might have been revoked
+                // since this connection last advertised it.
+                let why = format!("{} went offline before it finished the task", self.name);
+                let _ = handle.tx.send(Message::TaskResult {
+                    task_id: *task_id,
+                    ok: false,
+                    output: why.clone(),
+                    evidence: None,
+                    patch: None,
+                    refused: false,
+                    stopped: Some(why),
+                    model: None,
+                    usage: None,
+                });
+            }
+            task.stop(TaskStop::Standby);
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let mut kept = self.kept.lock().unwrap();
+        for (task_id, task) in pending.drain() {
+            kept.remove(&task_id);
+            if let Some(handle) = peers.get(&task.peer) {
+                let _ = handle.tx.send(Message::TaskCancel { task_id });
+            }
+            let _ = task.reply.send(Ok(Delivered {
+                ok: false,
+                output: STANDBY.into(),
+                evidence: None,
+                patch: None,
+                verified: false,
+                refused: false,
+                stopped: Some(STANDBY.into()),
+                model: None,
+                usage: None,
+            }));
+        }
+        drop(kept);
+        drop(pending);
+        let mut approvals = self.approvals.lock().unwrap();
+        for (id, approval) in std::mem::take(&mut *approvals) {
+            if let Some(handle) = peers.get(&approval.requester) {
+                let why = format!("{} went offline before it answered the sign-off", self.name);
+                let _ = handle.tx.send(Message::TaskResult {
+                    task_id: approval.task_id,
+                    ok: false,
+                    output: why.clone(),
+                    evidence: None,
+                    patch: None,
+                    refused: false,
+                    stopped: Some(why),
+                    model: None,
+                    usage: None,
+                });
+            }
+            let _ = self.events.send(Event::ApprovalClosed { id });
+        }
+    }
+
+    pub(super) fn left_standby(self: &Arc<Self>) {
+        let trusted = self.trust.lock().unwrap().peers.clone();
+        for peer in trusted {
+            let inner = self.clone();
+            tokio::spawn(async move {
+                let _ = dial(inner, peer.addr()).await;
+            });
+        }
+    }
+}
+
+pub(super) fn clean_label(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .take(200)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AgentConfig, Network, SecretKey};
+
+    #[tokio::test]
+    async fn a_drain_that_cannot_finish_within_six_hours_stays_paused() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        let boss = SecretKey::generate().public();
+        profile
+            .update_trust(|trust| {
+                trust.allow(crate::TrustedPeer {
+                    name: "boss".into(),
+                    id: boss,
+                    addrs: Default::default(),
+                    can_delegate: false,
+                    can_upgrade: false,
+                    can_control: true,
+                    paused: false,
+                    tasks_per_hour: 0,
+                    access: crate::Access::ReadOnly,
+                    shares: Vec::new(),
+                    m365: None,
+                    github: None,
+                    agents: Vec::new(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let mut config = AgentConfig::new("worker", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust = profile.trust().unwrap();
+        config.pause_profile = Some(profile.clone());
+        let (worker, _) = Agent::bind(config).await.unwrap();
+        let busy = worker.try_work_in_progress().unwrap();
+        profile
+            .set_availability(ControlState::Paused, false, false, true)
+            .unwrap();
+        worker.refresh_pause(&profile).unwrap();
+
+        // Exercise the same drain as a wire request, without advancing QUIC's idle timers.
+        tokio::time::pause();
+        let request = Request {
+            peer: boss,
+            name: "boss".into(),
+            id: 5,
+            state: ControlState::Offline,
+            owner: false,
+        };
+        let mut drain = Some(Drain {
+            request,
+            deadline: IdleDeadline::new(),
+        });
+        tokio::time::advance(Duration::from_secs(6 * 3600 - 1)).await;
+        worker.inner.advance_drain(&mut drain);
+        assert!(drain.is_some());
+        assert_eq!(
+            worker.inner.controls.reports.lock().unwrap().get(&boss),
+            Some(&(5, ControlStatus::Waiting { steps_left: 1 }))
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        worker.inner.advance_drain(&mut drain);
+        assert!(drain.is_none());
+        assert_eq!(
+            worker.inner.controls.reports.lock().unwrap().get(&boss),
+            Some(&(5, ControlStatus::TimedOut))
+        );
+        drop(busy);
+        assert!(worker.paused() && !worker.standby());
+        assert!(profile.reload().unwrap().config.paused);
+        tokio::time::resume();
+        worker.shutdown().await;
+    }
+}

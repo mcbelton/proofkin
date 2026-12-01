@@ -153,6 +153,12 @@ impl Retrier {
         deadline: Instant,
     ) -> Result<()> {
         sleep_until(due).await;
+        // Standby can last indefinitely. Start looking for peers once this agent can work.
+        let mut deadline = deadline;
+        if self.agent.standby() {
+            self.agent.wait_online().await;
+            deadline = Instant::now() + PEER_WAIT;
+        }
         let profile = self.profile.reload()?;
         let dir = profile.runs_dir();
         if !pending(&profile, id)
@@ -170,11 +176,19 @@ impl Retrier {
             if !pending(&profile, id) || self.profile.reload()?.config.auto_resume_off {
                 return Ok(());
             }
+            if self.agent.standby() {
+                self.agent.wait_online().await;
+                deadline = Instant::now() + PEER_WAIT;
+                continue;
+            }
             let peers = self.agent.peers();
             let squads = SquadStore::load(&profile.squads_path())?;
             let unavailable = running.steps.iter().find_map(|step| match &step.target {
                 Target::Peer(name) if name != "me" => {
                     match peers.iter().find(|peer| &peer.name == name) {
+                        Some(peer) if peer.availability.standby => {
+                            Some(format!("waiting for {name} to come online from standby"))
+                        }
                         Some(peer) if !step.approve => peer.pause().map(|pause| pause.waiting()),
                         Some(_) => None,
                         None => Some(format!("{name} did not connect again within an hour")),

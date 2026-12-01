@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::agent::{Agent, Network};
 use crate::llm::{Access, Provider};
 use crate::profile::{Profile, validate_name};
+use crate::protocol::{ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share};
 use crate::trust::{DEFAULT_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
@@ -183,6 +184,7 @@ fn finish(
             addrs: owner_addr.addrs.clone(),
             can_delegate: true,
             can_upgrade: false,
+            can_control: true,
             paused: false,
             tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
             // Each folder caps it at the most its owner allows there.
@@ -204,6 +206,7 @@ fn finish(
         addrs: Default::default(),
         can_delegate: false,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
         access: Access::ReadOnly,
@@ -496,7 +499,7 @@ impl Supervisor {
             .lock()
             .unwrap()
             .remove(name)
-            .is_some_and(|r| r.stopping);
+            .is_some_and(|r| r.stopping || r.worker.reload().is_ok_and(|w| w.config.standby));
         let at_ms = now_ms();
         let process = if stopping {
             Process::Stopped { at_ms }
@@ -509,6 +512,44 @@ impl Supervisor {
         };
         self.ended.lock().unwrap().insert(name.to_owned(), process);
         let _ = self.changed.send(name.to_owned());
+    }
+
+    /// Running workers drain on their own work lock and then exit as on Stop.
+    pub async fn set_availability(
+        self: &Arc<Self>,
+        name: &str,
+        state: ControlState,
+        now: bool,
+    ) -> Result<ControlStatus> {
+        let worker = worker_of(&self.owner, name)?;
+        if matches!(
+            self.process(&worker),
+            Process::Running { since_ms: _ } | Process::Elsewhere
+        ) {
+            return self.agent.request_peer_control(name, state, now).await;
+        }
+        match state {
+            ControlState::Online => {
+                worker.set_availability(state, true, false, false)?;
+                self.start(name)?;
+            }
+            ControlState::Offline => worker.set_availability(state, true, false, false)?,
+            ControlState::Paused => bail!("bring digital worker {name} online before pausing it"),
+        }
+        crate::audit::AuditLog::new(worker.audit_path()).record_control(
+            &self.owner.name,
+            Some(self.agent.id()),
+            state,
+            ControlStatus::Applied,
+        );
+        let text = if state == ControlState::Online {
+            format!("Starting digital worker {name}")
+        } else {
+            format!("Digital worker {name} is offline")
+        };
+        self.agent.report_worker_control(text);
+        let _ = self.changed.send(name.to_owned());
+        Ok(ControlStatus::Applied)
     }
 
     /// Asks a worker this agent started to change whether it takes new work.
@@ -593,7 +634,7 @@ impl Supervisor {
         workers_of(&self.owner)
             .unwrap_or_default()
             .into_iter()
-            .filter(|w| w.config.start_with_owner)
+            .filter(|w| w.config.start_with_owner && !w.config.standby)
             .map(|w| {
                 let started = self.start(&w.name);
                 (w.name, started)
@@ -739,6 +780,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 1,
             access: Access::ReadOnly,

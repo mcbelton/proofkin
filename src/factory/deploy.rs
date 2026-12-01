@@ -1377,6 +1377,7 @@ mod tests {
                 addrs: Default::default(),
                 can_delegate: true,
                 can_upgrade: false,
+                can_control: false,
                 paused: false,
                 tasks_per_hour: 20,
                 access: Access::ReadOnly,

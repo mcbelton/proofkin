@@ -12,11 +12,12 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, AppState, Shared, bad_request, internal};
+use super::{ApiError, AppState, ControlBody, Shared, bad_request, internal};
 use crate::agent::PeerInfo;
 use crate::auth::{LoginMethod, ProviderTools};
 use crate::llm::Provider;
 use crate::profile::{CopilotAuth, Profile};
+use crate::protocol::ControlStatus;
 use crate::shares::DATA_SHARE;
 use crate::trust::TrustStore;
 use crate::workers::{self, Process, Supervisor, WorkerSpec};
@@ -181,6 +182,18 @@ pub(super) async fn stop(
     }
     s.system("info", format!("Stopped digital worker {name}"));
     Ok(Json(json!({ "stopped": name })))
+}
+
+pub(super) async fn control(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<ControlBody>,
+) -> Result<Json<ControlStatus>, ApiError> {
+    supervisor(&s)?
+        .set_availability(&name, body.state, body.now)
+        .await
+        .map(Json)
+        .map_err(refused)
 }
 
 pub(super) async fn pause(

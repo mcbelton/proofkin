@@ -1338,6 +1338,7 @@ fn trusted(name: &str, id: EndpointId) -> TrustedPeer {
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,

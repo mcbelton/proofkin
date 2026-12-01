@@ -94,10 +94,9 @@ fn shared_home() -> &'static Path {
     .path()
 }
 
-#[tokio::test]
-async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
+async fn codex_worker_page(owner_name: &str) -> (Ui, Agent, Arc<Supervisor>, tempfile::TempDir) {
     let home = shared_home();
-    let mut owner = Profile::open("pause-owner").unwrap();
+    let mut owner = Profile::open(owner_name).unwrap();
     owner.config.codex = Some(proofkin::profile::CodexAuth::Login);
     owner.save().unwrap();
     let fake = tempfile::tempdir().unwrap();
@@ -158,6 +157,12 @@ async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
         port: port.parse().unwrap(),
         token: session.to_owned(),
     };
+    (ui, agent, supervisor, fake)
+}
+
+#[tokio::test]
+async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
+    let (ui, agent, supervisor, _bridge) = codex_worker_page("pause-owner").await;
     let (status, created) = ui
         .call(
             "POST",
@@ -225,6 +230,77 @@ async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
             "**Model** `codex-default-model` (codex)",
         ]
     );
+    supervisor.stop_all().await;
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again() {
+    let (ui, agent, supervisor, _bridge) = codex_worker_page("control-owner").await;
+    let name = "control-helper";
+    let (status, created) = ui
+        .call(
+            "POST",
+            "/api/workers",
+            json!({
+                "name": name, "providers": ["codex"], "start_with_owner": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    ui.until(name, "online", is_online).await;
+    let worker = Profile::open(name).unwrap();
+    let peer = agent.peers()[0].id;
+    assert!(
+        agent.peers()[0].can_control,
+        "the worker lets its owner control it"
+    );
+    let task = agent
+        .send_task(
+            peer,
+            LlmTask::new(Provider::Codex, "hold for worker release"),
+            None,
+        )
+        .unwrap();
+    tokio::time::timeout(wait(), async {
+        while !worker.data_folder().join("worker-ready").is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let path = format!("/api/workers/{name}/control");
+    let (status, report) = ui.call("POST", &path, json!({"state": "offline"})).await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report, json!({"state": "waiting", "steps_left": 1}));
+    assert!(worker.is_running());
+    assert!(worker.reload().unwrap().config.paused);
+    std::fs::write(worker.data_folder().join("worker-release"), "done").unwrap();
+    let result = tokio::time::timeout(wait(), task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{}", result.output);
+    ui.until(name, "stopped and disconnected", |w| {
+        w["process"]["state"] == "stopped" && w["online"] == false && !worker.is_running()
+    })
+    .await;
+    assert!(supervisor.start_all().is_empty(), "Offline is intentional");
+
+    let (status, report) = ui.call("POST", &path, json!({"state": "online"})).await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report, json!({"state": "applied"}));
+    ui.until(name, "started again", is_online).await;
+    assert_eq!(agent.peers()[0].id, peer);
+    let result = tokio::time::timeout(
+        wait(),
+        agent.delegate(peer, LlmTask::new(Provider::Codex, "back online")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.contains("back online"), "{result}");
     supervisor.stop_all().await;
     agent.shutdown().await;
 }
@@ -414,6 +490,7 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
         addrs: Default::default(),
         can_delegate: false,
         can_upgrade: false,
+        can_control: false,
         paused: false,
         tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
         access: Access::ReadOnly,

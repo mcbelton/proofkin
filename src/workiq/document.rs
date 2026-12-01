@@ -1051,6 +1051,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            can_control: false,
             paused: false,
             tasks_per_hour: 5,
             access: crate::llm::Access::ReadOnly,
