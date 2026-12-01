@@ -318,20 +318,27 @@ token:
   `--workiq --changes --tool fetch --tool do_action`. These settings apply to
   task MCP sessions, not direct Work IQ chat or `@workiq` steps. A selected tool
   is available only if Work IQ offers it for the connection and the task's policy
-  permits it. Binary `fetch_blob` remains on Proofkin's document-import path, not
-  the task gateway.
+  permits it.
 - For each task the agent opens `http://127.0.0.1:<port>/mcp/workiq/<task>` with a random
   per-task bearer, closed when the task ends. The model's MCP config points there and the
   gateway adds the owner's fresh token, so long tasks keep working and the model never sees
   the token.
-- Only read tools by default (`retrieve`, `ask`, `fetch`, `search_paths`, `get_schema`,
-  `list_agents`, `call_function`), and never one whose annotations say it changes things,
+- Only read tools by default (`retrieve`, `ask`, `fetch`, `fetch_blob`, `search_paths`,
+  `get_schema`, `list_agents`, `call_function`), and never one whose annotations say it changes things,
   whatever its name, except the change tools a session signs off (below). `call_function`'s
   results carry no labels, so like `fetch` it goes only to the owner's own tasks. A `fetch`
   answer needs no `contentProtection` mark, but any mark other than `allowed`, even inside
   a fetched entity's `data`, withholds the whole answer. Fetched entities aren't counted as
   retrieval hits in the audit. Every result goes through the content policy for the task's
   audience; every call is audited and metered; sizes are capped.
+- When a `fetch`, `call_function`, `search_paths` or `get_schema` answer is cut at 16,000
+  characters after redaction, the model gets a note inside the external-content envelope.
+  It gives the full character count and suggests `$select` for fewer fields or `$top` for
+  fewer items. The note doesn't count toward the cap.
+- `fetch_blob` is owner-only, like `fetch`. It returns text from Word, PDF, Markdown and
+  plain-text files, capped at 100,000 characters with a truncation note. PDF text needs
+  `pdftotext` on the agent's `PATH`. Other file types return just the name, type and size,
+  with a note that they can't be read as text. The model never gets the Base64 bytes.
 - **Changes, in a digital worker's task for its owner.** A task a digital worker runs for its
   owner (its session's audience is `Local`; the owner starts it from chat, Run task, the REPL,
   MCP or A2A on their own agent) also gets Work IQ's change tools when both the profile whose
