@@ -263,6 +263,8 @@ pub struct TaskContext {
     pub workspace: PathBuf,
     /// The MCP servers the task may use, already checked against its folder and access.
     pub mcp: BTreeMap<String, McpServer>,
+    /// Local sign-off review: only file tools in a temporary folder, even on Codex.
+    pub review_files: bool,
 }
 
 impl TaskContext {
@@ -271,7 +273,14 @@ impl TaskContext {
             access,
             workspace: workspace.into(),
             mcp: BTreeMap::new(),
+            review_files: false,
         }
+    }
+
+    pub(crate) fn for_review(workspace: impl Into<PathBuf>) -> Self {
+        let mut ctx = Self::new(Access::ReadOnly, workspace);
+        ctx.review_files = true;
+        ctx
     }
 }
 
@@ -633,10 +642,13 @@ impl Executor for SdkExecutor {
         if !ctx.workspace.is_dir() {
             bail!("folder {} does not exist", ctx.workspace.display());
         }
+        if ctx.review_files && (ctx.access != Access::ReadOnly || !ctx.mcp.is_empty()) {
+            bail!("sign-off reviews can only read files in their review folder");
+        }
         if !ctx.mcp.is_empty() && task.provider == Provider::Codex {
             bail!("Codex tasks can't use MCP servers here; use Copilot or Claude");
         }
-        let mut task = if task.question_only {
+        let mut task = if task.question_only || ctx.review_files {
             task.clone()
         } else {
             with_role(self.role.as_deref(), task)
@@ -687,7 +699,7 @@ impl Executor for SdkExecutor {
                     self.bridge
                         .as_ref()
                         .expect("enabled")
-                        .run_with(task, &ctx.workspace, ctx.access, &ctx.mcp)
+                        .run_task(task, &ctx.workspace, ctx.access, &ctx.mcp, ctx.review_files)
                         .await
                 }
             }?;

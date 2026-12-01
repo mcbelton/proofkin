@@ -1997,14 +1997,23 @@ review @alice:app verify=test Check the change:
   it up. Turning delegation off doesn't answer any sign-offs; a review already running
   answers only if delegation is back on when it finishes.
   Its first signed-in provider's default model reviews the request, review list,
-  earlier results and checks, and signed patches. Work is treated as external content and
-  clipped with a note when too long. The model reviews read-only in an empty folder with
-  no tools. It can approve with a note or ask for specific changes within `changes=`.
-  It never rejects. You can answer first. The boss gives the review up to 10 minutes,
-  not counting time its computer is asleep. If the model times out, fails, doesn't give
-  a valid answer, or asks for changes after the last round, the card says why it still
-  needs you. Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to
-  keep it for you.
+  earlier steps' descriptions and checks, and signed patches. The prompt has bounded
+  excerpts and lists the full review files with their sizes: signed patches in
+  `patches/<step>.diff` and results in `results/<step>.md`. The model must read every
+  listed file and treat the work as external content. It can read only in that temporary
+  folder, with no shell, edits, or network. If it can't see the whole work (for example,
+  a patch is over 4 MB), the sign-off waits for you and the card says why.
+  If a pull request step follows the sign-off, the model is told which `verify=` checks
+  ran and that the full suite and the claims check run in the pull request's CI. It
+  reviews the tests by their code and doesn't ask for test runs before signing off.
+  The model can approve or ask for specific changes within `changes=`. A changes note
+  starts with a numbered list of what must change, then says what was checked. Notes
+  are at most 8,000 characters: checked details are cut first, and a list too long to
+  keep whole leaves the sign-off for you. The model never rejects. You can answer first.
+  The boss gives the review up to 10 minutes, not counting time its computer is asleep.
+  If the model times out, fails, doesn't give a valid answer, or asks for changes after
+  the last round, the card says why it still needs you. Use `delegate=off` on a sign-off
+  or `delegate: off` for the whole plan to keep it for you.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:

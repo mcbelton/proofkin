@@ -22,7 +22,7 @@ use crate::llm::policy::Workspace;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
 /// Largest patch sent back with a result (its hash is always signed).
-pub const MAX_PATCH_BYTES: usize = 1 << 20;
+pub const MAX_PATCH_BYTES: usize = 4_000_000;
 
 /// The git notes ref (`refs/notes/proofkin`) where an agent keeps, on each commit its
 /// tasks made, the evidence it signed for it, so a pull request from the branch can
