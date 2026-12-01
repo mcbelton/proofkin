@@ -2001,6 +2001,77 @@ async function changeMergeSetting() {
   }
 }
 
+let keepAwake;
+let savingKeepAwake = false;
+
+function keepAwakeText({ status, plans, peer_tasks }) {
+  switch (status) {
+    case "off": return "Off";
+    case "battery": return "This machine may sleep: it runs on battery";
+    case "power-unknown": return "This machine may sleep: its power source is unknown";
+    case "unavailable": return "This machine can't be kept awake";
+    case "holding": {
+      const work = [];
+      if (plans) work.push(`${plans} ${plans === 1 ? "plan" : "plans"} running`);
+      if (peer_tasks) work.push(peer_tasks === 1 ? "1 task for a peer" : `${peer_tasks} tasks for peers`);
+      return work.length ? `Keeping this machine awake: ${work.join(", ")}`
+        : "Keeping this machine awake briefly after work ended";
+    }
+    default: return "This machine may sleep: no plans or tasks for peers are running";
+  }
+}
+
+function renderKeepAwakeControls() {
+  const select = $("#plan-keep-awake");
+  select.disabled = savingKeepAwake || !keepAwake;
+  const unchanged = select.disabled || select.value === keepAwake.mode;
+  $("#plan-keep-awake-cancel").disabled = unchanged;
+  const save = $("#plan-keep-awake-save");
+  save.disabled = unchanged;
+  save.textContent = savingKeepAwake ? "Saving…" : "Save";
+}
+
+function showKeepAwake(snapshot, reset = false) {
+  const select = $("#plan-keep-awake");
+  if (reset || !keepAwake || select.value === keepAwake.mode) select.value = snapshot.mode;
+  if (!keepAwake) $("#plan-keep-awake-error").textContent = "";
+  keepAwake = snapshot;
+  $("#plan-keep-awake-status").textContent = keepAwakeText(snapshot);
+  renderKeepAwakeControls();
+}
+
+async function loadKeepAwake() {
+  const before = keepAwake;
+  try {
+    const snapshot = await api("/api/plans/keep-awake");
+    if (keepAwake === before) showKeepAwake(snapshot);
+  } catch (err) {
+    if (!keepAwake) $("#plan-keep-awake-error").textContent = err.message;
+  }
+}
+
+async function changeKeepAwake(event) {
+  event.preventDefault();
+  const mode = $("#plan-keep-awake").value;
+  if (!keepAwake || mode === keepAwake.mode || savingKeepAwake) return;
+  const before = keepAwake;
+  const error = $("#plan-keep-awake-error");
+  error.textContent = "";
+  savingKeepAwake = true;
+  renderKeepAwakeControls();
+  try {
+    const saved = await api("/api/plans/keep-awake", {
+      method: "PUT", body: JSON.stringify({ mode }),
+    });
+    showKeepAwake(keepAwake !== before && keepAwake.mode === saved.mode ? keepAwake : saved, true);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    savingKeepAwake = false;
+    renderKeepAwakeControls();
+  }
+}
+
 // ---------- schedules ----------
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 const andList = new Intl.ListFormat(undefined, { type: "conjunction" });
@@ -5470,7 +5541,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
 }
 
@@ -5495,6 +5566,7 @@ function connectEvents() {
     else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
     else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
     else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
+    else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
     else if (msg.type === "plan-settings") {
       loadAutoResume();
       loadDelegateSetting();
@@ -5742,6 +5814,12 @@ function init() {
   $("#team-who").addEventListener("change", showTeamBy);
   $("#clear-tasks-btn").addEventListener("click", clearTasks);
   $("#plan-auto-resume").addEventListener("click", changeAutoResume);
+  $("#plan-keep-awake-form").addEventListener("submit", changeKeepAwake);
+  $("#plan-keep-awake").addEventListener("change", renderKeepAwakeControls);
+  $("#plan-keep-awake-cancel").addEventListener("click", () => {
+    $("#plan-keep-awake-error").textContent = "";
+    showKeepAwake(keepAwake, true);
+  });
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);

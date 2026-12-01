@@ -1060,6 +1060,13 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Keep the machine awake during plan runs and tasks for peers (default: plugged-in).
+    KeepAwake {
+        #[arg(value_enum)]
+        setting: proofkin::profile::KeepAwake,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Have the profile's own model draft a plan: from a goal in your words, an issue of
     /// the tracker's repository, or a plan and a note that says what should change.
     #[command(after_help = "\
@@ -3787,6 +3794,18 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             let state = if enabled { "on" } else { "off" };
             println!("Automatic plan resumes are {state} for '{}'.", profile.name);
         }
+        PlanCommand::KeepAwake { setting, profile } => {
+            use proofkin::profile::KeepAwake;
+
+            let profile = Profile::open(&profile.name)?;
+            profile.set_keep_awake(setting)?;
+            let when = match setting {
+                KeepAwake::PluggedIn => "only when plugged in",
+                KeepAwake::Always => "even on battery",
+                KeepAwake::Off => "off",
+            };
+            println!("Keep awake for '{}': {when}.", profile.name);
+        }
         PlanCommand::Draft(args) => {
             let PlanDraftArgs {
                 goal,
@@ -5850,6 +5869,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.private_chat = args.ui;
         config.machine_home = Some(proofkin::profile::data_root()?);
         config.chat_context_profile = Some(profile.clone());
+        config.keep_awake_profile = Some(profile.clone());
         config.owner = profile.config.owner.clone();
         // A digital worker knows its owner by key: names on its allowlist can change.
         if profile.config.owner.is_some() {
@@ -6467,6 +6487,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                 saved: wait_for_save,
                             }),
                             async move {
+                                let _awake = agent.plan_in_progress();
                                 let started = proofkin::runs::unix_now();
                                 // Terminal plans that don't use repository addressing keep
                                 // running untracked, as before.

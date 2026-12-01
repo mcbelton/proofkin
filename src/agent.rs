@@ -180,6 +180,8 @@ pub struct AgentConfig {
     pub private_chat: bool,
     /// Also consult saved grants for chat messages and context, so CLI revocations apply.
     pub chat_context_profile: Option<crate::profile::Profile>,
+    /// Profile whose keep-awake setting applies to this agent's work, if managed.
+    pub keep_awake_profile: Option<crate::profile::Profile>,
     /// Runs LLM tasks that allowlisted peers delegate (none: serve nothing).
     pub executor: Option<Arc<dyn Executor>>,
     /// Where to record tasks peers ask this agent to run (none: no audit log).
@@ -244,6 +246,7 @@ impl AgentConfig {
             trust: TrustStore::default(),
             private_chat: false,
             chat_context_profile: None,
+            keep_awake_profile: None,
             executor: None,
             audit: None,
             shares: ShareStore::default(),
@@ -1135,6 +1138,7 @@ struct Inner {
     context_before_release: Mutex<Option<ContextReleasePause>>,
     next_conn_id: AtomicU64,
     shutdown: watch::Sender<bool>,
+    keep_awake: Option<crate::keep_awake::Keeper>,
     executor: Option<Arc<dyn Executor>>,
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
@@ -1270,6 +1274,15 @@ impl Agent {
             context_before_release: Mutex::new(None),
             next_conn_id: AtomicU64::new(0),
             shutdown: watch::Sender::new(false),
+            keep_awake: config.keep_awake_profile.and_then(|profile| {
+                match crate::keep_awake::Keeper::start(profile) {
+                    Ok(keeper) => Some(keeper),
+                    Err(error) => {
+                        eprintln!("could not watch the keep-awake setting: {error}");
+                        None
+                    }
+                }
+            }),
             executor: config.executor,
             audit: config.audit,
             shares: Mutex::new(config.shares),
@@ -2705,6 +2718,15 @@ impl Agent {
         });
     }
 
+    pub(crate) fn keep_awake(&self) -> Option<&crate::keep_awake::Keeper> {
+        self.inner.keep_awake.as_ref()
+    }
+
+    /// Tracks a plan from launch through saving its results, even while it waits on peers.
+    pub fn plan_in_progress(&self) -> crate::keep_awake::WorkGuard {
+        crate::keep_awake::WorkGuard::start(self.keep_awake(), crate::keep_awake::Kind::Plan)
+    }
+
     /// Resolves when this agent stops accepting work, including in its web UI.
     pub(crate) async fn wait_stopped(&self) {
         let mut shutdown = self.inner.shutdown.subscribe();
@@ -2720,6 +2742,9 @@ impl Agent {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         self.inner.shutdown.send_replace(true);
+        if let Some(keeper) = self.keep_awake() {
+            keeper.stop();
+        }
         for peer in self.inner.peers.lock().unwrap().values() {
             peer.close.notify_one();
         }
@@ -3983,6 +4008,13 @@ impl Inner {
         (result, refused)
     }
 
+    fn peer_task_in_progress(&self) -> crate::keep_awake::WorkGuard {
+        crate::keep_awake::WorkGuard::start(
+            self.keep_awake.as_ref(),
+            crate::keep_awake::Kind::PeerTask,
+        )
+    }
+
     /// Checks and runs a peer's task; sets `granted` once it is admitted.
     async fn run_peer_task(
         self: &Arc<Self>,
@@ -4045,6 +4077,7 @@ impl Inner {
             ctx = TaskContext::new(Access::ReadOnly, folder.path());
         }
         *granted = Some(ctx.access);
+        let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
             task_id,
@@ -4165,6 +4198,7 @@ impl Inner {
         )
         .await?;
         *granted = Some(ctx.access);
+        let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
             task_id,
@@ -5934,6 +5968,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             );
         }
         *granted = Some(ctx.access);
+        let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
             task_id,

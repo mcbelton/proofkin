@@ -4388,6 +4388,7 @@ impl ReadyRun {
         agent: &Agent,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> crate::runs::RunRecord {
+        let _awake = agent.plan_in_progress();
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
         let tracking =

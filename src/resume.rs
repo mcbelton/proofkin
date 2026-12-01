@@ -1023,6 +1023,7 @@ impl ReadyResume {
         cancellation: RunCancellation,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> RunRecord {
+        let _awake = agent.plan_in_progress();
         let resumed = &self.resumed;
         let mut resume = resumed.resume();
         if let Some(automatic) = &self.automatic {
