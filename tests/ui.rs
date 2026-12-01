@@ -2439,9 +2439,13 @@ async fn refused_peer_notices_are_counted_hourly_and_ignore_stops_them() {
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(profile.trust().unwrap().ignored.contains(&id));
     assert_eq!(get().await["ignored"], json!([id.to_string()]));
+    assert!(
+        feed().await.is_empty(),
+        "ignoring hides notices already in the feed"
+    );
     refuse().await;
     advance(61 * 60).await;
-    assert_eq!(feed().await, notices);
+    assert!(feed().await.is_empty(), "ignoring stops later notices too");
     assert!(agent.peers().is_empty());
 
     let response = call_ui(
@@ -2457,6 +2461,7 @@ async fn refused_peer_notices_are_counted_hourly_and_ignore_stops_them() {
     let state = get().await;
     assert_eq!(state["ignored"], json!([]));
     assert_eq!(state["trusted"][0]["id"], id.to_string());
+    assert!(feed().await.is_empty(), "the removed notices do not return");
     endpoint.close().await;
     agent.shutdown().await;
 }
@@ -2497,6 +2502,71 @@ fn the_cli_saves_lists_and_clears_ignored_peers() {
     assert!(saved.ignored.is_empty());
     assert!(saved.get(&key).is_some());
     assert!(!peers(&["list"]).contains("ignored"));
+}
+
+#[tokio::test]
+async fn cli_ignore_removes_refusals_from_state_and_updates_open_pages() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let mut updates = boss.events("/api/events").await;
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let peer = endpoint.id();
+    let id = peer.to_string();
+    let _ = endpoint
+        .connect(boss.agent.addr(), proofkin::protocol::ALPN)
+        .await;
+    tokio::time::timeout(wait(), async {
+        loop {
+            let event = next_chat_event(&mut updates, false).await;
+            if event["type"] == "feed" && event["item"]["peer"] == id {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the open page received the refusal");
+    let response = boss
+        .call(
+            "POST",
+            "/api/chat",
+            Some(json!({ "text": "Keep this chat" })),
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    // As `proofkin peers ignore` does, edit the saved profile and leave the agent running.
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.ignore(peer);
+            Ok(())
+        })
+        .unwrap();
+
+    let snapshot = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(snapshot["ignored"], json!([id]));
+    let feed = snapshot["feed"].as_array().unwrap();
+    assert!(feed.iter().all(|item| item["peer"] != id), "{feed:?}");
+    assert!(feed.iter().any(|item| item["text"] == "Keep this chat"));
+    tokio::time::timeout(wait(), async {
+        loop {
+            let event = next_chat_event(&mut updates, false).await;
+            if event["type"] == "peers" && event["ignored"] == json!([id]) {
+                assert_eq!(event["peers"], json!([]));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("an open page learns about the CLI ignore even with no peers connected");
+    endpoint.close().await;
+    boss.agent.shutdown().await;
 }
 
 #[tokio::test]
@@ -9193,6 +9263,22 @@ fn chat_page_keeps_private_audiences_fixed_and_blocks_unavailable_recipients() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn the_feed_removes_ignored_refusals_but_keeps_allowlisted_ones_without_buttons() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feed_refusals.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the feed refusal tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Task and step text shows as Markdown: backticks become code, lists and blank-line
 /// paragraphs become list items and paragraphs, and markup in the text stays text. The
 /// cases (tests/markdown.test.cjs) run in node, which loads ui/markdown.js as the page does.
@@ -9216,9 +9302,10 @@ fn task_text_shows_as_markdown_and_markup_stays_text() {
 /// several allow together, and the reasoning levels it allows that the model supports,
 /// with its defaults as the model takes them. The squad dialog and card say what a peer
 /// takes as a squad member, or why it takes no steps (it only delegates, or shares no
-/// folder). The chat composer also keeps explicit picks and sends them only to the named
-/// responder. The cases (tests/models.test.cjs) run in node, which loads ui/models.js as
-/// the page does.
+/// folder). The chat composer keeps explicit picks and previews the current question without
+/// replacing the dropdowns or emptying the preview while it checks. Peer updates refresh the
+/// preview only if the set of context sources changes. The cases (tests/models.test.cjs) run
+/// in node, which loads ui/models.js as the page does.
 #[test]
 fn task_forms_offer_the_models_and_levels_the_worker_allows() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/models.test.cjs");

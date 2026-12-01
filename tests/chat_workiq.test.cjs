@@ -6,9 +6,8 @@ const vm = require("node:vm");
 const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declarations = ["el", "chatName", "chatAskTargets", "isWorkiqResponder", "syncChatWorkiq",
-  "async loadChatWorkiqAgents", "resetWorkiqConversation", "newWorkiqConversation", "workiqAnswerNode",
-  "renderWorkiqConversation", "renderChatAsk", "externalLink", "async submitComposer", "statusNode",
+const composer = app.slice(app.indexOf("function chatAskTargets()"), app.indexOf("function showChatContext("));
+const declarations = ["el", "chatName", "externalLink", "async submitComposer", "statusNode",
   "taskStatusText", "reviewText", "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
   const start = name.startsWith("async ") ? `async function ${name.slice(6)}(` : `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
@@ -57,8 +56,7 @@ const page = {
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
   stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot", promptNode: () => null,
   ICONS: {}, icon: () => null, renderMarkdown: (text) => new Node(null, text),
-  updateChatLookup(target) { assert.notEqual(target, "workiq:sales:1"); return true; },
-  clearChatLookup() {}, showChatContext() {}, async loadWorkiq() {},
+  showChatContext() {}, async loadWorkiq() {},
   updateComposer: () => page.renderChatAsk(), updateChatAudience: () => page.renderChatAsk(),
   upsertTask: (task) => state.tasks.push(task),
   api: async (route, request) => {
@@ -71,7 +69,8 @@ const page = {
     return answers[posted.length - 1];
   },
 };
-vm.runInNewContext([fs.readFileSync(path.join(ui, "m365.js"), "utf8"), statuses, ...declarations].join(eol), page);
+const scripts = ["m365.js", "models.js"].map((file) => fs.readFileSync(path.join(ui, file), "utf8"));
+vm.runInNewContext([...scripts, statuses, composer, ...declarations].join(eol), page);
 
 async function check() {
   const responder = $("#chat-responder");

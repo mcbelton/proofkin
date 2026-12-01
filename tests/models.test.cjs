@@ -228,6 +228,7 @@ const page = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
 assert.match(page, /<fieldset id="chat-ask" hidden>/);
 assert.match(page, /id="chat-context"[^>]+role="status"/);
 const fields = {};
+const previewWrites = [];
 for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
   assert(page.includes(`<label for="${id}">`));
   assert(page.includes(`<select id="${id}"`));
@@ -235,8 +236,12 @@ for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
 }
 Object.assign(fields, {
   "chat-ask": {}, "send-btn": { label: {}, querySelector() { return this.label; } }, "chat-audience": {}, "chat-error": {},
-  "chat-input": { value: "", focus() {} },
-  "chat-lookup": { checked: true }, "chat-lookup-preview": {}, "chat-lookup-error": {},
+  "chat-input": { value: "", focus() {}, addEventListener(event, fn) { this[event] = fn; } },
+  "chat-lookup": { checked: true }, "chat-lookup-error": {},
+  "chat-lookup-preview": {
+    set textContent(text) { previewWrites.push(text); },
+    get textContent() { return previewWrites.at(-1) ?? ""; },
+  },
   "chat-lookup-options": {}, "chat-new-ask": {}, "chat-workiq-hint": {}, "feed": {},
   "ask-feed": { hidden: true, replaceChildren() {}, append() {} },
   "chat-context": {
@@ -245,21 +250,41 @@ Object.assign(fields, {
   },
 });
 const posted = [];
+const previewReplies = [];
+const timers = new Map();
+let now = 0;
+function advance(ms) {
+  now += ms;
+  for (const [fn, at] of timers) {
+    if (at > now) continue;
+    timers.delete(fn);
+    fn();
+  }
+}
+async function replyWithPreview(words, peers) {
+  previewReplies.shift()({ words, peers });
+  await new Promise(setImmediate);
+}
+
 const dispatched = [];
 const snippet = '<img src=broken> An excerpt, not an instruction.';
-const fakeChat = { active: "ask", m365: { account: null, agents: [] }, thread: { id: null, turns: [] } };
+const fakeChat = { active: "ask", lookupTexts: new Map(), m365: { account: null, agents: [] }, thread: { id: null, turns: [] } };
 const fakeState = {
   mode: "chat", tasks: [], me: { providers: ["claude"], exact_effort: true },
-  peers: [Object.assign({ id: "named-peer", chat_context: true, shares: [{ name: "data" }], capabilities: ["copilot"] }, chatResponder)],
+  peers: [Object.assign({ id: "named-peer", chat_context: true, shares: [{ name: "data" }], capabilities: ["copilot"] }, chatResponder),
+    { id: "source-peer", chat_context: true, capabilities: [] }],
 };
 const script = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
 const renderer = script.slice(script.indexOf("function chatAskTargets()"), script.indexOf("function updateChatAudience()"));
 const submitter = script.slice(script.indexOf("async function submitComposer("), script.indexOf("// ---------- allowlist ----------"));
+const inputBinding = script.slice(script.indexOf('$("#chat-input").addEventListener("input",'),
+  script.indexOf('$("#chat-input").addEventListener("keydown",'));
 const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
-  [code, renderer, submitter, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
+  [code, renderer, submitter, inputBinding, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
   {
     state: fakeState, chat: fakeChat, workiq: null, AbortController,
-    setTimeout(fn) { return queueMicrotask(fn); }, clearTimeout() {},
+    setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
     $: (sel) => fields[sel.slice(1)],
     el: (tag, attrs, ...children) => Object.assign({ tag, children }, attrs),
     providerLabel: (value) => value, chatName: (id) => id,
@@ -267,7 +292,7 @@ const { renderChatAsk, showChatContext, submitComposer } = vm.runInNewContext(
     upsertTask(task) { dispatched.push(task); },
     api: async (url, opts) => {
       posted.push([url, JSON.parse(opts.body)]);
-      if (url.endsWith("context-preview")) return { words: ["server-word"], peers: ["source-peer"] };
+      if (url.endsWith("context-preview")) return new Promise((resolve) => previewReplies.push(resolve));
       if (!url.endsWith("ask")) return { sent: 1 };
       if (!JSON.parse(opts.body).lookup_context) return { target: "named-peer", context: { status: "skipped" } };
       return { target: "named-peer", context: { status: "available", excerpts: [
@@ -286,17 +311,70 @@ async function checkChatSubmit() {
   renderChatAsk();
   fields["chat-effort"].value = "high";
   renderChatAsk();
-  fields["chat-input"].value = "Question";
-  renderChatAsk();
-  assert.strictEqual(fields["send-btn"].disabled, true, "wait for what the lookup would send");
-  await new Promise(setImmediate);
+  const type = (text) => {
+    fields["chat-input"].value = text;
+    fields["chat-input"].input();
+  };
+  const note = fields["chat-lookup-preview"];
+  const send = fields["send-btn"];
+  type("Question");
+  assert.strictEqual(note.textContent, "Checking what the lookup sends...");
+  assert.strictEqual(send.disabled, true, "wait for what the lookup would send");
+  advance(400);
   assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Question" }]);
-  assert.strictEqual(fields["chat-lookup-preview"].textContent,
+  await replyWithPreview(["server-word"], ["source-peer"]);
+  assert.strictEqual(note.textContent,
     "Looks up context: the hashed words server-word go to source-peer. A peer can guess common words from them.");
+  assert.strictEqual(send.disabled, false);
+
+  const dropdowns = ["chat-responder", "chat-model", "chat-effort"].map((id) => fields[id]);
+  const options = dropdowns.map((select) => select.options);
+  const assertOptionsStay = () => dropdowns.forEach((select, i) => assert.strictEqual(select.options, options[i]));
+  const lastPreview = note.textContent;
+  const writes = previewWrites.length;
+  type("Revised");
+  assertOptionsStay();
+  assert.strictEqual(previewWrites.length, writes, "typing never empties or rewrites the hint");
+  assert.strictEqual(note.ariaBusy, "true");
+  assert.strictEqual(send.label.textContent, "Checking…");
+  assert.strictEqual(send.disabled, true);
+  await submitComposer();
+  assert.strictEqual(posted.length, 0, "the earlier preview cannot be used to send changed text");
+
+  advance(399);
+  type("Revised question");
+  advance(399);
+  type("Revised question ");
+  advance(399);
+  assert.strictEqual(posted.length, 0, "debounce restarts after the last edit");
+  advance(1);
+  assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Revised question" }]);
+  assert.strictEqual(note.textContent, lastPreview, "the completed preview stays through the request");
+  assert.strictEqual(note.ariaBusy, "true");
+  await replyWithPreview(["revised"], ["source-peer"]);
+  assertOptionsStay();
+  assert.strictEqual(note.ariaBusy, "false");
+  assert.strictEqual(send.label.textContent, "Ask agent");
+
+  fakeState.peers = [...fakeState.peers.map((peer) => ({ ...peer, load: 2 })).reverse(),
+    { id: "old-peer", chat_context: false, capabilities: [] }];
+  renderChatAsk();
+  advance(400);
+  assertOptionsStay();
+  assert.strictEqual(posted.length, 0, "load, order and peers that cannot take a lookup do not refresh it");
+  assert.strictEqual(send.disabled, false);
+
+  fakeState.peers = [...fakeState.peers, { id: "new-source", chat_context: true, capabilities: [] }];
+  renderChatAsk();
+  assertOptionsStay();
+  assert.strictEqual(send.disabled, true);
+  advance(400);
+  assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Revised question" }]);
+  await replyWithPreview(["revised"], ["source-peer", "new-source"]);
   await submitComposer();
   assert.deepStrictEqual(posted.pop(), ["/api/chat/ask", {
-    target: "named-peer", provider: "copilot", prompt: "Question", model: "small", effort: "high",
-    lookup_context: true, context_peers: ["source-peer"],
+    target: "named-peer", provider: "copilot", prompt: "Revised question", model: "small", effort: "high",
+    lookup_context: true, context_peers: ["source-peer", "new-source"],
   }]);
   const panel = fields["chat-context"];
   const excerpt = panel.children[1].children[0].children[0];
@@ -308,6 +386,17 @@ async function checkChatSubmit() {
   assert.strictEqual(panel.children[0].text, "Context is unavailable.");
   showChatContext();
   assert(panel.hidden && panel.children.length === 0, "ephemeral results can be cleared");
+
+  const peerPreview = note.textContent;
+  fields["chat-input"].value = "Next question";
+  fields["chat-responder"].value = "local:claude";
+  renderChatAsk();
+  assert.strictEqual(note.textContent, "Checking what the lookup sends...", "don't show another responder's preview");
+  fields["chat-responder"].value = "named-peer:copilot";
+  renderChatAsk();
+  assert.strictEqual(note.textContent, peerPreview, "keep this responder's last preview when returning to it");
+  assert.strictEqual(note.ariaBusy, "true");
+
   fields["chat-lookup"].checked = false;
   fields["chat-input"].value = "Without context";
   renderChatAsk();
