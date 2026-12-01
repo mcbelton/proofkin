@@ -527,9 +527,20 @@ its handshake is waited for first, up to 10 seconds). A plan checked or started 
 the same 10 seconds, instead of finding it not connected.
 
 Connected peers show the Proofkin version they announce in the web UI's **Peers** list
-and in `/peers`. An earlier release is marked **older than this boss**. To update it,
-run `proofkin --upgrade` on the peer, then restart its agent. Peers that don't report
-an installed version show none and are treated as up to date for routing.
+and in `/peers`. An earlier release is marked **older than this boss**. On the boss,
+choose **Upgrade to vVERSION** or run `proofkin peers upgrade <name> --profile boss`
+to ask it once to install the boss's exact version.
+
+On the other machine, `proofkin peers upgrades boss on --profile worker` allows that
+boss to ask. Only allowlisted peers can get this right. It's off by default, including
+when you accept the defaults in `proofkin join`; that review asks about upgrades separately.
+An allowed peer keeps taking tasks while it waits for an idle moment, for up to six hours.
+It checks the release download for its platform, tries the new binary, and restarts with
+the same arguments. A terminal agent keeps serving after the shell takes back its input;
+it prints its new process ID. You'll see **Upgrading when idle** on its card and the request,
+result and restart in both feeds. Source builds can't replace themselves. On a peer
+that doesn't support upgrade requests yet, run `proofkin --upgrade` and restart the agent
+yourself. Peers that don't report a version are treated as up to date for routing.
 
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
@@ -583,8 +594,10 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
-| `proofkin peers list --profile P` | List allowlisted peers and their rights, and ignored peer IDs |
+| `proofkin peers list --profile P` | List allowlisted peers and their rights (including upgrade permissions), plus ignored peer IDs |
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
+| `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
+| `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
 | `proofkin invite [NAME] --profile P [--share FOLDER[=OWNER/REPO]] [--check NAME=COMMAND] [--model MODEL] [--effort LEVEL] [--expires TIME]` | Make a single-use invite and print its `proofkin join` command |
@@ -1129,6 +1142,11 @@ sign-off in the plan is approved. It checks GitHub again and pins the merge to t
 head commit. If it can't merge, the step says why and waits for you. The boss tries each
 ready head once; a later commit can be tried when it is ready. It comments on automatic
 merges and records them in the feed and audit log.
+
+**Automatic peer upgrades** are off by default. Turn them on in the **Plans** card or
+with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss asks
+each older peer that allows it once per announced version. The peer waits until it's idle
+to install exactly the boss's version and restart.
 
 #### Keeping the machine awake
 

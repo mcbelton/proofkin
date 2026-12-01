@@ -32,7 +32,11 @@ use crate::pulls::{
 };
 use crate::shares::{DATA_SHARE, Share, ShareInfo, ShareStore, effective_access};
 use crate::trust::{TrustStore, TrustedPeer};
+use crate::upgrade::PeerUpdater;
 use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, markers_named};
+
+mod peer_upgrade;
+pub use peer_upgrade::UpgradeActivity;
 
 #[derive(Clone, Copy)]
 enum PullTask<'a> {
@@ -174,6 +178,12 @@ pub enum Network {
 pub struct AgentConfig {
     /// Name this agent announces to peers.
     pub name: String,
+    /// The release this agent announces and asks older peers to install.
+    pub version: String,
+    /// Profile holding live upgrade settings, commands and the upgrade feed.
+    pub upgrade_profile: Option<crate::profile::Profile>,
+    /// None for a build without the release updater.
+    pub updater: Option<Arc<dyn PeerUpdater>>,
     /// Identity; the public half is the agent's endpoint id.
     pub secret_key: SecretKey,
     pub network: Network,
@@ -251,6 +261,9 @@ impl AgentConfig {
     pub fn new(name: impl Into<String>, secret_key: SecretKey) -> Self {
         Self {
             name: name.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            upgrade_profile: None,
+            updater: None,
             secret_key,
             network: Network::Internet,
             bind: None,
@@ -306,6 +319,8 @@ pub enum Event {
     PeerBusy {
         id: EndpointId,
     },
+    /// A request, decision or result in either direction.
+    PeerUpgrade(UpgradeActivity),
     /// A peer's models, or the ones its account offers, changed (see
     /// [`PeerInfo::models`] and [`PeerInfo::offers`]).
     PeerModels {
@@ -698,6 +713,9 @@ struct PeerHandle {
     conn_id: u64,
     name: String,
     version: Option<String>,
+    /// The permission it advertised to us, and what we last advertised to it.
+    can_upgrade: bool,
+    advertised_upgrade: bool,
     addr: EndpointAddr,
     capabilities: Vec<Provider>,
     shares: Vec<ShareInfo>,
@@ -720,6 +738,7 @@ struct PeerHandle {
 /// a connection, so it survives a duplicate connection being replaced.
 struct PendingTask {
     peer: EndpointId,
+    _work: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     reply: oneshot::Sender<Result<Delivered, String>>,
     /// The request, re-sent over every new connection to `peer` until answered: a
     /// request queued on a connection that is then replaced would otherwise be lost.
@@ -1183,6 +1202,7 @@ impl Drop for OfferListRun {
 
 struct Inner {
     name: String,
+    upgrades: peer_upgrade::Upgrades,
     endpoint: Endpoint,
     trust: Mutex<TrustStore>,
     refusals: Mutex<HashMap<EndpointId, Refusals>>,
@@ -1337,6 +1357,11 @@ impl Agent {
         let (events, rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             name: config.name,
+            upgrades: peer_upgrade::Upgrades::new(
+                config.version,
+                config.upgrade_profile,
+                config.updater,
+            ),
             endpoint,
             trust: Mutex::new(config.trust),
             refusals: Mutex::new(HashMap::new()),
@@ -1405,6 +1430,9 @@ impl Agent {
         });
         if inner.machine.is_some() {
             tokio::spawn(inner.clone().watch_machine());
+        }
+        if inner.upgrades.managed() {
+            tokio::spawn(inner.clone().watch_peer_upgrades());
         }
         tokio::spawn(accept_loop(inner.clone(), invites));
         Ok((Self { inner }, rx))
@@ -1493,14 +1521,21 @@ impl Agent {
     /// `interval`, so the mesh heals after restarts and network changes.
     pub fn keep_connected(&self, interval: Duration) {
         let inner = self.inner.clone();
+        let restart_boss = inner.upgrades.boss_to_reconnect();
         tokio::spawn(async move {
             let mut shutdown = inner.shutdown.subscribe();
             loop {
                 let trusted: Vec<TrustedPeer> = inner.trust.lock().unwrap().peers.clone();
                 for peer in trusted {
+                    let mut addr = peer.addr();
+                    if let Some(boss) = &restart_boss
+                        && boss.id == addr.id
+                    {
+                        addr.addrs.extend(boss.addrs.iter().cloned());
+                    }
                     let inner = inner.clone();
                     tokio::spawn(async move {
-                        let _ = dial(inner, peer.addr()).await;
+                        let _ = dial(inner, addr).await;
                     });
                 }
                 tokio::select! {
@@ -2177,6 +2212,13 @@ impl Agent {
         mut task: LlmTask,
         origin: Option<Origin>,
     ) -> Result<Delegation> {
+        let work = self
+            .inner
+            .upgrades
+            .work
+            .clone()
+            .try_read_owned()
+            .map_err(|_| anyhow!("{}", peer_upgrade::UPGRADING))?;
         let task_id = self.inner.new_task_id();
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
@@ -2218,6 +2260,7 @@ impl Agent {
             task_id,
             PendingTask {
                 peer,
+                _work: Some(work),
                 reply,
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
@@ -2343,6 +2386,7 @@ impl Agent {
             task_id,
             PendingTask {
                 peer: target,
+                _work: None,
                 reply,
                 request: request.clone(),
                 progress: None,
@@ -2506,6 +2550,23 @@ impl Agent {
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
+        let mut delegation = Delegation {
+            guard: CancelOnDrop {
+                inner: self.inner.clone(),
+                peer,
+                task_id,
+                armed: false,
+            },
+            reply: rx,
+            progress,
+        };
+        let work = match self.try_work_in_progress() {
+            Ok(work) => work,
+            Err(error) => {
+                let _ = reply.send(Err(error.to_string()));
+                return delegation;
+            }
+        };
         let plan_step = is_plan_step(origin.as_ref());
         let request = Message::TaskRequest {
             task_id,
@@ -2519,6 +2580,7 @@ impl Agent {
             task_id,
             PendingTask {
                 peer,
+                _work: Some(work),
                 reply,
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
@@ -2532,16 +2594,8 @@ impl Agent {
         if rejoining || !plan_step {
             self.inner.give_up_unless_back(peer, task_id, plan_step);
         }
-        Delegation {
-            guard: CancelOnDrop {
-                inner: self.inner.clone(),
-                peer,
-                task_id,
-                armed: true,
-            },
-            reply: rx,
-            progress,
-        }
+        delegation.guard.armed = true;
+        delegation
     }
 
     /// A new id for a task or approval request (see [`Agent::request_approval_as`]).
@@ -2838,7 +2892,7 @@ impl Agent {
     /// and those it was running for them stop (reported as not done here, so another
     /// worker may take them).
     pub async fn shutdown(&self) {
-        if self.inner.say_goodbye() {
+        if self.inner.say_goodbye() || *self.inner.upgrades.restarting.borrow() {
             // Let the connections' writers send it before they close.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -3426,6 +3480,7 @@ impl Inner {
             });
         }
         let conn_id = handle.conn_id;
+        self.replay_upgrade_reports(id, &handle.tx);
         peers.insert(id, handle);
         // A requester can reconnect by replacing a connection whose old reader
         // hasn't noticed it went away yet. It still needs to re-send its steps.
@@ -4453,6 +4508,7 @@ impl Inner {
             task_id,
             PendingTask {
                 peer: me,
+                _work: None,
                 reply,
                 request: None,
                 progress: None,
@@ -7602,9 +7658,10 @@ async fn run_connection(
     let handshake = Handshake::begin(&inner, peer_id);
     let mut lines = BufReader::new(recv).lines();
 
+    let advertised_upgrade = inner.allows_peer_upgrade(&peer_id);
     let hello = Message::Hello {
         name: inner.name.clone(),
-        version: Some(env!("CARGO_PKG_VERSION").into()),
+        version: Some(inner.upgrades.version.clone()),
         addr: inner.endpoint.addr(),
         capabilities: inner.capabilities(),
         shares: inner.shares_for(&peer_id),
@@ -7622,6 +7679,7 @@ async fn run_connection(
         exact_effort: inner.executor.is_some(),
         chat_context: true,
         chat_workiq: inner.chat_workiq_gateway(&peer_id).is_some(),
+        can_upgrade: advertised_upgrade,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -7651,6 +7709,7 @@ async fn run_connection(
         exact_effort,
         chat_context,
         chat_workiq,
+        can_upgrade,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -7674,6 +7733,8 @@ async fn run_connection(
         version: version
             .map(|v| v.strip_prefix('v').unwrap_or(&v).to_owned())
             .filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control)),
+        can_upgrade,
+        advertised_upgrade,
         addr,
         offers: crate::models::clean_offers(offers, &capabilities),
         capabilities,
@@ -7791,6 +7852,15 @@ async fn run_connection(
                         });
                     }
                 }
+                Message::UpgradeRequest { request_id, version } => {
+                    inner.receive_upgrade(peer_id, conn_id, request_id, &version);
+                }
+                Message::UpgradePermission { allowed } => {
+                    inner.upgrade_permission(peer_id, conn_id, allowed);
+                }
+                Message::UpgradeStatus { request_id, status } => {
+                    inner.upgrade_status(peer_id, request_id, status);
+                }
                 Message::TaskRequest {
                     task_id,
                     task,
@@ -7798,6 +7868,20 @@ async fn run_connection(
                 } => {
                     let task = *task;
                     let key = (peer_id, task_id);
+                    let Ok(work) = inner.upgrades.work.clone().try_read_owned() else {
+                        let _ = tx.send(Message::TaskResult {
+                            task_id,
+                            ok: false,
+                            output: peer_upgrade::UPGRADING.into(),
+                            evidence: None,
+                            patch: None,
+                            refused: true,
+                            stopped: None,
+                            model: None,
+                            usage: None,
+                        });
+                        continue;
+                    };
                     let Some(cancel_rx) = inner.begin_serving(conn_id, key, &task, origin.as_ref())
                     else {
                         continue;
@@ -7805,6 +7889,7 @@ async fn run_connection(
                     let (inner, from) = (inner.clone(), name.clone());
                     let original = task.clone();
                     tokio::spawn(async move {
+                        let _work = work;
                         let (result, refused) = inner
                             .serve_task(&peer_id, &from, task_id, task, origin, cancel_rx)
                             .await;
@@ -8074,6 +8159,7 @@ mod tests {
             id,
             addrs: Default::default(),
             can_delegate: true,
+            can_upgrade: false,
             tasks_per_hour: 10,
             access: Access::ReadOnly,
             shares: vec![share.into()],
@@ -8473,6 +8559,8 @@ mod tests {
                 conn_id,
                 name: "peer".into(),
                 version: None,
+                can_upgrade: false,
+                advertised_upgrade: false,
                 addr: EndpointAddr::new(peer),
                 capabilities: vec![Provider::Copilot],
                 shares: Vec::new(),

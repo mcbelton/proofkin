@@ -459,6 +459,25 @@ function machineLine(peer) {
   });
 }
 
+const peerUpgradePending = new Set();
+const peerUpgradeErrors = new Map();
+
+async function requestPeerUpgrade(peer) {
+  peerUpgradePending.add(peer.id);
+  peerUpgradeErrors.delete(peer.id);
+  renderPeers();
+  try {
+    await api("/api/peers/upgrade", {
+      method: "POST", body: JSON.stringify({ peer: peer.id }),
+    });
+  } catch (err) {
+    peerUpgradeErrors.set(peer.id, err.message);
+  } finally {
+    peerUpgradePending.delete(peer.id);
+    renderPeers();
+  }
+}
+
 function renderPeers() {
   const list = $("#peer-list");
   list.replaceChildren();
@@ -477,8 +496,12 @@ function renderPeers() {
         el("span", { class: "name", text: p.name }),
         p.version ? el("span", { class: "role" },
           `Proofkin v${p.version}`, p.older_than_boss ? " · older than this boss" : null) : null,
-        p.older_than_boss ? el("span", { class: "role" },
+        p.upgrade_status ? el("span", { class: "role", text: p.upgrade_status === "waiting"
+          ? "Upgrading when idle" : "Installing upgrade" }) : null,
+        p.older_than_boss && !p.upgrade_status ? el("span", { class: "role" },
           "Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent.") : null,
+        peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
+          text: peerUpgradeErrors.get(p.id) }) : null,
         p.owner || p.role || p.agent
           ? el("span", { class: "role", text: [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null, p.role].filter(Boolean).join(" · ") })
           : null,
@@ -488,7 +511,12 @@ function renderPeers() {
             ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
             : el("span", { class: "badge neutral", text: "no providers" }),
           loadBadge(p)),
-        machineLine(p))));
+        machineLine(p)),
+      p.older_than_boss ? el("button", {
+        type: "button", class: "btn small",
+        disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
+        onclick: () => requestPeerUpgrade(p),
+      }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null));
   }
 
   const trust = $("#trust-list");
@@ -2030,6 +2058,44 @@ async function changeMergeSetting() {
   } finally {
     savingMerge = false;
     renderMergeSetting();
+  }
+}
+
+let upgradePeersEnabled;
+let savingUpgradePeers = false;
+
+function renderUpgradePeersSetting() {
+  const button = $("#plan-upgrade-peers");
+  button.disabled = savingUpgradePeers || upgradePeersEnabled === undefined;
+  button.textContent = savingUpgradePeers ? "Saving…" : upgradePeersEnabled === undefined ? "Loading…"
+    : `Turn ${upgradePeersEnabled ? "off" : "on"} automatic peer upgrades`;
+}
+
+async function loadUpgradePeersSetting() {
+  try {
+    const { enabled } = await api("/api/plans/upgrade-peers");
+    if (!savingUpgradePeers) upgradePeersEnabled = enabled;
+    $("#plan-upgrade-peers-error").textContent = "";
+  } catch (err) {
+    $("#plan-upgrade-peers-error").textContent = err.message;
+  }
+  renderUpgradePeersSetting();
+}
+
+async function changeUpgradePeersSetting() {
+  savingUpgradePeers = true;
+  $("#plan-upgrade-peers-error").textContent = "";
+  renderUpgradePeersSetting();
+  try {
+    const { enabled } = await api("/api/plans/upgrade-peers", {
+      method: "PUT", body: JSON.stringify({ enabled: !upgradePeersEnabled }),
+    });
+    upgradePeersEnabled = enabled;
+  } catch (err) {
+    $("#plan-upgrade-peers-error").textContent = err.message;
+  } finally {
+    savingUpgradePeers = false;
+    renderUpgradePeersSetting();
   }
 }
 
@@ -5608,7 +5674,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradePeersSetting(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
 }
 
@@ -5638,6 +5704,7 @@ function connectEvents() {
       loadAutoResume();
       loadDelegateSetting();
       loadMergeSetting();
+      loadUpgradePeersSetting();
     }
     else if (msg.type === "tools") {
       loadTools().catch((err) => toast(err.message, "error"));
@@ -5890,6 +5957,7 @@ function init() {
   });
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
+  $("#plan-upgrade-peers").addEventListener("click", changeUpgradePeersSetting);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

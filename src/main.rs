@@ -1053,6 +1053,13 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Ask older peers that allow upgrades to install this agent's release.
+    UpgradePeers {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Turn automatic resumes of plans stopped by the machine on or off.
     AutoResume {
         #[arg(value_enum)]
@@ -1742,6 +1749,20 @@ agent's own --access.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Allow or refuse upgrade requests from an allowlisted peer (default: off).
+    Upgrades {
+        peer: String,
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Ask a connected older peer to upgrade to this agent's release.
+    Upgrade {
+        peer: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Set (or forget, with --off) an allowlisted peer's GitHub account: pull request
     /// steps ask it to review when it signed off on the work, or is named in reviewers=.
     #[command(after_help = "\
@@ -2015,7 +2036,7 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Auth(command)) => run_auth(command).await,
-        Some(Command::Peers(command)) => run_peers(command),
+        Some(Command::Peers(command)) => run_peers(command).await,
         Some(Command::Invite(args)) => args.run(),
         Some(Command::Join(args)) => run_join(args).await,
         Some(Command::Share(command)) => run_share(command),
@@ -2086,13 +2107,18 @@ async fn main() -> Result<()> {
     }
 }
 
+fn release_api_base() -> Result<reqwest::Url> {
+    let api_base = reqwest::Url::parse("https://api.github.com/")?;
+    Ok(api_base)
+}
+
 async fn run_upgrade(version: Option<Version>) -> Result<()> {
     let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
         bail!(
             "this proofkin was built from source, so --upgrade doesn't replace it: update it the way you built it, or install a release with the installer (README, Install)"
         );
     };
-    let api_base = reqwest::Url::parse("https://api.github.com/")?;
+    let api_base = release_api_base()?;
     let profiles_root = proofkin::profile::profiles_root().ok();
     let upgrade = Upgrade {
         repo,
@@ -3794,6 +3820,16 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
+        PlanCommand::UpgradePeers { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_upgrade_peers(enabled)?;
+            let state = if enabled { "on" } else { "off" };
+            println!(
+                "Automatic peer upgrades are {state} for '{}'.",
+                profile.name
+            );
+        }
         PlanCommand::AutoResume { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
@@ -5428,7 +5464,7 @@ fn print_plugin(p: &proofkin::plugins::Plugin, profile: &Profile) -> Result<()> 
     Ok(())
 }
 
-fn run_peers(command: PeersCommand) -> Result<()> {
+async fn run_peers(command: PeersCommand) -> Result<()> {
     match command {
         PeersCommand::Id { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -5545,6 +5581,7 @@ fn run_peers(command: PeersCommand) -> Result<()> {
                     id: ticket.addr.id,
                     addrs: ticket.addr.addrs,
                     can_delegate: delegate,
+                    can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
                     tasks_per_hour,
                     access,
                     shares: share.clone(),
@@ -5609,11 +5646,44 @@ fn run_peers(command: PeersCommand) -> Result<()> {
                 } else {
                     format!("; factory agents {}", p.agents.join(","))
                 };
-                println!("  {:<16} {}  {rights}{m365}{github}{agents}", p.name, p.id);
+                let upgrades = if p.can_upgrade { "on" } else { "off" };
+                println!(
+                    "  {:<16} {}  {rights}; upgrades {upgrades}{m365}{github}{agents}",
+                    p.name, p.id
+                );
             }
             for id in trust.ignored {
                 println!("  {:<16} {id}", "ignored");
             }
+        }
+        PeersCommand::Upgrades {
+            peer,
+            setting,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            let (name, _) = profile.update_trust(|trust| {
+                let entry = trust
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.name == peer || p.id.to_string() == peer)
+                    .with_context(|| {
+                        format!("no allowlisted peer {peer} in profile '{}'", profile.name)
+                    })?;
+                entry.can_upgrade = enabled;
+                Ok(entry.name.clone())
+            })?;
+            let state = if enabled { "on" } else { "off" };
+            println!(
+                "profile '{}': upgrades from {name} are {state}",
+                profile.name
+            );
+        }
+        PeersCommand::Upgrade { peer, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            Agent::request_running_peer_upgrade(&profile, &peer).await?;
+            println!("Asked {peer} to upgrade; see the agent's feed for its answer.");
         }
         PeersCommand::Github {
             peer,
@@ -5817,12 +5887,17 @@ async fn run_auth(command: AuthCommand) -> Result<()> {
 async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
     let start = args.start;
     let bridge = BridgeArg { bridge: None };
-    let joined = args.join(&bridge.path()).await?;
+    let (joined, restarted) = match args.restart()? {
+        Some(launch) => (launch, true),
+        None => (args.join(&bridge.path()).await?, false),
+    };
     let name = joined.profile;
     let provider = joined.provider;
     let network = joined.network;
     let listen = (network == Network::Local).then(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    println!("Joined {} using profile '{name}'.", joined.boss);
+    if !restarted {
+        println!("Joined {} using profile '{name}'.", joined.boss);
+    }
     if start {
         return run_agent(RunArgs {
             name: Some(name),
@@ -5860,6 +5935,16 @@ async fn run_agent(args: RunArgs) -> Result<()> {
     };
     let profile = Profile::open(args.profile.as_deref().unwrap_or(&name))?;
     // One agent per profile: two would share one identity.
+    if proofkin::upgrade::restarting_profile(&profile.name) {
+        // The replacement is spawned before the old process releases its ports and lock.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while profile.is_running() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("the old agent did not finish shutting down after the upgrade")?;
+    }
     let _instance = profile.lock_instance()?;
     let executor: Option<Arc<SdkExecutor>> = if args.providers.is_empty() {
         None
@@ -5887,6 +5972,10 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.network = args.network;
         config.bind = args.listen;
         config.trust = profile.trust()?;
+        config.upgrade_profile = Some(profile.clone());
+        config.updater =
+            proofkin::upgrade::ReleaseUpdater::current(profile.name.clone(), release_api_base()?)?
+                .map(|updater| Arc::new(updater) as Arc<dyn proofkin::upgrade::PeerUpdater>);
         config.private_chat = args.ui;
         config.machine_home = Some(proofkin::profile::data_root()?);
         config.chat_context_profile = Some(profile.clone());
@@ -6129,7 +6218,10 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         {
             eprintln!("could not open a browser: {e}; run {open} --print to get the link");
         }
-        let interrupted = tokio::signal::ctrl_c().await;
+        let interrupted = tokio::select! {
+            interrupted = tokio::signal::ctrl_c() => interrupted,
+            _ = agent.wait_restarting() => Ok(()),
+        };
         if let Some(workers) = &workers {
             workers.stop_all().await;
         }
@@ -6208,6 +6300,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 }
                 Event::Chat { from, text } => println!("<{from}> {text}"),
                 Event::PrivateChat(_) => {}
+                Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::ModelsChanged => {}
                 Event::Catalog { name, entries, .. } => {
                     if entries > 0 {
@@ -6301,13 +6394,26 @@ async fn run_agent(args: RunArgs) -> Result<()> {
 
     let tasks = RunningTasks::default();
     let mut m365 = None;
-    let mut stdin = terminal_lines();
+    let read_stdin = !proofkin::upgrade::restarted_without_stdin(&profile.name);
+    let mut stdin = read_stdin.then(terminal_lines);
+    if !read_stdin {
+        println!(
+            "Restarted without terminal input (process ID {}).",
+            std::process::id()
+        );
+    }
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let stopped = loop {
         let line = tokio::select! {
             stopped = &mut interrupt => break stopped,
-            line = stdin.recv() => match line {
+            _ = agent.wait_restarting() => break Ok(()),
+            line = async {
+                match &mut stdin {
+                    Some(lines) => lines.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match line {
                 Some(Ok(line)) => line,
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
@@ -6504,6 +6610,13 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 match parsed {
                     Err(e) => eprintln!("{e:#}"),
                     Ok((text, plan, ready, work, track_plan)) => {
+                        let doing_work = match agent.try_work_in_progress() {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                eprintln!("{error:#}");
+                                continue;
+                            }
+                        };
                         let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
                         let agent = agent.clone();
                         let retries = retries.clone();
@@ -6520,6 +6633,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                                 saved: wait_for_save,
                             }),
                             async move {
+                                let _work = doing_work;
                                 let _awake = agent.plan_in_progress();
                                 let started = proofkin::runs::unix_now();
                                 // Terminal plans that don't use repository addressing keep
@@ -6713,8 +6827,18 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 if rest.trim() == "--new" {
                     m365 = None;
                     println!("New Microsoft 365 conversation.");
-                } else if let Err(failure) = ask_m365(&profile, &mut m365, rest).await {
-                    eprintln!("{}", proofkin::redact::redact(&format!("{failure:#}")).0);
+                } else {
+                    match agent.try_work_in_progress() {
+                        Ok(_work) => {
+                            if let Err(failure) = ask_m365(&profile, &mut m365, rest).await {
+                                eprintln!(
+                                    "{}",
+                                    proofkin::redact::redact(&format!("{failure:#}")).0
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!("{error:#}"),
+                    }
                 }
             }
             "/ask" => match (parse_task(rest), &executor) {
@@ -6724,7 +6848,15 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     let executor = executor.clone();
                     let label = format!("{} (local)", task.provider);
                     let ctx = local.clone();
+                    let work = match agent.try_work_in_progress() {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            eprintln!("{error:#}");
+                            continue;
+                        }
+                    };
                     tasks.spawn(label.clone(), None, async move {
+                        let _work = work;
                         print_result(&label, executor.execute(&task, &ctx).await);
                     });
                 }

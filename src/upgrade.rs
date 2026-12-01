@@ -1,15 +1,17 @@
-//! The command-line updater. Only release builds call it, with their build's repository.
+//! The updater used by the command line and by agents running a release build.
 
+use std::ffi::OsString;
 use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, Response, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Profile;
 use crate::evidence::sha256_hex;
@@ -27,7 +29,7 @@ const BINARY: &str = if cfg!(windows) {
 };
 
 /// A release version, with or without a leading `v` on input.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Version([u64; 3]);
 
 impl FromStr for Version {
@@ -55,6 +57,96 @@ impl Display for Version {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [major, minor, patch] = self.0;
         write!(formatter, "{major}.{minor}.{patch}")
+    }
+}
+
+pub type Restart = Box<dyn FnOnce() -> Result<()> + Send>;
+
+#[async_trait::async_trait]
+pub trait PeerUpdater: Send + Sync {
+    /// Install the named release and return the action that starts its replacement.
+    async fn install(&self, version: Version) -> Result<Restart>;
+}
+
+const RESTART_PROFILE: &str = "PROOFKIN_RESTART_PROFILE";
+const RESTART_WITHOUT_STDIN: &str = "PROOFKIN_RESTART_WITHOUT_STDIN";
+
+pub(crate) fn is_restart() -> bool {
+    std::env::var_os(RESTART_PROFILE).is_some()
+}
+
+pub fn restarting_profile(name: &str) -> bool {
+    std::env::var(RESTART_PROFILE).is_ok_and(|profile| profile == name)
+}
+
+pub fn restarted_without_stdin(name: &str) -> bool {
+    restarting_profile(name) && std::env::var_os(RESTART_WITHOUT_STDIN).is_some()
+}
+
+#[derive(Clone)]
+pub struct RestartCommand {
+    pub exe: PathBuf,
+    pub args: Vec<OsString>,
+    pub profile: String,
+}
+
+impl RestartCommand {
+    pub fn spawn_with(&self, spawn: impl FnOnce(&mut Command) -> io::Result<()>) -> Result<()> {
+        let mut command = Command::new(&self.exe);
+        command.args(&self.args);
+        Command::env(&mut command, RESTART_PROFILE, &self.profile);
+        // The shell takes its terminal back when the old process exits. Do not
+        // compete for input or get suspended by a read from the background.
+        if io::stdin().is_terminal() {
+            command.stdin(Stdio::null());
+            Command::env(&mut command, RESTART_WITHOUT_STDIN, "1");
+        }
+        spawn(&mut command).with_context(|| format!("could not restart {}", shown(&self.exe)))
+    }
+}
+
+pub struct ReleaseUpdater {
+    repo: &'static str,
+    api_base: Url,
+    command: RestartCommand,
+}
+
+impl ReleaseUpdater {
+    pub fn current(profile: String, api_base: Url) -> Result<Option<Self>> {
+        let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            repo,
+            api_base,
+            command: RestartCommand {
+                exe: std::env::current_exe().context("could not find the running executable")?,
+                args: std::env::args_os().skip(1).collect(),
+                profile,
+            },
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerUpdater for ReleaseUpdater {
+    async fn install(&self, version: Version) -> Result<Restart> {
+        let (_, lock) = Upgrade {
+            repo: self.repo,
+            target: env!("PROOFKIN_TARGET"),
+            current_version: env!("CARGO_PKG_VERSION"),
+            exe: &self.command.exe,
+            api_base: &self.api_base,
+            profiles_root: None,
+        }
+        .run_with_lock(Some(version), try_binary)
+        .await?;
+        let command = self.command.clone();
+        Ok(Box::new(move || {
+            // No other profile can replace this release between the swap and the spawn.
+            let _lock = lock;
+            command.spawn_with(|command| command.spawn().map(drop))
+        }))
     }
 }
 
@@ -86,13 +178,20 @@ impl Upgrade<'_> {
         requested: Option<Version>,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
     ) -> Result<String> {
+        let (result, _lock) = self.run_with_lock(requested, try_new).await?;
+        Ok(result)
+    }
+
+    async fn run_with_lock(
+        self,
+        requested: Option<Version>,
+        try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+    ) -> Result<(String, Option<File>)> {
         let current: Version = self.current_version.parse()?;
         let exe = self
             .exe
             .canonicalize()
             .map_err(|error| replace_error(self.exe, error))?;
-        #[cfg(windows)]
-        clean_old(&exe);
 
         let http = http_client_builder(Duration::from_secs(300))?
             .user_agent(format!("proofkin/{}", self.current_version))
@@ -109,14 +208,25 @@ impl Upgrade<'_> {
                 wanted == version,
                 "requested v{wanted}, but found {tag}; nothing was changed"
             );
-            if version == current {
-                return Ok(format!("proofkin {current} is already installed"));
+        }
+        if version == current {
+            #[cfg(windows)]
+            if let Ok(_lock) = lock_installation(&exe) {
+                clean_old(&exe);
             }
-        } else if version == current {
-            return Ok(format!("proofkin {current} is the latest release"));
-        } else if version < current {
-            return Ok(format!(
-                "this proofkin ({current}) is newer than the latest release ({version}); nothing changed"
+            let status = if requested.is_some() {
+                "already installed"
+            } else {
+                "the latest release"
+            };
+            return Ok((format!("proofkin {current} is {status}"), None));
+        }
+        if requested.is_none() && version < current {
+            return Ok((
+                format!(
+                    "this proofkin ({current}) is newer than the latest release ({version}); nothing changed"
+                ),
+                None,
             ));
         }
 
@@ -136,6 +246,9 @@ impl Upgrade<'_> {
         );
         println!("{name} matches {tag}'s SHA256SUMS.");
 
+        let lock = lock_installation(&exe)?;
+        #[cfg(windows)]
+        clean_old(&exe);
         let staged = Staged::unpack(&exe, &archive)?;
         drop(archive);
         let expected = format!("proofkin {version}");
@@ -173,7 +286,7 @@ impl Upgrade<'_> {
                 )?;
             }
         }
-        Ok(result)
+        Ok((result, Some(lock)))
     }
 
     async fn find_release(&self, http: &Client, requested: Option<Version>) -> Result<Release> {
@@ -333,6 +446,29 @@ impl Drop for Staged {
         {
             eprintln!("could not remove {}: {error}", shown(&self.path));
         }
+    }
+}
+
+/// The empty sidecar stays in place so every process locks the same file, even
+/// when several profiles share this executable or a process crashes mid-upgrade.
+fn lock_installation(exe: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(with_suffix(exe, ".upgrade.lock"))
+        .map_err(|error| replace_error(exe, error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => bail!(
+            "{} is being upgraded by another proofkin process; try again",
+            shown(exe)
+        ),
+        Err(fs::TryLockError::Error(error)) => Err(replace_error(exe, error)),
     }
 }
 

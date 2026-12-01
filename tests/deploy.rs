@@ -64,6 +64,7 @@ fn allowed(name: &str, key: &SecretKey, shares: &[&str]) -> TrustedPeer {
         id: key.public(),
         addrs: BTreeSet::new(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         // Granted full access: the folder and the release keep it lower.
         access: Access::Full,

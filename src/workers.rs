@@ -7,6 +7,7 @@
 //! or when the owner's agent ends, however that ends.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -181,6 +182,7 @@ fn finish(
             id: owner_addr.id,
             addrs: owner_addr.addrs.clone(),
             can_delegate: true,
+            can_upgrade: false,
             tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
             // Each folder caps it at the most its owner allows there.
             access: folders
@@ -200,6 +202,7 @@ fn finish(
         id,
         addrs: Default::default(),
         can_delegate: false,
+        can_upgrade: false,
         tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -445,14 +448,16 @@ impl Supervisor {
         let log_path = worker.dir.join("agent.log");
         let log = std::fs::File::create(&log_path)
             .with_context(|| format!("creating {}", log_path.display()))?;
+        let mut output_log = tokio::fs::File::from_std(log.try_clone()?);
         let mut child = self
             .command(&worker, &ticket)
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(log.try_clone()?))
+            .stdout(Stdio::piped())
             .stderr(Stdio::from(log))
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", self.launch.exe.display()))?;
+        let mut output = child.stdout.take().expect("worker output was piped");
         let (kill, kill_rx) = oneshot::channel();
         let (ended_tx, ended) = watch::channel(false);
         running.insert(
@@ -471,7 +476,11 @@ impl Supervisor {
         let this = self.clone();
         let name = name.to_owned();
         tokio::spawn(async move {
-            let status = wait(&mut child, kill_rx).await;
+            let status = wait(&mut child, kill_rx, async {
+                tokio::io::copy(&mut output, &mut output_log).await?;
+                output_log.flush().await
+            })
+            .await;
             this.finished(&name, status, &log_path);
             let _ = ended_tx.send(true);
         });
@@ -564,15 +573,22 @@ async fn until_unlocked(worker: &Profile, within: Duration) {
     }
 }
 
-/// Waits for `child` to end, ending it first when `kill` fires.
-async fn wait(child: &mut Child, kill: oneshot::Receiver<()>) -> Option<ExitStatus> {
-    let ended = tokio::select! {
-        status = child.wait() => Some(status),
-        Ok(()) = kill => None,
-    };
-    match ended {
-        Some(status) => status.ok(),
-        None => {
+/// A replacement inherits the old worker's pipes. Keep stdin open for it until
+/// stdout closes, even if the original process has already exited.
+async fn wait(
+    child: &mut Child,
+    kill: oneshot::Receiver<()>,
+    output: impl Future<Output = io::Result<()>>,
+) -> Option<ExitStatus> {
+    tokio::select! {
+        status = async {
+            let (status, logged) = tokio::join!(child.wait(), output);
+            if let Err(error) = logged {
+                eprintln!("could not keep the worker's output: {error}");
+            }
+            status.ok()
+        } => status,
+        Ok(()) = kill => {
             let _ = child.kill().await;
             child.wait().await.ok()
         }
@@ -614,6 +630,48 @@ mod tests {
         EndpointAddr::new(iroh::SecretKey::generate().public())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervision_keeps_the_replacement_workers_input_open() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::timeout;
+
+        let script = r#"exec 3<&0; (read -r line <&3; echo $line) &"#;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let within = Duration::from_secs(5);
+        assert!(
+            timeout(within, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        let (_force_kill, kill) = oneshot::channel();
+        let mut captured = Vec::new();
+        {
+            let ended = wait(&mut child, kill, async {
+                output.read_to_end(&mut captured).await.map(drop)
+            });
+            tokio::pin!(ended);
+            assert!(
+                timeout(Duration::from_millis(100), &mut ended)
+                    .await
+                    .is_err()
+            );
+            input.write_all(&[b'q', 10]).await.unwrap();
+            assert!(timeout(within, ended).await.unwrap().unwrap().success());
+        }
+        assert_eq!(captured, [b'q', 10]);
+    }
+
     #[test]
     fn workers_are_refused_what_they_could_not_run_with() {
         let root = tempfile::tempdir().unwrap();
@@ -637,6 +695,7 @@ mod tests {
             id: iroh::SecretKey::generate().public(),
             addrs: Default::default(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: 1,
             access: Access::ReadOnly,
             shares: Vec::new(),

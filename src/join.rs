@@ -113,6 +113,29 @@ impl PendingJoin {
 }
 
 impl JoinArgs {
+    /// A restart of `join --start` must not redeem the already-used invite again.
+    pub fn restart(&self) -> Result<Option<Joined>> {
+        if !self.start || !crate::upgrade::is_restart() {
+            return Ok(None);
+        }
+        let invite = Invite::parse_signed(&self.code)?;
+        let name = self.profile.as_deref().unwrap_or(&invite.name);
+        if !crate::upgrade::restarting_profile(name) {
+            return Ok(None);
+        }
+        let profile = Profile::open(name)?;
+        ensure!(
+            profile.trust()?.get(&invite.boss.addr.id).is_some(),
+            "the inviting boss is no longer on the allowlist"
+        );
+        Ok(Some(Joined {
+            provider: join_provider(&profile),
+            network: invite.network(),
+            boss: invite.boss.name,
+            profile: profile.name,
+        }))
+    }
+
     pub async fn join(self, bridge: &Path) -> Result<Joined> {
         let invite = Invite::parse(&self.code)?;
         let name = self.profile.as_deref().unwrap_or(&invite.name);
@@ -126,11 +149,8 @@ impl JoinArgs {
         let mut profile = Profile::open(name)?;
         profile.check_can_sign_in()?;
         let network = invite.network();
-        let provider = [Provider::Copilot, Provider::Claude, Provider::Codex]
-            .into_iter()
-            .find(|p| profile.is_configured(*p))
-            .unwrap_or(Provider::Copilot);
-        review(&invite, &profile, provider, self.yes)?;
+        let provider = join_provider(&profile);
+        let can_upgrade = review(&invite, &profile, provider, self.yes)?;
 
         // Neither the profile, its identity nor the shared folders are written during preflight.
         let pending_path = profile.dir.join("join-pending.json");
@@ -183,6 +203,7 @@ impl JoinArgs {
                 id: invite.boss.addr.id,
                 addrs: invite.boss.addr.addrs.clone(),
                 can_delegate: true,
+                can_upgrade,
                 tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
                 access: Access::Full,
                 shares: invite.setup.shares.iter().map(|f| f.name.clone()).collect(),
@@ -202,6 +223,13 @@ impl JoinArgs {
     }
 }
 
+fn join_provider(profile: &Profile) -> Provider {
+    [Provider::Copilot, Provider::Claude, Provider::Codex]
+        .into_iter()
+        .find(|p| profile.is_configured(*p))
+        .unwrap_or(Provider::Copilot)
+}
+
 fn github_selection(profile: &Profile) -> (&str, Option<&str>) {
     match &profile.config.github {
         Some(GithubAuth::Gh { host, user }) => (host, Some(user)),
@@ -209,7 +237,7 @@ fn github_selection(profile: &Profile) -> (&str, Option<&str>) {
     }
 }
 
-fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> Result<()> {
+fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> Result<bool> {
     println!(
         "Boss: {} (endpoint id {})",
         invite.boss.name, invite.boss.addr.id
@@ -246,19 +274,25 @@ fn review(invite: &Invite, profile: &Profile, provider: Provider, yes: bool) -> 
         println!("Join will run the check programs with --version before setting anything up.");
     }
     println!("Only join if you trust this boss and the setup above.");
-    if !yes {
-        println!("Join this boss? [y/N]");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        ensure!(
-            ["y", "yes"]
-                .iter()
-                .any(|a| answer.trim().eq_ignore_ascii_case(a)),
-            "Join cancelled; nothing changed."
-        );
+    if yes {
+        println!("Upgrades from this boss: off.");
+        return Ok(false);
     }
-    Ok(())
+    ensure!(
+        confirm("Join this boss?")?,
+        "Join cancelled; nothing changed."
+    );
+    confirm("Allow this boss to ask this agent to install a newer Proofkin release and restart?")
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    println!("{question} [y/N]");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(["y", "yes"]
+        .iter()
+        .any(|a| answer.trim().eq_ignore_ascii_case(a)))
 }
 
 async fn review_check_versions(checks: &BTreeMap<String, String>) -> Result<()> {

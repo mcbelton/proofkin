@@ -4403,6 +4403,7 @@ impl ReadyRun {
         agent: &Agent,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> crate::runs::RunRecord {
+        let _work = agent.work_in_progress().await;
         let _awake = agent.plan_in_progress();
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
@@ -8556,6 +8557,7 @@ p after a pr @bob:app {option}"
                 id,
                 addrs: Default::default(),
                 can_delegate: false,
+                can_upgrade: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
                 shares: Vec::new(),
@@ -8884,6 +8886,7 @@ p after a pr @bob:app {option}"
             id: carol.public(),
             addrs: Default::default(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: 5,
             access: Access::ReadOnly,
             shares: Vec::new(),
@@ -10195,6 +10198,7 @@ p after a pr @bob:app {option}"
             id: peer.id,
             addrs: Default::default(),
             can_delegate: false,
+            can_upgrade: false,
             tasks_per_hour: 5,
             access: Access::ReadOnly,
             shares: vec![crate::shares::DATA_SHARE.into()],
@@ -10435,6 +10439,7 @@ p after a pr @bob:app {option}"
                 id: p.id,
                 addrs: Default::default(),
                 can_delegate: false,
+                can_upgrade: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
                 shares: vec![crate::shares::DATA_SHARE.into()],
@@ -10572,6 +10577,7 @@ p after a pr @bob:app {option}"
                 id: p.id,
                 addrs: Default::default(),
                 can_delegate: false,
+                can_upgrade: false,
                 tasks_per_hour: 5,
                 access: Access::ReadOnly,
                 shares: vec![crate::shares::DATA_SHARE.into()],

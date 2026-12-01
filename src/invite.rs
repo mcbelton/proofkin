@@ -152,6 +152,13 @@ impl Invite {
     }
 
     fn parse_at(code: &str, now: i64) -> Result<Self> {
+        let invite = Self::parse_signed(code)?;
+        ensure!(now < invite.expires_at, "this invite expired");
+        Ok(invite)
+    }
+
+    /// Read the launch settings of a redeemed invite without redeeming it again.
+    pub(crate) fn parse_signed(code: &str) -> Result<Self> {
         let invalid = || anyhow!("invalid Proofkin invite");
         let code = code.trim();
         let body = code
@@ -179,7 +186,6 @@ impl Invite {
             .id
             .verify(payload, &signature)
             .map_err(|_| invalid())?;
-        ensure!(now < invite.expires_at, "this invite expired");
         validate_name(&invite.name).map_err(|_| invalid())?;
         validate_name(&invite.boss.name).map_err(|_| invalid())?;
         invite.setup.validate().map_err(|_| invalid())?;
@@ -479,6 +485,7 @@ fn redeem_with_clock(
         id,
         addrs: Default::default(),
         can_delegate: false,
+        can_upgrade: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: Vec::new(),
@@ -912,6 +919,7 @@ mod tests {
             id: SecretKey::generate().public(),
             addrs: Default::default(),
             can_delegate: true,
+            can_upgrade: false,
             tasks_per_hour: 5,
             access: Access::Full,
             shares: vec!["shop".into()],

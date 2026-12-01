@@ -817,6 +817,7 @@ pub fn eval_worker(
                 id: owner_addr.id,
                 addrs: owner_addr.addrs.clone(),
                 can_delegate: true,
+                can_upgrade: false,
                 tasks_per_hour: TASKS_PER_HOUR,
                 access: Access::Full,
                 shares: Vec::new(),

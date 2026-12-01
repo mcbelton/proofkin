@@ -64,6 +64,9 @@ pub enum Message {
         /// A digital worker can use Work IQ in chat with this recipient, its owner.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chat_workiq: bool,
+        /// Asymmetric: this sender lets the receiver ask it to upgrade.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_upgrade: bool,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -190,9 +193,32 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The sender's release, not a URL or an executable supplied by the sender.
+    UpgradeRequest {
+        request_id: u64,
+        version: String,
+    },
+    UpgradePermission {
+        allowed: bool,
+    },
+    UpgradeStatus {
+        request_id: u64,
+        status: UpgradeStatus,
+    },
     /// A message type from a newer version; ignored so mixed versions keep working.
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpgradeStatus {
+    Waiting,
+    Installing,
+    Refused { reason: String },
+    Installed,
+    Restarting,
+    RestartFailed { reason: String },
 }
 
 /// A report for one Proofkin home, not just for the peer sending it.
@@ -690,6 +716,7 @@ mod tests {
             exact_effort: true,
             chat_context: true,
             chat_workiq: true,
+            can_upgrade: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -704,6 +731,7 @@ mod tests {
             .replace(r#","exact_effort":true"#, "")
             .replace(r#","chat_context":true"#, "")
             .replace(r#","chat_workiq":true"#, "")
+            .replace(r#","can_upgrade":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -716,6 +744,7 @@ mod tests {
             exact_effort,
             chat_context,
             chat_workiq,
+            can_upgrade,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -729,6 +758,7 @@ mod tests {
                 && !exact_effort
                 && !chat_context
                 && !chat_workiq
+                && !can_upgrade
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

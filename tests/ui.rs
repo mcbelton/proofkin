@@ -218,6 +218,7 @@ async fn chat_pages<const COUNT: usize>(
                     id: peer.public(),
                     addrs: Default::default(),
                     can_delegate: false,
+                    can_upgrade: false,
                     tasks_per_hour: 0,
                     access: Access::ReadOnly,
                     shares: Vec::new(),
@@ -321,7 +322,16 @@ struct ReleasePeer {
 
 impl ReleasePeer {
     async fn connect(boss: &ChatPage, name: &str, version: Option<&str>) -> Self {
-        let signer = SecretKey::generate();
+        Self::connect_with_upgrade(boss, name, version, SecretKey::generate(), false).await
+    }
+
+    async fn connect_with_upgrade(
+        boss: &ChatPage,
+        name: &str,
+        version: Option<&str>,
+        signer: SecretKey,
+        can_upgrade: bool,
+    ) -> Self {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(signer.clone())
             .alpns(vec![proofkin::protocol::ALPN.to_vec()])
@@ -345,6 +355,7 @@ impl ReleasePeer {
             assert_eq!(boss_hello["version"], env!("CARGO_PKG_VERSION"));
             let mut hello = json!({
                 "type": "hello", "name": name, "addr": addr, "capabilities": ["copilot"],
+                "can_upgrade": can_upgrade,
                 "shares": [{
                     "name": "app", "access": "workspace-write", "worktrees": true,
                     "pull_requests": true,
@@ -376,6 +387,37 @@ impl ReleasePeer {
             writer,
             reader,
         }
+    }
+
+    async fn upgrade_request(&mut self) -> (u64, String) {
+        loop {
+            let line = self
+                .reader
+                .next_line()
+                .await
+                .unwrap()
+                .expect("boss disconnected");
+            let message = serde_json::from_str(&line).unwrap();
+            if let proofkin::Message::UpgradeRequest {
+                request_id,
+                version,
+            } = message
+            {
+                return (request_id, version);
+            }
+        }
+    }
+
+    async fn disconnect(self, boss: &ChatPage) {
+        self._endpoint.close().await;
+        wait_until("the release peer disconnected", || {
+            !boss
+                .agent
+                .peers()
+                .iter()
+                .any(|peer| peer.id == self.signer.public())
+        })
+        .await;
     }
 
     async fn task(&mut self) -> (u64, Box<LlmTask>) {
@@ -539,6 +581,136 @@ async fn peers_show_announced_versions_and_route_without_a_version_as_current() 
     assert!(app.contains("older than this boss") && app.contains("proofkin --upgrade"));
     run_release_plan(&boss, &mut silent, "#any", OLD_CI_WARNING).await;
     boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn plans_ask_allowed_older_peers_once_per_version_and_cards_can_ask_once() {
+    use proofkin::protocol::UpgradeStatus;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let allowed_key = SecretKey::generate();
+    let denied_key = SecretKey::generate();
+    profile
+        .update_trust(|trust| {
+            trust.allow(signoff_peer("allowed", allowed_key.public()));
+            trust.allow(signoff_peer("denied", denied_key.public()));
+            Ok(())
+        })
+        .unwrap();
+    let (boss, server) = signoff_page_with_config(profile.clone(), None, None, |config| {
+        config.upgrade_profile = Some(profile.clone());
+        config.trust = profile.trust().unwrap();
+    })
+    .await;
+    let setting = "/api/plans/upgrade-peers";
+    assert_eq!(
+        boss.call("GET", setting, None).await.json(),
+        json!({"enabled": false})
+    );
+    let mut allowed = ReleasePeer::connect_with_upgrade(
+        &boss,
+        "allowed",
+        Some(OLD_RELEASE),
+        allowed_key.clone(),
+        true,
+    )
+    .await;
+    let mut denied =
+        ReleasePeer::connect_with_upgrade(&boss, "denied", Some(OLD_RELEASE), denied_key, false)
+            .await;
+    let quiet = Duration::from_millis(1100);
+    assert!(
+        tokio::time::timeout(quiet, allowed.upgrade_request())
+            .await
+            .is_err()
+    );
+    let reply = boss
+        .call("PUT", setting, Some(json!({"enabled": true})))
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.json(), json!({"enabled": true}));
+    let (request_id, version) = tokio::time::timeout(wait(), allowed.upgrade_request())
+        .await
+        .unwrap();
+    let boss_version = env!("CARGO_PKG_VERSION");
+    assert_eq!(version, boss_version);
+    allowed
+        .send(proofkin::Message::UpgradeStatus {
+            request_id,
+            status: UpgradeStatus::Waiting,
+        })
+        .await;
+    tokio::time::timeout(wait(), async {
+        loop {
+            let state = boss.call("GET", "/api/state", None).await.json();
+            if state["peers"][0]["upgrade_status"] == "waiting" {
+                assert_eq!(state["peers"][0]["upgrade_to"], boss_version);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let app = boss.call("GET", "/app.js", None).await.body;
+    assert!(app.contains("Upgrading when idle") && app.contains("Upgrade to v"));
+    allowed
+        .send(proofkin::Message::UpgradeStatus {
+            request_id,
+            status: UpgradeStatus::Refused {
+                reason: "not a release build".into(),
+            },
+        })
+        .await;
+    wait_until("the first request ended", || {
+        boss.agent
+            .peer_upgrade_status(allowed_key.public())
+            .is_none()
+    })
+    .await;
+
+    allowed.disconnect(&boss).await;
+    let mut allowed = ReleasePeer::connect_with_upgrade(
+        &boss,
+        "allowed",
+        Some(OLD_RELEASE),
+        allowed_key.clone(),
+        true,
+    )
+    .await;
+    let (again, not_allowed) = tokio::join!(
+        tokio::time::timeout(quiet, allowed.upgrade_request()),
+        tokio::time::timeout(quiet, denied.upgrade_request()),
+    );
+    assert!(
+        again.is_err(),
+        "asked again after the same version was announced"
+    );
+    assert!(not_allowed.is_err(), "asked a peer that did not opt in");
+    allowed.disconnect(&boss).await;
+    let mut allowed =
+        ReleasePeer::connect_with_upgrade(&boss, "allowed", Some("0.34.1"), allowed_key, true)
+            .await;
+    let (_, version) = tokio::time::timeout(wait(), allowed.upgrade_request())
+        .await
+        .unwrap();
+    assert_eq!(version, boss_version);
+
+    let reply = boss
+        .call(
+            "POST",
+            "/api/peers/upgrade",
+            Some(json!({"peer": denied.signer.public().to_string()})),
+        )
+        .await;
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let (_, version) = tokio::time::timeout(wait(), denied.upgrade_request())
+        .await
+        .unwrap();
+    assert_eq!(version, boss_version);
+    boss.agent.shutdown().await;
+    server.stopped().await.unwrap();
 }
 
 #[tokio::test]
@@ -988,6 +1160,7 @@ async fn model_chat_page(
         id: peer.1,
         addrs: Default::default(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -1569,6 +1742,7 @@ async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offl
         id: page.agent.id(),
         addrs: Default::default(),
         can_delegate: allowed,
+        can_upgrade: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: if name == "boss" {
@@ -2194,6 +2368,7 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
         id: agent.id(),
         addrs: Default::default(),
         can_delegate: false,
+        can_upgrade: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: Vec::new(),
@@ -2907,6 +3082,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         id: key.public(),
         addrs: Default::default(),
         can_delegate: delegate,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -3294,6 +3470,7 @@ fn signoff_peer_with(name: &str, id: iroh::EndpointId, access: Access) -> Truste
         id,
         addrs: Default::default(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access,
         shares: vec!["app".into()],
@@ -3346,6 +3523,15 @@ async fn signoff_page_with_executor(
     worker: Option<&Agent>,
     executor: Option<Arc<dyn Executor>>,
 ) -> (ChatPage, ui::UiServer) {
+    signoff_page_with_config(profile, worker, executor, |_| {}).await
+}
+
+async fn signoff_page_with_config(
+    profile: Profile,
+    worker: Option<&Agent>,
+    executor: Option<Arc<dyn Executor>>,
+    configure: impl FnOnce(&mut AgentConfig),
+) -> (ChatPage, ui::UiServer) {
     let mut config = AgentConfig::new("boss", profile.identity().unwrap());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -3354,6 +3540,7 @@ async fn signoff_page_with_executor(
     if let Some(worker) = worker {
         config.trust.allow(signoff_peer("worker", worker.id()));
     }
+    configure(&mut config);
     let (agent, events) = Agent::bind(config).await.unwrap();
     let info = UiInfo {
         workspace: profile.dir.clone(),
@@ -4983,6 +5170,7 @@ async fn a_stopped_run_resumes_through_the_api() {
         id: key.public(),
         addrs: Default::default(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access,
         shares: shares.iter().map(|&s| s.to_owned()).collect(),
@@ -5233,6 +5421,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         id,
         addrs: Default::default(),
         can_delegate: delegate,
+        can_upgrade: false,
         tasks_per_hour: per_hour,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -5374,6 +5563,7 @@ fn delegating(name: &str, id: iroh::EndpointId) -> TrustedPeer {
         id,
         addrs: Default::default(),
         can_delegate: true,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -5601,6 +5791,7 @@ async fn ui_runs_plans_and_shows_squads() {
         id: key.public(),
         addrs: Default::default(),
         can_delegate: delegate,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -6160,6 +6351,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
         id: key.public(),
         addrs: Default::default(),
         can_delegate: delegate,
+        can_upgrade: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into(), "docs".into()],
@@ -9771,6 +9963,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
             id: key.public(),
             addrs: Default::default(),
             can_delegate: delegate,
+            can_upgrade: false,
             tasks_per_hour: 100,
             access,
             shares: shares.iter().map(|s| (*s).to_owned()).collect(),
