@@ -917,13 +917,17 @@
     {
       "id": "PLAN-10",
       "area": "plans",
-      "claim": "An agent prevents idle system sleep, not display sleep, while it has a plan run in progress or is running an admitted task for a peer (issue #614). An existing request lingers for two minutes after the last work, but Off or battery power in plugged-in mode releases it without waiting for that grace. The profile defaults to plugged-in, checking power every minute while needed and treating a machine with no battery as plugged in; always also permits battery power. The CLI and Plans card save the setting live, and the card shows the current reason or the counts of work keeping the machine awake. Windows uses a thread execution state; macOS and Linux use a single caffeinate or systemd-inhibit child while needed, released when no longer needed or on shutdown. If an inhibitor isn't available the card says so.",
+      "claim": "An agent prevents idle system sleep, not display sleep, while it has a plan run in progress or is running an admitted task for a peer (issue #614). An existing request lingers for two minutes after the last work, but Off or battery power in plugged-in mode releases it without waiting for that grace. The profile defaults to plugged-in, checking power every minute while needed and treating a machine with no battery as plugged in; always also permits battery power. The CLI and Plans card save the setting live, and the card shows the current reason or the counts of work keeping the machine awake. Windows uses a thread execution state; macOS and Linux use a single caffeinate or systemd-inhibit child while needed, released when no longer needed or on shutdown. If an inhibitor isn't available the card says so. With work in progress in plugged-in mode, battery, unknown power or an unavailable inhibitor warns in the feed once until holding or idle again (issue #641). Its Keep awake on battery button saves always. When sign-off notices are on, each warning also goes there once with the same text and no work contents, without interrupting the work.",
       "tests": [
         "lib::keep_awake::keep_awake_requires_eligible_work_and_lingers_for_two_minutes",
         "lib::keep_awake::linux_mains_and_machines_without_batteries_count_as_plugged_in",
         {"test": "lib::keep_awake::a_single_unix_inhibitor_survives_overlapping_work_and_stops_when_released", "os": "unix"},
+        "lib::keep_awake::a_sleep_warning_needs_active_work_and_plugged_in_mode",
+        "lib::keep_awake::sleep_risks_share_one_warning_until_idle_and_include_work_for_peers",
+        "lib::ui::the_feed_and_notice_warn_once_on_battery_and_again_after_holding",
         "plan_draft::plans_keep_awake_round_trips_the_profile_setting",
-        "ui::the_keep_awake_card_round_trips_mode_and_updates_its_work_counts"
+        "ui::the_keep_awake_card_round_trips_mode_and_updates_its_work_counts",
+        "ui::the_sleep_warning_button_sets_always_in_the_plans_card"
       ]
     },
     {

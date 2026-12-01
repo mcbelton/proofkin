@@ -4123,6 +4123,22 @@ async fn resume_feed(page: &ChatPage) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn the_sleep_warning_button_sets_always_in_the_plans_card() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("keep_awake.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the keep-awake button test");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 #[tokio::test]
 async fn the_keep_awake_card_round_trips_mode_and_updates_its_work_counts() {
     use proofkin::profile::KeepAwake;
