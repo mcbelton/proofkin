@@ -1286,12 +1286,16 @@ same status text while they poll a task.
 
 ### Microsoft 365 search in a step (`workiq=`)
 
-A step with `workiq=` searches your Microsoft 365 (through Work IQ) for its own words (its
-`brief`, else its prompt; the first 1,000 characters) when the step is sent, and the results
-go into its prompt, before `Your task:`, as cited and unverified external content.
+A step with `workiq=` searches your Microsoft 365 (through Work IQ) for the first sentence
+of its own words when the step is sent. The query goes through the first `?`, `!` or `.`
+followed by whitespace or the end of the text, or stops before the first line break if
+that comes first.
+If neither occurs, it uses the whole text. The query is trimmed and limited to 1,000
+characters. The results go into the prompt before `Your task:` as cited and unverified
+external content, and the worker still gets the full task.
 
 ```text
-notes @helper workiq=meetings,email Summarize what was decided about the launch
+notes @helper workiq=meetings,email What was decided about the launch? Answer in three bullets.
 ```
 
 (Options go before the task text, as for the others.)
@@ -1331,6 +1335,11 @@ notes @helper workiq=meetings,email Summarize what was decided about the launch
   fallback. The step's progress and sources, including in `proofkin runs show`, say when it
   fell back. If the fallback fails, the step shows the `grounding` error and says `copilot`
   failed first. Other Work IQ errors or a budget refusal fail the step with their message.
+- If Work IQ reports matches but returns an empty list, the step's progress and the run's
+  Work IQ record say, for example, **Work IQ returned no results, though it reported:
+  Search found 90 meetings**, with the hint **Work IQ searches with the step's first
+  sentence; start the step with what to find**. The step still runs without results from
+  that search.
 - The run record keeps, for each step, the sources (title, type, label, link), how many
   results were kept and withheld, the request ids, and the SHA-256 of the section of the
   prompt with what was found. The section itself is Microsoft 365 content, so it is never in
@@ -1812,7 +1821,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
-| `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's own words when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
+| `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options

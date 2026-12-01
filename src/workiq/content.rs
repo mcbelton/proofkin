@@ -143,6 +143,8 @@ pub struct Section {
     pub labels: Vec<String>,
     /// The kept results, for the run record.
     pub sources: Vec<Source>,
+    /// What Work IQ reported finding when it returned an empty results list.
+    pub reported_results: Option<String>,
 }
 
 /// A kept result, as the run record keeps it: where it came from, not what it said.
@@ -405,13 +407,29 @@ pub fn summarize(result: &ToolResult, audience: &Audience) -> Option<Summary> {
 ///
 /// Fails when the call reported an error or has no `structuredContent`.
 pub fn retrieval_section(result: &ToolResult, audience: &Audience, cap: usize) -> Result<Section> {
-    Ok(result_section(
-        payload(result, "retrieve")?,
-        audience,
-        cap,
-        false,
-        true,
-    ))
+    let payload = payload(result, "retrieve")?;
+    let mut section = result_section(payload, audience, cap, false, true);
+    if payload
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        section.reported_results = reported_total(payload);
+    }
+    Ok(section)
+}
+
+fn reported_total(payload: &Value) -> Option<String> {
+    let total = payload.get("searchMetadata")?.get("totalResults")?;
+    if let Some(count) = total.as_u64().filter(|&count| count > 0) {
+        return Some(count.to_string());
+    }
+    let report = total.as_str()?;
+    report
+        .split_whitespace()
+        .find_map(|word| word.parse::<u64>().ok())
+        .filter(|&count| count > 0)?;
+    Some(line(report))
 }
 
 fn result_section(
@@ -811,10 +829,10 @@ fn render_answer(
         text,
         kept: 1,
         withheld,
-        cut: 0,
         redacted,
         labels,
         sources: kept_sources,
+        ..Section::default()
     })
 }
 
@@ -1008,9 +1026,14 @@ mod tests {
         let result = retrieval(json!([]));
         let section = retrieval_section(&result, &Audience::Local, DEFAULT_CAP).unwrap();
         assert_eq!(section, Section::default());
-        let missing = tool_result(json!({ (RETRIEVAL_TYPE): { "stoppedReason": "completed" } }));
+        let missing = tool_result(json!({
+            (RETRIEVAL_TYPE): {
+                "stoppedReason": "completed",
+                "searchMetadata": { "totalResults": "Search found 90 meetings" },
+            }
+        }));
         let section = retrieval_section(&missing, &Audience::Local, DEFAULT_CAP).unwrap();
-        assert!(section.text.is_empty());
+        assert_eq!(section, Section::default());
     }
 
     #[test]
@@ -1047,6 +1070,41 @@ mod tests {
             summarize(&result, &Audience::Local),
             Some(Summary::default())
         );
+    }
+
+    #[test]
+    fn an_empty_retrieval_reports_only_positive_search_totals() {
+        for (total, expected) in [
+            (
+                json!("Search found 90 meetings"),
+                Some("Search found 90 meetings"),
+            ),
+            (json!(90), Some("90")),
+            (json!("Search found 0 meetings"), None),
+            (json!(0), None),
+        ] {
+            let result = tool_result(json!({
+                (RETRIEVAL_TYPE): {
+                    "results": [], "resultCount": 0,
+                    "searchMetadata": { "totalResults": total },
+                }
+            }));
+            let section = retrieval_section(&result, &Audience::Local, DEFAULT_CAP).unwrap();
+            assert_eq!(
+                section,
+                Section {
+                    reported_results: expected.map(str::to_owned),
+                    ..Section::default()
+                }
+            );
+        }
+
+        let mut result = retrieval(json!([document("blocked", Some("blocked"), None, 1.0)]));
+        result.structured_content.as_mut().unwrap()[RETRIEVAL_TYPE]["searchMetadata"] =
+            json!({ "totalResults": "Search found 90 meetings" });
+        let section = retrieval_section(&result, &Audience::Local, DEFAULT_CAP).unwrap();
+        assert_eq!(section.withheld.total(), 1);
+        assert_eq!(section.reported_results, None);
     }
 
     #[test]
