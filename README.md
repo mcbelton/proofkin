@@ -1947,7 +1947,11 @@ review @alice:app verify=test Check the change:
   it doesn't match or is too large to show. Sign-offs sent to another peer are unchanged.
 - **Delegated sign-offs**: turn this on in **Plans** or with
   `proofkin plans delegate on --profile boss` to let the boss answer `approve @me` on its
-  own runs. Its first signed-in provider's default model reviews the request, review list,
+  own runs, including eligible sign-offs still waiting for you when you turn it on.
+  If a sign-off was asked while delegation was off, its card says so until the boss takes
+  it up. Turning delegation off doesn't answer any sign-offs; a review already running
+  answers only if delegation is back on when it finishes.
+  Its first signed-in provider's default model reviews the request, review list,
   earlier results and checks, and signed patches. Work is treated as external content and
   clipped with a note when too long. The model reviews read-only in an empty folder with
   no tools. It can approve with a note or ask for specific changes within `changes=`.

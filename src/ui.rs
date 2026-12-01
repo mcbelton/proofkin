@@ -1310,9 +1310,12 @@ async fn start_inner(
                     pump.system("task", format!("{title} · {provider} ({model}): {output}"));
                     pump.send(json!({ "type": "audit" }));
                 }
-                Event::ApprovalReviewFailed { id, reason } => {
+                Event::DelegateSettingChanged => {
+                    pump.send(json!({ "type": "plan-settings" }));
+                }
+                Event::ApprovalReviewChanged { id, reason } => {
                     pump.send(
-                        json!({ "type": "approval-review-failed", "id": id, "reason": reason }),
+                        json!({ "type": "approval-review-changed", "id": id, "reason": reason }),
                     );
                 }
                 Event::ApprovalClosed { .. } => {
@@ -2836,8 +2839,11 @@ async fn change_delegate_setting(
         .profile
         .set_delegate_signoffs(setting.enabled)
         .map_err(bad_request)?;
-    shared.send(json!({ "type": "plan-settings" }));
-    Ok(Json(json!({ "enabled": setting.enabled })))
+    let (fresh, _) = shared
+        .agent
+        .reload_delegate_setting(&shared.info.profile)
+        .map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": fresh.config.delegate_signoffs })))
 }
 
 #[derive(Deserialize)]

@@ -2314,9 +2314,11 @@
     {
       "id": "EDD-17",
       "area": "evidence",
-      "claim": "Delegated plan sign-offs are off by default and can be turned on or off by the owner. The boss's read-only model judges the earlier work, signed patches and checks as bounded external content. It approves or asks for changes with a note, signs as the owner's delegate, and records the model and note on its card, feed and audit log. The owner can answer first. Invalid replies, failed reviews or exhausted change rounds leave the sign-off open with a reason; step and plan opt-outs and Microsoft 365 changes always wait for the owner.",
+      "claim": "Delegated plan sign-offs are off by default and can be turned on or off by the owner. Turning them on in Plans or from the CLI takes up all eligible open sign-offs the owner hasn't answered. A sign-off asked while delegation is off says so on its card until the boss takes it up. The boss's read-only model judges the earlier work, signed patches and checks as bounded external content. It approves or asks for changes with a note, signs as the owner's delegate, and records the model and note on its card, feed and audit log. The owner can answer first. Invalid replies, failed reviews or exhausted change rounds leave the sign-off open with a reason; step and plan opt-outs and Microsoft 365 changes always wait for the owner.",
       "tests": [
         "ui::the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_audit",
+        "ui::turning_on_delegated_sign_offs_in_plans_reviews_a_waiting_sign_off",
+        "ui::enabling_delegated_sign_offs_in_the_profile_reviews_only_open_sign_offs",
         "ui::delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up",
         "ui::restarting_a_pending_sign_off_does_not_restore_spent_change_rounds",
         "ui::opt_outs_and_microsoft_365_changes_leave_sign_offs_for_the_owner",
