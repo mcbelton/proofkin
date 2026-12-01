@@ -147,9 +147,14 @@ const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 const SETTLE_WAIT: Duration = Duration::from_secs(10);
 /// How long a new connection's peer may take to say hello before it is closed.
 const HELLO_WAIT: Duration = Duration::from_secs(30);
-/// How long tasks wait for a dropped peer to come back before they fail (delegated
-/// to it) or stop (asked by it), by default.
+/// How long ordinary tasks wait for a dropped peer before they fail or stop.
 pub const TASK_GRACE: Duration = Duration::from_secs(60);
+/// How long a plan step waits for its requester, and how long its result is kept.
+const STEP_RETENTION: Duration = Duration::from_secs(24 * 3600);
+/// How long a requester has to re-send its plan steps after reconnecting.
+const STEP_REPLAY_GRACE: Duration = Duration::from_secs(120);
+/// How long a requester waits for a peer running its plan step, in awake time.
+const STEP_TASK_GRACE: Duration = Duration::from_secs(900);
 
 /// Maximum number of recipients in a single private message.
 pub const MAX_PRIVATE_CHAT_PEERS: usize = 64;
@@ -213,8 +218,14 @@ pub struct AgentConfig {
     /// Gives a task that asks for a folder's `workiq` MCP server Work IQ through a session
     /// of its own (see [`crate::workiq::gateway`]). None: such tasks are refused.
     pub workiq_gateway: Option<Arc<crate::workiq::gateway::Gateway>>,
-    /// How long tasks wait for a dropped peer to come back (see [`TASK_GRACE`]).
+    /// How long ordinary tasks wait for a dropped peer to come back (see [`TASK_GRACE`]).
     pub task_grace: Duration,
+    /// How long served plan steps outlive their requester, and how long their results wait.
+    pub step_retention: Duration,
+    /// How long a reconnected requester has to ask again for its running plan steps.
+    pub step_replay_grace: Duration,
+    /// How much awake time to wait for a peer running a plan step to come back.
+    pub step_task_grace: Duration,
     /// Where the next id for the tasks it gives peers is kept, so ids go on after a
     /// restart (none: they start at 1). A peer still running a task from before must
     /// never take a new task for it, nor a plan resumed after a restart a new one's.
@@ -261,6 +272,9 @@ impl AgentConfig {
             task_checks: None,
             workiq_gateway: None,
             task_grace: TASK_GRACE,
+            step_retention: STEP_RETENTION,
+            step_replay_grace: STEP_REPLAY_GRACE,
+            step_task_grace: STEP_TASK_GRACE,
             task_ids: None,
             pull_retries: None,
             memory: None,
@@ -710,9 +724,22 @@ struct PendingTask {
     request: Option<Message>,
     /// Where the peer's progress reports go (none for approvals).
     progress: Option<mpsc::UnboundedSender<Progress>>,
+    /// A restarted plan step has not yet been sent over a connection.
+    rejoining: bool,
 }
 
-/// How long a served task's result is kept to answer a re-sent request.
+impl PendingTask {
+    fn is_plan_step(&self) -> bool {
+        matches!(&self.request, Some(Message::TaskRequest { origin, .. })
+            if is_plan_step(origin.as_ref()))
+    }
+}
+
+fn is_plan_step(origin: Option<&Origin>) -> bool {
+    origin.is_some_and(|origin| origin.step.is_some())
+}
+
+/// How long an ordinary task's result is kept to answer a re-sent request.
 const RECENT_RESULTS: Duration = Duration::from_secs(600);
 
 /// The most alerts held for an allowlisted peer that isn't connected, and for how
@@ -720,21 +747,54 @@ const RECENT_RESULTS: Duration = Duration::from_secs(600);
 const HELD_ALERTS: usize = 20;
 const HOLD_ALERTS_FOR: Duration = Duration::from_secs(24 * 3600);
 
-/// A served task, the result sent for it, and when.
-type RecentResult = (LlmTask, Message, Instant);
 type TaskKey = (EndpointId, u64);
+
+struct RecentResult {
+    task: LlmTask,
+    message: Message,
+    at: tokio::time::Instant,
+    plan_step: bool,
+}
+
+impl RecentResult {
+    fn is_recent(&self, step_retention: Duration) -> bool {
+        let retention = if self.plan_step {
+            step_retention
+        } else {
+            RECENT_RESULTS
+        };
+        self.at.elapsed() < retention
+    }
+}
 
 enum TaskStop {
     Requested,
     RequesterGone,
+    RequesterAbsent,
+    NotReplayed,
+}
+
+struct ServedTask {
+    /// Keep a stopping task (without its sender) until its result is ready.
+    cancel: Option<oneshot::Sender<TaskStop>>,
+    plan_step: bool,
+    /// The reconnect that started the wait for the requester to ask again.
+    awaiting_replay: Option<u64>,
+}
+
+impl ServedTask {
+    fn stop(&mut self, reason: TaskStop) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(reason);
+        }
+    }
 }
 
 /// Shared by all connections: deciding whether to start a task or replay its result
 /// must be atomic, since old and new readers may handle the same request at once.
 #[derive(Default)]
 struct ServedTasks {
-    /// Keep a stopping task here (without its sender) until its result is ready.
-    running: HashMap<TaskKey, Option<oneshot::Sender<TaskStop>>>,
+    running: HashMap<TaskKey, ServedTask>,
     recent: HashMap<TaskKey, RecentResult>,
     // Only the requester of a currently open pull request step can wake it.
     pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>)>,
@@ -1183,10 +1243,13 @@ struct Inner {
     task_checks: Option<PathBuf>,
     workiq_gateway: Option<Arc<crate::workiq::gateway::Gateway>>,
     task_grace: Duration,
+    step_retention: Duration,
+    step_replay_grace: Duration,
+    step_task_grace: Duration,
     /// The connection whose loss started each peer's grace. Updated with `peers` locked
     /// first. Grace timers hold this lock through their effects so a reconnect cannot
     /// slip in between checking the lost connection and acting on it.
-    left: Mutex<HashMap<EndpointId, u64>>,
+    left: Mutex<HashMap<EndpointId, Outage>>,
     memory: Option<Arc<crate::factory::memory::WorkerMemory>>,
     owner_id: Option<EndpointId>,
     deployed: Option<Arc<crate::factory::deploy::Deployed>>,
@@ -1197,6 +1260,12 @@ struct Inner {
     catalogs: Mutex<BTreeMap<EndpointId, Published>>,
     /// Bundles asked of peers and not received yet, by request id.
     bundles: Mutex<HashMap<u64, BundleWait>>,
+}
+
+struct Outage {
+    conn_id: u64,
+    /// Dropped on reconnect to end the old outage's timers.
+    _end: oneshot::Sender<()>,
 }
 
 /// A bundle asked of `peer`, waiting for its answer.
@@ -1313,6 +1382,9 @@ impl Agent {
             task_checks: config.task_checks,
             workiq_gateway: config.workiq_gateway,
             task_grace: config.task_grace,
+            step_retention: config.step_retention,
+            step_replay_grace: config.step_replay_grace,
+            step_task_grace: config.step_task_grace,
             left: Mutex::new(HashMap::new()),
             memory: config.memory,
             owner_id: config.owner_id,
@@ -1484,7 +1556,7 @@ impl Agent {
     }
 
     /// Closes the connection to `peer` without forgetting it: tasks in flight wait
-    /// for it to reconnect (up to the task grace). For tools and tests.
+    /// for it to reconnect according to their grace. For tools and tests.
     pub fn disconnect(&self, peer: EndpointId) -> bool {
         match self.inner.peers.lock().unwrap().get(&peer) {
             Some(handle) => {
@@ -2132,6 +2204,7 @@ impl Agent {
                 reply,
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
+                rejoining: false,
             },
         );
         if handle.tx.send(request).is_err() {
@@ -2256,6 +2329,7 @@ impl Agent {
                 reply,
                 request: request.clone(),
                 progress: None,
+                rejoining: false,
             },
         );
         let local = if target == me {
@@ -2281,7 +2355,7 @@ impl Agent {
                 .map(|h| request.clone().is_some_and(|r| h.tx.send(r).is_ok()));
             if rejoin {
                 // Not connected yet: it goes out when the approver connects.
-                self.inner.give_up_unless_back(target, task_id);
+                self.inner.give_up_unless_back(target, task_id, false);
             } else if sent != Some(true) {
                 self.inner.pending.lock().unwrap().remove(&task_id);
                 return Err(PeerGone(format!("not connected to {}", target.fmt_short())).into());
@@ -2402,7 +2476,7 @@ impl Agent {
     /// (see [`crate::plan::Resume`]): the same request goes to `peer` again, now or when
     /// it connects, and `peer` answers it as a re-sent request: it goes on with the task
     /// if it is still running it, sends the result it kept if it is done, or runs it if
-    /// it has neither. Fails if `peer` isn't back within the task grace.
+    /// it has neither. Plan steps wait for the peer for the longer, awake-time grace.
     pub fn rejoin_task(
         &self,
         peer: EndpointId,
@@ -2414,11 +2488,15 @@ impl Agent {
         self.inner.reserve_task_id(task_id);
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
+        let plan_step = is_plan_step(origin.as_ref());
         let request = Message::TaskRequest {
             task_id,
             task: Box::new(task),
             origin,
         };
+        let peers = self.inner.peers.lock().unwrap();
+        let handle = peers.get(&peer);
+        let rejoining = plan_step && handle.is_none();
         self.inner.pending.lock().unwrap().insert(
             task_id,
             PendingTask {
@@ -2426,12 +2504,16 @@ impl Agent {
                 reply,
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
+                rejoining,
             },
         );
-        if let Some(handle) = self.inner.peers.lock().unwrap().get(&peer) {
+        if let Some(handle) = handle {
             let _ = handle.tx.send(request);
         }
-        self.inner.give_up_unless_back(peer, task_id);
+        drop(peers);
+        if rejoining || !plan_step {
+            self.inner.give_up_unless_back(peer, task_id, plan_step);
+        }
         Delegation {
             guard: CancelOnDrop {
                 inner: self.inner.clone(),
@@ -2451,8 +2533,8 @@ impl Agent {
 
     /// Leaves task (or approval request) `task_id` running when this agent stops,
     /// instead of cancelling it: a plan run waits for it again after a restart (see
-    /// [`Agent::rejoin_task`]). Its peer stops it if this agent isn't back within the
-    /// task grace.
+    /// [`Agent::rejoin_task`]). Its peer keeps a plan step for up to 24 h without this
+    /// agent, or an ordinary task or approval request for the task grace.
     pub fn keep_on_exit(&self, task_id: u64) {
         self.inner.kept.lock().unwrap().insert(task_id);
     }
@@ -2734,8 +2816,9 @@ impl Agent {
     }
 
     /// Stops accepting peers, closes every connection and the endpoint. Peers learn
-    /// first: the tasks this agent gave them are cancelled, and those it was running
-    /// for them stop (reported as not done here, so another worker may take them).
+    /// first: the tasks this agent gave them are cancelled unless kept for restart,
+    /// and those it was running for them stop (reported as not done here, so another
+    /// worker may take them).
     pub async fn shutdown(&self) {
         if self.inner.say_goodbye() {
             // Let the connections' writers send it before they close.
@@ -3235,7 +3318,12 @@ impl Inner {
 
     /// Registers a handshaken connection. If both sides dialed each other, both
     /// keep the connection initiated by the lower endpoint id.
-    fn register(&self, id: EndpointId, handle: PeerHandle, outbound: bool) -> Registration {
+    fn register(
+        self: &Arc<Self>,
+        id: EndpointId,
+        handle: PeerHandle,
+        outbound: bool,
+    ) -> Registration {
         let me = self.endpoint.id();
         let mut peers = self.peers.lock().unwrap();
         let outcome = match peers.get(&id) {
@@ -3249,8 +3337,7 @@ impl Inner {
                 Registration::Replaced
             }
         };
-        let mut left = self.left.lock().unwrap();
-        left.remove(&id);
+        self.left.lock().unwrap().remove(&id);
         // A peer back within the disconnect grace was never reported gone, so it
         // isn't reported as joining again either.
         if self.announced.lock().unwrap().insert(id) {
@@ -3259,24 +3346,29 @@ impl Inner {
                 id,
             });
         }
+        let conn_id = handle.conn_id;
         peers.insert(id, handle);
+        // A requester can reconnect by replacing a connection whose old reader
+        // hasn't noticed it went away yet. It still needs to re-send its steps.
+        self.wait_for_step_replays(id, conn_id);
         outcome
     }
 
-    fn unregister(&self, id: EndpointId, conn_id: u64) -> bool {
+    fn unregister(&self, id: EndpointId, conn_id: u64) -> Option<oneshot::Receiver<()>> {
         let mut peers = self.peers.lock().unwrap();
         if peers.get(&id).is_some_and(|p| p.conn_id == conn_id) {
             let mut left = self.left.lock().unwrap();
             peers.remove(&id);
-            left.insert(id, conn_id);
-            return true;
+            let (end, ended) = oneshot::channel();
+            left.insert(id, Outage { conn_id, _end: end });
+            return Some(ended);
         }
-        false
+        None
     }
 
     fn report_disconnected(&self, id: EndpointId, conn_id: u64, name: &str) -> bool {
         let left = self.left.lock().unwrap();
-        if left.get(&id) != Some(&conn_id) {
+        if left.get(&id).map(|outage| outage.conn_id) != Some(conn_id) {
             return false;
         }
         if self.announced.lock().unwrap().remove(&id) {
@@ -3289,14 +3381,64 @@ impl Inner {
         true
     }
 
-    /// Gives up on this outage only, not a peer that came back (even if it left again).
-    fn expire_disconnect(&self, id: EndpointId, conn_id: u64) {
-        let mut left = self.left.lock().unwrap();
-        if left.get(&id) != Some(&conn_id) {
+    async fn watch_disconnect(
+        self: Arc<Self>,
+        id: EndpointId,
+        conn_id: u64,
+        name: String,
+        reconnected: oneshot::Receiver<()>,
+    ) {
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => {},
+            _ = reconnected => {},
+            () = async {
+                tokio::join!(
+                    self.wait_task_grace(id, conn_id, &name),
+                    async {
+                        // The plan step's grace starts at the loss, not at the
+                        // announcement that waits out a reconnecting handshake.
+                        crate::awake::sleep(self.step_task_grace).await;
+                        self.expire_disconnect(id, conn_id, true);
+                    },
+                    async {
+                        tokio::time::sleep(self.step_retention).await;
+                        self.expire_requester_absence(id, conn_id);
+                    },
+                );
+            } => {
+                let mut left = self.left.lock().unwrap();
+                if left.get(&id).is_some_and(|outage| outage.conn_id == conn_id) {
+                    left.remove(&id);
+                }
+            }
+        }
+    }
+
+    async fn wait_task_grace(&self, id: EndpointId, conn_id: u64, name: &str) {
+        crate::awake::sleep(DISCONNECT_GRACE).await;
+        // A connection back to it still in its handshake (slow under load) ends first.
+        let deadline = Instant::now() + SETTLE_WAIT;
+        while !self.is_connected(&id) && self.in_handshake(&id) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !self.report_disconnected(id, conn_id, name) {
             return;
         }
-        left.remove(&id);
-        self.fail_pending(&id);
+        crate::awake::sleep(self.task_grace.saturating_sub(DISCONNECT_GRACE)).await;
+        self.expire_disconnect(id, conn_id, false);
+    }
+
+    /// Gives up on this outage only, not a peer that came back (even if it left again).
+    fn expire_disconnect(&self, id: EndpointId, conn_id: u64, plan_step: bool) {
+        let left = self.left.lock().unwrap();
+        if left.get(&id).map(|outage| outage.conn_id) != Some(conn_id) {
+            return;
+        }
+        self.fail_pending(&id, plan_step);
+        if plan_step {
+            return;
+        }
         self.cancel_served(&id);
         let gone_requests: Vec<u64> = self
             .approvals
@@ -3334,20 +3476,16 @@ impl Inner {
         }
     }
 
-    /// Fails tasks delegated to `peer` once it is really gone.
-    fn fail_pending(&self, peer: &EndpointId) {
+    /// Fails the tasks whose grace for `peer` has elapsed.
+    fn fail_pending(&self, peer: &EndpointId, plan_step: bool) {
         let mut pending = self.pending.lock().unwrap();
-        let ids: Vec<u64> = pending
-            .iter()
-            .filter(|(_, p)| &p.peer == peer)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            if let Some(task) = pending.remove(&id) {
-                let _ = task
-                    .reply
-                    .send(Err("peer disconnected before returning a result".into()));
-            }
+        for (id, task) in
+            pending.extract_if(|_, task| &task.peer == peer && task.is_plan_step() == plan_step)
+        {
+            self.kept.lock().unwrap().remove(&id);
+            let _ = task
+                .reply
+                .send(Err("peer disconnected before returning a result".into()));
         }
     }
 
@@ -3367,16 +3505,34 @@ impl Inner {
     }
 
     /// Fails `task_id`, which `peer` was given before this agent restarted, unless
-    /// `peer` is connected once the task grace has passed: it would never answer.
-    fn give_up_unless_back(self: &Arc<Self>, peer: EndpointId, task_id: u64) {
+    /// `peer` connects within its grace. Once a plan step is sent, later outages get
+    /// their own grace.
+    fn give_up_unless_back(self: &Arc<Self>, peer: EndpointId, task_id: u64, plan_step: bool) {
         let inner = Arc::downgrade(self);
-        let grace = self.task_grace;
+        let grace = if plan_step {
+            self.step_task_grace
+        } else {
+            self.task_grace
+        };
         tokio::spawn(async move {
-            tokio::time::sleep(grace).await;
+            if plan_step {
+                crate::awake::sleep(grace).await;
+            } else {
+                tokio::time::sleep(grace).await;
+            }
             let Some(inner) = inner.upgrade() else {
                 return;
             };
-            if inner.peers.lock().unwrap().contains_key(&peer) {
+            let peers = inner.peers.lock().unwrap();
+            if peers.contains_key(&peer)
+                || plan_step
+                    && !inner
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .get(&task_id)
+                        .is_some_and(|p| p.rejoining)
+            {
                 return;
             }
             inner.complete_pending(
@@ -3416,54 +3572,118 @@ impl Inner {
     /// progress or result. No reader can replace a running task's cancellation sender.
     fn begin_serving(
         &self,
+        conn_id: u64,
         key: TaskKey,
         task: &LlmTask,
-        tx: &mpsc::UnboundedSender<Message>,
+        origin: Option<&Origin>,
     ) -> Option<oneshot::Receiver<TaskStop>> {
+        let peers = self.peers.lock().unwrap();
+        // An old reader cannot renew a step on behalf of the current connection.
+        let handle = peers
+            .get(&key.0)
+            .filter(|handle| handle.conn_id == conn_id)?;
         let mut served = self.served.lock().unwrap();
-        if served.running.contains_key(&key) {
+        if let Some(running) = served.running.get_mut(&key) {
+            running.awaiting_replay = None;
             let last = self.last_progress.lock().unwrap().get(&key).cloned();
             if let Some(progress) = last {
-                let _ = tx.send(Message::TaskProgress {
+                let _ = handle.tx.send(Message::TaskProgress {
                     task_id: key.1,
                     progress,
                 });
             }
             return None;
         }
-        if let Some((original, msg, at)) = served.recent.get(&key)
-            && original == task
-            && at.elapsed() < RECENT_RESULTS
+        if let Some(result) = served.recent.get(&key)
+            && &result.task == task
+            && result.is_recent(self.step_retention)
         {
-            let _ = tx.send(msg.clone());
+            let _ = handle.tx.send(result.message.clone());
             return None;
         }
         let (cancel, stop) = oneshot::channel();
-        served.running.insert(key, Some(cancel));
+        served.running.insert(
+            key,
+            ServedTask {
+                cancel: Some(cancel),
+                plan_step: is_plan_step(origin),
+                awaiting_replay: None,
+            },
+        );
         Some(stop)
     }
 
     fn finish_serving(&self, key: TaskKey, task: LlmTask, result: Message) {
         let mut served = self.served.lock().unwrap();
+        let running = served.running.remove(&key).expect("reserved task");
         served
             .recent
-            .retain(|_, (_, _, at)| at.elapsed() < RECENT_RESULTS);
-        served.recent.insert(key, (task, result, Instant::now()));
-        served.running.remove(&key);
+            .retain(|_, result| result.is_recent(self.step_retention));
+        served.recent.insert(
+            key,
+            RecentResult {
+                task,
+                message: result,
+                at: tokio::time::Instant::now(),
+                plan_step: running.plan_step,
+            },
+        );
         served.pulls.remove(&key);
     }
 
-    /// Stops the tasks `peer` asked this agent to run (its task grace expired).
+    /// Stops ordinary tasks when their requester's task grace expired.
     fn cancel_served(&self, peer: &EndpointId) {
         let mut served = self.served.lock().unwrap();
-        for ((p, _), cancel) in &mut served.running {
-            if p == peer
-                && let Some(cancel) = cancel.take()
-            {
-                let _ = cancel.send(TaskStop::RequesterGone);
+        for ((p, _), task) in &mut served.running {
+            if p == peer && !task.plan_step {
+                task.stop(TaskStop::RequesterGone);
             }
         }
-        served.recent.retain(|(p, _), _| p != peer);
+        served
+            .recent
+            .retain(|(p, _), result| p != peer || result.plan_step);
+    }
+
+    fn expire_requester_absence(&self, peer: EndpointId, conn_id: u64) {
+        let left = self.left.lock().unwrap();
+        if left.get(&peer).map(|outage| outage.conn_id) != Some(conn_id) {
+            return;
+        }
+        for ((p, _), task) in &mut self.served.lock().unwrap().running {
+            if *p == peer && task.plan_step {
+                task.stop(TaskStop::RequesterAbsent);
+            }
+        }
+    }
+
+    /// Gives a reconnected peer time to ask again, without affecting steps it re-sends.
+    /// Called with `peers` locked so replay cannot race marking the tasks.
+    fn wait_for_step_replays(self: &Arc<Self>, peer: EndpointId, conn_id: u64) {
+        let mut waiting = false;
+        for ((p, _), task) in &mut self.served.lock().unwrap().running {
+            if *p == peer && task.plan_step && task.cancel.is_some() {
+                task.awaiting_replay = Some(conn_id);
+                waiting = true;
+            }
+        }
+        if !waiting {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + self.step_replay_grace;
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let peers = inner.peers.lock().unwrap();
+            if !peers.contains_key(&peer) {
+                return; // A new outage is in progress; wait for its own limits.
+            }
+            for ((p, _), task) in &mut inner.served.lock().unwrap().running {
+                if *p == peer && task.awaiting_replay == Some(conn_id) {
+                    task.stop(TaskStop::NotReplayed);
+                }
+            }
+        });
     }
 
     /// Tells peers this agent is stopping: the tasks it gave them are cancelled (but
@@ -3539,15 +3759,20 @@ impl Inner {
 
     /// Tells the tasks waiting for `peer` that it dropped and they wait for it.
     fn report_reconnecting(&self, peer: &EndpointId, name: &str) {
-        let text = format!(
-            "lost the connection to {name}; waiting up to {} s for it to come back",
-            self.task_grace.as_secs()
-        );
         for task in self.pending.lock().unwrap().values() {
             if &task.peer == peer
                 && let Some(progress) = &task.progress
             {
-                let _ = progress.send(Progress::new(Phase::Reconnecting, text.clone()));
+                let grace = if task.is_plan_step() {
+                    self.step_task_grace
+                } else {
+                    self.task_grace
+                };
+                let text = format!(
+                    "lost the connection to {name}; waiting up to {} s for it to come back",
+                    grace.as_secs()
+                );
+                let _ = progress.send(Progress::new(Phase::Reconnecting, text));
             }
         }
     }
@@ -3924,6 +4149,19 @@ impl Inner {
                     Ok(TaskStop::RequesterGone) => {
                         format!("stopped: {from} was gone for {} s", self.task_grace.as_secs())
                     }
+                    Ok(TaskStop::RequesterAbsent) => {
+                        let seconds = self.step_retention.as_secs();
+                        let hour = HOUR.as_secs();
+                        let gone = if seconds >= hour && seconds.is_multiple_of(hour) {
+                            format!("{} h", seconds / hour)
+                        } else {
+                            format!("{seconds} s")
+                        };
+                        format!("stopped: {from} was gone for {gone}")
+                    }
+                    Ok(TaskStop::NotReplayed) => {
+                        format!("stopped: {from} no longer waits for it")
+                    }
                     Err(_) => "stopped: the worker lost its handle on the task".to_owned(),
                 };
                 let reason = crate::redact::redact(&reason).0;
@@ -4139,6 +4377,7 @@ impl Inner {
                 reply,
                 request: None,
                 progress: None,
+                rejoining: false,
             },
         );
         self.add_approval(me, self.name.clone(), task_id, ask, None);
@@ -7410,7 +7649,9 @@ async fn run_connection(
                 // different settings after a reconnect to an older version.
                 return false;
             }
-            let _ = tx.send(msg.clone());
+            if tx.send(msg.clone()).is_ok() {
+                pending.rejoining = false;
+            }
         }
         true
     });
@@ -7463,7 +7704,8 @@ async fn run_connection(
                 } => {
                     let task = *task;
                     let key = (peer_id, task_id);
-                    let Some(cancel_rx) = inner.begin_serving(key, &task, &tx) else {
+                    let Some(cancel_rx) = inner.begin_serving(conn_id, key, &task, origin.as_ref())
+                    else {
                         continue;
                     };
                     let (inner, from) = (inner.clone(), name.clone());
@@ -7547,15 +7789,14 @@ async fn run_connection(
                 }
                 Message::TaskCancel { task_id } => {
                     inner.withdraw_approval(&peer_id, task_id);
-                    let cancel = inner
+                    if let Some(task) = inner
                         .served
                         .lock()
                         .unwrap()
                         .running
                         .get_mut(&(peer_id, task_id))
-                        .and_then(Option::take);
-                    if let Some(cancel) = cancel {
-                        let _ = cancel.send(TaskStop::Requested);
+                    {
+                        task.stop(TaskStop::Requested);
                     }
                 }
                 Message::PullRetry { task_id } => {
@@ -7716,29 +7957,8 @@ async fn run_connection(
 
     writer_task.abort();
     conn.close(0u32.into(), b"bye");
-    if inner.unregister(peer_id, conn_id) {
-        // Only if the peer doesn't come back quickly (e.g. this connection lost the
-        // simultaneous-dial tie-break) is it reported gone. Its tasks wait longer (the
-        // task grace) for it to come back: then the tasks delegated to it fail and the
-        // tasks it asked this agent to run stop. Both count only awake time: a peer gone
-        // while this machine slept gets the grace again once it wakes.
-        let inner = inner.clone();
-        tokio::spawn(async move {
-            crate::awake::sleep(DISCONNECT_GRACE).await;
-            // A connection back to it still in its handshake (slow under load) ends first.
-            let deadline = Instant::now() + SETTLE_WAIT;
-            while !inner.is_connected(&peer_id)
-                && inner.in_handshake(&peer_id)
-                && Instant::now() < deadline
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            if !inner.report_disconnected(peer_id, conn_id, &name) {
-                return;
-            }
-            crate::awake::sleep(inner.task_grace.saturating_sub(DISCONNECT_GRACE)).await;
-            inner.expire_disconnect(peer_id, conn_id);
-        });
+    if let Some(reconnected) = inner.unregister(peer_id, conn_id) {
+        tokio::spawn(inner.watch_disconnect(peer_id, conn_id, name, reconnected));
     }
     result
 }
@@ -8147,73 +8367,266 @@ mod tests {
         bob.shutdown().await;
     }
 
+    fn register_task_peer(
+        agent: &Agent,
+        peer: EndpointId,
+        conn_id: u64,
+    ) -> (Registration, mpsc::UnboundedReceiver<Message>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let outcome = agent.inner.register(
+            peer,
+            PeerHandle {
+                conn_id,
+                name: "peer".into(),
+                version: None,
+                addr: EndpointAddr::new(peer),
+                capabilities: vec![Provider::Copilot],
+                shares: Vec::new(),
+                owner: None,
+                role: None,
+                agent: None,
+                load: None,
+                machine: None,
+                models: Default::default(),
+                offers: Default::default(),
+                private_chat: false,
+                exact_effort: false,
+                chat_workiq: false,
+                context_conn: None,
+                tx,
+                close: Arc::new(Notify::new()),
+            },
+            agent.id() < peer,
+        );
+        (outcome, rx)
+    }
+
     #[tokio::test]
     async fn an_old_disconnect_cannot_report_or_expire_a_newer_disconnect() {
-        let mut config = AgentConfig::new("worker", SecretKey::generate());
-        config.network = Network::Local;
-        let (worker, _events) = Agent::bind(config).await.unwrap();
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
         let inner = &worker.inner;
         let boss = SecretKey::generate().public();
-        let register = |conn_id| {
-            inner.register(
-                boss,
-                PeerHandle {
-                    conn_id,
-                    name: "boss".into(),
-                    version: None,
-                    addr: EndpointAddr::new(boss),
-                    capabilities: Vec::new(),
-                    shares: Vec::new(),
-                    owner: None,
-                    role: None,
-                    agent: None,
-                    load: None,
-                    machine: None,
-                    models: Default::default(),
-                    offers: Default::default(),
-                    private_chat: false,
-                    exact_effort: false,
-                    chat_workiq: false,
-                    context_conn: None,
-                    tx: mpsc::unbounded_channel().0,
-                    close: Arc::new(Notify::new()),
-                },
-                worker.id() < boss,
-            )
-        };
+        let register = |conn_id| register_task_peer(&worker, boss, conn_id).0;
 
         assert!(matches!(register(1), Registration::New));
         let key = (boss, 147);
         let task = LlmTask::new(Provider::Copilot, "still working");
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let mut stop = inner.begin_serving(key, &task, &tx).unwrap();
+        let mut stop = inner.begin_serving(1, key, &task, None).unwrap();
 
-        assert!(inner.unregister(boss, 1));
+        assert!(inner.unregister(boss, 1).is_some());
         assert!(inner.report_disconnected(boss, 1, "boss"));
         assert!(matches!(register(2), Registration::New));
         assert!(matches!(register(3), Registration::Replaced));
-        assert!(inner.begin_serving(key, &task, &tx).is_none());
+        assert!(inner.begin_serving(3, key, &task, None).is_none());
         assert!(
-            !inner.unregister(boss, 2),
+            inner.unregister(boss, 2).is_none(),
             "late exit of the replaced reader"
         );
-        assert!(inner.unregister(boss, 3));
+        assert!(inner.unregister(boss, 3).is_some());
         assert!(matches!(register(4), Registration::New));
-        assert!(inner.unregister(boss, 4));
+        assert!(inner.unregister(boss, 4).is_some());
 
         // Two earlier timers resume while the latest outage is still in its grace.
         assert!(!inner.report_disconnected(boss, 3, "boss"));
-        inner.expire_disconnect(boss, 1);
+        inner.expire_disconnect(boss, 1, false);
         assert!(matches!(
             stop.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert!(inner.report_disconnected(boss, 4, "boss"));
-        inner.expire_disconnect(boss, 4);
+        inner.expire_disconnect(boss, 4, false);
         assert!(matches!(stop.try_recv(), Ok(TaskStop::RequesterGone)));
+        assert!(matches!(register(5), Registration::New));
         assert!(
-            inner.begin_serving(key, &task, &tx).is_none(),
+            inner.begin_serving(5, key, &task, None).is_none(),
             "still stopping"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_connection_cannot_renew_a_plan_step() {
+        let replay_grace = Duration::from_secs(2);
+        let mut config = local_peer("worker");
+        config.step_replay_grace = replay_grace;
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        let boss = SecretKey::generate().public();
+        let (_, _messages) = register_task_peer(&worker, boss, 1);
+        let key = (boss, 147);
+        let task = LlmTask::new(Provider::Copilot, "still working");
+        let origin = Origin {
+            run: None,
+            step: Some("work".into()),
+            task: None,
+        };
+        let inner = &worker.inner;
+        let stop = inner.begin_serving(1, key, &task, Some(&origin)).unwrap();
+
+        tokio::time::pause();
+        let reconnected = tokio::time::Instant::now();
+        let (registration, _messages) = register_task_peer(&worker, boss, 2);
+        assert!(matches!(registration, Registration::Replaced));
+        assert!(inner.begin_serving(1, key, &task, Some(&origin)).is_none());
+        let reason = tokio::time::timeout(replay_grace + Duration::from_secs(1), stop)
+            .await
+            .expect("a step the current requester did not replay stops");
+        assert!(matches!(reason, Ok(TaskStop::NotReplayed)));
+        assert!(reconnected.elapsed() >= replay_grace);
+    }
+
+    #[tokio::test]
+    async fn only_plan_steps_get_the_longer_awake_reconnect_grace() {
+        let task_grace = Duration::from_secs(3);
+        let step_task_grace = Duration::from_secs(8);
+        let mut config = local_peer("boss");
+        config.task_grace = task_grace;
+        config.step_task_grace = step_task_grace;
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let (_, _requests) = register_task_peer(&boss, peer, 1);
+        let task = LlmTask::new(Provider::Copilot, "pending");
+        let mut ordinary = boss
+            .send_task(
+                peer,
+                task.clone(),
+                Some(Origin {
+                    task: Some(1),
+                    ..Origin::default()
+                }),
+            )
+            .unwrap();
+        let mut step = boss
+            .send_task(
+                peer,
+                task.clone(),
+                Some(Origin {
+                    step: Some("work".into()),
+                    ..Origin::default()
+                }),
+            )
+            .unwrap();
+
+        tokio::time::pause();
+        let mut rejoined = boss.rejoin_task(
+            SecretKey::generate().public(),
+            147,
+            task,
+            Some(Origin {
+                run: None,
+                step: Some("resumed".into()),
+                task: None,
+            }),
+        );
+        let disconnected = tokio::time::Instant::now();
+        let reconnected = boss.inner.unregister(peer, 1).unwrap();
+        tokio::spawn(
+            boss.inner
+                .clone()
+                .watch_disconnect(peer, 1, "worker".into(), reconnected),
+        );
+
+        let error = tokio::time::timeout(task_grace + Duration::from_secs(1), &mut ordinary.reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, "peer disconnected before returning a result");
+        assert!(disconnected.elapsed() >= task_grace);
+        let reconnecting = step.progress.try_recv().unwrap();
+        assert_eq!(reconnecting.phase, Phase::Reconnecting);
+        assert_eq!(
+            reconnecting.text,
+            "lost the connection to worker; waiting up to 8 s for it to come back"
+        );
+        for reply in [&mut step.reply, &mut rejoined.reply] {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
+        // A suspension longer than either grace must not expire either plan step.
+        tokio::time::advance(HOUR).await;
+        tokio::task::yield_now().await;
+        for reply in [&mut step.reply, &mut rejoined.reply] {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let awake = tokio::time::Instant::now();
+        for (reply, reason) in [
+            (
+                &mut step.reply,
+                "peer disconnected before returning a result",
+            ),
+            (
+                &mut rejoined.reply,
+                "it didn't come back after this agent restarted",
+            ),
+        ] {
+            let error = tokio::time::timeout(step_task_grace + Duration::from_secs(1), reply)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(awake.elapsed() >= step_task_grace - task_grace);
+            assert_eq!(error, reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_step_results_outlast_the_ordinary_cache_and_expire_after_a_day() {
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let peer = SecretKey::generate().public();
+        let (_, mut answers) = register_task_peer(&worker, peer, 1);
+        let task = LlmTask::new(Provider::Copilot, "completed work");
+        let origin = Origin {
+            step: Some("answer".into()),
+            ..Origin::default()
+        };
+        tokio::time::pause();
+        for (task_id, origin) in [(1, None), (2, Some(&origin))] {
+            let key = (peer, task_id);
+            let _stop = inner.begin_serving(1, key, &task, origin).unwrap();
+            inner.finish_serving(
+                key,
+                task.clone(),
+                Message::TaskResult {
+                    task_id,
+                    ok: true,
+                    output: "cached answer".into(),
+                    evidence: None,
+                    patch: None,
+                    refused: false,
+                    stopped: None,
+                    model: None,
+                    usage: None,
+                },
+            );
+        }
+
+        tokio::time::advance(RECENT_RESULTS).await;
+        assert!(inner.begin_serving(1, (peer, 1), &task, None).is_some());
+        inner.unregister(peer, 1).unwrap();
+        inner.expire_disconnect(peer, 1, false);
+        assert!(answers.try_recv().is_err());
+        let (_, mut answers) = register_task_peer(&worker, peer, 2);
+        assert!(
+            inner
+                .begin_serving(2, (peer, 2), &task, Some(&origin))
+                .is_none()
+        );
+        assert!(matches!(
+            answers.try_recv().unwrap(),
+            Message::TaskResult { task_id: 2, output, .. } if output == "cached answer"
+        ));
+
+        tokio::time::advance(STEP_RETENTION - RECENT_RESULTS).await;
+        assert!(
+            inner
+                .begin_serving(2, (peer, 2), &task, Some(&origin))
+                .is_some()
         );
     }
 }

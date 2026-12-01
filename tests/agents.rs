@@ -14,7 +14,7 @@ use proofkin::audit::{AuditLog, Outcome};
 use proofkin::llm::ActivityReporter;
 use proofkin::mcp::McpServer;
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
-use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
+use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Origin, Phase, Progress};
 use proofkin::pulls::{Asked, Opened, PullRequestAsk, PullRequests, Review};
 use proofkin::runs::{RunRecord, Verdict};
 use proofkin::shares::{DATA_SHARE, ShareInfo, ShareStore, parse_checks, parse_task_limit};
@@ -406,6 +406,13 @@ impl Node {
     }
 
     async fn start(self) -> (Agent, UnboundedReceiver<Event>) {
+        self.start_with(|_| {}).await
+    }
+
+    async fn start_with(
+        self,
+        configure: impl FnOnce(&mut AgentConfig),
+    ) -> (Agent, UnboundedReceiver<Event>) {
         let mut config = AgentConfig::new(self.name, self.key.clone());
         config.worktrees_dir = self.worktrees_dir();
         config.network = Network::Local;
@@ -425,6 +432,7 @@ impl Node {
         config.owner_id = self.owner_id;
         // The real program serves a task's checks to its model.
         config.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into());
+        configure(&mut config);
         Agent::bind(config).await.unwrap()
     }
 
@@ -1641,6 +1649,269 @@ async fn a_requester_gone_past_the_task_grace_stops_its_tasks_with_a_reason() {
         .unwrap();
     assert!(!result.ok && !result.refused, "{result:?}");
     assert_eq!(result.output, "task stopped: boss was gone for 3 s");
+}
+
+fn step_origin(step: &str) -> Option<Origin> {
+    Some(Origin {
+        run: Some("plan-run".into()),
+        step: Some(step.into()),
+        task: None,
+    })
+}
+
+#[tokio::test]
+async fn a_restarted_requester_gets_the_same_plan_steps_progress_and_result() {
+    #[derive(Default)]
+    struct Gates {
+        live_started: Notify,
+        finish_live: Notify,
+        finish_offline: Notify,
+    }
+
+    #[async_trait]
+    impl Executor for Gates {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+            if task.prompt == "live" {
+                self.live_started.notify_one();
+                self.finish_live.notified().await;
+            } else {
+                self.finish_offline.notified().await;
+            }
+            Ok(Ran::new(task.prompt.clone(), None))
+        }
+    }
+
+    let gates = Arc::new(Gates::default());
+    let mut worker = Node::new("worker");
+    worker.executor = Some(gates.clone());
+    let identity = SecretKey::generate();
+    let mut boss = Node {
+        key: identity.clone(),
+        ..Node::new("boss")
+    };
+    let mut restart = Node {
+        key: identity,
+        ..Node::new("boss")
+    };
+    boss.trusts(&worker, None);
+    restart.trusts(&worker, None);
+    // Both tasks must run just once; a third run would be refused.
+    worker.trusts(&boss, Some(2));
+    let (worker, mut worker_events) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let live_task = LlmTask::new(Provider::Copilot, "live");
+    let offline_task = LlmTask::new(Provider::Copilot, "offline");
+    let live = boss
+        .send_task(worker.id(), live_task.clone(), step_origin("live"))
+        .unwrap();
+    let offline = boss
+        .send_task(worker.id(), offline_task.clone(), step_origin("offline"))
+        .unwrap();
+    let live_id = live.task_id();
+    let offline_id = offline.task_id();
+    boss.keep_on_exit(live_id);
+    boss.keep_on_exit(offline_id);
+    for _ in 0..2 {
+        next_matching(&mut worker_events, |e| {
+            matches!(e, Event::TaskReceived { .. })
+        })
+        .await;
+    }
+    timeout(wait(), gates.live_started.notified())
+        .await
+        .unwrap();
+
+    boss.shutdown().await;
+    drop((live, offline));
+    next_matching(
+        &mut worker_events,
+        |e| matches!(e, Event::PeerDisconnected { id, .. } if *id == boss.id()),
+    )
+    .await;
+    gates.finish_offline.notify_one();
+    next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { task_id, outcome: Outcome::Done, .. }
+            if *task_id == offline_id)
+    })
+    .await;
+
+    let (boss, _be) = restart.start().await;
+    let live = boss.rejoin_task(worker.id(), live_id, live_task, step_origin("live"));
+    let offline = boss.rejoin_task(
+        worker.id(),
+        offline_id,
+        offline_task,
+        step_origin("offline"),
+    );
+    // Outlast both the ordinary grace and the worker's brief direct delivery retries.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    boss.connect(worker.addr()).await.unwrap();
+    let delivered = timeout(wait(), offline.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(delivered.ok && delivered.verified, "{delivered:?}");
+    assert_eq!(delivered.output, "offline");
+
+    let (reports, mut progress) = mpsc::unbounded_channel();
+    let live = tokio::spawn(live.finish(move |p| {
+        let _ = reports.send(p);
+    }));
+    let replayed = timeout(wait(), progress.recv()).await.unwrap().unwrap();
+    assert_eq!(replayed.phase, Phase::Running);
+    assert_eq!(replayed.attempt, Some(1));
+    gates.finish_live.notify_one();
+    let delivered = timeout(wait(), live).await.unwrap().unwrap().unwrap();
+    assert!(delivered.ok && delivered.verified, "{delivered:?}");
+    assert_eq!(delivered.output, "live");
+}
+
+#[tokio::test]
+async fn reconnecting_stops_only_the_plan_steps_the_requester_does_not_send_again() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let replay_grace = Duration::from_secs(2);
+    let (worker, mut worker_events) = worker
+        .start_with(|config| config.step_replay_grace = replay_grace)
+        .await;
+    let (boss, mut boss_events) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let task = LlmTask::new(Provider::Copilot, "hang");
+    let wanted = boss
+        .send_task(worker.id(), task.clone(), step_origin("wanted"))
+        .unwrap();
+    let wanted_id = wanted.task_id();
+    let (reports, mut progress) = mpsc::unbounded_channel();
+    let wanted = tokio::spawn(wanted.finish(move |p| {
+        if matches!(p.phase, Phase::Reconnecting | Phase::Running) {
+            let _ = reports.send(p.phase);
+        }
+    }));
+    assert_eq!(
+        timeout(wait(), progress.recv()).await.unwrap(),
+        Some(Phase::Running)
+    );
+    let forgotten = boss
+        .send_task(worker.id(), task.clone(), step_origin("forgotten"))
+        .unwrap();
+    let ordinary = boss.send_task(worker.id(), task, None).unwrap();
+    for _ in 0..3 {
+        next_matching(&mut worker_events, |e| {
+            matches!(e, Event::TaskReceived { .. })
+        })
+        .await;
+    }
+
+    let cancelled = |task_id, stop: &str| Event::TaskCompleted {
+        from: "boss".into(),
+        task_id,
+        outcome: Outcome::Cancelled,
+        stop: Some(stop.into()),
+    };
+    assert!(boss.disconnect(worker.id()));
+    next_matching(&mut boss_events, |e| {
+        matches!(e, Event::PeerDisconnected { .. })
+    })
+    .await;
+    // At the ordinary grace, only the task without a step origin stops.
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        completed,
+        cancelled(ordinary.task_id(), "stopped: boss was gone for 2 s")
+    );
+    drop(ordinary);
+    let forgotten_id = forgotten.task_id();
+    drop(forgotten); // No connection on which to send TaskCancel.
+
+    let returning = std::time::Instant::now();
+    boss.connect(worker.addr()).await.unwrap();
+    timeout(wait(), async {
+        // After the reconnecting notice, the next running update must come from
+        // the worker's replay, not from before the disconnect.
+        for phase in [Phase::Reconnecting, Phase::Running] {
+            while progress.recv().await.unwrap() != phase {}
+        }
+    })
+    .await
+    .expect("the requested step's progress is replayed");
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        completed,
+        cancelled(forgotten_id, "stopped: boss no longer waits for it")
+    );
+    assert!(returning.elapsed() >= replay_grace);
+
+    wanted.abort();
+    assert!(wanted.await.unwrap_err().is_cancelled());
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(completed, cancelled(wanted_id, "cancelled by boss"));
+}
+
+#[tokio::test]
+async fn a_plan_step_stops_when_its_requester_does_not_come_back() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let retention = Duration::from_secs(4);
+    let (worker, mut worker_events) = worker
+        .start_with(|config| config.step_retention = retention)
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let pending = boss
+        .send_task(
+            worker.id(),
+            LlmTask::new(Provider::Copilot, "hang"),
+            step_origin("away"),
+        )
+        .unwrap();
+    next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskReceived { .. })
+    })
+    .await;
+
+    let gone = std::time::Instant::now();
+    assert!(boss.disconnect(worker.id()));
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        completed,
+        Event::TaskCompleted {
+            from: "boss".into(),
+            task_id: pending.task_id(),
+            outcome: Outcome::Cancelled,
+            stop: Some("stopped: boss was gone for 4 s".into()),
+        }
+    );
+    assert!(gone.elapsed() >= retention);
+
+    boss.connect(worker.addr()).await.unwrap();
+    let delivered = timeout(wait(), pending.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!delivered.ok && !delivered.refused, "{delivered:?}");
+    assert_eq!(delivered.output, "task stopped: boss was gone for 4 s");
 }
 
 #[tokio::test]

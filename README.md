@@ -533,14 +533,24 @@ an installed version show none and are treated as up to date for routing.
 
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
-sleep doesn't use up a peer's grace. If the peer stays away, the tasks you gave it fail
-and the tasks it gave you stop. The worker's activity and the stopped task's result say
-**stopped: boss was gone for 60 s**, rather than **cancelled by boss**, which means the
-requester actually sent a cancellation. A stop for another reason says what happened.
+sleep doesn't use up a peer's grace. If the peer stays away, the ordinary tasks you gave
+it fail and the ordinary tasks it gave you stop. The worker's activity and the stopped
+task's result say **stopped: boss was gone for 60 s**, rather than **cancelled by boss**,
+which means the requester actually sent a cancellation.
+
+For a **plan step**, the requester waits up to 15 minutes of its own awake time for the
+worker to reconnect before failing the step. If the requester drops instead, the worker
+keeps running the step within its own limits for up to 24 hours without the requester.
+The worker keeps the step's result for 24 hours after it finishes. When the requester
+reconnects and sends the same request, the worker sends the latest progress or the
+kept result without starting over. If the requester reconnects but doesn't ask again
+within two minutes, the worker stops the step with **stopped: boss no longer waits for
+it**. If the requester stays away for 24 hours, it says **stopped: boss was gone for 24 h**.
 
 An agent that stops on purpose (Ctrl+C, or **Stop** on a digital worker) says so first:
 the tasks it runs for you fail at once ("worker stopped before it finished the task"),
-and it cancels the tasks it gave its peers.
+and it cancels the tasks it gave its peers, except requests saved to
+[resume a plan after restart](#plan-resume).
 
 ### Connect two machines
 
@@ -1022,19 +1032,22 @@ again (it waits up to 30 seconds for them):
 - A step that ended before keeps its result; it isn't run or reported again.
 - A step that was running is waited for again: the same request goes to its peer, which
   goes on with the task if it is still running it, or sends the result it kept if it
-  finished while the agent was away. Neither runs twice. If the agent was away longer than
-  the task grace (a minute), its peers stopped those tasks and the steps run again; a peer
-  that doesn't come back within the task grace fails its step (a squad step moves to
-  another member).
-- A sign-off is asked again under the same request, so the approver isn't asked twice.
+  finished while the agent was away. The step only runs again if the peer has neither
+  (for example, because the peer itself restarted). The agent waits up to 15 minutes of
+  awake time for that peer; after that the step fails (a squad step can move to another
+  member).
+- A sign-off is asked again under the same request, without duplicating an approval
+  that's still open. Remote approval requests still use the ordinary task grace.
 - The steps after them run as usual, the run's issues on GitHub are the ones it had
   (nothing is made again), and the run is saved once, when it ends.
 
-So a web UI plan's steps aren't cancelled when the agent stops: its peers keep working
-for a minute, waiting for it to come back. Task ids go on after a restart
-(`next-task-id`), so a peer never takes a new task for one it is still running. An
-explicitly cancelled run isn't restarted automatically; resume it from its saved record
-instead. Leaving the terminal prompt cancels and saves any `/plan` run still going.
+So a web UI plan's remote steps aren't cancelled when the agent stops: its peers keep
+working for up to 24 hours without it, and keep their results for 24 hours after finishing.
+The restarted agent has two minutes after reconnecting to ask for its running steps
+again. Task ids go on after a restart (`next-task-id`), so a peer never takes a new task
+for one it is still running. An explicitly cancelled run isn't restarted automatically;
+resume it from its saved record instead. Leaving the terminal prompt cancels and saves
+any `/plan` run still going.
 
 <a id="run-resume"></a>
 
@@ -1091,10 +1104,12 @@ another. Use **Resume…** to take over a run without waiting for the boss.
 While the boss runs, it resumes a plan that stopped because a peer stopped or could
 not be reached, the worker reported a stopped model run or check (such as a timeout or
 an out-of-memory error), or GitHub still refused a pull request push after its retries.
-It waits five minutes before the first resume and twenty before the second. A squad step
-goes to another able member, using the least loaded machine first; a named peer has up
-to an hour from the stop to reconnect. Each resume's reason and try number are in the
-feed (on the terminal, in the output) and the evidence run. After two automatic resumes
+A dropped connection alone doesn't stop a step: the boss gives the worker up to 15 minutes
+of awake time to reconnect before failing the step. The boss waits five minutes before
+the first resume and twenty before the second. A squad step goes to another able member,
+using the least loaded machine first; a named peer has up to an hour from the stop to
+reconnect. Each resume's reason and try number are in the feed (on the terminal, in the
+output) and the evidence run. After two automatic resumes
 the boss tells the owner if the plan stops again. Checks that ran and failed, rejected
 sign-offs, cancelled runs, and work a model says it can't do wait for the owner.
 
@@ -3091,7 +3106,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
-tasks wait for a peer that dropped off to come back (default 60, see
+ordinary tasks wait for a peer that dropped off to come back (default 60, see
 [Cancelling tasks](#cancelling-tasks)). For tests only, `PROOFKIN_TEST_WORKIQ_URL` and
 `PROOFKIN_TEST_ENTRA_URL` point Work IQ and its sign-in at fakes on this machine; they take
 only a loopback address such as `http://127.0.0.1:8080` and refuse anything else, so no token

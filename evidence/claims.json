@@ -697,9 +697,11 @@
     {
       "id": "PLAN-2",
       "area": "plans",
-      "claim": "A web UI plan run goes on after its agent restarts, as the same run: it is kept in the profile (runs-in-progress) as its steps are sent and end, and when the agent starts again (once its peers are connected, or after 30 seconds) its steps that ended keep their results and patches and aren't run or reported again, a step that was running is waited for again under the same request (its peer goes on with it, or sends the result it kept if it finished meanwhile, so it doesn't run twice), a sign-off is asked again under the same request, and the steps after them run; its issues on GitHub are the ones it had (nothing is made, linked or put on the board again), and it is saved once, when it ends. Its steps aren't cancelled when the agent stops (their peers keep them for the task grace), its tasks come back running rather than cancelled, and a cancelled or ended run isn't kept. Task ids go on after a restart (next-task-id), so a peer never takes a new task for one it is still running.",
+      "claim": "A web UI plan run goes on after its agent restarts, as the same run: it is kept in the profile (runs-in-progress) as its steps are sent and end, and when the agent starts again (once its peers are connected, or after 30 seconds) its steps that ended keep their results and patches and aren't run or reported again, a step that was running is waited for again under the same request (its peer goes on with it, or sends the result it kept if it finished meanwhile, so it doesn't run twice), a sign-off is asked again under the same request, and the steps after them run; its issues on GitHub are the ones it had (nothing is made, linked or put on the board again), and it is saved once, when it ends. Its plan steps aren't cancelled when the agent stops (their peers keep them for up to 24 h and answer the same request after restart, NET-9); a restarted agent waits up to 15 minutes of awake time for a peer running one to return. Its tasks come back running rather than cancelled, and a cancelled or ended run isn't kept. Task ids go on after a restart (next-task-id), so a peer never takes a new task for one it is still running.",
       "tests": [
         "ui::a_plan_goes_on_after_its_agent_restarts",
+        "agents::a_restarted_requester_gets_the_same_plan_steps_progress_and_result",
+        "lib::agent::only_plan_steps_get_the_longer_awake_reconnect_grace",
         "lib::tracker::a_run_that_goes_on_after_a_restart_keeps_its_issues_as_they_are"
       ]
     },
@@ -1409,7 +1411,7 @@
     {
       "id": "NET-7",
       "area": "network",
-      "claim": "A dropped connection doesn't fail tasks at once: they say they are reconnecting, and run once through repeated reconnects and replacements within the task grace (60 s of awake time by default, NET-8), their results arriving over the new connection. A requester that stays gone stops its tasks with 'stopped: boss was gone for 60 s' (using its name and grace); a TaskCancel says 'cancelled by boss', and the worker's activity reports the same reason. An agent that stops on purpose tells its peers first: the tasks it runs for them fail at once, saying it stopped, and the tasks it gave them are cancelled.",
+      "claim": "A dropped connection doesn't fail ordinary tasks at once: they say they are reconnecting, and run once through repeated reconnects and replacements within the task grace (60 s of awake time by default, NET-8), their results arriving over the new connection. A requester that stays gone stops its ordinary tasks with 'stopped: boss was gone for 60 s' (using its name and grace); a TaskCancel says 'cancelled by boss', and the worker's activity reports the same reason. An agent that stops on purpose tells its peers first: the tasks it runs for them fail at once, saying it stopped, and the tasks it gave them are cancelled except steps kept for restart (PLAN-2).",
       "tests": [
         "agents::tasks_survive_a_dropped_connection_when_the_peer_comes_back_in_time",
         "agents::a_served_task_runs_once_through_replacement_and_repeated_disconnects",
@@ -1427,7 +1429,21 @@
         "lib::awake::a_timeout_counts_only_awake_time_and_lets_work_that_ends_in_time_finish",
         "lib::awake::a_timeout_leaves_out_the_time_its_condition_holds_and_work_that_ends_first_wins",
         "lib::agent::an_old_disconnect_cannot_report_or_expire_a_newer_disconnect",
+        "lib::agent::only_plan_steps_get_the_longer_awake_reconnect_grace",
         "agents::a_requester_gone_past_the_task_grace_stops_its_tasks_with_a_reason"
+      ]
+    },
+    {
+      "id": "NET-9",
+      "area": "network",
+      "claim": "A task with a step origin keeps running within its own limits for up to 24 h without its requester, and its result is kept for 24 h after it finishes, even past the ordinary task grace. A re-sent request gets the latest progress or the kept result without a second run, including after a requester restart. A running step not asked for again within 2 min of reconnecting stops with 'stopped: boss no longer waits for it'; one whose requester stays away for 24 h stops with 'stopped: boss was gone for 24 h'. The requester waits up to 900 s of awake time for a disconnected worker to come back before failing its plan step, reporting 'lost the connection to worker; waiting up to 900 s for it to come back'. Other tasks keep their ordinary grace and cache (NET-7).",
+      "tests": [
+        "agents::a_restarted_requester_gets_the_same_plan_steps_progress_and_result",
+        "agents::reconnecting_stops_only_the_plan_steps_the_requester_does_not_send_again",
+        "agents::a_plan_step_stops_when_its_requester_does_not_come_back",
+        "lib::agent::a_replaced_connection_cannot_renew_a_plan_step",
+        "lib::agent::only_plan_steps_get_the_longer_awake_reconnect_grace",
+        "lib::agent::plan_step_results_outlast_the_ordinary_cache_and_expire_after_a_day"
       ]
     },
     {
