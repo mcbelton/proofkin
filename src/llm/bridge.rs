@@ -26,6 +26,8 @@ struct Request<'a> {
     access: Access,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     question_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    review_files: bool,
     model: Option<&'a str>,
     /// The reasoning effort (see [`crate::models::EFFORTS`]); the bridge maps it to what
     /// each SDK takes.
@@ -158,6 +160,17 @@ impl Bridge {
         access: Access,
         mcp: &BTreeMap<String, McpServer>,
     ) -> Result<Ran> {
+        self.run_task(task, cwd, access, mcp, false).await
+    }
+
+    pub(super) async fn run_task(
+        &self,
+        task: &LlmTask,
+        cwd: &Path,
+        access: Access,
+        mcp: &BTreeMap<String, McpServer>,
+        review_files: bool,
+    ) -> Result<Ran> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -173,7 +186,9 @@ impl Bridge {
             prompt: &task.prompt,
             cwd,
             access,
-            question_only: task.question_only,
+            // An older bridge must still disable Codex's shell for a review.
+            question_only: task.question_only || (review_files && task.provider == Provider::Codex),
+            review_files,
             model: task.model.as_deref(),
             effort: task.effort.as_deref(),
             mcp: mcp

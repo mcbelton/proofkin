@@ -11,11 +11,12 @@
 // stdout is reserved for protocol lines; all logging goes to stderr.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { open, readFile, readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 
 console.log = console.info = console.debug = (...args) => console.error(...args);
 
@@ -180,12 +181,12 @@ export function mcpRefusal(mcp, tool) {
 const TAG = "external_content";
 
 /** `body` in an `<external_content source="...">` envelope it can't close or reopen. */
-export function externalContent(source, body) {
+export function externalContent(source, body, trim = true) {
   const label = String(source).replace(/[^\p{L}\p{N} :._\-/@]/gu, "_").slice(0, 120);
   const text = String(body)
     .replace(/<\s*\/\s*external_content\b[^>]*>/gi, `<\\/${TAG}>`)
     .replace(/<\s*external_content\b/gi, `<\\${TAG}`);
-  return `<${TAG} source="${label}">\n${text.trimEnd()}\n</${TAG}>`;
+  return `<${TAG} source="${label}">\n${trim ? text.trimEnd() : text}\n</${TAG}>`;
 }
 
 /** A tool's output with every text the model reads in an envelope. */
@@ -248,7 +249,7 @@ export function claudeEffort(effort) {
   return effort === "minimal" ? "low" : ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined;
 }
 
-async function runClaude({ prompt, cwd, model, effort, access, mcp, question_only }, abortController) {
+async function runClaude({ prompt, cwd, model, effort, access, mcp, question_only, review_files }, abortController) {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
   const servers = claudeMcp(mcp);
   const checkTransportTimeout = mcp?.["proofkin-checks"]?.timeout;
@@ -286,7 +287,7 @@ async function runClaude({ prompt, cwd, model, effort, access, mcp, question_onl
       effort: level,
       // Deny anything not pre-approved; no user/project settings can widen it.
       permissionMode: "dontAsk",
-      tools: question_only ? [] : undefined,
+      tools: question_only ? [] : review_files ? READ : undefined,
       allowedTools: [...(question_only ? [] : CLAUDE_TOOLS[access]), ...servers.allowed],
       disallowedTools: ["WebFetch", "WebSearch", "Task"],
       settingSources: [],
@@ -407,7 +408,76 @@ async function codexSessionModel(thread, startedAt) {
   return undefined;
 }
 
-async function runCodexQuestion({ prompt, cwd, model, effort }, signal, launch) {
+const REVIEW_FILE = /^(?:patches\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}\.diff|results\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}\.md)$/;
+const REVIEW_CHUNK_BYTES = 16_384;
+
+async function readReviewFile(cwd, { path, offset = 0 } = {}) {
+  if (typeof path !== "string" || !REVIEW_FILE.test(path) || pathRefusal(cwd, path)) {
+    throw new Error("read only the listed patches and results in the review folder");
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("offset must be a nonnegative byte index");
+  const file = await open(join(cwd, path), "r");
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || offset > stat.size) throw new Error("not a file or offset past the end");
+    const buffer = Buffer.alloc(REVIEW_CHUNK_BYTES + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+    let length = Math.min(bytesRead, REVIEW_CHUNK_BYTES);
+    // Leave the next UTF-8 character for the next chunk rather than splitting it.
+    if (length < bytesRead) {
+      while ((buffer[length] & 0xc0) === 0x80) length--;
+    }
+    const end = offset + length;
+    const next = end < stat.size ? `Continue at offset ${end}.` : "End of file.";
+    return [
+      { type: "text", text: `Read bytes ${offset} to ${end} (exclusive) of ${stat.size}. ${next}` },
+      { type: "text", text: externalContent(path, buffer.toString("utf8", 0, length), false) },
+    ];
+  } finally {
+    await file.close();
+  }
+}
+
+// Without a shell Codex needs a local MCP tool to read its review files.
+async function serveReviewFiles(cwd) {
+  const tool = {
+    name: "read_review_file",
+    description: "Read a chunk of a listed sign-off review file. Continue at the returned offset until EOF.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, offset: { type: "integer", minimum: 0 } },
+      required: ["path"],
+      additionalProperties: false,
+    },
+  };
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) continue; // Notifications have no reply.
+    const response = { jsonrpc: "2.0", id };
+    if (method === "initialize") {
+      response.result = {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "proofkin-review-files", version: "1" },
+      };
+    } else if (method === "tools/list") {
+      response.result = { tools: [tool] };
+    } else if (method === "ping") {
+      response.result = {};
+    } else if (method === "tools/call" && params?.name === tool.name) {
+      try {
+        response.result = { content: await readReviewFile(cwd, params.arguments) };
+      } catch (error) {
+        response.result = { isError: true, content: [{ type: "text", text: error.message }] };
+      }
+    } else {
+      response.error = { code: -32601, message: "Tool or method not available" };
+    }
+    reply(response);
+  }
+}
+
+async function runCodexQuestion({ prompt, cwd, model, effort, review_files }, signal, launch) {
   // The SDK exposes configuration overrides, but --ignore-user-config is an exec
   // flag. Overrides alone merge with the user's MCP servers, hooks and other settings.
   const args = ["exec", "--json", "--ignore-user-config", "--cd", cwd, "--skip-git-repo-check",
@@ -416,6 +486,15 @@ async function runCodexQuestion({ prompt, cwd, model, effort }, signal, launch) 
     "-c", 'web_search="disabled"', "-c", "sandbox_workspace_write.network_access=false",
     "-c", "features.shell_tool=false", "-c", "features.unified_exec=false",
     "-c", "features.apply_patch_freeform=false"];
+  if (review_files) {
+    const reader = [fileURLToPath(import.meta.url), "--review-files", cwd];
+    args.push(
+      "-c", "features.apps=false",
+      "-c", `mcp_servers.review_files.command=${JSON.stringify(process.execPath)}`,
+      "-c", `mcp_servers.review_files.args=${JSON.stringify(reader)}`,
+      "-c", "mcp_servers.review_files.required=true",
+    );
+  }
   if (model) args.push("--model", model);
   if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
   args.push("-"); // Pass the question as stdin, never as an option or a shell command.
@@ -474,6 +553,9 @@ export async function runCodex(request, abortController, {
 } = {}) {
   const { prompt, cwd, model, effort, access, mcp, question_only } = request;
   if (Object.keys(mcp ?? {}).length > 0) throw new Error("Codex tasks can't use MCP servers here");
+  if (request.review_files && (access !== "read-only" || !question_only)) {
+    throw new Error("a Codex sign-off review requires a shell-free, read-only session");
+  }
   if (question_only) return runCodexQuestion(request, abortController.signal, launch);
   const { Codex } = await loadSdk();
   codex ??= new Codex({
@@ -527,6 +609,9 @@ async function handle(line) {
     const run = PROVIDERS[provider];
     if (!run) throw new Error(`unknown provider: ${provider}`);
     if (!CLAUDE_TOOLS[access]) throw new Error(`unknown access: ${access}`);
+    if (request.review_files && (access !== "read-only" || Object.keys(request.mcp ?? {}).length)) {
+      throw new Error("sign-off reviews can only read files in their review folder");
+    }
     const { text, model, effort, usage } = await run(request, controller);
     reply({ id, ok: true, text, model: model || undefined, effort: effort || undefined, usage });
   } catch (err) {
@@ -537,7 +622,9 @@ async function handle(line) {
 }
 
 // Tests import this module for its policy functions and set PROOFKIN_BRIDGE_IMPORT_ONLY.
-if (!process.env.PROOFKIN_BRIDGE_IMPORT_ONLY && !process.env.P2PAGENTS_BRIDGE_IMPORT_ONLY) {
+if (process.argv[2] === "--review-files") {
+  await serveReviewFiles(process.argv[3]);
+} else if (!process.env.PROOFKIN_BRIDGE_IMPORT_ONLY && !process.env.P2PAGENTS_BRIDGE_IMPORT_ONLY) {
   createInterface({ input: process.stdin }).on("line", (line) => {
     if (line.trim()) handle(line);
   });
