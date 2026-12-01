@@ -711,6 +711,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
+| `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
@@ -1112,6 +1113,20 @@ sign-off in the plan is approved. It checks GitHub again and pins the merge to t
 head commit. If it can't merge, the step says why and waits for you. The boss tries each
 ready head once; a later commit can be tried when it is ready. It comments on automatic
 merges and records them in the feed and audit log.
+
+#### Keeping the machine awake
+
+While this agent has a plan running or is doing a task for a peer, it prevents idle
+sleep. It never keeps the display on, and lets the machine sleep two minutes after the
+last work ends. By default it does this only when plugged in, checking the power source
+every minute while needed. A machine without a battery counts as plugged in.
+
+Change **Keep this machine awake** in the **Plans** card, which shows whether the agent
+is keeping the machine awake and why. Or use `proofkin plans keep-awake off --profile boss`
+to turn it off, `plugged-in` to restore the default, or `always` to keep it awake on
+battery too. Microsoft warns that staying awake on a Windows Modern Standby laptop can
+drain its battery quickly, even with the lid closed. On Linux, keeping the machine awake
+requires `systemd-inhibit`.
 
 #### Plans learn from their runs
 

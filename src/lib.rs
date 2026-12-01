@@ -21,6 +21,7 @@ pub mod gh_auth;
 pub mod github;
 pub mod invite;
 pub mod join;
+pub mod keep_awake;
 pub mod knowledge;
 pub mod llm;
 pub mod mcp;

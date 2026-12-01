@@ -296,6 +296,22 @@ impl PlanMerge {
     }
 }
 
+/// When Proofkin may prevent idle system sleep while it has work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeepAwake {
+    #[default]
+    PluggedIn,
+    Always,
+    Off,
+}
+
+impl KeepAwake {
+    fn is_plugged_in(&self) -> bool {
+        *self == Self::PluggedIn
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +329,8 @@ pub struct ProfileConfig {
     /// Don't automatically resume plans that stop for a machine reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_resume_off: bool,
+    #[serde(default, skip_serializing_if = "KeepAwake::is_plugged_in")]
+    pub keep_awake: KeepAwake,
     /// Let the boss's model answer local plan sign-offs for the owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate_signoffs: bool,
@@ -522,6 +540,13 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.auto_resume_off = !enabled;
+        profile.write_config()
+    }
+
+    pub fn set_keep_awake(&self, mode: KeepAwake) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.keep_awake = mode;
         profile.write_config()
     }
 

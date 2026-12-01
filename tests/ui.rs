@@ -4124,6 +4124,122 @@ async fn resume_feed(page: &ChatPage) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn the_keep_awake_card_round_trips_mode_and_updates_its_work_counts() {
+    use proofkin::profile::KeepAwake;
+
+    async fn counts(events: &mut Lines<BufReader<TcpStream>>, plans: usize, tasks: usize) {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let update = next_chat_event(events, false).await;
+                if update["type"] == "keep-awake"
+                    && update["keep_awake"]
+                        == json!({
+                            "mode": "off", "status": "off", "plans": plans, "peer_tasks": tasks,
+                        })
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the Plans card received its new work counts");
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (peer, _events) = auto_resume_worker(&profile, "peer", SecretKey::generate(), Echo).await;
+    let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.keep_awake_profile = Some(profile.clone());
+    config.executor = Some(Arc::new(Echo));
+    config
+        .trust
+        .allow(signoff_peer_with("peer", peer.id(), Access::Full));
+    config.shares.add("app", home.path(), Access::Full).unwrap();
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let server = ui::start(
+        agent.clone(),
+        events,
+        UiInfo {
+            profile: profile.clone(),
+            network: Network::Local,
+            serving: true,
+            access: Access::Full,
+            workspace: home.path().to_path_buf(),
+            providers: vec![Provider::Copilot],
+            accounts: Vec::new(),
+            workers: None,
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (address, token) = server.url.split_once("/#t=").unwrap();
+    let port = address.rsplit_once(':').unwrap().1.parse().unwrap();
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+    let path = "/api/plans/keep-awake";
+    let initial = page.call("GET", path, None).await;
+    assert_eq!(initial.status, 200);
+    assert_eq!(initial.json()["mode"], "plugged-in");
+    let invalid = page
+        .call("PUT", path, Some(json!({ "mode": "screen" })))
+        .await;
+    assert_eq!(invalid.status, 400);
+    assert!(invalid.json()["error"].is_string());
+    for (name, mode) in [
+        ("always", KeepAwake::Always),
+        ("plugged-in", KeepAwake::PluggedIn),
+        ("off", KeepAwake::Off),
+    ] {
+        let saved = page.call("PUT", path, Some(json!({ "mode": name }))).await;
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        assert_eq!(saved.json()["mode"], name);
+        assert_eq!(page.call("GET", path, None).await.json(), saved.json());
+        assert_eq!(profile.reload().unwrap().config.keep_awake, mode);
+    }
+    let idle = page.call("GET", path, None).await;
+    assert_eq!(
+        idle.json(),
+        json!({ "mode": "off", "status": "off", "plans": 0, "peer_tasks": 0 })
+    );
+    page.agent.connect(peer.addr()).await.unwrap();
+    wait_until("the requesting peer sees the boss", || {
+        peer.peers()
+            .iter()
+            .any(|connected| connected.id == page.agent.id())
+    })
+    .await;
+    let mut events = page.events("/api/events").await;
+    auto_resume_plan(&page, "first approve @me Ready?").await;
+    let approval = open_signoff(&page).await;
+    counts(&mut events, 1, 0).await;
+
+    let mut task = LlmTask::new(Provider::Copilot, "hang");
+    task.share = Some("app".into());
+    let task = peer.send_task(page.agent.id(), task, None).unwrap();
+    counts(&mut events, 1, 1).await;
+    drop(task);
+    counts(&mut events, 1, 0).await;
+
+    let approved = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    counts(&mut events, 0, 0).await;
+    drop(events);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    peer.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
     use proofkin::runs::RunRecord;
 

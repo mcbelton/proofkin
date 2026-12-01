@@ -30,7 +30,7 @@ use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, Outcome};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::plan::{ANY_SQUAD, Plan, RunCancellation, SquadStore, StepState};
-use crate::profile::{Profile, validate_name};
+use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
 use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
@@ -1125,6 +1125,7 @@ async fn start_inner(
     start_scheduler(&shared);
     settle_tracked_runs(&shared);
     watch_workers(&shared);
+    watch_keep_awake(&shared);
     releases::start(&shared);
 
     let pump = shared.clone();
@@ -1353,6 +1354,10 @@ async fn start_inner(
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/audit", get(audit))
         .route("/api/plans", post(create_plan))
+        .route(
+            "/api/plans/keep-awake",
+            get(keep_awake_setting).put(change_keep_awake_setting),
+        )
         .route(
             "/api/plans/auto-resume",
             get(auto_resume_setting).put(change_auto_resume_setting),
@@ -1706,6 +1711,26 @@ fn watch_workers(shared: &AppState) {
                 );
             }
             pump.send(json!({ "type": "workers" }));
+        }
+    });
+}
+
+fn watch_keep_awake(shared: &AppState) {
+    let Some(mut updates) = shared
+        .agent
+        .keep_awake()
+        .map(crate::keep_awake::Keeper::subscribe)
+    else {
+        return;
+    };
+    let shared = Arc::downgrade(shared);
+    tokio::spawn(async move {
+        while updates.changed().await.is_ok() {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let status = *updates.borrow_and_update();
+            shared.send(json!({ "type": "keep-awake", "keep_awake": status }));
         }
     });
 }
@@ -2826,6 +2851,38 @@ async fn change_auto_resume_setting(
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepAwakeSetting {
+    mode: KeepAwake,
+}
+
+async fn keep_awake_setting(
+    State(s): State<AppState>,
+) -> Result<Json<crate::keep_awake::Snapshot>, ApiError> {
+    if let Some(keeper) = s.agent.keep_awake()
+        && let Some(snapshot) = keeper.refresh().await
+    {
+        return Ok(Json(snapshot));
+    }
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(crate::keep_awake::Snapshot::unavailable(
+        profile.config.keep_awake,
+    )))
+}
+
+async fn change_keep_awake_setting(
+    State(s): State<AppState>,
+    body: Result<Json<KeepAwakeSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<crate::keep_awake::Snapshot>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    s.info
+        .profile
+        .set_keep_awake(setting.mode)
+        .map_err(bad_request)?;
+    keep_awake_setting(State(s)).await
+}
+
 async fn delegate_setting(State(shared): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = shared.info.profile.reload().map_err(bad_request)?;
     Ok(Json(json!({ "enabled": profile.config.delegate_signoffs })))
@@ -3212,6 +3269,7 @@ async fn run_plan_here(
     progress: PlanProgress,
     launch: PlanLaunch,
 ) -> crate::schedule::Outcome {
+    let _awake = shared.agent.plan_in_progress();
     let PlanLaunch {
         cancellation,
         saved,

@@ -194,6 +194,42 @@ fn plan_draft_passes_the_model_and_effort_flags_to_the_bridge_and_refuses_bad_va
 }
 
 #[test]
+fn plans_keep_awake_round_trips_the_profile_setting() {
+    use proofkin::profile::KeepAwake;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    profile.set_auto_resume(false).unwrap();
+    assert_eq!(
+        profile.reload().unwrap().config.keep_awake,
+        KeepAwake::PluggedIn
+    );
+    for (setting, mode) in [
+        ("always", KeepAwake::Always),
+        ("off", KeepAwake::Off),
+        ("plugged-in", KeepAwake::PluggedIn),
+    ] {
+        let output = Command::new(EXE)
+            .envs([("PROOFKIN_HOME", home.path())])
+            .args(["plans", "keep-awake", setting, "--profile", "boss"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let saved = profile.reload().unwrap().config;
+        assert_eq!(saved.keep_awake, mode);
+        assert!(
+            saved.auto_resume_off,
+            "the CLI preserves other profile settings"
+        );
+    }
+}
+
+#[test]
 fn plans_auto_resume_changes_the_live_profile_setting() {
     let home = tempfile::tempdir().unwrap();
     let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
