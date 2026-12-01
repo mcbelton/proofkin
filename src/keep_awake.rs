@@ -6,7 +6,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 use crate::profile::{KeepAwake, Profile};
 
@@ -54,7 +55,7 @@ enum Power {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Status {
+pub(crate) enum Status {
     Off,
     Idle,
     Holding,
@@ -78,10 +79,10 @@ fn decide(mode: KeepAwake, power: Power, work: Work, holding: bool, now: Instant
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Snapshot {
-    mode: KeepAwake,
-    status: Status,
-    plans: usize,
-    peer_tasks: usize,
+    pub(crate) mode: KeepAwake,
+    pub(crate) status: Status,
+    pub(crate) plans: usize,
+    pub(crate) peer_tasks: usize,
 }
 
 impl Snapshot {
@@ -104,9 +105,66 @@ impl Snapshot {
     }
 }
 
+/// Warn once until the machine is held awake again or the agent goes idle.
+#[derive(Default)]
+pub(crate) struct SleepWarnings {
+    warned: bool,
+}
+
+impl SleepWarnings {
+    pub(crate) fn update(&mut self, snapshot: Snapshot) -> Option<String> {
+        let Snapshot {
+            mode,
+            status,
+            plans,
+            peer_tasks,
+        } = snapshot;
+        let reason = match status {
+            Status::Holding | Status::Idle => {
+                self.warned = false;
+                return None;
+            }
+            Status::Off => return None,
+            Status::Battery => "This machine runs on battery",
+            Status::PowerUnknown => "This machine may be on battery",
+            Status::Unavailable => "Proofkin couldn't keep this machine awake",
+        };
+        if self.warned || mode != KeepAwake::PluggedIn || (plans == 0 && peer_tasks == 0) {
+            return None;
+        }
+        let mut work = Vec::new();
+        match plans {
+            0 => {}
+            1 => work.push("1 plan".into()),
+            n => work.push(format!("{n} plans")),
+        }
+        match peer_tasks {
+            0 => {}
+            1 => work.push("1 task for a peer".into()),
+            n => work.push(format!("{n} tasks for peers")),
+        }
+        let work = work.join(" and ");
+        let them = match (plans, peer_tasks) {
+            (1, 0) => "the plan",
+            (0, 1) => "the task",
+            _ => "them",
+        };
+        let advice = if status == Status::Unavailable {
+            "You can try keeping it awake on battery."
+        } else {
+            "Plug it in, or keep it awake on battery."
+        };
+        self.warned = true;
+        Some(format!(
+            "{reason} with {work} running; it may sleep and stop {them}. {advice}"
+        ))
+    }
+}
+
 enum Update {
     Started(Kind),
     Finished(Kind, Instant),
+    Watch(UnboundedSender<Snapshot>),
     Refresh(oneshot::Sender<Snapshot>),
     Stop,
 }
@@ -134,7 +192,6 @@ impl Drop for WorkGuard {
 
 pub(crate) struct Keeper {
     updates: mpsc::Sender<Update>,
-    status: watch::Receiver<Snapshot>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -149,20 +206,21 @@ impl Keeper {
         start_request: impl FnMut() -> io::Result<platform::Request> + Send + 'static,
     ) -> io::Result<Self> {
         let (updates, rx) = mpsc::channel();
-        let (tx, status) = watch::channel(Snapshot::unavailable(profile.config.keep_awake));
         // Windows holds and clears execution state on this same thread, not a Tokio worker.
         let thread = thread::Builder::new()
             .name("proofkin-keep-awake".into())
-            .spawn(move || supervise(profile, rx, tx, available, start_request))?;
+            .spawn(move || supervise(profile, rx, available, start_request))?;
         Ok(Self {
             updates,
-            status,
             thread: Mutex::new(Some(thread)),
         })
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Snapshot> {
-        self.status.clone()
+    /// The UI needs every transition: even a brief return to idle rearms its warning.
+    pub(crate) fn watch(&self) -> UnboundedReceiver<Snapshot> {
+        let (tx, rx) = unbounded_channel();
+        let _ = self.updates.send(Update::Watch(tx));
+        rx
     }
 
     pub(crate) async fn refresh(&self) -> Option<Snapshot> {
@@ -190,10 +248,11 @@ impl Drop for Keeper {
 fn supervise(
     profile: Profile,
     updates: mpsc::Receiver<Update>,
-    snapshot: watch::Sender<Snapshot>,
     available: bool,
     mut start_request: impl FnMut() -> io::Result<platform::Request>,
 ) {
+    let mut watcher: Option<UnboundedSender<Snapshot>> = None;
+    let mut previous = None;
     let mut work = Work::default();
     let mut mode = profile.config.keep_awake;
     let mut power = Power::Unknown;
@@ -257,11 +316,12 @@ fn supervise(
             retry_at = now;
         }
         let current = Snapshot::new(mode, status, work);
-        snapshot.send_if_modified(|previous| {
-            let changed = *previous != current;
-            *previous = current;
-            changed
-        });
+        if previous != Some(current) {
+            previous = Some(current);
+            if watcher.as_ref().is_some_and(|tx| tx.send(current).is_err()) {
+                watcher = None;
+            }
+        }
         if let Some(reply) = reply.take() {
             let _ = reply.send(current);
         }
@@ -285,6 +345,10 @@ fn supervise(
                 if !work.active() {
                     work.idle_until = Some(when + GRACE);
                 }
+            }
+            Ok(Update::Watch(tx)) => {
+                watcher = Some(tx);
+                previous = None;
             }
             Ok(Update::Refresh(tx)) => reply = Some(tx),
             Ok(Update::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -552,6 +616,87 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleep_warning_needs_active_work_and_plugged_in_mode() {
+        let mut warnings = SleepWarnings::default();
+        let battery = Snapshot {
+            mode: KeepAwake::PluggedIn,
+            status: Status::Battery,
+            plans: 0,
+            peer_tasks: 0,
+        };
+        for status in [Status::Battery, Status::PowerUnknown, Status::Unavailable] {
+            assert_eq!(warnings.update(Snapshot { status, ..battery }), None);
+            for mode in [KeepAwake::Off, KeepAwake::Always] {
+                assert_eq!(
+                    warnings.update(Snapshot {
+                        mode,
+                        status,
+                        plans: 1,
+                        ..battery
+                    }),
+                    None
+                );
+            }
+        }
+        assert!(
+            warnings
+                .update(Snapshot {
+                    plans: 1,
+                    ..battery
+                })
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn sleep_risks_share_one_warning_until_idle_and_include_work_for_peers() {
+        let mut warnings = SleepWarnings::default();
+        let unknown = Snapshot {
+            mode: KeepAwake::PluggedIn,
+            status: Status::PowerUnknown,
+            plans: 0,
+            peer_tasks: 1,
+        };
+        assert_eq!(
+            warnings.update(unknown).as_deref(),
+            Some(concat!(
+                "This machine may be on battery with 1 task for a peer running; it may sleep ",
+                "and stop the task. Plug it in, or keep it awake on battery."
+            ))
+        );
+        let unavailable = Snapshot {
+            status: Status::Unavailable,
+            plans: 1,
+            ..unknown
+        };
+        assert_eq!(warnings.update(unavailable), None);
+        assert_eq!(
+            warnings.update(Snapshot {
+                mode: KeepAwake::Off,
+                status: Status::Off,
+                ..unavailable
+            }),
+            None
+        );
+        assert_eq!(warnings.update(unavailable), None, "off didn't rearm it");
+        assert_eq!(
+            warnings.update(Snapshot {
+                status: Status::Idle,
+                peer_tasks: 0,
+                ..unknown
+            }),
+            None
+        );
+        assert_eq!(
+            warnings.update(unavailable).as_deref(),
+            Some(concat!(
+                "Proofkin couldn't keep this machine awake with 1 plan and 1 task for a peer ",
+                "running; it may sleep and stop them. You can try keeping it awake on battery."
+            ))
+        );
+    }
 
     #[test]
     fn keep_awake_requires_eligible_work_and_lingers_for_two_minutes() {

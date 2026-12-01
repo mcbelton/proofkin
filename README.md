@@ -1143,6 +1143,14 @@ battery too. Microsoft warns that staying awake on a Windows Modern Standby lapt
 drain its battery quickly, even with the lid closed. On Linux, keeping the machine awake
 requires `systemd-inhibit`.
 
+If the machine runs on battery, its power source is unknown, or Proofkin can't keep it
+awake while a plan or peer task is running, the feed warns that sleep could stop the
+work. Choose **Keep awake on battery** in the warning to set `always`. The warning is
+shown once until the agent is keeping the machine awake or is idle again, and never
+with `always` or `off`. If you turned on sign-off notices (`proofkin workiq notices mail`
+or `proofkin workiq notices teams`), the same warning goes there once too. It includes
+work counts, not work contents, and doesn't interrupt the work.
+
 #### Plans learn from their runs
 
 When a plan finishes without being cancelled, the boss's own model writes up to five

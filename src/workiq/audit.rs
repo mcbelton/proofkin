@@ -64,8 +64,8 @@ pub enum Purpose {
     ChatAsk,
     /// A command the owner ran.
     Command,
-    /// A sign-off notice in Microsoft 365 (docs/work-iq.md, section 7): for a plan's sign-off,
-    /// its run (whose budget counts it) and step.
+    /// A notice in Microsoft 365 (docs/work-iq.md, section 7). For a plan's sign-off,
+    /// includes its run (whose budget counts it) and step.
     Notice {
         run: Option<String>,
         step: Option<String>,
