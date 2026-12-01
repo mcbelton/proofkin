@@ -121,14 +121,17 @@ pub enum Message {
         task_id: u64,
         progress: Progress,
     },
-    /// How busy the sender is with peers' tasks (sent when it changes): tasks running
-    /// and waiting for a slot, how many run at once, and how many are the receiver's.
+    /// How busy the sender is with peers' tasks (sent when it changes).
     Load {
         running: u32,
         queued: u32,
         slots: u32,
+        /// How many running or queued tasks are the receiver's.
         #[serde(default)]
         yours: u32,
+        /// Tasks waiting outside a slot, without any task details.
+        #[serde(default, skip_serializing_if = "WaitCounts::is_empty")]
+        waiting: WaitCounts,
         /// Shared by the agents using this Proofkin home. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<MachineInfo>,
@@ -219,6 +222,21 @@ pub enum UpgradeStatus {
     Installed,
     Restarting,
     RestartFailed { reason: String },
+}
+
+/// Counts of tasks waiting for something outside the serving agent, by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaitCounts {
+    pub github: u32,
+    pub owner: u32,
+    pub team: u32,
+}
+
+impl WaitCounts {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A report for one Proofkin home, not just for the peer sending it.
@@ -634,16 +652,39 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), with_model);
         let load = r#"{"type":"load","running":2,"queued":1,"slots":2}"#;
+        let empty = serde_json::from_str::<Message>(load).unwrap();
         assert_eq!(
-            serde_json::from_str::<Message>(load).unwrap(),
+            empty,
             Message::Load {
                 running: 2,
                 queued: 1,
                 slots: 2,
                 yours: 0,
+                waiting: WaitCounts::default(),
                 machine: None,
             }
         );
+        let empty_json = serde_json::to_value(empty).unwrap();
+        assert!(empty_json.get("waiting").is_none());
+
+        let with_waits = Message::Load {
+            running: 1,
+            queued: 0,
+            slots: 2,
+            yours: 1,
+            waiting: WaitCounts {
+                github: 2,
+                owner: 1,
+                team: 3,
+            },
+            machine: None,
+        };
+        let json = serde_json::to_value(&with_waits).unwrap();
+        assert_eq!(
+            json["waiting"],
+            serde_json::json!({"github": 2, "owner": 1, "team": 3})
+        );
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), with_waits);
     }
 
     #[test]

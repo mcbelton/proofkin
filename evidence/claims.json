@@ -1449,6 +1449,17 @@
       "live": ["boss saw live what worker1 was doing on its step"]
     },
     {
+      "id": "LIVE-2",
+      "area": "live status",
+      "claim": "Serving agents report counts of tasks waiting on GitHub, for the owner, or on the team, without task details and without counting tasks that hold or queue for a slot. Connected peers and Squads distinguish those waits from idle and busy slots; their titles show the requester's own latest task progress, including steps in named folders. Older peers still connect and a task of yours keeps their badge from saying idle.",
+      "tests": [
+        "lib::protocol::progress_load_and_origins_keep_older_peers_working",
+        "pull_updates::pull_request_steps_report_owner_and_github_waits_except_during_ci_fixes",
+        "ui::peer_badges_show_work_waiting_outside_task_slots",
+        "ui::the_squads_card_and_peer_choices_list_the_built_in_any"
+      ]
+    },
+    {
       "id": "NET-7",
       "area": "network",
       "claim": "A dropped connection doesn't fail ordinary tasks at once: they say they are reconnecting, and run once through repeated reconnects and replacements within the task grace (60 s of awake time by default, NET-8), their results arriving over the new connection. A requester that stays gone stops its ordinary tasks with 'stopped: boss was gone for 60 s' (using its name and grace); a TaskCancel says 'cancelled by boss', and the worker's activity reports the same reason. An agent that stops on purpose tells its peers first: the tasks it runs for them fail at once, saying it stopped, and the tasks it gave them are cancelled except steps kept for restart (PLAN-2).",

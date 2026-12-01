@@ -23,7 +23,9 @@ use crate::evidence::{
 };
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::protocol::{ALPN, MachineInfo, Message, Origin, Phase, Progress, write_message};
+use crate::protocol::{
+    ALPN, MachineInfo, Message, Origin, Phase, Progress, WaitCounts, write_message,
+};
 use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait, failed_checks};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
 use crate::pulls::{
@@ -525,8 +527,10 @@ pub struct PeerLoad {
     pub running: u32,
     pub queued: u32,
     pub slots: u32,
-    /// Of those, this agent's.
+    /// Running or queued tasks that are this agent's.
     pub yours: u32,
+    #[serde(skip_serializing_if = "WaitCounts::is_empty")]
+    pub waiting: WaitCounts,
 }
 
 /// An approval request waiting for this agent's user.
@@ -851,6 +855,28 @@ impl Drop for Place<'_> {
     }
 }
 
+/// A served task's wait outside the agent, suspended while it holds or queues for a slot.
+struct OutsideWait<'a> {
+    inner: &'a Inner,
+    id: TaskId,
+}
+
+impl OutsideWait<'_> {
+    fn set(&self, kind: WaitKind) {
+        self.inner.update_slots(|slots| {
+            slots.waiting.insert(self.id, kind);
+        });
+    }
+}
+
+impl Drop for OutsideWait<'_> {
+    fn drop(&mut self) {
+        self.inner.update_slots(|slots| {
+            slots.waiting.remove(&self.id);
+        });
+    }
+}
+
 /// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
 /// the result arrives (and withdraws a local approval request).
 struct CancelOnDrop {
@@ -1006,10 +1032,17 @@ struct HeldTask {
     _machine: Option<RunningTask>,
 }
 
+enum WaitKind {
+    Github,
+    Owner,
+    Team,
+}
+
 #[derive(Default)]
 struct Slots {
     queue: VecDeque<WaitingTask>,
     holding: HashMap<TaskId, HeldTask>,
+    waiting: HashMap<TaskId, WaitKind>,
     machine: Option<MachineInfo>,
     machine_load_failed: bool,
 }
@@ -1112,6 +1145,17 @@ impl Slots {
             .chain(self.holding.keys())
             .filter(|(p, _)| p == peer)
             .count();
+        let mut waiting = WaitCounts::default();
+        for (id, kind) in &self.waiting {
+            if self.holding.contains_key(id) || self.queue.iter().any(|task| task.id == *id) {
+                continue;
+            }
+            match kind {
+                WaitKind::Github => waiting.github += 1,
+                WaitKind::Owner => waiting.owner += 1,
+                WaitKind::Team => waiting.team += 1,
+            }
+        }
         Message::Load {
             running: self.holding.len() as u32,
             queued: self.queue.len() as u32,
@@ -1121,6 +1165,7 @@ impl Slots {
                 0
             },
             yours: yours as u32,
+            waiting,
             machine: self.machine.clone(),
         }
     }
@@ -4581,6 +4626,7 @@ impl Inner {
             team: false,
         });
         let work = async {
+            let waiting = self.wait_outside(id, task_id, WaitKind::Github);
             // Only the sign-offs that check out go on the pull request.
             let mut checked = ask.clone();
             checked.signoffs.retain(|s| s.checks_out(&id.to_string()));
@@ -4596,6 +4642,7 @@ impl Inner {
                 && resume.is_none()
                 && pulls.find(&share.name, &checked).await?.is_none()
             {
+                waiting.set(WaitKind::Owner);
                 self.send_progress(
                     id,
                     task_id,
@@ -4662,6 +4709,7 @@ impl Inner {
                     by: self.name.clone(),
                     note,
                 });
+                waiting.set(WaitKind::Github);
             }
             self.send_progress(
                 id,
@@ -4730,6 +4778,7 @@ impl Inner {
                     ask.retry_profile.as_deref().unwrap_or(from),
                 )
                 .await;
+            drop(waiting);
             let merged = state == "MERGED";
             let plural =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -6405,9 +6454,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 None => (share.team.clone().unwrap_or_default(), Vec::new()),
             };
-            let mut outcome = runner
-                .run(&agent, &template, task, request, *id, observe)
-                .await?;
+            let mut outcome = {
+                let _waiting = self.wait_outside(id, task_id, WaitKind::Team);
+                runner
+                    .run(&agent, &template, task, request, *id, observe)
+                    .await?
+            };
             for note in notes {
                 outcome.output = format!("{}\n\n{note}", outcome.output.trim_end());
             }
@@ -6568,14 +6620,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 &plan,
                 asked.as_deref().map(|note| (rounds, note)),
             );
-            let answer = self
-                .ask_own_user(ApprovalAsk {
+            let answer = {
+                let _waiting = self.wait_outside(id, task_id, WaitKind::Owner);
+                self.ask_own_user(ApprovalAsk {
                     title: format!("Run this team plan for {from}?"),
                     text,
                     changes,
                     ..ApprovalAsk::default()
                 })
-                .await?;
+                .await?
+            };
             if answer.ok {
                 break (plan, model, Some(rounds));
             }
@@ -6603,6 +6657,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let by = crate::team::written_by(&self.name, provider, model.as_deref(), from, approved);
         let notes = std::iter::once(format!("{by}.")).chain(kept).collect();
         Ok((format!("// {by}\n{plan}"), notes))
+    }
+
+    fn wait_outside(&self, peer: &EndpointId, task_id: u64, kind: WaitKind) -> OutsideWait<'_> {
+        let waiting = OutsideWait {
+            inner: self,
+            id: (*peer, task_id),
+        };
+        waiting.set(kind);
+        waiting
     }
 
     /// Waits for an agent slot and, for editing work, room in its folder.
@@ -6639,9 +6702,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         self.announce_load(&slots);
     }
 
+    fn reports_load(&self) -> bool {
+        self.executor.is_some()
+            || self.machine.is_some()
+            || self.pulls.is_some()
+            || self.team.is_some()
+    }
+
     fn announce_load(&self, slots: &Slots) {
         let serves = self.executor.is_some();
-        if serves || self.machine.is_some() {
+        if self.reports_load() {
             for (peer, handle) in self.peers.lock().unwrap().iter() {
                 let _ = handle.tx.send(slots.load_for(peer, serves));
             }
@@ -7782,7 +7852,7 @@ async fn run_connection(
         }
     });
     let _ = tx.send(Message::Peers { addrs: known });
-    if inner.executor.is_some() || inner.machine.is_some() {
+    if inner.reports_load() {
         let mut slots = inner.slots.lock().unwrap();
         if slots.refresh_machine(inner.machine.as_ref()) {
             inner.announce_load(&slots);
@@ -8046,6 +8116,7 @@ async fn run_connection(
                     queued,
                     slots,
                     yours,
+                    waiting,
                     machine,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
@@ -8056,6 +8127,7 @@ async fn run_connection(
                             queued,
                             slots,
                             yours,
+                            waiting,
                         });
                         let machine = machine.and_then(|mut report| {
                             report.id = machine_id(&report.id)?;
@@ -8439,6 +8511,7 @@ mod tests {
                     queued: 0,
                     slots: 1,
                     yours: 0,
+                    waiting: WaitCounts::default(),
                     machine: None,
                 })
                 .unwrap();

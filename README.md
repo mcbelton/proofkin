@@ -1335,11 +1335,14 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
 
 Each serving agent also tells its peers how busy it is (tasks running and queued, and how
-many of them are yours). The web UI shows it on each connected peer ("1/2 busy") and squad
-member, and squads use it to pick a member. Tasks carry where they come from, so a
-worker's activity and audit log say "boss delegated step build of run 20261121-… to this
-agent". Agents that connect over [MCP or A2A](#connect-other-agents-mcp-and-a2a) get the
-same status text while they poll a task.
+many of those are yours). It separately counts tasks waiting on GitHub, for its owner to
+approve a pull request or team plan, or on its team. These waits leave task slots free:
+squads still use only running and queued work to pick the least busy member. The web UI
+shows both kinds of load on connected peers and squad members.
+
+Tasks carry where they come from, so a worker's activity and audit log say "boss delegated
+step build of run 20261121-… to this agent". Agents that connect over
+[MCP or A2A](#connect-other-agents-mcp-and-a2a) get the same status text while they poll a task.
 
 ### Microsoft 365 search in a step (`workiq=`)
 
@@ -3190,7 +3193,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 `ui-sessions.json` also signs them out. Afterward, use the current link to sign in again.
 
 - **Connected peers** with the providers they serve and how busy they are ("idle",
-  "1/2 busy", "2/2 busy · 1 waiting"; hover for how many of those tasks are yours), live.
+  "1/2 busy", "2/2 busy · 1 queued", or "waiting on GitHub"), live. Hover for the counts
+  and your running tasks' latest progress; other agents' work is shown only as counts.
+  If an older peer reports no work but still has a task of yours, it says "waiting".
+  The machine line still counts tasks and checks running on the machine, and checks
+  waiting for a slot.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
   hourly limit and an access level: read only, edit files, or full, and with their GitHub
   account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)

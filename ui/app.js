@@ -435,14 +435,44 @@ function renderMe() {
   }
 }
 
-/** How busy a peer says it is with its peers' tasks (newer peers say). */
+/** How busy the peer says it is, with the latest progress of our own tasks there. */
+function peerState(peer, tasks) {
+  const load = peer.load ?? {};
+  const { running = 0, queued = 0, slots = 0, yours = 0, waiting } = load;
+  const own = tasks.filter((t) => t.status === "running" && !t.workiq && t.target.split(":", 1)[0] === peer.name);
+  const waits = [
+    [waiting?.github, "on GitHub"],
+    [waiting?.owner, "for its owner"],
+    [waiting?.team, "on its team"],
+  ].filter(([n]) => n > 0);
+  const total = waits.reduce((sum, [n]) => sum + n, 0);
+  const inferred = !running && !queued && !waiting && own.length > 0;
+  const lines = peer.load ? [
+    `${running} running in ${slots} task slots; ${queued} queued for a slot${yours ? `; ${yours} of those are yours` : ""}`,
+  ] : [];
+  lines.push(...waits.map(([n, where]) => `${n} waiting ${where} (not using a slot)`));
+  if (inferred) lines.push("This peer hasn't reported what your tasks are waiting for.");
+  for (const t of own) {
+    const name = t.step ? `step ${t.step}` : `task #${t.id}`;
+    lines.push(t.progress?.text ? `${name}: ${t.progress.text}` : name);
+  }
+  const title = lines.join(String.fromCharCode(10));
+  if (running || queued) {
+    const details = waits.map(([n, where]) => `${n} ${where}`);
+    if (queued) details.unshift(`${queued} queued`);
+    return { kind: "busy", text: [`${running}/${slots} busy`, ...details].join(" · "),
+      squad: [`${running} running`, ...details].join(" · "), title };
+  }
+  const kind = total || inferred ? "waiting" : "idle";
+  const text = waits.length === 1 ? `${total === 1 ? "" : `${total} `}waiting ${waits[0][1]}`
+    : total ? `${total} waiting` : kind;
+  return { kind, text, squad: text, title };
+}
+
 function loadBadge(p) {
-  const l = p.load;
-  if (!l || !p.capabilities.length) return null;
-  const title = `Tasks it runs for its peers now (${l.slots} at a time), and those waiting for a slot${l.yours ? `; ${l.yours} of them yours` : ""}`;
-  if (!l.running && !l.queued) return el("span", { class: "badge neutral", title, text: "idle" });
-  return el("span", { class: "badge busy", title,
-    text: `${l.running}/${l.slots} busy${l.queued ? ` · ${l.queued} waiting` : ""}` });
+  const { kind, text, title } = peerState(p, state.tasks);
+  return el("span", { id: `peer-load-${p.id}`, class: `badge ${kind === "idle" ? "neutral" : kind}`,
+    hidden: kind === "idle" && (!p.load || !p.capabilities.length), title, text });
 }
 
 function machineLine(peer) {
@@ -1417,6 +1447,9 @@ function renderTasks() {
       list.append(planNode(t.plan, state.tasks.filter((s) => s.plan === t.plan)));
     }
   }
+  for (const p of state.peers) {
+    document.getElementById(`peer-load-${p.id}`)?.replaceWith(loadBadge(p));
+  }
   renderSquads();
 }
 async function clearTasks() {
@@ -1459,14 +1492,15 @@ function renderSquads() {
         el("span", { class: "name", text: `#${s.name}` }),
         el("span", { class: "sub", text: squadOnline(s) }),
         el("ul", { class: "squad-members" }, ...s.members.map((m, i) => {
-          const busy = state.tasks.filter((t) => t.status === "running" && t.target === m.name).length;
           const known = takes[i];
+          const activity = m.online ? peerState(known?.peer ?? m, state.tasks) : null;
           const runs = known?.about.takes
             ? ` · ${known.peer.capabilities.map(providerLabel).join(", ") || "team steps"}` : "";
           return el("li", {},
             el("span", { class: `dot${m.online ? " on" : ""}`, "aria-hidden": "true" }),
             el("span", { text: m.name }),
-            el("span", { class: "muted small", text: m.online ? `${busy ? ` · ${busy} running` : " · idle"}${runs}` : " · offline" }),
+            el("span", { class: "muted small", title: activity?.title,
+              text: activity ? ` · ${activity.squad}${runs}` : " · offline" }),
             known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null,
             // How long its checks typically take, by folder, as your evidence runs say: steps with checks go to the member that finishes them.
             m.checks ? el("span", { class: "squad-times muted small", text: `Typical check times ${m.checks}` }) : null);

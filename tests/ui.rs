@@ -8907,6 +8907,23 @@ fn the_page_exchanges_only_this_agents_link_and_stores_the_session() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Connected peers distinguishes busy and off-slot work, and shows your task progress.
+#[test]
+fn peer_badges_show_work_waiting_outside_task_slots() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-load.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer badge tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
 /// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
 /// own named any, saved before `#any` was built in, says it hides it and offers only Remove);

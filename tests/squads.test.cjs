@@ -17,6 +17,9 @@ const start = app.indexOf("function renderSquads() {");
 const card = app.slice(start, app.indexOf("\n}\n", start) + 3);
 assert(start > 0 && card.endsWith("\n}\n"), "app.js renders the Squads card in renderSquads");
 
+const peerStateCode = app.slice(app.indexOf("function peerState("), app.indexOf("function loadBadge("));
+vm.runInThisContext(peerStateCode);
+
 // The page as renderSquads sees it: the list it fills, elements as plain objects.
 const list = {
   rows: [],
@@ -62,6 +65,19 @@ assert.match(text(list.rows[0]), /w1 · idle · copilot.*w2 · offline/);
 assert.strictEqual(sub(list.rows[1]), "1/1 online");
 assert.deepStrictEqual(buttons(list.rows[1]), ["Change squad devs", "Remove squad devs"]);
 assert.deepStrictEqual(find(list.rows[0], (n) => n.attrs.class === "squad-times muted small"), [], "no run says yet");
+
+// A step in a member's folder belongs to that member, both busy and off-slot.
+state.tasks = [{ step: "ship", target: "w1:app", status: "running", progress: { text: "waiting for checks" } }];
+w1.load = { running: 1, queued: 0, slots: 2 };
+renderSquads();
+assert.match(text(list.rows[0]), /w1 · 1 running · copilot/);
+w1.load = { ...w1.load, running: 0, waiting: { github: 1 } };
+renderSquads();
+assert.match(text(list.rows[0]), /w1 · waiting on GitHub · copilot/);
+const [status] = find(list.rows[0], (n) => n.attrs.text === " · waiting on GitHub · copilot");
+assert(status.attrs.title.includes("step ship: waiting for checks"));
+delete w1.load;
+state.tasks = [];
 
 // A member's typical check times, by folder, as the evidence runs say, on a line under it;
 // one no run says anything about has none.

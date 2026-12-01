@@ -16,9 +16,10 @@ use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::plan::{Plan, StepState};
 use proofkin::profile::GithubAuth;
-use proofkin::protocol::{Origin, Phase};
+use proofkin::protocol::{Origin, Phase, WaitCounts};
 use proofkin::pulls::{
-    Asked, CommitStatus, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, Status,
+    Asked, CommitStatus, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
+    ReviewThreads, Status,
 };
 use proofkin::runs::{RunRecord, unix_now};
 use proofkin::worktree::{Worktree, read_note};
@@ -27,6 +28,7 @@ use proofkin::{
     TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 const BRANCH: &str = "p2p/boss/1";
@@ -50,12 +52,14 @@ enum Case {
     NoModel,
     Retargeted,
     Rewritten,
+    WaitLoad,
 }
 
 struct Resolver {
     case: Case,
     gh: PathBuf,
     calls: AtomicUsize,
+    finish_ci: Notify,
 }
 
 #[async_trait]
@@ -68,6 +72,17 @@ impl Executor for Resolver {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(task.attempts, Some(2));
         assert_eq!(task.checks, [CHECK]);
+        if self.case == Case::WaitLoad {
+            assert_eq!(n, 0, "only one CI fix should run");
+            assert!(task.prompt.contains("Fix a failing pull request check"));
+            assert!(task.prompt.contains("fake CI failure"));
+            self.finish_ci.notified().await;
+            fs::write(
+                ctx.workspace.join("README.md"),
+                readme_with("both intents", "last"),
+            )?;
+            return Ok(Ran::new("Reason: fixed the failed check", None));
+        }
         assert!(
             task.prompt
                 .contains("## Merge conflicts with the repository")
@@ -165,6 +180,24 @@ impl PullRequests for FastPulls {
         Ok(status)
     }
 
+    async fn review_threads(
+        &self,
+        _share: &str,
+        _id: &str,
+        _history: bool,
+    ) -> Result<Option<ReviewThreads>> {
+        Ok((self.case == Case::WaitLoad).then(ReviewThreads::default))
+    }
+
+    async fn failed_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Option<FailedCheck>> {
+        self.inner.failed_check(share, number, head).await
+    }
+
     async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
         self.inner.merge_repository(share).await
     }
@@ -252,12 +285,12 @@ fn readme_with(first: &str, last: &str) -> String {
     format!("{first}\nline two\nline three\n{last}\n")
 }
 
-fn reply(gh: &Path, state: &str, mergeable: &str, base: &str, head: &str) {
+fn pull_reply(state: &str, mergeable: &str, base: &str, head: &str) -> Value {
     let nodes = json!([{
         "number": 7, "state": state, "headRefOid": head,
         "url": "https://github.com/acme/app/pull/7"
     }]);
-    let answer = json!({"data": {
+    json!({"data": {
         "repository": {
             "pullRequests": {"nodes": nodes},
             "pullRequest": {
@@ -267,7 +300,39 @@ fn reply(gh: &Path, state: &str, mergeable: &str, base: &str, head: &str) {
             }
         },
         "addComment": {"clientMutationId": null}
-    }});
+    }})
+}
+
+fn reply(gh: &Path, state: &str, mergeable: &str, base: &str, head: &str) {
+    let answer = pull_reply(state, mergeable, base, head);
+    fs::write(gh.join("answer.json"), answer.to_string()).unwrap();
+}
+
+fn reply_with_checks(gh: &Path, base: &str, head: &str, rollup: &str) {
+    let mut answer = pull_reply("OPEN", "MERGEABLE", base, head);
+    let repo = &mut answer["data"]["repository"];
+    let url = repo["pullRequests"]["nodes"][0]["url"].as_str().unwrap();
+    let (repo_url, _) = url.split_once("/pull/").unwrap();
+    let failed = json!({
+        "name": CHECK, "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": true,
+        "detailsUrl": format!("{repo_url}/actions/runs/12/job/713"),
+        "checkSuite": {"app": {"slug": "github-actions"}}
+    });
+    let checks = if rollup == "FAILURE" {
+        vec![failed]
+    } else {
+        Vec::new()
+    };
+    let pr = &mut repo["pullRequest"];
+    pr["isDraft"] = json!(false);
+    pr["mergeStateStatus"] = json!("UNSTABLE");
+    pr["commits"] = json!({"nodes": [{"commit": {
+        "oid": head,
+        "statusCheckRollup": {
+            "state": rollup,
+            "contexts": {"nodes": checks, "pageInfo": {"hasNextPage": false}}
+        }
+    }}]});
     fs::write(gh.join("answer.json"), answer.to_string()).unwrap();
 }
 
@@ -337,6 +402,10 @@ if "%~1"=="auth" (
   echo fake-token
   exit /b 0
 )
+if "%~1"=="run" if "%~2"=="view" (
+  echo fake CI failure
+  exit /b 0
+)
 if "%~2"=="--method" (
   if not "%~3"=="POST" exit /b 1
   if not "%~5"=="--hostname" exit /b 1
@@ -363,6 +432,7 @@ exit 1
         r#"#!/bin/sh
 case "$1" in
   auth) echo fake-token; exit 0 ;;
+  run) [ "$2" = view ] || exit 1; echo 'fake CI failure'; exit 0 ;;
 esac
 cd "$(dirname "$0")" || exit 1
 if [ "$2" = --method ]; then
@@ -504,6 +574,14 @@ fn a_pull_request_step_waits_when_the_branch_no_longer_contains_the_signed_work(
     );
 }
 
+#[test]
+fn pull_request_steps_report_owner_and_github_waits_except_during_ci_fixes() {
+    with_fake_gh(
+        "pull_request_steps_report_owner_and_github_waits_except_during_ci_fixes",
+        &[Case::WaitLoad],
+    );
+}
+
 async fn run_case(gh: &Path, case: Case) {
     let temp = tempfile::tempdir().unwrap();
     let origin = temp.path().join("origin");
@@ -622,6 +700,7 @@ async fn run_case(gh: &Path, case: Case) {
         case,
         gh: gh.to_owned(),
         calls: AtomicUsize::new(0),
+        finish_ci: Notify::new(),
     });
     let mut worker = AgentConfig::new("worker", worker_key);
     worker.network = Network::Local;
@@ -640,7 +719,10 @@ async fn run_case(gh: &Path, case: Case) {
             true,
         )
         .unwrap();
-    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker
+        .shares
+        .set_pull_requests("app", true, case == Case::WaitLoad)
+        .unwrap();
     worker.trust.allow(TrustedPeer {
         name: "requester-alias".into(),
         id: boss_key.public(),
@@ -677,7 +759,13 @@ async fn run_case(gh: &Path, case: Case) {
     if case == Case::StatusRefused {
         fs::write(gh.join("refuse-status"), "").unwrap();
     }
-    reply(gh, "OPEN", "UNKNOWN", &initial, &signed);
+    if case == Case::WaitLoad {
+        let mut unopened = pull_reply("OPEN", "UNKNOWN", &initial, &signed);
+        unopened["data"]["repository"]["pullRequests"]["nodes"] = json!([]);
+        fs::write(gh.join("answer.json"), unopened.to_string()).unwrap();
+    } else {
+        reply(gh, "OPEN", "UNKNOWN", &initial, &signed);
+    }
     let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
     let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
@@ -718,6 +806,69 @@ async fn run_case(gh: &Path, case: Case) {
     });
     let polled = || pulls.polled.load(Ordering::SeqCst);
     let commented = || pulls.commented.load(Ordering::SeqCst);
+    if case == Case::WaitLoad {
+        let load_is = |running, waiting| {
+            boss.peers()
+                .first()
+                .and_then(|peer| peer.load)
+                .is_some_and(|load| {
+                    load.running == running && load.queued == 0 && load.waiting == waiting
+                })
+        };
+        let owner = WaitCounts {
+            owner: 1,
+            ..WaitCounts::default()
+        };
+        let github = WaitCounts {
+            github: 1,
+            ..WaitCounts::default()
+        };
+        wait_for(case, "the owner's request and its wait count", || {
+            !worker.approvals().is_empty() && load_is(0, owner)
+        })
+        .await;
+        let approval = worker.approvals().pop().unwrap();
+        // A matching PR appeared while the owner was deciding. Opening reuses it.
+        reply_with_checks(gh, &initial, &signed, "PENDING");
+        worker.answer_approval(approval.id, true, "").await.unwrap();
+        wait_for(case, "the PR to wait on GitHub's pending checks", || {
+            polled() >= 2 && load_is(0, github)
+        })
+        .await;
+
+        reply_with_checks(gh, &initial, &signed, "FAILURE");
+        wait_for(
+            case,
+            "a CI fix holding a slot without counting as a wait",
+            || resolver.calls.load(Ordering::SeqCst) == 1 && load_is(1, WaitCounts::default()),
+        )
+        .await;
+        resolver.finish_ci.notify_one();
+        wait_for(
+            case,
+            "the PR to wait on GitHub again after fixing CI",
+            || commented() > 0 && load_is(0, github),
+        )
+        .await;
+        let head = bare_git(&origin, &["rev-parse", BRANCH]);
+        assert_ne!(head, signed, "the CI fix was pushed");
+
+        reply(gh, "MERGED", "MERGEABLE", &initial, &head);
+        let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
+        assert!(done.ok, "{}", done.output);
+        assert!(
+            progress
+                .iter()
+                .any(|p| p.text.contains("waiting for GitHub checks to pass"))
+        );
+        wait_for(case, "the merged PR to leave the load", || {
+            load_is(0, WaitCounts::default())
+        })
+        .await;
+        boss.shutdown().await;
+        worker.shutdown().await;
+        return;
+    }
     wait_for(case, "the open PR to be polled", || {
         polled() >= 2 || task.is_finished()
     })
