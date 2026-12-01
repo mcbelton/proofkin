@@ -183,6 +183,7 @@ fn finish(
             addrs: owner_addr.addrs.clone(),
             can_delegate: true,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
             // Each folder caps it at the most its owner allows there.
             access: folders
@@ -203,6 +204,7 @@ fn finish(
         addrs: Default::default(),
         can_delegate: false,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -321,7 +323,7 @@ struct Running {
     worker: Profile,
     since_ms: u128,
     /// The worker's input: `/quit` asks it to stop, and it stops when this closes.
-    input: Option<ChildStdin>,
+    input: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     kill: Option<oneshot::Sender<()>>,
     ended: watch::Receiver<bool>,
     stopping: bool,
@@ -362,7 +364,7 @@ impl Supervisor {
         })
     }
 
-    /// Gets a worker's name whenever its process starts or ends.
+    /// Gets a worker's name when its process starts, pauses, resumes or ends.
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.changed.subscribe()
     }
@@ -465,7 +467,7 @@ impl Supervisor {
             Running {
                 worker: worker.clone(),
                 since_ms: now_ms(),
-                input: child.stdin.take(),
+                input: Arc::new(tokio::sync::Mutex::new(child.stdin.take())),
                 kill: Some(kill),
                 ended,
                 stopping: false,
@@ -509,6 +511,46 @@ impl Supervisor {
         let _ = self.changed.send(name.to_owned());
     }
 
+    /// Asks a worker this agent started to change whether it takes new work.
+    pub async fn set_paused(&self, name: &str, paused: bool) -> Result<()> {
+        let not_running = || format!("'{name}' isn't running, or wasn't started by this agent");
+        let (worker, input, mut ended) = {
+            let running = self.running.lock().unwrap();
+            let r = running
+                .get(name)
+                .filter(|r| !r.stopping)
+                .with_context(not_running)?;
+            (r.worker.clone(), r.input.clone(), r.ended.clone())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut input = input.lock().await;
+            let stdin = input.as_mut().with_context(not_running)?;
+            let command: &[u8] = if paused { b"/pause\n" } else { b"/resume\n" };
+            stdin.write_all(command).await?;
+            stdin.flush().await?;
+            // If connected, wait for Load as well as the profile write: the worker
+            // has applied the setting and this agent will schedule with it.
+            let received = || {
+                self.agent
+                    .peers()
+                    .iter()
+                    .find(|peer| peer.name == name)
+                    .is_none_or(|peer| peer.load.is_some_and(|load| load.paused == paused))
+            };
+            while worker.reload()?.config.paused != paused || !received() {
+                tokio::select! {
+                    _ = ended.wait_for(|ended| *ended) => bail!("'{name}' stopped"),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .with_context(|| format!("'{name}' did not answer the pause control"))??;
+        let _ = self.changed.send(name.to_owned());
+        Ok(())
+    }
+
     /// Stops worker `name` if this agent started it: asks it to quit (it says
     /// goodbye to its peers), and ends it if it hasn't quit after a while. Then it
     /// waits, up to 5 seconds, until the worker's instance lock is free, so a worker
@@ -523,12 +565,13 @@ impl Supervisor {
             r.stopping = true;
             (
                 r.worker.clone(),
-                r.input.take(),
+                r.input.clone(),
                 r.kill.take(),
                 r.ended.clone(),
             )
         };
-        if let Some(mut input) = input {
+        let stdin = input.lock().await.take();
+        if let Some(mut input) = stdin {
             let _ = input.write_all(b"/quit\n").await;
             let _ = input.flush().await;
         }
@@ -696,6 +739,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 1,
             access: Access::ReadOnly,
             shares: Vec::new(),

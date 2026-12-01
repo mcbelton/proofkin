@@ -3,7 +3,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -37,7 +37,9 @@ use crate::trust::{TrustStore, TrustedPeer};
 use crate::upgrade::PeerUpdater;
 use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, markers_named};
 
+mod pause;
 mod peer_upgrade;
+pub use pause::{PauseSource, PeerPaused};
 pub use peer_upgrade::UpgradeActivity;
 
 #[derive(Clone, Copy)]
@@ -200,6 +202,8 @@ pub struct AgentConfig {
     pub chat_context_profile: Option<crate::profile::Profile>,
     /// Profile whose keep-awake setting applies to this agent's work, if managed.
     pub keep_awake_profile: Option<crate::profile::Profile>,
+    /// The profile that keeps this agent's pause and its own peers' pauses.
+    pub pause_profile: Option<crate::profile::Profile>,
     /// Runs LLM tasks that allowlisted peers delegate (none: serve nothing).
     pub executor: Option<Arc<dyn Executor>>,
     /// Where to record tasks peers ask this agent to run (none: no audit log).
@@ -274,6 +278,7 @@ impl AgentConfig {
             private_chat: false,
             chat_context_profile: None,
             keep_awake_profile: None,
+            pause_profile: None,
             executor: None,
             audit: None,
             shares: ShareStore::default(),
@@ -321,6 +326,14 @@ pub enum Event {
     /// A peer's load or its machine's load changed (see [`PeerInfo::load`]).
     PeerBusy {
         id: EndpointId,
+    },
+    PauseChanged {
+        paused: bool,
+    },
+    PeerPauseChanged {
+        name: String,
+        paused: bool,
+        source: PauseSource,
     },
     /// A request, decision or result in either direction.
     PeerUpgrade(UpgradeActivity),
@@ -532,6 +545,8 @@ pub struct PeerLoad {
     pub yours: u32,
     #[serde(skip_serializing_if = "WaitCounts::is_empty")]
     pub waiting: WaitCounts,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// An approval request waiting for this agent's user.
@@ -689,6 +704,8 @@ pub struct PeerInfo {
     pub agent: Option<String>,
     /// How busy it says it is (newer peers report it).
     pub load: Option<PeerLoad>,
+    /// Whether this agent's owner has stopped sending it new work.
+    pub paused: bool,
     /// The machine it shares with other profiles in its Proofkin home, if it says.
     pub machine: Option<MachineInfo>,
     /// Its providers' default models and the ones tasks may ask for (empty: it didn't
@@ -700,6 +717,10 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
+    pub fn pause(&self) -> Option<PeerPaused> {
+        pause::peer_pause(&self.name, self.paused, self.load)
+    }
+
     pub fn older_than_boss(&self) -> bool {
         self.older_than(env!("CARGO_PKG_VERSION"))
     }
@@ -1135,7 +1156,7 @@ impl Slots {
             .collect()
     }
 
-    fn load_for(&self, peer: &EndpointId, serves: bool) -> Message {
+    fn load_for(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
         let yours = self
             .queue
             .iter()
@@ -1164,6 +1185,7 @@ impl Slots {
             },
             yours: yours as u32,
             waiting,
+            paused,
             machine: self.machine.clone(),
         }
     }
@@ -1264,6 +1286,7 @@ struct Inner {
     context_before_release: Mutex<Option<ContextReleasePause>>,
     next_conn_id: AtomicU64,
     shutdown: watch::Sender<bool>,
+    paused: AtomicBool,
     keep_awake: Option<crate::keep_awake::Keeper>,
     executor: Option<Arc<dyn Executor>>,
     audit: Option<Arc<AuditLog>>,
@@ -1387,6 +1410,12 @@ impl Agent {
                 .map_err(|e| anyhow!("invalid bind address {addr}: {e}"))?;
         }
         let endpoint = builder.bind().await.context("starting the iroh endpoint")?;
+        let pause_profile = config
+            .pause_profile
+            .as_ref()
+            .map(crate::profile::Profile::reload)
+            .transpose()?;
+        let paused = pause_profile.as_ref().is_some_and(|p| p.config.paused);
         let machine = config
             .machine_home
             .as_deref()
@@ -1420,6 +1449,7 @@ impl Agent {
             context_before_release: Mutex::new(None),
             next_conn_id: AtomicU64::new(0),
             shutdown: watch::Sender::new(false),
+            paused: AtomicBool::new(paused),
             keep_awake: config.keep_awake_profile.and_then(|profile| {
                 match crate::keep_awake::Keeper::start(profile) {
                     Ok(keeper) => Some(keeper),
@@ -1477,8 +1507,14 @@ impl Agent {
         if inner.upgrades.managed() {
             tokio::spawn(inner.clone().watch_peer_upgrades());
         }
-        tokio::spawn(accept_loop(inner.clone(), invites));
-        Ok((Self { inner }, rx))
+        let agent = Self {
+            inner: inner.clone(),
+        };
+        if let Some(profile) = pause_profile {
+            agent.watch_pause(profile);
+        }
+        tokio::spawn(accept_loop(inner, invites));
+        Ok((agent, rx))
     }
 
     pub fn name(&self) -> &str {
@@ -1590,6 +1626,7 @@ impl Agent {
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
+        let trust = self.inner.trust.lock().unwrap();
         let mut peers: Vec<_> = self
             .inner
             .peers
@@ -1606,11 +1643,13 @@ impl Agent {
                 role: p.role.clone(),
                 agent: p.agent.clone(),
                 load: p.load,
+                paused: trust.get(id).is_some_and(|entry| entry.paused),
                 machine: p.machine.clone(),
                 models: p.models.clone(),
                 offers: p.offers.clone(),
             })
             .collect();
+        drop(trust);
         // Reports from one machine can arrive at different times. Use the busier report
         // until they agree, never the sum, so its peers get the same machine load.
         let mut machines = HashMap::new();
@@ -1654,11 +1693,12 @@ impl Agent {
         }
     }
 
-    /// First connected peer (by name) that serves `provider`.
+    /// First connected peer (by name) that serves `provider`, preferring one not paused.
     pub fn find_peer(&self, provider: Provider) -> Option<PeerInfo> {
         self.peers()
             .into_iter()
-            .find(|p| p.capabilities.contains(&provider))
+            .filter(|p| p.capabilities.contains(&provider))
+            .min_by_key(|p| p.pause().is_some())
     }
 
     /// The current allowlist.
@@ -2270,17 +2310,21 @@ impl Agent {
         if task.question_only && !self.inner.with_chat_allowlist(|allowed| allowed(&peer)) {
             bail!("That responder is unavailable. Context is unavailable.");
         }
-        let trust = task.question_only.then(|| self.inner.trust.lock().unwrap());
-        if trust
-            .as_ref()
-            .is_some_and(|trust| trust.get(&peer).is_none())
-        {
+        let trust = self.inner.trust.lock().unwrap();
+        let entry = trust.get(&peer);
+        if task.question_only && entry.is_none() {
             bail!("That responder is unavailable. Context is unavailable.");
+        }
+        if let Some(paused) = entry.and_then(|p| pause::peer_pause(&p.name, p.paused, None)) {
+            return Err(paused.into());
         }
         let peers = self.inner.peers.lock().unwrap();
         let handle = peers
             .get(&peer)
             .ok_or_else(|| PeerGone(format!("not connected to {}", peer.fmt_short())))?;
+        if let Some(paused) = pause::peer_pause(&handle.name, false, handle.load) {
+            return Err(paused.into());
+        }
         if task.runs_model() && !handle.capabilities.contains(&task.provider) {
             bail!("{} does not serve {}", handle.name, task.provider);
         }
@@ -3492,7 +3536,7 @@ impl Inner {
     fn register(
         self: &Arc<Self>,
         id: EndpointId,
-        handle: PeerHandle,
+        mut handle: PeerHandle,
         outbound: bool,
     ) -> Registration {
         let me = self.endpoint.id();
@@ -3509,6 +3553,8 @@ impl Inner {
                 if initiator != me.min(id) {
                     return Registration::Rejected;
                 }
+                // Don't start sending work during the gap before the new Load arrives.
+                handle.load = old.load.filter(|load| load.paused);
                 old.close.notify_one();
                 Registration::Replaced
             }
@@ -3776,6 +3822,20 @@ impl Inner {
             && result.is_recent(self.step_retention)
         {
             let _ = handle.tx.send(result.message.clone());
+            return None;
+        }
+        if self.paused.load(Ordering::Relaxed) {
+            let _ = handle.tx.send(Message::TaskResult {
+                task_id: key.1,
+                ok: false,
+                output: format!("{} is {}", self.name, PauseSource::Owner.reason()),
+                evidence: None,
+                patch: None,
+                refused: true,
+                stopped: None,
+                model: None,
+                usage: None,
+            });
             return None;
         }
         let (cancel, stop) = oneshot::channel();
@@ -6783,19 +6843,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         self.announce_load(&slots);
     }
 
-    fn reports_load(&self) -> bool {
-        self.executor.is_some()
-            || self.machine.is_some()
-            || self.pulls.is_some()
-            || self.team.is_some()
-    }
-
     fn announce_load(&self, slots: &Slots) {
         let serves = self.executor.is_some();
-        if self.reports_load() {
-            for (peer, handle) in self.peers.lock().unwrap().iter() {
-                let _ = handle.tx.send(slots.load_for(peer, serves));
-            }
+        let paused = self.paused.load(Ordering::Relaxed);
+        for (peer, handle) in self.peers.lock().unwrap().iter() {
+            let _ = handle.tx.send(slots.load_for(peer, serves, paused));
         }
     }
 
@@ -7933,12 +7985,13 @@ async fn run_connection(
         }
     });
     let _ = tx.send(Message::Peers { addrs: known });
-    if inner.reports_load() {
+    {
         let mut slots = inner.slots.lock().unwrap();
         if slots.refresh_machine(inner.machine.as_ref()) {
             inner.announce_load(&slots);
         } else {
-            let _ = tx.send(slots.load_for(&peer_id, inner.executor.is_some()));
+            let paused = inner.paused.load(Ordering::Relaxed);
+            let _ = tx.send(slots.load_for(&peer_id, inner.executor.is_some(), paused));
         }
     }
     // Requests still waiting for this peer may have been queued on a connection that
@@ -8198,6 +8251,7 @@ async fn run_connection(
                     slots,
                     yours,
                     waiting,
+                    paused,
                     machine,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
@@ -8209,12 +8263,20 @@ async fn run_connection(
                             slots,
                             yours,
                             waiting,
+                            paused,
                         });
                         let machine = machine.and_then(|mut report| {
                             report.id = machine_id(&report.id)?;
                             Some(report)
                         });
                         if handle.load != load || handle.machine != machine {
+                            if handle.load.is_some_and(|load| load.paused) != paused {
+                                let _ = inner.events.send(Event::PeerPauseChanged {
+                                    name: handle.name.clone(),
+                                    paused,
+                                    source: PauseSource::Owner,
+                                });
+                            }
                             handle.load = load;
                             handle.machine = machine;
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
@@ -8313,6 +8375,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: true,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 10,
             access: Access::ReadOnly,
             shares: vec![share.into()],
@@ -8593,6 +8656,7 @@ mod tests {
                     slots: 1,
                     yours: 0,
                     waiting: WaitCounts::default(),
+                    paused: false,
                     machine: None,
                 })
                 .unwrap();

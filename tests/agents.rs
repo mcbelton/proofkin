@@ -391,6 +391,7 @@ impl Node {
             addrs: BTreeSet::new(),
             can_delegate: delegate.is_some(),
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: delegate.unwrap_or(0),
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.to_owned()],
@@ -784,6 +785,7 @@ async fn a_peer_being_dialed_is_not_dialed_again_until_its_handshake_ends() {
         addrs: BTreeSet::new(),
         can_delegate: false,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: Vec::new(),
@@ -4298,6 +4300,71 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
 }
 
 #[tokio::test]
+async fn a_paused_agent_keeps_following_its_pull_request() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker.start().await;
+    let (boss, _boss_events) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let (waiting, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            run_plan(&boss, &SquadStore::default(), &plan, |id, state| {
+                if id == "ship"
+                    && let StepState::Running {
+                        progress: Some(progress),
+                        ..
+                    } = state
+                    && progress.text.starts_with("pull request #1 is open")
+                {
+                    let _ = waiting.send(());
+                }
+            })
+            .await
+        }
+    });
+    timeout(wait(), observed.recv()).await.unwrap().unwrap();
+    worker.set_paused(&profile, true).unwrap();
+    wait_until(|| {
+        boss.peers()[0]
+            .load
+            .is_some_and(|load| load.paused && load.waiting.github == 1)
+    })
+    .await;
+    assert!(!run.is_finished());
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let result = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(result["ship"], StepState::Done { verified: true, .. }),
+        "{result:?}"
+    );
+    assert!(worker.paused());
+    assert_eq!(pulls.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged() {
     let repo = git_repo();
     let pulls = Arc::new(FakePulls::default());
@@ -5570,6 +5637,7 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
         addrs: worker.addr().addrs.into_iter().collect(),
         can_delegate: false,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -7275,6 +7343,7 @@ async fn a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sen
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -9314,6 +9383,243 @@ impl Executor for ChatQuestionModel {
 }
 
 #[tokio::test]
+async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_restart() {
+    use proofkin::audit::{AuditRecord, PauseEvent};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let model = Arc::new(ChatQuestionModel {
+        calls: Mutex::new(Vec::new()),
+        finish: tokio::sync::Semaphore::new(0),
+    });
+    let mut serving = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut serving, &mut boss);
+    let build = || {
+        let mut config = AgentConfig::new(serving.name, serving.key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust = serving.trust.clone();
+        config.shares = serving.shares.clone();
+        config.executor = Some(model.clone());
+        config.pause_profile = Some(profile.clone());
+        config
+    };
+    let (worker, mut events) = Agent::bind(build()).await.unwrap();
+    let (boss, _boss_events) = boss.start().await;
+    let (low, high) = if boss.id() < worker.id() {
+        (&boss, &worker)
+    } else {
+        (&worker, &boss)
+    };
+    high.connect(low.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let boss_load = Event::PeerBusy { id: boss.id() };
+    next_matching(&mut events, |event| event == &boss_load).await;
+    let task = || LlmTask::new(Provider::Copilot, "hold slot");
+    let accepted: Vec<_> = (0..3)
+        .map(|_| boss.send_task(worker.id(), task(), None).unwrap())
+        .collect();
+    let replay_id = accepted[0].task_id();
+    wait_until(|| {
+        boss.peers()[0]
+            .load
+            .is_some_and(|load| load.running == 2 && load.queued == 1)
+    })
+    .await;
+
+    // Saving the profile is what `proofkin pause` does; the running agent picks it up.
+    profile.set_paused(true).unwrap();
+    wait_until(|| boss.peers()[0].pause().is_some()).await;
+    assert!(worker.paused());
+    let refused = async |task| {
+        // Simulate a request that crossed the pause announcement, without the sender's
+        // early pause check. This id is new to the worker, even after a reconnect.
+        let delivered = timeout(
+            wait(),
+            boss.rejoin_task(worker.id(), boss.new_task_id(), task, None)
+                .finish(|_| {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(delivered.refused && !delivered.ok);
+        assert_eq!(delivered.output, "worker is paused by its owner");
+    };
+    refused(task()).await;
+    let mut question = task();
+    question.question_only = true;
+    refused(question).await;
+
+    low.reconnect(high.id()).await.unwrap();
+    // Reconnect only opens the transport; the idle boss's next load report
+    // proves both peers have registered the replacement connection.
+    next_matching(&mut events, |event| event == &boss_load).await;
+    let approval = tokio::spawn({
+        let boss = boss.clone();
+        let peer = worker.id();
+        async move {
+            boss.request_approval(Some(peer), "Ship it?", "Review the work")
+                .await
+        }
+    });
+    let asked = next_matching(&mut events, |event| {
+        matches!(event, Event::ApprovalRequested { .. })
+    })
+    .await;
+    let Event::ApprovalRequested { id, .. } = asked else {
+        unreachable!()
+    };
+    worker.answer_approval(id, true, "Yes").await.unwrap();
+    assert!(
+        timeout(wait(), approval)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .ok
+    );
+    model.finish.add_permits(3);
+    for delegated in accepted {
+        let result = timeout(wait(), delegated.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.ok, "{}", result.output);
+        assert_eq!(result.output, "slot freed");
+    }
+    let replay = boss.rejoin_task(worker.id(), replay_id, task(), None);
+    assert!(
+        timeout(wait(), replay.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap()
+            .ok
+    );
+    assert_eq!(model.calls.lock().unwrap().len(), 3);
+
+    worker.shutdown().await;
+    wait_until(|| boss.peers().is_empty()).await;
+    let (worker, _events) = Agent::bind(build()).await.unwrap();
+    assert!(worker.paused());
+    boss.connect(worker.addr()).await.unwrap();
+    wait_until(|| {
+        boss.peers()
+            .first()
+            .is_some_and(|peer| peer.pause().is_some())
+    })
+    .await;
+    let new = boss.rejoin_task(worker.id(), boss.new_task_id(), task(), None);
+    assert!(
+        timeout(wait(), new.finish(|_| {}))
+            .await
+            .unwrap()
+            .unwrap()
+            .refused
+    );
+
+    worker.set_paused(&profile, false).unwrap();
+    wait_until(|| boss.peers()[0].pause().is_none()).await;
+    model.finish.add_permits(1);
+    let answer = timeout(wait(), boss.delegate(worker.id(), task()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, "slot freed");
+    assert_eq!(model.calls.lock().unwrap().len(), 4);
+    let changes: Vec<_> = AuditLog::read_records(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::Pause(record) => Some(record.event),
+            AuditRecord::Task(_) => None,
+        })
+        .collect();
+    assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);
+}
+
+#[tokio::test]
+async fn named_and_squad_steps_wait_until_both_kinds_of_pause_clear() {
+    async fn next(
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    ) -> (String, String) {
+        timeout(wait(), seen.recv()).await.unwrap().unwrap()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let worker_profile = Profile::open_in(home.path(), "worker").unwrap();
+    let boss_profile = Profile::open_in(home.path(), "boss").unwrap();
+    worker_profile.set_paused(true).unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    boss.trust.save(&boss_profile.trust_path()).unwrap();
+    let (worker, _we) = worker
+        .start_with(|config| {
+            config.pause_profile = Some(worker_profile.clone());
+        })
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_until(|| {
+        boss.peers()
+            .first()
+            .is_some_and(|peer| peer.pause().is_some())
+    })
+    .await;
+    let (updates, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            let plan = Plan::parse("name @worker first\nsquad #any second").unwrap();
+            run_plan(&boss, &SquadStore::default(), &plan, |id, state| {
+                if let StepState::WaitingForPeer { progress } = state {
+                    let _ = updates.send((id.to_owned(), progress.text.clone()));
+                }
+            })
+            .await
+        }
+    });
+    assert_eq!(
+        next(&mut seen).await,
+        (
+            "name".into(),
+            "waiting for worker to resume: paused by its owner".into()
+        )
+    );
+    assert!(
+        next(&mut seen)
+            .await
+            .1
+            .contains("worker is paused by its owner")
+    );
+    assert_eq!(boss.pending_to(worker.id()), 0);
+
+    boss.set_peer_paused(&boss_profile, "worker", true).unwrap();
+    worker.set_paused(&worker_profile, false).unwrap();
+    assert!(next(&mut seen).await.1.ends_with("paused by you"));
+    assert!(next(&mut seen).await.1.ends_with("paused by you"));
+    assert_eq!(boss.pending_to(worker.id()), 0);
+    assert!(
+        boss_profile
+            .trust()
+            .unwrap()
+            .get_by_name("worker")
+            .unwrap()
+            .paused
+    );
+    boss.set_peer_paused(&boss_profile, "worker", false)
+        .unwrap();
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        states
+            .values()
+            .all(|state| matches!(state, StepState::Done { .. })),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
 async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_running_them() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;
     use proofkin::models::Offered;
@@ -10568,6 +10874,7 @@ fn the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first() {
             addrs: BTreeSet::new(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 0,
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.to_owned()],
@@ -11174,6 +11481,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -11236,6 +11544,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
@@ -11449,6 +11758,7 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
         addrs: BTreeSet::new(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::WorkspaceWrite,
         shares: vec![DATA_SHARE.to_owned(), "app".into(), "hr".into()],

@@ -410,7 +410,9 @@ fn facts(run: &RunRecord, plan: &Plan, trace: &Trace) -> (Value, Option<Vec<Stri
                     .iter()
                     .any(|id| marks.contains_key(id));
             let (status, peer, evidence, reason) = match &record.state {
-                StepState::Waiting => ("waiting", None, None, None),
+                StepState::Waiting | StepState::WaitingForPeer { .. } => {
+                    ("waiting", None, None, None)
+                }
                 StepState::Running { peer, .. } => ("running", Some(peer), None, None),
                 StepState::Done {
                     peer,

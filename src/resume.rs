@@ -385,9 +385,9 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         }
         match how {
             GoOn::Again { on: Some(place) } => {
-                if !step.runs_model() && step.team.is_none() {
+                if !can_retarget(step, states.get(name)) {
                     bail!(
-                        "step {name} runs where the plan puts it: only a model or team step runs on another peer or folder"
+                        "step {name} runs where the plan puts it: only a model, team, or unsent pull request step runs on another peer or folder"
                     );
                 }
                 parse_on(place).with_context(|| format!("step {name}"))?;
@@ -528,6 +528,13 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         workiq,
         send_back,
     })
+}
+
+fn can_retarget(step: &Step, state: Option<&StepState>) -> bool {
+    step.runs_model()
+        || step.team.is_some()
+        // A step cancelled while waiting on pause hasn't opened a pull request.
+        || (step.pr && matches!(state, Some(StepState::Cancelled { peer: None, by: _ })))
 }
 
 /// Whether `state` is a done step's that committed work.
@@ -752,8 +759,12 @@ impl Resumed {
             .steps
             .iter()
             .filter_map(|step| {
-                let Some(StepState::Failed { peer, .. }) = ended(&step.id) else {
-                    return None;
+                let state = ended(&step.id);
+                let movable = can_retarget(step, state);
+                let (peer, cancelled) = match state {
+                    Some(StepState::Failed { peer, .. }) => (peer, false),
+                    Some(StepState::Cancelled { peer, .. }) if movable => (peer, true),
+                    _ => return None,
                 };
                 let mut send_back = self.send_back.get(&step.id).cloned().unwrap_or_default();
                 // A step that never reached a peer couldn't review work, but the boss
@@ -774,7 +785,6 @@ impl Resumed {
                         .filter(|id| running.contains(*id))
                         .collect()
                 };
-                let movable = step.runs_model() || step.team.is_some();
                 let places = if movable {
                     self.places(step, peers, squads, &check, &base)
                 } else {
@@ -782,6 +792,7 @@ impl Resumed {
                 };
                 Some(json!({
                     "step": step.id,
+                    "cancelled": cancelled,
                     "peer": peer,
                     "on": place_of(step),
                     "send_back": send_back,
@@ -1434,6 +1445,7 @@ review after impl @w:app apply=impl check it";
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),

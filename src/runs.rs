@@ -193,9 +193,10 @@ pub fn utc(secs: u64) -> String {
 /// What a finished step proves on its own.
 fn step_verdict(record: &StepRecord) -> Verdict {
     match &record.state {
-        StepState::Waiting | StepState::Running { .. } | StepState::Cancelled { .. } => {
-            Verdict::Pending
-        }
+        StepState::Waiting
+        | StepState::WaitingForPeer { .. }
+        | StepState::Running { .. }
+        | StepState::Cancelled { .. } => Verdict::Pending,
         StepState::Failed { .. } | StepState::Skipped { .. } => Verdict::Failed,
         StepState::Done {
             evidence, verified, ..
@@ -794,7 +795,7 @@ impl RunRecord {
             )
         };
         let (status, peer) = match &s.state {
-            StepState::Waiting => ("waiting", None),
+            StepState::Waiting | StepState::WaitingForPeer { .. } => ("waiting", None),
             StepState::Running { peer, .. } => ("running", Some(peer.clone())),
             StepState::Done { peer, .. } => ("done", Some(peer.clone())),
             StepState::Failed { peer, .. } => ("failed", peer.clone()),

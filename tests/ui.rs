@@ -219,6 +219,7 @@ async fn chat_pages<const COUNT: usize>(
                     addrs: Default::default(),
                     can_delegate: false,
                     can_upgrade: false,
+                    paused: false,
                     tasks_per_hour: 0,
                     access: Access::ReadOnly,
                     shares: Vec::new(),
@@ -1161,6 +1162,7 @@ async fn model_chat_page(
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -1743,6 +1745,7 @@ async fn chat_context_requires_all_grants_and_never_replays_when_revoked_or_offl
         addrs: Default::default(),
         can_delegate: allowed,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: if name == "boss" {
@@ -2369,6 +2372,7 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
         addrs: Default::default(),
         can_delegate: false,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 0,
         access: Access::ReadOnly,
         shares: Vec::new(),
@@ -3083,6 +3087,7 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -3471,6 +3476,7 @@ fn signoff_peer_with(name: &str, id: iroh::EndpointId, access: Access) -> Truste
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access,
         shares: vec!["app".into()],
@@ -4690,7 +4696,16 @@ async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
     };
     let (replacement, _) =
         auto_resume_worker(&profile, "replacement", SecretKey::generate(), works).await;
+    let replacement_profile = Profile::open_in(home.path(), "replacement").unwrap();
+    replacement.set_paused(&replacement_profile, true).unwrap();
     connect_resume_worker(&page, "replacement", &replacement).await;
+    wait_until("the replacement reports its pause", || {
+        page.agent
+            .peers()
+            .iter()
+            .any(|peer| peer.id == replacement.id() && peer.load.is_some_and(|load| load.paused))
+    })
+    .await;
     advance_resume_wait(4 * 60).await;
     assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
     assert!(
@@ -4701,6 +4716,14 @@ async fn the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link() {
     );
 
     advance_resume_wait(61).await;
+    let pending = profile.runs_dir().join(id).join("auto-resume.pending");
+    assert!(
+        pending.is_file(),
+        "automatic resume waits for the paused member"
+    );
+    assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
+    replacement.set_paused(&replacement_profile, false).unwrap();
+
     let runs = saved_resume_run(&page, 2).await;
     let next = runs.iter().find(|r| r["resumes"] == id).unwrap();
     let next_id = next["id"].as_str().unwrap();
@@ -4927,6 +4950,128 @@ async fn a_named_peer_still_away_after_an_hour_needs_the_owner() {
     assert_eq!(saved_resume_run(&page, 1).await.len(), 1);
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn web_pause_controls_refuse_new_work_and_let_a_waiting_step_move() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _worker_events) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), Echo).await;
+    let (other, _other_events) =
+        auto_resume_worker(&profile, "other", SecretKey::generate(), Echo).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    connect_resume_worker(&page, "other", &other).await;
+    page.agent.trusted().save(&profile.trust_path()).unwrap();
+
+    for paused in [true, false] {
+        let response = page
+            .call("PUT", "/api/pause", Some(json!({ "paused": paused })))
+            .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["paused"], paused);
+        assert_eq!(profile.reload().unwrap().config.paused, paused);
+        assert_eq!(page.agent.paused(), paused);
+    }
+
+    let target = worker.id().to_string();
+    let setting = format!("/api/trust/{target}/pause");
+    let paused = page
+        .call("PUT", &setting, Some(json!({ "paused": true })))
+        .await;
+    assert_eq!(paused.status, 200, "{}", paused.body);
+    assert!(!worker.paused(), "the boss's pause is private");
+    let refused = page
+        .call(
+            "POST",
+            "/api/tasks",
+            Some(json!({
+                "target": target, "provider": "copilot", "prompt": "Do it",
+            })),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "worker is paused by you");
+
+    let plan = page
+        .call(
+            "POST",
+            "/api/plans",
+            Some(json!({
+                "text": "retro: off\nfirst approve @me Ready?\nwork after first @worker:app Do it",
+            })),
+        )
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let signoff = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &signoff, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    let task_id = &plan["steps"]["work"];
+    let waiting = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            let tasks = state["tasks"].as_array().unwrap();
+            if let Some(task) = tasks
+                .iter()
+                .find(|t| &t["id"] == task_id && t["progress"]["phase"] == "peer_paused")
+            {
+                return task.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(
+        waiting["progress"]["text"],
+        "waiting for worker to resume: paused by you"
+    );
+    assert_eq!(page.agent.pending_to(worker.id()), 0);
+
+    let cancelled = page
+        .call("DELETE", &format!("/api/tasks/{task_id}"), None)
+        .await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    let cancelled = cancelled.json();
+    let run = cancelled["run"].as_str().unwrap();
+    let path = format!("/api/runs/{run}");
+    let details = page.call("GET", &path, None).await.json();
+    assert_eq!(details["resume"]["reused"], json!(["first"]), "{details}");
+    assert_eq!(details["resume"]["runs"], json!(["work"]), "{details}");
+    assert!(
+        details["resume"]["failed"][0]["places"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("@other:app"))
+    );
+    let resumed = page
+        .call(
+            "POST",
+            &format!("{path}/resume"),
+            Some(json!({
+                "steps": { "work": { "how": "again", "on": "@other:app" } },
+            })),
+        )
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let runs = saved_resume_run(&page, 2).await;
+    let moved = runs.iter().find(|r| r["resumes"] == run).unwrap();
+    assert_eq!(moved["steps_done"], 2);
+    let done = proofkin::runs::RunRecord::load(&profile.runs_dir(), moved["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        done.steps[1].step.target,
+        proofkin::plan::Target::Peer("other".into())
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+    other.shutdown().await;
 }
 
 /// Cancelling an open step saves the same run with the first step's signed answer intact.
@@ -5171,6 +5316,7 @@ async fn a_stopped_run_resumes_through_the_api() {
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access,
         shares: shares.iter().map(|&s| s.to_owned()).collect(),
@@ -5436,6 +5582,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: per_hour,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -5578,6 +5725,7 @@ fn delegating(name: &str, id: iroh::EndpointId) -> TrustedPeer {
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -5806,6 +5954,7 @@ async fn ui_runs_plans_and_shows_squads() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into()],
@@ -6366,6 +6515,7 @@ async fn a_running_plan_step_keeps_its_folder_in_its_target() {
         addrs: Default::default(),
         can_delegate: delegate,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: 100,
         access: Access::ReadOnly,
         shares: vec!["data".into(), "docs".into()],
@@ -10010,6 +10160,7 @@ async fn team_runs_show_on_the_bosss_step_and_the_leads_page() {
             addrs: Default::default(),
             can_delegate: delegate,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 100,
             access,
             shares: shares.iter().map(|s| (*s).to_owned()).collect(),

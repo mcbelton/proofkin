@@ -348,6 +348,25 @@ function previewText(label) {
 }
 
 // ---------- rendering ----------
+let savingPause = false;
+
+async function changeAgentPause() {
+  savingPause = true;
+  renderMe();
+  try {
+    const changed = await api("/api/pause", {
+      method: "PUT", body: JSON.stringify({ paused: !state.me.paused }),
+    });
+    state.me.paused = changed.paused;
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    savingPause = false;
+    renderMe();
+    if (focusLost()) $("#pause-agent")?.focus();
+  }
+}
+
 function renderMe() {
   const me = state.me;
   if (!me) return;
@@ -370,6 +389,14 @@ function renderMe() {
   const fact = (k, v) => facts.append(el("dt", { text: k }), el("dd", {}, v));
   fact("Profile", me.profile);
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
+  fact("Work from peers", el("div", { class: "row-actions" },
+    el("span", { role: "status", text: me.paused ? "Paused" : "Not paused" }),
+    el("button", {
+      id: "pause-agent", type: "button", class: "btn small", disabled: savingPause,
+      "aria-label": me.paused ? "Resume this agent" : "Pause this agent",
+      title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
+      onclick: changeAgentPause,
+    }, savingPause ? "Saving…" : me.paused ? "Resume" : "Pause")));
   if (me.providers.length) {
     fact("Providers", me.providers.map(providerLabel).join(", "));
     for (const a of me.accounts) fact(providerLabel(a.provider), a.account);
@@ -456,6 +483,13 @@ function peerState(peer, tasks) {
     const name = t.step ? `step ${t.step}` : `task #${t.id}`;
     lines.push(t.progress?.text ? `${name}: ${t.progress.text}` : name);
   }
+  if (peer.paused || load.paused) {
+    if (load.paused) lines.unshift("Paused by its owner");
+    if (peer.paused) lines.unshift("Paused by you");
+    const finishing = Math.max(running + queued + total, own.length);
+    const text = finishing ? `paused · finishing ${finishing}` : "paused";
+    return { kind: "paused", text, squad: text, title: lines.join(String.fromCharCode(10)) };
+  }
   const title = lines.join(String.fromCharCode(10));
   if (running || queued) {
     const details = waits.map(([n, where]) => `${n} ${where}`);
@@ -508,6 +542,37 @@ async function requestPeerUpgrade(peer) {
   }
 }
 
+const peerPausePending = new Set();
+
+function peerPauseButton(peer, connected) {
+  const action = peer.paused ? "Resume" : "Pause";
+  return el("button", {
+    id: `${connected ? "peer" : "trusted"}-pause-${peer.id}`,
+    type: "button", class: "btn small", disabled: peerPausePending.has(peer.id),
+    "aria-label": `${action} ${peer.name} for this agent`,
+    title: peer.paused ? "Send this peer new work again if its owner allows it"
+      : "Stop sending this peer new work from this agent, without telling it",
+    onclick: (event) => changePeerPause(peer, event.currentTarget.id),
+  }, peerPausePending.has(peer.id) ? "Saving…" : action);
+}
+
+async function changePeerPause(peer, buttonId) {
+  peerPausePending.add(peer.id);
+  renderPeers();
+  try {
+    const { paused } = await api(`/api/trust/${encodeURIComponent(peer.id)}/pause`, {
+      method: "PUT", body: JSON.stringify({ paused: !peer.paused }),
+    });
+    for (const p of [...state.peers, ...state.trusted]) if (p.id === peer.id) p.paused = paused;
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    peerPausePending.delete(peer.id);
+    renderPeers();
+    if (focusLost()) document.getElementById(buttonId)?.focus();
+  }
+}
+
 function renderPeers() {
   const list = $("#peer-list");
   list.replaceChildren();
@@ -542,6 +607,7 @@ function renderPeers() {
             : el("span", { class: "badge neutral", text: "no providers" }),
           loadBadge(p)),
         machineLine(p)),
+      peerPauseButton(p, true),
       p.older_than_boss ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
@@ -561,6 +627,7 @@ function renderPeers() {
         el("span", { class: "name", text: t.name }),
         el("span", { class: "sub" },
           el("span", { text: t.connected ? "Connected" : "Offline" }),
+          t.paused ? el("span", { class: "badge paused", title: "Paused by you", text: "paused" }) : null,
           t.can_delegate
             ? [el("span", { class: "badge ok", title: "The access its tasks get here, and how many it may run an hour", text: `Tasks: ${ACCESS_SHORT[t.access] ?? "Read only"} · ${t.tasks_per_hour}/h` }),
               // The folders as text: in the pill they wrap into a blob in a narrow column.
@@ -577,6 +644,7 @@ function renderPeers() {
             ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
             : null)),
       el("div", { class: "row-actions" },
+        t.connected ? null : peerPauseButton(t, false),
         el("button", {
           type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
           onclick: (e) => openGrantDialog(t, e.currentTarget),
@@ -1296,8 +1364,9 @@ function taskNode(t, planGoing = false) {
   const via = t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
   // A task the agent stopped in the middle (it restarted since) has no end time.
   const ran = t.status === "running" ? `running ${duration(elapsed)}` : t.finished_ms ? `took ${duration(elapsed)}` : null;
+  const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const meta = t.status === "waiting"
-    ? t.approval_wait ? null
+    ? t.approval_wait || paused ? null
       : el("div", { class: "task-meta", text: (t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via })
     : el("div", { class: "task-meta" }, `Started ${stamp(t.started_ms)}`,
       ran ? " · " : null,
@@ -1332,12 +1401,18 @@ function taskNode(t, planGoing = false) {
       }, `Sign-off ${signoff.signoff}`) : null));
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
-  if (t.status === "running" && t.progress?.text) {
+  if ((t.status === "running" || paused) && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
     if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
   }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
+  if (paused && t.plan && !t.for_peer) {
+    node.append(el("button", {
+      type: "button", class: "btn small", title: "Resume this plan on another peer or squad",
+      onclick: (event) => resumeWaitingStep(t, event.currentTarget),
+    }, "Resume…"));
+  }
   // A step that checks another step's work, run on the peer that made it: no other member could run it.
   if (t.note) node.append(el("p", { class: "task-meta warn-text", text: t.note }));
   // A team step: its lead's team, live, then as the team run ended.
@@ -1551,14 +1626,15 @@ function renderSquads() {
         el("span", { class: "sub", text: squadOnline(s) }),
         el("ul", { class: "squad-members" }, ...s.members.map((m, i) => {
           const known = takes[i];
-          const activity = m.online ? peerState(known?.peer ?? m, state.tasks) : null;
+          const activity = m.online || m.paused ? peerState(known?.peer ?? m, state.tasks) : null;
           const runs = known?.about.takes
             ? ` · ${known.peer.capabilities.map(providerLabel).join(", ") || "team steps"}` : "";
           return el("li", {},
             el("span", { class: `dot${m.online ? " on" : ""}`, "aria-hidden": "true" }),
             el("span", { text: m.name }),
             el("span", { class: "muted small", title: activity?.title,
-              text: activity ? ` · ${activity.squad}${runs}` : " · offline" }),
+              text: `${m.online ? "" : " · offline"}${activity ? ` · ${activity.squad}${runs}` : ""}`,
+            }),
             known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null,
             // How long its checks typically take, by folder, as your evidence runs say: steps with checks go to the member that finishes them.
             m.checks ? el("span", { class: "squad-times muted small", text: `Typical check times ${m.checks}` }) : null);

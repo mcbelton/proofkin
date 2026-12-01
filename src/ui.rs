@@ -597,6 +597,7 @@ impl Shared {
                     "shares": p.shares,
                     // How busy it says it is, with this agent's tasks there right now.
                     "load": p.load,
+                    "paused": p.paused,
                     "machine": p.machine,
                     "mine": self.agent.pending_to(p.id),
                     // Its providers' default models and the ones tasks may ask for, and
@@ -621,6 +622,7 @@ impl Shared {
                     "shares": t.shares,
                     "m365": t.m365,
                     "github": t.github,
+                    "paused": t.paused,
                     "connected": peers.iter().any(|p| p.id == t.id),
                 })
             })
@@ -634,6 +636,9 @@ impl Shared {
                 .map(|&m| {
                     let mut member =
                         json!({ "name": m, "online": peers.iter().any(|p| p.name == m) });
+                    if allowlist.get_by_name(m).is_some_and(|p| p.paused) {
+                        member["paused"] = json!(true);
+                    }
                     // How long its checks typically take, once an evidence run says.
                     if let Some(line) = history.summary(m) {
                         member["checks"] = json!(line);
@@ -718,6 +723,7 @@ impl Shared {
             "network": match self.info.network { Network::Internet => "internet", Network::Local => "local" },
             "relay": addr.relay_urls().next().map(|u| u.to_string()),
             "serving": self.info.serving,
+            "paused": self.agent.paused(),
             "access": self.info.access,
             "workspace": self.info.workspace.display().to_string(),
             "providers": self.info.providers,
@@ -1229,6 +1235,25 @@ async fn start_inner(
                     pump.private_chat.lock().unwrap().push(message);
                 }
                 Event::PeerBusy { .. } | Event::PeerModels { .. } => pump.broadcast_peers(),
+                Event::PauseChanged { paused } => {
+                    pump.broadcast_me();
+                    pump.system("info", if paused {
+                        "You paused this agent: it finishes accepted work and takes no new work from peers"
+                    } else {
+                        "You resumed this agent: it can take new work from peers"
+                    });
+                }
+                Event::PeerPauseChanged {
+                    name,
+                    paused,
+                    source,
+                } => {
+                    pump.broadcast_peers();
+                    pump.system("info", source.notice(&name, paused));
+                    if source == crate::agent::PauseSource::Owner && pump.info.workers.is_some() {
+                        pump.send(json!({ "type": "workers" }));
+                    }
+                }
                 Event::ModelsChanged => pump.broadcast_me(),
                 Event::PeerUpgrade(activity) => {
                     if activity.sequence > last_upgrade_event {
@@ -1389,6 +1414,7 @@ async fn start_inner(
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/audit", get(audit))
         .route("/api/peers/upgrade", post(request_peer_upgrade))
+        .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan))
         .route(
             "/api/plans/upgrade-peers",
@@ -1513,6 +1539,8 @@ async fn start_inner(
         )
         .route("/api/workers/{name}/start", post(workers::start))
         .route("/api/workers/{name}/stop", post(workers::stop))
+        .route("/api/workers/{name}/pause", post(workers::pause))
+        .route("/api/workers/{name}/resume", post(workers::resume))
         .route(
             "/api/workers/{name}/models",
             get(models::get_worker).put(models::put_worker),
@@ -1533,6 +1561,7 @@ async fn start_inner(
         .route("/api/trust", post(allow_peer))
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
         .route("/api/trust/{id}/ignore", post(ignore_peer))
+        .route("/api/trust/{id}/pause", put(change_peer_pause))
         .route("/api/invites", get(invites::list).post(invites::create))
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
@@ -2114,11 +2143,14 @@ fn start_task_with(
                 .agent
                 .peers()
                 .into_iter()
-                .find(|p| p.capabilities.contains(&body.provider) && admits(p))
-                .or_else(|| s.agent.find_peer(body.provider))
+                .filter(|p| p.capabilities.contains(&body.provider))
+                .min_by_key(|p| (p.pause().is_some(), !admits(p)))
                 .ok_or_else(|| {
                     bad_request(format!("no connected peer serves {}", body.provider))
                 })?;
+            if let Some(pause) = peer.pause() {
+                return Err(bad_request(pause.to_string()));
+            }
             Route::Peer(peer.id, peer.name)
         }
         squad if !chat && squad.starts_with('#') => {
@@ -2135,6 +2167,9 @@ fn start_task_with(
             Route::Squad(squad.to_owned(), Box::new(choice))
         }
         id => {
+            if !chat && let Some(pause) = s.agent.local_peer_pause(id) {
+                return Err(bad_request(pause.to_string()));
+            }
             let peer = s
                 .agent
                 .peers()
@@ -2147,6 +2182,9 @@ fn start_task_with(
                         "that peer is not connected"
                     })
                 })?;
+            if let Some(pause) = peer.pause() {
+                return Err(bad_request(pause.to_string()));
+            }
             if chat {
                 if !s.agent.chat_context_peers().contains(&peer.id) {
                     return Err(bad_request(
@@ -2503,7 +2541,18 @@ async fn cancel_task(
             Json(json!({ "error": "that task is not running" })),
         ));
     }
-    Ok(Json(json!({ "cancelled": id })))
+    let run = s
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.run.clone());
+    let mut result = json!({ "cancelled": id });
+    if let Some(run) = run {
+        result["run"] = json!(run);
+    }
+    Ok(Json(result))
 }
 
 /// Stops a task or plan. A peer's answer can win the race with a cancellation request.
@@ -2634,6 +2683,11 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
     }
     match state {
         StepState::Waiting => {}
+        StepState::WaitingForPeer { progress } => {
+            t.status = "waiting";
+            t.progress = Some(progress.clone());
+            t.note = None;
+        }
         StepState::Running { peer, progress } => {
             // Progress updates (and a move to another squad member) keep its start.
             if t.status != "running" {
@@ -2937,6 +2991,38 @@ async fn request_peer_upgrade(
         .request_peer_upgrade(&body.peer)
         .map_err(bad_request)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    paused: bool,
+}
+
+async fn change_pause(
+    State(shared): State<AppState>,
+    Json(body): Json<PauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    shared
+        .agent
+        .set_paused(&shared.info.profile, body.paused)
+        .map_err(internal)?;
+    Ok(Json(json!({ "paused": shared.agent.paused() })))
+}
+
+async fn change_peer_pause(
+    State(shared): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    if shared.agent.trusted().get(&peer).is_none() {
+        return Err(bad_request("that peer is not on the allowlist"));
+    }
+    shared
+        .agent
+        .set_peer_paused(&shared.info.profile, &id, body.paused)
+        .map_err(internal)?;
+    Ok(Json(json!({ "paused": body.paused })))
 }
 
 async fn upgrade_peers_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -6018,6 +6104,7 @@ async fn allow_peer(
                     addrs: ticket.addr.addrs,
                     can_delegate: body.delegate,
                     can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
+                    paused: false,
                     tasks_per_hour: body
                         .tasks_per_hour
                         .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),

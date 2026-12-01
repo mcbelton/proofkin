@@ -57,6 +57,7 @@ fn worker_json(
         "models": worker.config.models,
         "folders": workers::folders(worker),
         "start_with_owner": worker.config.start_with_owner,
+        "paused": worker.config.paused,
         // For a deployed factory agent: the release its owner pinned on it.
         "release": crate::factory::deploy::pin_of(worker).map(|p| json!({ "agent": p.agent, "version": p.version, "state": p.state })),
         "process": sup.process(worker),
@@ -180,6 +181,28 @@ pub(super) async fn stop(
     }
     s.system("info", format!("Stopped digital worker {name}"));
     Ok(Json(json!({ "stopped": name })))
+}
+
+pub(super) async fn pause(
+    State(shared): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_paused(&shared, &name, true).await
+}
+
+pub(super) async fn resume(
+    State(shared): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_paused(&shared, &name, false).await
+}
+
+async fn set_paused(shared: &Shared, name: &str, paused: bool) -> Result<Json<Value>, ApiError> {
+    supervisor(shared)?
+        .set_paused(name, paused)
+        .await
+        .map_err(refused)?;
+    Ok(Json(json!({ "paused": paused })))
 }
 
 #[derive(Deserialize)]

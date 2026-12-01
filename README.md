@@ -453,6 +453,9 @@ says what it's for, picks what it runs on alice's sign-ins (and signs alice in t
 with a GitHub CLI account if she isn't yet) and the folders of hers it works in. Each
 worker shows whether it is online, starting, stopped or stopped on its own (with the end
 of its log), with **Start**/**Stop**, **Starts with this agent** and **Delete**.
+For a worker this agent started, **Pause** lets it finish accepted work without taking
+anything new. **Resume** lets it take work again. The pause belongs to the worker's
+profile, so stopping and starting it does not resume it.
 
 - The worker is its own peer: its own key, allowlist, [shared folders](#shared-folders),
   hourly limits and [audit log](#audit-log). Peers allowlist it like any agent, and alice
@@ -594,7 +597,9 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--delegate [--access LEVEL] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets its GitHub account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask to review; without it an account set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
-| `proofkin peers list --profile P` | List allowlisted peers and their rights (including upgrade permissions), plus ignored peer IDs |
+| `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
+| `proofkin peers pause <name> --profile P` | Stop sending new work to that peer from P; the setting is saved in P's allowlist and the peer is not told |
+| `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
 | `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
@@ -743,9 +748,18 @@ In terminal 2, once `+ worker` appears:
 | `/approve <n> [note]`, `/reject <n> <why>`, `/changes <n> <what>` | Answer approval request `n` (signed with your key); `/changes` asks for changes, where the request offers it |
 | `/tasks` | List your running tasks with their numbers |
 | `/cancel <n>` | Cancel your running task `n`; the peer stops the model run and frees the slot |
-| `/peers` | List connected peers, their Proofkin versions and providers |
+| `/peers` | List connected peers, their Proofkin versions and providers, and who paused them |
+| `/pause`, `/resume` | Stop accepting new work from peers, or start accepting it again |
+| `proofkin pause --profile P`, `proofkin resume --profile P` | Save the same setting from another terminal or while the agent is stopped |
 | `/ticket` | Print this agent's ticket (endpoint id + current addresses) |
 | `/help`, `/quit` | Help, exit |
+
+A paused agent finishes the tasks it has (including queued tasks), team runs it leads,
+and the pull requests it is following, including their maintenance. It still accepts
+sign-offs, messages for its owner and upgrade requests, and reports its status. New
+tasks and model-backed chat questions from peers are refused. The pause survives restart;
+`proofkin audit --profile P` records each pause and resume. Use the same **Pause** and
+**Resume** buttons under **Work from peers** in the agent's web UI.
 
 Results print when they arrive, so you can keep typing while tasks run.
 
@@ -945,6 +959,12 @@ report after api,tests @helper Write a one-paragraph status report
   A member that runs no providers (an agent that only delegates) never gets a squad's
   steps, except team steps when a folder it shares has a team plan; sign-offs
   (`approve`) need a person (`@name` or `@me`), not a squad (`#any` included).
+- A squad, including `#any`, skips peers paused by you or by their owners and says why.
+  If nobody can take the step because of a pause, it waits. A step for a named `@peer`
+  waits for that peer to resume rather than sending new work. You can cancel the waiting
+  run or use **Resume…** to move an unfinished step where the plan permits, reusing finished
+  steps. Automatic resumes also wait for paused peers. **Run task** and `/delegate` tell
+  you why when the requested peer is paused.
 - Peers using the same Proofkin home share the check slots and a random machine ID kept
   in `machine-id` there; the ID is never a host name or address. The web UI's **Peers**
   list and `/peers` show which connected peers share a machine and its running tasks,
@@ -3200,6 +3220,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   "1/2 busy", "2/2 busy · 1 queued", or "waiting on GitHub"), live. Hover for the counts
   and your running tasks' latest progress; other agents' work is shown only as counts.
   If an older peer reports no work but still has a task of yours, it says "waiting".
+  A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
+  no work left. Hover to see who paused it; **Squads** shows the same state on each member.
+  A peer card's **Pause**/**Resume** controls only work this agent sends to that peer.
+  The feed reports changes you make and pauses or resumes that peers announce.
   The machine line still counts tasks and checks running on the machine, and checks
   waiting for a slot.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
@@ -3229,10 +3253,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [Security model](#security-model).
 - **Digital workers**: create [digital workers](#digital-workers) that run on your
   sign-ins (sign in to Copilot right there with a GitHub CLI account), in the folders you
-  pick; start and stop them, choose whether they start with this agent, set their
-  **Models…** (your settings, or their own), read why one
-  stopped on its own, and delete them (they leave your allowlist and squads).
+  pick; start, stop, pause and resume them, choose whether they start with this agent,
+  set their **Models…** (your settings, or their own), read why one stopped on its own,
+  and delete them (they leave your allowlist and squads).
 - **Your ticket** with a copy button, plus this agent's profile, network, providers, accounts,
+  **Work from peers** with **Pause** and **Resume** for this agent,
   its [models](#models) with **Models…** to choose the ones peers may pick,
   access level and workspace, and its shared folders, each with a **Team plan…** button (for
   folders with edit or full access) to set or remove the folder's

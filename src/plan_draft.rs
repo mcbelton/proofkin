@@ -884,6 +884,7 @@ mod tests {
             role: Some("backend engineer".into()),
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),

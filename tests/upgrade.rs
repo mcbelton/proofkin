@@ -327,6 +327,7 @@ fn allow(name: &str, id: iroh::EndpointId, can_upgrade: bool) -> TrustedPeer {
         addrs: Default::default(),
         can_delegate: true,
         can_upgrade,
+        paused: false,
         tasks_per_hour: 10,
         access: Access::ReadOnly,
         shares: Vec::new(),

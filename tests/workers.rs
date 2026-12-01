@@ -16,7 +16,7 @@ use common::wait;
 use proofkin::trust::{DEFAULT_TASKS_PER_HOUR, TrustedPeer};
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{Launch, Supervisor};
-use proofkin::{Access, Agent, AgentConfig, Network, Profile, SecretKey};
+use proofkin::{Access, Agent, AgentConfig, LlmTask, Network, Profile, Provider, SecretKey};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -92,6 +92,141 @@ fn shared_home() -> &'static Path {
         home
     })
     .path()
+}
+
+#[tokio::test]
+async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
+    let home = shared_home();
+    let mut owner = Profile::open("pause-owner").unwrap();
+    owner.config.codex = Some(proofkin::profile::CodexAuth::Login);
+    owner.save().unwrap();
+    let fake = tempfile::tempdir().unwrap();
+    let script = fake.path().join("index.mjs");
+    let cli = fake
+        .path()
+        .join("node_modules")
+        .join("@openai")
+        .join("codex")
+        .join("bin");
+    std::fs::create_dir_all(&cli).unwrap();
+    std::fs::write(
+        cli.join("codex.js"),
+        "console.log('Logged in for the test');",
+    )
+    .unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake_bridge.mjs");
+    std::fs::copy(fixture, &script).unwrap();
+
+    let mut config = AgentConfig::new(&owner.name, owner.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let supervisor = Supervisor::new(
+        owner.clone(),
+        agent.clone(),
+        Launch {
+            exe: EXE.into(),
+            network: Network::Local,
+            ip: Some([127, 0, 0, 1].into()),
+            bridge: Some(script),
+        },
+    );
+    let page = ui::start(
+        agent.clone(),
+        events,
+        UiInfo {
+            profile: owner,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            workspace: home.into(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: Some(supervisor.clone()),
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (listen, session) = page.url.split_once("/#t=").unwrap();
+    let port = listen.rsplit_once(':').unwrap().1;
+    let ui = Ui {
+        port: port.parse().unwrap(),
+        token: session.to_owned(),
+    };
+    let (status, created) = ui
+        .call(
+            "POST",
+            "/api/workers",
+            json!({
+                "name": "pause-helper", "providers": ["codex"], "start_with_owner": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["started"], true, "{created}");
+    ui.until("pause-helper", "online", is_online).await;
+    let peer = agent.peers()[0].id;
+
+    let send = |prompt| LlmTask::new(Provider::Codex, prompt);
+    let (status, changed) = ui
+        .call("POST", "/api/workers/pause-helper/pause", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{changed}");
+    ui.until("pause-helper", "paused", |w| {
+        is_online(w) && w["paused"] == true
+    })
+    .await;
+    let refused = tokio::time::timeout(
+        wait(),
+        agent
+            .rejoin_task(peer, agent.new_task_id(), send("don't run this"), None)
+            .finish(|_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(refused.refused && !refused.ok);
+    assert_eq!(refused.output, "pause-helper is paused by its owner");
+
+    let (status, changed) = ui
+        .call("POST", "/api/workers/pause-helper/resume", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{changed}");
+    ui.until("pause-helper", "resumed", |w| {
+        is_online(w) && w["paused"] == false
+    })
+    .await;
+    tokio::time::timeout(wait(), async {
+        while !agent
+            .peers()
+            .iter()
+            .any(|p| p.id == peer && p.load.is_some_and(|load| !load.paused))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let answer = tokio::time::timeout(wait(), agent.delegate(peer, send("accept this")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        answer.lines().collect::<Vec<_>>(),
+        [
+            "codex|read-only|true|accept this",
+            "",
+            "---",
+            "**Model** `codex-default-model` (codex)",
+        ]
+    );
+    supervisor.stop_all().await;
+    agent.shutdown().await;
 }
 
 #[tokio::test]
@@ -279,6 +414,7 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
         addrs: Default::default(),
         can_delegate: false,
         can_upgrade: false,
+        paused: false,
         tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
         access: Access::ReadOnly,
         shares: Vec::new(),

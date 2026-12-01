@@ -267,6 +267,26 @@ pub struct AuditLog {
     lock: Mutex<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseEvent {
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PauseRecord {
+    pub ts_ms: u64,
+    pub event: PauseEvent,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuditRecord {
+    Task(Box<AuditEntry>),
+    Pause(PauseRecord),
+}
+
 impl AuditLog {
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -281,6 +301,23 @@ impl AuditLog {
 
     /// Appends `entry`; failures are reported but never fail the task.
     pub fn record(&self, entry: &AuditEntry) {
+        self.append(entry);
+    }
+
+    pub(crate) fn record_pause(&self, paused: bool) {
+        self.append(&PauseRecord {
+            ts_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            event: if paused {
+                PauseEvent::Pause
+            } else {
+                PauseEvent::Resume
+            },
+        });
+    }
+
+    fn append(&self, entry: &impl Serialize) {
         let _guard = self.lock.lock().unwrap();
         let result = (|| -> std::io::Result<()> {
             if let Some(dir) = self.path.parent() {
@@ -302,14 +339,25 @@ impl AuditLog {
         }
     }
 
-    /// The last `limit` entries, oldest first. Unreadable lines are skipped.
+    /// The last `limit` task entries, oldest first. Unreadable lines are skipped.
     pub fn read(path: &Path, limit: usize) -> std::io::Result<Vec<AuditEntry>> {
+        Self::read_as(path, limit)
+    }
+
+    pub fn read_records(path: &Path, limit: usize) -> std::io::Result<Vec<AuditRecord>> {
+        Self::read_as(path, limit)
+    }
+
+    fn read_as<Entry>(path: &Path, limit: usize) -> std::io::Result<Vec<Entry>>
+    where
+        Entry: serde::de::DeserializeOwned,
+    {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut entries: Vec<AuditEntry> = std::io::BufReader::new(file)
+        let mut entries: Vec<Entry> = std::io::BufReader::new(file)
             .lines()
             .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str(&line).ok())

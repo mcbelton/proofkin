@@ -34,7 +34,9 @@ function resumeWhy(preview, s, choices, sent, running) {
   if (failed) {
     const choice = resumeChoice(choices, s.step);
     if (sent.includes(failed)) return "failed: runs again on the new work";
-    return failed.movable && choice.on && choice.on !== failed.on ? `failed: runs again on ${choice.on}` : "failed: runs again";
+    const status = failed.cancelled ? "cancelled" : "failed";
+    return failed.movable && choice.on && choice.on !== failed.on
+      ? `${status}: runs again on ${choice.on}` : `${status}: runs again`;
   }
   if (s.status === "skipped") return "didn't run";
   if (s.status === "cancelled") return "cancelled: runs again";
@@ -171,6 +173,27 @@ function resumeButton(runId, details = null) {
   }, "Resume…");
 }
 
+/** Use the saved results when moving a waiting step, as for any stopped run. */
+async function resumeWaitingStep(task, button) {
+  if (!await confirmDialog({
+    title: `Move step ${task.step}?`,
+    body: "This stops the current run. In Resume, choose where the step runs next. Finished steps are reused.",
+    confirm: "Stop and open Resume",
+  })) return;
+  button.disabled = true;
+  button.textContent = "Stopping…";
+  try {
+    const { run } = await api(`/api/tasks/${task.id}`, { method: "DELETE" });
+    if (!run) throw new Error("This plan stopped but has no saved run to resume.");
+    await openResumeDialog(run, button);
+    document.getElementById(`resume-on-${task.step}`)?.focus();
+  } catch (err) {
+    toast(err.message, "error");
+    button.disabled = false;
+    button.textContent = "Resume…";
+  }
+}
+
 /** The evidence run dialog's line on resuming run `id` (`run`: GET /api/runs/ID): the run it
  * resumes and the runs that resume it, and Resume… while it can be resumed, else why not. */
 function renderRunResume(id, run) {
@@ -233,7 +256,8 @@ function renderResumeSteps() {
         class: "muted small", id: `resume-on-${f.step}-hint`, text: "Another peer or folder the plan check accepts for it, or where it ran.",
       }))
       : el("p", { class: "muted small", text: resumeStaysText(f) });
-    const legend = el("legend", { text: `Step ${f.step} failed${f.peer ? ` on ${f.peer}` : ""}` });
+    const status = f.cancelled ? "was cancelled" : "failed";
+    const legend = el("legend", { text: `Step ${f.step} ${status}${f.peer ? ` on ${f.peer}` : ""}` });
     if (!f.send_back.length) {
       return el("fieldset", { class: "field resume-step" }, legend,
         el("p", { class: "muted small", text: resumeOnlyAgainText(f) }), where);

@@ -144,6 +144,7 @@ mod tests {
             addrs: Default::default(),
             can_delegate: false,
             can_upgrade: false,
+            paused: false,
             tasks_per_hour: 0,
             access: Access::ReadOnly,
             shares: Vec::new(),

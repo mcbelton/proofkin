@@ -337,6 +337,9 @@ pub struct ProfileConfig {
     /// Ask older peers that allow upgrades to install this agent's release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upgrade_peers: bool,
+    /// Finish accepted work, but do not take new work from peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// Who merges ready pull requests from this profile's own plan runs.
     #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
     pub plan_merge: PlanMerge,
@@ -565,6 +568,32 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.upgrade_peers = enabled;
         profile.write_config()
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        if profile.config.paused != paused {
+            profile.config.paused = paused;
+            profile.write_config()?;
+            crate::audit::AuditLog::new(self.audit_path()).record_pause(paused);
+        }
+        Ok(())
+    }
+
+    pub fn set_peer_paused(&self, peer: &str, paused: bool) -> Result<String> {
+        let (name, _) = self.update_trust(|trust| {
+            let entry = trust
+                .peers
+                .iter_mut()
+                .find(|p| p.name == peer || p.id.to_string() == peer)
+                .with_context(|| {
+                    format!("no allowlisted peer {peer} in profile '{}'", self.name)
+                })?;
+            entry.paused = paused;
+            Ok(entry.name.clone())
+        })?;
+        Ok(name)
     }
 
     pub fn set_plan_merge(&self, mode: PlanMerge) -> Result<()> {
@@ -861,6 +890,22 @@ impl Profile {
     /// Allowlist of peers this profile's agents talk to.
     pub fn trust_path(&self) -> PathBuf {
         self.dir.join("peers.json")
+    }
+
+    /// Live owner-pause reports for `proofkin peers list`, not part of the allowlist.
+    pub fn peer_pause_reports_path(&self) -> PathBuf {
+        self.dir.join("peer-pause-reports.json")
+    }
+
+    pub fn peer_pause_reports(&self) -> Result<std::collections::BTreeSet<iroh::EndpointId>> {
+        if !self.is_running() {
+            return Ok(Default::default());
+        }
+        match std::fs::read(self.peer_pause_reports_path()) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Log of tasks peers ran on this profile's agents (see [`crate::audit`]).

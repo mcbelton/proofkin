@@ -776,6 +776,10 @@ pub fn sub_step(step: &Step, state: &StepState) -> SubStep {
     };
     match state {
         StepState::Waiting => sub.status = "waiting".into(),
+        StepState::WaitingForPeer { progress } => {
+            sub.status = "waiting".into();
+            sub.text = progress.text.clone();
+        }
         StepState::Running { peer, progress } => {
             sub.status = "running".into();
             sub.target = peer.clone();
@@ -923,6 +927,7 @@ mod tests {
             role: role.map(Into::into),
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),

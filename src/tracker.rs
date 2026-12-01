@@ -3493,7 +3493,7 @@ impl Run {
             )
         };
         let (status, who, open) = match state {
-            StepState::Waiting => return,
+            StepState::Waiting | StepState::WaitingForPeer { .. } => return,
             StepState::Running { peer, .. } => {
                 let (status, who) = if step.approve {
                     (Status::InReview, self.person(peer))
@@ -4167,7 +4167,7 @@ pub struct Tracking {
 
 impl Tracking {
     pub fn update(&self, step: &str, state: &StepState) {
-        if !matches!(state, StepState::Waiting) {
+        if !matches!(state, StepState::Waiting | StepState::WaitingForPeer { .. }) {
             let _ = self
                 .tx
                 .send(Msg::Step(step.to_owned(), Box::new(state.clone())));
@@ -5093,6 +5093,7 @@ mod tests {
             role: None,
             agent: None,
             load: None,
+            paused: false,
             machine: None,
             models: Default::default(),
             offers: Default::default(),

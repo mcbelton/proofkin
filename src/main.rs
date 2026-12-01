@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
-use proofkin::audit::{AuditLog, Outcome};
+use proofkin::audit::{AuditLog, AuditRecord, Outcome, PauseEvent};
 use proofkin::auth::{LoginMethod, ProviderTools};
 use proofkin::plan::{
     ANY_SQUAD, Choice, Plan, RunCancellation, SquadStore, StepState, run_plan_with,
@@ -36,6 +36,8 @@ commands:
   /changes <n> <what>                   ask for changes instead: the work is done again, then you are asked again
   /squads                               list your squads (first #any, built in: every peer on your allowlist) and which members are online
   /peers                                list connected peers, their versions and providers
+  /pause                                finish accepted work; take no new work from peers
+  /resume                               take new work from peers again
   /ticket                               print this agent's ticket (give it to peers)
   /help                                 show this help
   /quit                                 exit
@@ -80,6 +82,16 @@ enum Command {
     /// Manage which peers (public keys) a profile's agents talk to and accept tasks from.
     #[command(subcommand)]
     Peers(PeersCommand),
+    /// Finish accepted work and stop taking new work from peers.
+    Pause {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Take new work from peers again.
+    Resume {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Invite a machine to join, or manage existing invites.
     Invite(proofkin::invite::InviteArgs),
     /// Set up this machine as a worker using an invite from its boss.
@@ -1749,6 +1761,18 @@ agent's own --access.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Stop sending new work to this peer, without telling it.
+    Pause {
+        peer: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Let this peer take new work from this agent again.
+    Resume {
+        peer: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Allow or refuse upgrade requests from an allowlisted peer (default: off).
     Upgrades {
         peer: String,
@@ -2037,6 +2061,16 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Auth(command)) => run_auth(command).await,
         Some(Command::Peers(command)) => run_peers(command).await,
+        Some(Command::Pause { profile }) => {
+            Profile::open(&profile.name)?.set_paused(true)?;
+            println!("Paused {}: it takes no new work from peers", profile.name);
+            Ok(())
+        }
+        Some(Command::Resume { profile }) => {
+            Profile::open(&profile.name)?.set_paused(false)?;
+            println!("Resumed {}: it can take new work from peers", profile.name);
+            Ok(())
+        }
         Some(Command::Invite(args)) => args.run(),
         Some(Command::Join(args)) => run_join(args).await,
         Some(Command::Share(command)) => run_share(command),
@@ -2134,7 +2168,7 @@ async fn run_upgrade(version: Option<Version>) -> Result<()> {
 
 fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
     let profile = Profile::open(profile)?;
-    let entries = AuditLog::read(&profile.audit_path(), limit)?;
+    let entries = AuditLog::read_records(&profile.audit_path(), limit)?;
     if json {
         for entry in &entries {
             println!("{}", serde_json::to_string(entry)?);
@@ -2149,20 +2183,35 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
         "{:<20} {:<14} {:>5} {:<8} {:<16} {:<8} {:>8}  prompt",
         "time (UTC)", "peer", "task", "provider", "access", "outcome", "seconds"
     );
-    for e in &entries {
-        let secs = e.ts_ms / 1000;
+    let timestamp = |ms| {
+        let secs = ms / 1000;
         let (days, rem) = (secs / 86_400, secs % 86_400);
+        format!(
+            "{} {:02}:{:02}:{:02}",
+            civil_date(days),
+            rem / 3600,
+            rem % 3600 / 60,
+            rem % 60
+        )
+    };
+    let mut tasks = Vec::new();
+    for record in entries {
+        let e = match record {
+            AuditRecord::Task(task) => *task,
+            AuditRecord::Pause(record) => {
+                let text = match record.event {
+                    PauseEvent::Pause => "Paused by its owner",
+                    PauseEvent::Resume => "Resumed by its owner",
+                };
+                println!("{:<20} {text}", timestamp(record.ts_ms));
+                continue;
+            }
+        };
         let access = e.access.map_or("-".to_owned(), |a| a.to_string());
         let outcome = serde_json::to_value(e.outcome)?;
         println!(
             "{:<20} {:<14} {:>5} {:<8} {:<16} {:<8} {:>8.1}  {} chars, sha256 {}{}{}{}",
-            format!(
-                "{} {:02}:{:02}:{:02}",
-                civil_date(days),
-                rem / 3600,
-                rem % 3600 / 60,
-                rem % 60
-            ),
+            timestamp(e.ts_ms),
             e.peer,
             e.task_id,
             if e.team {
@@ -2195,8 +2244,9 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                 e.model.as_deref().unwrap_or("default model")
             );
         }
+        tasks.push(e);
     }
-    let totals = proofkin::audit::usage_totals(&entries);
+    let totals = proofkin::audit::usage_totals(&tasks);
     if !totals.is_empty() {
         println!("usage by peer and provider, as providers reported it:");
         for t in &totals {
@@ -5582,6 +5632,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     addrs: ticket.addr.addrs,
                     can_delegate: delegate,
                     can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
+                    paused: false,
                     tasks_per_hour,
                     access,
                     shares: share.clone(),
@@ -5618,6 +5669,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
         }
         PeersCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
+            let advertised = profile.peer_pause_reports()?;
             let trust = profile.trust()?;
             if trust.peers.is_empty() {
                 println!("profile '{}' has no allowlisted peers", profile.name);
@@ -5647,14 +5699,28 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     format!("; factory agents {}", p.agents.join(","))
                 };
                 let upgrades = if p.can_upgrade { "on" } else { "off" };
+                let pause = match (p.paused, advertised.contains(&p.id)) {
+                    (true, true) => "; paused by you and by its owner",
+                    (true, false) => "; paused by you",
+                    (false, true) => "; paused by its owner",
+                    (false, false) => "",
+                };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}{m365}{github}{agents}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}{m365}{github}{agents}{pause}",
                     p.name, p.id
                 );
             }
             for id in trust.ignored {
                 println!("  {:<16} {id}", "ignored");
             }
+        }
+        PeersCommand::Pause { peer, profile } => {
+            let name = Profile::open(&profile.name)?.set_peer_paused(&peer, true)?;
+            println!("{}", proofkin::agent::PauseSource::You.notice(&name, true));
+        }
+        PeersCommand::Resume { peer, profile } => {
+            let name = Profile::open(&profile.name)?.set_peer_paused(&peer, false)?;
+            println!("{}", proofkin::agent::PauseSource::You.notice(&name, false));
         }
         PeersCommand::Upgrades {
             peer,
@@ -5946,6 +6012,12 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         .context("the old agent did not finish shutting down after the upgrade")?;
     }
     let _instance = profile.lock_instance()?;
+    // The owner-pause listing belongs to this agent's connections, not an earlier run.
+    if let Err(error) = std::fs::remove_file(profile.peer_pause_reports_path())
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("could not clear the old peer pause reports: {error}");
+    }
     let executor: Option<Arc<SdkExecutor>> = if args.providers.is_empty() {
         None
     } else {
@@ -5972,6 +6044,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.network = args.network;
         config.bind = args.listen;
         config.trust = profile.trust()?;
+        config.pause_profile = Some(profile.clone());
         config.upgrade_profile = Some(profile.clone());
         config.updater =
             proofkin::upgrade::ReleaseUpdater::current(profile.name.clone(), release_api_base()?)?
@@ -6302,6 +6375,21 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::ModelsChanged => {}
+                Event::PauseChanged { paused } => println!(
+                    "{}",
+                    if paused {
+                        "Paused: finishing accepted work and taking no new work from peers"
+                    } else {
+                        "Resumed: taking new work from peers"
+                    }
+                ),
+                Event::PeerPauseChanged {
+                    name,
+                    paused,
+                    source,
+                } => {
+                    println!("{}", source.notice(&name, paused));
+                }
                 Event::Catalog { name, entries, .. } => {
                     if entries > 0 {
                         println!(
@@ -6452,6 +6540,11 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                     .encode()
                 )
             }
+            "/pause" | "/resume" => {
+                if let Err(error) = agent.set_paused(&profile, command == "/pause") {
+                    eprintln!("could not change whether this agent is paused: {error:#}");
+                }
+            }
             "/peers" => {
                 let peers = agent.peers();
                 for peer in &peers {
@@ -6487,6 +6580,9 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                             format!(", folders shared with you: {}", shares.join(", "))
                         }
                     );
+                    if let Some(pause) = peer.pause() {
+                        println!("    {}", pause.source.reason());
+                    }
                     if let Some(version) = &peer.version {
                         println!(
                             "    Proofkin v{version}{}",
@@ -7048,11 +7144,18 @@ fn pick_peer(
             .peers()
             .into_iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| anyhow!("no peer named {name}"))?,
+            .ok_or_else(|| {
+                agent
+                    .local_peer_pause(&name)
+                    .map_or_else(|| anyhow!("no peer named {name}"), anyhow::Error::from)
+            })?,
         None => agent
             .find_peer(task.provider)
             .ok_or_else(|| anyhow!("no peer serves {}", task.provider))?,
     };
+    if let Some(pause) = peer.pause() {
+        return Err(pause.into());
+    }
     let choice = Choice {
         peer,
         note: None,
@@ -7206,6 +7309,9 @@ fn peer_kind(peer: &proofkin::PeerInfo) -> String {
 fn print_step(id: &str, state: &StepState) {
     match state {
         StepState::Waiting => println!("  step {id}: waiting"),
+        StepState::WaitingForPeer { progress } => {
+            println!("  step {id}: {}", progress.text);
+        }
         StepState::Running {
             peer,
             progress: Some(progress),
