@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::document::failure;
-use crate::workiq::{Class, ToolResult, WorkIqError};
+use crate::workiq::{Class, ToolResult, WorkIqError, WorkIqErrorKind};
 
 /// The language of the fenced block a step proposes its changes in.
 pub const FENCE: &str = "m365-changes";
@@ -547,10 +546,11 @@ pub fn shown_in(text: &str, step: &str, digest: &str) -> bool {
 /// How a change ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Made, with a created entity's id and web link when Work IQ gave them.
+    /// Made, with the entity's id, ETag and web link when Work IQ gave them.
     Done {
         status: Option<u16>,
         id: Option<String>,
+        etag: Option<String>,
         link: Option<String>,
     },
     /// Accepted (202): Microsoft 365 does it later.
@@ -574,50 +574,63 @@ impl Outcome {
         match status {
             Some(202) => return Outcome::Accepted,
             Some(status @ 400..) => {
-                let why = WorkIqError::entity(tool, status, &failure(&answer), result.ids.clone())
-                    .to_string();
-                return if status >= 500 {
-                    Outcome::Uncertain(why)
-                } else {
-                    Outcome::Failed(why)
-                };
+                let error = WorkIqError::entity(tool, status, &answer, result.ids.clone());
+                return Outcome::of_error(&error.into());
             }
             _ => {}
         }
-        let text = |key: &str| {
-            answer
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-                .map(|s| cut(s, 300))
+        let text = |keys: &[&str]| {
+            [answer.as_ref(), &answer["data"]]
+                .into_iter()
+                .flat_map(|entity| keys.iter().filter_map(move |key| entity.get(*key)))
+                .filter_map(Value::as_str)
+                .find(|s| !s.is_empty() && !s.chars().any(char::is_control))
         };
         Outcome::Done {
             status,
-            id: text("id"),
-            link: text("webLink").or_else(|| text("webUrl")),
+            id: text(&["id"]).map(|s| cut(s, 300)),
+            etag: text(&["@odata.etag"])
+                .filter(|s| s.len() <= MAX_ETAG_BYTES)
+                .map(str::to_owned),
+            link: text(&["webLink", "webUrl"]).map(|s| cut(s, 300)),
         }
     }
 
     /// The outcome of a change call that failed: uncertain if it may have been made.
     pub fn of_error(error: &anyhow::Error) -> Outcome {
         let text = crate::runs::one_line(&format!("{error:#}"));
-        match error.downcast_ref::<WorkIqError>() {
-            Some(e) if e.class == Class::UncertainChange => Outcome::Uncertain(text),
-            _ => Outcome::Failed(text),
+        let uncertain = error
+            .downcast_ref::<WorkIqError>()
+            .is_some_and(|e| match e.kind {
+                WorkIqErrorKind::ToolStatus(status) => status >= 500,
+                _ => e.class == Class::UncertainChange,
+            });
+        if uncertain {
+            Outcome::Uncertain(text)
+        } else {
+            Outcome::Failed(text)
         }
     }
 
-    /// How it ended, in words: done (with a created entity's id and link), accepted, failed
-    /// or outcome unknown.
+    /// How it ended, in words: done (with the entity's id, ETag and link), accepted,
+    /// failed or outcome unknown.
     pub fn describe(&self) -> String {
         match self {
-            Outcome::Done { status, id, link } => {
+            Outcome::Done {
+                status,
+                id,
+                etag,
+                link,
+            } => {
                 let mut text = match status {
                     Some(status) => format!("done ({status})"),
                     None => "done".to_owned(),
                 };
                 if let Some(id) = id {
                     text += &format!("; id {id}");
+                }
+                if let Some(etag) = etag {
+                    text += &format!("; etag {etag}");
                 }
                 if let Some(link) = link {
                     text += &format!("; {link}");
@@ -889,14 +902,34 @@ mod tests {
 
     #[test]
     fn an_answered_503_leaves_the_outcome_unknown_and_says_to_check_before_retrying() {
-        let outcome = Outcome::of("create_entity", &reply(json!({ "statusCode": 503 })));
+        let outcome = Outcome::of(
+            "update_entity",
+            &reply(json!({
+                "statusCode": 503,
+                "data": null,
+                "error": { "error": {
+                    "code": "ErrorServiceUnavailable",
+                    "message": "The service is unavailable. Run `workiq accept-eula`.",
+                } },
+            })),
+        );
         assert!(!outcome.made());
-        assert!(matches!(&outcome, Outcome::Uncertain(why) if why.contains("answered 503")));
-        let text = outcome.describe();
+        let changes = proposed(&block(&[UPDATE, MAIL])).unwrap().unwrap();
+        let text = report("draft", "abc", &changes, &[outcome]);
+        assert!(
+            text.contains(concat!(
+                "1. Update /me/events/AAMk1: outcome unknown: Work IQ: ",
+                "the update_entity tool answered 503 (ErrorServiceUnavailable): ",
+                "The service is unavailable."
+            )),
+            "{text}"
+        );
         assert!(
             text.contains("Check in Microsoft 365 whether it was made before trying again"),
             "{text}"
         );
+        assert!(text.contains("Not made, after change 1: 2."), "{text}");
+        assert!(!text.contains("accept-eula"), "{text}");
     }
 
     #[test]
@@ -907,6 +940,12 @@ mod tests {
         );
         let answer = reply(json!({
             "statusCode": 201,
+            "@odata.etag": "W/\"9\"",
+            "data": {
+                "id": "fallback-id",
+                "@odata.etag": "W/\"8\"",
+                "webLink": "/fallback-link",
+            },
             "id": "AAMk9", "webLink": "https://outlook.office.com/x", "subject": "never shown"
         }));
         let created = Outcome::of("create_entity", &answer);
@@ -915,6 +954,7 @@ mod tests {
             Outcome::Done {
                 status: Some(201),
                 id: Some("AAMk9".into()),
+                etag: Some("W/\"9\"".into()),
                 link: Some("https://outlook.office.com/x".into())
             }
         );
@@ -929,6 +969,7 @@ mod tests {
             Outcome::Done {
                 status: Some(204),
                 id: None,
+                etag: None,
                 link: None
             }
         );
@@ -947,12 +988,23 @@ mod tests {
             Outcome::Failed(_)
         ));
 
-        let changes = proposed(&block(&[MAIL, UPDATE, UPDATE])).unwrap().unwrap();
+        let create =
+            r#"{"tool":"create_entity","path":"/me/events","body":{"subject":"draft contents"}}"#;
+        let changes = proposed(&block(&[create, MAIL, UPDATE, UPDATE]))
+            .unwrap()
+            .unwrap();
+        let link = answer.structured_content.as_ref().unwrap()["webLink"]
+            .as_str()
+            .unwrap();
         let text = report(
             "draft",
             "abc",
             &changes,
-            &[Outcome::Accepted, Outcome::Uncertain("timed out".into())],
+            &[
+                created,
+                Outcome::Accepted,
+                Outcome::Uncertain("timed out".into()),
+            ],
         );
         assert!(
             text.starts_with(
@@ -960,17 +1012,23 @@ mod tests {
             )
         );
         assert!(
-            text.contains("1. Action /me/sendMail: accepted (202)"),
+            text.contains(&format!(
+                "1. Create /me/events: done (201); id AAMk9; etag W/\"9\"; {link}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("2. Action /me/sendMail: accepted (202)"),
             "{text}"
         );
         assert!(
             text.contains(
-                "2. Update /me/events/AAMk1: outcome unknown: timed out. Check in Microsoft 365"
+                "3. Update /me/events/AAMk1: outcome unknown: timed out. Check in Microsoft 365"
             ),
             "{text}"
         );
-        assert!(text.contains("Not made, after change 2: 3."), "{text}");
-        assert!(!text.contains("never shown"));
+        assert!(text.contains("Not made, after change 3: 4."), "{text}");
+        assert!(!text.contains("draft contents") && !text.contains("never shown"));
         assert_eq!(
             report("draft", "abc", &[], &[]),
             "Step draft proposed no Microsoft 365 changes: none was made."

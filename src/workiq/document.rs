@@ -253,7 +253,7 @@ fn fetched(result: &ToolResult) -> Result<&Value> {
         .and_then(Value::as_array)
         .and_then(|results| results.first())
         .context("Work IQ's fetch tool gave no result for the document")?;
-    check_status("fetch", entity, &result.ids, || failure(entity))?;
+    check_status("fetch", entity, &result.ids, true)?;
     entity
         .get("data")
         .filter(|data| data.is_object())
@@ -274,7 +274,7 @@ async fn blob_text_with_pdf_reader(
         return Err(reported("fetch_blob", ""));
     }
     let blob = blob_fields(result)?;
-    check_status("fetch_blob", blob, &result.ids, String::new)?;
+    check_status("fetch_blob", blob, &result.ids, false)?;
     let name = file_name(blob.get("blobName"));
     let content_type = blob_type(blob);
     let Some(kind) = Type::of_file(content_type, &name) else {
@@ -305,7 +305,7 @@ fn blob_of(result: &ToolResult, name: &str) -> Result<(Type, Vec<u8>)> {
         return Err(reported("fetch_blob", &reported_text(&result.content)));
     }
     let blob = blob_fields(result)?;
-    check_status("fetch_blob", blob, &result.ids, || failure(blob))?;
+    check_status("fetch_blob", blob, &result.ids, true)?;
     let content_type = blob_type(blob);
     let Some(kind) = Type::for_spec(content_type, name) else {
         bail!(
@@ -389,18 +389,14 @@ fn reported(tool: &str, text: &str) -> anyhow::Error {
 }
 
 /// Fails unless `value`'s `statusCode` is 200, with the class of Work IQ's errors for that
-/// status.
-fn check_status(
-    tool: &str,
-    value: &Value,
-    ids: &RequestIds,
-    detail: impl FnOnce() -> String,
-) -> Result<()> {
+/// status. Gateway blob errors omit the response's diagnostic details.
+fn check_status(tool: &str, value: &Value, ids: &RequestIds, include_details: bool) -> Result<()> {
     match number(value.get("statusCode")) {
         Some(200) => Ok(()),
         Some(status) => {
             let status = u16::try_from(status).unwrap_or(u16::MAX);
-            Err(WorkIqError::entity(tool, status, &detail(), ids.clone()).into())
+            let answer = if include_details { value } else { &Value::Null };
+            Err(WorkIqError::entity(tool, status, answer, ids.clone()).into())
         }
         None => bail!("Work IQ's {tool} tool gave no statusCode for the document"),
     }

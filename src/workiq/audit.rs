@@ -22,7 +22,6 @@ use sha2::{Digest, Sha256};
 
 use super::client::{Class, RequestIds, ToolResult, WorkIqError, WorkIqErrorKind};
 use super::content::{Audience, summarize, summarize_ask};
-use super::document::failure;
 use crate::profile::{Profile, WorkIqBudget};
 
 /// The audit file's name in a profile's folder.
@@ -509,12 +508,8 @@ impl Pending<'_> {
             Ok(done) => {
                 let (answer, status) = done.answer_with_status();
                 let outcome = if let Some(status @ 400..) = status {
-                    let error = WorkIqError::entity(
-                        &self.entry.tool,
-                        status,
-                        &failure(&answer),
-                        done.ids.clone(),
-                    );
+                    let error =
+                        WorkIqError::entity(&self.entry.tool, status, &answer, done.ids.clone());
                     class_name(&error.class)
                 } else {
                     "ok"

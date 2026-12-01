@@ -1453,10 +1453,12 @@ send after ok @workiq apply=draft
   Teams that it waits (never what it shows).
 - The apply step checks that your approval was for the list as it is now, then makes each
   change once, in order, and stops at the first that fails or whose outcome is unknown. Its
-  result lists each change's outcome (*done*, *accepted* for a 202, *failed* with the fix, or
-  *outcome unknown*) and the changes not made. A 4xx status in Work IQ's answer means
-  *failed*. With a status of 500 or more, the outcome is unknown: check in Microsoft 365
-  before trying again. A change is never sent again, even if the agent restarts.
+  result lists each change's outcome and the changes not made. *Done* includes the item's
+  id, ETag and web link when Work IQ gives them; a 202 means *accepted*. A 4xx status means
+  *failed*; a status of 500 or more means *outcome unknown*: check in Microsoft 365 before
+  trying again. This applies whether the status is in an answer or a JSON tool error. The
+  report includes Work IQ's error code and the first sentence of its message when available,
+  redacted and shortened. A change is never sent again, even if the agent restarts.
 - The plan check refuses an apply step, naming the fix, without your sign-off between the
   two steps, with changes off or without the Work IQ sign-in, or when another step applies
   the same step. Both steps' results stay in the run's record, never on GitHub.
@@ -4003,10 +4005,12 @@ nor does a peer's, whatever its grant.
   by default, 1 to 10, in awake time). With [sign-off notices](#sign-off-notices-in-teams-or-mail)
   on, you are also told by mail or in Teams, in the background: the wait runs from when the
   call was held either way.
-- Approved, it is made once, exactly as shown, and the model gets the outcome (*done*, with a
-  created entity's id and link; *accepted* for a 202; *failed*; or *outcome unknown*).
-  As in plans, a 4xx answer from Work IQ fails and a 5xx or higher answer leaves the outcome
-  unknown. Both are tool errors for the model.
+- Approved, it is made once, exactly as shown, and the model gets the outcome. *Done* includes
+  the item's id, ETag and web link when Work IQ gives them, so the model can use the ETag for
+  an update or delete without fetching the item first. A 202 means *accepted*. As in plans,
+  a 4xx status means *failed* and a status of 500 or more means *outcome unknown*. Both are
+  tool errors for the model. When Work IQ reports an error with a status, the model also gets
+  its error code and the first sentence of its message, redacted and shortened.
   Rejected, or asked for changes, nothing is sent, and the model gets your note. Not answered
   in time, the request is withdrawn, and a late answer makes nothing. A change is never sent
   again: the same call again is a sign-off of its own.
