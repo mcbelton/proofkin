@@ -9,7 +9,7 @@ const eol = String.fromCharCode(10);
 const declarations = ["el", "chatName", "chatAskTargets", "isWorkiqResponder", "syncChatWorkiq",
   "async loadChatWorkiqAgents", "resetWorkiqConversation", "newWorkiqConversation", "workiqAnswerNode",
   "renderWorkiqConversation", "renderChatAsk", "externalLink", "async submitComposer", "statusNode",
-  "taskStatusText", "reviewText", "taskNode"].map((name) => {
+  "taskStatusText", "reviewText", "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
   const start = name.startsWith("async ") ? `async function ${name.slice(6)}(` : `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
 });
@@ -45,7 +45,7 @@ const $ = (selector) => {
 $("#ask-feed").hidden = true;
 $("#chat-lookup").checked = true; // Work IQ must not honor the model responder's lookup checkbox.
 const state = {
-  mode: "chat", me: { providers: ["copilot"] }, tasks: [],
+  mode: "chat", me: { providers: ["copilot"] }, tasks: [], runs: [],
   trusted: [{ id: peer, name: "Teammate" }],
   peers: [{ id: peer, capabilities: ["copilot"], chat_context: true, shares: [{ name: "data" }] }],
 };
