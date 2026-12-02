@@ -1582,7 +1582,10 @@ A model step's options are `key=value` words after who runs it and before what t
 first word that isn't one starts what to do). Lists are a,b, and add up when repeated; the \
 others are given once:
 - `verify=a,b`: checks run after the model as signed proof of the work: the folder's own \
-(they need full access in it) or built-in ones (read access is enough).
+(they need full access in it) or built-in ones (most need only read access). For Rust \
+dependency changes, list the built-in `deps` first, e.g. `verify=deps,fmt,clippy`. The \
+runtime updates Cargo.lock before the other checks run. `deps` needs full access in a \
+folder shared with --worktrees and a committed Cargo.lock at its root.
 - `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
 that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.
@@ -2718,6 +2721,12 @@ fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
             }
         ));
     };
+    if step.checks.iter().any(|c| c == crate::spec::DEPS)
+        && let Some(reason) =
+            crate::shares::deps_refusal(share.access, share.worktrees, || share.cargo_lock)
+    {
+        return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+    }
     let missing: Vec<&str> = step
         .checks
         .iter()
@@ -8024,6 +8033,7 @@ send after ok @workiq apply=work",
             repo: None,
             checks: checks.iter().map(|c| (*c).to_owned()).collect(),
             worktrees,
+            cargo_lock: false,
             mcp: if worktrees {
                 vec!["browser".into()]
             } else {
@@ -10413,6 +10423,7 @@ p after a pr @bob:app {option}"
                 repo: None,
                 checks: Vec::new(),
                 worktrees: false,
+                cargo_lock: false,
                 mcp: Vec::new(),
                 mcp_about: Default::default(),
                 team: false,
@@ -10651,6 +10662,7 @@ p after a pr @bob:app {option}"
                 repo: None,
                 checks: Vec::new(),
                 worktrees: false,
+                cargo_lock: false,
                 mcp: Vec::new(),
                 mcp_about: Default::default(),
                 team: false,
@@ -10788,6 +10800,7 @@ p after a pr @bob:app {option}"
                 repo: None,
                 checks: Vec::new(),
                 worktrees: false,
+                cargo_lock: false,
                 mcp: Vec::new(),
                 mcp_about: Default::default(),
                 team: false,

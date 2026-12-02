@@ -421,8 +421,19 @@ commands, even across profiles. The default count is a quarter of the logical pr
 same positive whole number in each worker's environment; `1` lets one check that needs a
 slot run at a time.
 The locks live in `check-slots/slot-N.lock` in the Proofkin home (`PROOFKIN_HOME` if set).
-The oldest waiting check takes the next free slot. Built-in checks, such as `spec:trace`,
-don't take a slot.
+The oldest waiting check takes the next free slot. Read-only built-in checks, such as
+`spec:trace`, don't take a slot. The built-in `deps` check runs Cargo like a folder check.
+
+**Updating Rust dependencies.** When a plan step adds or changes a crate in `Cargo.toml`,
+put `deps` first in `verify=`, for example `verify=deps,fmt,clippy`. After the model edits
+the manifest, the worker's runtime runs `cargo metadata --format-version 1` in the step's
+worktree, without `--locked` and with the same network access as the folder's other
+checks. Cargo updates `Cargo.lock` without building anything and keeps unrelated locked
+versions. The runtime runs `deps` before any other check, even if it is listed later, and
+commits the updated lockfile with the step's work. Progress and signed evidence name the
+packages and versions added, changed or removed. If a patch changes dependencies but
+doesn't update `Cargo.lock` and omits `deps`, the result says `Cargo.lock wasn't updated:`
+and tells you to add `deps` to `verify=`.
 
 Workers and the model's `run_check` tool automatically keep the last five run times per
 check name and command hash in `check-slots/durations.json`. A check skips the slot queue
@@ -1251,6 +1262,9 @@ plan, then run it yourself. The model puts a step any peer sharing the folder ca
 built-in [`#any:folder`](#squads-and-plans), unless your goal names a peer or a squad, so a
 profile with no squads gets plans that wait for no one peer. Sign-offs still go to a person
 (`@me` or `@name`), never to `#any`.
+When an issue calls for adding a Rust crate or changing a Cargo dependency, the drafter
+puts `deps` first in the `verify=` list of the step that edits `Cargo.toml`, rather than
+asking the model to run Cargo in a separate step.
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
@@ -1913,8 +1927,8 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 | Step option | What it does |
 | --- | --- |
-| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. |
-| `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
+| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. |
+| `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
@@ -2546,8 +2560,10 @@ with you.
 - knowledge topics, skills and agents.
 
 `verify=` with the folder's own checks needs full access (the built-in `spec:`, `design:`,
-`review:` and `agent:` checks need only read access), `apply=` a `--worktrees` folder, and approvers must be
-connected. A step that applies another step's work to check it on the peer that made it
+`review:` and `agent:` checks need only read access). The built-in `deps` check needs
+full access in a `--worktrees` folder whose repository has a committed `Cargo.lock` at
+its root. `apply=` needs a `--worktrees` folder, and approvers must be connected. A step
+that applies another step's work to check it on the peer that made it
 gets a warning ([squads and plans](#squads-and-plans)). A plan with errors is not started, and
 every reason is listed. The web UI checks plans as you type and shows the problems under
 the editor.

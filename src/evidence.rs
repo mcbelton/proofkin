@@ -501,9 +501,21 @@ fn code_list(paths: &[String]) -> String {
     list.join(", ")
 }
 
-/// Runs built-in check `name` (see [`crate::spec`]): it only reads files in `dir`,
-/// in this process, so it needs no shell and no more than read access.
+/// Runs a built-in check with the usual check timeout.
 pub async fn run_built_in(name: &str, dir: &Path) -> CheckResult {
+    run_built_in_reporting(name, dir, CHECK_TIMEOUT, |_| {}).await
+}
+
+pub(crate) async fn run_built_in_reporting(
+    name: &str,
+    dir: &Path,
+    timeout: Duration,
+    mut progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    if name == crate::spec::DEPS {
+        return refresh_cargo_lock(dir, timeout, progress).await;
+    }
+    progress(CheckProgress::Starting);
     let started = Instant::now();
     let (check, folder) = (name.to_owned(), dir.to_path_buf());
     let report = tokio::task::spawn_blocking(move || crate::spec::run(&check, &folder))
@@ -523,6 +535,63 @@ pub async fn run_built_in(name: &str, dir: &Path) -> CheckResult {
     }
 }
 
+async fn refresh_cargo_lock(
+    dir: &Path,
+    timeout: Duration,
+    mut progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    use crate::cargo_deps::{LOCK, lock_changes};
+    use crate::spec::DEPS;
+
+    const COMMAND: &str = "cargo metadata --format-version 1";
+    let path = dir.join(LOCK);
+    let before = match read_cargo_lock(&path).await {
+        Ok(before) => before,
+        Err(error) => {
+            return check_result(
+                DEPS,
+                COMMAND,
+                None,
+                0,
+                &format!("could not read {LOCK}: {error}"),
+            );
+        }
+    };
+    let (mut result, _) = run_check_reporting(DEPS, COMMAND, dir, timeout, &mut progress).await;
+    match read_cargo_lock(&path).await {
+        Ok(after) if result.passed || after != before => {
+            let changes = tail(
+                &crate::redact::redact(&lock_changes(&before, &after)).0,
+                OUTPUT_TAIL,
+            );
+            progress(CheckProgress::CargoLock(changes.clone()));
+            if result.passed {
+                result.output = changes;
+            } else if result.stop_reason().is_none() {
+                result.output = tail(&format!("{}\n{changes}", result.output), OUTPUT_TAIL);
+            }
+        }
+        Err(error) if result.passed => {
+            result = check_result(
+                DEPS,
+                COMMAND,
+                None,
+                result.millis,
+                &format!("could not read {LOCK} after running Cargo: {error}"),
+            );
+        }
+        _ => {}
+    }
+    result
+}
+
+async fn read_cargo_lock(path: &Path) -> std::io::Result<String> {
+    if !tokio::fs::symlink_metadata(path).await?.is_file() {
+        return Err(std::io::Error::other("Cargo.lock is not a regular file"));
+    }
+    tokio::fs::read_to_string(path).await
+}
+
 /// Runs `command` (an owner-defined check) in `dir` with the shell, without the
 /// inherited credential variables and at below-normal priority, for at most `timeout`.
 /// Slot wait is not part of `timeout`. On timeout or cancellation the process tree is killed.
@@ -535,6 +604,7 @@ pub async fn run_check(name: &str, command: &str, dir: &Path, timeout: Duration)
 pub(crate) enum CheckProgress {
     Waiting(usize),
     Starting,
+    CargoLock(String),
 }
 
 pub(crate) async fn run_check_reporting(

@@ -3765,13 +3765,10 @@ fn read_input(file: &std::path::Path) -> Result<String> {
 
 /// The built-in checks `part` names: a check (full or short name), a group or all.
 fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
-    use proofkin::spec::BUILT_IN_CHECKS;
+    use proofkin::spec::{BUILT_IN_CHECKS, DEPS};
+    let read_only = || BUILT_IN_CHECKS.iter().copied().filter(|n| *n != DEPS);
     let group = |prefix: &str| -> Vec<&'static str> {
-        BUILT_IN_CHECKS
-            .iter()
-            .copied()
-            .filter(|n| n.starts_with(prefix))
-            .collect()
+        read_only().filter(|n| n.starts_with(prefix)).collect()
     };
     Ok(match part {
         "all" => {
@@ -3804,24 +3801,18 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
             names
         }
         "design" | "review" | "agent" => group(&format!("{part}:")),
-        name if BUILT_IN_CHECKS.contains(&name) => {
-            vec![
-                *BUILT_IN_CHECKS
-                    .iter()
-                    .find(|n| **n == name)
-                    .expect("listed"),
-            ]
+        name if read_only().any(|n| n == name) => {
+            vec![read_only().find(|n| *n == name).expect("listed")]
         }
+        DEPS => bail!("deps updates Cargo.lock in a plan step: add `deps` to `verify=`"),
         short => {
-            let found: Vec<&'static str> = BUILT_IN_CHECKS
-                .iter()
-                .copied()
+            let found: Vec<&'static str> = read_only()
                 .filter(|n| n.split_once(':').is_some_and(|(_, s)| s == short))
                 .collect();
             if found.len() != 1 {
                 bail!(
                     "there is no check '{short}' (checks: {}; groups: spec, design, review, agent, all)",
-                    BUILT_IN_CHECKS.join(", ")
+                    read_only().collect::<Vec<_>>().join(", ")
                 );
             }
             found

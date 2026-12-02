@@ -478,7 +478,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
             );
         }
         text += &format!(
-            "The issue's text, as GitHub has it:\n\n{}\n\n",
+            "If the issue calls for adding a Rust crate or changing a Cargo dependency, put \
+             `deps` first in `verify=` on the step that edits Cargo.toml, e.g. \
+             `verify=deps,fmt,clippy` if the folder offers those checks. Let the runtime \
+             update Cargo.lock; don't make a separate step asking the model to run Cargo.\n\n\
+             The issue's text, as GitHub has it:\n\n{}\n\n",
             wrap(&source, issue)
         );
     }
@@ -1102,6 +1106,28 @@ mod tests {
             .collect();
         let refused = "The plan check refuses a step whose `issue=` is the run's own `track: #N`";
         assert!(both.len() == 1 && both[0].starts_with(refused), "{both:?}");
+    }
+
+    #[test]
+    fn the_drafter_is_told_to_put_deps_on_the_step_that_adds_a_crate() {
+        let mut f = fixture();
+        let share = &mut f.available.peers[0].shares[0];
+        share.access = Access::Full;
+        share.worktrees = true;
+        share.cargo_lock = true;
+        let request = Request {
+            issue: Some((
+                NamedIssue::Local(12),
+                "Add a Rust crate to Cargo.toml".into(),
+            )),
+            ..Request::default()
+        };
+        let asked = prompt(&request, &f.available);
+        assert!(asked.contains("`deps` first in `verify=` on the step that edits Cargo.toml"));
+        assert!(asked.contains("don't make a separate step asking the model to run Cargo"));
+        assert!(asked.contains(
+            "folder app: full access; checks test, lint; supports the built-in deps check"
+        ));
     }
 
     /// The model is asked to start the plan with the kind of work it is and its

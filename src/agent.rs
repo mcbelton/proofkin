@@ -19,7 +19,7 @@ use crate::chat_context as context;
 use crate::check_slots::{Machine, RunningTask, machine_id};
 use crate::evidence::{
     CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit, MAX_ATTEMPTS,
-    retry_prompt, run_built_in, run_check_reporting, sha256_hex,
+    retry_prompt, run_built_in_reporting, run_check_reporting, sha256_hex,
 };
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
@@ -4334,7 +4334,13 @@ impl Inner {
                 )
             })?;
         let access = effective_access(grant, share.max_access);
-        // Built-in spec checks only read files, so any access may ask for them.
+        // Unlike the read-only built-ins, deps invokes Cargo and writes to the worktree.
+        if task.checks.iter().any(|c| c == crate::spec::DEPS)
+            && let Some(reason) =
+                crate::shares::deps_refusal(access, share.worktrees, || share.has_cargo_lock())
+        {
+            bail!("folder '{}' on {}: {reason}", share.name, self.name);
+        }
         let owner_checks: Vec<&String> = task
             .checks
             .iter()
@@ -6385,12 +6391,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
-        let checks = signed
+        let mut checks = signed
             .checks
             .iter()
             .map(|check| {
                 let name = &check.name;
-                if crate::spec::is_built_in(name) {
+                if name == crate::spec::DEPS && access < Access::Full {
+                    bail!("check {name} needs full access");
+                } else if crate::spec::is_built_in(name) {
                     Ok((name, None))
                 } else if access < Access::Full {
                     bail!("check {name} needs full access");
@@ -6434,6 +6442,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 checks.iter().map(|(name, _)| (*name).clone()).collect(),
                 Some(attempts),
             );
+        let deps = checks
+            .iter()
+            .position(|(name, _)| name.as_str() == crate::spec::DEPS)
+            .map(|i| checks.remove(i));
         let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
         task.model = choice.pick(None)?;
         task.effort = choice.pick_effort(None)?;
@@ -6551,17 +6563,45 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(error);
                     }
                 };
-                let tree = wt.resolution_tree().await?;
-                let results = self
-                    .run_task_checks(
-                        id,
-                        task_id,
-                        &ctx.workspace,
-                        &checks,
-                        (used, attempts),
-                        check_timeout,
-                    )
-                    .await;
+                let mut tree = wt.resolution_tree().await?;
+                let mut results = Vec::new();
+                if let Some(deps) = &deps {
+                    // The lockfile update is part of the tree to verify. Other checks
+                    // must still leave that tree unchanged.
+                    results = self
+                        .run_task_checks(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            std::slice::from_ref(deps),
+                            (used, attempts),
+                            check_timeout,
+                        )
+                        .await;
+                    if results[0].passed {
+                        let (_, markers) = work.stage(wt, &workspace).await?;
+                        let updated = wt.resolution_tree().await?;
+                        if !markers.is_empty()
+                            || wt.changed_outside_cargo_lock(&tree, &updated).await?
+                        {
+                            bail!("the deps check made changes other than updating Cargo.lock");
+                        }
+                        tree = updated;
+                    }
+                }
+                if !results.iter().any(|r| r.stop_reason().is_some()) {
+                    results.extend(
+                        self.run_task_checks(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            &checks,
+                            (used, attempts),
+                            check_timeout,
+                        )
+                        .await,
+                    );
+                }
                 if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
                     return Err(MachineStop(why).into());
                 }
@@ -7120,7 +7160,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     ) -> Vec<CheckResult> {
         let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
-        for (i, (name, command)) in checks.iter().enumerate() {
+        // The lock update must finish before any other check uses the dependencies.
+        let is_deps = |name: &str| name == crate::spec::DEPS;
+        let ordered = checks
+            .iter()
+            .filter(|(name, _)| is_deps(name))
+            .chain(checks.iter().filter(|(name, _)| !is_deps(name)));
+        for (i, (name, command)) in ordered.enumerate() {
             let mut text = match attempts {
                 1 => String::new(),
                 n => format!("attempt {used} of {n}: "),
@@ -7136,7 +7182,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .collect();
                 text += &format!("; {}", earlier.join(", "));
             }
-            let report = |text| {
+            let report = |state| {
+                let text = match state {
+                    CheckProgress::Waiting(n) => crate::check_slots::waiting_text(n),
+                    CheckProgress::Starting => text.clone(),
+                    CheckProgress::CargoLock(changes) => changes,
+                };
                 self.send_progress(
                     id,
                     task_id,
@@ -7149,19 +7200,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             };
             let result = match command {
                 Some(command) => {
-                    run_check_reporting(name, command, workspace, timeout, |state| {
-                        report(match state {
-                            CheckProgress::Waiting(n) => crate::check_slots::waiting_text(n),
-                            CheckProgress::Starting => text.clone(),
-                        });
-                    })
-                    .await
-                    .0
+                    run_check_reporting(name, command, workspace, timeout, report)
+                        .await
+                        .0
                 }
-                None => {
-                    report(text);
-                    run_built_in(name, workspace).await
-                }
+                None => run_built_in_reporting(name, workspace, timeout, report).await,
             };
             let stopped = result.stop_reason().is_some();
             results.push(result);
@@ -7552,10 +7595,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             reason: AttemptEnd::NoChanges,
                         },
                     );
-                    if used == attempts {
-                        bail!("{why}");
-                    }
                     let reply = reports.last().map_or("", String::as_str);
+                    if used == attempts {
+                        let reply = reply.trim_end();
+                        if reply.is_empty() {
+                            bail!("{why}");
+                        }
+                        bail!("{reply}\n\n{why}");
+                    }
                     prompt.prompt = crate::evidence::no_changes_prompt(&asked, &why, reply);
                     reports.push(format!(
                         "Attempt {} of {attempts}, after the previous attempt failed: {why}",
@@ -7577,6 +7624,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 )
                 .await;
             for result in &results {
+                // A later attempt may need no lock update, but earlier updates are part of
+                // the step's work too. Keep them in the signed output and the run report.
+                if result.name == crate::spec::DEPS && result.passed {
+                    updates.push(if attempts == 1 {
+                        result.output.clone()
+                    } else {
+                        format!("Attempt {used}, check deps: {}", result.output)
+                    });
+                }
                 report(
                     used,
                     Observation::Check {
@@ -7747,6 +7803,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Ok((mut commit, text)) => {
                     if stopped.is_some() {
                         output += &unfinished_location(&commit);
+                    }
+                    if !task.checks.iter().any(|name| name == crate::spec::DEPS) {
+                        match wt.missing_cargo_lock_update(&commit).await {
+                            Ok(true) => {
+                                output += "\n\n";
+                                output += crate::cargo_deps::MISSING_UPDATE;
+                            }
+                            Ok(false) => {}
+                            Err(error) => eprintln!(
+                                "{}: could not compare Cargo manifests for task {task_id}: {error:#}",
+                                self.name
+                            ),
+                        }
                     }
                     // It says when earlier work was merged onto the repository.
                     commit.merged = applied.merged.then_some(crate::evidence::Merged {

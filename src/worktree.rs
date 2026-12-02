@@ -742,6 +742,30 @@ impl Worktree {
         Ok((true, self.index_markers(None).await?))
     }
 
+    /// Only the root lockfile may differ between the model's tree and the deps check's tree.
+    pub(crate) async fn changed_outside_cargo_lock(
+        &self,
+        before: &str,
+        after: &str,
+    ) -> Result<bool> {
+        Ok(!git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                before,
+                after,
+                "--",
+                ":(exclude,top)Cargo.lock",
+            ],
+        )
+        .await?
+        .is_empty())
+    }
+
     pub(crate) async fn resolution_tree(&self) -> Result<String> {
         Ok(git(&self.path, &self.hooks, &["write-tree"])
             .await?
@@ -1069,6 +1093,54 @@ impl Worktree {
         self.stage_without_caches(Some(&index)).await?;
         let files = index.git(&["diff", "--cached", "--name-only"]).await?;
         Ok(!files.trim().is_empty())
+    }
+
+    /// Whether the task's patch changed manifest dependencies but left Cargo.lock as it was.
+    pub(crate) async fn missing_cargo_lock_update(&self, commit: &GitCommit) -> Result<bool> {
+        use crate::cargo_deps::{LOCK, dependencies_changed};
+
+        let Some(head) = &commit.commit else {
+            return Ok(false);
+        };
+        if !self.path.join(LOCK).is_file() || commit.files.iter().any(|f| f == LOCK) {
+            return Ok(false);
+        }
+        let changes = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                &self.base,
+                head,
+                "--",
+                ":(glob)**/Cargo.toml",
+            ],
+        )
+        .await?;
+        let mut changes = changes.split_terminator('\0');
+        while let Some(status) = changes.next() {
+            let path = changes
+                .next()
+                .context("git didn't report the changed manifest")?;
+            let manifest = |commit| format!("{commit}:{path}");
+            let before = if status == "A" {
+                String::new()
+            } else {
+                git(&self.path, &self.hooks, &["show", &manifest(&self.base)]).await?
+            };
+            let after = if status == "D" {
+                String::new()
+            } else {
+                git(&self.path, &self.hooks, &["show", &manifest(head)]).await?
+            };
+            if dependencies_changed(&before, &after) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Commits everything the task changed but build and tool caches (see
@@ -1628,6 +1700,30 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_root_lockfile_may_change_during_a_pull_request_deps_check() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/deps")
+            .await
+            .unwrap();
+        let tree = wt.resolution_tree().await.unwrap();
+        write_file(&wt.path, "Cargo.lock", "updated");
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        let updated = wt.resolution_tree().await.unwrap();
+        assert_ne!(tree, updated);
+        assert!(
+            !wt.changed_outside_cargo_lock(&tree, &updated)
+                .await
+                .unwrap()
+        );
+
+        write_file(&wt.path, "nested/Cargo.lock", "not part of deps");
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        let nested = wt.resolution_tree().await.unwrap();
+        assert!(wt.changed_outside_cargo_lock(&tree, &nested).await.unwrap());
     }
 
     #[tokio::test]
