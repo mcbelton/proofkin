@@ -10,6 +10,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::{Local, TimeZone};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
@@ -105,9 +106,23 @@ impl RestartCommand {
     }
 }
 
+/// Read the first nonblank release token and the name of its environment variable.
+pub fn release_token_from_env() -> (Option<String>, &'static str) {
+    for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(token) = std::env::var(name)
+            && !token.trim().is_empty()
+        {
+            return (Some(token), name);
+        }
+    }
+    (None, "GH_TOKEN")
+}
+
 pub struct ReleaseUpdater {
     repo: &'static str,
     api_base: Url,
+    token: Option<String>,
+    token_env: &'static str,
     command: RestartCommand,
 }
 
@@ -116,9 +131,12 @@ impl ReleaseUpdater {
         let Some(repo) = option_env!("PROOFKIN_RELEASE_REPO") else {
             return Ok(None);
         };
+        let (token, token_env) = release_token_from_env();
         Ok(Some(Self {
             repo,
             api_base,
+            token,
+            token_env,
             command: RestartCommand {
                 exe: std::env::current_exe().context("could not find the running executable")?,
                 args: std::env::args_os().skip(1).collect(),
@@ -137,6 +155,8 @@ impl PeerUpdater for ReleaseUpdater {
             current_version: env!("CARGO_PKG_VERSION"),
             exe: &self.command.exe,
             api_base: &self.api_base,
+            token: self.token.as_deref(),
+            token_env: self.token_env,
             profiles_root: None,
         }
         .run_with_lock(Some(version), try_binary)
@@ -156,6 +176,8 @@ pub struct Upgrade<'a> {
     pub current_version: &'a str,
     pub exe: &'a Path,
     pub api_base: &'a Url,
+    pub token: Option<&'a str>,
+    pub token_env: &'static str,
     pub profiles_root: Option<&'a Path>,
 }
 
@@ -300,11 +322,49 @@ impl Upgrade<'_> {
         let url = self
             .api_base
             .join(&format!("repos/{repo}/releases/{lookup}"))?;
-        let response =
-            http.get(url).send().await.with_context(|| {
-                format!("could not look up {tag} in {repo}; nothing was changed")
-            })?;
+        let mut request = http.get(url);
+        // Only the release API lookup is authenticated, not the asset downloads.
+        if let Some(token) = self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("could not look up {tag} in {repo}; nothing was changed"))?;
         let status = response.status();
+        let token_env = self.token_env;
+        if matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ) && response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|remaining| remaining == "0")
+        {
+            let reset = response
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .and_then(|seconds| Local.timestamp_opt(seconds, 0).single());
+            let until = reset.map_or_else(
+                || "for now".to_owned(),
+                |time| format!("until {}", time.format("%H:%M")),
+            );
+            if self.token.is_some() {
+                bail!(
+                    "GitHub's limit for the token in {token_env} is used up {until}; try again then; nothing was changed"
+                );
+            }
+            bail!(
+                "GitHub's limit on requests without a token from this network is used up {until}; set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
+            );
+        }
+        if status == StatusCode::UNAUTHORIZED && self.token.is_some() {
+            bail!(
+                "GitHub refused the token in {token_env} (HTTP {status}): check it or unset it; nothing was changed"
+            );
+        }
         if status == StatusCode::NOT_FOUND {
             bail!("no release {tag} in {repo}");
         }

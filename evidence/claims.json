@@ -4,7 +4,7 @@
     {
       "id": "UPG-1",
       "area": "install",
-      "claim": "The command line can replace a release-built Proofkin with the latest or a named release. It verifies the platform archive against SHA256SUMS, tries the new binary before replacing the old one, and reports running agents without restarting them. Source builds are not replaced.",
+      "claim": "The command line can replace a release-built Proofkin with the latest or a named release. It verifies the platform archive against SHA256SUMS, tries the new binary before replacing the old one, and reports running agents without restarting them. Source builds are not replaced. The release lookup for command-line and peer upgrades uses GH_TOKEN or GITHUB_TOKEN when set, without sending it to asset downloads. It explains exhausted limits (with the local reset time when available) and rejected tokens without replacing the binary, and the peer's reason reaches the boss's feed.",
       "tests": [
         "bin::upgrade_accepts_an_optional_version_and_update_alias",
         "bin::upgrade_rejects_subcommands_and_agent_flags",
@@ -15,6 +15,11 @@
         "upgrade::checksum_mismatch_leaves_the_binary_untouched",
         "upgrade::missing_assets_are_reported_before_any_download",
         "upgrade::bad_release_statuses_and_tags_do_not_start_downloads",
+        "upgrade::only_the_release_lookup_sends_the_token",
+        "upgrade::rate_limited_lookups_report_the_local_reset_without_downloading",
+        "upgrade::rate_limited_tokens_name_the_variable_and_handle_unusable_resets",
+        "upgrade::unauthorized_lookups_name_the_token_variable_and_leave_the_binary",
+        "upgrade::peer_rate_limit_is_reported_in_the_boss_feed",
         "upgrade::checksum_download_stops_at_64_kib_even_without_a_length_header",
         "upgrade::an_archive_with_only_a_nested_binary_is_refused",
         "upgrade::a_failed_try_or_wrong_version_removes_the_candidate",
