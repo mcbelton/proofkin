@@ -4301,8 +4301,8 @@ draft @my-worker:app mcp=workiq Write the launch FAQ from what my mail and files
   folder offers).
 - Long `fetch`, `call_function`, `search_paths` and `get_schema` answers are cut at 16,000
   characters after redaction. A note inside the external-content envelope gives the full
-  character count and suggests `$select` for fewer fields or `$top` for fewer items. The
-  note doesn't count toward the cap.
+  character count and any HTTP status codes Work IQ reported, in order. It suggests `$select`
+  for fewer fields or `$top` for fewer items and doesn't count toward the cap.
 - In **Chat**, your Work IQ worker also uses this gateway for your Copilot and Claude
   questions, without a folder offer. These sessions are always read-only and use the audit
   purpose `chat-ask`.

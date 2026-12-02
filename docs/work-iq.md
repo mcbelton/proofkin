@@ -333,8 +333,8 @@ token:
   audience; every call is audited and metered; sizes are capped.
 - When a `fetch`, `call_function`, `search_paths` or `get_schema` answer is cut at 16,000
   characters after redaction, the model gets a note inside the external-content envelope.
-  It gives the full character count and suggests `$select` for fewer fields or `$top` for
-  fewer items. The note doesn't count toward the cap.
+  It gives the full character count and any HTTP status codes Work IQ reported, in order.
+  It suggests `$select` for fewer fields or `$top` for fewer items and doesn't count toward the cap.
 - `fetch_blob` is owner-only, like `fetch`. It returns text from Word, PDF, Markdown and
   plain-text files, capped at 100,000 characters with a truncation note. PDF text needs
   `pdftotext` on the agent's `PATH`. Other file types return just the name, type and size,

@@ -733,17 +733,43 @@ async fn shown(name: &str, result: &ToolResult, audience: &Audience) -> Result<S
                 structured = serde_json::to_string_pretty(value).unwrap_or_default();
                 text.push(&structured);
             }
-            let mut text = redact(&text.join("\n")).0;
+            let joined = text.join("\n");
+            let mut text = redact(&joined).0;
             if let Some((end, _)) = text.char_indices().nth(DEFAULT_CAP) {
                 let total = text.chars().count();
+                let statuses = cut_note_statuses(result, &joined);
                 text.truncate(end);
                 text.push_str(&format!(
-                    "\n[Work IQ's answer was cut at {DEFAULT_CAP} of {total} characters. \
+                    "\n[Work IQ's answer{statuses} was cut at {DEFAULT_CAP} of {total} characters. \
                      Ask for fewer fields with $select, or fewer items with $top.]"
                 ));
             }
             Ok(boundary::wrap(&format!("workiq:{name}"), &text))
         }
+    }
+}
+
+fn cut_note_statuses(result: &ToolResult, text: &str) -> String {
+    let parsed;
+    let answer = if let Some(answer) = &result.structured_content {
+        answer
+    } else if let Ok(value) = serde_json::from_str::<Value>(text) {
+        parsed = value;
+        &parsed
+    } else {
+        return String::new();
+    };
+    let results = answer.get("results").and_then(Value::as_array);
+    let statuses: Vec<_> = std::iter::once(answer)
+        .chain(results.into_iter().flatten())
+        .filter_map(|item| item.get("statusCode"))
+        .filter(|status| status.is_i64() || status.is_u64())
+        .map(ToString::to_string)
+        .collect();
+    match statuses.as_slice() {
+        [] => String::new(),
+        [status] => format!(" (status {status})"),
+        _ => format!(" (statuses {})", statuses.join(", ")),
     }
 }
 
@@ -865,6 +891,102 @@ mod tests {
                 text.replacen("workiq:call_function", &format!("workiq:{name}"), 1)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_cut_call_function_answer_keeps_its_status() {
+        let result = ToolResult {
+            content: Vec::new(),
+            structured_content: Some(json!({
+                "data": "x".repeat(DEFAULT_CAP),
+                "statusCode": 200,
+            })),
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("call_function", &result, &Audience::Local)
+            .await
+            .unwrap();
+        assert!(!text.contains("statusCode"));
+        let note = concat!(
+            "[Work IQ's answer (status 200) was cut at 16000 of 16037 characters. ",
+            "Ask for fewer fields with $select, or fewer items with $top.]"
+        );
+        assert_eq!(text.lines().rev().nth(1), Some(note));
+    }
+
+    #[tokio::test]
+    async fn a_cut_fetch_answer_keeps_both_results_statuses() {
+        let result = ToolResult {
+            content: Vec::new(),
+            structured_content: Some(json!({
+                "results": [
+                    { "data": "x".repeat(DEFAULT_CAP), "statusCode": 200 },
+                    { "statusCode": 404 },
+                ],
+            })),
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("fetch", &result, &Audience::Local).await.unwrap();
+        assert!(text.contains("[Work IQ's answer (statuses 200, 404) was cut at 16000 of "));
+    }
+
+    #[tokio::test]
+    async fn a_cut_text_answer_keeps_the_status_from_its_joined_json() {
+        let data = "x".repeat(DEFAULT_CAP);
+        let result = ToolResult {
+            content: vec![
+                json!({ "type": "text", "text": format!(r#"{{"data":"{data}","#) }),
+                json!({ "type": "text", "text": r#""statusCode":200}"# }),
+            ],
+            structured_content: None,
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("call_function", &result, &Audience::Local)
+            .await
+            .unwrap();
+        assert!(text.contains("[Work IQ's answer (status 200) was cut at 16000 of "));
+    }
+
+    #[tokio::test]
+    async fn a_cut_note_keeps_structured_statuses_in_order_with_duplicates() {
+        let data = "x".repeat(DEFAULT_CAP);
+        let result = ToolResult {
+            content: vec![json!({
+                "type": "text",
+                "text": format!(r#"{{"data":"{data}","statusCode":503}}"#),
+            })],
+            structured_content: Some(json!({
+                "statusCode": 404,
+                "results": [
+                    { "statusCode": 200 },
+                    { "statusCode": "401" },
+                    { "statusCode": 201.0 },
+                    { "statusCode": 404 },
+                ],
+            })),
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("fetch", &result, &Audience::Local).await.unwrap();
+        assert!(text.contains("[Work IQ's answer (statuses 404, 200, 404) was cut at 16000 of "));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_a_status_under_the_cap_is_unchanged() {
+        let body = r#"{"data":"Inbox","statusCode":200}"#;
+        let result = ToolResult {
+            content: vec![json!({ "type": "text", "text": body })],
+            structured_content: Some(json!({ "data": "Inbox", "statusCode": 200 })),
+            is_error: false,
+            ids: Default::default(),
+        };
+        let text = shown("call_function", &result, &Audience::Local)
+            .await
+            .unwrap();
+        assert_eq!(text, boundary::wrap("workiq:call_function", body));
     }
 
     #[tokio::test]
