@@ -731,6 +731,7 @@ pub fn record(profile: &Profile, drafted: &Drafted, by: &str, own_id: &str, star
         agent: None,
         attempts: Some(drafted.tries),
         checks: None,
+        workspace_processes: None,
         refused_by: None,
         approval_note: None,
     });

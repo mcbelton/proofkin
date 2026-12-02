@@ -513,6 +513,11 @@ pub trait Executor: Send + Sync {
         self.execute(task, ctx).await
     }
 
+    /// The shared provider bridge, if any. It can outlive any one task.
+    fn bridge_pid(&self) -> Option<u32> {
+        None
+    }
+
     /// Runs tasks with these models from now on (see [`crate::models`]).
     fn set_models(&self, _models: crate::models::Models) {}
     /// The models `provider` offers this agent's account, if it lists them.
@@ -617,6 +622,10 @@ impl SdkExecutor {
 impl Executor for SdkExecutor {
     fn providers(&self) -> Vec<Provider> {
         self.providers.clone()
+    }
+
+    fn bridge_pid(&self) -> Option<u32> {
+        self.bridge.as_ref().and_then(Bridge::pid)
     }
 
     fn set_models(&self, models: crate::models::Models) {

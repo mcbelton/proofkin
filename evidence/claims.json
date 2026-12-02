@@ -446,10 +446,17 @@
     {
       "id": "CAN-1",
       "area": "delegation",
-      "claim": "A requester can cancel a delegated task: the worker stops the provider run, frees the task slot and audits it as cancelled. Tasks of a requester that disconnects are cancelled too.",
+      "claim": "A requester can cancel a delegated task: the worker stops the provider run, frees the task slot and audits it as cancelled. Tasks of a requester that disconnects are cancelled too. When a served task ends for any reason, the worker ends leftover processes that started during the task and are still working in its own worktree, and their trees, before removing the worktree. Outside a worktree only the last task in the folder cleans up, and only processes started during the tasks there that descend through live parents from the worker's own provider bridge or Copilot runtime are eligible. Unrelated processes and orphans in plain folders are left alone. Cleanup protects the agent, its ancestors and shared provider processes. The task audit records the count and program names of eligible leftovers.",
       "tests": [
         "agents::cancelling_a_delegated_task_stops_it_on_the_worker",
         "agents::worker_cancels_tasks_when_the_requester_disconnects",
+        "agents::a_completed_task_stops_workspace_processes_before_reporting_its_result",
+        "agents::a_cancelled_task_stops_workspace_processes_before_reporting_its_result",
+        "agents::workspace_cleanup_does_not_stop_a_process_outside_the_workspace",
+        "lib::agent::workspace::a_worktree_cleanup_leaves_processes_that_predate_the_task",
+        "agents::a_read_only_task_in_a_plain_folder_leaves_unrelated_processes_alone",
+        "agents::only_the_last_task_out_stops_processes_in_a_shared_folder",
+        "agents::shutdown_waits_for_served_tasks_to_stop_their_workspace_processes",
         "lib::protocol::task_cancel_round_trips_and_unknown_messages_are_ignored",
         "bridge::cancelling_a_request_tells_the_bridge_to_abort"
       ],

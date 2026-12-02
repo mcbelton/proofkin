@@ -40,6 +40,7 @@ use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, mark
 mod pause;
 mod peer_control;
 mod peer_upgrade;
+mod workspace;
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
 pub use peer_upgrade::UpgradeActivity;
@@ -128,6 +129,7 @@ struct PullStatuses<'a> {
     pulls: &'a dyn PullRequests,
     share: &'a str,
     report: &'a (dyn Fn(&str) + Sync),
+    leftovers: &'a workspace::Leftovers,
     warned: bool,
 }
 
@@ -835,6 +837,7 @@ enum TaskStop {
     RequesterAbsent,
     NotReplayed,
     Standby,
+    Shutdown,
 }
 
 struct ServedTask {
@@ -862,6 +865,11 @@ struct ServedTasks {
     recent: HashMap<TaskKey, RecentResult>,
     // Only the requester of a currently open pull request step can wake it.
     pulls: HashMap<TaskKey, (crate::pulls::retry::PullRef, Arc<Notify>)>,
+}
+
+struct TaskRun {
+    granted: Option<Access>,
+    leftovers: workspace::Leftovers,
 }
 
 /// What serving a peer's task produced.
@@ -1306,6 +1314,7 @@ struct Inner {
     shutdown: watch::Sender<bool>,
     paused: AtomicBool,
     keep_awake: Option<crate::keep_awake::Keeper>,
+    workspaces: workspace::Workspaces,
     executor: Option<Arc<dyn Executor>>,
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
@@ -1320,6 +1329,7 @@ struct Inner {
     task_log: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
     pending: Mutex<HashMap<u64, PendingTask>>,
     served: Mutex<ServedTasks>,
+    served_finished: Notify,
     /// Peers reported via `PeerConnected` and not yet via `PeerDisconnected`.
     announced: Mutex<HashSet<EndpointId>>,
     /// Alerts for allowlisted peers that weren't connected, with when they were
@@ -1480,6 +1490,9 @@ impl Agent {
                     }
                 }
             }),
+            workspaces: workspace::Workspaces::new(
+                config.executor.as_deref().and_then(Executor::bridge_pid),
+            ),
             executor: config.executor,
             audit: config.audit,
             shares: Mutex::new(config.shares),
@@ -1492,6 +1505,7 @@ impl Agent {
             task_log: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             served: Mutex::default(),
+            served_finished: Notify::new(),
             announced: Mutex::new(HashSet::new()),
             held: Mutex::new(HashMap::new()),
             next_task_id: AtomicU64::new(first_task_id(config.task_ids.as_deref())),
@@ -3045,11 +3059,14 @@ impl Agent {
     /// and those it was running for them stop (reported as not done here, so another
     /// worker may take them).
     pub async fn shutdown(&self) {
-        if self.standby() || self.inner.say_goodbye() || *self.inner.upgrades.restarting.borrow() {
+        let served = self.inner.stop_serving();
+        let said = !self.standby() && self.inner.cancel_delegations_on_shutdown();
+        // Served tasks publish their results only after their workspaces are clear.
+        self.inner.wait_for_served_tasks().await;
+        if self.standby() || said || served || *self.inner.upgrades.restarting.borrow() {
             // Let the connections' writers send it before they close.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        self.inner.shutdown.send_replace(true);
         if let Some(keeper) = self.keep_awake() {
             keeper.stop();
         }
@@ -3900,6 +3917,9 @@ impl Inner {
             return None;
         }
         let mut served = self.served.lock().unwrap();
+        if *self.shutdown.borrow() {
+            return None;
+        }
         if let Some(running) = served.running.get_mut(&key) {
             running.awaiting_replay = None;
             let last = self.last_progress.lock().unwrap().get(&key).cloned();
@@ -3954,6 +3974,28 @@ impl Inner {
             },
         );
         served.pulls.remove(&key);
+        self.served_finished.notify_waiters();
+    }
+
+    fn stop_serving(&self) -> bool {
+        // Close admission under the same lock as reserving a new served task.
+        let mut served = self.served.lock().unwrap();
+        self.shutdown.send_replace(true);
+        for task in served.running.values_mut() {
+            task.stop(TaskStop::Shutdown);
+        }
+        !served.running.is_empty()
+    }
+
+    /// Once admission is closed, wait for the remaining tasks to clean up and audit.
+    async fn wait_for_served_tasks(&self) {
+        loop {
+            let finished = self.served_finished.notified();
+            if self.served.lock().unwrap().running.is_empty() {
+                return;
+            }
+            finished.await;
+        }
     }
 
     /// Stops ordinary tasks when their requester's task grace expired.
@@ -4011,11 +4053,10 @@ impl Inner {
         });
     }
 
-    /// Tells peers this agent is stopping: the tasks it gave them are cancelled (but
-    /// those a plan run waits for again after a restart, see [`Agent::keep_on_exit`]),
-    /// and those it runs for them end as not done (so another worker may take them).
+    /// Cancels the tasks this agent gave its peers, except those a plan run waits for
+    /// again after a restart (see [`Agent::keep_on_exit`]).
     /// Whether there was anything to say.
-    fn say_goodbye(&self) -> bool {
+    fn cancel_delegations_on_shutdown(&self) -> bool {
         let peers = self.peers.lock().unwrap();
         let mut said = false;
         let kept = self.kept.lock().unwrap().clone();
@@ -4030,33 +4071,6 @@ impl Inner {
         for (peer, task_id) in pending {
             if let Some(handle) = peers.get(&peer) {
                 said |= handle.tx.send(Message::TaskCancel { task_id }).is_ok();
-            }
-        }
-        let served: Vec<TaskKey> = self
-            .served
-            .lock()
-            .unwrap()
-            .running
-            .keys()
-            .copied()
-            .collect();
-        for (peer, task_id) in served {
-            if let Some(handle) = peers.get(&peer) {
-                let why = format!("{} stopped before it finished the task", self.name);
-                said |= handle
-                    .tx
-                    .send(Message::TaskResult {
-                        task_id,
-                        ok: false,
-                        output: why.clone(),
-                        evidence: None,
-                        patch: None,
-                        refused: true,
-                        stopped: Some(why),
-                        model: None,
-                        usage: None,
-                    })
-                    .is_ok();
             }
         }
         said
@@ -4463,15 +4477,17 @@ impl Inner {
         cancel: oneshot::Receiver<TaskStop>,
     ) -> (Result<Served>, bool, Option<String>) {
         let clock = std::time::SystemTime::now();
-        let mut granted = None;
+        let mut run = TaskRun {
+            granted: None,
+            leftovers: workspace::Leftovers::new(),
+        };
         let mut stop = None;
         let mut machine_stop = None;
+        let mut stopping = false;
         // Dropping the work stops the provider run, team run, or pull request wait,
-        // as well as any check and worktree it owns.
+        // and stops checks and leftover processes before removing its worktree.
         let result = tokio::select! {
-            result = self.run_peer_task(id, from, task_id, &task, origin.as_ref(), &mut granted) => {
-                result
-            }
+            biased;
             cause = cancel => {
                 let reason = match cause {
                     Ok(TaskStop::Requested) => format!("cancelled by {from}"),
@@ -4496,10 +4512,16 @@ impl Inner {
                         machine_stop = Some(reason.clone());
                         reason
                     }
+                    Ok(TaskStop::Shutdown) => {
+                        stopping = true;
+                        let reason = format!("{} stopped before it finished the task", self.name);
+                        machine_stop = Some(reason.clone());
+                        reason
+                    }
                     Err(_) => "stopped: the worker lost its handle on the task".to_owned(),
                 };
                 let reason = crate::redact::redact(&reason).0;
-                let detail = format!("task {reason}");
+                let detail = if machine_stop.is_some() { reason.clone() } else { format!("task {reason}") };
                 stop = Some(reason);
                 Err(if task.question_only {
                     QuestionFailure::Cancelled.with_detail(detail)
@@ -4507,9 +4529,12 @@ impl Inner {
                     anyhow!("{detail}")
                 })
             }
+            result = self.run_peer_task(id, from, task_id, &task, origin.as_ref(), &mut run) => {
+                result
+            }
         };
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
-        let refused = granted.is_none() && stop.is_none();
+        let refused = stopping || (run.granted.is_none() && stop.is_none());
         let unsuccessful = match &result {
             Ok(served) if !served.ok => Some(if let Some(why) = &served.stopped {
                 anyhow!("{why}")
@@ -4536,10 +4561,12 @@ impl Inner {
             .as_ref()
             .map(|_| ())
             .and(unsuccessful.as_ref().map_or(Ok(()), Err));
-        let mut entry = AuditEntry::from_result(from, id, task_id, &task, granted, audited, clock);
+        let mut entry =
+            AuditEntry::from_result(from, id, task_id, &task, run.granted, audited, clock);
         if stop.is_some() {
             entry.outcome = Outcome::Cancelled;
         }
+        entry.workspace_processes = run.leftovers.into_report();
         entry.origin = origin.as_ref().and_then(Origin::describe);
         entry.model = result.as_ref().ok().and_then(|s| s.model.clone());
         entry.usage = result.as_ref().ok().and_then(|s| s.usage.clone());
@@ -4595,7 +4622,7 @@ impl Inner {
         task_id: u64,
         task: &LlmTask,
         origin: Option<&Origin>,
-        granted: &mut Option<Access>,
+        run: &mut TaskRun,
     ) -> Result<Served> {
         if task.question_only
             && (task.team.is_some()
@@ -4625,12 +4652,12 @@ impl Inner {
                 .context(format!("{} refused the team step", self.name)));
             }
             return self
-                .lead_team(id, from, task_id, task, request, origin, granted)
+                .lead_team(id, from, task_id, task, request, origin, run)
                 .await;
         }
         if let Some(ask) = &task.pull_request {
             return self
-                .open_pull_request(id, from, task_id, task, ask, origin, granted)
+                .open_pull_request(id, from, task_id, task, ask, origin, run)
                 .await;
         }
         let executor = self
@@ -4648,7 +4675,7 @@ impl Inner {
         if let Some(folder) = &question_folder {
             ctx = TaskContext::new(Access::ReadOnly, folder.path());
         }
-        *granted = Some(ctx.access);
+        run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
@@ -4671,6 +4698,7 @@ impl Inner {
                 origin,
                 ctx,
                 &share,
+                &run.leftovers,
             )
             .await
         };
@@ -4741,7 +4769,7 @@ impl Inner {
         task: &LlmTask,
         ask: &PullRequestAsk,
         origin: Option<&Origin>,
-        granted: &mut Option<Access>,
+        run: &mut TaskRun,
     ) -> Result<Served> {
         let pulls = self
             .pulls
@@ -4771,7 +4799,7 @@ impl Inner {
             &self.endpoint.id().to_string(),
         )
         .await?;
-        *granted = Some(ctx.access);
+        run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
@@ -4931,6 +4959,7 @@ impl Inner {
                     head,
                     &reviewing,
                     ask.retry_profile.as_deref().unwrap_or(from),
+                    &run.leftovers,
                 )
                 .await;
             drop(waiting);
@@ -5046,6 +5075,7 @@ impl Inner {
         mut head: String,
         reviewing: &[&str],
         boss: &str,
+        leftovers: &workspace::Leftovers,
     ) -> String {
         if matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
             return opened.state.clone();
@@ -5104,6 +5134,7 @@ impl Inner {
             pulls,
             share: &share.name,
             report: &progress,
+            leftovers,
             warned: false,
         };
         let report_retry = |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration| {
@@ -5762,6 +5793,7 @@ impl Inner {
             &tip.commit,
         )
         .await?;
+        let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
         let result = self
             .run_pull_task(
                 id,
@@ -5930,6 +5962,7 @@ impl Inner {
                 &tip.commit,
             )
             .await?;
+            let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let prompt = check.prompt(&check.log(&repo, &creds).await?);
             let fixed = self
                 .run_pull_task(
@@ -6132,6 +6165,7 @@ impl Inner {
                 &conflict.head_commit,
             )
             .await?;
+            let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let Some(merge) = wt.merge_base(&fetched).await? else {
                 return Ok(None);
             };
@@ -6594,7 +6628,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         task: &LlmTask,
         request: &crate::team::TeamRequest,
         origin: Option<&Origin>,
-        granted: &mut Option<Access>,
+        run: &mut TaskRun,
     ) -> Result<Served> {
         let runner = self
             .team
@@ -6643,7 +6677,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 self.name
             );
         }
-        *granted = Some(ctx.access);
+        run.granted = Some(ctx.access);
+        let _workspace = writer
+            .as_ref()
+            .map(|_| self.workspaces.folder(&share.path, &run.leftovers));
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
             from: from.to_owned(),
@@ -7149,14 +7186,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         origin: Option<&Origin>,
         mut ctx: TaskContext,
         share: &Share,
+        leftovers: &workspace::Leftovers,
     ) -> Result<Served> {
+        let use_worktree = share.worktrees && ctx.access >= Access::WorkspaceWrite;
+        let _folder = (!use_worktree).then(|| self.workspaces.folder(&ctx.workspace, leftovers));
         // A linked repository's clone first gets the repository's latest commit.
         let kept = if task.question_only {
             None
         } else {
             self.update_folder(id, task_id, share).await
         };
-        let mut worktree = if share.worktrees && ctx.access >= Access::WorkspaceWrite {
+        let mut worktree = if use_worktree {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -7182,6 +7222,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         } else {
             None
         };
+        // Drop the cleanup guard before the worktree, including on cancellation.
+        let _workspace = worktree
+            .as_ref()
+            .map(|wt| self.workspaces.worktree(&wt.path, leftovers));
         // Earlier work that no longer applies as it is (the repository moved on since it was
         // made) is merged onto the worktree's commit, its conflicts left for the model.
         let applied = match (&task.patch, &worktree) {
@@ -8271,8 +8315,19 @@ async fn run_connection(
                                 usage: None,
                             },
                         };
-                        inner.finish_serving(key, original, msg.clone());
-                        inner.deliver(peer_id, msg).await;
+                        let sent = {
+                            // Queue the real result before another thread sees this task as
+                            // finished and closes the connection (e.g. on standby).
+                            let peers = inner.peers.lock().unwrap();
+                            let sent = peers
+                                .get(&peer_id)
+                                .is_some_and(|handle| handle.tx.send(msg.clone()).is_ok());
+                            inner.finish_serving(key, original, msg.clone());
+                            sent
+                        };
+                        if !sent {
+                            inner.deliver(peer_id, msg).await;
+                        }
                     });
                 }
                 Message::ApprovalRequest {

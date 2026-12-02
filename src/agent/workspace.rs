@@ -1,0 +1,346 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+use crate::audit::WorkspaceProcesses;
+use crate::evidence::{end_process_trees, live_parent, process_is_live};
+
+/// A served task can use more than one worktree, for example when it maintains a PR.
+pub(super) struct Leftovers {
+    start: Option<Arc<TaskStart>>,
+    report: Mutex<Option<WorkspaceProcesses>>,
+}
+
+impl Leftovers {
+    pub(super) fn new() -> Self {
+        Self {
+            start: TaskStart::capture().map(Arc::new),
+            report: Mutex::default(),
+        }
+    }
+
+    fn add(&self, mut found: WorkspaceProcesses) {
+        let mut report = self.report.lock().unwrap();
+        if let Some(report) = report.as_mut() {
+            report.count += found.count;
+            report.programs.append(&mut found.programs);
+            report.programs.sort_unstable();
+            report.programs.dedup();
+        } else {
+            *report = Some(found);
+        }
+    }
+
+    pub(super) fn into_report(self) -> Option<WorkspaceProcesses> {
+        self.report.into_inner().unwrap()
+    }
+}
+
+struct TaskStart {
+    seconds: u64,
+    running: HashSet<(Pid, u64)>,
+}
+
+impl TaskStart {
+    fn capture() -> Option<Self> {
+        let seconds = process_clock()?;
+        // sysinfo gives start times in whole seconds. A process in the first second
+        // might have been running before the task, even if the timestamps match.
+        let running = process_snapshot(UpdateKind::Never)?
+            .processes()
+            .values()
+            .filter(|process| process.start_time() >= seconds)
+            .map(|process| (process.pid(), process.start_time()))
+            .collect();
+        Some(Self { seconds, running })
+    }
+}
+
+fn process_clock() -> Option<u64> {
+    // On Linux, use the same separately rounded boot time and uptime as process start times.
+    #[cfg(target_os = "linux")]
+    let clock =
+        System::boot_time().and_then(|boot_time| System::uptime().map(|uptime| boot_time + uptime));
+    #[cfg(not(target_os = "linux"))]
+    let clock = std::time::UNIX_EPOCH
+        .elapsed()
+        .map(|elapsed| elapsed.as_secs());
+
+    match clock {
+        Ok(seconds) => Some(seconds),
+        Err(error) => {
+            eprintln!("could not read process clock for task cleanup: {error}");
+            None
+        }
+    }
+}
+
+struct FolderTasks {
+    count: usize,
+    start: Option<Arc<TaskStart>>,
+}
+
+pub(super) struct Workspaces {
+    folders: Mutex<HashMap<PathBuf, FolderTasks>>,
+    bridge_pid: Option<u32>,
+}
+
+impl Workspaces {
+    pub(super) fn new(bridge_pid: Option<u32>) -> Self {
+        Self {
+            folders: Mutex::default(),
+            bridge_pid,
+        }
+    }
+
+    pub(super) fn worktree<'a>(&'a self, path: &Path, report: &'a Leftovers) -> Workspace<'a> {
+        Workspace {
+            workspaces: self,
+            path: path.canonicalize().ok(),
+            scope: Scope::Worktree,
+            report,
+        }
+    }
+
+    pub(super) fn folder<'a>(&'a self, path: &Path, report: &'a Leftovers) -> Workspace<'a> {
+        // Count aliases together, only to coordinate provider cleanup. A plain folder
+        // is never registered for a working-directory-only sweep.
+        let path = path.canonicalize().ok();
+        if let Some(path) = &path {
+            let mut folders = self.folders.lock().unwrap();
+            let tasks = folders.entry(path.clone()).or_insert_with(|| FolderTasks {
+                count: 0,
+                start: report.start.clone(),
+            });
+            tasks.count += 1;
+        }
+        Workspace {
+            workspaces: self,
+            path,
+            scope: Scope::Folder,
+            report,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Worktree,
+    Folder,
+}
+
+/// Held while the task uses the directory, and dropped before its worktree (if any).
+pub(super) struct Workspace<'a> {
+    workspaces: &'a Workspaces,
+    path: Option<PathBuf>,
+    scope: Scope,
+    report: &'a Leftovers,
+}
+
+impl Workspace<'_> {
+    fn clean(&self, path: &Path, start: Option<&TaskStart>) {
+        if let Some(start) = start
+            && let Some(found) = stop_leftovers(path, self.scope, start, self.workspaces.bridge_pid)
+        {
+            self.report.add(found);
+        }
+    }
+}
+
+impl Drop for Workspace<'_> {
+    fn drop(&mut self) {
+        let Some(path) = &self.path else { return };
+        if self.scope == Scope::Worktree {
+            self.clean(path, self.report.start.as_deref());
+            return;
+        }
+        let mut folders = self.workspaces.folders.lock().unwrap();
+        let tasks = folders.get_mut(path).expect("registered folder");
+        tasks.count -= 1;
+        if tasks.count == 0 {
+            // Hold the lock through cleanup so a new task can't start in this folder.
+            self.clean(path, tasks.start.as_deref());
+            folders.remove(path);
+        }
+    }
+}
+
+fn process_snapshot(cwd: UpdateKind) -> Option<System> {
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(error) => {
+            eprintln!("could not inspect processes for task cleanup: {error}");
+            return None;
+        }
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks().with_cwd(cwd),
+    );
+    Some(system)
+}
+
+fn named(process: &Process, names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| process.name().eq_ignore_ascii_case(OsStr::new(name)))
+}
+
+fn live_ancestors<'a>(system: &'a System, process: &Process) -> impl Iterator<Item = &'a Process> {
+    let mut seen = HashSet::from([process.pid()]);
+    std::iter::successors(live_parent(system, process), move |parent| {
+        live_parent(system, parent)
+    })
+    .take_while(move |parent| seen.insert(parent.pid()))
+}
+
+fn stop_leftovers(
+    path: &Path,
+    scope: Scope,
+    start: &TaskStart,
+    bridge_pid: Option<u32>,
+) -> Option<WorkspaceProcesses> {
+    let end = process_clock()?;
+    let mut system = process_snapshot(UpdateKind::Always)?;
+    let agent = Pid::from_u32(std::process::id());
+    let bridge = bridge_pid.map(Pid::from_u32);
+    let copilot: Vec<_> = system
+        .processes()
+        .values()
+        .filter(|process| {
+            named(
+                process,
+                &[
+                    "copilot-runtime",
+                    "copilot-runtime.exe",
+                    "copilot",
+                    "copilot.exe",
+                ],
+            )
+        })
+        .collect();
+    let mut protected = HashSet::new();
+    for pid in std::iter::once(agent)
+        .chain(bridge)
+        .chain(copilot.iter().map(|process| process.pid()))
+    {
+        // A launcher of a shared provider is part of the server, not a task's shell.
+        let mut parent = Some(pid);
+        while let Some(pid) = parent.filter(|pid| protected.insert(*pid)) {
+            parent = system.process(pid).and_then(Process::parent);
+        }
+    }
+
+    let mut providers = HashSet::new();
+    if scope == Scope::Folder {
+        // Protection above is deliberately broad. To attribute a process to this agent
+        // we need a live bridge child or a runtime whose nearest agent is this one.
+        if let Some(bridge) = bridge.and_then(|pid| system.process(pid))
+            && process_is_live(bridge)
+            && live_parent(&system, bridge).is_some_and(|parent| parent.pid() == agent)
+        {
+            providers.insert(bridge.pid());
+        }
+        if let Some(current) = system.process(agent) {
+            for runtime in copilot.into_iter().filter(|p| process_is_live(p)) {
+                let owner = live_ancestors(&system, runtime).find(|parent| {
+                    parent.pid() == agent
+                        || parent.name().eq_ignore_ascii_case(current.name())
+                        || named(parent, &["proofkin", "proofkin.exe"])
+                });
+                if owner.is_some_and(|parent| parent.pid() == agent) {
+                    providers.insert(runtime.pid());
+                }
+            }
+        }
+    }
+
+    let within_task = |process: &Process| {
+        let time = process.start_time();
+        (start.seconds..=end).contains(&time) && !start.running.contains(&(process.pid(), time))
+    };
+    #[cfg(windows)]
+    let mut directories = HashMap::new();
+    let mut inside = |cwd: &Path| {
+        // Windows reports DOS paths, possibly with a different spelling from the share.
+        #[cfg(windows)]
+        {
+            *directories
+                .entry(cwd.to_owned())
+                .or_insert_with(|| cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(path)))
+        }
+        #[cfg(not(windows))]
+        {
+            cwd.starts_with(path)
+        }
+    };
+    let mut roots = Vec::new();
+    let mut programs = Vec::new();
+    for (&pid, process) in system.processes() {
+        if !protected.contains(&pid)
+            && process_is_live(process)
+            && within_task(process)
+            && (scope == Scope::Worktree
+                || live_ancestors(&system, process)
+                    .find(|parent| protected.contains(&parent.pid()))
+                    .is_some_and(|parent| providers.contains(&parent.pid())))
+            && process.cwd().is_some_and(&mut inside)
+        {
+            roots.push(pid);
+            programs.push(crate::redact::redact(&process.name().to_string_lossy()).0);
+        }
+    }
+    if !roots.is_empty() && !end_process_trees(&mut system, &roots, &protected, within_task) {
+        eprintln!(
+            "could not stop every leftover process in {}",
+            path.display()
+        );
+    }
+    let count = programs.len();
+    programs.sort_unstable();
+    programs.dedup();
+    Some(WorkspaceProcesses { count, programs })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Stdio;
+
+    use tokio::process::Command;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_worktree_cleanup_leaves_processes_that_predate_the_task() {
+        // Use the guard directly: on Windows a live cwd can prevent Git from reusing
+        // the worktree slot, so a new task would otherwise get a different path.
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 120"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("120");
+            command
+        };
+        let mut previous = command
+            .current_dir(directory.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let report = Leftovers::new();
+        let workspaces = Workspaces::new(None);
+        drop(workspaces.worktree(directory.path(), &report));
+        assert!(previous.try_wait().unwrap().is_none());
+        assert_eq!(report.into_report().unwrap().count, 0);
+        previous.kill().await.unwrap();
+    }
+}

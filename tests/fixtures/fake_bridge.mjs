@@ -1,5 +1,6 @@
 // Stand-in for bridge/index.mjs speaking the same JSON-lines protocol, so the
 // Rust bridge client can be tested without Claude/Codex credentials.
+import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -15,6 +16,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, provider, prompt, access, cwd, model, effort } = message;
   if (prompt === "exit") process.exit(0);
   if (prompt === "hang") return;
+  if (prompt === "spawn background sleep") {
+    const reply = (result) => process.stdout.write(JSON.stringify({ id, ...result }) + String.fromCharCode(10));
+    const child = process.platform === "win32"
+      ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 120"],
+          { cwd, stdio: "ignore" })
+      : spawn("sleep", ["120"], { cwd, stdio: "ignore" });
+    child.once("spawn", () => reply({ ok: true, text: String(child.pid) }));
+    child.once("error", (error) => reply({ ok: false, error: error.message }));
+    return;
+  }
   if (prompt === "hold for worker release") {
     writeFileSync(join(cwd, "worker-ready"), "ready");
     const timer = setInterval(() => {

@@ -212,6 +212,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
         agent: None,
         attempts: None,
         checks: None,
+        workspace_processes: None,
         refused_by: None,
         approval_note: None,
     });

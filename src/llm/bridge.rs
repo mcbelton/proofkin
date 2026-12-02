@@ -66,7 +66,7 @@ pub struct Bridge {
     next_id: AtomicU64,
     /// Cancel lines, written by a background task (`Drop` can't await the stdin lock).
     cancels: mpsc::UnboundedSender<Vec<u8>>,
-    _child: Child,
+    child: Child,
 }
 
 impl Bridge {
@@ -144,8 +144,13 @@ impl Bridge {
             pending,
             next_id: AtomicU64::new(1),
             cancels,
-            _child: child,
+            child,
         })
+    }
+
+    /// The process ID of the bridge child, if still available.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     pub async fn run(&self, task: &LlmTask, cwd: &Path, access: Access) -> Result<Ran> {
