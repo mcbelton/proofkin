@@ -2251,12 +2251,19 @@ async fn run_service(command: ServiceCommand) -> Result<()> {
                 "profile '{}': service {installed}; agent {running}",
                 profile.name
             );
-            if let Some(args) = status.args {
+            if let Some(args) = &status.args {
                 let mut start = service::profile_args(&profile.name);
-                start.extend(args);
+                start.extend_from_slice(args);
                 println!("Saved arguments: {}", serde_json::to_string(&start)?);
             } else {
                 println!("No saved start arguments.");
+            }
+            if status.opens_window {
+                let command = service::reinstall_command(
+                    &profile.name,
+                    status.args.as_deref().unwrap_or_default(),
+                );
+                println!("This entry opens a window when it starts: run {command} to replace it.");
             }
         }
         ServiceCommand::Uninstall { profile } => {

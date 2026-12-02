@@ -70,10 +70,34 @@ pub fn profile_args(name: &str) -> Vec<String> {
     }
 }
 
+pub fn reinstall_command(name: &str, args: &[String]) -> String {
+    let mut command = "proofkin service install".to_owned();
+    let profile = profile_args(name);
+    let separator = (!args.is_empty()).then_some("--");
+    for word in profile
+        .iter()
+        .map(String::as_str)
+        .chain(separator)
+        .chain(args.iter().map(String::as_str))
+    {
+        command.push(' ');
+        let quote = word.is_empty() || word.contains(char::is_whitespace);
+        if quote {
+            command.push('"');
+        }
+        command.push_str(word);
+        if quote {
+            command.push('"');
+        }
+    }
+    command
+}
+
 pub struct Status {
     pub installed: bool,
     pub args: Option<Vec<String>>,
     pub running: bool,
+    pub opens_window: bool,
 }
 
 pub fn install(profile: &Profile, args: Vec<String>) -> Result<()> {
@@ -175,6 +199,27 @@ pub(crate) fn take_restart_request(profile: &Profile, current: &str) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reinstall_command_keeps_the_saved_start_arguments() {
+        assert_eq!(
+            reinstall_command("worker", &[]),
+            "proofkin service install --profile worker"
+        );
+        let args = ["--ui".into(), "--name".into(), "my agent".into()];
+        assert_eq!(
+            reinstall_command("worker", &args),
+            r#"proofkin service install --profile worker -- --ui --name "my agent""#
+        );
+        assert_eq!(
+            reinstall_command("worker", &[String::new()]),
+            r#"proofkin service install --profile worker -- """#
+        );
+        assert_eq!(
+            reinstall_command("-x", &[]),
+            "proofkin service install --profile=-x"
+        );
+    }
 
     #[test]
     fn legacy_service_settings_read_without_a_saved_path() {

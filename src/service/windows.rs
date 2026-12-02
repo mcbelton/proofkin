@@ -1,6 +1,8 @@
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context, Result};
@@ -24,14 +26,132 @@ pub(super) fn current_user() -> Result<String> {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn FreeConsole() -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
+    fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
+    fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    fn QueryFullProcessImageNameW(
+        process: RawHandle,
+        flags: u32,
+        name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn GetCurrentProcess() -> RawHandle;
+    fn GetProcessTimes(
+        process: RawHandle,
+        created: *mut FileTime,
+        exited: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
     fn SetInformationJobObject(job: RawHandle, class: i32, info: *const c_void, size: u32) -> i32;
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
 }
 
-pub(super) fn detach_console() {
-    // There may be no console attached already.
-    unsafe { FreeConsole() };
+pub(super) fn configure_console() -> Result<()> {
+    let Some(parent) = parent_console_host() else {
+        // Manual runs and older tasks did not start through headless conhost.
+        unsafe { FreeConsole() };
+        return Ok(());
+    };
+    // Keep the console attached: otherwise conhost exits and the task goes idle.
+    std::thread::Builder::new()
+        .spawn(move || {
+            const INFINITE: u32 = u32::MAX;
+            const WAIT_OBJECT_0: u32 = 0;
+            if unsafe { WaitForSingleObject(parent.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+                eprintln!(
+                    "waiting for the sign-in task's console host: {}",
+                    io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            // /End kills conhost; exiting closes the job handle and stops the agent.
+            std::process::exit(0);
+        })
+        .map(drop)
+        .context("starting the console host watcher")
+}
+
+fn parent_console_host() -> Option<OwnedHandle> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let process = unsafe {
+        OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            parent_process_id()?,
+        )
+    };
+    if process.is_null() {
+        return None;
+    }
+    let parent = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut image = vec![0; 32_768];
+    let mut size = image.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut size) } == 0 {
+        return None;
+    }
+    let image = OsString::from_wide(&image[..size as usize]);
+    let name = Path::new(&image).file_name()?;
+    if !name.eq_ignore_ascii_case("conhost.exe") {
+        return None;
+    }
+    // A reused parent PID would name a process created after the supervisor.
+    let own_creation = process_creation_time(unsafe { GetCurrentProcess() })?;
+    (process_creation_time(process)? < own_creation).then_some(parent)
+}
+
+#[repr(C)]
+struct ProcessEntry {
+    size: u32,
+    usage: u32,
+    process: u32,
+    default_heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    priority: i32,
+    flags: u32,
+    exe: [u16; 260],
+}
+
+fn parent_process_id() -> Option<u32> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot as isize == -1 {
+        return None;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let pid = std::process::id();
+    let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
+    entry.size = std::mem::size_of::<ProcessEntry>() as u32;
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        if entry.process == pid {
+            return Some(entry.parent);
+        }
+        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    None
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+fn process_creation_time(process: RawHandle) -> Option<u64> {
+    let mut created = FileTime::default();
+    let mut exited = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    (ok != 0).then(|| (u64::from(created.high) << 32) | u64::from(created.low))
 }
 
 #[repr(C)]

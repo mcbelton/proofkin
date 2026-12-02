@@ -45,7 +45,7 @@ pub async fn run(name: &str) -> Result<()> {
         .and_then(Path::parent)
         .context("finding the Proofkin home")?;
     #[cfg(windows)]
-    super::windows::detach_console();
+    super::windows::configure_console()?;
 
     let path = agent_path(
         settings.path.as_deref(),

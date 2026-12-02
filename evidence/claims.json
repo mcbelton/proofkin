@@ -57,12 +57,15 @@
     {
       "id": "SERVICE-1",
       "area": "install",
-      "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",
+      "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. On Windows the entry starts the supervisor through conhost --headless so no window opens. Ending the task stops the supervisor and agent, and status gives the command, with its saved start arguments, to reinstall an older entry. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",
       "tests": [
         "bin::service_install_accepts_agent_options_after_double_dash_for_its_profile",
+        "lib::service::the_reinstall_command_keeps_the_saved_start_arguments",
         "lib::service::legacy_service_settings_read_without_a_saved_path",
         "lib::service::service_settings_alone_do_not_make_a_listed_profile",
         "lib::service::scheduler::windows_registers_replaces_queries_and_removes_the_owner_logon_task",
+        "lib::service::scheduler::windows_uninstall_keeps_the_task_until_the_supervisor_lock_is_free",
+        "lib::service::scheduler::windows_status_flags_an_older_entry_that_opens_a_window",
         "lib::service::scheduler::linux_enables_replaces_queries_and_removes_the_user_unit",
         "lib::service::scheduler::macos_loads_replaces_queries_and_removes_the_launch_agent",
         "lib::service::scheduler::install_refuses_a_missing_profile_without_calling_the_scheduler",
