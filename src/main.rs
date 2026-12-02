@@ -15,7 +15,7 @@ use proofkin::plan::{
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::protocol::ControlState;
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
-use proofkin::upgrade::{Upgrade, Version, try_binary};
+use proofkin::upgrade::{Upgrade, Version, release_token_from_env, try_binary};
 use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, ExecutorConfig, LlmTask, Network, Profile,
     Provider, SdkExecutor, TaskContext, Ticket, TrustedPeer,
@@ -2184,12 +2184,15 @@ async fn run_upgrade(version: Option<Version>) -> Result<()> {
     };
     let api_base = release_api_base()?;
     let profiles_root = proofkin::profile::profiles_root().ok();
+    let (token, token_env) = release_token_from_env();
     let upgrade = Upgrade {
         repo,
         target: env!("PROOFKIN_TARGET"),
         current_version: env!("CARGO_PKG_VERSION"),
         exe: &std::env::current_exe().context("could not find the running executable")?,
         api_base: &api_base,
+        token: token.as_deref(),
+        token_env,
         profiles_root: profiles_root.as_deref(),
     };
     println!("{}", upgrade.run(version, try_binary).await?);

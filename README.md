@@ -65,6 +65,14 @@ Running agents keep the old version until you restart them. A digital worker sta
 its owner's agent restarts with that agent. For builds from source, update the way you
 built Proofkin. For private repositories, use the installer instead.
 
+On a shared network, set `GH_TOKEN` (or `GITHUB_TOKEN` if `GH_TOKEN` is unset or blank)
+so GitHub counts release lookups against your account's limit instead of the network's
+shared limit. If the limit is used up, the error says which limit was reached, gives its
+reset time in local time when GitHub provides it, and suggests setting `GH_TOKEN` for a
+lookup without a token or trying again after the reset. The binary is unchanged. For a
+peer upgrade, set the token in the peer's environment before starting it; the boss's
+feed reports the same reason if the lookup fails.
+
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:
 > `.\install.ps1 -Repo <owner>/<repo> -GhUser <login>` (Linux/macOS:
