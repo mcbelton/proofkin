@@ -14,13 +14,16 @@ use async_trait::async_trait;
 use common::wait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase};
-use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
-use proofkin::profile::GithubAuth;
+use proofkin::plan::{
+    Plan, RunCancellation, RunContext, SquadStore, StepState, run_plan, run_plan_with,
+};
+use proofkin::profile::{GithubAuth, PlanMerge};
 use proofkin::protocol::{Origin, Phase, WaitCounts};
 use proofkin::pulls::{
     Asked, CommitStatus, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
     ReviewThreads, Status,
 };
+use proofkin::resume::{self, Ask, ReadyResume, automatic::Retrier};
 use proofkin::runs::{RunRecord, unix_now};
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
@@ -35,6 +38,7 @@ use tokio::time::{sleep, timeout};
 const BRANCH: &str = "p2p/boss/1";
 const CHECK: &str = "both-intents";
 const RUN: &str = "retry-test";
+const OTHER_REPO: &str = "acme/another-app";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -55,6 +59,41 @@ enum Case {
     Retargeted,
     Rewritten,
     WaitLoad,
+    Takeover,
+    AutomaticTakeover,
+    TakeoverRewritten,
+    BossMerge,
+    BossConflicts,
+    BossFailedChecks,
+    BossOpenThread,
+    BossOwner,
+    WrongReportedRepo,
+    WrongSavedRepo,
+    LegacyReceipt,
+}
+
+impl Case {
+    fn stops_after_opening(self) -> bool {
+        self.takeover()
+            || matches!(
+                self,
+                Self::BossMerge
+                    | Self::BossConflicts
+                    | Self::BossFailedChecks
+                    | Self::BossOpenThread
+                    | Self::BossOwner
+                    | Self::WrongReportedRepo
+                    | Self::WrongSavedRepo
+                    | Self::LegacyReceipt
+            )
+    }
+
+    fn takeover(self) -> bool {
+        matches!(
+            self,
+            Self::Takeover | Self::AutomaticTakeover | Self::TakeoverRewritten
+        )
+    }
 }
 
 struct Resolver {
@@ -188,7 +227,7 @@ impl PullRequests for FastPulls {
         _id: &str,
         _history: bool,
     ) -> Result<Option<ReviewThreads>> {
-        Ok((self.case == Case::WaitLoad).then(ReviewThreads::default))
+        Ok((self.case == Case::WaitLoad || self.case.takeover()).then(ReviewThreads::default))
     }
 
     async fn failed_check(
@@ -309,6 +348,9 @@ fn pull_reply(state: &str, mergeable: &str, base: &str, head: &str) -> Value {
                 "isCrossRepository": false
             }
         },
+        "node": {"reviewThreads": {
+            "nodes": [], "pageInfo": {"hasNextPage": false}
+        }},
         "addComment": {"clientMutationId": null}
     }})
 }
@@ -413,17 +455,37 @@ fn with_fake_gh_run(test: &str, run: impl AsyncFnOnce(&Path)) {
     let script = if cfg!(windows) {
         r#"@echo off
 if "%~1"=="auth" (
+  if "%~4"=="boss-gh" (
+    echo boss-token
+    exit /b 0
+  )
   echo fake-token
-  exit /b 0
-)
-if "%~1"=="pr" if "%~2"=="create" (
-  echo %~8 >> "%~dp0created-branches.txt"
-  findstr "^" >> "%~dp0pr-bodies.txt"
-  type "%~dp0create-url.txt"
   exit /b 0
 )
 if "%~1"=="run" if "%~2"=="view" (
   echo fake CI failure
+  exit /b 0
+)
+if "%~1"=="pr" if "%~2"=="create" (
+  if not "%GH_TOKEN%"=="fake-token" exit /b 1
+  if not exist "%~dp0create-url.txt" exit /b 1
+  echo %~8 >> "%~dp0created-branches.txt"
+  findstr "^" >> "%~dp0pr-bodies.txt"
+  if exist "%~dp0opened.json" (
+    copy /y "%~dp0opened.json" "%~dp0answer.json" > nul || exit /b 1
+  )
+  type "%~dp0create-url.txt" || exit /b 1
+  exit /b 0
+)
+if "%~1"=="pr" if "%~2"=="merge" (
+  if not "%GH_TOKEN%"=="boss-token" exit /b 1
+  if not "%~3"=="7" exit /b 1
+  if not "%~4"=="--repo" exit /b 1
+  if not "%~5"=="github.com/acme/app" exit /b 1
+  if not "%~6"=="--merge" exit /b 1
+  if not "%~7"=="--match-head-commit" exit /b 1
+  echo %~8 >> "%~dp0merge-calls.txt"
+  copy /y "%~dp0merged.json" "%~dp0answer.json" > nul || exit /b 1
   exit /b 0
 )
 if "%~2"=="--method" (
@@ -451,14 +513,23 @@ exit 1
     } else {
         r#"#!/bin/sh
 case "$1" in
-  auth) echo fake-token; exit 0 ;;
+  auth) if [ "$4" = boss-gh ]; then echo boss-token; else echo fake-token; fi; exit 0 ;;
   run) [ "$2" = view ] || exit 1; echo 'fake CI failure'; exit 0 ;;
 esac
 cd "$(dirname "$0")" || exit 1
 if [ "$1" = pr ] && [ "$2" = create ]; then
+  [ "$GH_TOKEN" = fake-token ] && [ -f create-url.txt ] || exit 1
   echo "$8" >> created-branches.txt
-  cat >> pr-bodies.txt
+  cat >> pr-bodies.txt || exit 1
+  if [ -f opened.json ]; then cp opened.json answer.json || exit 1; fi
   cat create-url.txt
+  exit $?
+fi
+if [ "$1" = pr ] && [ "$2" = merge ]; then
+  [ "$GH_TOKEN" = boss-token ] && [ "$3" = 7 ] && [ "$4" = --repo ] || exit 1
+  [ "$5" = github.com/acme/app ] && [ "$6" = --merge ] && [ "$7" = --match-head-commit ] || exit 1
+  echo "$8" >> merge-calls.txt
+  cp merged.json answer.json
   exit $?
 fi
 if [ "$2" = --method ]; then
@@ -617,6 +688,822 @@ fn pull_request_steps_report_owner_and_github_waits_except_during_ci_fixes() {
 }
 
 #[test]
+fn resume_moves_an_open_pull_request_to_an_eligible_peer_that_maintains_it() {
+    with_fake_gh(
+        "resume_moves_an_open_pull_request_to_an_eligible_peer_that_maintains_it",
+        &[Case::Takeover],
+    );
+}
+
+#[test]
+fn automatic_resume_moves_an_open_pull_request_after_the_hour_wait() {
+    with_fake_gh(
+        "automatic_resume_moves_an_open_pull_request_after_the_hour_wait",
+        &[Case::AutomaticTakeover],
+    );
+}
+
+#[test]
+fn the_boss_merges_a_green_pull_request_when_no_peer_can_take_over() {
+    with_fake_gh(
+        "the_boss_merges_a_green_pull_request_when_no_peer_can_take_over",
+        &[Case::BossMerge],
+    );
+}
+
+#[test]
+fn the_boss_waits_when_a_pull_request_needs_maintenance_and_no_peer_can_take_over() {
+    with_fake_gh(
+        "the_boss_waits_when_a_pull_request_needs_maintenance_and_no_peer_can_take_over",
+        &[
+            Case::BossConflicts,
+            Case::BossFailedChecks,
+            Case::BossOpenThread,
+        ],
+    );
+}
+
+#[test]
+fn with_owner_merges_the_boss_only_reports_an_unattended_pull_request_ready() {
+    with_fake_gh(
+        "with_owner_merges_the_boss_only_reports_an_unattended_pull_request_ready",
+        &[Case::BossOwner],
+    );
+}
+
+#[test]
+fn a_takeover_peer_does_not_adopt_a_pull_request_without_the_signed_commit() {
+    with_fake_gh(
+        "a_takeover_peer_does_not_adopt_a_pull_request_without_the_signed_commit",
+        &[Case::TakeoverRewritten],
+    );
+}
+
+#[test]
+fn the_boss_does_not_keep_a_pull_request_receipt_for_a_different_repository() {
+    with_fake_gh(
+        "the_boss_does_not_keep_a_pull_request_receipt_for_a_different_repository",
+        &[Case::WrongReportedRepo],
+    );
+}
+
+#[test]
+fn a_saved_pull_request_outside_the_folder_repository_is_neither_moved_nor_watched() {
+    with_fake_gh(
+        "a_saved_pull_request_outside_the_folder_repository_is_neither_moved_nor_watched",
+        &[Case::WrongSavedRepo],
+    );
+}
+
+#[test]
+fn a_receipt_without_a_repository_waits_for_the_original_signer_or_a_person() {
+    with_fake_gh(
+        "a_receipt_without_a_repository_waits_for_the_original_signer_or_a_person",
+        &[Case::LegacyReceipt],
+    );
+}
+
+fn edit_receipt(profile: &Profile, edit: impl FnOnce(&mut Value)) {
+    let mut receipts = fs::read_dir(profile.pull_retries_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"));
+    let path = receipts.next().expect("the boss did not keep a receipt");
+    assert!(receipts.next().is_none());
+    let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        receipt["work"]["repo"],
+        json!({"host": "github.com", "slug": "acme/app"})
+    );
+    edit(&mut receipt);
+    fs::write(path, receipt.to_string()).unwrap();
+}
+
+fn change_pull_url_to_other_repo(url: &mut Value) {
+    *url = json!(url.as_str().unwrap().replace("acme/app", OTHER_REPO));
+}
+
+struct StoppedPull<'a> {
+    gh: &'a Path,
+    case: Case,
+    origin: &'a Path,
+    other_clone: &'a Path,
+    initial: &'a str,
+    signed: &'a str,
+    check: &'a str,
+    profile: &'a Profile,
+    boss: &'a Agent,
+}
+
+impl StoppedPull<'_> {
+    async fn save_after_opening(
+        &self,
+        worker: &Agent,
+        record: Evidence,
+        patch: Option<String>,
+    ) -> RunRecord {
+        let mut opened = pull_reply("OPEN", "UNKNOWN", self.initial, self.signed);
+        if self.case == Case::WrongReportedRepo {
+            change_pull_url_to_other_repo(
+                &mut opened["data"]["repository"]["pullRequests"]["nodes"][0]["url"],
+            );
+        }
+        let mut unopened = opened.clone();
+        unopened["data"]["repository"]["pullRequests"]["nodes"] = json!([]);
+        fs::write(self.gh.join("opened.json"), opened.to_string()).unwrap();
+        fs::write(self.gh.join("answer.json"), unopened.to_string()).unwrap();
+        let url = opened["data"]["repository"]["pullRequests"]["nodes"][0]["url"]
+            .as_str()
+            .unwrap();
+        fs::write(self.gh.join("create-url.txt"), url).unwrap();
+        fs::write(self.gh.join("created-branches.txt"), "").unwrap();
+        fs::write(self.gh.join("merge-calls.txt"), "").unwrap();
+
+        let text = [
+            "track: off",
+            "claim: checked The signed work passes its checks",
+            "make @worker:app verify=both-intents claim=checked Signed work",
+            "ok after make approve @me Sign off on the work",
+            "ship after ok pr @worker:app comments=off reviewers=none",
+        ]
+        .join(&char::from(10).to_string());
+        let plan = Plan::parse(&text).unwrap();
+        let mut ctx = RunContext {
+            run_id: Some(RUN.into()),
+            owner_profile: Some(self.profile.clone()),
+            ..RunContext::default()
+        };
+        ctx.resume.finished.insert(
+            "make".into(),
+            StepState::Done {
+                peer: "worker".into(),
+                output: "Signed work".into(),
+                evidence: Some(record),
+                verified: true,
+                patch,
+                model: None,
+                note: None,
+            },
+        );
+        let mut approval = Evidence::new(
+            EvidenceKind::Approval,
+            "boss",
+            self.boss.id(),
+            self.boss.id(),
+            2,
+        );
+        approval.approved = Some(true);
+        let output = "Approved by boss: Ship it";
+        ctx.resume.finished.insert(
+            "ok".into(),
+            StepState::Done {
+                peer: "you".into(),
+                output: output.into(),
+                evidence: Some(approval.sign(output, &self.profile.identity().unwrap())),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            },
+        );
+        let started = unix_now();
+        let (opened, observed) = tokio::sync::oneshot::channel();
+        let mut opened = Some(opened);
+        let (boss, running_plan) = (self.boss.clone(), plan.clone());
+        let first = tokio::spawn(async move {
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &running_plan,
+                &ctx,
+                |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            peer,
+                            progress: Some(progress),
+                        } = state
+                        && peer == "worker"
+                        && progress.pull.as_ref().is_some_and(|pull| pull.number == 7)
+                        && let Some(opened) = opened.take()
+                    {
+                        opened.send(()).unwrap();
+                    }
+                },
+            )
+            .await
+        });
+        timeout(wait(), observed)
+            .await
+            .expect("the worker didn't report the open PR")
+            .unwrap();
+        assert_eq!(self.open_count(), 1);
+        worker.shutdown().await;
+        let stopped = timeout(wait(), first).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                &stopped["ship"],
+                StepState::Failed {
+                    machine_stop: Some(_),
+                    peer: _,
+                    error: _,
+                    evidence: _,
+                    verified: _,
+                    model: _,
+                    note: _
+                }
+            ),
+            "{stopped:?}"
+        );
+        wait_for(self.case, "the worker to go offline", || {
+            self.boss.peers().is_empty()
+        })
+        .await;
+        let mut run = RunRecord::new(
+            "boss",
+            &self.boss.id().to_string(),
+            &text,
+            &plan,
+            &stopped,
+            started,
+        );
+        run.id = RUN.into();
+        run.peer_ids = proofkin::runs::peer_ids(self.boss);
+        run.save(&self.profile.runs_dir()).unwrap();
+        run
+    }
+
+    fn open_count(&self) -> usize {
+        created_branches(self.gh).len()
+    }
+
+    fn merge_calls(&self) -> String {
+        fs::read_to_string(self.gh.join("merge-calls.txt"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn green(&self, base: &str, head: &str) -> Value {
+        let mut answer = pull_reply("OPEN", "MERGEABLE", base, head);
+        let pr = &mut answer["data"]["repository"]["pullRequest"];
+        pr["isDraft"] = json!(false);
+        pr["mergeStateStatus"] = json!("CLEAN");
+        pr["commits"] = json!({"nodes": [{"commit": {
+            "oid": head,
+            "statusCheckRollup": {"state": "SUCCESS", "contexts": {
+                "nodes": [{"name": CHECK, "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true}],
+                "pageInfo": {"hasNextPage": false}
+            }}
+        }}]});
+        let mut merged = answer.clone();
+        let pr = &mut merged["data"]["repository"]["pullRequest"];
+        pr["state"] = json!("MERGED");
+        pr["mergedBy"] = json!({"login": "boss-gh"});
+        fs::write(self.gh.join("merged.json"), merged.to_string()).unwrap();
+        answer
+    }
+
+    async fn replacement(
+        &self,
+        key: SecretKey,
+        worker: &Agent,
+        slug: &str,
+    ) -> (Agent, Arc<FastPulls>) {
+        let mut profile =
+            Profile::open_in(self.profile.dir.parent().unwrap(), "replacement").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "replacement".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        RepoStore {
+            repos: vec![Repo {
+                name: "checkout".into(),
+                slug: slug.into(),
+                host: "github.com".into(),
+                path: self.other_clone.to_owned(),
+                branch: "main".into(),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        let mut config = AgentConfig::new("replacement", key);
+        config.network = Network::Local;
+        config.repos_path = Some(profile.repos_path());
+        config.worktrees_dir = profile.worktrees_dir();
+        let pulls = Arc::new(FastPulls {
+            inner: ProfilePulls::new(profile),
+            case: self.case,
+            polled: AtomicUsize::new(0),
+            commented: AtomicUsize::new(0),
+        });
+        config.pulls = Some(pulls.clone());
+        config.executor = Some(Arc::new(Resolver {
+            case: if self.case == Case::Takeover {
+                Case::Resolved
+            } else {
+                self.case
+            },
+            gh: self.gh.to_owned(),
+            calls: AtomicUsize::new(0),
+            finish_ci: Notify::new(),
+        }));
+        config
+            .shares
+            .add_with(
+                "checkout",
+                self.other_clone,
+                Access::Full,
+                [(CHECK.to_owned(), self.check.to_owned())].into(),
+                true,
+            )
+            .unwrap();
+        // A takeover doesn't need this folder owner's permission to open a PR.
+        config
+            .shares
+            .set_pull_requests("checkout", true, true)
+            .unwrap();
+        let mut allowed = worker.trusted().get(&self.boss.id()).unwrap().clone();
+        allowed.shares = vec!["checkout".into()];
+        config.trust.allow(allowed);
+        let (peer, _events) = Agent::bind(config).await.unwrap();
+        self.boss.connect(peer.addr()).await.unwrap();
+        wait_for(self.case, "the replacement to advertise its folder", || {
+            self.boss.peers().iter().any(|peer| {
+                peer.name == "replacement"
+                    && peer.shares.iter().any(|s| s.repo.as_deref() == Some(slug))
+            })
+        })
+        .await;
+        (peer, pulls)
+    }
+
+    async fn automatic(&self, run: &RunRecord) -> ReadyResume {
+        let (ready, mut launched) = tokio::sync::mpsc::unbounded_channel();
+        let retrier = Retrier::new(
+            self.boss.clone(),
+            self.profile.clone(),
+            move |_, resume| {
+                ready
+                    .send(resume)
+                    .map_err(|_| anyhow::anyhow!("no receiver for the resume"))
+            },
+            |why| panic!("the boss gave up: {why}"),
+        );
+        tokio::time::pause();
+        retrier.saved(run);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            launched.try_recv().is_err(),
+            "didn't give the worker its full hour"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let ready = timeout(Duration::from_secs(3), launched.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::resume();
+        ready
+    }
+
+    async fn check_unverified_receipt(&self, worker: &Agent, key: SecretKey, stopped: &RunRecord) {
+        let legacy = self.case == Case::LegacyReceipt;
+        edit_receipt(self.profile, |receipt| {
+            if legacy {
+                receipt["work"].as_object_mut().unwrap().remove("repo");
+            } else {
+                change_pull_url_to_other_repo(&mut receipt["pull"]["url"]);
+            }
+        });
+        let (slug, blocker, waiting) = if legacy {
+            (
+                "acme/app",
+                "the receipt doesn't record the step folder's linked repository",
+                "waiting for worker, the original signer, or a person",
+            )
+        } else {
+            (
+                OTHER_REPO,
+                "the recorded pull request isn't in the step folder's linked repository",
+                "waiting for a person",
+            )
+        };
+        let (replacement, _) = self.replacement(key, worker, slug).await;
+        fs::write(
+            self.gh.join("answer.json"),
+            self.green(self.initial, self.signed).to_string(),
+        )
+        .unwrap();
+        fs::write(self.gh.join("calls.jsonl"), "").unwrap();
+
+        let ask = Ask::default();
+        let prepared =
+            resume::prepare_profile(self.profile, RUN, &self.boss.id().to_string(), &ask).unwrap();
+        let preview = prepared.preview(&self.boss.peers(), &SquadStore::default(), |_| Vec::new());
+        let ship = &preview["failed"][0];
+        assert_eq!(ship["step"], "ship");
+        assert_eq!(ship["pull_request"], 7);
+        assert_eq!(ship["places"], json!([]));
+        assert!(
+            ship["pull_request_wait"]
+                .as_str()
+                .unwrap()
+                .contains(blocker)
+        );
+        let moved = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], None).unwrap();
+        let error = resume::start(self.boss, self.profile, RUN, &moved)
+            .err()
+            .expect("an unverified pull request must not move to a new peer");
+        assert!(error.to_string().contains(blocker), "{error:#}");
+
+        let ready = if legacy {
+            self.automatic(stopped).await
+        } else {
+            resume::start(self.boss, self.profile, RUN, &ask).unwrap()
+        };
+        assert!(ready.resumed.moved.is_empty());
+        let cancel = RunCancellation::default();
+        let (boss, cancellation) = (self.boss.clone(), cancel.clone());
+        let (progress, mut updates) = mpsc::unbounded_channel();
+        let resumed = tokio::spawn(async move {
+            ready
+                .run_cancellable(&boss, cancellation, |step, state| {
+                    if step == "ship" {
+                        if let StepState::Running { peer, progress: _ } = state {
+                            panic!("{peer} started following the unverified pull request");
+                        }
+                        if let StepState::WaitingForPeer { progress: said } = state {
+                            let _ = progress.send(said.text.clone());
+                        }
+                    }
+                })
+                .await
+        });
+        let message = timeout(wait(), updates.recv()).await.unwrap().unwrap();
+        assert!(
+            message.contains(blocker) && message.contains(waiting),
+            "{message}"
+        );
+        assert!(!resumed.is_finished());
+        cancel.request("boss");
+        timeout(wait(), resumed).await.unwrap().unwrap();
+        assert_eq!(self.open_count(), 1);
+        assert!(
+            fs::read_to_string(self.gh.join("calls.jsonl"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(self.merge_calls().is_empty());
+        replacement.shutdown().await;
+    }
+
+    async fn run(
+        self,
+        worker: Agent,
+        record: Evidence,
+        patch: Option<String>,
+        key: Option<SecretKey>,
+    ) {
+        let stopped = self.save_after_opening(&worker, record, patch).await;
+        if self.case == Case::WrongReportedRepo {
+            let error = proofkin::pulls::retry::request(self.profile, "7")
+                .err()
+                .expect("the boss kept a receipt for a pull request outside the folder's repo");
+            assert!(
+                error.to_string().contains("no pull request step"),
+                "{error:#}"
+            );
+            return;
+        }
+        if matches!(self.case, Case::WrongSavedRepo | Case::LegacyReceipt) {
+            self.check_unverified_receipt(&worker, key.unwrap(), &stopped)
+                .await;
+            return;
+        }
+        let replacement = match key {
+            Some(key) => Some(self.replacement(key, &worker, "acme/app").await),
+            None => None,
+        };
+        let mut ask = Ask::default();
+        if self.case.takeover() {
+            let resumed =
+                resume::prepare_profile(self.profile, RUN, &self.boss.id().to_string(), &ask)
+                    .unwrap();
+            let mut candidates = self.boss.peers();
+            let share = candidates[0].shares.first().unwrap().clone();
+            let mut wrong_repo = share.clone();
+            wrong_repo.name = "wrong-repo".into();
+            wrong_repo.repo = Some("acme/another-app".into());
+            let mut read_only = share.clone();
+            read_only.name = "read-only".into();
+            read_only.access = Access::ReadOnly;
+            let mut no_prs = share;
+            no_prs.name = "no-prs".into();
+            no_prs.pull_requests = false;
+            candidates[0].shares.extend([wrong_repo, read_only, no_prs]);
+            let preview = resumed.preview(&candidates, &SquadStore::default(), |_| Vec::new());
+            let ship = &preview["failed"][0];
+            assert_eq!(ship["step"], "ship");
+            assert_eq!(ship["pull_request"], 7);
+            assert_eq!(ship["places"], json!(["@replacement:checkout"]), "{ship}");
+            if self.case != Case::AutomaticTakeover {
+                ask = Ask::of_cli(&[], &["ship=@replacement:checkout".into()], None).unwrap();
+            }
+        }
+
+        let mut base = self.initial.to_owned();
+        let mut head = self.signed.to_owned();
+        let blocker = match self.case {
+            Case::Takeover => {
+                commit(
+                    self.other_clone,
+                    "README.md",
+                    &readme_with("theirs", "last"),
+                    "New base",
+                );
+                git(self.other_clone, &["push", "-q", "origin", "main"]);
+                base = git(self.other_clone, &["rev-parse", "HEAD"]);
+                reply(self.gh, "OPEN", "CONFLICTING", &base, &head);
+                None
+            }
+            Case::BossConflicts => {
+                reply(self.gh, "OPEN", "CONFLICTING", &base, &head);
+                Some("merge conflicts need to be resolved")
+            }
+            Case::BossFailedChecks => {
+                reply_with_checks(self.gh, &base, &head, "FAILURE");
+                Some("failed GitHub checks need to be fixed")
+            }
+            Case::BossMerge => {
+                reply_with_checks(self.gh, &base, &head, "PENDING");
+                None
+            }
+            Case::BossOpenThread => {
+                let mut answer = self.green(&base, &head);
+                answer["data"]["repository"]["pullRequest"]["mergeStateStatus"] = json!("BLOCKED");
+                answer["data"]["node"]["reviewThreads"]["nodes"] = json!([{
+                    "id": "thread", "path": "README.md", "isResolved": false, "isOutdated": false,
+                    "comments": {"nodes": [], "pageInfo": {"hasNextPage": false}}
+                }]);
+                fs::write(self.gh.join("answer.json"), answer.to_string()).unwrap();
+                Some("an open review thread needs to be resolved")
+            }
+            Case::TakeoverRewritten => {
+                git(self.other_clone, &["fetch", "-q", "origin", BRANCH]);
+                head.clone_from(&base);
+                git(
+                    self.other_clone,
+                    &[
+                        "push",
+                        "-q",
+                        "--force",
+                        "origin",
+                        &format!("{head}:refs/heads/{BRANCH}"),
+                    ],
+                );
+                fs::write(
+                    self.gh.join("answer.json"),
+                    self.green(&base, &head).to_string(),
+                )
+                .unwrap();
+                None
+            }
+            _ => {
+                fs::write(
+                    self.gh.join("answer.json"),
+                    self.green(&base, &head).to_string(),
+                )
+                .unwrap();
+                (self.case == Case::BossOwner).then_some("ready for you to merge")
+            }
+        };
+        let ready = if self.case == Case::AutomaticTakeover {
+            self.automatic(&stopped).await
+        } else {
+            resume::start(self.boss, self.profile, RUN, &ask).unwrap()
+        };
+
+        let cancellation = RunCancellation::default();
+        let (boss, cancel) = (self.boss.clone(), cancellation.clone());
+        let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let resumed = tokio::spawn(async move {
+            ready
+                .run_cancellable(&boss, cancel, |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            progress: Some(said),
+                            peer,
+                        } = state
+                    {
+                        let _ = progress.send((peer.clone(), said.text.clone()));
+                    }
+                })
+                .await
+        });
+        if self.case == Case::Takeover {
+            let (_, pulls) = replacement.as_ref().unwrap();
+            wait_for(self.case, "the replacement to resolve the conflict", || {
+                pulls.commented.load(Ordering::SeqCst) >= 2 || resumed.is_finished()
+            })
+            .await;
+            head = bare_git(self.origin, &["rev-parse", BRANCH]);
+            assert_ne!(
+                head, self.signed,
+                "the replacement did not push a maintenance commit"
+            );
+            assert_eq!(
+                bare_git(self.origin, &["show", "-s", "--format=%P", &head]),
+                format!("{} {base}", self.signed)
+            );
+            assert!(
+                comments(self.gh)
+                    .iter()
+                    .any(|body| body.contains("after the sign-offs"))
+            );
+            assert!(
+                self.merge_calls().is_empty(),
+                "the boss tried to merge before GitHub reported green"
+            );
+            fs::write(
+                self.gh.join("answer.json"),
+                self.green(&base, &head).to_string(),
+            )
+            .unwrap();
+        }
+        if self.case == Case::BossMerge {
+            let message = timeout(wait(), async {
+                loop {
+                    let (peer, text) = updates.recv().await.unwrap();
+                    assert_eq!(peer, "you");
+                    if text.contains("waiting for GitHub checks to finish") {
+                        break text;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!message.contains("or a person"), "{message}");
+            assert!(self.merge_calls().is_empty());
+            fs::write(
+                self.gh.join("answer.json"),
+                self.green(&base, &head).to_string(),
+            )
+            .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+        }
+        if let Some(blocker) = blocker {
+            let message = timeout(wait(), async {
+                loop {
+                    let (peer, text) = updates
+                        .recv()
+                        .await
+                        .expect("the pull request stopped instead of waiting");
+                    assert_eq!(peer, "you");
+                    if text.contains(blocker) {
+                        break text;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            if self.case != Case::BossOwner {
+                assert!(
+                    message.contains("worker, another peer with the repository, or a person"),
+                    "{message}"
+                );
+            }
+            assert!(!resumed.is_finished());
+            assert!(self.merge_calls().is_empty());
+            assert!(
+                comments(self.gh).is_empty(),
+                "the boss does not do maintenance or comment in owner mode"
+            );
+            let retry = proofkin::pulls::retry::request(self.profile, "7")
+                .err()
+                .expect("a boss watch cannot retry maintenance");
+            assert!(retry.to_string().contains("for merging only"), "{retry:#}");
+            cancellation.request("boss");
+        }
+        let run = timeout(wait(), resumed).await.unwrap().unwrap();
+        assert_eq!(run.resumes.as_deref(), Some(RUN));
+        let ship = &run
+            .steps
+            .iter()
+            .find(|record| record.step.id == "ship")
+            .unwrap()
+            .state;
+        match self.case {
+            Case::Takeover | Case::AutomaticTakeover | Case::BossMerge => {
+                let StepState::Done {
+                    peer,
+                    output,
+                    verified,
+                    patch: _,
+                    model: _,
+                    evidence: _,
+                    note,
+                } = ship
+                else {
+                    panic!("expected a merge; got {ship:?}");
+                };
+                assert!(*verified);
+                let dir = self.profile.runs_dir().join(&run.id);
+                let checks = run.verify(Some(&dir));
+                assert!(
+                    checks
+                        .iter()
+                        .any(|(step, result)| step == "ship" && result.is_ok()),
+                    "the completed step doesn't have verified evidence: {checks:?}"
+                );
+                assert_eq!(self.merge_calls(), head);
+                if self.case.takeover() {
+                    assert_eq!(peer, "replacement");
+                    let why = if self.case == Case::AutomaticTakeover {
+                        let automatic = run.automatic_resume.as_ref().unwrap();
+                        assert!(automatic.message.contains("moved the pull request step for #7 to replacement: worker didn't connect again within an hour"));
+                        "worker didn't connect again within an hour"
+                    } else {
+                        let original = stopped
+                            .steps
+                            .iter()
+                            .find(|step| step.step.id == "ship")
+                            .unwrap();
+                        let StepState::Failed {
+                            machine_stop: Some(reason),
+                            peer: _,
+                            error: _,
+                            evidence: _,
+                            verified: _,
+                            model: _,
+                            note: _,
+                        } = &original.state
+                        else {
+                            panic!("the opener didn't report a machine stop");
+                        };
+                        reason.as_str()
+                    };
+                    let attribution = format!("took over the pull request from worker: {why}");
+                    assert!(output.contains(&attribution), "{output}");
+                    assert!(
+                        note.as_deref()
+                            .is_some_and(|text| text.contains(&format!("from worker: {why}")))
+                    );
+                    assert!(
+                        comments(self.gh)
+                            .iter()
+                            .any(|body| body.contains(&attribution))
+                    );
+                    assert!(
+                        std::iter::from_fn(|| updates.try_recv().ok())
+                            .any(|(_, text)| text.contains(&attribution))
+                    );
+                } else {
+                    assert_eq!(peer, "you");
+                    assert!(
+                        output.contains("Pull request #7 merged by the boss: worker was gone"),
+                        "{output}"
+                    );
+                }
+            }
+            Case::TakeoverRewritten => {
+                assert!(
+                    matches!(ship, StepState::Failed { peer: Some(peer), error, machine_stop: _, evidence: _, verified: _, model: _, note: _ }
+                    if peer == "replacement" && error.contains("the branch no longer contains the signed work")),
+                    "{ship:?}"
+                );
+                assert!(self.merge_calls().is_empty());
+                assert!(comments(self.gh).is_empty());
+                assert!(
+                    std::iter::from_fn(|| updates.try_recv().ok())
+                        .all(|(_, text)| !text.contains("took over the pull request"))
+                );
+                assert_eq!(bare_git(self.origin, &["rev-parse", BRANCH]), head);
+            }
+            _ => assert!(
+                matches!(ship, StepState::Cancelled { peer: Some(peer), by } if peer == "you" && by == "boss"),
+                "{ship:?}"
+            ),
+        }
+        assert_eq!(
+            self.open_count(),
+            1,
+            "resuming must not open another pull request"
+        );
+        if let Some((peer, _)) = replacement {
+            assert!(
+                peer.approvals().is_empty(),
+                "adoption didn't ask permission to open a PR"
+            );
+            peer.shutdown().await;
+        }
+    }
+}
+
+#[test]
 fn a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work() {
     with_fake_gh_run(
         "a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work",
@@ -687,7 +1574,7 @@ async fn run_chain(gh: &Path, merge_first: bool) {
     let temp = tempfile::tempdir().unwrap();
     let (origin, seed, clone) = local_clones(temp.path());
     let initial = git(&clone, &["rev-parse", "HEAD"]);
-    let pulls = test_pulls(temp.path(), &clone, Case::Clean);
+    let (pulls, _) = test_pulls(temp.path(), &clone, Case::Clean);
     let model = Arc::new(ChainedFeatures::default());
     let mut worker = AgentConfig::new("worker", SecretKey::generate());
     worker.network = Network::Local;
@@ -948,7 +1835,7 @@ fn local_clones(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (origin, seed, clone)
 }
 
-fn test_pulls(home: &Path, clone: &Path, case: Case) -> Arc<FastPulls> {
+fn test_pulls(home: &Path, clone: &Path, case: Case) -> (Arc<FastPulls>, PathBuf) {
     let mut profile = Profile::open_in(home, "worker").unwrap();
     profile.config.github = Some(GithubAuth::Gh {
         user: "worker".into(),
@@ -966,12 +1853,14 @@ fn test_pulls(home: &Path, clone: &Path, case: Case) -> Arc<FastPulls> {
     }
     .save(&profile.repos_path())
     .unwrap();
-    Arc::new(FastPulls {
+    let repos_path = profile.repos_path();
+    let pulls = Arc::new(FastPulls {
         inner: ProfilePulls::new(profile),
         case,
         polled: AtomicUsize::new(0),
         commented: AtomicUsize::new(0),
-    })
+    });
+    (pulls, repos_path)
 }
 
 async fn run_case(gh: &Path, case: Case) {
@@ -1003,7 +1892,19 @@ async fn run_case(gh: &Path, case: Case) {
     git(&clone, &["push", "-q", "origin", BRANCH]);
     let signed = worked.commit.as_ref().unwrap().clone();
     let home = temp.path().join("home");
-    let boss_profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+    let mut boss_profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+    if case.stops_after_opening() {
+        boss_profile.config.github = Some(GithubAuth::Gh {
+            user: "boss-gh".into(),
+            host: "github.com".into(),
+        });
+        boss_profile.config.plan_merge = if case == Case::BossOwner {
+            PlanMerge::Owner
+        } else {
+            PlanMerge::Auto
+        };
+        boss_profile.save().unwrap();
+    }
     let boss_key = boss_profile.identity().unwrap();
     let worker_key = SecretKey::generate();
     let mut record = Evidence::new(
@@ -1028,7 +1929,7 @@ async fn run_case(gh: &Path, case: Case) {
     wt.note(&signed, &note).await.unwrap();
     drop(wt);
 
-    let pulls = test_pulls(&home, &clone, case);
+    let (pulls, repos_path) = test_pulls(&home, &clone, case);
     let resolver = Arc::new(Resolver {
         case,
         gh: gh.to_owned(),
@@ -1037,6 +1938,11 @@ async fn run_case(gh: &Path, case: Case) {
     });
     let mut worker = AgentConfig::new("worker", worker_key);
     worker.network = Network::Local;
+    let keeps_receipts = matches!(
+        case,
+        Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped
+    );
+    worker.repos_path = (case.stops_after_opening() || keeps_receipts).then_some(repos_path);
     worker.worktrees_dir = temp.path().join("maintenance");
     worker.pulls = Some(pulls.clone());
     if !matches!(case, Case::NoModel | Case::Clean) {
@@ -1091,6 +1997,18 @@ async fn run_case(gh: &Path, case: Case) {
         agents: Vec::new(),
     });
 
+    let replacement_key = (case.takeover()
+        || matches!(case, Case::WrongSavedRepo | Case::LegacyReceipt))
+    .then(SecretKey::generate);
+    if let Some(key) = &replacement_key {
+        let mut allowed = boss.trust.get(&worker.secret_key.public()).unwrap().clone();
+        allowed.id = key.public();
+        allowed.name = "replacement".into();
+        boss.trust.allow(allowed);
+    }
+    if case.stops_after_opening() {
+        boss.step_task_grace = Duration::from_secs(2);
+    }
     fs::write(gh.join("calls.jsonl"), "").unwrap();
     fs::write(gh.join("statuses.jsonl"), "").unwrap();
     if case == Case::StatusRefused {
@@ -1110,6 +2028,23 @@ async fn run_case(gh: &Path, case: Case) {
         !boss.peers().is_empty() && !worker.peers().is_empty()
     })
     .await;
+    if case.stops_after_opening() {
+        StoppedPull {
+            gh,
+            case,
+            origin: &origin,
+            other_clone: &seed,
+            initial: &initial,
+            signed: &signed,
+            check,
+            profile: &boss_profile,
+            boss: &boss,
+        }
+        .run(worker, record, patch, replacement_key)
+        .await;
+        boss.shutdown().await;
+        return;
+    }
     let mut task = LlmTask::new(Provider::Copilot, "Open the pull request").in_share("app");
     task.pull_request = Some(Box::new(PullRequestAsk {
         branch: BRANCH.into(),
@@ -1122,6 +2057,7 @@ async fn run_case(gh: &Path, case: Case) {
         ci_off: false,
         draft: false,
         retry_profile: None,
+        takeover: None,
     }));
     let original_ask = task.clone();
     let pending = boss
@@ -1129,11 +2065,7 @@ async fn run_case(gh: &Path, case: Case) {
             worker.id(),
             task,
             Some(Origin {
-                run: matches!(
-                    case,
-                    Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped
-                )
-                .then(|| RUN.to_owned()),
+                run: keeps_receipts.then(|| RUN.to_owned()),
                 step: Some("ship".into()),
                 task: None,
             }),
@@ -1461,6 +2393,9 @@ async fn run_case(gh: &Path, case: Case) {
     if case == Case::ResumeStopped {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        edit_receipt(&boss_profile, |receipt| {
+            receipt["work"].as_object_mut().unwrap().remove("repo");
+        });
         let text = concat!(
             "claim: checked The signed work passes its checks\n",
             "make @worker:app verify=both-intents claim=checked Signed work",

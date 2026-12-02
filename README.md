@@ -1160,6 +1160,14 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   `#any:folder` for the least busy peer that can run it), for example a faster worker for
   a review that ran out of time. For a step with `apply=`, the places on peers other than
   the one that made that work are listed first.
+- **An open pull request** goes on without opening a new one. **Resume…** lists other
+  connected peers whose folder is linked to the step folder's GitHub repository, takes
+  pull request steps and gives the boss edit access: for example, **go on from
+  belton-devbox:proofkin (same repository)**. Choose one there, or use
+  `--on STEP=@peer:folder`. If the original peer can't take the step, the default picks
+  an eligible folder or has the boss watch for merging only, in that same repository.
+  If an older receipt doesn't name the step folder's repository, the step waits for the
+  original signer or a person. The boss doesn't move it or watch it on its own.
 - **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
   step's work: the step it applies (`apply=`), else the model steps it runs after that
   committed work. Those are done again first, each from its own earlier work (merged onto
@@ -1186,7 +1194,10 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
 
 The boss also [resumes machine stops automatically](#what-the-boss-does-by-itself), with
 the same reuse and evidence checks as **Resume…**. The old and new run cards link to one
-another. Use **Resume…** to take over a run without waiting for the boss.
+another. If the peer following an open pull request hasn't come back within an hour,
+automatic resume moves the step to an eligible peer or has the boss watch it, but only
+in the repository recorded for the step's folder. The feed names the new peer and why
+it took over. Use **Resume…** to take over a run without waiting for the boss.
 
 #### What the boss does by itself
 
@@ -1770,7 +1781,7 @@ ship after ok pr @alice:shop
   the model works or while the step is only waiting for checks or a merge. You can also
   run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
   matches more than one repository. If the step stopped, **Try again** or `proofkin pr retry`
-  resumes its saved run, and the step finds the same pull request on its peer.
+  resumes its saved run and follows the same pull request.
   The signed work is still the earlier commit: the comment makes clear that the base
   update came after the sign-offs. Updating the branch doesn't itself merge the pull
   request. Use `update=off` on the `pr` step to leave conflicts to a person.
@@ -1849,8 +1860,23 @@ ship after ok pr @alice:shop
   passed, and no unresolved review thread from someone with write access is open. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+- Only opening the pull request needs the peer that signed the work. On [resume](#plan-resume),
+  a peer taking over an open pull request fetches its branch and follows it only if the
+  branch still contains the signed commit. It never opens a replacement pull request.
+  It runs maintenance as usual, after the sign-offs. Progress, a pull request comment and
+  the evidence run say which peer it took over from and why.
+  The boss records the step folder's linked GitHub repository when it keeps the pull
+  request receipt. It refuses to keep a URL outside that repository. Takeover and boss
+  watching both stay in the recorded repository.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
-  finds the pull request it opened and follows that one.
+  follows the same pull request.
+- If no peer can take over, the boss watches with its own GitHub account, without pushing
+  to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
+  confirms the pull request is clean, checks have passed and there are no open review
+  threads. If there are conflicts, failed checks or open threads, the step says what needs
+  attention and waits for a peer or a person. To move it to a peer that comes online later,
+  stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
+  boss only tells you when it is ready to merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
   `comments=off`, `ci=off`, `draft=on` and `merge=owner`. It needs edit access
   (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.

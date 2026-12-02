@@ -199,10 +199,11 @@ async fn page<Node: for<'de> Deserialize<'de>>(
         .with_context(|| format!("reading the pull request's {field}"))
 }
 
-pub(crate) async fn has_open_writer_thread(
+pub(crate) async fn has_open_thread(
     creds: &GithubCredentials,
     slug: &str,
     id: &str,
+    writer_only: bool,
 ) -> Result<bool> {
     let api = GhApi::new(creds.clone());
     let mut cursor = None;
@@ -211,6 +212,9 @@ pub(crate) async fn has_open_writer_thread(
         let threads: Page<ThreadNode> =
             page(&api, id, cursor.as_deref(), THREADS, "reviewThreads").await?;
         for thread in threads.nodes.into_iter().filter(|t| !t.is_resolved) {
+            if !writer_only {
+                return Ok(true);
+            }
             let first =
                 thread.comments.nodes.first().context(
                     "GitHub didn't report the first comment in an unresolved review thread",

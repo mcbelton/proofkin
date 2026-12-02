@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::time::{Instant, sleep_until};
 
-use super::{Ask, Automatic, ReadyResume, prepare, ready_with, still_going};
+use super::{Ask, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
 use crate::Agent;
 use crate::plan::{Plan, SquadStore, Target, admits_step, choose_peer, pause_wait};
 use crate::profile::Profile;
@@ -170,7 +170,7 @@ impl Retrier {
         {
             return Ok(());
         }
-        let resumed = prepare(&dir, id, &self.agent.id().to_string(), &Ask::default())?;
+        let resumed = prepare_profile(&profile, id, &self.agent.id().to_string(), &Ask::default())?;
         let running = resumed.running_plan();
         loop {
             if !pending(&profile, id) || self.profile.reload()?.config.auto_resume_off {
@@ -183,43 +183,54 @@ impl Retrier {
             }
             let peers = self.agent.peers();
             let squads = SquadStore::load(&profile.squads_path())?;
-            let unavailable = running.steps.iter().find_map(|step| match &step.target {
-                Target::Peer(name) if name != "me" => {
-                    match peers.iter().find(|peer| &peer.name == name) {
-                        Some(peer) => peer
-                            .pause()
-                            .filter(|pause| pause.standby || !step.approve)
-                            .map(|pause| pause.waiting()),
-                        None => Some(format!("{name} did not connect again within an hour")),
+            let waited = Instant::now() >= deadline;
+            let unavailable = running.steps.iter().find_map(|step| {
+                if let Some(pull) = resumed.pulls.get(&step.id) {
+                    return (!waited && !pull.original_online(step, &peers)).then(|| {
+                        format!(
+                            "waiting for {} to follow the pull request",
+                            pull.request.from
+                        )
+                    });
+                }
+                match &step.target {
+                    Target::Peer(name) if name != "me" => {
+                        match peers.iter().find(|peer| &peer.name == name) {
+                            Some(peer) => peer
+                                .pause()
+                                .filter(|pause| pause.standby || !step.approve)
+                                .map(|pause| pause.waiting()),
+                            None => Some(format!("{name} did not connect again within an hour")),
+                        }
                     }
+                    Target::Squad(_) => {
+                        // The member that stopped can't unblock this retry by itself.
+                        let candidates;
+                        let peers = if let Some(stopped) = automatic.avoid.get(&step.id) {
+                            candidates = peers
+                                .iter()
+                                .filter(|peer| &peer.name != stopped && admits_step(peer, step))
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            &candidates
+                        } else {
+                            &peers
+                        };
+                        choose_peer(
+                            step,
+                            peers,
+                            &squads,
+                            &Default::default(),
+                            None,
+                            &Default::default(),
+                        )
+                        .err()
+                        .and_then(|error| pause_wait(&error))
+                    }
+                    _ => None,
                 }
-                Target::Squad(_) => {
-                    // The member that stopped can't unblock this retry by itself.
-                    let candidates;
-                    let peers = if let Some(stopped) = automatic.avoid.get(&step.id) {
-                        candidates = peers
-                            .iter()
-                            .filter(|peer| &peer.name != stopped && admits_step(peer, step))
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        &candidates
-                    } else {
-                        &peers
-                    };
-                    choose_peer(
-                        step,
-                        peers,
-                        &squads,
-                        &Default::default(),
-                        None,
-                        &Default::default(),
-                    )
-                    .err()
-                    .and_then(|error| pause_wait(&error))
-                }
-                _ => None,
             });
-            if Instant::now() >= deadline {
+            if waited && (unavailable.is_some() || resumed.pulls.is_empty()) {
                 bail!(
                     "{}",
                     unavailable.unwrap_or_else(|| "the time to resume passed".into())

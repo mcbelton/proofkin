@@ -128,6 +128,9 @@ pub struct ShareInfo {
     /// say so, so they are never sent one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_requests: bool,
+    /// The folder's agent can adopt an open PR without opening one itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_request_takeover: bool,
     /// Its owner approves each pull request before it is opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_approval: bool,
@@ -532,6 +535,7 @@ impl ShareStore {
                 ShareInfo {
                     name: s.name.clone(),
                     access,
+                    pull_request_takeover: repo.is_some() && s.pull_requests && s.worktrees,
                     repo,
                     checks: s.checks.keys().cloned().collect(),
                     worktrees: s.worktrees,

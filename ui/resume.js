@@ -34,6 +34,9 @@ function resumeWhy(preview, s, choices, sent, running) {
   if (failed) {
     const choice = resumeChoice(choices, s.step);
     if (sent.includes(failed)) return "failed: runs again on the new work";
+    if (failed.pull_request) {
+      return `follows pull request #${failed.pull_request}${choice.on ? ` on ${choice.on.slice(1)}` : ""}`;
+    }
     const status = failed.cancelled ? "cancelled" : "failed";
     return failed.movable && choice.on && choice.on !== failed.on
       ? `${status}: runs again on ${choice.on}` : `${status}: runs again`;
@@ -94,6 +97,7 @@ function resumeSendBackText(preview, f) {
 
 /** Why failed step `f` can only run again. */
 function resumeOnlyAgainText(f) {
+  if (f.pull_request) return `It goes on with pull request #${f.pull_request}; it doesn't open a new one.`;
   return f.peer
     ? "It runs again: no model step before it made work it could send back."
     : "It runs again: it never reached a peer, so it found nothing in the work before it.";
@@ -101,6 +105,11 @@ function resumeOnlyAgainText(f) {
 
 /** Where failed step `f` can run again, when it can't run elsewhere: why. */
 function resumeStaysText(f) {
+  if (f.pull_request) {
+    if (f.original_online) return "It follows the open pull request from its previous peer.";
+    if (f.pull_request_wait) return f.pull_request_wait;
+    return "No peer can take over now. The boss watches the pull request for merging only.";
+  }
   return f.movable
     ? `It runs on ${f.on} again: no other peer or folder passes the plan check for it now.`
     : `It runs on ${f.on} again: only a model or team step runs elsewhere.`;
@@ -247,13 +256,19 @@ function renderResumeSteps() {
   const box = $("#resume-failed");
   box.replaceChildren(...(preview?.failed ?? []).map((f) => {
     const name = `resume-how-${f.step}`;
+    const defaultPlace = f.pull_request && !f.original_online
+      ? "Let Proofkin choose a peer in the same repository"
+      : `${f.on} (where it ran)`;
+    const labelPlace = (p) => f.pull_request ? `go on from ${p.slice(1)} (same repository)` : p;
     const where = f.places.length ? el("label", { class: "field" },
       el("span", { text: "Runs on" }),
       el("select", {
         id: `resume-on-${f.step}`, "data-step": f.step, "aria-describedby": `resume-on-${f.step}-hint`,
-      }, el("option", { value: "", text: `${f.on} (where it ran)` }), ...f.places.map((p) => el("option", { value: p, text: p }))),
+      }, el("option", { value: "", text: defaultPlace }), ...f.places.map((p) => el("option", { value: p, text: labelPlace(p) }))),
       el("span", {
-        class: "muted small", id: `resume-on-${f.step}-hint`, text: "Another peer or folder the plan check accepts for it, or where it ran.",
+        class: "muted small", id: `resume-on-${f.step}-hint`, text: f.pull_request
+          ? "A peer with a folder in the same repository will follow the open pull request."
+          : "Another peer or folder the plan check accepts for it, or where it ran.",
       }))
       : el("p", { class: "muted small", text: resumeStaysText(f) });
     const status = f.cancelled ? "was cancelled" : "failed";

@@ -4665,7 +4665,7 @@ async fn resume_run(
         bail!("{why}");
     }
     let boss = profile.identity()?.public().to_string();
-    resume::prepare(&profile.runs_dir(), id, &boss, ask)?;
+    resume::prepare_profile(profile, id, &boss, ask)?;
     let (agent, _instance) = resume::connect(profile, wait, network).await?;
     let ready = match resume::start(&agent, profile, id, ask) {
         Ok(ready) => ready,

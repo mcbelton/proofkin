@@ -3569,6 +3569,11 @@ impl PlanProgress {
         crate::plan::Resume {
             finished,
             sent: self.sent.clone(),
+            pulls: self
+                .resumes
+                .as_ref()
+                .map(|r| r.pulls.clone())
+                .unwrap_or_default(),
             avoid: self
                 .resumes
                 .as_ref()
@@ -5754,8 +5759,8 @@ fn run_resume_json(s: &Shared, id: &str) -> Value {
     if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
         return json!({ "refused": why });
     }
-    match crate::resume::prepare(
-        &profile.runs_dir(),
+    match crate::resume::prepare_profile(
+        profile,
         id,
         &s.agent.id().to_string(),
         &crate::resume::Ask::default(),
