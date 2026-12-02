@@ -6714,29 +6714,52 @@ async fn start_join_boss(
     tokio::process::Child,
     tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 ) {
+    use std::io::{Read, Seek};
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let mut boss = join_command(
-        home,
-        &["--name", "boss", "--network", "local", "--listen", listen],
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let mut boss_lines = BufReader::new(boss.stdout.take().unwrap()).lines();
-    timeout(wait(), async {
-        while let Some(line) = boss_lines.next_line().await.unwrap() {
-            if line.starts_with("ticket: ") {
-                return;
+    let mut retries = 3;
+    loop {
+        // A file captures stderr without blocking the boss on a full pipe.
+        let mut stderr = tempfile::tempfile_in(home).unwrap();
+        let mut boss = join_command(
+            home,
+            &["--name", "boss", "--network", "local", "--listen", listen],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+        let mut boss_lines = BufReader::new(boss.stdout.take().unwrap()).lines();
+        let started = timeout(wait(), async {
+            while let Some(line) = boss_lines.next_line().await.unwrap() {
+                if line.starts_with("ticket: ") {
+                    return true;
+                }
             }
+            boss.wait().await.unwrap();
+            false
+        })
+        .await;
+        match started {
+            Ok(true) => return (boss, boss_lines),
+            Ok(false) => {}
+            Err(_) => boss.kill().await.unwrap(),
         }
-        panic!("the boss did not start");
-    })
-    .await
-    .unwrap();
-    (boss, boss_lines)
+
+        stderr.rewind().unwrap();
+        let mut error = Vec::new();
+        stderr.read_to_end(&mut error).unwrap();
+        let error = String::from_utf8_lossy(&error);
+        let address_in_use = error.contains("Address already in use")
+            || (cfg!(windows) && error.contains("(os error 10048)")); // WSAEADDRINUSE
+        if started.is_err() || !address_in_use || retries == 0 {
+            panic!("the boss did not start on {listen}: {error}");
+        }
+        retries -= 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn stop_join_agent(agent: &mut tokio::process::Child) {
@@ -6972,12 +6995,27 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
 
 #[tokio::test]
 async fn join_retries_the_same_invite_and_fast_forwards_the_prepared_folders() {
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+
     let home = tempfile::tempdir().unwrap();
     let (seed, origin, git_config) = join_test_repo(home.path());
     let profile = join_test_provider(home.path(), "laptop");
 
+    // Keep the invite's port out of the ephemeral range while the boss is offline.
+    let ports = 20_000..=29_999;
+    let count = ports.clone().count();
+    let offset = std::process::id() as usize % count;
+    let addr = ports
+        .cycle()
+        .skip(offset)
+        .take(count)
+        .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .find(|addr| UdpSocket::bind(addr).is_ok())
+        .expect("no free loopback UDP port in 20000..=29999");
+    let listen = addr.to_string();
+
     // Issue a LAN invite while the boss has an address, then take it offline.
-    let (mut boss, _boss_lines) = start_join_boss(home.path(), "127.0.0.1:0").await;
+    let (mut boss, _boss_lines) = start_join_boss(home.path(), &listen).await;
     let code = issue_worker_invite(
         home.path(),
         "laptop",
@@ -6987,12 +7025,11 @@ async fn join_retries_the_same_invite_and_fast_forwards_the_prepared_folders() {
     let different = issue_worker_invite(home.path(), "tablet", &[]).await;
     let invite = proofkin::invite::Invite::parse(&code).unwrap();
     let ticket = &invite.boss;
-    let listen = ticket
+    ticket
         .addr
         .ip_addrs()
-        .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
-        .expect("the boss published its loopback address")
-        .to_string();
+        .find(|published| **published == addr)
+        .expect("the boss published its loopback address");
     stop_join_agent(&mut boss).await;
 
     let join = |code: &str| {
