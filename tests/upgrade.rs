@@ -10,9 +10,10 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Json, Router};
+use chrono::{DateTime, Local};
 use iroh::SecretKey;
 use iroh::endpoint::presets;
 use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
@@ -33,6 +34,9 @@ const BINARY: &str = if cfg!(windows) {
 const REPO: &str = "test/proofkin";
 const LATEST: &str = "/repos/test/proofkin/releases/latest";
 const NAMED: &str = "/repos/test/proofkin/releases/tags/v0.0.2";
+const TOKEN: &str = "fake-token";
+const BEARER: &str = "Bearer fake-token";
+const RESET_AT: &str = "1800000000";
 const OLD: &[u8] = b"the previously installed binary";
 const NEW: &[u8] = b"proofkin 0.0.2";
 const PEER_CURRENT: &str = "0.39.0";
@@ -72,6 +76,7 @@ fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 struct Release {
     status: StatusCode,
+    headers: HeaderMap,
     tag: &'static str,
     archive: Option<Vec<u8>>,
     sums: Option<Vec<u8>>,
@@ -91,9 +96,23 @@ impl Release {
         writeln!(sums, "{hash}  {}", archive_name()).unwrap();
         Self {
             status: StatusCode::OK,
+            headers: HeaderMap::new(),
             tag: "v0.0.2",
             archive: Some(archive),
             sums: Some(sums),
+        }
+    }
+
+    fn rate_limited(status: StatusCode, reset: Option<&'static str>) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        if let Some(reset) = reset {
+            headers.insert("x-ratelimit-reset", HeaderValue::from_static(reset));
+        }
+        Self {
+            status,
+            headers,
+            ..Self::default()
         }
     }
 
@@ -112,16 +131,22 @@ impl Default for Release {
     }
 }
 
+struct Request {
+    path: String,
+    agent: String,
+    authorization: Option<String>,
+}
+
 struct GitHub {
     api: Url,
-    requests: Arc<Mutex<Vec<(String, String)>>>,
+    requests: Arc<Mutex<Vec<Request>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 struct Server {
     api: Url,
     release: Release,
-    requests: Arc<Mutex<Vec<(String, String)>>>,
+    requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl GitHub {
@@ -151,6 +176,8 @@ impl GitHub {
             current_version,
             exe,
             api_base: &self.api,
+            token: None,
+            token_env: "GH_TOKEN",
             profiles_root: None,
         }
     }
@@ -160,8 +187,17 @@ impl GitHub {
             .lock()
             .unwrap()
             .iter()
-            .map(|(path, _)| path.clone())
+            .map(|request| request.path.clone())
             .collect()
+    }
+
+    fn assert_requests(&self, expected: &[(&str, Option<&str>)]) {
+        let requests = self.requests.lock().unwrap();
+        let actual: Vec<_> = requests
+            .iter()
+            .map(|request| (request.path.as_str(), request.authorization.as_deref()))
+            .collect();
+        assert_eq!(actual.as_slice(), expected);
     }
 }
 
@@ -172,17 +208,18 @@ impl Drop for GitHub {
 }
 
 async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap) -> Response {
-    assert!(!headers.contains_key(header::AUTHORIZATION));
-    let agent = headers[header::USER_AGENT].to_str().unwrap();
-    server
-        .requests
-        .lock()
-        .unwrap()
-        .push((uri.path().to_owned(), agent.to_owned()));
+    server.requests.lock().unwrap().push(Request {
+        path: uri.path().to_owned(),
+        agent: headers[header::USER_AGENT].to_str().unwrap().to_owned(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .map(|value| value.to_str().unwrap().to_owned()),
+    });
     match uri.path() {
         LATEST | NAMED | PEER_NAMED => {
-            if !server.release.status.is_success() {
-                return server.release.status.into_response();
+            let release = &server.release;
+            if !release.status.is_success() {
+                return (release.status, release.headers.clone()).into_response();
             }
             let mut assets = Vec::new();
             let mut asset = |name: &str, path| {
@@ -191,15 +228,24 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
                     "browser_download_url": server.api.join(path).unwrap().as_str(),
                 }));
             };
-            if server.release.archive.is_some() {
+            if release.archive.is_some() {
                 asset(&archive_name(), "archive");
             }
-            if server.release.sums.is_some() {
+            if release.sums.is_some() {
                 asset("SHA256SUMS", "SHA256SUMS");
             }
-            Json(json!({"tag_name": server.release.tag, "assets": assets})).into_response()
+            (
+                release.headers.clone(),
+                Json(json!({"tag_name": release.tag, "assets": assets})),
+            )
+                .into_response()
         }
-        "/archive" => Redirect::temporary("/download").into_response(),
+        "/archive" => {
+            // Same test listener, but a different host in the redirect URL.
+            let mut download = server.api.join("download").unwrap();
+            download.set_host(Some("localhost")).unwrap();
+            Redirect::temporary(download.as_str()).into_response()
+        }
         "/download" => server.release.archive.clone().unwrap().into_response(),
         "/SHA256SUMS" => {
             // A transfer without a Content-Length must still respect the body limit.
@@ -235,6 +281,14 @@ async fn read_fake_version(path: &Path) -> Result<String> {
 
 async fn unexpected_try(_: &Path) -> Result<String> {
     panic!("the candidate should not be run")
+}
+
+fn local_reset_time() -> String {
+    DateTime::from_timestamp(RESET_AT.parse().unwrap(), 0)
+        .unwrap()
+        .with_timezone(&Local)
+        .format("%H:%M")
+        .to_string()
 }
 
 #[tokio::test]
@@ -548,6 +602,35 @@ async fn peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal() {
 }
 
 #[tokio::test]
+async fn peer_rate_limit_is_reported_in_the_boss_feed() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let release = Release::rate_limited(StatusCode::FORBIDDEN, Some(RESET_AT));
+    let updater = Arc::new(FakePeerUpdater {
+        github: GitHub::start(release).await,
+        command: RestartCommand {
+            exe: exe.clone(),
+            args: Vec::new(),
+            profile: profile.name.clone(),
+        },
+        spawned: Arc::default(),
+    });
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    let until = local_reset_time();
+    let why = format!(
+        "GitHub's limit on requests without a token from this network is used up until {until}"
+    );
+    peer_report(&boss, &why).await;
+    updater.github.assert_requests(&[(PEER_NAMED, None)]);
+    assert_only_binary(&exe, OLD);
+    assert!(updater.spawned.lock().unwrap().is_empty());
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+#[tokio::test]
 async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() {
     let (_dir, exe) = installed();
     let home = tempfile::tempdir().unwrap();
@@ -630,23 +713,44 @@ async fn latest_replaces_only_the_binary_after_verification() {
         format!("Upgraded proofkin 0.0.1 -> 0.0.2 ({shown}).")
     );
     assert_only_binary(&exe, NEW);
-    assert_eq!(
-        github.paths(),
-        [LATEST, "/archive", "/download", "/SHA256SUMS"]
-    );
+    github.assert_requests(&[
+        (LATEST, None),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
     assert!(
         github
             .requests
             .lock()
             .unwrap()
             .iter()
-            .all(|(_, agent)| agent == "proofkin/0.0.1")
+            .all(|request| request.agent == "proofkin/0.0.1")
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(exe.metadata().unwrap().permissions().mode() & 0o777, 0o755);
     }
+}
+
+#[tokio::test]
+async fn only_the_release_lookup_sends_the_token() {
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default()).await;
+    let upgrade = Upgrade {
+        token: Some(TOKEN),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+    let result = upgrade.run(None, read_fake_version).await.unwrap();
+    assert!(result.starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("));
+    github.assert_requests(&[
+        (LATEST, Some(BEARER)),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
+    assert_only_binary(&exe, NEW);
 }
 
 #[tokio::test]
@@ -766,6 +870,82 @@ async fn bad_release_statuses_and_tags_do_not_start_downloads() {
         assert_eq!(github.paths(), [NAMED]);
         assert_only_binary(&exe, OLD);
     }
+}
+
+#[tokio::test]
+async fn rate_limited_lookups_report_the_local_reset_without_downloading() {
+    let (_dir, exe) = installed();
+    let until = local_reset_time();
+    for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+        let github = GitHub::start(Release::rate_limited(status, Some(RESET_AT))).await;
+        let error = github
+            .upgrade(&exe, "0.0.1")
+            .run(None, unexpected_try)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "GitHub's limit on requests without a token from this network is used up until {until}; set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
+            )
+        );
+        github.assert_requests(&[(LATEST, None)]);
+        assert_only_binary(&exe, OLD);
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_tokens_name_the_variable_and_handle_unusable_resets() {
+    let (_dir, exe) = installed();
+    let until = format!("until {}", local_reset_time());
+    for (token_env, reset, when) in [
+        ("GH_TOKEN", Some(RESET_AT), until.as_str()),
+        ("GITHUB_TOKEN", None, "for now"),
+        ("GITHUB_TOKEN", Some("not a timestamp"), "for now"),
+        ("GITHUB_TOKEN", Some("9223372036854775807"), "for now"),
+    ] {
+        let github = GitHub::start(Release::rate_limited(StatusCode::FORBIDDEN, reset)).await;
+        let upgrade = Upgrade {
+            token: Some(TOKEN),
+            token_env,
+            ..github.upgrade(&exe, "0.0.1")
+        };
+        let error = upgrade.run(None, unexpected_try).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "GitHub's limit for the token in {token_env} is used up {when}; try again then; nothing was changed"
+            )
+        );
+        github.assert_requests(&[(LATEST, Some(BEARER))]);
+        assert_only_binary(&exe, OLD);
+    }
+}
+
+#[tokio::test]
+async fn unauthorized_lookups_name_the_token_variable_and_leave_the_binary() {
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release {
+        status: StatusCode::UNAUTHORIZED,
+        ..Release::default()
+    })
+    .await;
+    for token_env in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        let upgrade = Upgrade {
+            token: Some(TOKEN),
+            token_env,
+            ..github.upgrade(&exe, "0.0.1")
+        };
+        let error = upgrade.run(None, unexpected_try).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "GitHub refused the token in {token_env} (HTTP 401 Unauthorized): check it or unset it; nothing was changed"
+            )
+        );
+        assert_only_binary(&exe, OLD);
+    }
+    github.assert_requests(&[(LATEST, Some(BEARER)), (LATEST, Some(BEARER))]);
 }
 
 #[tokio::test]
