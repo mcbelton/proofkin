@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, Shared, bad_request, internal};
 use crate::llm::Access;
 use crate::mcp::{Fill, McpServer, McpTemplate};
-use crate::plugins::{Fetched, Inspection, Plugin, Source};
+use crate::plugins::{Fetched, Inspection, Plugin, Source, display_source};
 use crate::shares::{DATA_SHARE, McpOffer, ShareStore, parse_task_limit};
 
 /// How long a fetched plugin waits to be imported, and how many may wait.
@@ -99,7 +99,7 @@ fn plugin_json(
         "version": p.version,
         "description": p.description,
         "format": p.format,
-        "source": p.source,
+        "source": display_source(&p.source),
         "commit": p.commit,
         "enabled": p.enabled,
         "installed_unix": p.installed_unix,
@@ -324,7 +324,7 @@ pub(super) async fn update_plugin(
         )
     })?;
     let source = Source::parse(&old.source)
-        .with_context(|| format!("can't update '{name}' from {}", old.source))
+        .with_context(|| format!("can't update '{name}' from {}", display_source(&old.source)))
         .map_err(err400)?;
     let fetched = crate::plugins::fetch(&source, &store.staging(), profile.github().ok().as_ref())
         .await

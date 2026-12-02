@@ -3379,7 +3379,7 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
 `proofkin invite`, `proofkin join`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
-`proofkin plugin add|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
+`proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
 `proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
@@ -4365,7 +4365,9 @@ folder of `skills/*/SKILL.md`, `agents/*.md` and `.mcp.json`. A marketplace (`ma
 several; pick one with `--plugin`.
 
 ```powershell
+proofkin plugin discover "review pull requests" --type plugin --profile alice  # your organization's catalog
 proofkin plugin add .\team-tools --profile alice                          # a folder
+proofkin plugin add https://example.com/reviewer.zip --sha256 <hex>        # a pinned ZIP archive
 proofkin plugin add octo-org/agent-plugins:plugins/reviewer --profile alice  # GitHub (private ones with the profile's GitHub sign-in)
 proofkin plugin add octo-org/marketplace --plugin reviewer --profile alice   # from a marketplace
 proofkin plugin show reviewer --profile alice     # its skills, agents, MCP servers, the values they need, where they're offered
@@ -4375,6 +4377,33 @@ proofkin plugin update reviewer --profile alice   # fetch it again
 proofkin plugin disable reviewer --profile alice  # enable / remove
 ```
 
+**Find your organization's plugins and skills.** `plugin discover` uses the profile's
+Work IQ account to search its AI Catalog. Use `--type plugin|skill|mcp|instructions`
+(repeat `--type` to ask for several kinds) and `--top 1` through `--top 20` (default 10).
+For example:
+
+```text
+Work IQ's catalog has 1 entry for "review pull requests":
+
+Reviewer (plugin 1.2.0) from Contoso
+  Review a pull request against the team's checklist.
+  contoso.reviewer
+  add it: proofkin plugin add 'https://example.com/reviewer.zip' --profile alice
+```
+
+Discovery is audited, counts against the Work IQ budget, and doesn't install anything.
+The listing shows the catalog's sources, but only plugins and skills with ZIP URLs get an
+add command. When the catalog supplies a SHA-256 digest, the command includes it. If a link
+is redacted, get the full URL from your organization before adding it.
+
+- **ZIP archives** can carry one plugin or skill bundle, including the ZIPs from
+  [AI Catalog](https://ai-catalog.io) that Work IQ's `discover` finds. For a URL
+  whose path doesn't end in `.zip`, put `zip:` before the HTTPS URL. An optional
+  `--sha256 <hex>` (64 hexadecimal digits), or `#sha256=<hex>` on the URL, checks
+  the download on add and update. Proofkin downloads over HTTPS without signing in,
+  checks the archive's paths and size, and unpacks it safely into a temporary folder.
+  It then reviews and imports the files just like a local folder (a single top-level
+  folder becomes the plugin's root). A ZIP can't be a marketplace catalog.
 - **Importing runs nothing.** The plugin's files are copied into the profile. Commands,
   hooks and LSP servers are listed as not used and never run.
 - **Skills** become usable in plan steps (`skill=name`, or `skill=plugin.name` when

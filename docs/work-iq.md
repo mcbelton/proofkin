@@ -509,8 +509,15 @@ in Proofkin: in the web UI, or with `/approve` in the agent's terminal.
 Adding Microsoft's Work IQ plugin (`microsoft/work-iq`, `plugins/workiq`) keeps its skills
 and maps its MCP server (the hosted URL, or `@microsoft/workiq`) to the agent's own `workiq`
 server: Work IQ through the agent's sign-in and gateway (section 6), never the plugin's own
-connection or sign-in settings. Later: find the organization's
-skills and plugins with Work IQ's `discover` and add them through the usual plugin review.
+connection or sign-in settings.
+
+`proofkin plugin discover "review pull requests" --profile P` uses Work IQ's `discover` to
+list plugins, skills, MCP server cards and instructions in the organization's AI Catalog. It
+prints cleaned catalog text and an `add` command for each plugin or skill with an HTTPS ZIP
+URL, pinned by SHA-256 when the catalog supplies it. Other entries are listed but not imported.
+Discovery itself downloads and installs nothing. `proofkin plugin add` takes an HTTPS `.zip`
+URL, or `zip:` before an HTTPS URL without a `.zip` path. It checks any SHA-256 pin, safely
+unpacks the ZIP, and reviews and imports it as it would a plugin folder.
 
 ### 9. Audit, usage and budgets
 
@@ -613,7 +620,7 @@ each step works on one of its sub-issues (`issue=#N`).
 | | [#271](https://github.com/mcbelton/proofkin/issues/271) Changes in plans: proposed, signed off, made once | #58 |
 | | [#272](https://github.com/mcbelton/proofkin/issues/272) Changes in interactive tasks; `call_function` as a read tool | #271 |
 | | [#59](https://github.com/mcbelton/proofkin/issues/59) Microsoft's Work IQ plugin | #56 |
-| | [#60](https://github.com/mcbelton/proofkin/issues/60) Enterprise skills through `discover` (later) | #59 |
+| | [#60](https://github.com/mcbelton/proofkin/issues/60) Enterprise skills through `discover` | #59 |
 | | [#61](https://github.com/mcbelton/proofkin/issues/61) Sign-off requests in Teams or mail (opt-in) | #58, #271, #272 |
 | [#62](https://github.com/mcbelton/proofkin/issues/62) Web UI, docs and release | [#63](https://github.com/mcbelton/proofkin/issues/63) Work IQ account card | #41, #43, #48 |
 | | [#64](https://github.com/mcbelton/proofkin/issues/64) Grants, plan editor, import, sources | #46, #50, #51, #52 |

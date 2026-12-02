@@ -16,6 +16,7 @@ use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::protocol::ControlState;
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
 use proofkin::upgrade::{Upgrade, Version, release_token_from_env, try_binary};
+use proofkin::workiq::catalog::CatalogType;
 use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, ExecutorConfig, LlmTask, Network, Profile,
     Provider, SdkExecutor, TaskContext, Ticket, TrustedPeer,
@@ -1626,25 +1627,42 @@ servers and WebSocket servers are left out.")]
 
 #[derive(Subcommand)]
 enum PluginCommand {
-    /// Import a plugin from a folder, a GitHub repository or a git URL. Nothing in it
-    /// runs: its skills become usable in plan steps, its MCP servers become templates
-    /// you can offer in a folder (mcp add --plugin).
+    /// Import a plugin from a folder, git repository or HTTPS ZIP archive. Nothing in
+    /// it runs: its skills become usable in plan steps, its MCP servers become
+    /// templates you can offer in a folder (mcp add --plugin).
     #[command(after_help = "\
 examples:
   proofkin plugin add ./team-tools
   proofkin plugin add octo-org/agent-plugins:plugins/reviewer
   proofkin plugin add octo-org/marketplace --plugin reviewer
   proofkin plugin add https://git.example.com/tools.git#plugins/qa --as qa-tools
+  proofkin plugin add https://example.com/reviewer.zip --sha256 <hex>
 Private GitHub repositories use the profile's GitHub sign-in (proofkin github login).")]
     Add {
-        /// A folder, owner/repo[:path], host/owner/repo[:path] or a git URL (#path for a folder in it).
+        /// A folder, owner/repo[:path], a git URL (#path), or an HTTPS .zip URL (use zip: if needed).
         source: String,
         /// The plugin to import, when the source is a marketplace.
         #[arg(long)]
         plugin: Option<String>,
+        /// Pin the ZIP archive by its SHA-256 (64 hexadecimal digits), like #sha256= in the URL.
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
         /// Import it under another name.
         #[arg(long = "as", value_name = "NAME")]
         rename: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Find your organization's plugins and skills through Work IQ.
+    Discover {
+        /// What you want to find in the catalog.
+        intent: String,
+        /// Limit results to these kinds of entries. Give --type once per kind.
+        #[arg(long = "type", value_enum)]
+        types: Vec<CatalogType>,
+        /// The most entries to ask for (1 to 20).
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=20))]
+        top: u32,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -5443,7 +5461,7 @@ fn set_mcp_paused(share: &str, name: &str, profile: &str, paused: bool) -> Resul
 }
 
 async fn run_plugin(command: PluginCommand) -> Result<()> {
-    use proofkin::plugins::{Inspection, Source, fetch, inspect};
+    use proofkin::plugins::{Inspection, Source, display_source, fetch, inspect};
     let print_changes = |lines: &[String]| {
         for line in lines {
             println!("  {line}");
@@ -5453,16 +5471,19 @@ async fn run_plugin(command: PluginCommand) -> Result<()> {
         PluginCommand::Add {
             source,
             plugin,
+            sha256,
             rename,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
             let store = profile.plugins();
             let creds = profile.github().ok();
-            let fetched = fetch(&Source::parse(&source)?, &store.staging(), creds.as_ref()).await?;
+            let parsed = Source::parse(&source)?.with_sha256(sha256.as_deref())?;
+            let fetched = fetch(&parsed, &store.staging(), creds.as_ref()).await?;
             let entry = match inspect(&fetched.root)? {
                 Inspection::Plugin(_) if plugin.is_some() => {
-                    bail!("{source} is a plugin, not a marketplace: leave out --plugin")
+                    let shown = display_source(&source);
+                    bail!("{shown} is a plugin, not a marketplace: leave out --plugin")
                 }
                 Inspection::Plugin(_) => None,
                 Inspection::Marketplace { name, plugins } => {
@@ -5497,6 +5518,22 @@ async fn run_plugin(command: PluginCommand) -> Result<()> {
                 );
             }
         }
+        PluginCommand::Discover {
+            intent,
+            types,
+            top,
+            profile,
+        } => {
+            use proofkin::workiq::{catalog::Catalog, context::client_for_profile};
+            if intent.trim().is_empty() || intent.chars().count() > 1_000 {
+                bail!("intent must be 1 to 1,000 characters and not blank");
+            }
+            let profile = Profile::open(&profile.name)?;
+            let client = client_for_profile(&profile)?;
+            let types: Vec<&str> = types.into_iter().map(CatalogType::media_type).collect();
+            let catalog = Catalog::read(&client.discover(&intent, &types, top).await?)?;
+            print!("{}", catalog.listing(&intent, &profile.name));
+        }
         PluginCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
             let plugins = profile.plugins().list()?;
@@ -5518,7 +5555,7 @@ async fn run_plugin(command: PluginCommand) -> Result<()> {
                     if p.enabled { "on" } else { "off" },
                     p.skills.len(),
                     p.mcp.len(),
-                    p.source
+                    display_source(&p.source)
                 );
             }
         }
@@ -5597,7 +5634,7 @@ fn print_plugin(p: &proofkin::plugins::Plugin, profile: &Profile) -> Result<()> 
     }
     println!(
         "  from {}{}",
-        p.source,
+        proofkin::plugins::display_source(&p.source),
         p.commit
             .as_deref()
             .map(|c| format!(" at {}", &c[..c.len().min(12)]))

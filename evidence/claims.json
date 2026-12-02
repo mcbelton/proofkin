@@ -2293,6 +2293,30 @@
       ]
     },
     {
+      "id": "WIQ-20",
+      "area": "work-iq",
+      "claim": "proofkin plugin discover lists what Work IQ's discover finds in the organization's AI Catalog (plugins, skills, MCP server cards, instructions) as cleaned, untrusted text, audited and within the budget, with the command to add each plugin or skill. plugin add takes a plugin or skill packaged as a .zip at an https URL: it checks a pinned SHA-256, refuses unsafe archives, and imports it as it imports a folder.",
+      "tests": [
+        "workiq_e2e::plugin_discover_lists_the_catalog_with_add_commands_and_respects_the_budget",
+        "lib::workiq::catalog::catalog_rejects_bad_shapes_and_unsupported_major_versions",
+        "lib::workiq::catalog::only_the_first_text_item_can_supply_a_missing_structured_catalog",
+        "lib::workiq::catalog::catalog_cleans_redacts_and_bounds_its_fields_and_intent",
+        "lib::workiq::catalog::catalog_caps_urls_and_redacts_a_signed_archive_link",
+        "lib::plugins::archive_sources_round_trip_with_or_without_a_pin",
+        "lib::plugins::archive_sources_refuse_http_userinfo_and_bad_fragments",
+        "lib::plugins::archive_source_displays_redact_signed_urls_without_changing_the_spec",
+        "lib::plugins::the_sha256_flag_only_pins_archives_and_must_agree_with_the_fragment",
+        "lib::plugins::an_agent_plugins_archive_imports_its_skill_and_mcp_template",
+        "lib::plugins::a_single_folder_in_an_archive_names_the_plugin",
+        "lib::plugins::a_root_skill_in_an_archive_uses_the_archive_name",
+        "lib::plugins::an_archive_pin_must_match_before_import",
+        "lib::plugins::archives_refuse_unsafe_paths_and_links_and_leave_nothing_behind",
+        "lib::plugins::archive_limits_count_files_and_bytes_written",
+        "lib::plugins::an_archive_marketplace_is_refused_and_cleaned_up",
+        "lib::plugins::an_archive_update_rechecks_its_saved_pin_and_keeps_the_installed_plugin"
+      ]
+    },
+    {
       "id": "WIQ-22",
       "area": "work-iq",
       "claim": "The web UI has a token-guarded API for the profile's Work IQ account, which reads the profile as its files are now, so a sign-in made in another process counts. GET /api/workiq answers whether the account the agent uses is signed in, its line, how it connects (hosted or cli), its user, the CLI's account and path for a CLI account, the profile it belongs to (a digital worker may use its owner's) and whether that is this profile, why a digital worker its owner didn't let use theirs has none (not_used), the sign-in command, whether this profile allows Microsoft 365 changes (changes, see WIQ-18), and today's calls against the per-day and per-run budgets (with each run's calls). POST /api/workiq/doctor answers the doctor's checks with their results, details and fixes, always as 200. POST /api/workiq/sign-in (account, cli_path) signs the profile in through Microsoft's Work IQ CLI as proofkin auth login workiq --cli does and answers who signed in and the line; DELETE /api/workiq signs out, and is refused when not signed in; each adds a line to the activity. PUT /api/workiq/budget (per_day, per_run) sets the budgets. Errors are 400s in the sign-in's or set_budget's own words. A digital worker that uses its owner's account sees it but is refused signing in, signing out and budgets: its owner does those. The page's Work IQ card, after the GitHub card, shows this from GET /api/workiq and acts through these endpoints; every element its script looks up is on the page, and its sign-in and budget dialogs close with Escape and Cancel like the others.",
