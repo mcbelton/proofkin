@@ -8,7 +8,10 @@ use common::wait;
 use iroh::endpoint::presets;
 use proofkin::audit::{AuditLog, AuditRecord};
 use proofkin::llm::Ran;
-use proofkin::protocol::{ALPN, ControlState, ControlStatus, Message, Origin, write_message};
+use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
+use proofkin::protocol::{
+    ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, write_message,
+};
 use proofkin::shares::ShareStore;
 use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, LlmTask, Network, Profile, Provider, SecretKey,
@@ -150,6 +153,121 @@ impl Mesh {
         self.boss.shutdown().await;
         self.third.shutdown().await;
     }
+}
+
+async fn step_wait(agent: &Agent, text: &str) -> String {
+    let plan = Plan::parse(text).unwrap();
+    let squads = SquadStore::default();
+    let (updates, mut seen) = mpsc::unbounded_channel();
+    let run = run_plan(agent, &squads, &plan, |_, state| {
+        if let StepState::WaitingForPeer { progress } = state {
+            let _ = updates.send(progress.text.clone());
+        }
+    });
+    timeout(wait(), async {
+        tokio::select! {
+            text = seen.recv() => text.unwrap(),
+            states = run => panic!("the step did not wait: {states:?}"),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_controlled_peer_on_standby_refuses_tasks_and_named_and_squad_steps_wait() {
+    let mesh = Mesh::new().await;
+    assert_eq!(
+        mesh.control(ControlState::Offline).await,
+        ControlStatus::Applied
+    );
+    let send = || {
+        mesh.boss
+            .send_task(
+                mesh.worker.id(),
+                LlmTask::new(Provider::Copilot, "build it"),
+                None,
+            )
+            .err()
+            .expect("standby must refuse the task before sending it")
+            .to_string()
+    };
+    assert_eq!(send(), "worker is offline at your request.");
+    let named = "build @worker Build it";
+    assert_eq!(
+        step_wait(&mesh.boss, named).await,
+        "waiting for worker to come back online: it's offline at your request"
+    );
+
+    // The owner confirms the same state locally, without ever bringing the peer online.
+    mesh.worker.set_paused(&mesh.profile, true).unwrap();
+    until("standby without an active request from the boss", || {
+        mesh.boss.peers().first().is_some_and(|peer| {
+            peer.availability.standby && peer.availability.pause == Some(PeerPauseReport::Paused)
+        })
+    })
+    .await;
+    assert_eq!(send(), "worker is offline (standby).");
+    assert_eq!(
+        step_wait(&mesh.boss, named).await,
+        "waiting for worker to come back online: it's offline (standby)"
+    );
+    assert_eq!(
+        step_wait(&mesh.boss, "build #any Build it").await,
+        "waiting for a member of #any to come back online: worker is offline (standby)"
+    );
+    assert_eq!(mesh.boss.pending_to(mesh.worker.id()), 0);
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn a_controlled_peers_pause_is_attributed_only_while_the_request_is_in_effect() {
+    let mesh = Mesh::new().await;
+    assert_eq!(
+        mesh.control(ControlState::Paused).await,
+        ControlStatus::Applied
+    );
+    let plan = "build @worker Build it";
+    assert_eq!(
+        step_wait(&mesh.boss, plan).await,
+        "waiting for worker to resume: paused at your request"
+    );
+    mesh.worker.set_paused(&mesh.profile, true).unwrap();
+    until("the owner's pause report", || {
+        mesh.boss
+            .peers()
+            .first()
+            .is_some_and(|peer| peer.availability.pause == Some(PeerPauseReport::Paused))
+    })
+    .await;
+    // An Applied reply to a no-op Pause doesn't transfer the owner's choice to the boss.
+    assert_eq!(
+        mesh.control(ControlState::Paused).await,
+        ControlStatus::Applied
+    );
+    assert_eq!(
+        step_wait(&mesh.boss, plan).await,
+        "waiting for worker to resume: paused by its owner"
+    );
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn a_controlled_peer_paused_by_its_owner_still_names_its_owner() {
+    let mesh = Mesh::new().await;
+    mesh.worker.set_paused(&mesh.profile, true).unwrap();
+    until("the owner's pause report", || {
+        mesh.boss
+            .peers()
+            .first()
+            .is_some_and(|peer| peer.availability.pause == Some(PeerPauseReport::Paused))
+    })
+    .await;
+    assert_eq!(
+        step_wait(&mesh.boss, "build @worker Build it").await,
+        "waiting for worker to resume: paused by its owner"
+    );
+    mesh.stop().await;
 }
 
 #[tokio::test]
@@ -306,6 +424,16 @@ async fn standby_survives_restart_until_the_owner_brings_it_online() {
         mesh.control(ControlState::Offline).await,
         ControlStatus::Applied
     );
+    let controls: Vec<_> = std::iter::from_fn(|| mesh.boss_events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::PeerControl { warn: false, text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        controls,
+        ["worker is going offline when idle", "worker went offline"]
+    );
     assert!(mesh.profile.reload().unwrap().config.standby);
     mesh.worker.shutdown().await;
     until("the old process disconnected", || {
@@ -319,6 +447,10 @@ async fn standby_survives_restart_until_the_owner_brings_it_online() {
         mesh.boss.peers().iter().any(|p| p.availability.standby)
     })
     .await;
+    assert_eq!(
+        mesh.boss.peers()[0].pause().unwrap().to_string(),
+        "worker is offline at your request."
+    );
     assert!(mesh.worker.connect(mesh.third.addr()).await.is_err());
     // The local setting written by `proofkin online` is watched without restarting.
     mesh.profile.set_paused(false).unwrap();

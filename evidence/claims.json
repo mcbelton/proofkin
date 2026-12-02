@@ -1488,7 +1488,7 @@
     {
       "id": "LIVE-3",
       "area": "live status",
-      "claim": "An agent paused by its owner refuses new work, including model-backed questions, without interrupting running or queued tasks, pull request upkeep, or team runs. It answers replays of accepted tasks and still takes sign-offs. Pause survives restart and pause and resume are audited. A boss can independently stop sending new work to any allowlisted peer. Named and squad steps wait for paused peers without sending them work; squads skip them and explain why when another member can take the step. A waiting run can be cancelled and moved, reusing finished steps, and automatic resume waits for paused peers. Older peers can still exchange Load messages. Connected peers and Squads say who paused a peer and show the work it is finishing. A supervised digital worker paused from the Workers card refuses new work until resumed.",
+      "claim": "An agent paused by its owner refuses new work, including model-backed questions, without interrupting running or queued tasks, pull request upkeep, or team runs. It answers replays of accepted tasks and still takes sign-offs. Pause survives restart and pause and resume are audited. A boss can independently stop sending new work to any allowlisted peer; connected cards only offer this Pause when the peer accepts work, and keep Resume for a private pause. Named and squad steps wait for paused peers without sending them work; squads skip them and explain why when another member can take the step. A waiting run can be cancelled and moved, reusing finished steps, and automatic resume waits for paused peers. Older peers can still exchange Load messages. Connected peers and Squads say who paused a peer and show the work it is finishing. A supervised digital worker paused from the Workers card refuses new work until resumed, and the boss's step waits with 'paused at your request'.",
       "tests": [
         "agents::a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_restart",
         "agents::a_paused_agent_keeps_following_its_pull_request",
@@ -1496,16 +1496,20 @@
         "lib::plan::squad_selection_leaves_out_locally_and_remotely_paused_peers_and_says_why",
         "lib::protocol::load_announces_pause_and_older_load_defaults_to_unpaused",
         "ui::peer_badges_show_work_waiting_outside_task_slots",
+        "ui::peer_cards_offer_local_pause_only_for_work_and_keep_resume",
         "ui::the_boss_resumes_after_a_squad_peer_stops_and_both_runs_link",
         "ui::web_pause_controls_refuse_new_work_and_let_a_waiting_step_move",
-        "workers::a_worker_paused_from_the_workers_card_refuses_work_until_resumed"
+        "workers::a_worker_paused_from_the_workers_card_waits_at_your_request_until_resumed"
       ]
     },
     {
       "id": "LIVE-4",
       "area": "live status",
-      "claim": "An allowlisted peer can grant its boss one-way control over availability (off by default); a digital worker grants it to its owner. An unauthorized request is refused, and a controller cannot override a local owner's choice. Offline when idle pauses the peer and waits on the work lock for up to six hours (otherwise it stays paused), then only controllers stay connected. Standby refuses work and chat and survives restart until Online. Offline now stops a step as a machine stop, so the boss automatically resumes its run. A digital worker exits after draining and starts again on Online. The peer audits the actor and outcome and the boss sees the results in its feed. The cards share an Online, Pause, Offline menu and confirm an immediate stop with the step names. Older peers ignore the new messages.",
+      "claim": "An allowlisted peer can grant its boss one-way control over availability (off by default); a digital worker grants it to its owner. An unauthorized request is refused, and a controller cannot override a local owner's choice. Offline when idle pauses the peer and waits on the work lock for up to six hours (otherwise it stays paused), then only controllers stay connected. Standby refuses work and chat and survives restart until Online. The boss refuses new tasks and explains waits on named and squad steps as offline, not as an owner pause. A pause or standby still due to the boss's request is shown as at your request. Offline now stops a step as a machine stop, so the boss automatically resumes its run. A digital worker exits after draining and starts again on Online. The peer audits the actor and outcome; the boss's feed reports the drain and offline transition without a spurious owner pause. The cards share an Online, Pause, Offline menu and confirm an immediate stop with the step names. Older peers ignore the new messages.",
       "tests": [
+        "control::a_controlled_peer_on_standby_refuses_tasks_and_named_and_squad_steps_wait",
+        "control::a_controlled_peer_paused_by_its_owner_still_names_its_owner",
+        "control::a_controlled_peers_pause_is_attributed_only_while_the_request_is_in_effect",
         "control::a_request_without_control_permission_is_refused_on_the_wire",
         "control::offline_when_idle_finishes_the_step_and_disconnects_only_noncontrollers",
         "control::standby_survives_restart_until_the_owner_brings_it_online",
@@ -1514,6 +1518,7 @@
         "control::offline_now_reports_a_machine_stop_before_saying_goodbye",
         "lib::protocol::peer_control_round_trips_and_older_peers_ignore_it",
         "ui::taking_a_peer_offline_now_stops_its_step_and_auto_resumes_after_online",
+        "ui::the_feed_reports_an_offline_drain_without_an_owner_pause",
         "ui::standby_stops_the_agents_own_run_until_it_comes_online",
         "ui::peer_and_worker_menus_show_availability_and_confirm_offline_now",
         "workers::a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again"

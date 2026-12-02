@@ -396,7 +396,7 @@ impl Inner {
         peer: &PeerHandle,
         automatic: bool,
     ) -> Result<()> {
-        if peer.availability.standby {
+        if peer.standby() {
             if automatic {
                 return Ok(());
             }

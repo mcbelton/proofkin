@@ -2219,21 +2219,16 @@ fn start_task_with(
             Route::Squad(squad.to_owned(), Box::new(choice))
         }
         id => {
-            if !chat && let Some(pause) = s.agent.local_peer_pause(id) {
-                return Err(bad_request(pause.to_string()));
-            }
-            let peer = s
-                .agent
-                .peers()
-                .into_iter()
-                .find(|p| p.id.to_string() == id)
-                .ok_or_else(|| {
-                    bad_request(if chat {
-                        "That responder is unavailable. Context is unavailable."
-                    } else {
-                        "that peer is not connected"
-                    })
-                })?;
+            let Some(peer) = s.agent.peers().into_iter().find(|p| p.id.to_string() == id) else {
+                if !chat && let Some(pause) = s.agent.local_peer_pause(id) {
+                    return Err(bad_request(pause.to_string()));
+                }
+                return Err(bad_request(if chat {
+                    "That responder is unavailable. Context is unavailable."
+                } else {
+                    "that peer is not connected"
+                }));
+            };
             if let Some(pause) = peer.pause() {
                 return Err(bad_request(pause.to_string()));
             }

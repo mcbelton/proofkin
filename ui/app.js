@@ -463,13 +463,18 @@ function renderMe() {
   }
 }
 
-/** How busy the peer says it is, with the latest progress of our own tasks there. */
 function availabilityNotice(availability) {
-  if (availability?.standby) return "offline (standby)";
+  if (availability?.standby) return availability.pause === "at_your_request" ? "offline at your request" : "offline (standby)";
   const n = availability?.waiting_for_idle;
   return n == null ? null : `going offline when idle · ${n} ${n === 1 ? "step" : "steps"} left`;
 }
 
+function peerReportsPause(peer) {
+  const report = peer.availability?.pause;
+  return report == null ? !!peer.load?.paused : report !== "online";
+}
+
+/** How busy the peer says it is, with the latest progress of our own tasks there. */
 function peerState(peer, tasks) {
   const control = availabilityNotice(peer.availability);
   if (control) return { kind: "paused", text: control, squad: control, title: control };
@@ -492,8 +497,10 @@ function peerState(peer, tasks) {
     const name = t.step ? `step ${t.step}` : `task #${t.id}`;
     lines.push(t.progress?.text ? `${name}: ${t.progress.text}` : name);
   }
-  if (peer.paused || load.paused) {
-    if (load.paused) lines.unshift("Paused by its owner");
+  const remotePause = peerReportsPause(peer);
+  if (peer.paused || remotePause) {
+    if (remotePause) lines.unshift(peer.availability?.pause === "at_your_request"
+      ? "Paused at your request" : "Paused by its owner");
     if (peer.paused) lines.unshift("Paused by you");
     const finishing = Math.max(running + queued + total, own.length);
     const text = finishing ? `paused · finishing ${finishing}` : "paused";
@@ -643,10 +650,14 @@ async function setAvailability({ name, key, route, availability, render, refresh
 }
 
 function peerAvailabilityMenu(peer) {
-  if (!peer.can_control) return peerPauseButton(peer, true);
+  if (!peer.can_control) {
+    // Sharing chat context isn't the same as offering a chat responder.
+    const offersWork = peer.capabilities.length || peer.shares?.length || peer.chat_workiq;
+    return peer.paused || offersWork ? peerPauseButton(peer, true) : null;
+  }
   return availabilityMenu({
     name: peer.name, key: `peer-control-${peer.id}`, route: `/api/peers/${encodeURIComponent(peer.id)}/control`,
-    availability: peer.availability, paused: peer.load?.paused, offline: peer.availability?.standby,
+    availability: peer.availability, paused: peerReportsPause(peer), offline: peer.availability?.standby,
     render: renderPeers,
   });
 }

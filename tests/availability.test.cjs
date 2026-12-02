@@ -34,7 +34,7 @@ function find(node, tag) {
 }
 
 async function cases() {
-  const base = { name: "devbox", id: "peer1", capabilities: [] };
+  const base = { name: "devbox", id: "peer1", capabilities: ["copilot"] };
   const fallback = peerAvailabilityMenu(base);
   assert.equal(fallback.tag, "button");
   assert.equal(fallback.attrs["aria-label"], "Pause devbox for this agent");
@@ -46,11 +46,15 @@ async function cases() {
   assert.equal(find(menu(), "optgroup").children.map((option) => option.attrs.text).join(" | "), "When idle | Now…");
   peer.load = { paused: true };
   assert.equal(menu().value, "paused");
+  peer.availability.pause = "at_your_request";
+  assert.match(peerState(peer, []).title, /^Paused at your request/);
   peer.availability.waiting_for_idle = 1;
   assert.equal(menu().value, "offline");
   assert.equal(peerState(peer, []).text, "going offline when idle · 1 step left");
   peer.availability.standby = true;
   assert.equal(menu().value, "off");
+  assert.equal(peerState(peer, []).text, "offline at your request");
+  peer.availability.pause = "paused";
   assert.equal(peerState(peer, []).text, "offline (standby)");
   await menu().attrs.onchange({ currentTarget: { value: "online" } });
   assert.deepEqual(calls.pop(), ["/api/peers/peer1/control", { state: "online", now: false }]);

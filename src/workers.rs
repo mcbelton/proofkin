@@ -530,10 +530,12 @@ impl Supervisor {
         }
         match state {
             ControlState::Online => {
-                worker.set_availability(state, true, false, false)?;
+                worker.set_availability(state, self.agent.id(), true, false, false)?;
                 self.start(name)?;
             }
-            ControlState::Offline => worker.set_availability(state, true, false, false)?,
+            ControlState::Offline => {
+                worker.set_availability(state, self.agent.id(), true, false, false)?;
+            }
             ControlState::Paused => bail!("bring digital worker {name} online before pausing it"),
         }
         crate::audit::AuditLog::new(worker.audit_path()).record_control(
@@ -563,6 +565,23 @@ impl Supervisor {
                 .with_context(not_running)?;
             (r.worker.clone(), r.input.clone(), r.ended.clone())
         };
+        // Use the same control path as the Workers card when the worker supports it,
+        // so the pause remains attributable to this agent rather than the worker itself.
+        if self
+            .agent
+            .peers()
+            .iter()
+            .any(|peer| peer.name == name && peer.can_control)
+        {
+            let state = if paused {
+                ControlState::Paused
+            } else {
+                ControlState::Online
+            };
+            self.agent.request_peer_control(name, state, false).await?;
+            let _ = self.changed.send(name.to_owned());
+            return Ok(());
+        }
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut input = input.lock().await;
             let stdin = input.as_mut().with_context(not_running)?;

@@ -5276,6 +5276,66 @@ async fn plan_and_owner_opt_outs_leave_machine_stops_for_the_owner() {
 }
 
 #[tokio::test]
+async fn the_feed_reports_an_offline_drain_without_an_owner_pause() {
+    use proofkin::protocol::ControlStatus;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let worker_profile = Profile::open_in(home.path(), "worker").unwrap();
+    let (page, server) = signoff_page(profile, None).await;
+    let mut config = AgentConfig::new("worker", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut grant = signoff_peer("boss", page.agent.id());
+    grant.can_control = true;
+    config.trust.allow(grant);
+    config.trust.save(&worker_profile.trust_path()).unwrap();
+    config.pause_profile = Some(worker_profile);
+    let (worker, _events) = Agent::bind(config).await.unwrap();
+    page.agent.allow(signoff_peer("worker", worker.id()));
+    page.agent.connect(worker.addr()).await.unwrap();
+    wait_until("control permission", || {
+        page.agent.peers().iter().any(|peer| peer.can_control)
+    })
+    .await;
+
+    let work = worker.try_work_in_progress().unwrap();
+    let path = format!("/api/peers/{}/control", worker.id());
+    let response = page
+        .call("POST", &path, Some(json!({ "state": "offline" })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        serde_json::from_value::<ControlStatus>(response.json()).unwrap(),
+        ControlStatus::Waiting { steps_left: 1 }
+    );
+    drop(work);
+    let feed = tokio::time::timeout(wait(), async {
+        loop {
+            let feed = resume_feed(&page).await;
+            if feed.iter().any(|text| text == "worker went offline") {
+                break feed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let drain = feed.iter().position(|text| {
+        text.starts_with("worker is going offline when idle") && text.ends_with("1 step left")
+    });
+    let offline = feed.iter().position(|text| text == "worker went offline");
+    assert!(drain.unwrap() < offline.unwrap(), "{feed:?}");
+    assert!(
+        !feed.iter().any(|text| text.contains("paused by its owner")),
+        "{feed:?}"
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
 async fn taking_a_peer_offline_now_stops_its_step_and_auto_resumes_after_online() {
     use proofkin::protocol::ControlStatus;
 
@@ -9721,6 +9781,20 @@ fn peer_and_worker_menus_show_availability_and_confirm_offline_now() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn peer_cards_offer_local_pause_only_for_work_and_keep_resume() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-pause.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer pause card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }

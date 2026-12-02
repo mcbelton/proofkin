@@ -8,11 +8,15 @@ use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::peer_upgrade::IdleDeadline;
-use super::{Agent, Delivered, Event, Inner, PeerHandle, TaskStop, dial, refused_task};
+use super::{
+    Agent, Delivered, Event, Inner, PauseSource, PeerHandle, TaskStop, dial, refused_task,
+};
 use crate::Profile;
 use crate::audit::AuditLog;
 use crate::profile::AvailabilityChoice;
-use crate::protocol::{ControlState, ControlStatus, Message, PeerAvailability, UpgradeStatus};
+use crate::protocol::{
+    ControlState, ControlStatus, Message, PeerAvailability, PeerPauseReport, UpgradeStatus,
+};
 use crate::trust::TrustStore;
 
 pub(super) const STANDBY: &str = "This agent is offline (standby)";
@@ -76,7 +80,8 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
 
 pub(super) struct Controls {
     profile: Option<Profile>,
-    pub(super) transition: Mutex<()>,
+    /// Serializes transitions and holds the requester of the current pause or standby.
+    pub(super) transition: Mutex<Option<EndpointId>>,
     pub(super) standby: watch::Sender<bool>,
     pub(super) work_stopped: watch::Sender<()>,
     labels: Mutex<HashMap<u64, String>>,
@@ -104,13 +109,19 @@ struct Drain {
 struct Asked {
     id: u64,
     state: ControlState,
+    now: bool,
+    already_in_state: bool,
     first_report: Option<oneshot::Sender<ControlStatus>>,
 }
 
 impl Controls {
     pub(super) fn new(profile: Option<Profile>) -> Self {
         Self {
-            transition: Mutex::default(),
+            transition: Mutex::new(
+                profile
+                    .as_ref()
+                    .and_then(|p| p.config.availability_requester),
+            ),
             standby: watch::Sender::new(profile.as_ref().is_some_and(|p| p.config.standby)),
             work_stopped: watch::Sender::new(()),
             labels: Mutex::default(),
@@ -256,6 +267,9 @@ impl Drop for ActiveLabel {
 pub fn describe_status(name: &str, state: ControlState, status: &ControlStatus) -> String {
     match status {
         ControlStatus::Applied => format!("{name} went {}", state.label()),
+        ControlStatus::Waiting { steps_left: 0 } => {
+            format!("{name} is going offline when idle")
+        }
         ControlStatus::Waiting { steps_left: 1 } => {
             format!("{name} is going offline when idle · 1 step left")
         }
@@ -307,6 +321,11 @@ impl Inner {
             "{} does not allow control from this agent",
             peer.name
         );
+        let already_in_state = match state {
+            ControlState::Online => false,
+            ControlState::Paused => !peer.standby() && peer.load.is_some_and(|load| load.paused),
+            ControlState::Offline => peer.standby(),
+        };
         let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
         let (tx, rx) = oneshot::channel();
         peer.tx
@@ -321,6 +340,8 @@ impl Inner {
             Asked {
                 id: request_id,
                 state,
+                now,
+                already_in_state,
                 first_report: Some(tx),
             },
         );
@@ -334,8 +355,8 @@ impl Inner {
         request_id: u64,
         status: ControlStatus,
     ) {
-        let peers = self.peers.lock().unwrap();
-        let Some(handle) = peers.get(&peer).filter(|p| p.conn_id == conn_id) else {
+        let mut peers = self.peers.lock().unwrap();
+        let Some(handle) = peers.get_mut(&peer).filter(|p| p.conn_id == conn_id) else {
             return;
         };
         let mut asked = self.controls.asked.lock().unwrap();
@@ -348,7 +369,41 @@ impl Inner {
             },
             status => status,
         };
-        let text = describe_status(&handle.name, ask.state, &status);
+        if status == ControlStatus::Applied {
+            // Older peers can reply Applied to a no-op on an owner's existing choice.
+            if handle.can_control
+                && !ask.already_in_state
+                && handle.availability.as_ref().and_then(|a| a.pause).is_none()
+            {
+                handle.legacy_control = (ask.state != ControlState::Online).then_some(ask.state);
+            }
+            if ask.state == ControlState::Offline
+                && !ask.now
+                && !ask.already_in_state
+                && ask.first_report.is_some()
+            {
+                // An already idle peer goes straight to Applied, without a Waiting reply.
+                let _ = self.events.send(Event::PeerControl {
+                    warn: false,
+                    text: describe_status(
+                        &handle.name,
+                        ask.state,
+                        &ControlStatus::Waiting { steps_left: 0 },
+                    ),
+                });
+            }
+        }
+        let text = if let (ControlState::Paused, ControlStatus::Applied, Some(pause)) =
+            (ask.state, &status, handle.pause(false))
+        {
+            if pause.source == PauseSource::Request {
+                pause.source.notice(&handle.name, true)
+            } else {
+                pause.to_string()
+            }
+        } else {
+            describe_status(&handle.name, ask.state, &status)
+        };
         let warn = matches!(
             status,
             ControlStatus::Refused { reason: _ } | ControlStatus::TimedOut
@@ -359,6 +414,79 @@ impl Inner {
         }
         if !matches!(status, ControlStatus::Waiting { steps_left: _ }) {
             asked.remove(&peer);
+        }
+    }
+
+    /// Only an ordinary remote pause has an owner pause notice. Controlled peers
+    /// may send Load first, so wait for the availability that distinguishes standby.
+    pub(super) fn owner_pause(&self, id: EndpointId, handle: &PeerHandle) -> Option<bool> {
+        let paused = handle.load.is_some_and(|load| load.paused);
+        if !handle.can_control {
+            return Some(paused);
+        }
+        let availability = handle.availability.as_ref()?;
+        if availability.standby || availability.waiting_for_idle.is_some() {
+            return None;
+        }
+        match availability.pause {
+            Some(PeerPauseReport::Online) => Some(false),
+            Some(PeerPauseReport::Paused) => Some(true),
+            Some(PeerPauseReport::AtYourRequest) => None,
+            None => {
+                if handle.legacy_control.is_some()
+                    || self.controls.asked.lock().unwrap().contains_key(&id)
+                {
+                    None
+                } else {
+                    Some(paused)
+                }
+            }
+        }
+    }
+
+    pub(super) fn notice_owner_pause(
+        &self,
+        id: EndpointId,
+        handle: &PeerHandle,
+        was: Option<bool>,
+    ) {
+        if let Some(paused) = self.owner_pause(id, handle)
+            && (was == Some(true)) != paused
+        {
+            let _ = self.events.send(Event::PeerPauseChanged {
+                name: handle.name.clone(),
+                paused,
+                source: PauseSource::Owner,
+            });
+        }
+    }
+
+    pub(super) fn control_availability(
+        &self,
+        id: EndpointId,
+        conn_id: u64,
+        mut availability: PeerAvailability,
+    ) {
+        availability.steps.truncate(100);
+        for step in &mut availability.steps {
+            *step = clean_label(step);
+        }
+        if let Some(handle) = self.peers.lock().unwrap().get_mut(&id)
+            && handle.conn_id == conn_id
+            && handle.can_control
+            && handle.availability.as_ref() != Some(&availability)
+        {
+            let was = self.owner_pause(id, handle);
+            if availability.pause.is_some()
+                || (handle.standby() && !availability.standby)
+                || ((availability.standby || availability.waiting_for_idle.is_some())
+                    && handle.legacy_control == Some(ControlState::Paused))
+            {
+                handle.legacy_control = None;
+            }
+            handle.availability = Some(availability);
+            self.notice_owner_pause(id, handle, was);
+            let _ = self.events.send(Event::PeerBusy { id });
         }
     }
 
@@ -408,7 +536,13 @@ impl Inner {
                 .as_ref()
                 .context("this agent has no profile for control")?;
             if state == ControlState::Offline && !now && !self.controls.is_standby() {
-                profile.set_availability(ControlState::Paused, request.owner, false, true)?;
+                profile.set_availability(
+                    ControlState::Paused,
+                    request.peer,
+                    request.owner,
+                    false,
+                    true,
+                )?;
                 self.controls.draining.store(true, Ordering::Release);
                 self.cancel_drain(&mut drain);
                 *drain = Some(Drain {
@@ -419,7 +553,7 @@ impl Inner {
                 self.advance_drain(&mut drain);
                 return Ok(());
             }
-            profile.set_availability(state, request.owner, false, false)?;
+            profile.set_availability(state, request.peer, request.owner, false, false)?;
             self.controls.draining.store(false, Ordering::Release);
             self.cancel_drain(&mut drain);
             self.refresh_control_pause(profile);
@@ -508,6 +642,8 @@ impl Inner {
     }
 
     fn control_applied(&self, request: &Request) {
+        // The controller can act on its current availability as soon as it sees Applied.
+        self.publish_availability(false);
         self.report_control(request, ControlStatus::Applied);
         if request.owner && request.state == ControlState::Offline {
             self.controls.worker_stopping.send_replace(true);
@@ -545,7 +681,13 @@ impl Inner {
                 );
                 return Ok(None);
             };
-            profile.set_availability(ControlState::Offline, active.request.owner, true, false)?;
+            profile.set_availability(
+                ControlState::Offline,
+                active.request.peer,
+                active.request.owner,
+                true,
+                false,
+            )?;
             self.refresh_control_pause(profile);
             Ok(Some(ControlStatus::Applied))
         })();
@@ -570,6 +712,7 @@ impl Inner {
             return PeerAvailability {
                 standby: true,
                 waiting_for_idle: None,
+                pause: None,
                 steps: Vec::new(),
                 steps_left: 0,
             };
@@ -619,20 +762,22 @@ impl Inner {
         PeerAvailability {
             standby: false,
             waiting_for_idle: draining.then_some(steps_left),
+            pause: None,
             steps,
             steps_left,
         }
     }
 
     fn publish_availability(&self, draining: bool) {
-        let _transition = self.controls.transition.lock().unwrap();
+        let requester = self.controls.transition.lock().unwrap();
+        let paused = self.paused.load(Ordering::Relaxed);
         let live = self.trust.lock().unwrap();
         let saved = self
             .controls
             .profile
             .as_ref()
             .map(|p| p.trust().unwrap_or_default());
-        let availability = self.availability(draining);
+        let mut availability = self.availability(draining);
         for (id, handle) in self.peers.lock().unwrap().iter_mut() {
             let allowed = live.get(id).is_some()
                 && saved
@@ -645,6 +790,13 @@ impl Inner {
                 handle.advertised_control = allowed;
                 handle.sent_availability = None;
             }
+            availability.pause = Some(if !paused {
+                PeerPauseReport::Online
+            } else if *requester == Some(*id) {
+                PeerPauseReport::AtYourRequest
+            } else {
+                PeerPauseReport::Paused
+            });
             if allowed && handle.sent_availability.as_ref() != Some(&availability) {
                 let _ = handle.tx.send(Message::ControlAvailability {
                     availability: availability.clone(),
@@ -785,7 +937,7 @@ mod tests {
         let (worker, _) = Agent::bind(config).await.unwrap();
         let busy = worker.try_work_in_progress().unwrap();
         profile
-            .set_availability(ControlState::Paused, false, false, true)
+            .set_availability(ControlState::Paused, boss, false, false, true)
             .unwrap();
         worker.refresh_pause(&profile).unwrap();
 

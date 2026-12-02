@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use common::wait;
+use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
 use proofkin::trust::{DEFAULT_TASKS_PER_HOUR, TrustedPeer};
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{Launch, Supervisor};
@@ -161,7 +162,7 @@ async fn codex_worker_page(owner_name: &str) -> (Ui, Agent, Arc<Supervisor>, tem
 }
 
 #[tokio::test]
-async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
+async fn a_worker_paused_from_the_workers_card_waits_at_your_request_until_resumed() {
     let (ui, agent, supervisor, _bridge) = codex_worker_page("pause-owner").await;
     let (status, created) = ui
         .call(
@@ -179,13 +180,37 @@ async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
 
     let send = |prompt| LlmTask::new(Provider::Codex, prompt);
     let (status, changed) = ui
-        .call("POST", "/api/workers/pause-helper/pause", Value::Null)
+        .call(
+            "POST",
+            "/api/workers/pause-helper/control",
+            json!({ "state": "paused" }),
+        )
         .await;
     assert_eq!(status, 200, "{changed}");
     ui.until("pause-helper", "paused", |w| {
         is_online(w) && w["paused"] == true
     })
     .await;
+    let plan = Plan::parse("build @pause-helper using codex Build it").unwrap();
+    let squads = SquadStore::default();
+    let (updates, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let run = run_plan(&agent, &squads, &plan, |_, state| {
+        if let StepState::WaitingForPeer { progress } = state {
+            let _ = updates.send(progress.text.clone());
+        }
+    });
+    let waiting = tokio::time::timeout(wait(), async {
+        tokio::select! {
+            text = seen.recv() => text.unwrap(),
+            states = run => panic!("the step did not wait: {states:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        waiting,
+        "waiting for pause-helper to resume: paused at your request"
+    );
     let refused = tokio::time::timeout(
         wait(),
         agent
@@ -199,7 +224,11 @@ async fn a_worker_paused_from_the_workers_card_refuses_work_until_resumed() {
     assert_eq!(refused.output, "pause-helper is paused by its owner");
 
     let (status, changed) = ui
-        .call("POST", "/api/workers/pause-helper/resume", Value::Null)
+        .call(
+            "POST",
+            "/api/workers/pause-helper/control",
+            json!({ "state": "online" }),
+        )
         .await;
     assert_eq!(status, 200, "{changed}");
     ui.until("pause-helper", "resumed", |w| {

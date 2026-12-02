@@ -3050,6 +3050,7 @@ pub fn preflight(
                         let pause = PeerPaused {
                             name: name.clone(),
                             source: PauseSource::You,
+                            standby: false,
                         };
                         report(Some(step), false, pause.waiting());
                     } else {
@@ -3469,7 +3470,7 @@ fn choose_peer_with(
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
     let refusal = |peer: &PeerInfo| {
         peer.pause()
-            .map(|pause| pause.to_string())
+            .map(|pause| pause.summary())
             .or_else(|| other_refusal(peer))
     };
     match &step.target {
@@ -3514,18 +3515,23 @@ fn choose_peer_with(
                 pool.retain(|p| p.name != by);
             }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
-            let paused: Vec<String> = online
-                .iter()
-                .filter_map(|peer| peer.pause().map(|pause| pause.to_string()))
-                .collect();
+            let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
+            let paused: Vec<_> = blocked.iter().map(PeerPaused::summary).collect();
             if best.is_none()
                 && (paused.len() == online.len()
                     || online
                         .iter()
                         .any(|peer| peer.pause().is_some() && other_refusal(peer).is_none()))
             {
+                let action = if blocked.iter().all(|pause| pause.standby) {
+                    "come back online"
+                } else if blocked.iter().any(|pause| pause.standby) {
+                    "be available"
+                } else {
+                    "resume"
+                };
                 return Err(PausedSquad(format!(
-                    "waiting for a member of #{name} to resume: {}",
+                    "waiting for a member of #{name} to {action}: {}",
                     paused.join("; ")
                 ))
                 .into());
@@ -6399,18 +6405,11 @@ pub(crate) async fn run_plan_reporting(
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 merges.stop(&id);
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
-                // A pause can arrive between choosing and the worker receiving the task.
-                let paused = !step.approve && result.as_ref().is_ok_and(|delivered| {
-                    delivered.refused && delivered.output
-                        .strip_suffix(" is paused by its owner")
-                        .is_some_and(crate::profile::name_ok)
-                });
-                let paused_msg = || PeerPaused {
-                    name: peer.clone(),
-                    source: PauseSource::Owner,
-                }.waiting();
-                if paused && matches!(step.target, Target::Peer(_)) {
-                    wait_for_peer(&id, &mut states, paused_msg(), &mut on_update);
+                let blocked = result.as_ref().ok()
+                    .filter(|delivered| delivered.refused && !step.approve)
+                    .and_then(|delivered| PeerPaused::from_refusal(agent, &peer, &delivered.output));
+                if matches!(step.target, Target::Peer(_)) && let Some(pause) = &blocked {
+                    wait_for_peer(&id, &mut states, pause.waiting(), &mut on_update);
                     continue;
                 }
                 let handed = routes.get(&id).is_some_and(|route| route.handoff.is_some());
@@ -6439,10 +6438,10 @@ pub(crate) async fn run_plan_reporting(
                         continue;
                     }
                     route.kept = None;
-                    if paused {
-                        // If there is no other member, this one may take it after resuming.
+                    if let Some(pause) = blocked {
+                        // If there is no other member, this one may take it when available.
                         route.tried.remove(&peer);
-                        wait_for_peer(&id, &mut states, paused_msg(), &mut on_update);
+                        wait_for_peer(&id, &mut states, pause.waiting(), &mut on_update);
                         continue;
                     }
                 }
