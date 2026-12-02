@@ -6486,6 +6486,9 @@ async function startSession() {
     return;
   }
   if (error) toast(error, "error");
+  // A load the sign-in's end stopped adds no toast: the banner says so, once.
+  const loadFailed = (err) => { if (!authLost) toast(err.message, "error"); };
+  for (const load of [loadPlaybooks, loadSkills, loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
   connectEvents();
   connectPrivateChat();
 }
@@ -6591,11 +6594,6 @@ function init() {
   syncEditorModels = planModelChoice("plan-editor-", editor, editorChanged, editingPlan);
   syncPlanKind = planKindChoice("plan-", composer, composerChanged, inPlanMode);
   syncEditorKind = planKindChoice("plan-editor-", editor, editorChanged, editingPlan);
-  loadPlaybooks().catch((err) => toast(err.message, "error"));
-  loadSkills().catch((err) => toast(err.message, "error"));
-  loadGithub().catch((err) => toast(err.message, "error"));
-  loadWorkiq().catch((err) => toast(err.message, "error"));
-  loadTracker().catch((err) => toast(err.message, "error"));
   $("#tracker-btn").addEventListener("click", openTrackerDialog);
   $("#tracker-form").addEventListener("submit", submitTracker);
   $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());

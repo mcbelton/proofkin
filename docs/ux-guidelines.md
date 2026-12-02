@@ -98,6 +98,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
 - **Toasts:** confirmation of something that happened ("Imported plugin x"). They
   never carry the only copy of an error that belongs to a form, and never cover the
   composer: they show at the bottom left on wide screens and at the top on phones.
+  They never repeat what the page already says: a tab with no session loads nothing
+  and says why in the feed, and one whose session ended says so once, in its banner.
 
 ## States
 

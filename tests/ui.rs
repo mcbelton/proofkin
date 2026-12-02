@@ -10020,6 +10020,20 @@ fn the_page_says_when_it_cant_reach_the_agent() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn the_page_loads_its_panels_only_once_signed_in() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("session_start.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the web UI sign-in tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
 /// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
 /// own named any, saved before `#any` was built in, says it hides it and offers only Remove);
