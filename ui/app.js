@@ -480,7 +480,8 @@ function peerState(peer, tasks) {
   if (control) return { kind: "paused", text: control, squad: control, title: control };
   const load = peer.load ?? {};
   const { running = 0, queued = 0, slots = 0, yours = 0, waiting } = load;
-  const own = tasks.filter((t) => t.status === "running" && !t.workiq && t.target.split(":", 1)[0] === peer.name);
+  const own = tasks.filter((t) => t.status === "running" && !t.workiq && !t.availability
+    && t.target.split(":", 1)[0] === peer.name);
   const waits = [
     [waiting?.github, "on GitHub"],
     [waiting?.owner, "for its owner"],

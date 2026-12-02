@@ -2706,10 +2706,16 @@ struct StartedPlan {
 }
 
 /// The target a plan step's task shows before the step starts: its peer or squad and its
-/// folder, or for a `@workiq` step who answers it (`workiq` or `workiq:<agent id>`).
+/// folder, the controlled peer's name for an availability step, or who answers a
+/// `@workiq` step (`workiq` or `workiq:<agent id>`).
 fn first_target(step: &crate::plan::Step) -> String {
     if step.is_workiq() {
         return step.workiq_name();
+    }
+    if step.availability.is_some()
+        && let crate::plan::Target::Peer(name) = &step.target
+    {
+        return name.clone();
     }
     format!(
         "{}{}",
