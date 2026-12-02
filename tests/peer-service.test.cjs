@@ -32,6 +32,7 @@ const { renderPeers, renderMe } = vm.runInNewContext(
     $, state, document: {},
     el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
     avatar() {}, loadBadge() {}, machineLine() {}, peerAvailabilityMenu() {},
+    deferWhileMenuOpen: () => false, renderMeAvatar() {}, providerLabel: (p) => p,
     hideResolvedRefusals() {}, renderTaskOptions() {}, syncEditorModels() {},
     peerUpgradeErrors: new Map(), savingPause: false, changeAgentPause() {},
   },
@@ -42,13 +43,19 @@ const text = (node) => typeof node === "string" ? node
 renderPeers();
 const row = $("#peer-list").children[0];
 const who = row.children.find((child) => child.attrs?.class === "who");
-assert.match(text(who.children.find((child) => child.attrs?.class === "sub")), /restarts on its own/);
+// On the card's meta line, with its version and endpoint id.
+assert.match(text(who.children.find((child) => child.attrs?.class === "peer-meta")), /restarts on its own/);
 delete state.peers[0].availability.service;
 renderPeers();
 assert.doesNotMatch(text($("#peer-list")), /restarts on its own/);
 
 renderMe();
 assert.match(text($("#facts")), /proofkin service install --profile boss -- --ui/);
+// Set up, but this copy was started by hand: check the entry, not set it up again.
+state.me.service_configured = true;
+renderMe();
+assert.match(text($("#facts")), /proofkin service status --profile boss/);
+assert.doesNotMatch(text($("#facts")), /proofkin service install/);
 state.me.service = true;
 renderMe();
 assert.match(text($("#facts")), /The sign-in service runs this agent/);

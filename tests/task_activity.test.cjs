@@ -5,7 +5,7 @@ const vm = require("node:vm");
 
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declarations = ["el", "progressParts", "taskActivityNode",
+const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus",
   "stepRetryChoice", "stepRetryNode", "taskNode", "planNode"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
@@ -56,8 +56,13 @@ assert.equal(line.tag, "p");
 assert.equal(line.className, "task-activity");
 assert.equal(nodes[nodes.indexOf(line) - 1].className.trim(), "task-progress");
 assert.equal(line.textContent,
-  "9 files changed (41 edits) · checks: fmt ✓, clippy ✗, claims … · active 20\u00a0s ago · “Working with <markup> stays text”");
+  "9 files changed (41 edits) · checks: fmt ✓, clippy ✗, claims … · active 20\u00a0s ago");
 assert.equal(line.children.length, 0);
+// What the model said last: on its own line, after the activity, as text.
+const note = nodes[nodes.indexOf(line) + 1];
+assert.equal(note.className, "task-note");
+assert.equal(note.textContent, "Working with <markup> stays text");
+assert.equal(note.children.length, 0);
 
 assert.equal(activityLine(render({ ...activity, idle_secs: 599 })).className, "task-activity");
 assert.equal(activityLine(render({ ...activity, idle_secs: 600 })).className, "task-activity idle");

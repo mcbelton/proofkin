@@ -5,13 +5,14 @@ const vm = require("node:vm");
 
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declarations = ["el", "statusNode", "taskStatusText", "reviewText", "teamResult",
+const declarations = ["el", "shownStatus", "waitingTitle", "statusNode", "taskStatusText", "reviewText", "teamResult",
   "progressParts", "usageText", "taskActivityNode",
-  "stepRetryChoice", "stepRetryNode", "taskNode", "planNode"].map((name) => {
+  "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent", "planNode"].map((name) => {
   const start = `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
 });
-const statuses = "const STATUS_TEXT = " + app.split("const STATUS_TEXT = ")[1].split("};")[0] + "};";
+const statuses = "const STATUS_TEXT = " + app.split("const STATUS_TEXT = ")[1].split("};")[0] + "};"
+  + eol + "const WAITING_ON = " + app.split("const WAITING_ON = ")[1].split("};")[0] + "};";
 
 class Node {
   constructor(tag, text = "") {

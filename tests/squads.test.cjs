@@ -31,6 +31,7 @@ Object.assign(globalThis, {
   $: (selector) => (selector === "#squad-list" ? list : null),
   el: (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat().filter((c) => c != null && c !== false) }),
   icon: () => ({ tag: "svg", attrs: {}, children: [] }),
+  avatar: () => ({ tag: "span", attrs: { class: "avatar" }, children: [] }),
   ICONS: { trash: [] },
   providerLabel: (p) => p,
   openSquadDialog() {},

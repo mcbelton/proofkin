@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" id="theme-color" content="#f5f6f8">
   <title>Proofkin</title>
+  <link rel="icon" id="favicon" href="data:,">
   <link rel="stylesheet" href="/app.css">
   <script src="/plan-text.js" defer></script>
   <script src="/chat-audience.js" defer></script>
@@ -15,6 +16,8 @@
   <script src="/resume.js" defer></script>
   <script src="/m365.js" defer></script>
   <script src="/link.js" defer></script>
+  <script src="/menu.js" defer></script>
+  <script src="/avatars.js" defer></script>
 <script src="/app.js" defer></script>
   <script src="/tools.js" defer></script>
 <script src="/plan-builder.js" defer></script>
@@ -50,6 +53,7 @@
       <span class="brand-name">Proofkin</span>
     </div>
     <div class="me" aria-label="This agent">
+      <span class="me-avatar" id="me-avatar"></span>
       <span class="me-name" id="me-name">…</span>
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
@@ -85,7 +89,8 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add peer
           </button>
         </div>
-        <ul class="list" id="trust-list"></ul>
+        <p class="muted small card-note" id="trust-note">Peers that may connect and chat. Change… lets one run tasks on this agent's accounts.</p>
+        <ul class="list" id="trust-list" aria-describedby="trust-note"></ul>
         <section class="invite-panel" id="machine-invites" aria-labelledby="invites-h" hidden>
           <div class="card-head">
             <h3 id="invites-h">Open invites</h3>
@@ -192,6 +197,13 @@
 
     <main class="main" id="main">
       <h1 class="visually-hidden">Proofkin</h1>
+      <div class="feed-bar" id="feed-bar">
+        <div class="feed-filter" id="feed-filter" role="radiogroup" aria-label="Show in the conversation">
+          <button type="button" role="radio" data-feed-show="all" aria-checked="true">All</button>
+          <button type="button" role="radio" data-feed-show="chat" aria-checked="false" tabindex="-1">Messages</button>
+          <button type="button" role="radio" data-feed-show="activity" aria-checked="false" tabindex="-1">Activity</button>
+        </div>
+      </div>
       <div class="feed" id="feed" role="log" aria-live="polite" aria-label="Activity" tabindex="0"></div>
       <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
 
@@ -256,6 +268,8 @@
                     title="Ready-made plans for the lifecycle: see what each does, then fill in who and where">Start from a playbook…</button>
             <button type="button" class="btn small" id="plan-draft-open" aria-haspopup="dialog"
                     title="Say what the plan should do, or name an issue: your profile's model writes the plan, for you to review and run">Draft with a model…</button>
+            <button type="button" class="btn small" id="plan-from-issue" aria-haspopup="dialog" hidden
+                    title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text">From an issue…</button>
             <button type="button" class="btn small" id="plan-expand"
                     title="Edit the plan in a large editor, with peers, folders, skills and checks to insert">Open editor</button>
             <button type="button" class="btn small" id="schedule-open"
@@ -335,7 +349,7 @@
           <p class="form-error" id="chat-lookup-error" role="alert" hidden></p>
         </div>
         <p class="form-error" id="chat-error" role="alert"></p>
-        <p class="hint" id="composer-hint">Enter to send · Shift+Enter for a new line</p>
+        <p class="hint keys-only" id="composer-hint">Enter to send · Shift+Enter for a new line</p>
       </form>
     </main>
     </div>
@@ -1280,6 +1294,21 @@
       </div>
       <p class="muted small" id="tracker-items-desc"></p>
       <ul class="tracker-groups" id="tracker-items" aria-live="polite"></ul>
+    </div>
+  </dialog>
+
+  <dialog id="result-dialog" class="wide tall" aria-labelledby="result-h" aria-describedby="result-desc">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="result-h">Result</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="result-copy">Copy</button>
+          <button type="button" class="btn small" id="result-download" title="Save it as a Markdown file">Download</button>
+          <button type="button" class="btn small" id="result-close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="result-desc"></p>
+      <div class="result-view" id="result-body" tabindex="-1"></div>
     </div>
   </dialog>
 

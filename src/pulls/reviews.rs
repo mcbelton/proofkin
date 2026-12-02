@@ -446,6 +446,20 @@ impl MaintenanceRounds {
         self.ci_heads.insert(head.to_owned());
     }
 
+    /// Which CI fix the next one is, of the most the pull request can still have:
+    /// "CI fix 2 of 2". Review rounds and CI fixes share [`MAX_ROUNDS`].
+    pub(crate) fn ci_round(&self) -> String {
+        let most = MAX_CI_ROUNDS.min(MAX_ROUNDS.saturating_sub(self.ids.len()));
+        round_label("CI fix", self.ci_heads.len() + 1, most)
+    }
+
+    /// Which review round the next one is, of the most the pull request can still have:
+    /// "review round 1 of 3".
+    pub(crate) fn review_round(&self) -> String {
+        let most = MAX_ROUNDS.saturating_sub(self.ci_heads.len());
+        round_label("review round", self.ids.len() + 1, most)
+    }
+
     pub(crate) fn review_retry(&mut self, threads: &[&ReviewThread]) -> &mut RetryRound {
         self.review_retries.entry(review_key(threads)).or_default()
     }
@@ -476,6 +490,23 @@ pub(crate) fn ci_marker(head: &str) -> String {
     format!("{CI_MARKER}{head} -->")
 }
 
+/// "CI fix 2 of 2", or past the most rounds, one a person asked for: "CI fix 3, asked for".
+fn round_label(what: &str, number: usize, most: usize) -> String {
+    if number <= most {
+        format!("{what} {number} of {most}")
+    } else {
+        format!("{what} {number}, asked for")
+    }
+}
+
+/// Who merges a pull request once it's ready: the boss `merger` on its own, else a person.
+pub(crate) fn who_merges(merger: Option<&str>) -> String {
+    merger.map_or_else(
+        || "A person still merges the pull request.".to_owned(),
+        |boss| format!("{boss}, the Proofkin boss, merges it once it's green."),
+    )
+}
+
 fn review_key(threads: &[&ReviewThread]) -> Vec<String> {
     let mut ids: Vec<_> = threads
         .iter()
@@ -498,12 +529,13 @@ fn commit_marker<'a>(body: &'a str, marker: &str) -> Option<&'a str> {
     is_commit(head).then_some(head)
 }
 
-pub(crate) fn ready_comment(head: &str) -> Result<String> {
+pub(crate) fn ready_comment(head: &str, merger: Option<&str>) -> Result<String> {
     if !is_commit(head) {
         bail!("GitHub didn't report a valid head commit");
     }
     Ok(format!(
-        "Ready to merge at `{head}`. A person still merges the pull request.\n\n{READY_MARKER}{head} -->"
+        "Ready to merge at `{head}`. {}\n\n{READY_MARKER}{head} -->",
+        who_merges(merger)
     ))
 }
 

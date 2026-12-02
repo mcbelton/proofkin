@@ -82,6 +82,9 @@ pub struct AuditEntry {
     /// What the boss's model said when it answered a delegated plan sign-off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_note: Option<String>,
+    /// Not a task: the boss merged a plan's pull request for its owner (`origin` says which).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_merge: bool,
 }
 
 /// How many of a task's checks passed.
@@ -236,9 +239,23 @@ impl AuditEntry {
             workspace_processes: None,
             refused_by: None,
             approval_note: None,
+            automatic_merge: false,
         }
     }
+
+    /// Whether it records the boss merging a plan's pull request rather than a task. Entries
+    /// from before the flag are known by the text the boss recorded.
+    pub fn is_automatic_merge(&self) -> bool {
+        self.automatic_merge
+            || self
+                .origin
+                .as_deref()
+                .is_some_and(|origin| origin.starts_with(MERGE_RECORD))
+    }
 }
+
+/// How the boss's record of an automatic merge starts (see [`AuditEntry::is_automatic_merge`]).
+pub const MERGE_RECORD: &str = "The boss automatically merged ";
 
 /// What one peer's tasks on one provider used, summed from audit entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,6 +476,37 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn automatic_merges_are_known_by_their_flag_or_older_records_text() {
+        let id = iroh::SecretKey::generate().public();
+        let task = LlmTask::new(Provider::Copilot, "Open a pull request from p2p/boss/1: x");
+        let ok: anyhow::Result<String> = Ok(String::new());
+        let mut entry = AuditEntry::new(
+            "boss",
+            &id,
+            7,
+            &task,
+            Some(Access::Full),
+            &ok,
+            SystemTime::now(),
+        );
+        assert!(!entry.is_automatic_merge(), "a task");
+        entry.origin = Some("step ship of run 20261202-000000-00000".into());
+        assert!(!entry.is_automatic_merge(), "a plan step");
+        entry.automatic_merge = true;
+        assert!(entry.is_automatic_merge());
+        // Recorded before the flag: only its words say what it was.
+        let older: AuditEntry = serde_json::from_value(serde_json::json!({
+            "ts_ms": 1, "peer": "boss", "peer_id": id.to_string(), "task_id": 7,
+            "provider": "copilot", "share": "app", "access": "full", "outcome": "done",
+            "duration_ms": 1, "prompt_sha256": "0".repeat(64), "prompt_chars": 1, "error": null,
+            "origin": format!("{MERGE_RECORD}https://github.com/acme/app/pull/7 for its owner (step ship, head abc, GitHub account boss)."),
+            "team": false, "model": null,
+        }))
+        .unwrap();
+        assert!(!older.automatic_merge && older.is_automatic_merge());
     }
 
     #[test]

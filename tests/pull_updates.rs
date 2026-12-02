@@ -19,7 +19,7 @@ use proofkin::plan::{
     Plan, RunCancellation, RunContext, SquadStore, StepState, run_plan, run_plan_with,
 };
 use proofkin::profile::{GithubAuth, PlanMerge};
-use proofkin::protocol::{Origin, Phase, WaitCounts};
+use proofkin::protocol::{Origin, Phase, WaitCounts, Waiting};
 use proofkin::pulls::{
     Asked, CommitStatus, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review,
     ReviewThreads, Status,
@@ -2073,6 +2073,7 @@ async fn run_case(gh: &Path, case: Case) {
         draft: false,
         retry_profile: None,
         takeover: None,
+        boss_merges: false,
     }));
     let original_ask = task.clone();
     let pending = boss
@@ -2678,15 +2679,20 @@ async fn run_case(gh: &Path, case: Case) {
             "{updates:?}"
         );
     } else if should_push {
+        // After its push the step waits for the merge's checks; the round's report goes with it.
         assert!(
-            updates.iter().any(|text| text.contains("and pushed")),
+            progress.iter().any(|p| p.waiting == Some(Waiting::Github)
+                && p.text.contains("waiting for GitHub checks on `")
+                && p.text.contains(&format!("(Merge main into {BRANCH})"))
+                && p.last_round
+                    .as_deref()
+                    .is_some_and(|round| round.contains("and pushed"))),
             "{updates:?}"
         );
     } else {
         assert!(
-            updates
-                .iter()
-                .any(|text| text.contains("they need resolving by hand")),
+            progress.iter().any(|p| p.waiting == Some(Waiting::Person)
+                && p.text.contains("they need resolving by hand")),
             "{updates:?}"
         );
     }

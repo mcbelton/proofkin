@@ -2309,6 +2309,7 @@ mod tests {
                 workspace_processes: None,
                 refused_by: None,
                 approval_note: None,
+                automatic_merge: false,
             };
         let entries = [
             entry("a", 7, 1_000_000, "step old of run r0"),

@@ -24,7 +24,7 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{
-    ALPN, MachineInfo, Message, Origin, Phase, Progress, WaitCounts, write_message,
+    ALPN, MachineInfo, Message, Origin, Phase, Progress, WaitCounts, Waiting, write_message,
 };
 use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait, failed_checks};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
@@ -47,7 +47,8 @@ pub use peer_upgrade::UpgradeActivity;
 
 #[derive(Clone, Copy)]
 enum PullTask<'a> {
-    Ci(&'a str),
+    /// The prompt, and the failed check it fixes.
+    Ci(&'a str, &'a str),
     Conflicts(&'a PendingMerge),
     Reviews(&'a [&'a ReviewThread]),
 }
@@ -60,12 +61,12 @@ impl PullTask<'_> {
     ) -> Result<(bool, Vec<crate::worktree::Markers>)> {
         match self {
             Self::Conflicts(merge) => Ok((false, wt.stage_resolution(merge).await?)),
-            Self::Ci(_) | Self::Reviews(_) => wt.stage_pull_changes(workspace).await,
+            Self::Ci(..) | Self::Reviews(_) => wt.stage_pull_changes(workspace).await,
         }
     }
 
     fn answers(self, output: &str, changed: bool) -> Result<Vec<ReviewAnswer>> {
-        if matches!(self, Self::Ci(_)) && !changed {
+        if matches!(self, Self::Ci(..)) && !changed {
             bail!("the model didn't change any files to fix CI");
         }
         let Self::Reviews(threads) = self else {
@@ -102,7 +103,45 @@ fn pull_request_progress(opened: &Opened, note: &str) -> Progress {
     )
 }
 
-fn pull_work_basis(original: &str, head: &str, pushed: Option<&str>) -> String {
+/// A pull request step waiting for `waiting`, outside this agent: no model or check runs.
+fn pull_request_wait(opened: &Opened, note: &str, waiting: Waiting) -> Progress {
+    Progress {
+        waiting: Some(waiting),
+        ..pull_request_progress(opened, note)
+    }
+}
+
+/// The wait after a maintenance round pushed `commit` (`what` it was): for its checks.
+fn pushed_wait(commit: &str, what: &str) -> String {
+    let short: String = commit.chars().take(7).collect();
+    format!("waiting for GitHub checks on `{short}` ({what})")
+}
+
+/// GitHub's merge wait `why` and its kind. A wait for checks names the head they run on
+/// and, when a maintenance round here `pushed` that head, what the round was. Conflicts and
+/// a branch behind its base need a person: the step doesn't update either then.
+fn merge_wait_on(why: &str, head: &str, pushed: Option<&(String, String)>) -> (String, Waiting) {
+    let kind = match why {
+        "merge conflicts to be resolved" | "the branch to be brought up to date" => Waiting::Person,
+        _ => Waiting::Github,
+    };
+    if !why.contains("checks") {
+        return (why.to_owned(), kind);
+    }
+    let short: String = head.chars().take(7).collect();
+    let why = match pushed.filter(|(commit, _)| commit == head) {
+        Some((_, what)) => format!("{why} on `{short}` ({what})"),
+        None => format!("{why} on `{short}`"),
+    };
+    (why, kind)
+}
+
+fn pull_work_basis(
+    original: &str,
+    head: &str,
+    pushed: Option<&str>,
+    merger: Option<&str>,
+) -> String {
     let mut basis = format!("Based on commit `{head}`.");
     if let Some(commit) = pushed {
         basis += &format!(" Pushed commit `{commit}`.");
@@ -111,9 +150,10 @@ fn pull_work_basis(original: &str, head: &str, pushed: Option<&str>) -> String {
         basis += &format!(
             concat!(
                 " The signed work is the earlier commit `{}`. Later commits came after the ",
-                "sign-offs and are not covered by them. A person still merges the pull request."
+                "sign-offs and are not covered by them. {}"
             ),
-            original
+            original,
+            reviews::who_merges(merger)
         );
     }
     basis
@@ -359,6 +399,8 @@ pub enum Event {
     Chat {
         from: String,
         text: String,
+        /// The peer it came from, as connected: `from` is only the name it gives.
+        peer: EndpointId,
     },
     /// An owner-only message; never part of public chat or terminal logs.
     PrivateChat(PrivateChat),
@@ -4916,13 +4958,16 @@ impl Inner {
                 self.send_progress(
                     id,
                     task_id,
-                    Progress::new(
-                        Phase::PullRequest,
-                        format!(
-                            "waiting for {} to approve opening the pull request from {}",
-                            self.name, ask.branch
-                        ),
-                    ),
+                    Progress {
+                        waiting: Some(Waiting::Signoff),
+                        ..Progress::new(
+                            Phase::PullRequest,
+                            format!(
+                                "waiting for {} to approve opening the pull request from {}",
+                                self.name, ask.branch
+                            ),
+                        )
+                    },
                 );
                 let mut text = format!(
                     "{from} asks you to open a pull request in '{}' with your GitHub account, with work this agent did for them:\n\n- Title: {}\n- Branch: `{}` (commit `{}`): the GitHub card's task branches can show its changes\n",
@@ -5198,23 +5243,28 @@ impl Inner {
         self.send_progress(
             id,
             task_id,
-            Progress::new(
-                Phase::PullRequest,
-                format!(
-                    "pull request #{} is open{}: waiting for it to be merged ({})",
-                    opened.number,
-                    if reviewing.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", with a review asked of {}", reviewing.join(", "))
-                    },
-                    opened.url
-                ),
-            ),
+            Progress {
+                waiting: Some(Waiting::Github),
+                ..Progress::new(
+                    Phase::PullRequest,
+                    format!(
+                        "pull request #{} is open{}: waiting for it to be merged ({})",
+                        opened.number,
+                        if reviewing.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", with a review asked of {}", reviewing.join(", "))
+                        },
+                        opened.url
+                    ),
+                )
+            },
         );
-        let report = |previous: &mut String, note: &str| {
+        // The boss that merges it on its own once it's green, if it does.
+        let merger = ask.boss_merges.then_some(boss);
+        let report = |previous: &mut String, note: &str, waiting: Waiting| {
             if previous != note {
-                self.pull_progress(id, task_id, opened, note);
+                self.pull_wait(id, task_id, opened, note, waiting);
                 *previous = note.to_owned();
             }
         };
@@ -5238,6 +5288,9 @@ impl Inner {
         let mut last_wait = String::new();
         let mut ready_head = String::new();
         let mut retrying_reviews = false;
+        // The last head a maintenance round here pushed, and what that round was: the wait
+        // for its checks names it.
+        let mut pushed_round: Option<(String, String)> = None;
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let mut statuses = PullStatuses {
             pulls,
@@ -5247,7 +5300,7 @@ impl Inner {
             warned: false,
         };
         let report_retry = |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration| {
-            report(last_wait, &wait.message());
+            report(last_wait, &wait.message(), Waiting::Retry);
             *poll_after = (*poll_after).min(wait.remaining());
         };
         let mut poll_after = pulls.poll();
@@ -5265,7 +5318,7 @@ impl Inner {
                         "waiting for GitHub to report the pull request's state: {error:#}"
                     ))
                     .0;
-                    report(&mut last_wait, &note);
+                    report(&mut last_wait, &note, Waiting::Github);
                     continue;
                 }
             };
@@ -5276,6 +5329,7 @@ impl Inner {
                 report(
                     &mut last_wait,
                     "waiting for GitHub to report this pull request's head",
+                    Waiting::Github,
                 );
                 continue;
             };
@@ -5298,13 +5352,20 @@ impl Inner {
                         retrying_reviews = false;
                         let short: String = head.chars().take(7).collect();
                         let note = format!("adopted head {short} pushed by {author}");
-                        progress(&crate::redact::redact(&note).0);
+                        self.pull_wait(
+                            id,
+                            task_id,
+                            opened,
+                            &crate::redact::redact(&note).0,
+                            Waiting::Github,
+                        );
                         last_wait.clear();
                     }
                     Ok(None) => {
                         report(
                             &mut last_wait,
                             "the branch no longer contains the signed work; waiting for a person",
+                            Waiting::Person,
                         );
                         continue;
                     }
@@ -5313,7 +5374,7 @@ impl Inner {
                             "waiting to verify the pull request's head: {error:#}"
                         ))
                         .0;
-                        report(&mut last_wait, &note);
+                        report(&mut last_wait, &note, Waiting::Github);
                         continue;
                     }
                 }
@@ -5371,7 +5432,7 @@ impl Inner {
                     if review_note != note {
                         last_wait.clear();
                     }
-                    report(&mut review_note, &note);
+                    report(&mut review_note, &note, Waiting::Github);
                     None
                 }
             };
@@ -5390,7 +5451,7 @@ impl Inner {
                 }
             }
             let mut pushed = None;
-            let mut waiting = Vec::new();
+            let mut waiting: Vec<(String, Waiting)> = Vec::new();
             let mut can_retry = false;
             if !ask.update_off
                 && let Some(conflict) = &now.conflict
@@ -5415,6 +5476,7 @@ impl Inner {
                         }
                         if !retry.done {
                             last_wait.clear();
+                            let what = format!("Merge {} into {}", conflict.base, conflict.branch);
                             pushed = self
                                 .update_pull_branch(
                                     pulls,
@@ -5428,9 +5490,13 @@ impl Inner {
                                     signed,
                                     retry,
                                     boss,
+                                    merger,
                                     &mut statuses,
                                 )
                                 .await;
+                            if let Some(commit) = &pushed {
+                                pushed_round = Some((commit.clone(), what));
+                            }
                             if !retry.done {
                                 report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
                                 continue;
@@ -5438,13 +5504,14 @@ impl Inner {
                         }
                         can_retry = retry.needs_person;
                     }
-                    Err(error) => waiting.push(
+                    Err(error) => waiting.push((
                         crate::redact::redact(&format!(
                             "the base branch `{}` to be fetched ({error:#})",
                             conflict.base
                         ))
                         .0,
-                    ),
+                        Waiting::Github,
+                    )),
                 }
             }
             if pushed.is_none()
@@ -5469,12 +5536,16 @@ impl Inner {
                         &mut waiting,
                         &mut retry_requested,
                         &mut retrying_reviews,
+                        merger,
                     )
                     .await
                 {
                     Ok(ReviewPoll::NoChange) => {}
                     Ok(ReviewPoll::NeedsPerson) => can_retry = true,
-                    Ok(ReviewPoll::Pushed(commit)) => pushed = Some(commit),
+                    Ok(ReviewPoll::Pushed(commit)) => {
+                        pushed_round = Some((commit.clone(), "Address review comments".into()));
+                        pushed = Some(commit);
+                    }
                     Ok(ReviewPoll::RefreshHead) => continue,
                     Err(wait) => {
                         report_retry(&wait, &mut last_wait, &mut poll_after);
@@ -5496,6 +5567,8 @@ impl Inner {
                     // A particular failed check can need a person even while other checks run.
                     Ok(Some(_)) if ci_stalled && !retry_requested => ci_needs_person = true,
                     Ok(Some(check)) => {
+                        // Named before its retry record is borrowed from the rounds.
+                        let round = rounds.ci_round();
                         let retry = rounds.ci_retries.entry(head.clone()).or_default();
                         if ci_stalled {
                             *retry = RetryRound::requested();
@@ -5516,10 +5589,16 @@ impl Inner {
                                 &ask.commit,
                                 signed,
                                 &check,
+                                &round,
+                                merger,
                                 retry,
                                 &mut statuses,
                             )
                             .await;
+                        if let Some(commit) = &pushed {
+                            pushed_round =
+                                Some((commit.clone(), format!("Fix CI: `{}`", check.name)));
+                        }
                         if !retry.done {
                             report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
                             continue;
@@ -5539,13 +5618,13 @@ impl Inner {
                         if ci_note != note {
                             last_wait.clear();
                         }
-                        report(&mut ci_note, &note);
+                        report(&mut ci_note, &note, Waiting::Github);
                     }
                 }
             }
             if ci_needs_person {
                 can_retry = true;
-                waiting.push("a person to fix CI".to_owned());
+                waiting.push(("a person to fix CI".to_owned(), Waiting::Person));
             }
             retry_requested = false;
             if let Some(commit) = pushed {
@@ -5567,17 +5646,23 @@ impl Inner {
 
             match snapshot.map(|snapshot| snapshot.unresolved) {
                 Some(0) => (),
-                Some(1) => waiting.push("1 unresolved review thread".to_owned()),
-                Some(n) => waiting.push(format!("{n} unresolved review threads")),
-                None => {
-                    waiting.push("GitHub to confirm which review threads are unresolved".to_owned())
+                Some(1) => waiting.push(("1 unresolved review thread".to_owned(), Waiting::Person)),
+                Some(n) => {
+                    waiting.push((format!("{n} unresolved review threads"), Waiting::Person))
                 }
+                None => waiting.push((
+                    "GitHub to confirm which review threads are unresolved".to_owned(),
+                    Waiting::Github,
+                )),
             }
             if let Some(why) = copilot_wait {
-                waiting.push(why);
+                waiting.push((why, Waiting::Github));
             }
             if can_retry && waiting.is_empty() {
-                waiting.push("a person after the last maintenance round".to_owned());
+                waiting.push((
+                    "a person after the last maintenance round".to_owned(),
+                    Waiting::Person,
+                ));
             }
             let promote = ask.draft && now.can_mark_ready() && waiting.is_empty();
             let merge_wait = now.merge_wait();
@@ -5600,6 +5685,7 @@ impl Inner {
                 report(
                     &mut last_wait,
                     "waiting for GitHub to confirm the pull request is ready",
+                    Waiting::Github,
                 );
                 continue;
             }
@@ -5608,26 +5694,34 @@ impl Inner {
                     Ok(()) => "marked the draft ready for review; waiting for GitHub to confirm it can be merged".to_owned(),
                     Err(error) => crate::redact::redact(&format!("couldn't mark the draft ready for review: {error:#}")).0,
                 };
-                report(&mut last_wait, &note);
+                report(&mut last_wait, &note, Waiting::Github);
                 continue;
             }
             if let Some(why) = merge_wait {
-                waiting.insert(0, why.to_owned());
+                let (why, kind) = merge_wait_on(why, &tip.commit, pushed_round.as_ref());
+                waiting.insert(0, (why, kind));
             }
             if !waiting.is_empty() {
-                let mut note = format!("waiting for {}", waiting.join("; "));
+                let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
+                let mut note = format!("waiting for {}", reasons.join("; "));
                 if can_retry {
                     note.push_str("; you can ask for another round");
                 }
+                // A person, if anything it waits for needs one.
+                let kind = if waiting.iter().any(|(_, kind)| *kind == Waiting::Person) {
+                    Waiting::Person
+                } else {
+                    Waiting::Github
+                };
                 if last_wait != note {
-                    self.pull_retry_progress(id, task_id, opened, &note, can_retry);
+                    self.pull_retry_wait(id, task_id, opened, &note, kind, can_retry);
                     last_wait = note;
                 }
                 continue;
             }
             if announce {
                 let result = async {
-                    let body = reviews::ready_comment(&tip.commit)?;
+                    let body = reviews::ready_comment(&tip.commit, merger)?;
                     pulls.comment(&share.name, &tip.id, &body).await
                 }
                 .await;
@@ -5642,14 +5736,17 @@ impl Inner {
                             "ready to merge; couldn't comment on GitHub: {error:#}"
                         ))
                         .0;
-                        report(&mut last_wait, &note);
+                        report(&mut last_wait, &note, Waiting::Merge);
                         continue;
                     }
                 }
             }
-            let note = "ready to merge; waiting for a person to merge it";
+            // Who merges it: the boss on its own, or the owner reading this in its web UI.
+            let note = merger.map_or_else(
+                || "ready for you to merge".to_owned(),
+                |boss| format!("ready to merge: {boss} merges it once it's green"),
+            );
             if last_wait != note || ready_head != tip.commit {
-                last_wait = note.to_owned();
                 ready_head.clone_from(&tip.commit);
                 self.send_progress(
                     id,
@@ -5660,9 +5757,10 @@ impl Inner {
                             number: opened.number,
                             head: tip.commit.clone(),
                         }),
-                        ..pull_request_progress(opened, note)
+                        ..pull_request_wait(opened, &note, Waiting::Merge)
                     },
                 );
+                last_wait = note;
             }
         }
     }
@@ -5686,21 +5784,35 @@ impl Inner {
             ),
         };
         if let Some(notice) = notice {
-            self.pull_progress(id, task_id, opened, &crate::redact::redact(&notice).0);
+            let notice = crate::redact::redact(&notice).0;
+            self.pull_wait(id, task_id, opened, &notice, Waiting::Github);
         }
         review
     }
 
     fn pull_progress(&self, id: &EndpointId, task_id: u64, opened: &Opened, note: &str) {
-        self.pull_retry_progress(id, task_id, opened, note, false);
+        self.send_progress(id, task_id, pull_request_progress(opened, note));
     }
 
-    fn pull_retry_progress(
+    /// The step waits for `waiting`, outside this agent.
+    fn pull_wait(
         &self,
         id: &EndpointId,
         task_id: u64,
         opened: &Opened,
         note: &str,
+        waiting: Waiting,
+    ) {
+        self.send_progress(id, task_id, pull_request_wait(opened, note, waiting));
+    }
+
+    fn pull_retry_wait(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        opened: &Opened,
+        note: &str,
+        waiting: Waiting,
         retry: bool,
     ) {
         self.send_progress(
@@ -5708,7 +5820,29 @@ impl Inner {
             task_id,
             Progress {
                 retry,
-                ..pull_request_progress(opened, note)
+                ..pull_request_wait(opened, note, waiting)
+            },
+        );
+    }
+
+    /// A maintenance round ended with `report`, as posted on the pull request. The step
+    /// waits again, for `waiting`, saying `note`; the report goes with it as its last round.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_round_ended(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        opened: &Opened,
+        note: &str,
+        waiting: Waiting,
+        report: &str,
+    ) {
+        self.send_progress(
+            id,
+            task_id,
+            Progress {
+                last_round: Some(report.to_owned()),
+                ..pull_request_wait(opened, note, waiting)
             },
         );
     }
@@ -5728,9 +5862,10 @@ impl Inner {
         last_note: &mut String,
         reviews: &ReviewThreads,
         statuses: &mut PullStatuses<'_>,
-        waiting: &mut Vec<String>,
+        waiting: &mut Vec<(String, Waiting)>,
         retry_requested: &mut bool,
         retrying: &mut bool,
+        merger: Option<&str>,
     ) -> Result<ReviewPoll, RetryWait> {
         let ignored = match reviews.ignored {
             0 => String::new(),
@@ -5738,10 +5873,14 @@ impl Inner {
             n => format!("; {n} review threads from other accounts left alone"),
         };
         let previously_reported = !last_note.is_empty();
-        let mut report = |note: &str| {
+        // `waiting` is None while it works on the threads.
+        let mut report = |note: &str, waiting: Option<Waiting>| {
             let note = format!("{}{ignored}", crate::redact::redact(note).0);
             if *last_note != note {
-                self.pull_progress(id, task_id, opened, &note);
+                match waiting {
+                    Some(waiting) => self.pull_wait(id, task_id, opened, &note, waiting),
+                    None => self.pull_progress(id, task_id, opened, &note),
+                }
                 *last_note = note;
             }
         };
@@ -5754,6 +5893,11 @@ impl Inner {
             0 => "waiting for it to be merged".to_owned(),
             1 => "1 review thread needs you".to_owned(),
             n => format!("{n} review threads need you"),
+        };
+        let needs_you_kind = if reviews.unresolved == 0 {
+            Waiting::Github
+        } else {
+            Waiting::Person
         };
         let exhausted = rounds.exhausted();
         let no_model = self
@@ -5770,7 +5914,7 @@ impl Inner {
         if pending.is_empty() {
             *retrying = false;
             if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
-                report(&needs_you);
+                report(&needs_you, Some(needs_you_kind));
             }
             return Ok(if can_retry {
                 ReviewPoll::NeedsPerson
@@ -5791,8 +5935,8 @@ impl Inner {
                 "a person to address {} ({reason})",
                 conflicts_named(&locations)
             );
-            waiting.push(crate::redact::redact(&note).0);
-            report(&needs_you);
+            waiting.push((crate::redact::redact(&note).0, Waiting::Person));
+            report(&needs_you, Some(needs_you_kind));
             *retrying = false;
             return Ok(if no_model {
                 ReviewPoll::NoChange
@@ -5800,6 +5944,8 @@ impl Inner {
                 ReviewPoll::NeedsPerson
             });
         }
+        // Named before its retry record is borrowed from the rounds.
+        let round = rounds.review_round();
         let retry = rounds.review_retry(&pending);
         if manual && !*retrying {
             *retry = RetryRound::default();
@@ -5817,20 +5963,28 @@ impl Inner {
         match pulls.status(&share.name, opened.number).await {
             Ok(current) if current.head.as_ref() == Some(tip) => {}
             Ok(_) => {
-                report("waiting for GitHub to confirm the head before addressing reviews");
+                report(
+                    "waiting for GitHub to confirm the head before addressing reviews",
+                    Some(Waiting::Github),
+                );
                 return Ok(ReviewPoll::RefreshHead);
             }
             Err(error) => {
-                report(&format!(
-                    "couldn't confirm the head before addressing reviews: {error:#}"
-                ));
+                report(
+                    &format!("couldn't confirm the head before addressing reviews: {error:#}"),
+                    Some(Waiting::Github),
+                );
                 return Ok(ReviewPoll::RefreshHead);
             }
         }
-        report(&format!("addressing {} review comments", pending.len()));
+        report(
+            &format!("{round}: addressing {} review comments", pending.len()),
+            None,
+        );
         let (head, summary, count, needs_person) = match self
             .address_pull_reviews(
-                pulls, id, task_id, share, opened, tip, original, signed, &pending, retry, statuses,
+                pulls, id, task_id, share, opened, tip, original, signed, &pending, &round, retry,
+                statuses,
             )
             .await
         {
@@ -5847,7 +6001,7 @@ impl Inner {
             }
         };
         *retrying = false;
-        let basis = pull_work_basis(original, &tip.commit, head.as_deref());
+        let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
         let summary = format!("{summary}\n\n{basis}");
         let summary = crate::redact::redact(&summary).0;
         let body = if count {
@@ -5855,10 +6009,25 @@ impl Inner {
         } else {
             summary.clone()
         };
-        match pulls.comment(&share.name, &tip.id, &body).await {
-            Ok(()) => report(&summary),
-            Err(error) => report(&format!("{summary}; couldn't comment on GitHub: {error:#}")),
-        }
+        let posted = match pulls.comment(&share.name, &tip.id, &body).await {
+            Ok(()) => summary.clone(),
+            Err(error) => format!("{summary}; couldn't comment on GitHub: {error:#}"),
+        };
+        // The round's report goes with the step's wait: for the pushed changes' checks, or a
+        // person (for the threads it couldn't address, or declined).
+        let (note, kind) = match &head {
+            Some(commit) => (
+                pushed_wait(commit, "Address review comments"),
+                Waiting::Github,
+            ),
+            None => (
+                summary.lines().next().unwrap_or_default().to_owned(),
+                Waiting::Person,
+            ),
+        };
+        let note = format!("{note}{ignored}");
+        self.pull_round_ended(id, task_id, opened, &note, kind, &posted);
+        *last_note = note;
         Ok(match head {
             Some(commit) => ReviewPoll::Pushed(commit),
             None if needs_person => ReviewPoll::NeedsPerson,
@@ -5878,6 +6047,7 @@ impl Inner {
         original: &str,
         signed: &Evidence,
         threads: &[&ReviewThread],
+        round: &str,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
     ) -> Result<(Option<String>, String, bool)> {
@@ -5911,6 +6081,7 @@ impl Inner {
                 &active,
                 &wt,
                 PullTask::Reviews(threads),
+                round,
                 signed,
                 retry,
                 pulls.maintenance_check_timeout(),
@@ -6043,13 +6214,15 @@ impl Inner {
         original: &str,
         signed: &Evidence,
         check: &FailedCheck,
+        round: &str,
+        merger: Option<&str>,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
         let redact = |text: &str| crate::redact::redact(text).0;
         let job = &check.name;
-        report(&format!("fixing CI: {job}"));
+        report(&format!("{round}: fixing failed check `{job}`"));
         statuses
             .set(
                 &tip.commit,
@@ -6080,7 +6253,8 @@ impl Inner {
                     access,
                     &active,
                     &wt,
-                    PullTask::Ci(&prompt),
+                    PullTask::Ci(&prompt, job),
+                    round,
                     signed,
                     retry,
                     pulls.maintenance_check_timeout(),
@@ -6155,7 +6329,7 @@ impl Inner {
         };
         retry.needs_person = head.is_none();
         let marker = reviews::ci_marker(&tip.commit);
-        let basis = pull_work_basis(original, &tip.commit, head.as_deref());
+        let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
         let summary = format!("{summary}\n\n{basis}");
         let body = format!("{summary}\n\n{marker}");
         let comment = if retry.machine_exhausted() {
@@ -6163,13 +6337,22 @@ impl Inner {
         } else {
             &body
         };
-        match pulls.comment(&share.name, &tip.id, comment).await {
-            Ok(()) => report(&summary),
+        let posted = match pulls.comment(&share.name, &tip.id, comment).await {
+            Ok(()) => summary.clone(),
             Err(error) => {
                 let why = redact(&format!("{error:#}"));
-                report(&format!("{summary}; couldn't comment on GitHub: {why}"));
+                format!("{summary}; couldn't comment on GitHub: {why}")
             }
-        }
+        };
+        // The round's report goes with the step's wait: for the pushed fix's checks, or a person.
+        let (note, waiting) = match &head {
+            Some(commit) => (
+                pushed_wait(commit, &format!("Fix CI: `{job}`")),
+                Waiting::Github,
+            ),
+            None => (format!("CI needs a person: `{job}`"), Waiting::Person),
+        };
+        self.pull_round_ended(id, task_id, opened, &note, waiting, &posted);
         head
     }
 
@@ -6314,6 +6497,7 @@ impl Inner {
         signed: &Evidence,
         retry: &mut RetryRound,
         boss: &str,
+        merger: Option<&str>,
         statuses: &mut PullStatuses<'_>,
     ) -> Option<String> {
         let FetchedPullBranch {
@@ -6325,8 +6509,10 @@ impl Inner {
         let base = &conflict.base;
         let target = format!("{base} at `{fetched}`");
         let branch = &conflict.branch;
+        let short: String = fetched.chars().take(7).collect();
+        let round = format!("conflict update with {base} at `{short}`");
         retry.done = true;
-        progress(&format!("merging {target} into {branch}"));
+        progress(&format!("conflict update: merging {target} into {branch}"));
         statuses
             .set(
                 &conflict.head_commit,
@@ -6383,6 +6569,7 @@ impl Inner {
                         &active,
                         &wt,
                         PullTask::Conflicts(&merge),
+                        &round,
                         signed,
                         retry,
                         pulls.maintenance_check_timeout(),
@@ -6449,9 +6636,15 @@ impl Inner {
                         "Merge stopped: the reported conflict is out of date",
                     )
                     .await;
-                progress(&format!(
-                    "the reported conflict is out of date; waiting for GitHub (tried {target})"
-                ));
+                self.pull_wait(
+                    id,
+                    task_id,
+                    opened,
+                    &format!(
+                        "the reported conflict is out of date; waiting for GitHub (tried {target})"
+                    ),
+                    Waiting::Github,
+                );
                 return None;
             }
             Err(error) => {
@@ -6490,8 +6683,7 @@ All three machine tries stopped. The last stopped because {}.",
         };
         retry.needs_person = head.is_none();
         let report = crate::redact::redact(&report).0;
-        progress(&report);
-        let mut basis = pull_work_basis(original, &conflict.head_commit, head.as_deref());
+        let mut basis = pull_work_basis(original, &conflict.head_commit, head.as_deref(), merger);
         if head.is_none() {
             let boss = if crate::profile::name_ok(boss) {
                 boss
@@ -6506,10 +6698,25 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             );
         }
         let comment = crate::redact::redact(&format!("{note}\n\n{basis}")).0;
-        if let Err(error) = pulls.comment(&share.name, &conflict.id, &comment).await {
-            let why = crate::redact::redact(&format!("{error:#}")).0;
-            progress(&format!("{report}; couldn't comment on GitHub: {why}"));
-        }
+        let posted = match pulls.comment(&share.name, &conflict.id, &comment).await {
+            Ok(()) => report,
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                format!("{report}; couldn't comment on GitHub: {why}")
+            }
+        };
+        // The round's report goes with the step's wait: for the merge's checks, or a person.
+        let (wait, kind) = match &head {
+            Some(commit) => (
+                pushed_wait(commit, &format!("Merge {base} into {branch}")),
+                Waiting::Github,
+            ),
+            None => (
+                posted.lines().next().unwrap_or_default().to_owned(),
+                Waiting::Person,
+            ),
+        };
+        self.pull_round_ended(id, task_id, opened, &wait, kind, &posted);
         head
     }
 
@@ -6543,6 +6750,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         share: &Share,
         wt: &Worktree,
         work: PullTask<'_>,
+        round: &str,
         signed: &Evidence,
         retry: &mut RetryRound,
         check_timeout: Duration,
@@ -6585,6 +6793,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             })
             .collect::<Result<Vec<_>>>()?;
+        let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
                 let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
@@ -6598,11 +6807,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     "merge resolution",
                 )
             }
-            PullTask::Ci(prompt) => (
-                prompt.to_owned(),
-                "fixing a failed pull request check",
-                "CI fix",
-            ),
+            PullTask::Ci(prompt, check) => {
+                failed_check = format!("fixing failed check `{check}`");
+                (prompt.to_owned(), failed_check.as_str(), "CI fix")
+            }
             PullTask::Reviews(threads) => (
                 reviews::prompt(threads),
                 "addressing pull request review comments",
@@ -6643,7 +6851,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     attempts: Some(attempts),
                     ..Progress::new(
                         Phase::Running,
-                        format!("attempt {used} of {attempts}: the model is {action}"),
+                        format!("{round} · attempt {used} of {attempts}: the model is {action}"),
                     )
                 };
                 self.send_progress(id, task_id, progress.clone());
@@ -6803,7 +7011,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     format!("Checks passed: {}.", conflicts_named(&task.checks))
                 };
                 let ci_reason = match work {
-                    PullTask::Ci(_) => FailedCheck::fix_reason(&ran.output),
+                    PullTask::Ci(..) => FailedCheck::fix_reason(&ran.output),
                     _ => None,
                 };
                 return Ok(VerifiedPullTask {
@@ -8461,7 +8669,11 @@ async fn run_connection(
                 Message::Goodbye => break,
                 Message::Chat { from, text } => inner.with_chat_allowlist(|allowed| {
                     if allowed(&peer_id) {
-                        let _ = inner.events.send(Event::Chat { from, text });
+                        let _ = inner.events.send(Event::Chat {
+                            from,
+                            text,
+                            peer: peer_id,
+                        });
                     }
                 }),
                 Message::PrivateChat { recipients, text } => {

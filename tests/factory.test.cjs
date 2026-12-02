@@ -391,6 +391,7 @@ const sandbox = {
     box.textContent = text;
     return box;
   },
+  avatar: () => new Element("span"),
   setTimeout,
   clearTimeout,
   console,

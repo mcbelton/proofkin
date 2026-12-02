@@ -2354,6 +2354,17 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                 continue;
             }
         };
+        if e.is_automatic_merge() {
+            // Not a task: the boss merged a plan's pull request.
+            println!(
+                "{:<20} {}",
+                timestamp(e.ts_ms),
+                e.origin
+                    .as_deref()
+                    .unwrap_or("The boss merged a pull request.")
+            );
+            continue;
+        }
         let access = e.access.map_or("-".to_owned(), |a| a.to_string());
         let outcome = serde_json::to_value(e.outcome)?;
         println!(
@@ -6561,7 +6572,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         ),
                     }
                 }
-                Event::Chat { from, text } => println!("<{from}> {text}"),
+                Event::Chat { from, text, .. } => println!("<{from}> {text}"),
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerControl { warn: _, text } => println!("{text}"),

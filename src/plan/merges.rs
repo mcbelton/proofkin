@@ -14,7 +14,7 @@ use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{GithubCredentials, UnattendedPull};
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, Profile};
-use crate::protocol::{Phase, Progress, ReadyPullRequest};
+use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::retry::{PullWork, Watching};
 use crate::resume::ContinuedPull;
 use crate::tracker::GhApi;
@@ -324,8 +324,11 @@ async fn merge_for_owner(
         |run| format!("step {step} of run {run}"),
     );
     let text = format!(
-        "The boss automatically merged {} for its owner ({location}, head {}, GitHub account {}).",
-        ready.url, ready.head, creds.user
+        "{}{} for its owner ({location}, head {}, GitHub account {}).",
+        crate::audit::MERGE_RECORD,
+        ready.url,
+        ready.head,
+        creds.user
     );
     let mut entry = AuditEntry::from_result(
         agent.name(),
@@ -337,6 +340,7 @@ async fn merge_for_owner(
         started,
     );
     entry.origin = Some(text.clone());
+    entry.automatic_merge = true;
     AuditLog::new(profile.audit_path()).record(&entry);
     let comment = creds
         .comment_on_pull_request(
@@ -354,10 +358,11 @@ async fn merge_for_owner(
     Ok(())
 }
 
-pub(super) fn watch_progress(pull: &ContinuedPull, text: &str) -> Progress {
+pub(super) fn watch_progress(pull: &ContinuedPull, text: &str, waiting: Waiting) -> Progress {
     let pr = &pull.request.pull;
     Progress {
         pull: Some(pr.clone()),
+        waiting: Some(waiting),
         ..Progress::new(
             Phase::PullRequest,
             format!("pull request #{}: {text} ({})", pr.number, pr.url),
@@ -422,9 +427,9 @@ pub(super) async fn watch_without_peer(
         }
     });
     let mut last = String::new();
-    let mut waiting = |text: String| {
+    let mut waiting = |text: String, kind: Waiting| {
         if last != text {
-            report(watch_progress(pull, &text));
+            report(watch_progress(pull, &text, kind));
             last = text;
         }
     };
@@ -442,15 +447,18 @@ pub(super) async fn watch_without_peer(
         match checked {
             Ok((creds, UnattendedPull::Merged, _)) => break (true, false, creds),
             Ok((creds, UnattendedPull::Closed, _)) => break (false, false, creds),
-            Ok((_, UnattendedPull::Waiting(why), _)) => waiting(why.into()),
+            Ok((_, UnattendedPull::Waiting(why), _)) => waiting(why.into(), Waiting::Github),
             Ok((creds, UnattendedPull::Ready { id, ready }, mode)) => {
                 let approved = *approved.borrow();
                 if step.merge_owner || mode == PlanMerge::Owner {
-                    waiting("ready for you to merge".into());
+                    waiting("ready for you to merge".into(), Waiting::Merge);
                 } else if !approved {
-                    waiting("ready to merge; the boss is waiting for the plan's sign-offs".into());
+                    waiting(
+                        "ready to merge; the boss is waiting for the plan's sign-offs".into(),
+                        Waiting::Signoff,
+                    );
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
-                    waiting(note.clone());
+                    waiting(note.clone(), Waiting::Merge);
                 } else {
                     sent.merge_attempts.insert(ready.head.clone(),
                         "the boss's previous merge attempt was interrupted; the merge is left to you".into());
@@ -480,15 +488,18 @@ pub(super) async fn watch_without_peer(
                             );
                             sent.merge_attempts.insert(ready.head, note.clone());
                             keep(ctx, &step.id, &sent);
-                            waiting(note);
+                            waiting(note, Waiting::Merge);
                         }
                     }
                 }
             }
-            Err(error) => waiting(format!(
-                "{}; waiting for {from}, another peer with the repository, or a person",
-                waiting_reason(&error)
-            )),
+            Err(error) => waiting(
+                format!(
+                    "{}; waiting for {from}, another peer with the repository, or a person",
+                    waiting_reason(&error)
+                ),
+                Waiting::Person,
+            ),
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
     };

@@ -32,6 +32,13 @@ async function loadWorkers(accounts = false) {
     folders: w.folders,
   });
   renderWorkers();
+  // Whether an agent is a digital worker gives its avatar's shape: this agent's, and the
+  // peers' and squad members' this agent owns.
+  renderMeAvatar();
+  if (state.me) {
+    renderPeers();
+    renderSquads();
+  }
 }
 
 function workerOnline(w) {
@@ -60,6 +67,8 @@ function workerStatus(w) {
 
 function renderWorkers() {
   if (!workerState.loaded) return;
+  // An open availability menu stays put: the list redraws once it closes.
+  if (deferWhileMenuOpen([$("#worker-list")], renderWorkers)) return;
   const list = $("#worker-list");
   $("#add-worker-btn").hidden = !workerState.canOwn;
   if (!workerState.canOwn) {
@@ -89,7 +98,7 @@ function workerNode(w) {
   const p = w.process ?? {};
   const release = w.release;
   return el("li", { class: "worker", "data-worker": w.name },
-    avatar(w.name, workerOnline(w)),
+    avatar({ id: w.id, key: w.id ?? `worker:${w.name}`, kind: "worker" }, workerOnline(w)),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: w.name }), el("span", { class: `status ${kind}`, text })),
       workerOnline(w) && w.paused ? el("span", { class: "role", text: "Paused: not taking new work" }) : null,

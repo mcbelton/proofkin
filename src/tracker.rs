@@ -2198,11 +2198,21 @@ impl Tracker {
                         .collect()
                 })
                 .unwrap_or_default(),
+            labels: v
+                .pointer("/labels/nodes")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|n| n.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
 
-const ITEM_ISSUE: &str = "number title url state repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } }";
+const ITEM_ISSUE: &str = "number title url state repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } } labels(first: 20) { nodes { name } }";
 
 /// Which of the repository's issues and pull requests [`Tracker::add_to_board`] puts
 /// on the board.
@@ -2503,6 +2513,8 @@ pub struct Item {
     pub sub_issues: Option<(u64, u64)>,
     /// Pull requests that close it.
     pub pull_requests: Vec<u64>,
+    /// Its labels (an issue's), so a plan for it can take its kind.
+    pub labels: Vec<String>,
 }
 
 /// Checks a repository and optional board before linking it. A board that doesn't
@@ -6090,6 +6102,25 @@ mod tests {
         assert!(
             err.starts_with("there is no issue #99 in acme/app"),
             "{err}"
+        );
+    }
+
+    /// A board item (or an open issue) says its labels, so a plan for it can take its kind.
+    #[tokio::test]
+    async fn board_items_say_their_labels() {
+        let tracker = Tracker::connect(Fake::with(&[]), config()).await.unwrap();
+        let issue = json!({ "number": 7, "title": "Crash on start", "state": "OPEN",
+                            "labels": { "nodes": [{ "name": "bug" }, { "name": "p1" }] } });
+        assert_eq!(
+            tracker.item(&issue, None, None, "Issue").labels,
+            ["bug", "p1"]
+        );
+        let draft = json!({ "title": "An idea" });
+        assert!(
+            tracker
+                .item(&draft, None, None, "DraftIssue")
+                .labels
+                .is_empty()
         );
     }
 

@@ -80,6 +80,10 @@ pub struct PullRequestAsk {
     /// Follow this PR only; never push the original branch or open a pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<Box<PullTakeover>>,
+    /// The boss that asked merges it on its own once it's green (`plan_merge auto`, and the
+    /// step doesn't say `merge=owner`): the step says so instead of leaving it to a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boss_merges: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1024,6 +1028,7 @@ mod tests {
             draft: false,
             retry_profile: None,
             takeover: None,
+            boss_merges: false,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

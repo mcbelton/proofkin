@@ -1,8 +1,10 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 
 const app = fs.readFileSync(process.argv[2], "utf8");
+const menu = fs.readFileSync(path.join(path.dirname(process.argv[2]), "menu.js"), "utf8");
 const start = app.indexOf("function availabilityNotice(");
 const end = app.indexOf("function resolvedRefusal(", start);
 assert(start >= 0 && end > start, "read the web UI's connected peer cards");
@@ -14,13 +16,17 @@ const list = () => ({
   setAttribute() {},
 });
 const peers = list();
-const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": list() };
+const trust = list();
+const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": trust };
 const state = { peers: [], trusted: [], tasks: [] };
-const renderPeers = vm.runInNewContext(`${app.slice(start, end)};renderPeers`, {
+const renderPeers = vm.runInNewContext(`${menu};${app.slice(start, end)};renderPeers`, {
   state,
   $: (sel) => elements[sel],
   el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
   avatar: () => null,
+  icon: () => null,
+  ICONS: {},
+  ACCESS_SHORT: { "workspace-write": "Edit files" },
   providerLabel: (provider) => provider,
   hideResolvedRefusals() {},
   renderTaskOptions() {},
@@ -48,4 +54,18 @@ for (const [peer, buttons] of [
   renderPeers();
   assert.deepEqual(pauseButtons(peers.rows[0]), buttons);
 }
-console.log("ok: peer cards limit local Pause to peers that accept work, and keep Resume");
+
+// The allowlist: a peer that may run tasks here says so, with its access, limit and folders;
+// the others only chat, which the card says once (no "Chat only" on each row).
+const text = (node) => typeof node === "string" ? node : (node.attrs.text ?? "") + node.children.map(text).join("");
+state.peers = [];
+state.trusted = [
+  { id: "t1", name: "teammate", connected: true, can_delegate: true, access: "workspace-write", tasks_per_hour: 6, shares: ["app"] },
+  { id: "t2", name: "devbox", connected: false, can_delegate: false },
+];
+renderPeers();
+const [teammate, devbox] = trust.rows.map(text);
+assert.match(teammate, /^teammateConnectedRuns tasks here: Edit files · 6\/h in app/);
+assert.doesNotMatch(devbox, /tasks|Chat only/);
+assert.deepEqual(pauseButtons(trust.rows[1]), ["Pause devbox for this agent"]);
+console.log("ok: peer cards limit local Pause to peers that accept work, and keep Resume; the allowlist says who runs tasks here");

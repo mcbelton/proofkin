@@ -29,6 +29,8 @@ its definition of done.
   window's height beside the sidebar and stays in view (sticky), so its composer is
   always on screen; no region gets a fixed share of the viewport that can squeeze
   another. On phones (760 px and less) one column: conversation, panels, then sidebar.
+  The feed scrolls in itself and the composer stays short (the conversation picker on
+  one line with its label, no keyboard hint), so both fit the first screen.
 - The composer never hides its text box or its main button: long helper content
   (the plan explainer) is collapsed by default, remembers whether its owner opened
   it, and the composer scrolls inside itself rather than overflowing.
@@ -59,11 +61,35 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   on the right; Cancel to its left. Labels are verbs with an object ("Import
   plugin", "Save changes"). `.danger` for destructive actions. While a request
   runs, the button is disabled and says so ("Importing…").
-- **Status chips** (`.status`): Running, Done or Passed, Failed, Paused or Skipped,
-  Cancelled. Text always, color second.
+- **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
+  Skipped, Cancelled. Text always, color second. Running means work happens for it now
+  (a model or a check); a step that only waits for something outside its peer (GitHub, the
+  merge, a person, a sign-off), or for a free task slot on it, says Waiting, with what for
+  in its tooltip.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
-  the item, not hidden in menus.
+  the item, not hidden in menus. A peer's title line is its name and what it is doing (its
+  load badge); meta lines are muted, never link-colored, and a long description shows two
+  lines with **More**.
+- **Avatars** (`avatar()` in `app.js`, `ui/avatars.js`): every agent, digital worker, squad
+  and factory agent has one, drawn in the page from its key: a mirrored 5×5 pattern on a
+  gradient of two near hues. An agent's key is its endpoint id, so its avatar is the same in
+  every agent's web UI and a name can't copy it; a chat message's avatar is the key it came
+  from. The shape says what it is: circles for agents, hexagons for digital workers and
+  factory agents, rounded squares for squads. It is decorative (`aria-hidden`): the name is
+  always beside it, and presence is also said in words. Never an image from a peer.
+- **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
+  a line saying what they do (a peer's or digital worker's **Availability**). The button
+  names the setting, not its value; the menu checks the current choice, disables the ones
+  that don't apply, and opens above the page (it never clips in a scrolling panel). Arrow
+  keys, Home and End move; Escape closes and focus goes back to the button. A list doesn't
+  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions.
+- **Activity feed:** messages are bubbles; notices are left-aligned rows: a mark of their
+  kind (warnings and errors tinted too), their words, then their time. A long notice shows
+  its start, cut at a word, with **Show more**. Notices link only the GitHub issues and pull
+  requests they name, in short (*acme/app#712*), and evidence runs, which open in the page;
+  commits show their first 10 characters with the rest in the tooltip. **All**,
+  **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
 - **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The
@@ -85,7 +111,9 @@ Every list and panel defines three states:
 
 **Live work:** work running on a peer says what it is doing now, in a line under
 its status ("waiting for a free slot on worker (next in line)", "attempt 2 of 3:
-…"), not only "Running". A group of work (a plan, a team run) is one card: a bar
+…"), not only "Running". A repeated round says which it is ("CI fix 2 of 2 · attempt 1
+of 2"). Under the status line, a model's activity shows only while a model works; while
+the work waits, the line says since when. A group of work (a plan, a team run) is one card: a bar
 of its parts' states, the parts in the order they can run, and one Cancel for the
 whole group. A peer's load is a badge ("idle", "1/2 busy · 1 waiting") with the
 details in its tooltip. Updates replace text in place: they never move focus or
