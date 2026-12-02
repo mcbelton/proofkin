@@ -1123,14 +1123,14 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .plan-track { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--muted); }
 .plan-track .track-field { display: grid; gap: 3px; max-width: 100%; }
 .plan-track .track-field[hidden] { display: none; }
-.plan-track select, .plan-track input { font-size: 12.5px; padding: 3px 6px; }
+.plan-track select, .plan-track input[type="text"] { font-size: 12.5px; padding: 3px 6px; }
 /* What running the plan does on GitHub, under the choice. */
 .plan-track-note { flex-basis: 100%; margin: 0; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .plan-track-note.warn { color: var(--warn); }
 .editor-foot .plan-track { flex: 1 1 320px; min-width: 0; margin: 0; }
 .plan-models, .plan-kind { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; min-width: 0; color: var(--muted); }
 .plan-models label, .plan-kind label { display: grid; gap: 3px; min-width: 0; }
-.plan-models select, .plan-models input, .plan-kind select { font-size: 12.5px; padding: 3px 6px; min-width: 0; max-width: 100%; }
+.plan-models select, .plan-models input[type="text"], .plan-kind select { font-size: 12.5px; padding: 3px 6px; min-width: 0; max-width: 100%; }
 .plan-models p, .plan-kind p { flex-basis: 100%; margin: 0; }
 .editor-foot .plan-models { flex: 1 1 270px; }
 .editor-foot .plan-kind { flex: 0 1 240px; }
