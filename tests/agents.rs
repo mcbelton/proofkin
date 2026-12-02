@@ -2214,22 +2214,50 @@ async fn background_worker(
     access: Access,
     audit: &Path,
 ) -> (Agent, Agent, UnboundedReceiver<Background>) {
+    background_worker_with_shares(&[("app", folder, access, worktrees)], audit, None).await
+}
+
+async fn background_worker_with_shares(
+    shares: &[(&str, &Path, Access, bool)],
+    audit: &Path,
+    worktrees_dir: Option<PathBuf>,
+) -> (Agent, Agent, UnboundedReceiver<Background>) {
     let (spawned, background) = mpsc::unbounded_channel();
     let mut worker = Node::new("worker");
     let mut boss = Node::new("boss");
     mutual(&mut worker, &mut boss);
-    let bridge = (!worktrees).then(|| {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_bridge.mjs");
-        Bridge::spawn_node(&script, Default::default()).unwrap()
-    });
+    // Plain-folder sweeps only see provider descendants, so in mixed tests both
+    // kinds of task must spawn through the same bridge.
+    let bridge = shares
+        .iter()
+        .any(|&(_, _, _, worktrees)| !worktrees)
+        .then(|| {
+            let script =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_bridge.mjs");
+            Bridge::spawn_node(&script, Default::default()).unwrap()
+        });
     worker.executor = Some(Arc::new(BackgroundModel { spawned, bridge }));
     worker.audit = Some(Arc::new(AuditLog::new(audit.to_owned())));
-    worker
-        .shares
-        .add_with("app", folder, access, Default::default(), worktrees)
+    for &(name, folder, access, worktrees) in shares {
+        worker
+            .shares
+            .add_with(name, folder, access, Default::default(), worktrees)
+            .unwrap();
+    }
+    let names: Vec<_> = shares.iter().map(|&(name, _, _, _)| name).collect();
+    let access = shares
+        .iter()
+        .map(|&(_, _, access, _)| access)
+        .max()
         .unwrap();
-    worker.grant("boss", access, &["app"]);
-    let (worker, _events) = worker.start().await;
+    worker.grant("boss", access, &names);
+    let (worker, _events) = worker
+        .start_with(|config| {
+            if let Some(dir) = worktrees_dir {
+                config.worktrees_dir = dir;
+            }
+        })
+        .await;
     let (boss, _events) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -2242,8 +2270,8 @@ async fn background_from(started: &mut UnboundedReceiver<Background>) -> Backgro
     background
 }
 
-fn background_task() -> LlmTask {
-    LlmTask::new(Provider::Copilot, "leave a process running").in_share("app")
+fn background_task(share: &str) -> LlmTask {
+    LlmTask::new(Provider::Copilot, "leave a process running").in_share(share)
 }
 
 #[tokio::test]
@@ -2254,7 +2282,7 @@ async fn a_completed_task_stops_workspace_processes_before_reporting_its_result(
     let (worker, boss, mut started) =
         background_worker(repo.path(), true, Access::WorkspaceWrite, &audit).await;
     let task = boss
-        .send_task(worker.id(), background_task(), None)
+        .send_task(worker.id(), background_task("app"), None)
         .unwrap();
     let Background {
         workspace,
@@ -2288,7 +2316,7 @@ async fn a_cancelled_task_stops_workspace_processes_before_reporting_its_result(
     let audit = audit_dir.path().join("audit.jsonl");
     let (worker, boss, mut started) =
         background_worker(repo.path(), true, Access::WorkspaceWrite, &audit).await;
-    let request = background_task();
+    let request = background_task("app");
     let task = boss.send_task(worker.id(), request.clone(), None).unwrap();
     let task_id = task.task_id();
     let Background {
@@ -2322,7 +2350,7 @@ async fn workspace_cleanup_does_not_stop_a_process_outside_the_workspace() {
     let (worker, boss, mut started) =
         background_worker(repo.path(), true, Access::WorkspaceWrite, &audit).await;
     let task = boss
-        .send_task(worker.id(), background_task(), None)
+        .send_task(worker.id(), background_task("app"), None)
         .unwrap();
     let mut inside = background_from(&mut started).await;
     let outside = tempfile::Builder::new()
@@ -2348,7 +2376,7 @@ async fn a_read_only_task_in_a_plain_folder_leaves_unrelated_processes_alone() {
     let (worker, boss, mut started) =
         background_worker(folder.path(), false, Access::ReadOnly, &audit).await;
     let task = boss
-        .send_task(worker.id(), background_task(), None)
+        .send_task(worker.id(), background_task("app"), None)
         .unwrap();
     let mut provider_process = background_from(&mut started).await;
     let mut during = sleeping_process(folder.path());
@@ -2373,11 +2401,11 @@ async fn only_the_last_task_out_stops_processes_in_a_shared_folder() {
     let (worker, boss, mut started) =
         background_worker(folder.path(), false, Access::WorkspaceWrite, &audit).await;
     let first = boss
-        .send_task(worker.id(), background_task(), None)
+        .send_task(worker.id(), background_task("app"), None)
         .unwrap();
     let mut first_process = background_from(&mut started).await;
     let second = boss
-        .send_task(worker.id(), background_task(), None)
+        .send_task(worker.id(), background_task("app"), None)
         .unwrap();
     let mut second_process = background_from(&mut started).await;
 
@@ -2413,6 +2441,152 @@ async fn only_the_last_task_out_stops_processes_in_a_shared_folder() {
 }
 
 #[tokio::test]
+async fn nested_folder_cleanup_waits_when_the_outer_task_ends_first() {
+    let folder = tempfile::tempdir().unwrap();
+    let inner = folder.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    let audit = folder.path().join("audit.jsonl");
+    let (worker, boss, mut started) = background_worker_with_shares(
+        &[
+            ("outer", folder.path(), Access::ReadOnly, false),
+            ("app", &inner, Access::WorkspaceWrite, false),
+        ],
+        &audit,
+        None,
+    )
+    .await;
+    // The outer process is outside the inner folder and predates the inner task.
+    let outer_task = boss
+        .send_task(worker.id(), background_task("outer"), None)
+        .unwrap();
+    let mut outer_process = background_from(&mut started).await;
+    let inner_task = boss
+        .send_task(worker.id(), background_task("app"), None)
+        .unwrap();
+    let mut inner_process = background_from(&mut started).await;
+
+    outer_process.finish.send(()).unwrap();
+    let result = timeout(wait(), outer_task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert!(outer_process.child.running());
+    assert!(inner_process.child.running());
+    assert!(
+        AuditLog::read(&audit, 10).unwrap()[0]
+            .workspace_processes
+            .is_none()
+    );
+
+    let inner_id = inner_task.task_id();
+    inner_process.finish.send(()).unwrap();
+    let result = timeout(wait(), inner_task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert!(!outer_process.child.running());
+    assert!(!inner_process.child.running());
+    let entry = AuditLog::read(&audit, 10)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.task_id == inner_id)
+        .unwrap();
+    assert_eq!(entry.workspace_processes.unwrap().count, 2);
+}
+
+#[tokio::test]
+async fn nested_folder_cleanup_waits_when_the_inner_task_ends_first() {
+    let folder = tempfile::tempdir().unwrap();
+    // The outer task spawns in "nested", so its process is inside the inner share.
+    let inner = folder.path().join("nested");
+    std::fs::create_dir(&inner).unwrap();
+    let audit = folder.path().join("audit.jsonl");
+    let (worker, boss, mut started) = background_worker_with_shares(
+        &[
+            ("outer", folder.path(), Access::ReadOnly, false),
+            ("app", &inner, Access::WorkspaceWrite, false),
+        ],
+        &audit,
+        None,
+    )
+    .await;
+    let inner_task = boss
+        .send_task(worker.id(), background_task("app"), None)
+        .unwrap();
+    let mut inner_process = background_from(&mut started).await;
+    let outer_task = boss
+        .send_task(worker.id(), background_task("outer"), None)
+        .unwrap();
+    let mut outer_process = background_from(&mut started).await;
+
+    inner_process.finish.send(()).unwrap();
+    let result = timeout(wait(), inner_task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert!(outer_process.child.running());
+    assert!(inner_process.child.running());
+
+    outer_process.finish.send(()).unwrap();
+    let result = timeout(wait(), outer_task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert!(!outer_process.child.running());
+    assert!(!inner_process.child.running());
+}
+
+#[tokio::test]
+async fn plain_folder_cleanup_leaves_processes_in_an_active_worktree_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let worktrees_dir = folder.path().join(".proofkin-worktrees");
+    let audit = folder.path().join("audit.jsonl");
+    let (worker, boss, mut started) = background_worker_with_shares(
+        &[
+            ("outer", folder.path(), Access::ReadOnly, false),
+            ("app", repo.path(), Access::WorkspaceWrite, true),
+        ],
+        &audit,
+        Some(worktrees_dir.clone()),
+    )
+    .await;
+    let folder_task = boss
+        .send_task(worker.id(), background_task("outer"), None)
+        .unwrap();
+    let mut folder_process = background_from(&mut started).await;
+    let worktree_task = boss
+        .send_task(worker.id(), background_task("app"), None)
+        .unwrap();
+    let mut worktree_process = background_from(&mut started).await;
+    let worktree_path = worktree_process.workspace.canonicalize().unwrap();
+    assert!(worktree_path.starts_with(worktrees_dir.canonicalize().unwrap()));
+
+    folder_process.finish.send(()).unwrap();
+    let result = timeout(wait(), folder_task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert!(!folder_process.child.running());
+    assert!(worktree_process.child.running());
+    let entries = AuditLog::read(&audit, 10).unwrap();
+    assert_eq!(entries[0].workspace_processes.as_ref().unwrap().count, 1);
+
+    worktree_process.finish.send(()).unwrap();
+    let result = timeout(wait(), worktree_task.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert!(!worktree_process.child.running());
+}
+
+#[tokio::test]
 async fn shutdown_waits_for_served_tasks_to_stop_their_workspace_processes() {
     let repo = git_repo();
     let audit_dir = tempfile::tempdir().unwrap();
@@ -2420,7 +2594,7 @@ async fn shutdown_waits_for_served_tasks_to_stop_their_workspace_processes() {
     let (worker, boss, mut started) =
         background_worker(repo.path(), true, Access::WorkspaceWrite, &audit).await;
     let task = boss
-        .send_task(worker.id(), background_task(), None)
+        .send_task(worker.id(), background_task("app"), None)
         .unwrap();
     let Background {
         workspace,

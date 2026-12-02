@@ -4238,11 +4238,13 @@ its own worktree. It also ends their process trees before removing the worktree.
 the agent, its ancestors, and shared provider processes alone.
 
 In a folder used without a worktree (including read-only tasks), cleanup waits for the
-last task in that folder to end. A working directory in the folder is not enough: a
-process must have started during a task there and still descend through live parents
-from this agent's provider bridge or Copilot runtime. Other processes are left alone,
-including orphans whose parent has exited. The task's audit entry records how many
-eligible leftovers it found and their program names. Checks still stop their own process trees.
+last task in that folder, or in a folder inside it or containing it, to end. The cleanup
+covers all those folders. A working directory there is not enough: a process must have
+started during a task in the group and still descend through live parents from this
+agent's provider bridge or Copilot runtime. Processes working inside an active worktree
+are left for that worktree's own cleanup. Unrelated processes are left alone, including
+orphans whose parent has exited. The task's audit entry records how many eligible
+leftovers it found and their program names. Checks still stop their own process trees.
 
 Limits to know:
 
