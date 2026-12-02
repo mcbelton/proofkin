@@ -260,18 +260,61 @@ async function api(path, options = {}) {
 // ---------- state ----------
 const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
 
-function hue(text) {
-  let h = 0;
-  for (const ch of text) h = (h * 31 + ch.codePointAt(0)) % 360;
-  return h;
+/** The SVG element `tag`, with `attrs` and `children` (SVG lives in its own namespace). */
+function svgNode(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
 }
-function avatar(name, online) {
-  const node = el("span", { class: "avatar", "aria-hidden": "true" },
-    (name[0] || "?").toUpperCase(),
+/** Whether the agent with endpoint id `id` is a digital worker or not, as far as this page
+ * knows: this agent, a connected peer, or one of this agent's own digital workers. */
+function agentKind(id) {
+  if (!id) return "agent";
+  const workers = typeof workerState === "undefined" ? null : workerState;
+  if (id === state.me?.id) return workers?.owner ? "worker" : "agent";
+  const peer = state.peers?.find((p) => p.id === id);
+  if (peer) return peer.owner ? "worker" : "agent";
+  return workers?.list?.some((w) => w.id === id) ? "worker" : "agent";
+}
+/** The picture of an agent (`id`, its endpoint id), or of a squad or factory agent (`key`):
+ * drawn from its key (ui/avatars.js), with its presence when `online` is given. Its `kind`
+ * gives its shape: agents are circles, digital workers and factory agents hexagons, squads
+ * rounded squares. It's decorative: its name is always beside it. */
+function avatar({ id, key = id, kind = agentKind(id) }, online, size) {
+  const design = avatars.design(key ?? "");
+  const node = el("span", { class: size ? `avatar ${size}` : "avatar", "data-kind": kind, "aria-hidden": "true" },
+    el("span", { class: "avatar-face" },
+      svgNode("svg", { viewBox: "0 0 8 8" }, svgNode("path", { d: avatars.glyph(design.cells) }))),
     online === undefined ? null : el("span", { class: `presence${online ? " on" : ""}` }));
   // CSSOM, not a style attribute: the page's CSP forbids inline style attributes.
-  node.style.setProperty("--hue", String(hue(name)));
+  for (const [n, [hue, light]] of [["1", design.from], ["2", design.to]]) {
+    node.style.setProperty(`--h${n}`, String(hue));
+    node.style.setProperty(`--l${n}`, `${light}%`);
+  }
   return node;
+}
+let shownFavicon = null;
+/** This agent's avatar beside its name, and as the tab's icon: tabs of different agents
+ * (a boss, its workers, a devbox) stand apart. */
+function renderMeAvatar() {
+  const me = state.me;
+  if (!me) return;
+  const kind = agentKind(me.id);
+  $("#me-avatar").replaceChildren(avatar({ id: me.id, kind }));
+  if (shownFavicon === `${kind} ${me.id}`) return;
+  shownFavicon = `${kind} ${me.id}`;
+  const design = avatars.design(me.id);
+  const color = ([hue, light]) => `hsl(${hue} 70% ${light}%)`;
+  const icon = svgNode("svg", { xmlns: "http://www.w3.org/2000/svg", viewBox: "0 0 8 8" },
+    svgNode("defs", {}, svgNode("linearGradient", { id: "g", x2: "1", y2: "1" },
+      svgNode("stop", { offset: "0", "stop-color": color(design.from) }),
+      svgNode("stop", { offset: "1", "stop-color": color(design.to) }))),
+    kind === "worker"
+      ? svgNode("polygon", { points: "4,0 7.46,2 7.46,6 4,8 0.54,6 0.54,2", fill: "url(#g)" })
+      : svgNode("circle", { cx: "4", cy: "4", r: "4", fill: "url(#g)" }),
+    svgNode("path", { d: avatars.glyph(design.cells), fill: "#fff" }));
+  $("#favicon").href = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(icon))}`;
 }
 function providerLabel(p) {
   return { copilot: "Copilot", claude: "Claude", codex: "Codex" }[p] || p;
@@ -375,6 +418,7 @@ function renderMe() {
   if (!me) return;
   document.title = `${me.name} · Proofkin`;
   $("#me-name").textContent = me.name;
+  renderMeAvatar();
   const idChip = $("#me-id");
   idChip.textContent = me.short;
   idChip.title = `Endpoint id ${me.id} (click to copy)`;
@@ -723,7 +767,7 @@ function renderPeers() {
     ].filter(Boolean);
     // A title line (its name and what it's doing), a meta line, then what it is, then actions.
     list.append(el("li", { class: "peer" },
-      avatar(p.name, !p.availability?.standby),
+      avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: p.name, title: p.name }),
@@ -743,7 +787,7 @@ function renderPeers() {
           ? "Upgrading when idle" : "Installing upgrade" }) : null,
         p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
           p.upgrade_requests
-            ? ["To let this boss upgrade it, run ", el("code", { text: `proofkin peers upgrades ${state.me.name} on` }), " on its machine."]
+            ? ["On its machine, run ", el("code", { text: `proofkin peers upgrades ${state.me.name} on` }), " to let this boss upgrade it."]
             : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
           : null,
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
@@ -758,7 +802,7 @@ function renderPeers() {
   }
   for (const t of state.trusted) {
     trust.append(el("li", { class: "peer" },
-      avatar(t.name, t.connected),
+      avatar({ id: t.id }, t.connected),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: t.name, title: t.name }),
@@ -848,10 +892,15 @@ function refusalActions(peer) {
 
 function feedNode(item) {
   if (item.kind === "chat") {
+    // Its avatar is the sending peer's, from the key it connected with. A public message's name
+    // is the one the sender gives: when it isn't the name you allowlisted that peer as, say so.
+    const id = item.from_id ?? state.trusted?.find((t) => t.name === item.from)?.id;
+    const listed = item.private || !item.from_id ? null : state.trusted?.find((t) => t.id === item.from_id)?.name;
+    const from = listed && listed !== item.from ? `${item.from} (allowlisted as ${listed})` : item.from;
     return el("div", { class: `msg${item.self ? " self" : ""}` },
-      item.self ? null : avatar(item.from),
+      item.self ? null : avatar({ id, key: id ?? item.from }),
       el("div", { class: "msg-body" },
-        el("div", { class: "meta" }, item.self ? "You" : item.from, " · ", el("time", { text: stamp(item.ts) })),
+        el("div", { class: "meta" }, item.self ? "You" : from, " · ", el("time", { text: stamp(item.ts) })),
         el("div", { class: "bubble", text: item.text })));
   }
   const sleepWarning = item.action === "keep-awake-on-battery";
@@ -1344,7 +1393,7 @@ function renderPrivateFeed(jump = false) {
   feed.replaceChildren();
   for (const item of chat.history.values()) {
     if (chatKey(item.members) !== chat.active) continue;
-    feed.append(feedNode({ kind: "chat", from: chatName(item.from), self: item.from === state.me?.id, text: item.text, ts: item.ts }));
+    feed.append(feedNode({ kind: "chat", private: true, from: chatName(item.from), from_id: item.from, self: item.from === state.me?.id, text: item.text, ts: item.ts }));
   }
   if (!feed.children.length) feed.append(el("div", { class: "feed-empty", text: "No messages in this private conversation yet." }));
   if (jump || nearBottom) feed.scrollTop = feed.scrollHeight;
@@ -1937,24 +1986,10 @@ function renderSquads() {
     // A squad of your own named any, saved before #any was built in, hides it: it can only go.
     const hides = !s.built_in && s.name === "any";
     list.append(el("li", { class: "squad" },
+      avatar({ key: `squad:${s.name}`, kind: "squad" }),
       el("div", { class: "who" },
         el("span", { class: "name", text: `#${s.name}` }),
         el("span", { class: "sub", text: squadOnline(s) }),
-        el("ul", { class: "squad-members" }, ...s.members.map((m, i) => {
-          const known = takes[i];
-          const activity = m.online || m.paused ? peerState(known?.peer ?? m, state.tasks) : null;
-          const runs = known?.about.takes
-            ? ` · ${known.peer.capabilities.map(providerLabel).join(", ") || "team steps"}` : "";
-          return el("li", {},
-            el("span", { class: `dot${m.online ? " on" : ""}`, "aria-hidden": "true" }),
-            el("span", { text: m.name }),
-            el("span", { class: "muted small", title: activity?.title,
-              text: `${m.online ? "" : " · offline"}${activity ? ` · ${activity.squad}${runs}` : ""}`,
-            }),
-            known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null,
-            // How long its checks typically take, by folder, as your evidence runs say: steps with checks go to the member that finishes them.
-            m.checks ? el("span", { class: "squad-times muted small", text: `Typical check times ${m.checks}` }) : null);
-        })),
         none ? el("span", { class: "warn-text small", text: "No online member can take its steps now." }) : null,
         hides ? el("span", { class: "warn-text small", text: "Saved before #any was built in: it hides the built-in #any (every peer on your allowlist). Remove it to use that one." }) : null),
       // #any is built in and follows your allowlist: there is nothing to change or remove.
@@ -1968,7 +2003,25 @@ function renderSquads() {
           el("button", {
             type: "button", class: "icon-btn", title: `Remove squad ${s.name}`, "aria-label": `Remove squad ${s.name}`,
             onclick: () => removeSquad(s.name),
-          }, icon(ICONS.trash)))));
+          }, icon(ICONS.trash))),
+      // Its members, under it the card's full width.
+      el("ul", { class: "squad-members" }, ...s.members.map((m, i) => {
+        const known = takes[i];
+        const activity = m.online || m.paused ? peerState(known?.peer ?? m, state.tasks) : null;
+        const runs = known?.about.takes
+          ? ` · ${known.peer.capabilities.map(providerLabel).join(", ") || "team steps"}` : "";
+        // Members are named as on your allowlist, where each name is one peer.
+        const id = state.trusted?.find((t) => t.name === m.name)?.id;
+        return el("li", {},
+          avatar({ id, key: id ?? m.name }, m.online, "small"),
+          el("span", { text: m.name }),
+          el("span", { class: "muted small", title: activity?.title,
+            text: `${m.online ? "" : " · offline"}${activity ? ` · ${activity.squad}${runs}` : ""}`,
+          }),
+          known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null,
+          // How long its checks typically take, by folder, as your evidence runs say: steps with checks go to the member that finishes them.
+          m.checks ? el("span", { class: "squad-times muted small", text: `Typical check times ${m.checks}` }) : null);
+      }))));
   }
   if (!squads.some((s) => !s.built_in)) {
     list.append(el("li", { class: "empty" }, "Group peers into squads of your own, then give a squad steps in a ",

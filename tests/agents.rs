@@ -608,11 +608,12 @@ async fn peers_discover_each_other_via_gossip_and_chat() {
         event,
         Event::Chat {
             from: "b".into(),
-            text: "hello".into()
+            text: "hello".into(),
+            peer: b.id(),
         }
     );
 
-    let chat = |event: &Event| matches!(event, Event::Chat { from, text: _ } if from == "b");
+    let chat = |event: &Event| matches!(event, Event::Chat { from, .. } if from == "b");
     assert_eq!(next_matching(&mut a_events, chat).await, event);
 
     // Revocation applies immediately, and allowlisted peers don't get old chat
@@ -620,14 +621,14 @@ async fn peers_discover_each_other_via_gossip_and_chat() {
     assert!(b.remove_trusted("c"));
     assert_eq!(b.broadcast("still connected"), 1);
     assert!(
-        matches!(next_matching(&mut a_events, chat).await, Event::Chat { from: _, text } if text == "still connected")
+        matches!(next_matching(&mut a_events, chat).await, Event::Chat { text, .. } if text == "still connected")
     );
     wait_for_peers(&b, 1).await;
     late.connect(b.addr()).await.unwrap();
     wait_for_peers(&b, 2).await;
     assert_eq!(b.broadcast("now connected"), 2);
     assert!(
-        matches!(next_matching(&mut late_events, chat).await, Event::Chat { from: _, text } if text == "now connected")
+        matches!(next_matching(&mut late_events, chat).await, Event::Chat { text, .. } if text == "now connected")
     );
 }
 
@@ -646,10 +647,10 @@ async fn alerts_reach_teammates_who_connect_later() {
     let chat = |e: &Event| matches!(e, Event::Chat { .. });
     let mut held = Vec::new();
     for _ in 0..20 {
-        let Event::Chat { from, text } = next_matching(&mut b_events, chat).await else {
+        let Event::Chat { from, text, peer } = next_matching(&mut b_events, chat).await else {
             unreachable!()
         };
-        assert_eq!(from, "a");
+        assert_eq!((from.as_str(), peer), ("a", a.id()));
         held.push(text);
     }
     assert_eq!(
@@ -663,7 +664,8 @@ async fn alerts_reach_teammates_who_connect_later() {
         next_matching(&mut b_events, chat).await,
         Event::Chat {
             from: "a".into(),
-            text: "[a alert] api resolved".into()
+            text: "[a alert] api resolved".into(),
+            peer: a.id(),
         }
     );
 }
@@ -751,7 +753,8 @@ async fn simultaneous_dials_converge_on_one_connection() {
         event,
         Event::Chat {
             from: "a".into(),
-            text: "ping".into()
+            text: "ping".into(),
+            peer: a.id(),
         }
     );
 }

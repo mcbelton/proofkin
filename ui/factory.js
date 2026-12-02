@@ -112,7 +112,9 @@ function factoryNode(a) {
       ? el("span", { class: "badge neutral", title: `Published ${a.publication.versions.join(", ")} to ${a.publication.peers.join(", ")}`, text: `Published to ${factoryPlural(a.publication.peers.length, "peer", "peers")}` }) : null,
   ].filter(Boolean);
   return el("li", { class: "factory-agent", "data-agent": a.name },
-    avatar(a.name),
+    // Keyed by its publisher (this agent, unless it was imported) and name: the same agent
+    // looks the same in its publisher's list, the catalog and where it was imported.
+    avatar({ key: `agent:${a.imported?.publisher_id ?? state.me?.id}/${a.name}`, kind: "factory" }),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: a.name }),
         el("span", { class: `status ${a.state === "active" ? "done" : "waiting"}`, text: stateLabel })),

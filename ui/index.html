@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" id="theme-color" content="#f5f6f8">
   <title>Proofkin</title>
+  <link rel="icon" id="favicon" href="data:,">
   <link rel="stylesheet" href="/app.css">
   <script src="/plan-text.js" defer></script>
   <script src="/chat-audience.js" defer></script>
@@ -15,7 +16,8 @@
   <script src="/resume.js" defer></script>
   <script src="/m365.js" defer></script>
   <script src="/link.js" defer></script>
-<script src="/menu.js" defer></script>
+  <script src="/menu.js" defer></script>
+  <script src="/avatars.js" defer></script>
 <script src="/app.js" defer></script>
   <script src="/tools.js" defer></script>
 <script src="/plan-builder.js" defer></script>
@@ -51,6 +53,7 @@
       <span class="brand-name">Proofkin</span>
     </div>
     <div class="me" aria-label="This agent">
+      <span class="me-avatar" id="me-avatar"></span>
       <span class="me-name" id="me-name">…</span>
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>

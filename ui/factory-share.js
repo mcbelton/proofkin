@@ -385,7 +385,7 @@ function factoryCatalogItem(e) {
   const button = el("button", { type: "button", class: "btn small primary", "aria-label": `Import ${e.name} ${e.version} from ${e.publisher}` }, "Import");
   button.addEventListener("click", () => importFactoryEntry(e, accept.checked, button, error));
   return el("li", { class: "factory-agent", "data-entry": key },
-    avatar(e.name),
+    avatar({ key: `agent:${e.publisher_id}/${e.name}`, kind: "factory" }),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: `${e.name} ${e.version}` }),
         label ? el("span", { class: `status ${kind}`, text: label }) : null),

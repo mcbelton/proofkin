@@ -2299,16 +2299,28 @@
       "area": "web ui",
       "claim": "The allowlist changes what a peer may do in place (Change…: whether it may delegate, its hourly limit, its access level and its folders), keeping its name and addresses, and its Microsoft 365 grant unless the change sets it (WIQ-23): saved to peers.json and applied at once, a connected peer stays connected and learns its folders;       a folder this agent doesn't share, or a peer that isn't on the allowlist, is refused. A peer that may run tasks here says so on its row (Runs tasks here, with its access, hourly limit and folders); the card says once that the others may connect and chat.",
       "tests": [
-              "ui::delegate_only_agents_allowlist_chat_peers_from_the_ui",
-              "ui::peer_cards_offer_local_pause_only_for_work_and_keep_resume"
-            ]
-          },
-          {
-            "id": "UI-7",
-            "area": "web ui",
-            "claim": "The activity feed shows notices as rows (a mark of their kind, their words, their time) and messages as bubbles. A long notice shows its start, cut at a word, with Show more. The GitHub issues and pull requests a notice names link to GitHub in short (#492 for \"#492 (its URL)\", acme/app#712 for a bare URL), the evidence runs it names open in the page, and commits show their first 10 characters; nothing else links. All, Messages and Activity choose what the feed shows, remembered in the browser.",
-            "tests": [
-              "ui::feed_notices_link_github_and_runs_cut_long_text_and_filter"
+        "ui::delegate_only_agents_allowlist_chat_peers_from_the_ui",
+        "ui::peer_cards_offer_local_pause_only_for_work_and_keep_resume"
+      ]
+    },
+    {
+      "id": "UI-7",
+      "area": "web ui",
+      "claim": "The activity feed shows notices as rows (a mark of their kind, their words, their time) and messages as bubbles. A long notice shows its start, cut at a word, with Show more. The GitHub issues and pull requests a notice names link to GitHub in short (#492 for \"#492 (its URL)\", acme/app#712 for a bare URL), the evidence runs it names open in the page, and commits show their first 10 characters; nothing else links. All, Messages and Activity choose what the feed shows, remembered in the browser.",
+      "tests": [
+        "ui::feed_notices_link_github_and_runs_cut_long_text_and_filter"
+      ]
+    },
+    {
+      "id": "UI-8",
+      "area": "web ui",
+      "claim": "Every agent, digital worker, squad and factory agent in the web UI has an avatar drawn in the page from its key (an agent's endpoint id; a squad's name; a factory agent's publisher and name): a mirrored 5×5 pattern on a gradient of two near hues (no yellows), the same for the same key in every agent's web UI, and never an image from a peer. Agents are circles, digital workers and factory agents hexagons, squads rounded squares. A public chat message carries the endpoint id of the peer it arrived from (the event's peer, the feed item's from_id), so its avatar is the sender's whatever name it gives, and a name that isn't the one that peer was allowlisted as says so. The header and the tab's icon show this agent's own.",
+      "tests": [
+        "ui::avatars_are_unique_per_key_and_shaped_by_kind",
+        "ui::feed_notices_link_github_and_runs_cut_long_text_and_filter",
+        "ui::private_select_all_is_a_fixed_group_not_a_public_broadcast",
+        "agents::peers_discover_each_other_via_gossip_and_chat",
+        "agents::alerts_reach_teammates_who_connect_later"
       ]
     },
     {

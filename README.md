@@ -3329,6 +3329,14 @@ To sign out every tab, run `proofkin open --sign-out --profile me`, even if the 
 is stopped. It says how many sign-ins it forgot. Removing the profile's
 `ui-sessions.json` also signs them out. Afterward, use the current link to sign in again.
 
+- **Avatars**: every agent, digital worker, squad and factory agent has its own picture, a
+  mirrored pattern on a two-color gradient drawn from its key. An agent's key is its
+  endpoint id, so you see the same avatar for it in every agent's web UI, and a peer can't
+  take another's by copying its name. A chat message shows the avatar of the peer it came
+  from, and a sender's name that isn't the one you allowlisted it as says so (*belton-devbox
+  (allowlisted as worker3)*). Agents are circles, digital workers and factory agents
+  hexagons, squads rounded squares. The header and the browser tab show this agent's own,
+  so tabs of a boss, its workers and a devbox are easy to tell apart.
 - **Connected peers** with the providers they serve and how busy they are ("idle",
   "1/2 busy", "2/2 busy · 1 queued", or "waiting on GitHub"), live. Hover for the counts
   and your running tasks' latest progress; other agents' work is shown only as counts.

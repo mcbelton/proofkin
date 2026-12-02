@@ -356,6 +356,8 @@ pub enum Event {
     Chat {
         from: String,
         text: String,
+        /// The peer it came from, as connected: `from` is only the name it gives.
+        peer: EndpointId,
     },
     /// An owner-only message; never part of public chat or terminal logs.
     PrivateChat(PrivateChat),
@@ -8451,7 +8453,11 @@ async fn run_connection(
                 Message::Goodbye => break,
                 Message::Chat { from, text } => inner.with_chat_allowlist(|allowed| {
                     if allowed(&peer_id) {
-                        let _ = inner.events.send(Event::Chat { from, text });
+                        let _ = inner.events.send(Event::Chat {
+                            from,
+                            text,
+                            peer: peer_id,
+                        });
                     }
                 }),
                 Message::PrivateChat { recipients, text } => {

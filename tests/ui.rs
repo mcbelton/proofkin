@@ -1202,10 +1202,10 @@ async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
         .call("POST", "/api/chat", Some(json!({ "text": "public only" })))
         .await;
     assert_eq!(result.json()["sent"], 3);
-    assert_eq!(
-        next_chat_event(&mut alice_activity, true).await["text"],
-        "public only"
-    );
+    let public = next_chat_event(&mut alice_activity, true).await;
+    assert_eq!(public["text"], "public only");
+    // Its sender as connected, whatever name it gives: the page draws its avatar from it.
+    assert_eq!(public["from_id"], boss.id());
     let activity = alice.call("GET", "/api/state", None).await;
     assert!(!activity.body.contains("private select all"));
     assert!(!activity.body.contains("same group"));
@@ -9219,6 +9219,7 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(r#"<script src="/m365.js" defer>"#));
     assert!(page.contains(r#"<script src="/link.js" defer>"#));
     assert!(page.contains(r#"<script src="/menu.js" defer>"#));
+    assert!(page.contains(r#"<script src="/avatars.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-text.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-builder.js" defer>"#));
     assert!(page.contains(r#"<script src="/workers.js" defer>"#));
@@ -9329,6 +9330,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/m365.js",
         "/link.js",
         "/menu.js",
+        "/avatars.js",
         "/tools.js",
         "/plan-text.js",
         "/chat-audience.js",
@@ -9468,7 +9470,8 @@ fn the_feed_removes_ignored_refusals_but_keeps_allowlisted_ones_without_buttons(
 
 /// The feed's notices link the GitHub issues, pull requests and evidence runs they name, in
 /// short (and link nothing else), cut long text with Show more, and filter messages and
-/// activity (tests/feed_notices.test.cjs, run in node).
+/// activity; a public message's avatar is its sender's, and a name that isn't the one it was
+/// allowlisted as says so (tests/feed_notices.test.cjs, run in node).
 #[test]
 fn feed_notices_link_github_and_runs_cut_long_text_and_filter() {
     let cases =
@@ -9477,6 +9480,24 @@ fn feed_notices_link_github_and_runs_cut_long_text_and_filter() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the feed notice tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Each agent, digital worker, squad and factory agent has an avatar of its own, drawn from its
+/// key: the same every time, mirrored, two near hues, its shape from its kind; this agent's is
+/// also the tab's icon (tests/avatars.test.cjs, run in node).
+#[test]
+fn avatars_are_unique_per_key_and_shaped_by_kind() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/avatars.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the avatar tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

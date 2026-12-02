@@ -16,6 +16,7 @@ const el = (tag, attrs = {}, ...children) => ({
 const text = (n) => typeof n === "string" ? n : n.textContent ?? (n.attrs.text ?? "") + n.children.map(text).join("");
 const opened = [];
 const stored = new Map();
+const avatarsDrawn = [];
 const feed = { children: [], append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; }, querySelector: () => null };
 const context = {
   el, stamp: () => "now", state: { feed: [], ignored: [] },
@@ -23,7 +24,8 @@ const context = {
   openRun: (id) => opened.push(id),
   localStorage: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) },
   document: { querySelectorAll: () => [] },
-  $: () => feed, getStartedNode: () => null, avatar: () => null, icon: () => null, ICONS: {},
+  $: () => feed, getStartedNode: () => null, icon: () => null, ICONS: {},
+  avatar: (who) => { avatarsDrawn.push(JSON.stringify(who)); return null; },
   keepAwakeAction: () => null, resolvedRefusal: () => true, refusalActions: () => null,
 };
 const page = vm.runInNewContext(
@@ -78,4 +80,17 @@ page.setFeedShow("chat");
 assert.deepEqual(shown(), ["feed-empty"]);
 assert.match(text(feed.children[0]), /No messages yet/);
 
-console.log("ok: feed notices link GitHub and runs, cut long text and filter messages and activity");
+// A public message's avatar is its sender's: the key it connected with, which a name can't copy.
+// A name that isn't the one you allowlisted that peer as says so; private messages already use it.
+context.state.trusted = [{ id: "key-worker3", name: "worker3" }, { id: "key-devbox", name: "belton-devbox" }];
+// The message's meta line (its sender and time): the avatar is drawn separately, above.
+const sender = (item) => text(page.feedNode({ kind: "chat", text: "hi", ts: 1, ...item }).children[0].children[0]);
+assert.equal(sender({ from: "belton-devbox", from_id: "key-worker3" }), "belton-devbox (allowlisted as worker3) · now");
+assert.equal(avatarsDrawn.pop(), JSON.stringify({ id: "key-worker3", key: "key-worker3" }));
+assert.equal(sender({ from: "belton-devbox", from_id: "key-devbox" }), "belton-devbox · now");
+assert.equal(sender({ from: "worker3 (boss)", from_id: "key-worker3", private: true }), "worker3 (boss) · now");
+// A message from before agents said who sent it: the avatar of the peer allowlisted by that name.
+assert.equal(sender({ from: "worker3" }), "worker3 · now");
+assert.equal(avatarsDrawn.pop(), JSON.stringify({ id: "key-worker3", key: "key-worker3" }));
+
+console.log("ok: feed notices link GitHub and runs, cut long text and filter messages and activity; chat avatars are the sender's");

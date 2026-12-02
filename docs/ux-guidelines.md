@@ -66,6 +66,13 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   the item, not hidden in menus. A peer's title line is its name and what it is doing (its
   load badge); meta lines are muted, never link-colored, and a long description shows two
   lines with **More**.
+- **Avatars** (`avatar()` in `app.js`, `ui/avatars.js`): every agent, digital worker, squad
+  and factory agent has one, drawn in the page from its key: a mirrored 5×5 pattern on a
+  gradient of two near hues. An agent's key is its endpoint id, so its avatar is the same in
+  every agent's web UI and a name can't copy it; a chat message's avatar is the key it came
+  from. The shape says what it is: circles for agents, hexagons for digital workers and
+  factory agents, rounded squares for squads. It is decorative (`aria-hidden`): the name is
+  always beside it, and presence is also said in words. Never an image from a peer.
 - **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
   a line saying what they do (a peer's or digital worker's **Availability**). The button
   names the setting, not its value; the menu checks the current choice, disables the ones

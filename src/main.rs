@@ -6447,7 +6447,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
                         ),
                     }
                 }
-                Event::Chat { from, text } => println!("<{from}> {text}"),
+                Event::Chat { from, text, .. } => println!("<{from}> {text}"),
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerControl { warn: _, text } => println!("{text}"),

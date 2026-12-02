@@ -65,6 +65,7 @@ const RESUME_JS: &str = include_str!("../ui/resume.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const MENU_JS: &str = include_str!("../ui/menu.js");
+const AVATARS_JS: &str = include_str!("../ui/avatars.js");
 const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
@@ -1266,9 +1267,11 @@ async fn start_inner(
                         "peer": id.to_string(),
                     }));
                 }
-                Event::Chat { from, text } => pump.push_feed(
-                    json!({ "kind": "chat", "from": from, "text": text, "self": false }),
-                ),
+                // The page draws the sender's avatar from the peer it came from, so a name it
+                // gives can't look like another peer's.
+                Event::Chat { from, text, peer } => pump.push_feed(json!({
+                    "kind": "chat", "from": from, "from_id": peer.to_string(), "text": text, "self": false,
+                })),
                 Event::PrivateChat(message) => {
                     pump.private_chat.lock().unwrap().push(message);
                 }
@@ -1742,6 +1745,10 @@ async fn start_inner(
         .route(
             "/menu.js",
             get(|| async { asset("text/javascript; charset=utf-8", MENU_JS) }),
+        )
+        .route(
+            "/avatars.js",
+            get(|| async { asset("text/javascript; charset=utf-8", AVATARS_JS) }),
         )
         .route(
             "/plan-builder.js",
