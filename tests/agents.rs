@@ -4617,14 +4617,14 @@ impl PullRequests for FakePulls {
         Duration::from_millis(50)
     }
 
-    async fn update(&self, share: &str) -> anyhow::Result<proofkin::github::CloneUpdate> {
+    async fn update(
+        &self,
+        share: &str,
+        max_age: Duration,
+    ) -> anyhow::Result<proofkin::github::CloneUpdate> {
         let linked = self.linked.lock().unwrap().clone();
         match linked {
-            Some(repo) if repo.name == share => {
-                Self::account()
-                    .update_clone(&repo, proofkin::github::FETCH_AGE)
-                    .await
-            }
+            Some(repo) if repo.name == share => Self::account().update_clone(&repo, max_age).await,
             _ => Ok(proofkin::github::CloneUpdate::NotLinked),
         }
     }

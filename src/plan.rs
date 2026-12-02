@@ -1087,14 +1087,11 @@ impl Plan {
                     step.id
                 );
             }
-            let here = if matches!(step.target, Target::Squad(_)) {
-                sources
-            } else {
-                sources
-                    .into_iter()
-                    .filter(|s| s.target == step.target)
-                    .collect()
-            };
+            let here: Vec<_> = sources
+                .iter()
+                .copied()
+                .filter(|s| matches!(step.target, Target::Squad(_)) || s.target == step.target)
+                .collect();
             let ends = chain_ends(self, &here);
             if ends.len() > 1 {
                 bail!(
@@ -1105,6 +1102,26 @@ impl Plan {
                         .collect::<Vec<_>>()
                         .join(" and ")
                 );
+            }
+            let before = ancestors(self, &step.id);
+            for previous in previous_prs(self, step, &before) {
+                if !pr_sources(self, previous)
+                    .iter()
+                    .any(|work| same_pr_folder(work, step))
+                {
+                    continue;
+                }
+                if let Some(source) = sources
+                    .iter()
+                    .find(|s| !ancestors(self, &s.id).contains(&previous.id))
+                {
+                    bail!(
+                        "pull request step '{}' comes after step '{}' in {place}, but that work doesn't wait for pull request step '{}': run it after that pull request merges",
+                        step.id,
+                        source.id,
+                        previous.id
+                    );
+                }
             }
         }
         Ok(())
@@ -1616,9 +1633,11 @@ read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. S
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner] [title]`: opens a pull request \
-with the work of the steps before it in that folder, by the peer that holds its clone (the \
-folder must take pull request steps). With `pr #squad:folder`, the member that commits the \
-branch opens it. `reviewers=` (or `reviewer=`; at most 10, or `none`): who is asked to \
+with the work before it in that folder that isn't already covered by an earlier pull request \
+step it waits for. The peer that holds the clone opens it (the folder must take pull request \
+steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
+the member that commits the branch opens it. \
+`reviewers=` (or `reviewer=`; at most 10, or `none`): who is asked to \
 review it (default: those who signed off before it). `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
@@ -3848,19 +3867,38 @@ fn delegated_review(
     })
 }
 
-/// The steps whose work pull request step `pr` may open: those it waits for (directly or
-/// through others) that a model does in its folder, on its peer or on a squad (whose
-/// member may be its peer).
-fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
-    let before = ancestors(plan, &pr.id);
+/// A squad's member may be the peer that holds this folder.
+fn same_pr_folder(left: &Step, right: &Step) -> bool {
+    left.share == right.share
+        && (left.target == right.target
+            || matches!(left.target, Target::Squad(_))
+            || matches!(right.target, Target::Squad(_)))
+}
+
+fn previous_prs<'a>(
+    plan: &'a Plan,
+    pr: &Step,
+    before: &std::collections::BTreeSet<String>,
+) -> impl Iterator<Item = &'a Step> {
     plan.steps
         .iter()
-        .filter(|s| before.contains(&s.id) && s.runs_model())
-        .filter(|s| s.share == pr.share)
+        .filter(move |s| s.pr && before.contains(&s.id) && same_pr_folder(s, pr))
+}
+
+/// The model work this pull request waits for in its folder, minus work already covered
+/// by an earlier pull request it waits for in that folder.
+fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
+    let before = ancestors(plan, &pr.id);
+    let covered: Vec<_> = previous_prs(plan, pr, &before)
+        .map(|earlier| (earlier, ancestors(plan, &earlier.id)))
+        .collect();
+    plan.steps
+        .iter()
+        .filter(|s| before.contains(&s.id) && s.runs_model() && same_pr_folder(s, pr))
         .filter(|s| {
-            s.target == pr.target
-                || matches!(s.target, Target::Squad(_))
-                || matches!(pr.target, Target::Squad(_))
+            !covered
+                .iter()
+                .any(|(earlier, work)| work.contains(&s.id) && same_pr_folder(s, earlier))
         })
         .collect()
 }
@@ -6159,6 +6197,9 @@ pub(crate) async fn run_plan_reporting(
                     let mut task = LlmTask::new(step.provider, prompt.clone())
                         .with_checks(step.checks.clone(), step.attempts);
                     if step.runs_model() {
+                        let before = ancestors(plan, &step.id);
+                        task.refresh_before_start =
+                            plan.steps.iter().any(|s| s.pr && before.contains(&s.id));
                         task.work_required_by = plan.steps.iter().find_map(|later| {
                             let applies =
                                 later.runs_model() && later.apply.as_ref() == Some(&step.id);
@@ -8377,6 +8418,66 @@ send after ok @workiq apply=work",
         assert_eq!(
             problems(lead(true, Access::WorkspaceWrite)),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn pull_request_steps_cover_only_the_work_since_the_previous_pull_request() {
+        let plan = Plan::parse(concat!(
+            "pause @belton-devbox:proofkin Add pause\n",
+            "review after pause approve @me Sign off on pause\n",
+            "open-pr after review pr @belton-devbox:proofkin\n",
+            "control after open-pr @belton-devbox:proofkin Add control\n",
+            "review-control after control approve @me Sign off on control\n",
+            "open-pr-control after review-control pr @belton-devbox:proofkin",
+        ))
+        .unwrap();
+        for (pr, source) in [("open-pr", "pause"), ("open-pr-control", "control")] {
+            let step = plan.steps.iter().find(|step| step.id == pr).unwrap();
+            let sources = pr_sources(&plan, step);
+            assert_eq!(sources.len(), 1, "{pr}: {sources:?}");
+            assert_eq!(sources[0].id, source);
+        }
+    }
+
+    #[test]
+    fn a_pull_request_refuses_unordered_work_even_when_there_is_an_earlier_pull_request() {
+        for (text, why) in [
+            (
+                concat!(
+                    "pause @bob:app Add pause\n",
+                    "control @bob:app Add control\n",
+                    "ship after pause,control pr @bob:app",
+                ),
+                "steps pause and control that work in @bob:app on separate branches",
+            ),
+            (
+                concat!(
+                    "pause @bob:app Add pause\n",
+                    "open-pr after pause pr @bob:app\n",
+                    "control @bob:app Add control\n",
+                    "ship after open-pr,control pr @bob:app",
+                ),
+                "that work doesn't wait for pull request step 'open-pr'",
+            ),
+        ] {
+            let error = Plan::parse(text).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_second_pull_request_in_the_folder_needs_new_work() {
+        let error = Plan::parse(concat!(
+            "work @bob:app Add pause\n",
+            "ship after work pr @bob:app\n",
+            "repeat after ship pr @bob:app",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("'repeat' comes after no step that works in @bob:app"),
+            "{error}"
         );
     }
 
