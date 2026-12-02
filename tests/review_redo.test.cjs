@@ -7,7 +7,7 @@ const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), 
 const eol = String.fromCharCode(10);
 const declarations = ["el", "statusNode", "taskStatusText", "reviewText", "teamResult",
   "progressParts", "usageText", "taskActivityNode",
-  "stepRetryChoice", "stepRetryNode", "taskNode", "planNode"].map((name) => {
+  "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent", "planNode"].map((name) => {
   const start = `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
 });
