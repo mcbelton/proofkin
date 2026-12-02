@@ -597,6 +597,7 @@ fieldset.field { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-size: 13px; }
 .share-checks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
 .squad-check > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.squad-check-name { display: inline-flex; align-items: center; gap: 6px; }
 .squad-check .small { overflow-wrap: anywhere; }
 .spinner { width: 10px; height: 10px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

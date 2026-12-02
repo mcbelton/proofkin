@@ -2282,13 +2282,15 @@ function openSquadDialog(squad = null, opener = $("#add-squad-btn")) {
   name.readOnly = !!squad;
   const members = new Set((squad?.members ?? []).map((m) => m.name));
   // Each with what it takes: what it runs and where, or why no step can go to it.
-  const check = (value, label, about, warn, i) => el("label", { class: "check squad-check" },
+  const check = (value, label, about, warn, i, who, online) => el("label", { class: "check squad-check" },
     el("input", {
       type: "checkbox", value, "aria-labelledby": `squad-member-${i}`, "aria-describedby": `squad-member-about-${i}`,
       ...(members.has(value) ? { checked: "" } : {}),
     }),
     el("span", {},
-      el("span", { id: `squad-member-${i}`, text: label }),
+      el("span", { class: "squad-check-name" },
+        avatar(who, online, "small"),
+        el("span", { id: `squad-member-${i}`, text: label })),
       el("span", { id: `squad-member-about-${i}`, class: `small ${warn ? "warn-text" : "muted"}`, text: about })));
   // Members that left the allowlist stay listed, so they can be dropped.
   const gone = [...members].filter((m) => !state.trusted.some((t) => t.name === m));
@@ -2297,9 +2299,10 @@ function openSquadDialog(squad = null, opener = $("#add-squad-btn")) {
     ? [...state.trusted.map((t, i) => {
       const peer = state.peers.find((p) => p.id === t.id);
       const about = peer ? squadMember(peer, providerLabel) : null;
-      return check(t.name, t.name, about?.text ?? "offline: what it runs shows when it connects", about && !about.takes, i);
+      return check(t.name, t.name, about?.text ?? "offline: what it runs shows when it connects", about && !about.takes, i,
+        { id: t.id }, !!peer);
     }),
-    ...gone.map((m, i) => check(m, m, "not on the allowlist: it takes no steps", true, state.trusted.length + i))]
+    ...gone.map((m, i) => check(m, m, "not on the allowlist: it takes no steps", true, state.trusted.length + i, { key: m }))]
     : [el("span", { class: "muted small", text: "Add peers to the allowlist first." })]));
   $("#squad-dialog").showModal();
   (squad ? box.querySelector("input") ?? name : name).focus();
