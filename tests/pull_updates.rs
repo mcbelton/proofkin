@@ -1050,22 +1050,32 @@ impl StoppedPull<'_> {
             },
             |why| panic!("the boss gave up: {why}"),
         );
-        tokio::time::pause();
-        retrier.saved(run);
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(3599)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            launched.try_recv().is_err(),
-            "didn't give the worker its full hour"
-        );
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let ready = timeout(Duration::from_secs(3), launched.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::resume();
-        ready
+        // Fast-forward the retry timer without advancing the live peers' QUIC timers.
+        let run = run.clone();
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    retrier.saved(&run);
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(Duration::from_secs(3599)).await;
+                    tokio::task::yield_now().await;
+                    assert!(
+                        launched.try_recv().is_err(),
+                        "didn't give the worker its full hour"
+                    );
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    timeout(Duration::from_secs(3), launched.recv())
+                        .await
+                        .expect("automatic resume didn't launch after an hour")
+                        .expect("the retrier dropped the launch channel")
+                })
+        })
+        .await
+        .unwrap()
     }
 
     async fn check_unverified_receipt(&self, worker: &Agent, key: SecretKey, stopped: &RunRecord) {
