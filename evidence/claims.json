@@ -879,7 +879,7 @@
     {
       "id": "PR-3",
       "area": "plans",
-      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off is approved. It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
+      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off is approved. It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log, which marks it as a merge rather than a task: the web UI's audit log and proofkin audit show it as one, as they do entries recorded before the mark. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
       "tests": [
         "lib::protocol::pull_request_readiness_is_optional_on_the_wire",
         "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
@@ -891,7 +891,9 @@
         "pull_reviews::a_refused_ready_head_is_tried_once_but_the_next_ready_head_can_merge",
         "ui::the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes",
         "ui::merge_owner_is_the_only_merge_option_and_only_pull_request_steps_take_it",
-        "ui::the_plan_editor_keeps_plans_valid"
+        "ui::the_plan_editor_keeps_plans_valid",
+        "lib::audit::automatic_merges_are_known_by_their_flag_or_older_records_text",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
       ]
     },
     {
@@ -1572,6 +1574,20 @@
         "ui::standby_stops_the_agents_own_run_until_it_comes_online",
         "ui::peer_and_worker_menus_show_availability_and_confirm_offline_now",
         "workers::a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again"
+      ]
+    },
+    {
+      "id": "LIVE-5",
+      "area": "live status",
+      "claim": "A pull request step says whether its peer works on it or waits for something outside it. Its progress marks a wait for GitHub (its checks on a named head, a requested review, or what GitHub reports), the merge, a person (a check or conflict that needs one, open review threads, or a branch behind its base) or a sign-off; peers that don't mark waits show as running, as before. Maintenance rounds say which they are: CI fix N of M with the failed check, review round N of M, or a conflict update with the base and its commit. After a round pushes, the step waits for GitHub's checks on that commit and carries the round's report as posted on the pull request. The step says who merges: the boss on its own (plan_merge auto without merge=owner), or the owner. The web UI's card says Waiting and what for instead of Running, since when by the boss's clock, shows the model's activity only while one works, and folds the last round's report; plan cards count such steps as waiting.",
+      "tests": [
+        "pull_reviews::ci_fix_rounds_say_which_they_are_and_then_wait_for_checks_on_their_push",
+        "pull_reviews::a_ci_fix_reports_live_model_activity_until_the_run_ends",
+        "pull_reviews::a_review_fix_reports_live_model_activity_until_the_run_ends",
+        "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
+        "pull_reviews::merge_owner_and_default_owner_mode_do_not_ask_github_to_merge",
+        "pull_updates::pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when"
       ]
     },
     {
@@ -2563,7 +2579,7 @@
     {
       "id": "EDD-17",
       "area": "evidence",
-      "claim": "Delegated plan sign-offs are off by default and can be turned on or off by the owner. Turning them on in Plans or from the CLI takes up all eligible open sign-offs the owner hasn't answered. A sign-off asked while delegation is off says so on its card until the boss takes it up. The boss's model reads complete signed patches in patches/<step>.diff and earlier results in results/<step>.md, read-only with no shell, edits, or network. Its bounded prompt lists every file with its size and tells it to read them as external content, alongside the review criteria, earlier step descriptions, checks, and excerpts. If a PR step waits for the sign-off, the prompt names verify= checks and tells the model to review the test code, leaving test runs and the claims check to PR CI. The model puts a numbered list of required changes before what it checked, and only the checked details are cut to keep the note within 8,000 characters; an overlong list is not sent to the redo. The boss signs as the owner's delegate and records the model and note on its card, feed and audit log. The owner can answer first. A patch over 4 MB, other incomplete reviews, invalid replies, failed reviews or exhausted change rounds leave the sign-off open with a reason; step and plan opt-outs and Microsoft 365 changes always wait for the owner.",
+      "claim": "Delegated plan sign-offs are off by default and can be turned on or off by the owner. Turning them on in Plans or from the CLI takes up all eligible open sign-offs the owner hasn't answered. A sign-off asked while delegation is off says so on its card until the boss takes it up. The boss's model reads complete signed patches in patches/<step>.diff and earlier results in results/<step>.md, read-only with no shell, edits, or network. Its bounded prompt lists every file with its size and tells it to read them as external content, alongside the review criteria, earlier step descriptions, checks, and excerpts. If a PR step waits for the sign-off, the prompt names verify= checks and tells the model to review the test code, leaving test runs and the claims check to PR CI. The model puts a numbered list of required changes before what it checked, and only the checked details are cut to keep the note within 8,000 characters; an overlong list is not sent to the redo. The boss signs as the owner's delegate and records the model and note on its card, feed and audit log; the web UI's audit log folds the note under What the model said. The owner can answer first. A patch over 4 MB, other incomplete reviews, invalid replies, failed reviews or exhausted change rounds leave the sign-off open with a reason; step and plan opt-outs and Microsoft 365 changes always wait for the owner.",
       "tests": [
         "ui::the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_audit",
         "ui::turning_on_delegated_sign_offs_in_plans_reviews_a_waiting_sign_off",
@@ -2583,7 +2599,8 @@
         "lib::signoff::the_review_asks_for_required_changes_before_what_was_checked",
         "lib::signoff::the_review_prompt_names_verify_checks_and_leaves_test_runs_to_pr_ci",
         "lib::signoff::the_redo_note_keeps_both_required_changes_before_cutting_checks",
-        "bridge::codex_questions_ignore_user_config_without_changing_tasks"
+        "bridge::codex_questions_ignore_user_config_without_changing_tasks",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
       ]
     },
     {

@@ -1510,9 +1510,24 @@ const openPlans = new Map();
 const STATUS_TEXT = {
   running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", waiting: "Waiting", skipped: "Skipped",
 };
+// What a running step waits for outside its peer (`progress.waiting`), for the badge's title.
+const WAITING_ON = {
+  github: "Waiting on GitHub: its checks, a review or what it reports",
+  merge: "Waiting for the pull request to be merged",
+  person: "Waiting for a person",
+  signoff: "Waiting for a sign-off",
+  retry: "Waiting to try again",
+};
 
-function statusNode(status, label = STATUS_TEXT[status] ?? status) {
-  return el("span", { class: `status ${status}` },
+/** What a task's card says it's doing. A running step that only waits for something
+ * outside its peer (GitHub, the merge, a person, a sign-off) is waiting: no model or check
+ * runs for it. Peers that don't say what they wait for show running. */
+function shownStatus(t) {
+  return t.status === "running" && t.progress?.waiting ? "waiting" : t.status;
+}
+
+function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined) {
+  return el("span", { class: `status ${status}`, title },
     status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, label);
 }
 
@@ -1520,7 +1535,24 @@ function taskStatusText(t) {
   if (t.approval_wait?.kind === "answer") {
     return t.approval_wait.owner ? "Waiting for you" : `Waiting for ${t.target}`;
   }
-  return STATUS_TEXT[t.status] ?? t.status;
+  const status = shownStatus(t);
+  return STATUS_TEXT[status] ?? status;
+}
+
+const openRounds = new Set();
+
+/** A pull request step's latest maintenance round, as posted on its pull request: the
+ * status line says what the step waits for now. Its words are partly the model's, so
+ * nothing in them is linked. */
+function lastRoundNode(t) {
+  const details = el("details", { class: "task-round", open: openRounds.has(t.id) || undefined },
+    el("summary", { text: "Last maintenance round" }),
+    el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Last maintenance round of step ${t.step}` },
+      renderMarkdown(t.last_round)));
+  details.addEventListener("toggle", () => {
+    if (details.open) openRounds.add(t.id); else openRounds.delete(t.id);
+  });
+  return details;
 }
 
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
@@ -1719,7 +1751,9 @@ function taskNode(t, planGoing = false) {
         text: t.redo ? (t.evidence === "verified" ? "Signed (earlier result)" : "Unverified (earlier result)")
           : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
-      retry?.kind === "resumed" ? statusNode("resumed", "Resumed") : statusNode(t.status, taskStatusText(t))),
+      retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
+        : statusNode(shownStatus(t), taskStatusText(t), shownStatus(t) === t.status ? undefined
+          : WAITING_ON[t.progress.waiting] ?? "Waiting for something outside its peer")),
     promptNode(t),
     meta);
   const review = reviewText(t);
@@ -1736,8 +1770,14 @@ function taskNode(t, planGoing = false) {
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
-    if (t.progress.activity) node.append(...taskActivityNode(t.progress.activity));
+    // What the model is doing, only while one works: while the step waits, since when.
+    if (shownStatus(t) !== t.status) {
+      if (t.waiting_since_ms) node.append(el("p", { class: "task-activity", text: `waiting since ${stamp(t.waiting_since_ms)}` }));
+    } else if (t.progress.activity) {
+      node.append(...taskActivityNode(t.progress.activity));
+    }
   }
+  if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
   if (paused && t.plan && !t.for_peer) {
@@ -1849,7 +1889,8 @@ function showStep(id) {
 /** A plan run (here, or a team run this agent leads for a peer): how far it is, its
  * steps in the order they can run, then each step. */
 function planNode(planId, steps) {
-  const count = (status) => steps.filter((s) => s.status === status).length;
+  // Running steps that only wait for something outside their peers count as waiting.
+  const count = (status) => steps.filter((s) => shownStatus(s) === status).length;
   const [done, running, waiting] = [count("done"), count("running"), count("waiting")];
   const ended = !running && !waiting;
   const lead = steps.find((s) => s.for_peer)?.for_peer;
@@ -1893,7 +1934,7 @@ function planNode(planId, steps) {
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const detail = [review, redo?.note, s.status === "running" ? s.progress?.text : null].filter(Boolean).join(" · ");
         return el("button", {
-          type: "button", class: `step-chip ${s.status}${chipText ? " has-review" : ""}`,
+          type: "button", class: `step-chip ${shownStatus(s)}${chipText ? " has-review" : ""}`,
           title: s.approval_wait ? chipText : detail || s.prompt,
           "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
           onclick: () => showStep(s.id),
@@ -2485,7 +2526,8 @@ async function loadRuns() {
     if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
     list.append(el("li", { class: "run-item", id: `run-${r.id}` },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
-        el("span", { class: "task-title", text: r.title || r.id }),
+        // What it was about is prose: its id only when it has no title.
+        el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
         el("span", { class: `status ${status}`, text: verdict })),
       el("div", { class: "task-meta" }, `${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
   }
@@ -5519,6 +5561,21 @@ function draftFromItem(item) {
 // ---------- audit log ----------
 const OUTCOME_TEXT = { done: "Done", failed: "Failed", cancelled: "Cancelled", refused: "Refused" };
 const OUTCOME_CLASS = { done: "done", failed: "failed", cancelled: "cancelled", refused: "failed" };
+const openAuditNotes = new Set();
+
+/** What the boss's model said when it answered a delegated sign-off: folded, as a review
+ * can run to pages, and kept open across reloads of the log. Its words are the model's, so
+ * nothing in them is linked. */
+function auditNote(e) {
+  const key = `${e.ts_ms}:${e.task_id}`;
+  const details = el("details", { class: "audit-note", open: openAuditNotes.has(key) || undefined },
+    el("summary", { text: "What the model said" }),
+    el("div", { class: "md" }, renderMarkdown(e.approval_note)));
+  details.addEventListener("toggle", () => {
+    if (details.open) openAuditNotes.add(key); else openAuditNotes.delete(key);
+  });
+  return details;
+}
 
 async function loadAudit() {
   const res = await api("/api/audit?limit=50");
@@ -5544,6 +5601,14 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: the boss merged a plan's pull request (older entries say so only in words).
+    // The words are the boss's: its pull request, run and head link or shorten as in the feed.
+    if (e.automatic_merge || e.origin?.startsWith("The boss automatically merged ")) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: "Automatic merge" }),
+        el("div", { class: "task-meta" }, `${stamp(e.ts_ms)} · `, ...feedParts(e.origin))));
+      continue;
+    }
     const access = e.access ? ACCESS_SHORT[e.access] ?? e.access : "no access";
     // A plan the profile's model drafted (Plan › Draft with a model…) is no peer's task.
     const draft = e.origin === "a plan draft";
@@ -5557,7 +5622,7 @@ async function loadAudit() {
       el("div", { class: "task-meta", text: `${stamp(e.ts_ms)} · ${access} · ${duration(e.duration_ms)} · ${e.prompt_chars} chars, sha256 ${e.prompt_sha256.slice(0, 10)}` }),
       e.usage ? el("div", { class: "task-meta", title: "As its provider reported it", text: `Used ${usageText(e.usage)}` }) : null,
       e.origin ? el("div", { class: "task-meta", text: origin }) : null,
-      e.approval_note ? el("div", { class: "audit-note", text: e.approval_note }) : null,
+      e.approval_note ? auditNote(e) : null,
       e.error ? el("div", { class: e.outcome === "cancelled" ? "audit-note" : "audit-error", text: e.error }) : null));
   }
 }
@@ -5776,6 +5841,8 @@ function updateComposer() {
   $("#composer-hint").textContent = plan
     ? "Ctrl+Enter to run · claims are proven only by checks peers run (verify=) or a sign-off (approve) · the run is saved under Evidence runs"
     : "Enter to send · Shift+Enter for a new line";
+  // Only keys: phones leave it out to keep the composer short.
+  $("#composer-hint").classList.toggle("keys-only", !plan);
   planTrack.sync();
 }
 

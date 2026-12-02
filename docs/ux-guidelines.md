@@ -29,6 +29,8 @@ its definition of done.
   window's height beside the sidebar and stays in view (sticky), so its composer is
   always on screen; no region gets a fixed share of the viewport that can squeeze
   another. On phones (760 px and less) one column: conversation, panels, then sidebar.
+  The feed scrolls in itself and the composer stays short (the conversation picker on
+  one line with its label, no keyboard hint), so both fit the first screen.
 - The composer never hides its text box or its main button: long helper content
   (the plan explainer) is collapsed by default, remembers whether its owner opened
   it, and the composer scrolls inside itself rather than overflowing.
@@ -59,8 +61,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   on the right; Cancel to its left. Labels are verbs with an object ("Import
   plugin", "Save changes"). `.danger` for destructive actions. While a request
   runs, the button is disabled and says so ("Importing…").
-- **Status chips** (`.status`): Running, Done or Passed, Failed, Paused or Skipped,
-  Cancelled. Text always, color second.
+- **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
+  Skipped, Cancelled. Text always, color second. Running means work happens for it now
+  (a model or a check); a step that only waits for something outside its peer (GitHub, the
+  merge, a person, a sign-off) says Waiting, with what for in its tooltip.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
   the item, not hidden in menus. A peer's title line is its name and what it is doing (its
@@ -106,7 +110,9 @@ Every list and panel defines three states:
 
 **Live work:** work running on a peer says what it is doing now, in a line under
 its status ("waiting for a free slot on worker (next in line)", "attempt 2 of 3:
-…"), not only "Running". A group of work (a plan, a team run) is one card: a bar
+…"), not only "Running". A repeated round says which it is ("CI fix 2 of 2 · attempt 1
+of 2"). Under the status line, a model's activity shows only while a model works; while
+the work waits, the line says since when. A group of work (a plan, a team run) is one card: a bar
 of its parts' states, the parts in the order they can run, and one Cancel for the
 whole group. A peer's load is a badge ("idle", "1/2 busy · 1 waiting") with the
 details in its tooltip. Updates replace text in place: they never move focus or

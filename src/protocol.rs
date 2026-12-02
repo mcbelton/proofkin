@@ -474,6 +474,45 @@ pub struct Progress {
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
+    /// What the step waits for outside the agent running it, while no model or check runs
+    /// for it there. None while it works, and from agents that don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
+    /// For a pull request step: the report of the maintenance round that just ended, as
+    /// posted on the pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_round: Option<String>,
+}
+
+/// What a step waits for outside the agent running it (see [`Progress::waiting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Waiting {
+    /// GitHub: its checks, a review it was asked for, or what it reports.
+    Github,
+    /// The merge, by the boss or by a person.
+    Merge,
+    /// A person: a check or conflict that needs one, or open review threads.
+    Person,
+    /// A sign-off: the folder's owner approving the pull request.
+    Signoff,
+    /// A later try, after the machine stopped the last one.
+    Retry,
+    /// A wait from a newer version.
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Waiting {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(d)?.as_str() {
+            "github" => Waiting::Github,
+            "merge" => Waiting::Merge,
+            "person" => Waiting::Person,
+            "signoff" => Waiting::Signoff,
+            "retry" => Waiting::Retry,
+            _ => Waiting::Other,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

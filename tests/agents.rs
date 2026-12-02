@@ -5009,6 +5009,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         draft: false,
         retry_profile: None,
         takeover: None,
+        boss_merges: false,
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await

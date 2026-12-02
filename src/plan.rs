@@ -4127,6 +4127,7 @@ pub(crate) fn pr_ask(
         draft: step.draft,
         retry_profile: None,
         takeover: None,
+        boss_merges: false,
     })
 }
 
@@ -4462,6 +4463,7 @@ pub fn run_pull_request(
         draft: false,
         retry_profile: None,
         takeover: None,
+        boss_merges: false,
     };
     Ok((work, ask))
 }
@@ -5884,6 +5886,7 @@ pub(crate) async fn run_plan_reporting(
                                 "the boss is watching for merging only because {} was gone",
                                 pull.request.from
                             ),
+                            crate::protocol::Waiting::Github,
                         )),
                     };
                     on_update(&id, &state, None);
@@ -6434,6 +6437,15 @@ pub(crate) async fn run_plan_reporting(
                                 }
                                 // Its prompt is the pull request's: no work context in it.
                                 task.context.clear();
+                                // The peer says who merges it: this boss (as `Merges` does,
+                                // with `plan_merge auto`), unless the step leaves it to its owner.
+                                ask.boss_merges = !step.merge_owner
+                                    && ctx.owner_profile.as_ref().is_some_and(|profile| {
+                                        profile.reload().is_ok_and(|profile| {
+                                            profile.config.plan_merge
+                                                == crate::profile::PlanMerge::Auto
+                                        })
+                                    });
                                 task.title = Some(ask.title.clone());
                                 task.pull_request = Some(Box::new(ask));
                                 task.record_pull_request_checks =

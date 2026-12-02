@@ -18,7 +18,7 @@ use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
 use proofkin::profile::{GithubAuth, PlanMerge};
-use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress};
+use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress, Waiting};
 use proofkin::pulls::{
     Asked, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened, ProfilePulls,
     PullRequestAsk, PullRequests, Review, ReviewThreads, Status,
@@ -444,17 +444,15 @@ fn check_runs(progress: &[Progress]) -> usize {
         .count()
 }
 
-fn assert_live_activity(progress: &[Progress], action: &str) {
+fn assert_live_activity(progress: &[Progress], text: &str) {
     let (i, update) = progress
         .iter()
         .enumerate()
         .find(|(_, p)| p.activity.is_some())
         .expect("missing live model activity");
     assert_eq!(update.phase, Phase::Running);
-    assert_eq!(
-        update.text,
-        format!("attempt 1 of 2: the model is {action}")
-    );
+    assert_eq!(update.text, text);
+    assert_eq!(update.waiting, None, "a model at work isn't waiting");
     assert_eq!(update.attempt, Some(1));
     assert_eq!(update.attempts, Some(2));
     let activity = update.activity.as_ref().unwrap();
@@ -722,6 +720,7 @@ impl Fixture {
             draft: self.draft,
             retry_profile: None,
             takeover: None,
+            boss_merges: false,
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
@@ -1272,7 +1271,8 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
             f.state["checkHead"] = json!(f.signed);
             f.state["checks"] = f.state["bossChecks"].clone();
             let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", true);
-            run.says("ready to merge; waiting for a person").await;
+            // The boss merges it on its own, and the step says so.
+            run.says("merges it once it's green").await;
             let ready = run
                 .updates
                 .lock()
@@ -1313,6 +1313,8 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
             );
             let audits = AuditLog::read(&profile.audit_path(), 10).unwrap();
             assert_eq!(audits.len(), 1);
+            // A merge, not a task: the log and the web UI show it as one.
+            assert!(audits[0].automatic_merge && audits[0].is_automatic_merge());
             let text = audits[0].origin.as_deref().unwrap();
             assert!(
                 text.contains("automatically merged")
@@ -1391,8 +1393,7 @@ fn merge_owner_and_default_owner_mode_do_not_ask_github_to_merge() {
             for (mode, option) in [(PlanMerge::Owner, ""), (PlanMerge::Auto, "merge=owner")] {
                 let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
                 let (_, run) = f.merge_plan(mode, true, option, false);
-                f.waits_for_owner(run, "ready to merge; waiting for a person")
-                    .await;
+                f.waits_for_owner(run, "ready for you to merge").await;
                 assert!(f.calls("BossPullRequestState").is_empty());
                 f.shutdown().await;
             }
@@ -2212,6 +2213,58 @@ fn a_ci_fix_comment_lists_up_to_30_paths_changed_from_the_previous_head() {
 }
 
 #[test]
+fn ci_fix_rounds_say_which_they_are_and_then_wait_for_checks_on_their_push() {
+    with_fake_gh(
+        "ci_fix_rounds_say_which_they_are_and_then_wait_for_checks_on_their_push",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the first CI fix comment", || f.ci_comments().len() == 1).await;
+            let first = f.head();
+            f.fail_ci_here();
+            wait_for("the second CI fix comment", || f.ci_comments().len() == 2).await;
+            let second = f.head();
+            let progress = f.finish(run, true).await;
+            for (round, pushed) in [("CI fix 1 of 2", &first), ("CI fix 2 of 2", &second)] {
+                // The model's attempt names its round and the failed check, and isn't a wait.
+                let attempt =
+                    format!("{round} · attempt 1 of 2: the model is fixing failed check `{JOB}`");
+                let at = progress
+                    .iter()
+                    .position(|p| p.text == attempt)
+                    .unwrap_or_else(|| panic!("{attempt} missing from {progress:?}"));
+                assert_eq!(progress[at].phase, Phase::Running);
+                assert_eq!(progress[at].waiting, None);
+                // Once it pushed, the step waits for GitHub's checks on that commit, and the
+                // round's report goes with the wait.
+                let wait = progress[at..]
+                    .iter()
+                    .find(|p| p.last_round.is_some())
+                    .expect("the round's report");
+                assert_eq!(wait.waiting, Some(Waiting::Github));
+                let short = &pushed[..7];
+                assert!(
+                    wait.text.contains(&format!(
+                        "waiting for GitHub checks on `{short}` (Fix CI: `{JOB}`)"
+                    )),
+                    "{}",
+                    wait.text
+                );
+                assert!(
+                    wait.last_round
+                        .as_deref()
+                        .unwrap()
+                        .starts_with(&format!("Fixed CI: `{JOB}`"))
+                );
+                assert!(wait.activity.is_none());
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_ci_fix_reports_live_model_activity_until_the_run_ends() {
     with_fake_gh(
         "a_ci_fix_reports_live_model_activity_until_the_run_ends",
@@ -2221,7 +2274,12 @@ fn a_ci_fix_reports_live_model_activity_until_the_run_ends() {
             let run = f.start();
             wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
             let progress = f.finish(run, true).await;
-            assert_live_activity(&progress, "fixing a failed pull request check");
+            assert_live_activity(
+                &progress,
+                &format!(
+                    "CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `{JOB}`"
+                ),
+            );
             f.shutdown().await;
         },
     );
@@ -2241,7 +2299,10 @@ fn a_review_fix_reports_live_model_activity_until_the_run_ends() {
             let run = f.start();
             wait_for("the review fix summary", || f.summaries().len() == 1).await;
             let progress = f.finish(run, true).await;
-            assert_live_activity(&progress, "addressing pull request review comments");
+            assert_live_activity(
+                &progress,
+                "review round 1 of 3 · attempt 1 of 2: the model is addressing pull request review comments",
+            );
             f.shutdown().await;
         },
     );
@@ -2813,10 +2874,7 @@ async fn ready_only_after_checks_copilot_and_counted_threads(gh: &Path) {
         "returning to an earlier head doesn't repeat the comment"
     );
     let progress = f.finish(run, false).await;
-    for expected in [
-        "1 unresolved review thread",
-        "ready to merge; waiting for a person",
-    ] {
+    for expected in ["1 unresolved review thread", "ready for you to merge"] {
         assert!(
             progress.iter().any(|p| p.text.contains(expected)),
             "{expected} missing from {progress:?}"

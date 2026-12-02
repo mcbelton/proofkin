@@ -9415,6 +9415,43 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A pull request step's card says Waiting, not Running, while its peer only waits for
+/// something outside it (GitHub's checks, the merge, a person, a sign-off), since when, and
+/// its last maintenance round's report; a model's activity shows only while one works
+/// (tests/step_waits.test.cjs, run in node).
+#[test]
+fn pull_request_step_cards_say_whether_they_run_or_wait_and_since_when() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_waits.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
+/// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
+/// for entries from before merges were flagged (tests/audit_panel.test.cjs, run in node).
+#[test]
+fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the audit log tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The plan editor (ui/plan-text.js) keeps plans valid: its palette puts each part
 /// where the plan syntax expects it, the plan check's fixes change the text as they
 /// say, and the builder's model writes back the plan it read, each edit changing only

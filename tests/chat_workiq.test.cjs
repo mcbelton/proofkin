@@ -7,7 +7,7 @@ const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const composer = app.slice(app.indexOf("function chatAskTargets()"), app.indexOf("function showChatContext("));
-const declarations = ["el", "chatName", "externalLink", "async submitComposer", "statusNode",
+const declarations = ["el", "chatName", "externalLink", "async submitComposer", "shownStatus", "statusNode",
   "taskStatusText", "reviewText", "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent"].map((name) => {
   const start = name.startsWith("async ") ? `async function ${name.slice(6)}(` : `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";

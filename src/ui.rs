@@ -155,6 +155,12 @@ struct TaskView {
     /// What its peer last said it is doing, while it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<crate::protocol::Progress>,
+    /// When it began waiting for what `progress` says it waits for (by this agent's clock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting_since_ms: Option<u128>,
+    /// For a pull request step: the report of its latest maintenance round, while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_round: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redo: Option<RedoView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +389,8 @@ impl StoredTask {
             via: known(self.via.as_deref(), &["MCP", "A2A"]),
             run: self.run,
             progress: None,
+            waiting_since_ms: None,
+            last_round: None,
             redo: None,
             approval_wait: None,
             team: self.team,
@@ -2387,6 +2395,8 @@ fn standalone_task(
         via,
         run: None,
         progress: None,
+        waiting_since_ms: None,
+        last_round: None,
         redo: None,
         approval_wait: None,
         team: None,
@@ -2749,6 +2759,7 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
         StepState::WaitingForPeer { progress } => {
             t.status = "waiting";
             t.progress = Some(progress.clone());
+            t.waiting_since_ms = None;
             t.note = None;
         }
         StepState::Running { peer, progress } => {
@@ -2770,6 +2781,20 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             {
                 t.pull = Some(pull);
             }
+            // A wait keeps its start while it waits for the same kind of thing.
+            let waiting = progress.as_ref().and_then(|progress| progress.waiting);
+            let before = t.progress.as_ref().and_then(|progress| progress.waiting);
+            t.waiting_since_ms = match waiting {
+                Some(kind) if before == Some(kind) => t.waiting_since_ms.or_else(|| Some(now_ms())),
+                Some(_) => Some(now_ms()),
+                None => None,
+            };
+            if let Some(round) = progress
+                .as_ref()
+                .and_then(|progress| progress.last_round.clone())
+            {
+                t.last_round = Some(round);
+            }
             t.progress = progress.clone();
             t.note = None;
         }
@@ -2787,6 +2812,8 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.output = Some(output.clone());
             t.finished_ms = Some(now_ms());
             t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
             t.model = model.clone();
             t.note = note.clone();
             t.evidence = evidence
@@ -2818,6 +2845,8 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.output = Some(error.clone());
             t.finished_ms = Some(now_ms());
             t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
             t.model = model.clone();
             t.note = note.clone();
             t.evidence = evidence
@@ -2830,6 +2859,8 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.output = Some(format!("Skipped: {reason}"));
             t.finished_ms = Some(now_ms());
             t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
         }
         StepState::Cancelled { peer, by } => {
             t.status = "cancelled";
@@ -2839,6 +2870,8 @@ fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
             t.output = Some(cancelled_by(shared, by));
             t.finished_ms = Some(now_ms());
             t.progress = None;
+            t.waiting_since_ms = None;
+            t.last_round = None;
             t.evidence = None;
             t.team = None;
             t.preview = None;
@@ -2941,6 +2974,8 @@ fn step_view(
         via,
         run: None,
         progress: None,
+        waiting_since_ms: None,
+        last_round: None,
         redo: None,
         approval_wait: None,
         team: None,
@@ -5946,6 +5981,8 @@ async fn open_run_pull_request(
         via: None,
         run: None,
         progress: None,
+        waiting_since_ms: None,
+        last_round: None,
         redo: None,
         approval_wait: None,
         team: None,
@@ -6583,6 +6620,8 @@ mod tests {
             via: None,
             run: None,
             progress: None,
+            waiting_since_ms: None,
+            last_round: None,
             redo: None,
             approval_wait: None,
             team: None,

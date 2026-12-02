@@ -845,7 +845,10 @@ on the finished task.
 
 The boss also records each delegated sign-off in `audit.jsonl`, with the provider, model,
 decision, and note. If a blocked or unreadable reply leaves the sign-off for you, the log
-records why instead. Its review prompt is not stored.
+records why instead. Its review prompt is not stored. The web UI's audit log folds the note
+under **What the model said**. An automatic merge of a plan's pull request is recorded as a
+merge, not a task: the web UI's audit log and `proofkin audit` say what was merged, with
+its run, head and GitHub account.
 
 ```text
 > proofkin audit --profile worker
@@ -1413,6 +1416,17 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   failed (fmt)", "attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed",
   "attempt 2 of 3: the model is working, going on from where its last run stopped",
   "committing the work". The attempt comes first when a task has more than one.
+- **Waiting**: a [pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan)
+  that only waits for something outside its peer says what for: GitHub (its checks on a
+  named commit, a requested review, or what GitHub reports), the merge, a person (a check or
+  conflict that needs one, or open review threads) or a sign-off. Its card says **Waiting**
+  instead of **Running** (hover it for what it waits for) and "waiting since 21:20" instead
+  of the model's activity. Maintenance rounds say which they are ("CI fix 2 of 2 · attempt
+  1 of 2: the model is fixing failed check `test`", "review round 1 of 3", "conflict update
+  with main at `abc1234`"). After a round pushes, the step waits "for GitHub checks on
+  `000ee40` (Fix CI: `test`)", and the card folds the round's report under **Last
+  maintenance round**. Peers on older versions don't say what they wait for, so their steps
+  show **Running** as before.
 - **Copilot activity**: beneath the model's progress, the step shows its files changed
   and edit count (or tool calls if it hasn't edited), the checks it ran (`✓` passed, `✗`
   failed, `…` running), and how long since its last event. At ten minutes without an event,
@@ -1849,10 +1863,12 @@ ship after ok pr @alice:shop
   GitHub refuses with HTTP 403 or 422, the step says so once and doesn't ask again on that
   pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
 - The step says what it is waiting for, including GitHub checks that failed rather than
-  ones still running. It says **ready to merge** and posts one
+  ones still running. It says it's ready and posts one
   **Ready to merge** comment per head commit when GitHub reports `CLEAN`, no review
   thread that counts is unresolved, and the Copilot review it requested for that head
-  is no longer pending. Use `draft=on` to open a draft. When it is mergeable, its checks
+  is no longer pending. Both say who merges it: **ready to merge: boss merges it once it's
+  green** when the boss merges it on its own (`plan_merge auto` without `merge=owner`), else
+  **ready for you to merge**. Use `draft=on` to open a draft. When it is mergeable, its checks
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
   The folder's agent never merges the pull request. By default a person merges it. When
@@ -3444,7 +3460,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   longer one. A result scrolls in its card; **Open** shows all of it in a large view, to
   copy or download as Markdown. A running step's line under its progress counts its model's
   tool calls, edits and checks, and quotes, on its own line, what the model last said (its
-  first line, cut at a word).
+  first line, cut at a word). A pull request step that waits for GitHub, the merge, a person
+  or a sign-off says **Waiting** (hover it for what), since when, and folds its **Last
+  maintenance round**; plan cards count it as waiting.
 - **Chat**: **All Peers** is public to you and your currently connected, allowlisted peers,
   not to the internet. This conversation is the activity feed, which also shows joins,
   leaves, refused connections (with **Allowlist…** for a teammate who allowlisted you first),
@@ -3688,8 +3706,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Light, dark or System** theme (follows the OS live; the choice is remembered). Keyboard
   accessible, screen-reader labelled, WCAG AA contrast in both themes, works on phone-sized
   windows, honours reduced motion. From 1180 px wide down the page scrolls instead of
-  squeezing the composer, while the conversation and its composer stay in view. Anything
-  that deletes or withdraws something asks first, in the page, saying what stays.
+  squeezing the composer, while the conversation and its composer stay in view. On phones
+  the feed scrolls in itself and the composer is shorter, so both fit the first screen.
+  Anything that deletes or withdraws something asks first, in the page, saying what stays.
 
 The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (principles,
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of

@@ -584,6 +584,11 @@ textarea { resize: vertical; }
 .audit-item .task-meta { margin-top: 4px; overflow-wrap: anywhere; }
 .audit-error { margin-top: 4px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
 .audit-note { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+details.audit-note > summary { cursor: pointer; color: var(--accent); font-weight: 600; font-size: 12.5px; }
+details.audit-note > .md {
+  margin-top: 4px; padding: 4px 10px; max-height: 320px; overflow: auto; overscroll-behavior: contain;
+  border-left: 2px solid var(--border); color: var(--text);
+}
 .share-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .share-list .small, .share-checks .mono { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 fieldset.field { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -638,6 +643,12 @@ a.btn { text-decoration: none; }
 .run-open { all: unset; display: flex; width: 100%; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer; }
 .run-open:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 .run-open .task-title { font-family: var(--mono); color: var(--accent); }
+/* A run's title is prose (its first claim or step): the body font, at most two lines. */
+.run-open .task-title.run-title {
+  font-family: inherit; font-weight: 600; min-width: 0;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+}
+.run-open .status { flex: none; white-space: nowrap; }
 dialog.wide { width: min(920px, calc(100vw - 32px)); }
 dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100vh - 64px); }
 #run-report { overflow: auto; padding: 2px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
@@ -744,6 +755,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .kb-list li { border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px; background: var(--surface); }
 /* A topic's facts: where it came from (Microsoft 365, with its labels), and its size or guide status. */
 .kb-facts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 2px 8px; min-width: 0; text-align: right; }
+/* A topic's name keeps its line; what it is (its labels can be long) goes under it. */
+.kb-list .run-open { flex-direction: column; align-items: flex-start; gap: 2px; }
+.kb-list .kb-facts { justify-content: flex-start; text-align: left; }
 .kb-origin { overflow-wrap: anywhere; }
 .incident-log { margin-top: 6px; font-size: 12.5px; }
 .incident-log .incident.resolved strong, .incident-log .incident.learned strong { color: var(--success); }
@@ -940,6 +954,13 @@ dialog form > .dialog-footer {
   .sidebar { order: 3; }
   .msg { max-width: 92%; }
   .composer-top, .task-opts { gap: 8px; }
+  /* A shorter composer, so the conversation keeps the room: the conversation picker on one
+     line with its label, tighter spacing, and no keyboard hint (phones send on Enter). */
+  .composer { padding: 10px 12px 8px; gap: 6px; }
+  .chat-options { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 8px; }
+  .chat-options > :not([for="chat-conversation"], #chat-conversation) { grid-column: 1 / -1; }
+  .chat-options > #chat-conversation { justify-self: start; max-width: 100%; }
+  #composer-hint.keys-only { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
