@@ -513,6 +513,8 @@ pub enum Waiting {
     Signoff,
     /// A later try, after the machine stopped the last one.
     Retry,
+    /// A peer finishing its work before an availability step changes it (offline when idle).
+    Peer,
     /// A wait from a newer version.
     Other,
 }
@@ -525,6 +527,7 @@ impl<'de> Deserialize<'de> for Waiting {
             "person" => Waiting::Person,
             "signoff" => Waiting::Signoff,
             "retry" => Waiting::Retry,
+            "peer" => Waiting::Peer,
             _ => Waiting::Other,
         })
     }

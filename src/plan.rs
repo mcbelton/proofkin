@@ -57,7 +57,9 @@ use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, check_topics, labels_of_mark, union_labels, with_mark};
 use crate::llm::{LlmTask, Provider};
 use crate::profile::validate_name;
-use crate::protocol::{ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress};
+use crate::protocol::{
+    ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Waiting,
+};
 use crate::skills::Skills;
 use crate::trust::TrustStore;
 use crate::workiq::audit::{CallContext, Purpose};
@@ -5850,7 +5852,11 @@ async fn change_availability(
             let noun = if steps_left == 1 { "step" } else { "steps" };
             format!("waiting for {name} to finish {steps_left} {noun} before it goes offline")
         };
-        report(Progress::new(Phase::Running, text));
+        // No model or check runs for the step meanwhile: it waits for the peer's work.
+        report(Progress {
+            waiting: Some(Waiting::Peer),
+            ..Progress::new(Phase::Running, text)
+        });
     };
     let workers = agent
         .worker_supervisor()

@@ -1518,12 +1518,13 @@ const WAITING_ON = {
   person: "Waiting for a person",
   signoff: "Waiting for a sign-off",
   retry: "Waiting to try again",
+  peer: "Waiting for the peer to finish its work",
 };
 
 /** What a task's card says it's doing. A running step that only waits for something
- * outside its peer (GitHub, the merge, a person, a sign-off), or for a free task slot on
- * it, is waiting: no model or check runs for it. Peers that don't say what they wait for
- * show running. */
+ * outside it (GitHub, the merge, a person, a sign-off, or a peer finishing its work before
+ * an availability step changes it), or for a free task slot on its peer, is waiting: no
+ * model or check runs for it. Peers that don't say what they wait for show running. */
 function shownStatus(t) {
   return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
 }

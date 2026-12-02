@@ -10,7 +10,7 @@ use proofkin::audit::{AuditLog, AuditRecord};
 use proofkin::llm::Ran;
 use proofkin::plan::{self, Plan, SquadStore, StepState, run_plan};
 use proofkin::protocol::{
-    ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, write_message,
+    ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, Waiting, write_message,
 };
 use proofkin::schedule::{Launch, Outcome, Schedule, ScheduleStore, Scheduler};
 use proofkin::shares::ShareStore;
@@ -487,7 +487,7 @@ async fn a_plan_waits_for_standby_and_the_peer_audits_the_run_and_step() {
             progress: Some(progress),
         } = state
         {
-            let _ = progress_tx.send(progress.text.clone());
+            let _ = progress_tx.send((progress.text.clone(), progress.waiting));
         }
         if state.finished() {
             assert!(mesh.worker.standby());
@@ -498,9 +498,13 @@ async fn a_plan_waits_for_standby_and_the_peer_audits_the_run_and_step() {
         tokio::select! {
             biased;
             finished = &mut run => panic!("the plan finished while the peer was busy: {:?}", finished.steps),
+            // The step waits for the peer's work: no model or check runs for it.
             progress = progress_rx.recv() => assert_eq!(
-                progress.as_deref(),
-                Some("waiting for worker to finish 1 step before it goes offline")
+                progress,
+                Some((
+                    "waiting for worker to finish 1 step before it goes offline".to_owned(),
+                    Some(Waiting::Peer),
+                ))
             ),
         }
     }).await.unwrap();

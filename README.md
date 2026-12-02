@@ -1447,9 +1447,11 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   1 of 2: the model is fixing failed check `test`", "review round 1 of 3", "conflict update
   with main at `abc1234`"). After a round pushes, the step waits "for GitHub checks on
   `000ee40` (Fix CI: `test`)", and the card folds the round's report under **Last
-  maintenance round**. A step queued for a free task slot on its peer says **Waiting** too.
-  Peers on older versions don't say what they wait for, so their steps show **Running** as
-  before.
+  maintenance round**. A step queued for a free task slot on its peer says **Waiting** too,
+  and so does an [availability step](#online-paused-or-offline) that takes a peer offline
+  while the peer finishes its work ("waiting for worker to finish 1 step before it goes
+  offline"). Peers on older versions don't say what they wait for, so their steps show
+  **Running** as before.
 - **Copilot activity**: beneath the model's progress, the step shows its files changed
   and edit count (or tool calls if it hasn't edited), the checks it ran (`✓` passed, `✗`
   failed, `…` running), and how long since its last event. At ten minutes without an event,
@@ -3495,7 +3497,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   tool calls, edits and checks, and quotes, on its own line, what the model last said (its
   first line, cut at a word). A pull request step that waits for GitHub, the merge, a person
   or a sign-off says **Waiting** (hover it for what), since when, and folds its **Last
-  maintenance round**; plan cards count it as waiting.
+  maintenance round**; plan cards count it as waiting. So does an availability step while
+  its peer finishes its work.
 - **Chat**: **All Peers** is public to you and your currently connected, allowlisted peers,
   not to the internet. This conversation is the activity feed, which also shows joins,
   leaves, refused connections (with **Allowlist…** for a teammate who allowlisted you first),
