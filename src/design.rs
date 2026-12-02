@@ -1665,10 +1665,9 @@ mod tests {
     #[test]
     fn a_complete_design_package_passes_every_check() {
         let dir = package();
-        // An agent kept as code has checks of its own (crate::factory::code).
         for name in crate::spec::BUILT_IN_CHECKS
             .iter()
-            .filter(|n| !n.starts_with("agent:"))
+            .filter(|n| matches!(n.split_once(':'), Some(("spec" | "design" | "review", _))))
         {
             let report = crate::spec::run(name, dir.path());
             assert!(report.passed(), "{name}: {}", report.text());

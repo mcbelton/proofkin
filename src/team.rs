@@ -216,6 +216,11 @@ pub(crate) fn peers_text<'a>(
             if !share.checks.is_empty() {
                 text += &format!("; checks {}", share.checks.join(", "));
             }
+            if crate::shares::deps_refusal(share.access, share.worktrees, || share.cargo_lock)
+                .is_none()
+            {
+                text += "; supports the built-in deps check";
+            }
             if detailed && !share.mcp.is_empty() {
                 text += &format!("; MCP servers {}", share.mcp.join(", "));
             }

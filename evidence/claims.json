@@ -577,6 +577,21 @@
       "live": ["boss verified the worker's signature on the evidence"]
     },
     {
+      "id": "PLAN-11",
+      "area": "plans",
+      "claim": "A full-access plan step in a worktree with a committed Cargo.lock can use deps. The worker runs Cargo metadata before the other checks, names package changes in progress and signed evidence, and commits the updated lockfile with the work. Without deps a dependency edit that leaves Cargo.lock unchanged says how to add the check. The plan check refuses deps without the lockfile, and the drafter puts the check on the step that adds a crate.",
+      "tests": [
+        "lib::cargo_deps::lock_changes_name_added_removed_and_replaced_versions",
+        "lib::cargo_deps::manifest_dependency_changes_include_dotted_and_multiline_entries_not_metadata",
+        "lib::plan_draft::the_drafter_is_told_to_put_deps_on_the_step_that_adds_a_crate",
+        "lib::worktree::only_the_root_lockfile_may_change_during_a_pull_request_deps_check",
+        "agents::deps_commits_the_added_path_dependency_before_locked_checks",
+        "agents::deps_reports_the_added_package_in_live_progress",
+        "agents::a_locked_check_without_deps_explains_the_missing_lock_update",
+        "agents::a_step_cannot_request_deps_without_a_committed_cargo_lock"
+      ]
+    },
+    {
       "id": "EDD-3",
       "area": "evidence",
       "claim": "In a folder shared with --worktrees, each editing task works on its own git branch with hooks disabled; its work is committed and returned as a patch whose hash is signed (new files of build and tool caches the model made, such as __pycache__/, *.pyc, node_modules/ or a top-level target/, stay out unless the base commit has that folder, and the task's report names the files committed, the first 20 then how many more, and lists what was left out), the shared folder itself stays untouched, and another peer can apply the patch in its own worktree to check the work independently; a patch can't create symlinks or files the model itself may not write. Creating worktrees and attaching evidence notes uses a lock shared by worktrees of the same Git repository, not by unrelated repositories. A task whose branch name is already taken (a resumed run whose task ids started again) gets the next free name. Task and pull request worktrees take the lowest free numbered path for their folder and branch's peer. When a worktree is removed, only its untracked top-level cache folders are moved aside for the next checkout at that path. A cache is discarded if the new checkout tracks its name. Before checks on a linked folder worktree, the agent fetches the repository again. If its branch has moved ahead, the task's work is merged onto the new commit and any conflicts go back to the model within the same attempt; an attempt that leaves conflict markers fails. The checks run on the updated work and the signed record and commit use the new base. Progress and the result say which commit the work moved to and how many commits newer it is. If the fetch fails or Git cannot prepare the merge, the checks and commit use the original base and progress and the result say why. Unheld worktrees are skipped and left intact; a directory left after Git removed the worktree is cleaned and reused when free.",
@@ -982,9 +997,10 @@
     {
       "id": "PLAN-9",
       "area": "plans",
-      "claim": "A model step that supplies an apply= patch or a pull request branch fails an attempt with no committable changes before checks, naming the step that needs the work. The next attempt gets the reason and the last reply as redacted external content of at most 2,000 characters. If attempts run out, its dependents are skipped. Steps whose work nothing uses can still finish unchanged. Resuming can run the missing producer first, with the owner's send-back note and no previous patch.",
+      "claim": "A model step that supplies an apply= patch or a pull request branch fails an attempt with no committable changes before checks, naming the step that needs the work. The next attempt gets the reason and the last reply as redacted external content of at most 2,000 characters. If attempts run out, the step result and run report show the last reply before the failure reason and its dependents are skipped. Steps whose work nothing uses can still finish unchanged. Resuming can run the missing producer first, with the owner's send-back note and no previous patch.",
       "tests": [
         "agents::an_empty_step_retries_and_fails_before_its_work_is_applied",
+        "agents::a_step_with_no_changes_keeps_its_reply_before_the_reason_in_the_result_and_report",
         "agents::a_step_that_nothing_applies_can_finish_without_changes",
         "agents::a_step_leaves_work_on_its_second_attempt_and_the_later_step_uses_it",
         "agents::an_empty_step_cannot_supply_a_pull_request_branch",

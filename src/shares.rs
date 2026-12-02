@@ -62,6 +62,42 @@ pub struct Share {
     pub pull_request_approval: bool,
 }
 
+impl Share {
+    pub(crate) fn has_cargo_lock(&self) -> bool {
+        let lock = crate::cargo_deps::LOCK;
+        // An untracked lockfile in the shared checkout wouldn't be in the task's worktree.
+        self.worktrees
+            && self.path.join(lock).is_file()
+            && std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.path)
+                .args(["ls-tree", "HEAD", "--", lock])
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && (out.stdout.starts_with(b"100644 blob ")
+                            || out.stdout.starts_with(b"100755 blob "))
+                })
+    }
+}
+
+/// Why a task may not run the built-in check that invokes Cargo and writes to its worktree.
+pub(crate) fn deps_refusal(
+    access: Access,
+    worktrees: bool,
+    has_cargo_lock: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if !worktrees {
+        Some("check deps needs a repository with Cargo.lock shared with --worktrees")
+    } else if !has_cargo_lock() {
+        Some("check deps needs a committed Cargo.lock at the root of the repository")
+    } else if access < Access::Full {
+        Some("check deps runs Cargo, so it needs full access")
+    } else {
+        None
+    }
+}
+
 /// What a peer learns about a share: its name, its repository, the access it would get
 /// and the names of its checks and MCP servers it may use. Local paths, commands
 /// and server definitions are never sent.
@@ -76,6 +112,9 @@ pub struct ShareInfo {
     pub checks: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktrees: bool,
+    /// The repository has a committed Cargo.lock in the folder's root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_lock: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
     /// What each of those MCP servers is for, in its owner's words.
@@ -496,6 +535,7 @@ impl ShareStore {
                     repo,
                     checks: s.checks.keys().cloned().collect(),
                     worktrees: s.worktrees,
+                    cargo_lock: s.has_cargo_lock(),
                     mcp: offered.iter().map(|(name, _)| (*name).clone()).collect(),
                     mcp_about: offered
                         .iter()
@@ -530,6 +570,7 @@ mod tests {
         let old = serde_json::json!({"name": "notes", "access": "read-only"});
         let share: ShareInfo = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(share.repo, None);
+        assert!(!share.cargo_lock);
         assert_eq!(serde_json::to_value(&share).unwrap(), old);
     }
 

@@ -612,7 +612,11 @@ fn missing_source(
         }
         StepState::Skipped { .. } => matches!(
             source_state,
-            StepState::Failed { error, .. } if error.starts_with(crate::evidence::NO_CHANGES)
+            StepState::Failed { error, .. }
+                if error.starts_with(crate::evidence::NO_CHANGES)
+                    || error.rsplit_once("\n\n").is_some_and(|(_, reason)| {
+                        reason.starts_with(crate::evidence::NO_CHANGES)
+                    })
         ),
         _ => false,
     };
@@ -1382,30 +1386,33 @@ mod tests {
         let runs = tempfile::tempdir().unwrap();
         let text = "impl @w:app make it
 review after impl @w:app apply=impl check it";
-        let failed = StepState::failed(
-            Some("w".into()),
-            "the model changed nothing, and step review builds on this step's work".into(),
-        );
+        let reason = "the model changed nothing, and step review builds on this step's work";
         let skipped = StepState::Skipped {
             reason: "step impl did not succeed".into(),
         };
-        saved(
-            runs.path(),
-            "boss-id",
-            text,
-            &[("impl", failed), ("review", skipped)],
-        );
-        let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
-        assert_eq!(plain.runs, ["impl", "review"]);
-        assert!(plain.redo.is_empty());
+        for error in [
+            reason.to_owned(),
+            format!("I couldn't run cargo.\n\n{reason}"),
+        ] {
+            let failed = StepState::failed(Some("w".into()), error);
+            saved(
+                runs.path(),
+                "boss-id",
+                text,
+                &[("impl", failed), ("review", skipped.clone())],
+            );
+            let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+            assert_eq!(plain.runs, ["impl", "review"]);
+            assert!(plain.redo.is_empty());
 
-        let ask = Ask::of_cli(&["review".into()], &[], Some("leave a patch".into())).unwrap();
-        let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
-        assert_eq!(resumed.runs, ["impl", "review"]);
-        assert!(resumed.reused.is_empty());
-        let start = resumed.resume();
-        assert_eq!(start.redo["impl"].note, "leave a patch");
-        assert_eq!(start.redo["impl"].patch, None);
+            let ask = Ask::of_cli(&["review".into()], &[], Some("leave a patch".into())).unwrap();
+            let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
+            assert_eq!(resumed.runs, ["impl", "review"]);
+            assert!(resumed.reused.is_empty());
+            let start = resumed.resume();
+            assert_eq!(start.redo["impl"].note, "leave a patch");
+            assert_eq!(start.redo["impl"].patch, None);
+        }
     }
 
     /// Of the places a failed step that checks a reused step's work (`apply=`) can run again
