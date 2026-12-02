@@ -1267,15 +1267,17 @@ work counts, not work contents, and doesn't interrupt the work.
 #### Plans learn from their runs
 
 When a plan finishes without being cancelled, the boss's own model writes up to five
-one-line suggestions for future plans. It uses runtime facts: which peers ran the steps,
-how long they took, why attempts ended, check results and times, sign-off rounds and notes,
-and moves between squad members. It never sees step output, check output or Microsoft 365
-content. Failure reasons are redacted and limited to 300 characters; notes from sign-offs
-on marked work are left out.
+one-line suggestions for future plans. It asks at medium reasoning when the default model
+allows it, and at the usual default effort otherwise. The model sees runtime facts: which
+peers ran the steps, how long they took, why attempts ended, check results and times, sign-off
+rounds and notes, and moves between squad members. It never sees step output, check output or
+Microsoft 365 content. Failure reasons are redacted and limited to 300 characters; notes from
+sign-offs on marked work are left out.
 
 New lessons appear at the end of the run's report under **Lessons** and go into the
 **Knowledge** topic `plan-lessons`, with the run's id and date. The run is saved before
 the model is asked, so stopping the agent while it writes them keeps the run's evidence.
+The model has up to five minutes to answer. If the lessons can't be saved, the feed says so.
 A lesson already there
 (ignoring case and punctuation) isn't added twice. The topic keeps the newest 50 and
 retains Microsoft 365 sensitivity labels from the runs, so a step's `context=` only
