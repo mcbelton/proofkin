@@ -13,18 +13,21 @@ use crate::boundary::{guard, wrap};
 use crate::evidence::{CheckResult, EvidenceKind, MAX_ATTEMPTS, sha256_hex};
 use crate::factory::draft::{DraftModel, EmptyFolder};
 use crate::knowledge::{KnowledgeBase, labels_of_mark, parse_mark, union_labels, with_mark};
+use crate::models::Models;
 use crate::plan::{Plan, Step, StepState, ancestors, result_labels};
 use crate::protocol::Progress;
 use crate::runs::{RunRecord, utc};
 use crate::store::{FileLock, write_atomic};
-use crate::{Access, Delivered, Executor, ExecutorConfig, Profile, SdkExecutor, TaskContext};
+use crate::{
+    Access, Delivered, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, TaskContext,
+};
 
 pub const TOPIC: &str = "plan-lessons";
 const KEPT: usize = 50;
 const RECALLED: usize = 20;
 const MAX_LESSONS: usize = 5;
 const MAX_REASON: usize = 300;
-const MODEL_TIMEOUT: Duration = Duration::from_secs(120);
+const MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) fn parse_setting(value: &str, off: &mut bool) -> Result<()> {
     if *off {
@@ -505,14 +508,52 @@ fn retrospective_prompt(facts: &Value) -> String {
     ))
 }
 
-async fn ask(executor: &dyn Executor, model: DraftModel, facts: &Value) -> Result<Vec<String>> {
-    let task = model.task(retrospective_prompt(facts));
+async fn pick_model(
+    executor: &dyn Executor,
+    models: &Models,
+    provider: Provider,
+) -> Result<DraftModel> {
+    const EFFORT: &str = "medium";
+    let choice = crate::models::choice(models, provider);
+    let preferred = match DraftModel::pick(models, provider, None, Some(EFFORT)) {
+        Err(_) if !choice.allows_effort(EFFORT) => {
+            return DraftModel::pick(models, provider, None, None);
+        }
+        result => result?,
+    };
+    // An empty profile list allows any effort; an empty model offer supports none.
+    if let Some(id) = choice.pick(None)?
+        && let Ok(offers) = executor.list_models(provider).await
+        && let Some(offer) = offers
+            .iter()
+            .find(|offer| offer.id.eq_ignore_ascii_case(&id))
+        && crate::models::check_exact_effort(provider, Some(&id), Some(&offer.efforts), EFFORT)
+            .is_err()
+    {
+        return DraftModel::pick(models, provider, None, None);
+    }
+    Ok(preferred)
+}
+
+async fn ask(
+    executor: &dyn Executor,
+    models: &Models,
+    provider: Provider,
+    facts: &Value,
+) -> Result<Vec<String>> {
     let folder = EmptyFolder::new()?;
     let ctx = TaskContext::new(Access::ReadOnly, folder.path());
-    let result = tokio::time::timeout(MODEL_TIMEOUT, executor.execute(&task, &ctx))
-        .await
-        .context("the retrospective model timed out")?
-        .map_err(|_| anyhow::anyhow!("the retrospective model couldn't answer"))?;
+    let result = tokio::time::timeout(MODEL_TIMEOUT, async {
+        let task = pick_model(executor, models, provider)
+            .await?
+            .task(retrospective_prompt(facts));
+        executor
+            .execute(&task, &ctx)
+            .await
+            .map_err(|_| anyhow::anyhow!("the retrospective model couldn't answer"))
+    })
+    .await
+    .context("the retrospective model timed out")??;
     let lines: Vec<String> = serde_json::from_str(&crate::team::written_plan(&result.output))
         .map_err(|_| anyhow::anyhow!("the retrospective model didn't return a list of lessons"))?;
     Ok(lines
@@ -736,10 +777,10 @@ async fn finish_inner(
             return Ok(());
         }
     }
-    let model = DraftModel::pick(&profile.models(), provider, None, None)?;
+    let models = profile.models();
     let (facts, labels) = facts(run, plan, trace);
     let lines = if let Some(executor) = executor.filter(|e| e.providers().contains(&provider)) {
-        ask(executor, model, &facts).await?
+        ask(executor, &models, provider, &facts).await?
     } else {
         let executor = SdkExecutor::start(ExecutorConfig {
             providers: vec![provider],
@@ -749,7 +790,7 @@ async fn finish_inner(
             profile,
         })
         .await?;
-        let result = ask(executor.as_ref(), model, &facts).await;
+        let result = ask(executor.as_ref(), &models, provider, &facts).await;
         executor.stop().await;
         result?
     };
@@ -762,11 +803,11 @@ mod tests {
     use super::*;
     use crate::evidence::Evidence;
     use crate::factory::draft::tests::Scripted;
-    use crate::models::ModelChoice;
+    use crate::models::{ModelChoice, Offered};
     use crate::plan::{Recipients, SquadStore, WorkRecord};
     use crate::plan_draft::{Available, Request, prompt};
     use crate::profile::CopilotAuth;
-    use crate::{Provider, SecretKey};
+    use crate::{LlmTask, Ran, SecretKey};
 
     const SIMPLE: &str = "first @worker Do the work";
 
@@ -780,6 +821,7 @@ mod tests {
             ModelChoice {
                 default: Some("boss-model".into()),
                 effort: Some("low".into()),
+                efforts: vec!["low".into()],
                 ..Default::default()
             },
         );
@@ -794,12 +836,37 @@ mod tests {
         run
     }
 
-    async fn finish_fake(model: &Scripted, profile: &Profile, plan: &Plan, run: &mut RunRecord) {
+    async fn finish_fake(
+        model: &dyn Executor,
+        profile: &Profile,
+        plan: &Plan,
+        run: &mut RunRecord,
+    ) {
         finish_inner(Some(model), profile, plan, &Trace::new(plan), run, |line| {
             panic!("{line}")
         })
         .await
         .unwrap();
+    }
+
+    struct ListedModel {
+        script: Scripted,
+        offer: Offered,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for ListedModel {
+        fn providers(&self) -> Vec<Provider> {
+            self.script.providers()
+        }
+
+        async fn list_models(&self, _provider: Provider) -> Result<Vec<Offered>> {
+            Ok(vec![self.offer.clone()])
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            self.script.execute(task, ctx).await
+        }
     }
 
     fn answer(out: &str) -> Delivered {
@@ -1025,6 +1092,42 @@ mod tests {
         assert_eq!(rows[0].run, "run-1");
         assert_eq!(rows[0].date, utc(1));
         assert!(!topic.contains("Never kept"));
+    }
+
+    #[tokio::test]
+    async fn a_retrospective_asks_at_medium_when_supported_and_the_default_otherwise() {
+        let plan = Plan::parse(SIMPLE).unwrap();
+        for (offered, default, expected) in [
+            (&["low", "medium", "max"][..], Some("max"), Some("medium")),
+            (&["low", "max"][..], Some("max"), Some("max")),
+            (&[][..], None, None),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut profile = profile(home.path());
+            let choice = profile.config.models.get_mut(&Provider::Copilot).unwrap();
+            choice.effort = default.map(str::to_owned);
+            choice.efforts.clear();
+            profile.save().unwrap();
+
+            let model = ListedModel {
+                script: Scripted::new(&["[]".into()]),
+                offer: Offered {
+                    id: "boss-model".into(),
+                    efforts: offered.iter().map(|&effort| effort.to_owned()).collect(),
+                    ..Default::default()
+                },
+            };
+            let mut run = run(SIMPLE, &plan, 1);
+            finish_fake(&model, &profile, &plan, &mut run).await;
+            let asked = model.script.asked();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].0.model.as_deref(), Some("boss-model"));
+            assert_eq!(
+                asked[0].0.effort.as_deref(),
+                expected,
+                "offered: {offered:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -4,8 +4,9 @@
 const planText = (() => {
   // Step and claim names: letters, digits, '-', '_' or '.', not starting with '.'.
   const NAME = /^(?!\.)[A-Za-z0-9._-]{1,64}$/;
+  const AVAILABILITY = ["online", "pause", "offline"];
   // Words that start a part of a step line, so never its name.
-  const KEYWORDS = new Set(["after", "approve", "team", "pr", "using"]);
+  const KEYWORDS = new Set(["after", "approve", "team", "pr", "using", ...AVAILABILITY, "now"]);
   const MODEL_HEADERS = ["model", "effort"];
   // What kind of work a plan is (kind:, src/plan.rs Kind): the label and the issue type
   // its tracked run's issues get (src/tracker.rs).
@@ -56,6 +57,9 @@ const planText = (() => {
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
     prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on and merge=owner.",
     prTarget: "A pull request step needs the folder of a peer or squad (@peer:folder or #squad:folder).",
+    availabilityTarget: "Choose a peer (@peer), not a folder, a squad, @me or @workiq.",
+    availabilityText: "An availability step takes no options or task text.",
+    availabilityNow: "'now' is only for offline steps (offline @peer now).",
     reviewersOption: "Only a pull request step asks for reviews (reviewers=).",
     updateOption: "Only a pull request step can turn off automatic updates (update=off).",
     updateValue: "Use update=off to turn off automatic pull request updates.",
@@ -80,6 +84,8 @@ const planText = (() => {
   };
   const isTarget = (word) => /^[@#]./.test(word);
   const isPrTarget = (word) => /^[@#][^:]+:.+/.test(word) && !isWorkiq(word) && !word.startsWith("@me:");
+  const isAvailabilityTarget = (target) => target?.startsWith("@") && NAME.test(target.slice(1))
+    && target !== "@me" && !isWorkiq(target);
 
   /// The line around `pos` and where its step's text ends: a line of a step's task
   /// text is read as the step's own line.
@@ -166,17 +172,23 @@ const planText = (() => {
     if (NAME.test(words[0] ?? "") && !KEYWORDS.has(words[0])) step.id = words[i++];
     for (; i < words.length; i++) {
       const [word, next] = [words[i], words[i + 1]];
+      const noKind = !step.target && !step.approve && !step.team && !step.pr && !step.availability;
       if (word === "after" && !step.target && !step.after.length && next) {
         step.after = next.split(",").filter(Boolean);
         i++;
-      } else if (word === "approve" && !step.target && !step.approve && !step.team && !step.pr) {
+      } else if (word === "approve" && noKind) {
         step.approve = true;
-      } else if (word === "team" && !step.target && !step.approve && !step.team && !step.pr) {
+      } else if (word === "team" && noKind) {
         step.team = true;
-      } else if (word === "pr" && !step.target && !step.approve && !step.team && !step.pr) {
+      } else if (word === "pr" && noKind) {
         step.pr = true;
+      } else if (AVAILABILITY.includes(word) && noKind) {
+        step.availability = word;
       } else if (isTarget(word) && !step.target) {
         step.target = word;
+      } else if (step.availability) {
+        if (step.availability === "offline" && step.target && word === "now" && !step.now) step.now = true;
+        else break;
       } else if (word === "using" && step.target && !step.using && next) {
         step.using = next;
         i++;
@@ -196,8 +208,8 @@ const planText = (() => {
   }
 
   /// A step as plan text, its parts in the order the parser reads them.
-  const formatStep = (s) => [s.id, s.after.length ? `after ${s.after.join(",")}` : "", s.approve ? "approve" : "", s.team ? "team" : "", s.pr ? "pr" : "",
-    s.target, s.using ? `using ${s.using}` : "", ...s.options, s.todo].filter(Boolean).join(" ");
+  const formatStep = (s) => [s.id, s.after.length ? `after ${s.after.join(",")}` : "", s.approve ? "approve" : "", s.team ? "team" : "", s.pr ? "pr" : "", s.availability,
+    s.target, s.now ? "now" : "", s.using ? `using ${s.using}` : "", ...s.options, s.todo].filter(Boolean).join(" ");
 
   /// The names of the plan's steps.
   const stepIds = (text) => linesOf(text).filter((l) => l.kind === "step")
@@ -239,6 +251,7 @@ const planText = (() => {
     const step = parseStep(kind === "step" ? at.line : "");
     if (isTarget(part)) {
       if (step.approve && part.startsWith("#")) return { error: ERRORS.squadSignoff };
+      if (step.availability && !isAvailabilityTarget(part)) return { error: ERRORS.availabilityTarget };
       const workiq = isWorkiq(part);
       if (workiq && (step.approve || step.team)) return { error: ERRORS.workiqKind };
       if (step.pr && !isPrTarget(part)) return { error: ERRORS.prTarget };
@@ -251,6 +264,7 @@ const planText = (() => {
       if (dep === step.id) return { error: ERRORS.ownStep(dep) };
       if (!step.after.includes(dep)) step.after.push(dep);
     } else {
+      if (step.availability) return { error: ERRORS.availabilityText };
       if (step.approve && NOT_IN_SIGNOFF.has(optionOf(part))) return { error: ERRORS.signoffOption };
       if (step.team && NOT_IN_TEAM.has(optionOf(part))) return { error: ERRORS.teamOption };
       if (step.pr && !IN_PR.has(optionOf(part))) return { error: ERRORS.prOption };
@@ -274,9 +288,9 @@ const planText = (() => {
       }
     }
     step.id ??= nextStepId(text);
-    step.target ??= target;
-    // A pull request step's title is optional: no placeholder to type over.
-    step.todo ||= (kind === "step" && at.blockEnd > at.end) || step.pr ? "" : TODO;
+    if (!step.availability) step.target ??= target;
+    // Pull requests have an optional title; availability steps have no task text.
+    step.todo ||= (kind === "step" && at.blockEnd > at.end) || step.pr || step.availability ? "" : TODO;
     const line = (kind === "step" ? at.line.match(/^\s*/)[0] : "") + formatStep(step);
     // Select a placeholder to type over: a new topic's name, or what to do.
     const topic = part === "save=topic" ? line.indexOf(" save=topic ") : -1;
@@ -586,6 +600,15 @@ const planText = (() => {
     plan.steps.forEach((s, i) => {
       if (!NAME.test(s.id) || KEYWORDS.has(s.id)) need("step", i, "id", badName);
       else if (plan.steps.findIndex((x) => x.id === s.id) < i) need("step", i, "id", `Another step is called ${s.id}`);
+      if (s.availability) {
+        if (!isAvailabilityTarget(s.target)) need("step", i, "target", ERRORS.availabilityTarget);
+        if (s.availability !== "offline" && (s.now || /^now(?: |$)/.test(s.todo))) {
+          need("step", i, "target", ERRORS.availabilityNow);
+        } else if (s.using || s.options.length || taskOf(s).trim()) {
+          need("step", i, "target", ERRORS.availabilityText);
+        }
+        return;
+      }
       if (!s.target) need("step", i, "target", s.approve ? "Choose who signs off" : "Choose who does it");
       if (isWorkiq(s.target)) {
         if (s.approve || s.team) need("step", i, "target", ERRORS.workiqKind);
@@ -702,7 +725,7 @@ const planText = (() => {
 
   const modelSteps = (text) => linesOf(text).filter((l) => l.kind === "step")
     .map((l) => parseStep(l.line))
-    .filter((s) => s.target && !s.approve && !s.pr && !s.team && !isWorkiq(s.target));
+    .filter((s) => s.target && !s.approve && !s.pr && !s.team && !s.availability && !isWorkiq(s.target));
 
   /// The plan's kind: its kind: line's value in lower case ("" if it has none), or null
   /// without the line.
@@ -793,6 +816,7 @@ const planText = (() => {
 
   return {
     addPart, addLine, applyFix, stepIds, claimIds, parseStep, formatStep, ERRORS,
+    KEYWORDS, AVAILABILITY, isAvailabilityTarget,
     parsePlan, formatPlan, valuesOf, setValues, renameStep, removeStep, renameClaim, removeClaim,
     dependents, needs, isTodo: (text) => blank(text, TODO), isTodoClaim: (text) => blank(text, TODO_CLAIM),
     taskOf, setTask, lineKinds: (text) => linesOf(text).map((l) => ({ kind: l.kind, head: l.head })),

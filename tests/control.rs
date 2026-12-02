@@ -8,10 +8,11 @@ use common::wait;
 use iroh::endpoint::presets;
 use proofkin::audit::{AuditLog, AuditRecord};
 use proofkin::llm::Ran;
-use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
+use proofkin::plan::{self, Plan, SquadStore, StepState, run_plan};
 use proofkin::protocol::{
     ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, write_message,
 };
+use proofkin::schedule::{Launch, Outcome, Schedule, ScheduleStore, Scheduler};
 use proofkin::shares::ShareStore;
 use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, LlmTask, Network, Profile, Provider, SecretKey,
@@ -75,7 +76,7 @@ impl Executor for Gated {
 }
 
 struct Mesh {
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     profile: Profile,
     identity: SecretKey,
     boss: Agent,
@@ -119,7 +120,7 @@ impl Mesh {
         })
         .await;
         Self {
-            _home: home,
+            home,
             profile,
             identity,
             boss,
@@ -253,6 +254,49 @@ async fn a_controlled_peers_pause_is_attributed_only_while_the_request_is_in_eff
 }
 
 #[tokio::test]
+async fn a_plan_pauses_a_peer_until_an_online_step_brings_it_back() {
+    let mesh = Mesh::new().await;
+    let plan = Plan::parse(concat!(
+        "p pause @worker\n",
+        "w after p @worker:data Do it\n",
+        "back after p online @worker",
+    ))
+    .unwrap();
+    let mut waiting = Vec::new();
+    mesh.model.finish.add_permits(1);
+    let states = timeout(
+        wait(),
+        run_plan(&mesh.boss, &SquadStore::default(), &plan, |id, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                assert_eq!(id, "w");
+                waiting.push(progress.text.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        waiting,
+        ["waiting for worker to resume: paused at your request"]
+    );
+    for (id, message) in [
+        ("p", "worker is paused"),
+        ("back", "worker is online again"),
+        ("w", "finished"),
+    ] {
+        let state = serde_json::to_value(&states[id]).unwrap();
+        assert_eq!(state["output"], message, "{state}");
+    }
+    assert!(!mesh.worker.paused());
+    assert_eq!(
+        mesh.model.started.available_permits(),
+        1,
+        "only the model step went to the peer"
+    );
+    mesh.stop().await;
+}
+
+#[tokio::test]
 async fn a_controlled_peer_paused_by_its_owner_still_names_its_owner() {
     let mesh = Mesh::new().await;
     mesh.worker.set_paused(&mesh.profile, true).unwrap();
@@ -301,6 +345,7 @@ async fn a_request_without_control_permission_is_refused_on_the_wire() {
                 request_id: 79,
                 state: ControlState::Offline,
                 now: true,
+                origin: None,
             },
         )
         .await
@@ -418,6 +463,224 @@ async fn offline_when_idle_finishes_the_step_and_disconnects_only_noncontrollers
 }
 
 #[tokio::test]
+async fn a_plan_waits_for_standby_and_the_peer_audits_the_run_and_step() {
+    let mesh = Mesh::new().await;
+    let boss = Profile::open_in(mesh.home.path(), "boss").unwrap();
+    let task = mesh
+        .third
+        .send_task(
+            mesh.worker.id(),
+            LlmTask::new(Provider::Copilot, "Build it"),
+            None,
+        )
+        .unwrap();
+    timeout(wait(), mesh.model.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let ready = plan::start(&mesh.boss, &boss, "track: off\nnight offline @worker").unwrap();
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+    let run = ready.run(&mesh.boss, |_, state| {
+        if let StepState::Running {
+            peer: _,
+            progress: Some(progress),
+        } = state
+        {
+            let _ = progress_tx.send(progress.text.clone());
+        }
+        if state.finished() {
+            assert!(mesh.worker.standby());
+        }
+    });
+    tokio::pin!(run);
+    timeout(wait(), async {
+        tokio::select! {
+            biased;
+            finished = &mut run => panic!("the plan finished while the peer was busy: {:?}", finished.steps),
+            progress = progress_rx.recv() => assert_eq!(
+                progress.as_deref(),
+                Some("waiting for worker to finish 1 step before it goes offline")
+            ),
+        }
+    }).await.unwrap();
+    assert!(mesh.worker.paused() && !mesh.worker.standby());
+    mesh.model.finish.add_permits(1);
+    let (result, run) = timeout(wait(), async { tokio::join!(task.finish(|_| {}), run) })
+        .await
+        .unwrap();
+    assert!(
+        result.unwrap().ok,
+        "the already-running task was allowed to finish"
+    );
+    let night = serde_json::to_value(&run.steps[0].state).unwrap();
+    assert_eq!(night["output"], "worker went offline", "{night}");
+    let checks = run.verify(None);
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].1.is_ok(), "{checks:?}");
+    assert_eq!(
+        step_wait(&mesh.boss, "work @worker:data Do it").await,
+        "waiting for worker to come back online: it's offline at your request"
+    );
+
+    let audit = AuditLog::read_records(&mesh.profile.audit_path(), 10).unwrap();
+    for status in [
+        ControlStatus::Waiting { steps_left: 1 },
+        ControlStatus::Applied,
+    ] {
+        assert!(audit.iter().any(|entry| matches!(entry, AuditRecord::Control(record)
+            if record.requester == Some(mesh.boss.id())
+                && record.state == ControlState::Offline && record.status == status
+                && record.origin.as_ref().is_some_and(|origin| {
+                    origin.run == run.id && origin.step == "night"
+                        && origin.to_string() == format!("asked by plan run {} step night", run.id)
+                })
+        )), "{audit:?}");
+    }
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn the_plan_check_requires_control_permission_and_warns_when_disconnected() {
+    let mut mesh = Mesh::new().await;
+    mesh.boss.allow(grant("third", mesh.third.addr(), false));
+    mesh.third.allow(grant("boss", mesh.boss.addr(), false));
+    mesh.boss.connect(mesh.third.addr()).await.unwrap();
+    until("the boss sees a peer without a control grant", || {
+        mesh.boss
+            .peers()
+            .iter()
+            .any(|p| p.name == "third" && !p.can_control)
+    })
+    .await;
+    let profile = Profile::open_in(mesh.home.path(), "boss").unwrap();
+    let server = proofkin::ui::start(
+        mesh.boss.clone(),
+        std::mem::replace(&mut mesh.boss_events, mpsc::unbounded_channel().1),
+        proofkin::ui::UiInfo {
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            workspace: profile.data_folder(),
+            profile,
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .timeout(wait())
+        .build()
+        .unwrap();
+    let (base, auth) = server.url.split_once("#t=").unwrap();
+    let check = |peer| {
+        let request = client
+            .post(format!("{base}api/plans/check"))
+            .bearer_auth(auth)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({"text": format!("track: off\nnight offline @{peer}")})
+                    .to_string(),
+            );
+        async move {
+            let reply = request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+        }
+    };
+    let denied = check("third").await;
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert!(denied["problems"].as_array().unwrap().iter().any(|p| p["error"] == true
+        && p["step"] == "night" && p["message"] == "third doesn't let boss take it online, paused or offline: run `proofkin peers control boss on` on its machine"));
+    let allowed = check("worker").await;
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    let missing = check("away").await;
+    assert_eq!(missing["ok"], true, "{missing}");
+    assert!(
+        missing["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["error"] == false
+                && p["step"] == "night"
+                && p["message"] == "away is not connected")
+    );
+    mesh.stop().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_due_schedule_runs_an_offline_plan() {
+    let mesh = Mesh::new().await;
+    let boss = Profile::open_in(mesh.home.path(), "boss").unwrap();
+    let path = boss.schedules_path();
+    let schedule = Schedule::new(
+        "night",
+        "every 5m",
+        "track: off\nnight offline @worker",
+        "plan",
+    )
+    .unwrap();
+    let due = schedule.next_run().unwrap();
+    ScheduleStore::update(&path, |store| {
+        store.add(schedule);
+        Ok(())
+    })
+    .unwrap();
+    let agent = mesh.boss.clone();
+    let launch: Launch = Arc::new(move |schedule| {
+        let ready = plan::start(&agent, &boss, &schedule.plan)?;
+        let agent = agent.clone();
+        Ok(Box::pin(async move {
+            let run = ready.run(&agent, |_, _| {}).await;
+            Outcome {
+                verdict: run.verdict_line(),
+                run_id: Some(run.id),
+            }
+        }))
+    });
+    let scheduler = Scheduler::new(path.clone(), launch);
+    assert!(
+        scheduler
+            .run_due(&(due - chrono::Duration::seconds(1)))
+            .is_empty()
+    );
+    assert!(!mesh.worker.standby());
+    assert_eq!(scheduler.run_due(&due), ["night"]);
+    until("the schedule's saved run", || {
+        ScheduleStore::load(&path)
+            .unwrap()
+            .get("night")
+            .unwrap()
+            .last_run_id
+            .is_some()
+    })
+    .await;
+    assert!(mesh.worker.standby());
+    mesh.stop().await;
+}
+
+#[tokio::test]
 async fn standby_survives_restart_until_the_owner_brings_it_online() {
     let mut mesh = Mesh::new().await;
     assert_eq!(
@@ -523,5 +786,36 @@ async fn offline_now_reports_a_machine_stop_before_saying_goodbye() {
         mesh.third.peers().is_empty()
     })
     .await;
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn an_offline_now_plan_stops_work_instead_of_waiting_for_it() {
+    let mesh = Mesh::new().await;
+    let task = LlmTask::new(Provider::Copilot, "Build it");
+    let work = mesh.boss.send_task(mesh.worker.id(), task, None).unwrap();
+    timeout(wait(), mesh.model.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    let plan = Plan::parse("night offline @worker now").unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&mesh.boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let state = serde_json::to_value(&states["night"]).unwrap();
+    assert_eq!(state["output"], "worker went offline", "{state}");
+    assert!(mesh.worker.standby());
+    let result = timeout(wait(), work.finish(|_| {})).await.unwrap().unwrap();
+    assert!(!result.ok && !result.refused);
+    assert!(
+        result
+            .stopped
+            .is_some_and(|why| why.contains("went offline"))
+    );
     mesh.stop().await;
 }

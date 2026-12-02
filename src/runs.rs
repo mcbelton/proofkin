@@ -471,6 +471,7 @@ impl RunRecord {
             model: task.model.clone(),
             effort: task.effort.clone(),
             pr: false,
+            availability: None,
             reviewers: None,
             update_off: false,
             comments_off: false,
@@ -674,7 +675,9 @@ impl RunRecord {
                 short(&e.requester_id)
             );
         }
-        let kind = if s.step.approve {
+        let kind = if s.step.availability.is_some() {
+            EvidenceKind::Availability
+        } else if s.step.approve {
             EvidenceKind::Approval
         } else {
             EvidenceKind::Task
@@ -682,7 +685,11 @@ impl RunRecord {
         if e.kind != kind {
             bail!("the evidence is for {:?}, not {kind:?}", e.kind);
         }
-        if let Some(expected) = peer.and_then(|p| self.peer_ids.get(p))
+        if kind == EvidenceKind::Availability {
+            if e.signer_id != self.boss_id {
+                bail!("the availability request was not recorded by this run's boss");
+            }
+        } else if let Some(expected) = peer.and_then(|p| self.peer_ids.get(p))
             && &e.signer_id != expected
         {
             bail!(
@@ -782,7 +789,9 @@ impl RunRecord {
 
     fn render_step(&self, s: &StepRecord) -> String {
         let step = &s.step;
-        let who = if step.is_workiq() {
+        let who = if let Some(action) = step.availability_line() {
+            action
+        } else if step.is_workiq() {
             // The run's own agent asks Work IQ: no provider answers it, and no peer.
             "Work IQ".to_owned()
         } else {

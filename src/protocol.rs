@@ -218,6 +218,8 @@ pub enum Message {
         request_id: u64,
         state: ControlState,
         now: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ControlOrigin>,
     },
     ControlStatus {
         request_id: u64,
@@ -373,6 +375,19 @@ pub struct Bundle {
     pub agent: String,
     pub version: String,
     pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// Identifies the plan step that asked for a change in availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOrigin {
+    pub run: String,
+    pub step: String,
+}
+
+impl std::fmt::Display for ControlOrigin {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "asked by plan run {} step {}", self.run, self.step)
+    }
 }
 
 /// What a delegated task is part of on the requester's side.
@@ -879,6 +894,16 @@ mod tests {
                 request_id: 17,
                 state: ControlState::Offline,
                 now: true,
+                origin: None,
+            },
+            Message::ControlRequest {
+                request_id: 18,
+                state: ControlState::Offline,
+                now: false,
+                origin: Some(ControlOrigin {
+                    run: "20261202-join".into(),
+                    step: "night".into(),
+                }),
             },
             Message::ControlStatus {
                 request_id: 17,

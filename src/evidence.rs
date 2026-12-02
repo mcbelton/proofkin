@@ -141,6 +141,7 @@ impl Merged {
 pub enum EvidenceKind {
     Task,
     Approval,
+    Availability,
 }
 
 /// Where work context is in a task's prompt (Microsoft 365 content through Work IQ), as its

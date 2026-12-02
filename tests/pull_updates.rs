@@ -1644,8 +1644,8 @@ async fn run_chain(gh: &Path, merge_first: bool) {
     .await;
 
     let plan = Plan::parse(concat!(
-        "pause @worker:app Add pause\n",
-        "review after pause approve @me Sign off on pause\n",
+        "add-pause @worker:app Add pause\n",
+        "review after add-pause approve @me Sign off on pause\n",
         "open-pr after review pr @worker:app reviewers=none update=off comments=off ci=off\n",
         "control after open-pr @worker:app Add control\n",
         "review-control after control approve @me Sign off on control\n",

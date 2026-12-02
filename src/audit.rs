@@ -316,6 +316,8 @@ pub struct ControlRecord {
     pub requester: Option<iroh::EndpointId>,
     pub state: crate::protocol::ControlState,
     pub status: crate::protocol::ControlStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::protocol::ControlOrigin>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -362,6 +364,7 @@ impl AuditLog {
         requester: Option<iroh::EndpointId>,
         state: crate::protocol::ControlState,
         status: crate::protocol::ControlStatus,
+        origin: Option<crate::protocol::ControlOrigin>,
     ) {
         self.append(&ControlRecord {
             ts_ms: SystemTime::now()
@@ -371,6 +374,7 @@ impl AuditLog {
             requester,
             state,
             status,
+            origin,
         });
     }
 

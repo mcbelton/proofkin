@@ -24,7 +24,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::agent::{Agent, Network};
 use crate::llm::{Access, Provider};
 use crate::profile::{Profile, validate_name};
-use crate::protocol::{ControlState, ControlStatus};
+use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share};
 use crate::trust::{DEFAULT_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
@@ -357,14 +357,20 @@ pub struct Supervisor {
 impl Supervisor {
     /// A supervisor for `owner`'s workers, which dial `agent` (the owner's).
     pub fn new(owner: Profile, agent: Agent, launch: Launch) -> Arc<Self> {
-        Arc::new(Self {
+        let supervisor = Arc::new(Self {
             owner,
             agent,
             launch,
             running: Mutex::new(HashMap::new()),
             ended: Mutex::new(HashMap::new()),
             changed: broadcast::channel(64).0,
-        })
+        });
+        supervisor.agent.set_worker_supervisor(&supervisor);
+        supervisor
+    }
+
+    pub(crate) fn worker(&self, name: &str) -> Option<Profile> {
+        worker_of(&self.owner, name).ok()
     }
 
     /// Gets a worker's name when its process starts, pauses, resumes or ends.
@@ -521,12 +527,36 @@ impl Supervisor {
         state: ControlState,
         now: bool,
     ) -> Result<ControlStatus> {
+        self.set_availability_with(name, state, now, None, None)
+            .await
+    }
+
+    pub(crate) async fn set_availability_with(
+        self: &Arc<Self>,
+        name: &str,
+        state: ControlState,
+        now: bool,
+        origin: Option<ControlOrigin>,
+        on_wait: Option<&mut (dyn FnMut(usize) + Send)>,
+    ) -> Result<ControlStatus> {
         let worker = worker_of(&self.owner, name)?;
+        let follow = on_wait.is_some();
+        if follow
+            && state == ControlState::Online
+            && worker.config.standby
+            && worker.config.availability_requester == Some(self.agent.id())
+        {
+            // An Offline step is done at standby; a supervised worker may still be exiting.
+            self.wait_offline_exit(&worker).await?;
+        }
         if matches!(
             self.process(&worker),
             Process::Running { since_ms: _ } | Process::Elsewhere
         ) {
-            return self.agent.request_peer_control(name, state, now).await;
+            return self
+                .agent
+                .request_peer_control_with(name, state, now, origin, on_wait)
+                .await;
         }
         match state {
             ControlState::Online => {
@@ -543,6 +573,7 @@ impl Supervisor {
             Some(self.agent.id()),
             state,
             ControlStatus::Applied,
+            origin,
         );
         let text = if state == ControlState::Online {
             format!("Starting digital worker {name}")
@@ -551,7 +582,44 @@ impl Supervisor {
         };
         self.agent.report_worker_control(text);
         let _ = self.changed.send(name.to_owned());
+        if follow && state == ControlState::Online {
+            let id = worker.identity()?.public();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !self
+                    .agent
+                    .peers()
+                    .iter()
+                    .any(|peer| peer.id == id && !peer.availability.standby)
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("digital worker {name} did not connect after starting"))?;
+        }
         Ok(ControlStatus::Applied)
+    }
+
+    async fn wait_offline_exit(&self, worker: &Profile) -> Result<()> {
+        let supervised = self.running.lock().unwrap().contains_key(&worker.name);
+        if supervised {
+            tokio::time::timeout(STOP_GRACE + UNLOCK_WAIT, async {
+                while matches!(
+                    self.process(worker),
+                    Process::Running { since_ms: _ } | Process::Elsewhere
+                ) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "digital worker {} did not finish going offline",
+                    worker.name
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Asks a worker this agent started to change whether it takes new work.

@@ -57,7 +57,7 @@ use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, check_topics, labels_of_mark, union_labels, with_mark};
 use crate::llm::{LlmTask, Provider};
 use crate::profile::validate_name;
-use crate::protocol::{Origin, Phase, Progress};
+use crate::protocol::{ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress};
 use crate::skills::Skills;
 use crate::trust::TrustStore;
 use crate::workiq::audit::{CallContext, Purpose};
@@ -309,6 +309,9 @@ pub struct Step {
     /// See [`crate::pulls`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pr: bool,
+    /// Change a peer's availability without sending it a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<AvailabilityStep>,
     /// Who a pull request step asks to review (`reviewers=me,carol,octocat`): `me` is this
     /// profile's GitHub account, an allowlisted peer is the account the allowlist has for
     /// it, any other name is a GitHub login. Empty (`reviewers=none`): no one. None: those
@@ -339,6 +342,22 @@ pub struct Step {
     /// made, merged or not, applied in its worktree first (see [`base_patch`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailabilityStep {
+    pub state: ControlState,
+    pub now: bool,
+}
+
+impl AvailabilityStep {
+    pub(crate) fn keyword(self) -> &'static str {
+        match self.state {
+            ControlState::Online => "online",
+            ControlState::Paused => "pause",
+            ControlState::Offline => "offline",
+        }
+    }
 }
 
 /// How many times a sign-off's approver may ask for changes unless it says (`changes=`).
@@ -387,12 +406,33 @@ pub const WORKIQ_QUERY_CHARS: usize = 1000;
 impl Step {
     /// Whether this step sends a model task.
     pub(crate) fn runs_model(&self) -> bool {
-        !self.approve && !self.pr && self.team.is_none() && !self.is_workiq()
+        !self.approve
+            && !self.pr
+            && self.team.is_none()
+            && self.availability.is_none()
+            && !self.is_workiq()
     }
 
     /// Whether this is a `@workiq` step.
     pub fn is_workiq(&self) -> bool {
         self.target == Target::Workiq
+    }
+
+    /// The availability step as plan text, including its target and dependencies.
+    pub(crate) fn availability_line(&self) -> Option<String> {
+        let action = self.availability?;
+        let after = if self.after.is_empty() {
+            String::new()
+        } else {
+            format!(" after {}", self.after.join(","))
+        };
+        let now = if action.now { " now" } else { "" };
+        Some(format!(
+            "{}{after} {} {}{now}",
+            self.id,
+            action.keyword(),
+            self.target
+        ))
     }
 
     /// For a `@workiq apply=STEP` step: STEP, whose proposed Microsoft 365 changes it makes
@@ -1531,6 +1571,8 @@ fn parse_claim(rest: &str) -> Result<ClaimDef> {
 /// What a step line looks like, for error messages.
 const STEP_FORM: &str = "a step line is: name [after steps] @peer[:folder] or #squad [options] what to do, e.g. fix @alice:app skill=implement-change Fix the parser";
 
+const RESERVED_STEP_NAMES: &[&str] = &["online", "pause", "offline", "now"];
+
 /// What the plan editor's palette (ui/plan-text.js) writes for a new step's task and a
 /// new claim's statement, for you to type over.
 const TODO_TASK: &str = "What to do";
@@ -1659,7 +1701,11 @@ Work IQ agent. Its answer is context for the steps after it, never proof: it has
 - `id after ok @workiq apply=STEP`: makes the Microsoft 365 changes step STEP's result \
 proposes, with your account, once you signed them off: it runs after STEP through your own \
 sign-off (`ok after STEP approve @me Make these changes?`), the profile must allow changes, \
-and it needs no text.";
+and it needs no text.
+- `id [after x] online @peer`, `id [after x] pause @peer`, `id [after x] offline @peer [now]`:
+the boss changes one peer's availability with its permission, or for its own digital worker.
+Only `offline` takes `now` (stops running steps); otherwise it waits for the peer to go idle.
+No folder, squad, `@me`, `@workiq`, options or task text.";
 
 /// The longest `timeout=` a step may have (a week).
 const MAX_TIMEOUT: u64 = 7 * 24 * 3600;
@@ -1794,6 +1840,9 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         }
         bail!("invalid step name {id:?}: use letters, digits, '-', '_' or '.'");
     }
+    if RESERVED_STEP_NAMES.contains(&id.as_str()) {
+        bail!("{id:?} is reserved; choose another step name");
+    }
     let mut after = Vec::new();
     if words.peek() == Some(&"after") {
         words.next();
@@ -1818,9 +1867,53 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if pr {
         words.next();
     }
-    let target = words
-        .next()
-        .with_context(|| format!("who runs it is missing; {STEP_FORM}"))?;
+    let control = if !approve && !team && !pr {
+        match words.peek().copied() {
+            Some("online") => Some(ControlState::Online),
+            Some("pause") => Some(ControlState::Paused),
+            Some("offline") => Some(ControlState::Offline),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if control.is_some() {
+        words.next();
+    }
+    let target = words.next().with_context(|| {
+        if control.is_some() {
+            "an availability step needs a peer (@peer)".to_owned()
+        } else {
+            format!("who runs it is missing; {STEP_FORM}")
+        }
+    })?;
+    let availability = if let Some(state) = control {
+        let mut action = AvailabilityStep { state, now: false };
+        let kind = action.keyword();
+        if !target.strip_prefix('@').is_some_and(|peer| {
+            !matches!(peer, "me" | WORKIQ_TARGET) && validate_name(peer).is_ok()
+        }) {
+            bail!(
+                "{kind} needs a peer (@peer), not a folder, squad, @me or @workiq; got {target:?}"
+            );
+        }
+        if words.peek() == Some(&"now") {
+            if state != ControlState::Offline {
+                bail!("'now' is only for offline steps (offline @peer now)");
+            }
+            words.next();
+            action.now = true;
+        }
+        if let Some(word) = words.peek() {
+            bail!("{kind} steps take no options or task text; unexpected {word:?} after @peer");
+        }
+        if !continuation.is_empty() {
+            bail!("{kind} steps take no task text, including indented lines");
+        }
+        Some(action)
+    } else {
+        None
+    };
     let Some(rest) = target
         .strip_prefix('@')
         .or_else(|| target.strip_prefix('#'))
@@ -2071,7 +2164,11 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             format!("{prompt}\n{continuation}")
         };
     }
-    if prompt.is_empty() && !pr && !(target == Target::Workiq && apply.is_some()) {
+    if prompt.is_empty()
+        && !pr
+        && availability.is_none()
+        && !(target == Target::Workiq && apply.is_some())
+    {
         bail!("missing the task prompt: what to do comes last, after who runs it and the options");
     }
     if pr {
@@ -2187,6 +2284,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         model,
         effort,
         pr,
+        availability,
         reviewers,
         update_off,
         comments_off,
@@ -2858,6 +2956,9 @@ fn receivers_of(
     squads: &SquadStore,
     recipients: &Recipients,
 ) -> Vec<(String, EndpointId)> {
+    if step.availability.is_some() {
+        return Vec::new();
+    }
     match &step.target {
         Target::Squad(name) if squads.is_any(name) => {
             let mut all: Vec<(String, EndpointId)> =
@@ -2983,6 +3084,27 @@ pub fn preflight(
         );
     }
     for own in &marked.steps {
+        if own.availability.is_some()
+            && let Target::Peer(name) = &own.target
+        {
+            match peers.iter().find(|peer| &peer.name == name) {
+                Some(peer) if !peer.can_control && !recipients.workers.contains(&peer.id) => {
+                    let boss = recipients.profile.as_deref().unwrap_or("this agent");
+                    report(
+                        Some(own),
+                        true,
+                        format!(
+                            "{name} doesn't let {boss} take it online, paused or offline: run `proofkin peers control {boss} on` on its machine"
+                        ),
+                    );
+                }
+                None => {
+                    report(Some(own), false, format!("{name} is not connected"));
+                }
+                _ => {}
+            }
+            continue;
+        }
         let step = &match with_agent(own, plan, skills) {
             Ok(step) => step,
             Err(e) => {
@@ -3081,6 +3203,14 @@ pub fn preflight(
                             standby: false,
                         };
                         report(Some(step), false, pause.waiting());
+                    } else if !step.approve
+                        && recipients
+                            .trust
+                            .get_by_name(name)
+                            .is_some_and(|peer| recipients.workers.contains(&peer.id))
+                    {
+                        // It can be started by an online step even when it has no connection yet.
+                        report(Some(step), false, format!("{name} is not connected"));
                     } else {
                         report(Some(step), true, format!("{name} is not connected"));
                     }
@@ -5699,6 +5829,70 @@ fn wait_for_peer(
     }
 }
 
+async fn change_availability(
+    agent: &Agent,
+    step: &Step,
+    action: AvailabilityStep,
+    run: Option<String>,
+    mut report: impl FnMut(Progress) + Send,
+) -> Result<Delivered> {
+    let Target::Peer(name) = &step.target else {
+        bail!("an availability step needs a peer (@peer)");
+    };
+    let origin = run.map(|run| ControlOrigin {
+        run,
+        step: step.id.clone(),
+    });
+    let mut waiting = |steps_left| {
+        let text = if steps_left == 0 {
+            format!("waiting for {name} to become idle before it goes offline")
+        } else {
+            let noun = if steps_left == 1 { "step" } else { "steps" };
+            format!("waiting for {name} to finish {steps_left} {noun} before it goes offline")
+        };
+        report(Progress::new(Phase::Running, text));
+    };
+    let workers = agent
+        .worker_supervisor()
+        .filter(|workers| workers.worker(name).is_some());
+    let result = if let Some(workers) = workers {
+        workers
+            .set_availability_with(name, action.state, action.now, origin, Some(&mut waiting))
+            .await
+    } else {
+        agent
+            .request_peer_control_with(name, action.state, action.now, origin, Some(&mut waiting))
+            .await
+    };
+    let ok = matches!(result, Ok(ControlStatus::Applied));
+    let output = match result {
+        Ok(ControlStatus::Applied) if action.state == ControlState::Online => {
+            format!("{name} is online again")
+        }
+        Ok(ControlStatus::Applied) if action.state == ControlState::Paused => {
+            format!("{name} is paused")
+        }
+        Ok(status) => crate::agent::describe_control_status(name, action.state, &status),
+        Err(error) => format!("{error:#}"),
+    };
+    let mut evidence = Evidence::new(
+        crate::evidence::EvidenceKind::Availability,
+        agent.name(),
+        agent.id(),
+        agent.id(),
+        agent.new_task_id(),
+    );
+    let requested = step.availability_line().expect("availability step");
+    evidence.prompt_sha256 = crate::evidence::sha256_hex(requested.as_bytes());
+    Ok(Delivered {
+        ok,
+        evidence: Some(agent.sign_evidence(evidence, &output)),
+        verified: true,
+        output,
+        ..Delivered::default()
+    })
+}
+
 /// Reports a change request with the updates to the sign-off and each step it needs
 /// to see again. Callers using that information don't need the old progress lines.
 pub(crate) async fn run_plan_reporting(
@@ -5790,6 +5984,13 @@ pub(crate) async fn run_plan_reporting(
     let mut routes: HashMap<String, StepRoute> = HashMap::new();
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: HashMap<String, String> = HashMap::new();
+    // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
+    let control_run = ctx.run_id.clone().or_else(|| {
+        plan.steps
+            .iter()
+            .any(|step| step.availability.is_some())
+            .then(crate::runs::new_run_id)
+    });
     let mut chain: Vec<String> = ctx.chain.iter().map(ToString::to_string).collect();
     chain.push(agent.id().to_string());
     let record_pull_request_checks = ctx.chain.is_empty() || ctx.record_pull_request_checks;
@@ -6153,6 +6354,20 @@ pub(crate) async fn run_plan_reporting(
                             continue;
                         }
                     }
+                } else if let Some(action) = step.availability {
+                    let agent = agent.clone();
+                    let run = control_run.clone();
+                    let report = ctx
+                        .retro
+                        .clone()
+                        .reporting(step.id.clone(), progress_tx.clone());
+                    let step = step.clone();
+                    (
+                        "you".to_owned(),
+                        Box::pin(async move {
+                            change_availability(&agent, &step, action, run, report).await
+                        }),
+                    )
                 } else if let Some(proposer) = step.applies_changes() {
                     // Made by this agent, once: only the changes you signed off, and only
                     // while the profile allows changes.
@@ -6975,7 +7190,9 @@ fn redoable<'a>(
     plan.steps
         .iter()
         .filter(|s| signoff.after.contains(&s.id))
-        .filter(|step| !step.approve && !step.pr && step.team.is_none())
+        .filter(|step| {
+            !step.approve && !step.pr && step.team.is_none() && step.availability.is_none()
+        })
         .filter(|step| {
             !step.is_workiq() || (owner_can_redo_workiq && step.applies_changes().is_none())
         })
@@ -7022,6 +7239,65 @@ mod tests {
     use super::*;
     use crate::llm::Access;
     use crate::shares::ShareInfo;
+
+    #[test]
+    fn availability_steps_round_trip_without_a_task() {
+        let text = concat!(
+            "morning online @devbox\n",
+            "quiet after morning pause @devbox\n",
+            "night after quiet offline @devbox\n",
+            "stop after morning,night offline @devbox now",
+        );
+        let plan = Plan::parse(text).unwrap();
+        let cases = [
+            (ControlState::Online, false),
+            (ControlState::Paused, false),
+            (ControlState::Offline, false),
+            (ControlState::Offline, true),
+        ];
+        for ((step, line), (state, now)) in plan.steps.iter().zip(text.lines()).zip(cases) {
+            assert_eq!(step.target, Target::Peer("devbox".into()));
+            assert_eq!(step.availability, Some(AvailabilityStep { state, now }));
+            assert!(step.share.is_none() && step.prompt.is_empty() && !step.runs_model());
+            assert_eq!(step.availability_line().as_deref(), Some(line));
+        }
+        let json = serde_json::to_string(&plan).unwrap();
+        assert_eq!(serde_json::from_str::<Plan>(&json).unwrap(), plan);
+    }
+
+    #[test]
+    fn availability_steps_refuse_bad_targets_options_text_and_reserved_names() {
+        let bad = [
+            ("p pause", "needs a peer (@peer)"),
+            ("p pause peer", "needs a peer (@peer)"),
+            ("p pause @devbox:app", "not a folder"),
+            ("p pause @devbox:", "not a folder"),
+            ("p pause #dev", "squad"),
+            ("p online @me", "@me"),
+            ("p offline @workiq", "@workiq"),
+            ("p pause @devbox now", "'now' is only for offline"),
+            ("p online @devbox now", "'now' is only for offline"),
+            ("p offline @devbox now now", "unexpected"),
+            ("p offline @devbox using claude", "no options"),
+            ("p offline @devbox timeout=1m", "no options"),
+            ("p offline @devbox finish it", "no options or task text"),
+            (
+                "p offline @devbox now\n  finish it",
+                "including indented lines",
+            ),
+        ];
+        for (text, why) in bad {
+            let error = Plan::parse(text).unwrap_err().to_string();
+            assert!(
+                error.starts_with("line 1:") && error.contains(why),
+                "{text}: {error}"
+            );
+        }
+        for name in ["online", "pause", "offline", "now"] {
+            let error = Plan::parse(&format!("{name} @devbox Do it")).unwrap_err();
+            assert!(error.to_string().contains("is reserved"), "{error}");
+        }
+    }
 
     #[test]
     fn parses_plan_text() {
@@ -8559,15 +8835,15 @@ send after ok @workiq apply=work",
     #[test]
     fn pull_request_steps_cover_only_the_work_since_the_previous_pull_request() {
         let plan = Plan::parse(concat!(
-            "pause @belton-devbox:proofkin Add pause\n",
-            "review after pause approve @me Sign off on pause\n",
+            "add-pause @belton-devbox:proofkin Add pause\n",
+            "review after add-pause approve @me Sign off on pause\n",
             "open-pr after review pr @belton-devbox:proofkin\n",
             "control after open-pr @belton-devbox:proofkin Add control\n",
             "review-control after control approve @me Sign off on control\n",
             "open-pr-control after review-control pr @belton-devbox:proofkin",
         ))
         .unwrap();
-        for (pr, source) in [("open-pr", "pause"), ("open-pr-control", "control")] {
+        for (pr, source) in [("open-pr", "add-pause"), ("open-pr-control", "control")] {
             let step = plan.steps.iter().find(|step| step.id == pr).unwrap();
             let sources = pr_sources(&plan, step);
             assert_eq!(sources.len(), 1, "{pr}: {sources:?}");
@@ -8580,16 +8856,16 @@ send after ok @workiq apply=work",
         for (text, why) in [
             (
                 concat!(
-                    "pause @bob:app Add pause\n",
+                    "add-pause @bob:app Add pause\n",
                     "control @bob:app Add control\n",
-                    "ship after pause,control pr @bob:app",
+                    "ship after add-pause,control pr @bob:app",
                 ),
-                "steps pause and control that work in @bob:app on separate branches",
+                "steps add-pause and control that work in @bob:app on separate branches",
             ),
             (
                 concat!(
-                    "pause @bob:app Add pause\n",
-                    "open-pr after pause pr @bob:app\n",
+                    "add-pause @bob:app Add pause\n",
+                    "open-pr after add-pause pr @bob:app\n",
                     "control @bob:app Add control\n",
                     "ship after open-pr,control pr @bob:app",
                 ),

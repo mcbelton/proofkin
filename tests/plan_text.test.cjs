@@ -112,6 +112,23 @@ const cases = [
   ["after in its place", part("a @x do\nb @x Do| it", "after a"), "a @x do\nb after a @x Do it[]"],
   ["after adds up", part("a @x do\nb after a @x Do| it", "after c"), "a @x do\nb after a,c @x Do it[]"],
   ["no waiting for itself", part("a @x Do| it", "after a"), `error: ${ERRORS.ownStep("a")}`],
+  // Availability keywords come before the peer, and only offline can end with now.
+  ["pause, online and both offline modes round trip through the Builder",
+    planText.formatPlan(planText.parsePlan("p pause @x\nb after p online @x\nn after b offline @x\ni offline @y now")).text,
+    "p pause @x\nb after p online @x\nn after b offline @x\ni offline @y now"],
+  ["availability steps have a peer but no model or task text",
+    [planText.parseStep("p pause @x").availability, planText.parseStep("p pause @x").target,
+      planText.modelSteps("p pause @x").length, planText.needs(planText.parsePlan("p pause @x")).length].join("|"),
+    "pause|@x|0|0"],
+  ["change the peer without adding a task prompt",
+    part("night offline @x now|", "@y"), "night offline @y now[]"],
+  ["availability needs a peer, not a folder",
+    part("night offline @x|", "@y:folder"), `error: ${ERRORS.availabilityTarget}`],
+  ["availability cannot take an option",
+    part("night offline @x|", "verify=test"), `error: ${ERRORS.availabilityText}`],
+  ["now cannot be used with pause",
+    planText.needs(planText.parsePlan("p pause @x now")).map((n) => n.message).join("|"), ERRORS.availabilityNow],
+  ["availability keywords are not step names", planText.stepIds("online @x\npause @x\noffline @x now\nnow @x do").join(), ""],
   // Elsewhere a part starts a new step: on an empty line there, after a comment, and
   // after the plan's end from a claim (claims come first).
   ["empty first line", part("|\nfix @x do", "skill=s"), "step2 @worker:repo skill=s [What to do]\nfix @x do"],
