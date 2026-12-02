@@ -623,6 +623,9 @@ entries from the scheduler. Run install again after moving tools such as Node.js
 the Copilot CLI so the service can find them.
 
 Windows uses a Task Scheduler task, Linux a systemd user unit, and macOS a LaunchAgent.
+On Windows, nothing opens at sign-in. An entry installed by v0.42.0 briefly opens a
+terminal window until you run `proofkin service install` again for that profile with
+the same start options.
 On Linux, if the service should run before you sign in or after you sign out, run
 `loginctl enable-linger` yourself if your system allows it. Proofkin doesn't enable lingering.
 

@@ -52,12 +52,13 @@ fn setup(platform: Platform) -> (tempfile::TempDir, Scheduler, Profile) {
         platform,
         program: fake_scheduler(home.path()),
         home: home.path().to_path_buf(),
+        windows_stop_timeout: Duration::from_millis(20),
     };
     let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
     (home, scheduler, profile)
 }
 
-fn exercise(platform: Platform, entry: &str) -> (String, Vec<Vec<String>>, String) {
+fn exercise(platform: Platform, entry: &str) -> (String, Vec<Vec<String>>, String, PathBuf) {
     let (home, scheduler, profile) = setup(platform);
     let absent = scheduler.status(&profile).unwrap();
     assert!(!absent.installed && !absent.running && absent.args.is_none());
@@ -87,6 +88,7 @@ fn exercise(platform: Platform, entry: &str) -> (String, Vec<Vec<String>>, Strin
         let instance = profile.lock_instance().unwrap();
         let active = scheduler.status(&profile).unwrap();
         assert!(active.installed && active.running);
+        assert!(!active.opens_window);
         assert_eq!(active.args, Some(args));
         drop(instance);
         assert!(!scheduler.status(&profile).unwrap().running);
@@ -126,7 +128,7 @@ fn exercise(platform: Platform, entry: &str) -> (String, Vec<Vec<String>>, Strin
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    (text, calls, path.to_str().unwrap().to_owned())
+    (text, calls, path.to_str().unwrap().to_owned(), exe)
 }
 
 fn count(calls: &[Vec<String>], args: &[&str]) -> usize {
@@ -135,12 +137,18 @@ fn count(calls: &[Vec<String>], args: &[&str]) -> usize {
 
 #[test]
 fn windows_registers_replaces_queries_and_removes_the_owner_logon_task() {
-    let (xml, calls, path) = exercise(Platform::Windows("User & Co".into()), "service-task.xml");
+    let (xml, calls, path, exe) =
+        exercise(Platform::Windows("User & Co".into()), "service-task.xml");
     assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
+    let sep = char::from(0x5c);
+    let command = format!("<Command>%SystemRoot%{sep}System32{sep}conhost.exe</Command>");
+    let exe = quick_xml::escape::escape(exe.to_str().unwrap());
+    let arguments =
+        format!("<Arguments>--headless &quot;{exe}&quot; service run --profile worker</Arguments>");
     for fragment in [
         "Proofkin &amp; 100%",
-        "proofkin.exe</Command>",
-        "<Arguments>service run --profile worker</Arguments>",
+        &command,
+        &arguments,
         "<LogonTrigger><UserId>User &amp; Co</UserId></LogonTrigger>",
         "<LogonType>InteractiveToken</LogonType>",
         "<RunLevel>LeastPrivilege</RunLevel>",
@@ -152,7 +160,6 @@ fn windows_registers_replaces_queries_and_removes_the_owner_logon_task() {
     ] {
         assert!(xml.contains(fragment), "missing {fragment}: {xml}");
     }
-    let sep = char::from(0x5c);
     let name = &format!("{sep}Proofkin{sep}worker");
     assert_eq!(
         count(&calls, &["/Create", "/TN", name, "/XML", &path, "/F"]),
@@ -163,10 +170,75 @@ fn windows_registers_replaces_queries_and_removes_the_owner_logon_task() {
     assert_eq!(count(&calls, &["/Delete", "/TN", name, "/F"]), 1);
 }
 
+fn install_windows_service() -> (tempfile::TempDir, Scheduler, Profile) {
+    let (home, scheduler, profile) = setup(Platform::Windows("User".into()));
+    profile.save().unwrap();
+    scheduler
+        .install(
+            &profile,
+            &home.path().join("proofkin.exe"),
+            Settings {
+                args: Vec::new(),
+                working_dir: home.path().to_path_buf(),
+                path: None,
+            },
+        )
+        .unwrap();
+    (home, scheduler, profile)
+}
+
+#[test]
+fn windows_uninstall_keeps_the_task_until_the_supervisor_lock_is_free() {
+    let (_home, scheduler, profile) = install_windows_service();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(profile.dir.join("service-run.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let error = scheduler.uninstall(&profile).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the sign-in service for profile 'worker' is still running; stop it and try again"
+    );
+    let entry = scheduler.entry_path(&profile);
+    let settings = settings_path(&profile);
+    assert!(entry.is_file() && settings.is_file());
+    assert!(scheduler.status(&profile).unwrap().installed);
+
+    drop(lock);
+    scheduler.uninstall(&profile).unwrap();
+    assert!(!entry.exists() && !settings.exists());
+    assert!(!scheduler.status(&profile).unwrap().installed);
+}
+
+#[test]
+fn windows_status_flags_an_older_entry_that_opens_a_window() {
+    let (home, scheduler, profile) = install_windows_service();
+    let status = scheduler.status(&profile).unwrap();
+    assert!(status.installed && !status.opens_window);
+
+    let exe = home.path().join("proofkin.exe");
+    let exe = quick_xml::escape::escape(exe.to_str().unwrap());
+    let legacy = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task><Actions><Exec>
+    <Command>{exe}</Command>
+    <Arguments>service run --profile worker</Arguments>
+</Exec></Actions></Task>"#
+    );
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(legacy.encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(scheduler.entry_path(&profile), bytes).unwrap();
+    let status = scheduler.status(&profile).unwrap();
+    assert!(status.installed && status.opens_window);
+}
+
 #[test]
 fn linux_enables_replaces_queries_and_removes_the_user_unit() {
     let name = "proofkin-worker.service";
-    let (unit, calls, _) = exercise(
+    let (unit, calls, _, _) = exercise(
         Platform::Linux,
         ".config/systemd/user/proofkin-worker.service",
     );
@@ -187,7 +259,7 @@ fn linux_enables_replaces_queries_and_removes_the_user_unit() {
 
 #[test]
 fn macos_loads_replaces_queries_and_removes_the_launch_agent() {
-    let (plist, calls, path) = exercise(
+    let (plist, calls, path, _) = exercise(
         Platform::Mac(501),
         "Library/LaunchAgents/dev.proofkin.worker.plist",
     );

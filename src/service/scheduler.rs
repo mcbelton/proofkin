@@ -1,6 +1,9 @@
 use std::ffi::OsStr;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -28,6 +31,7 @@ pub(super) struct Scheduler {
     platform: Platform,
     program: PathBuf,
     home: PathBuf,
+    windows_stop_timeout: Duration,
 }
 
 impl Scheduler {
@@ -52,6 +56,7 @@ impl Scheduler {
             platform,
             program: env_setting_os(setting).map_or_else(|| program.into(), PathBuf::from),
             home: home.into(),
+            windows_stop_timeout: Duration::from_secs(10),
         })
     }
 
@@ -94,10 +99,14 @@ impl Scheduler {
     }
 
     pub(super) fn status(&self, profile: &Profile) -> Result<Status> {
+        let installed = self.installed(&self.name(profile))?;
         Ok(Status {
-            installed: self.installed(&self.name(profile))?,
+            installed,
             args: read_settings(&settings_path(profile))?.map(|settings| settings.args),
             running: profile.is_running(),
+            opens_window: installed
+                && matches!(self.platform, Platform::Windows(_))
+                && windows_entry_opens_window(&self.entry_path(profile))?,
         })
     }
 
@@ -196,14 +205,22 @@ impl Scheduler {
 
     fn end_windows_task(&self, profile: &Profile, name: &str) -> Result<()> {
         let output = self.output(&["/End", "/TN", name])?;
-        // /End may report failure for an idle task. Only proceed on that exit
-        // code when there is no supervisor that still needs to be stopped.
-        if output.status.success() || (output.status.code() == Some(1) && !is_supervising(profile)?)
-        {
-            Ok(())
-        } else {
-            Err(self.command_error(&output))
+        // /End can return 1 for an idle task. Even on success, the supervisor
+        // can take a moment to exit after its console host stops.
+        if !output.status.success() && output.status.code() != Some(1) {
+            return Err(self.command_error(&output));
         }
+        let deadline = Instant::now() + self.windows_stop_timeout;
+        while is_supervising(profile)? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "the sign-in service for profile '{}' is still running; stop it and try again",
+                profile.name
+            );
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+        Ok(())
     }
 
     fn output(&self, args: &[impl AsRef<OsStr>]) -> Result<Output> {
@@ -270,10 +287,34 @@ impl Platform {
     }
 }
 
+fn windows_entry_opens_window(path: &Path) -> Result<bool> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(&bytes);
+    let (words, remainder) = bytes.as_chunks();
+    ensure!(
+        remainder.is_empty(),
+        "incomplete UTF-16 code unit in {}",
+        path.display()
+    );
+    let words: Vec<_> = words.iter().copied().map(u16::from_le_bytes).collect();
+    let xml = String::from_utf16(&words).with_context(|| format!("reading {}", path.display()))?;
+    let sep = char::from(0x5c);
+    let conhost = xml
+        .split_once("<Command>")
+        .and_then(|(_, rest)| rest.split_once("</Command>"))
+        .and_then(|(command, _)| command.trim().rsplit([sep, '/']).next())
+        .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe"));
+    Ok(!conhost)
+}
+
 fn task_xml(exe: &str, args: &str, dir: &str, user: &str) -> String {
     const NAMESPACE: &str = concat!("http:", "//schemas.microsoft.com/windows/2004/02/mit/task");
-    let exe = quick_xml::escape::escape(exe);
-    let args = quick_xml::escape::escape(args);
+    let sep = char::from(0x5c);
+    let args = quick_xml::escape::escape(format!(r#"--headless "{exe}" {args}"#));
     let dir = quick_xml::escape::escape(dir);
     let user = quick_xml::escape::escape(user);
     format!(
@@ -291,7 +332,9 @@ fn task_xml(exe: &str, args: &str, dir: &str, user: &str) -> String {
     <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
   </Settings>
   <Actions Context="Owner"><Exec>
-    <Command>{exe}</Command><Arguments>{args}</Arguments><WorkingDirectory>{dir}</WorkingDirectory>
+    <Command>%SystemRoot%{sep}System32{sep}conhost.exe</Command>
+    <Arguments>{args}</Arguments>
+    <WorkingDirectory>{dir}</WorkingDirectory>
   </Exec></Actions>
 </Task>
 "#
