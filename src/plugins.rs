@@ -534,12 +534,17 @@ fn unpack_archive(bytes: &[u8], root: &Path, max_files: usize, max_bytes: u64) -
     let (mut files, mut bytes) = (0, 0);
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
+        let name_for_error = || {
+            entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()))
+        };
         ensure!(
             !entry
                 .unix_mode()
                 .is_some_and(|mode| mode & 0o170000 == 0o120000),
             "archive entry {:?} is a symbolic link",
-            entry.name()
+            name_for_error()
         );
         // enclosed_name() can make rooted or drive-prefixed names relative.
         let path = entry
@@ -561,7 +566,7 @@ fn unpack_archive(bytes: &[u8], root: &Path, max_files: usize, max_bytes: u64) -
                         _ => true,
                     })
             })
-            .with_context(|| format!("archive entry {:?} has an unsafe path", entry.name()))?;
+            .with_context(|| format!("archive entry {:?} has an unsafe path", name_for_error()))?;
         let target = root.join(path);
         if entry.is_dir() {
             std::fs::create_dir_all(target)?;
@@ -2105,7 +2110,8 @@ mod tests {
         linked
             .add_symlink("link", "SKILL.md", zip::write::SimpleFileOptions::default())
             .unwrap();
-        for (bytes, message) in [
+        let archive_bytes = |files: &[(&'static str, &str); 2]| (archive_bytes(files), files[1].0);
+        for ((bytes, name), reason) in [
             (
                 archive_bytes(&[skill, ("../evil", "ignored")]),
                 "has an unsafe path",
@@ -2114,10 +2120,16 @@ mod tests {
                 archive_bytes(&[skill, ("/abs", "ignored")]),
                 "has an unsafe path",
             ),
-            (linked.finish().unwrap().into_inner(), "is a symbolic link"),
+            (
+                (linked.finish().unwrap().into_inner(), "link"),
+                "is a symbolic link",
+            ),
         ] {
             let err = fetch_zip(&source, &store, bytes).await.unwrap_err();
-            assert!(err.to_string().contains(message), "{err:#}");
+            assert_eq!(
+                err.to_string(),
+                format!(r#"archive entry "{name}" {reason}"#)
+            );
             assert_nothing_imported(&store);
         }
     }
