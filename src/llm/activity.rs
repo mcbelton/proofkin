@@ -9,6 +9,25 @@ use crate::protocol::{Activity, ActivityCheck};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(120);
+/// The most characters of a model message a note keeps.
+const NOTE_CHARS: usize = 140;
+
+/// `line` as a note: whole if it fits in [`NOTE_CHARS`] characters, else cut after its last
+/// word that fits (mid-word only for a long run without spaces), with an ellipsis.
+fn short_note(line: &str) -> String {
+    if line.chars().count() <= NOTE_CHARS {
+        return line.to_owned();
+    }
+    // The ellipsis takes the place of the space (or the last character) it's cut at.
+    let head: String = line.chars().take(NOTE_CHARS).collect();
+    match head
+        .rfind(' ')
+        .filter(|&at| head[..at].chars().count() >= NOTE_CHARS / 2)
+    {
+        Some(at) => format!("{}…", head[..at].trim_end()),
+        None => format!("{}…", line.chars().take(NOTE_CHARS - 1).collect::<String>()),
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -47,8 +66,9 @@ impl ActivityReporter {
                         }
                     })
                     .collect();
-                crate::redact::redact(&line).0.chars().take(140).collect()
-            });
+                crate::redact::redact(&line).0
+            })
+            .map(|line| short_note(&line));
         self.0.send_modify(|state| {
             update(&mut state.summary);
             if let Some(note) = note {
@@ -138,5 +158,20 @@ mod tests {
             )
             .await;
         assert_eq!(sent, [(0, 1, 0), (15, 3, 11), (135, 3, 131)]);
+    }
+
+    #[test]
+    fn a_long_note_is_cut_after_a_word_with_an_ellipsis() {
+        let activity = ActivityReporter::default();
+        let note = |message: &str| {
+            activity.record(Some(message), |_| {});
+            activity.snapshot().note.unwrap()
+        };
+        let cut = note(&format!("{}even after verifying it", "word ".repeat(27)));
+        assert!(cut.ends_with(" word even…"), "{cut}");
+        assert!(cut.chars().count() <= NOTE_CHARS, "{cut}");
+        let unbroken = note(&"x".repeat(200));
+        assert_eq!(unbroken, format!("{}…", "x".repeat(NOTE_CHARS - 1)));
+        assert_eq!(note("Short and whole\nnot this line"), "Short and whole");
     }
 }

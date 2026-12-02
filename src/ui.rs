@@ -64,6 +64,7 @@ const BRANCHES_JS: &str = include_str!("../ui/branches.js");
 const RESUME_JS: &str = include_str!("../ui/resume.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
+const MENU_JS: &str = include_str!("../ui/menu.js");
 const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
@@ -1737,6 +1738,10 @@ async fn start_inner(
         .route(
             "/link.js",
             get(|| async { asset("text/javascript; charset=utf-8", LINK_JS) }),
+        )
+        .route(
+            "/menu.js",
+            get(|| async { asset("text/javascript; charset=utf-8", MENU_JS) }),
         )
         .route(
             "/plan-builder.js",

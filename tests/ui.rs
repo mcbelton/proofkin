@@ -9218,6 +9218,7 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(r#"<script src="/resume.js" defer>"#));
     assert!(page.contains(r#"<script src="/m365.js" defer>"#));
     assert!(page.contains(r#"<script src="/link.js" defer>"#));
+    assert!(page.contains(r#"<script src="/menu.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-text.js" defer>"#));
     assert!(page.contains(r#"<script src="/plan-builder.js" defer>"#));
     assert!(page.contains(r#"<script src="/workers.js" defer>"#));
@@ -9327,6 +9328,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/resume.js",
         "/m365.js",
         "/link.js",
+        "/menu.js",
         "/tools.js",
         "/plan-text.js",
         "/chat-audience.js",
@@ -9456,6 +9458,25 @@ fn the_feed_removes_ignored_refusals_but_keeps_allowlisted_ones_without_buttons(
         .arg(&cases)
         .output()
         .expect("node must be installed to run the feed refusal tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The feed's notices link the GitHub issues, pull requests and evidence runs they name, in
+/// short (and link nothing else), cut long text with Show more, and filter messages and
+/// activity (tests/feed_notices.test.cjs, run in node).
+#[test]
+fn feed_notices_link_github_and_runs_cut_long_text_and_filter() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/feed_notices.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the feed notice tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

@@ -1507,7 +1507,7 @@
     {
       "id": "LIVE-1",
       "area": "live status",
-      "claim": "A peer working on a task says what it is doing as it changes: its place in the queue for a task slot, each model attempt (told what failed before it), each check its runtime runs, and committing the work. The requester sees it live (CLI, web UI, and MCP and A2A task status), and each serving agent tells its peers how busy it is (tasks running and queued, and how many of them are theirs). A task says what it is part of on the requester's side (a step of a run, or a task), which the worker's activity and audit log show. Older peers ignore the new messages and fields. While a Copilot model runs, its progress carries its tool-call count, edit count and workspace-relative files, run_check outcomes, seconds since its last event and a short redacted note. This includes a pull request step's own conflict resolution, review fixes and CI fixes; progress after the run has no activity. If one of these Copilot runs stops, its next attempt gets the worktree diff stat and the run's reported checks and notes. Updates are at least 15 seconds apart, with a heartbeat after two quiet minutes. Running task cards and the CLI show the activity (only the web UI shows the note), with a warning on the card from ten minutes without an event. Claude and Codex retain the plain progress text; activity is not saved in run records.",
+      "claim": "A peer working on a task says what it is doing as it changes: its place in the queue for a task slot, each model attempt (told what failed before it), each check its runtime runs, and committing the work. The requester sees it live (CLI, web UI, and MCP and A2A task status), and each serving agent tells its peers how busy it is (tasks running and queued, and how many of them are theirs). A task says what it is part of on the requester's side (a step of a run, or a task), which the worker's activity and audit log show. Older peers ignore the new messages and fields. While a Copilot model runs, its progress carries its tool-call count, edit count and workspace-relative files, run_check outcomes, seconds since its last event and a short redacted note (the first line of its latest message, cut after a whole word with an ellipsis). This includes a pull request step's own conflict resolution, review fixes and CI fixes; progress after the run has no activity. If one of these Copilot runs stops, its next attempt gets the worktree diff stat and the run's reported checks and notes. Updates are at least 15 seconds apart, with a heartbeat after two quiet minutes. Running task cards and the CLI show the activity (only the web UI shows the note, on a line of its own), with a warning on the card from ten minutes without an event. Claude and Codex retain the plain progress text; activity is not saved in run records.",
       "tests": [
         "agents::delegated_tasks_report_their_place_in_the_queue_and_the_worker_its_load",
         "agents::delegated_tasks_report_each_attempt_and_check",
@@ -1518,6 +1518,7 @@
         "lib::llm::copilot::activity_counts_tools_and_relative_edits_and_tracks_each_checks_result",
         "lib::llm::copilot::activity_keeps_three_first_lines_and_redacts_a_note_before_truncating_it",
         "lib::llm::activity::activity_updates_coalesce_at_15_seconds_and_heartbeat_at_two_minutes",
+        "lib::llm::activity::a_long_note_is_cut_after_a_word_with_an_ellipsis",
         "ui::running_task_cards_show_activity_and_warn_after_ten_minutes_without_events",
         "lib::protocol::progress_load_and_origins_keep_older_peers_working"
       ],
@@ -1554,7 +1555,7 @@
     {
       "id": "LIVE-4",
       "area": "live status",
-      "claim": "An allowlisted peer can grant its boss one-way control over availability (off by default); a digital worker grants it to its owner. An unauthorized request is refused, and a controller cannot override a local owner's choice. Offline when idle pauses the peer and waits on the work lock for up to six hours (otherwise it stays paused), then only controllers stay connected. Standby refuses work and chat and survives restart until Online. The boss refuses new tasks and explains waits on named and squad steps as offline, not as an owner pause. A pause or standby still due to the boss's request is shown as at your request. Offline now stops a step as a machine stop, so the boss automatically resumes its run. A digital worker exits after draining and starts again on Online. The peer audits the actor and outcome; the boss's feed reports the drain and offline transition without a spurious owner pause. The cards share an Online, Pause, Offline menu and confirm an immediate stop with the step names. Older peers ignore the new messages.",
+      "claim": "An allowlisted peer can grant its boss one-way control over availability (off by default); a digital worker grants it to its owner. An unauthorized request is refused, and a controller cannot override a local owner's choice. Offline when idle pauses the peer and waits on the work lock for up to six hours (otherwise it stays paused), then only controllers stay connected. Standby refuses work and chat and survives restart until Online. The boss refuses new tasks and explains waits on named and squad steps as offline, not as an owner pause. A pause or standby still due to the boss's request is shown as at your request. Offline now stops a step as a machine stop, so the boss automatically resumes its run. A digital worker exits after draining and starts again on Online. The peer audits the actor and outcome; the boss's feed reports the drain and offline transition without a spurious owner pause. The cards share an Availability menu (Online, Paused, Offline when idle and Offline now…, each saying what it does to the work running there, while what the peer is doing stays beside its name; the list doesn't redraw while the menu is open) and confirm an immediate stop with the step names. Older peers ignore the new messages.",
       "tests": [
         "control::a_controlled_peer_on_standby_refuses_tasks_and_named_and_squad_steps_wait",
         "control::a_controlled_peer_paused_by_its_owner_still_names_its_owner",
@@ -1737,11 +1738,12 @@
     {
       "id": "TRK-4",
       "area": "tracking",
-      "claim": "A profile links its tracker with its GitHub account (proofkin tracker link, or the web UI's Tracker card), which checks the repository and the board (a project given by its address or owner/number) and shows the board's statuses, or why the board isn't used and the command that fixes it. Every request is GitHub GraphQL through the GitHub CLI, on stdin, with the token only in gh's environment.       The board's items (or the open issues) are listed by status with their agent, assignees, sub-issue progress and closing pull requests, and Plan it starts a plan on an item with a step per open sub-issue; tracker add (or Add existing issues) puts the repository's issues and pull requests on the board with a status from their state (open issues to do, open pull requests in review, closed and merged ones done), keeping statuses already set. Tracked steps, plans and runs link their issues, and the plan editor knows tracker:, track: and issue=.",
+      "claim": "A profile links its tracker with its GitHub account (proofkin tracker link, or the web UI's Tracker card), which checks the repository and the board (a project given by its address or owner/number) and shows the board's statuses, or why the board isn't used and the command that fixes it. Every request is GitHub GraphQL through the GitHub CLI, on stdin, with the token only in gh's environment.       The board's items (or the open issues) are listed by status with their agent, assignees, sub-issue progress and closing pull requests, and Plan it starts a plan on an item with a step per open sub-issue, of the kind its labels say, while Draft with a model… opens the plan editor's Describe view on it (Plan › From an issue… lists them too); tracker add (or Add existing issues) puts the repository's issues and pull requests on the board with a status from their state (open issues to do, open pull requests in review, closed and merged ones done), keeping statuses already set. Tracked steps, plans and runs link their issues, and the plan editor knows tracker:, track: and issue=.",
       "tests": [
         "github::linked_repositories_clone_share_sync_push_and_open_pull_requests",
         "lib::tracker::projects_refs_and_statuses_are_read_strictly",
               "lib::tracker::existing_issues_and_pull_requests_go_on_the_board_with_a_status_from_their_state",
+        "lib::tracker::board_items_say_their_labels",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::the_page_follows_the_ux_guidelines"
       ]
@@ -2295,9 +2297,18 @@
     {
       "id": "UI-5",
       "area": "web ui",
-      "claim": "The allowlist changes what a peer may do in place (Change…: whether it may delegate, its hourly limit, its access level and its folders), keeping its name and addresses, and its Microsoft 365 grant unless the change sets it (WIQ-23): saved to peers.json and applied at once, a connected peer stays connected and learns its folders; a folder this agent doesn't share, or a peer that isn't on the allowlist, is refused. Chat only says what it means when hovered.",
+      "claim": "The allowlist changes what a peer may do in place (Change…: whether it may delegate, its hourly limit, its access level and its folders), keeping its name and addresses, and its Microsoft 365 grant unless the change sets it (WIQ-23): saved to peers.json and applied at once, a connected peer stays connected and learns its folders;       a folder this agent doesn't share, or a peer that isn't on the allowlist, is refused. A peer that may run tasks here says so on its row (Runs tasks here, with its access, hourly limit and folders); the card says once that the others may connect and chat.",
       "tests": [
-        "ui::delegate_only_agents_allowlist_chat_peers_from_the_ui"
+              "ui::delegate_only_agents_allowlist_chat_peers_from_the_ui",
+              "ui::peer_cards_offer_local_pause_only_for_work_and_keep_resume"
+            ]
+          },
+          {
+            "id": "UI-7",
+            "area": "web ui",
+            "claim": "The activity feed shows notices as rows (a mark of their kind, their words, their time) and messages as bubbles. A long notice shows its start, cut at a word, with Show more. The GitHub issues and pull requests a notice names link to GitHub in short (#492 for \"#492 (its URL)\", acme/app#712 for a bare URL), the evidence runs it names open in the page, and commits show their first 10 characters; nothing else links. All, Messages and Activity choose what the feed shows, remembered in the browser.",
+            "tests": [
+              "ui::feed_notices_link_github_and_runs_cut_long_text_and_filter"
       ]
     },
     {

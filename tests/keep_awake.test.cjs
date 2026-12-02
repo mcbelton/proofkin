@@ -4,10 +4,12 @@ const vm = require("node:vm");
 
 const app = fs.readFileSync(process.argv[2], "utf8");
 const eol = String.fromCharCode(10);
-const functions = ["el", "feedNode"].map((name) => {
+const functions = ["el"].map((name) => {
   const start = `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
 });
+// A notice's row, its words and their links, as the feed draws them.
+const feedCode = app.slice(app.indexOf("function feedNode("), app.indexOf("// What the conversation shows:"));
 const controls = app.split("let keepAwake;")[1].split("// ---------- schedules ----------")[0];
 
 class Node {
@@ -17,7 +19,7 @@ class Node {
     this.attrs = {};
     this.listeners = {};
   }
-  append(child) { this.children.push(child); }
+  append(...children) { this.children.push(...children); }
   setAttribute(name, value) { this.attrs[name] = value; }
   addEventListener(name, fn) { this.listeners[name] = fn; }
 }
@@ -27,7 +29,7 @@ const buttons = [];
 const calls = [];
 let response;
 const { feedNode, showKeepAwake } = vm.runInNewContext(
-  [...functions, "let keepAwake;" + controls, "({ feedNode, showKeepAwake })"].join(eol),
+  [...functions, feedCode, "let keepAwake;" + controls, "({ feedNode, showKeepAwake })"].join(eol),
   {
     $: (selector) => {
       if (!fields.has(selector)) fields.set(selector, new Node());
@@ -53,9 +55,10 @@ async function run() {
   const warning = feedNode({
     kind: "system", level: "warn", action: "keep-awake-on-battery", text: "It may sleep.", ts: 1,
   });
-  const [text, time, button, error] = warning.children;
+  const [body, time] = warning.children;
+  const [text, button, error] = body.children;
   assert.equal(warning.attrs["data-level"], "warn");
-  assert.equal(text.textContent, "It may sleep.");
+  assert.equal(text.children.map((part) => part.textContent).join(""), "It may sleep.");
   assert.equal(time.textContent, "now");
   assert.equal(button.textContent, "Keep awake on battery");
   assert.equal(button.disabled, false);

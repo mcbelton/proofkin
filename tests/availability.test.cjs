@@ -1,10 +1,12 @@
 // Test the availability menus using the same DOM-building code as the page.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 
 const app = fs.readFileSync(process.argv[2], "utf8");
 const workers = fs.readFileSync(process.argv[3], "utf8");
+const menu = fs.readFileSync(path.join(path.dirname(process.argv[2]), "menu.js"), "utf8");
 const peerCode = app.slice(app.indexOf("function availabilityNotice("), app.indexOf("function renderPeers("));
 const workerCode = workers.slice(workers.indexOf("function workerOnline("), workers.indexOf("async function setStartWithOwner("));
 const calls = [];
@@ -12,11 +14,12 @@ const confirmations = [];
 let confirm = false;
 let error = null;
 const state = { peers: [], tasks: [] };
-const { peerAvailabilityMenu, peerState, workerNode, workerStatus } = vm.runInNewContext(
-  [peerCode, workerCode, "({ peerAvailabilityMenu, peerState, workerNode, workerStatus })"].join(String.fromCharCode(10)),
+const { peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen } = vm.runInNewContext(
+  [menu, peerCode, workerCode, "({ peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen })"].join(String.fromCharCode(10)),
   {
     state, workerState: { loaded: false },
-    el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
+    document: { activeElement: null, getElementById: () => null },
+    el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean), hidePopover() {} }),
     avatar: () => null, icon: () => null, ICONS: {},
     renderPeers() {}, loadWorkers() {}, focusLost: () => false,
     confirmDialog: (details) => { confirmations.push(details); return confirm; },
@@ -27,11 +30,16 @@ const { peerAvailabilityMenu, peerState, workerNode, workerStatus } = vm.runInNe
   },
 );
 
-function find(node, tag) {
-  if (!node?.tag) return null;
-  if (node.tag === tag) return node;
-  return node.children.map((child) => find(child, tag)).find(Boolean);
+function findAll(node, test) {
+  if (!node?.tag) return [];
+  return [...(test(node) ? [node] : []), ...node.children.flatMap((child) => findAll(child, test))];
 }
+const items = (node) => findAll(node, (n) => /^menuitem/.test(n.attrs.role ?? ""));
+const itemText = (item) => findAll(item, (n) => n.tag === "span" && !n.attrs.class && n.attrs.text)[0].attrs.text;
+// The choices as the menu lists them: * marks the current one.
+const choices = (node) => items(node).map((item) => `${item.attrs["aria-checked"] === "true" ? "*" : ""}${itemText(item)}` +
+  `${item.attrs["aria-disabled"] === "true" ? " (disabled)" : ""}`).join(" | ");
+const choose = (node, text) => items(node).find((item) => itemText(item) === text).attrs.onclick({});
 
 async function cases() {
   const base = { name: "devbox", id: "peer1", capabilities: ["copilot"] };
@@ -40,49 +48,65 @@ async function cases() {
   assert.equal(fallback.attrs["aria-label"], "Pause devbox for this agent");
 
   const peer = { ...base, can_control: true, availability: { steps: ["step ship of run run1"] } };
-  const menu = () => find(peerAvailabilityMenu(peer), "select");
-  assert.equal(menu().value, "online");
-  assert.equal(find(menu(), "optgroup").attrs.label, "Offline");
-  assert.equal(find(menu(), "optgroup").children.map((option) => option.attrs.text).join(" | "), "When idle | Now…");
+  // A setting, not a status: the button says what it sets, the status is the chip by the name.
+  const [button] = findAll(peerAvailabilityMenu(peer), (n) => n.attrs["aria-haspopup"] === "menu");
+  assert.equal(button.attrs["aria-label"], "Availability for devbox");
+  assert.deepEqual(button.children, ["Availability"]);
+  assert.equal(choices(peerAvailabilityMenu(peer)), "*Online | Paused | Offline when idle | Offline now…");
+  await choose(peerAvailabilityMenu(peer), "Online");
+  assert.equal(calls.length, 0, "the current choice sends nothing");
   peer.load = { paused: true };
-  assert.equal(menu().value, "paused");
+  assert.equal(choices(peerAvailabilityMenu(peer)), "Online | *Paused | Offline when idle | Offline now…");
   peer.availability.pause = "at_your_request";
   assert.match(peerState(peer, []).title, /^Paused at your request/);
   peer.availability.waiting_for_idle = 1;
-  assert.equal(menu().value, "offline");
+  assert.equal(choices(peerAvailabilityMenu(peer)), "Online | Paused | *Offline when idle | Offline now…");
   assert.equal(peerState(peer, []).text, "going offline when idle · 1 step left");
   peer.availability.standby = true;
-  assert.equal(menu().value, "off");
+  assert.equal(choices(peerAvailabilityMenu(peer)),
+    "Online | Paused (disabled) | Offline when idle (disabled) | *Offline (disabled)");
   assert.equal(peerState(peer, []).text, "offline at your request");
   peer.availability.pause = "paused";
   assert.equal(peerState(peer, []).text, "offline (standby)");
-  await menu().attrs.onchange({ currentTarget: { value: "online" } });
+  await choose(peerAvailabilityMenu(peer), "Online");
   assert.deepEqual(calls.pop(), ["/api/peers/peer1/control", { state: "online", now: false }]);
 
   peer.availability.standby = false;
-  await menu().attrs.onchange({ currentTarget: { value: "now" } });
+  await choose(peerAvailabilityMenu(peer), "Offline now…");
   assert.equal(calls.length, 0, "cancelling does not send anything");
   assert.match(confirmations[0].body, /This stops step ship of run run1/);
   assert.match(confirmations[0].body, /Auto-resume/);
   confirm = true;
-  await menu().attrs.onchange({ currentTarget: { value: "now" } });
+  await choose(peerAvailabilityMenu(peer), "Offline now…");
   assert.deepEqual(calls.pop(), ["/api/peers/peer1/control", { state: "offline", now: true }]);
   error = "the owner chose to stay paused";
-  await menu().attrs.onchange({ currentTarget: { value: "online" } });
+  await choose(peerAvailabilityMenu(peer), "Online");
   const inline = peerAvailabilityMenu(peer).children.find((node) => node.attrs.role === "alert");
   assert.equal(inline.attrs.text, error);
   error = null;
 
   const worker = { name: "devbox", id: "peer1", providers: [], folders: [], process: { state: "stopped" } };
-  const workerMenu = () => find(workerNode(worker), "select");
-  assert.equal(workerMenu().value, "off");
-  await workerMenu().attrs.onchange({ currentTarget: { value: "online" } });
+  const workerMenu = () => workerNode(worker);
+  assert.equal(choices(workerMenu()), "Online | Paused (disabled) | Offline when idle (disabled) | *Offline (disabled)");
+  await choose(workerMenu(), "Online");
   assert.deepEqual(calls.pop(), ["/api/workers/devbox/control", { state: "online", now: false }]);
   state.peers = [peer];
   worker.process.state = "running";
   assert.equal(workerStatus(worker)[0], "going offline when idle · 1 step left");
-  await workerMenu().attrs.onchange({ currentTarget: { value: "offline" } });
+  peer.availability.waiting_for_idle = null;
+  await choose(workerMenu(), "Offline when idle");
   assert.deepEqual(calls.pop(), ["/api/workers/devbox/control", { state: "offline", now: false }]);
+
+  // A list doesn't redraw under an open menu: it does once the menu closes.
+  let redrawn = 0;
+  const redraw = () => { redrawn += 1; };
+  assert.equal(deferWhileMenuOpen([null, { querySelector: () => null }], redraw), false);
+  assert.equal(deferWhileMenuOpen([{ querySelector: () => ({}) }], redraw), true);
+  assert.equal(redrawn, 0);
+  const [pop] = findAll(workerMenu(), (n) => n.attrs.role === "menu");
+  pop.attrs.ontoggle({ newState: "closed" });
+  pop.attrs.ontoggle({ newState: "closed" });
+  assert.equal(redrawn, 1);
 
   console.log("ok: peer and worker menus, drain and standby, and offline confirmation");
 }

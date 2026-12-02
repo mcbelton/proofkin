@@ -1,0 +1,81 @@
+// The activity feed's notices (ui/app.js): the GitHub issues, pull requests and evidence runs
+// they name as short links (and no other links), commits shortened, long notices cut with Show
+// more, and the All, Messages and Activity filter. tests/ui.rs runs this with node.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const app = fs.readFileSync(path.join(__dirname, "..", "ui", "app.js"), "utf8");
+const codeBetween = (start, end) => app.slice(app.indexOf(start), app.indexOf(end));
+const el = (tag, attrs = {}, ...children) => ({
+  tag, attrs, children: children.flat().filter((c) => c != null && c !== false),
+  replaceChildren(...nodes) { this.children = nodes; },
+  setAttribute(name, value) { this.attrs[name] = value; },
+});
+const text = (n) => typeof n === "string" ? n : n.textContent ?? (n.attrs.text ?? "") + n.children.map(text).join("");
+const opened = [];
+const stored = new Map();
+const feed = { children: [], append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; }, querySelector: () => null };
+const context = {
+  el, stamp: () => "now", state: { feed: [], ignored: [] },
+  externalLink: (href, label, name) => el("a", { href, "aria-label": `${name} (opens a new tab)` }, label),
+  openRun: (id) => opened.push(id),
+  localStorage: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) },
+  document: { querySelectorAll: () => [] },
+  $: () => feed, getStartedNode: () => null, avatar: () => null, icon: () => null, ICONS: {},
+  keepAwakeAction: () => null, resolvedRefusal: () => true, refusalActions: () => null,
+};
+const page = vm.runInNewContext(
+  `${codeBetween("function feedNode(", "// ---------- chat conversations ----------")};({ feedNode, feedParts, shortText, setFeedShow })`,
+  context,
+);
+
+// A merged pull request: its URL becomes a short link, its run opens in the page, its commit is short.
+const merged = page.feedParts("The boss automatically merged https://github.com/acme/app/pull/712 for its owner " +
+  "(step pr of run 20261202-042348-00642, head cb4b2ccf7e932bcb7c498b4af06d1effa8cfb9c5).");
+assert.equal(merged.map(text).join(""),
+  "The boss automatically merged acme/app#712 for its owner (step pr of run 20261202-042348-00642, head cb4b2ccf7e).");
+const link = merged.find((part) => part.tag === "a");
+assert.equal(link.attrs.href, "https://github.com/acme/app/pull/712");
+assert.equal(link.attrs["aria-label"], "Pull request acme/app#712 on GitHub (opens a new tab)");
+merged.find((part) => part.tag === "button").attrs.onclick();
+assert.deepEqual(opened, ["20261202-042348-00642"]);
+assert.equal(merged.find((part) => part.attrs?.class === "mono").attrs.title, "cb4b2ccf7e932bcb7c498b4af06d1effa8cfb9c5");
+
+// "#492 (its URL)" is #492, linked.
+const tracked = page.feedParts("Tracking the run on GitHub: issue #492 (https://github.com/acme/app/issues/492), a sub-issue per step");
+assert.equal(tracked.map(text).join(""), "Tracking the run on GitHub: issue #492, a sub-issue per step");
+assert.equal(tracked.find((part) => part.tag === "a").attrs.href, "https://github.com/acme/app/issues/492");
+// Nothing else links: not another site, nor another kind of GitHub page.
+const other = "See https://example.com/pull/1 and https://github.com/acme/app/blob/main/x.rs or https://github.com/acme/app/pull/7/files and https://github.com/acme/app/issues/8#issuecomment-1";
+assert.deepEqual([...page.feedParts(other)], [other]);
+
+// A long notice shows its start, cut at a word, and Show more shows the rest.
+assert.equal(page.shortText("alpha beta gamma", 12), "alpha beta…");
+const long = `Plan step review · copilot: ${"Checked the patch in full and it only adds a note. ".repeat(8)}`;
+const [body, time] = page.feedNode({ kind: "system", level: "info", id: 9, text: long, ts: 1 }).children;
+const [words, more] = body.children;
+assert.ok(text(words).endsWith("…") && text(words).length <= 241, text(words));
+assert.deepEqual([text(more), more.attrs["aria-expanded"], text(time)], ["Show more", "false", "now"]);
+more.attrs.onclick();
+assert.deepEqual([text(words), more.textContent, more.attrs["aria-expanded"]], [long, "Show less", "true"]);
+
+// The filter shows messages, activity or both, and is remembered.
+const message = { kind: "chat", from: "worker", text: "hello", ts: 1 };
+const joined = { kind: "system", level: "join", text: "worker connected", ts: 2 };
+const shown = () => feed.children.map((node) => node.attrs.class);
+context.state.feed = [message, joined];
+page.setFeedShow("chat");
+assert.deepEqual(shown(), ["msg"]);
+assert.equal(stored.get("p2pagents-feed-show"), "chat");
+page.setFeedShow("activity");
+assert.deepEqual(shown(), ["sys"]);
+page.setFeedShow("all");
+assert.deepEqual(shown(), ["msg", "sys"]);
+context.state.feed = [joined];
+page.setFeedShow("chat");
+assert.deepEqual(shown(), ["feed-empty"]);
+assert.match(text(feed.children[0]), /No messages yet/);
+
+console.log("ok: feed notices link GitHub and runs, cut long text and filter messages and activity");

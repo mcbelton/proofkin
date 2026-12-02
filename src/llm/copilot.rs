@@ -1766,11 +1766,8 @@ mod tests {
             &json!({"content": "not a message"}),
         );
         let note = activity.snapshot().note.unwrap();
-        let expected: String = format!("{prefix} [REDACTED:github-token] trailing text")
-            .chars()
-            .take(140)
-            .collect();
-        assert_eq!(note, expected);
+        // Redacted first, then cut after the last whole word that fits, with an ellipsis.
+        assert_eq!(note, format!("{prefix} [REDACTED:github-token]…"));
         assert_eq!(
             activity.handoff().1,
             [

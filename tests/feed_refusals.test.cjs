@@ -33,6 +33,7 @@ const state = {
 let events;
 const page = {
   state, authLost: false, token: "test", el, stamp: () => "now",
+  localStorage: { getItem: () => null, setItem() {} },
   $: (sel) => { assert.equal(sel, "#feed"); return feed; },
   document: { querySelectorAll: actions },
   getStartedNode: () => null,
@@ -49,7 +50,8 @@ vm.runInNewContext([
 ].join(";"), page);
 
 async function check() {
-  const texts = () => feed.children.map((row) => row.children[0].textContent);
+  // A notice's row: its words (then any buttons), and its time.
+  const texts = () => feed.children.map((row) => row.children[0].children[0].textContent);
   const buttons = (peer) => actions().filter(({ dataset }) => dataset.peer === peer)
     .flatMap(({ children }) => children.filter(({ tag }) => tag === "button"));
   const update = (msg) => events.onmessage({ data: JSON.stringify(msg) });

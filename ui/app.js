@@ -36,6 +36,8 @@ const ICONS = {
   copy: ["M9 9h11v11H9z", "M5 15V5a2 2 0 0 1 2-2h10"],
   stop: ["M6 6h12v12H6z"],
   peers: ["M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M16 11a3 3 0 1 0 0-6", "M2 20a6 6 0 0 1 12 0", "M15 14a6 6 0 0 1 7 6"],
+  expand: ["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"],
+  download: ["M12 4v12", "M7 11l5 5 5-5", "M5 20h14"],
 };
 
 // ---------- theme ----------
@@ -525,17 +527,25 @@ function loadBadge(p) {
     hidden: kind === "idle" && (!p.load || !p.capabilities.length), title, text });
 }
 
+/** The machine a peer runs on, short: who shares it and only the work running there now;
+ * every count in its tooltip. */
 function machineLine(peer) {
   const m = peer.machine;
   if (!m) return null;
   const others = state.peers.filter((p) => p.id !== peer.id && p.machine?.id === m.id);
-  const group = others.length ? ` · shared with ${others.map((p) => p.name).join(", ")}` : "";
+  const shared = others.length ? `shared with ${others.map((p) => p.name).join(", ")}` : null;
   const count = (n, item) => `${n} ${item}${n === 1 ? "" : "s"}`;
+  const busy = [
+    m.tasks_running ? `${count(m.tasks_running, "task")} running` : null,
+    m.checks_running ? `${count(m.checks_running, "check")} running` : null,
+    m.checks_waiting ? `${count(m.checks_waiting, "check")} waiting for a slot` : null,
+  ];
   return el("span", {
-    class: "role",
-    title: `Machine ${m.id}`,
-    text: `Machine ${m.id.slice(0, 8)}${group} · ${count(m.tasks_running, "task")} running, ` +
-      `${count(m.checks_running, "check")} running, ${count(m.checks_waiting, "check")} waiting for a slot`,
+    class: "peer-machine",
+    title: [`Machine ${m.id}`, shared, `${count(m.tasks_running, "task")} running, ` +
+      `${count(m.checks_running, "check")} running, ${count(m.checks_waiting, "check")} waiting for a slot`]
+      .filter(Boolean).join(" · "),
+    text: [`Machine ${m.id.slice(0, 8)}`, shared, ...busy].filter(Boolean).join(" · "),
   });
 }
 
@@ -592,27 +602,29 @@ async function changePeerPause(peer, buttonId) {
 const availabilityPending = new Set();
 const availabilityErrors = new Map();
 
+/** A peer's or digital worker's availability, as a setting: each choice says what it does to
+ * the work running there. Its status (busy, paused, going offline) is the chip beside its name. */
 function availabilityMenu({ name, key, route, availability, paused, offline, disabled, render, refresh }) {
   const pending = availabilityPending.has(key);
   const draining = availability?.waiting_for_idle != null;
   const current = offline ? "off" : draining ? "offline" : paused ? "paused" : "online";
-  const select = el("select", {
-    id: key, "aria-label": `Availability for ${name}`, disabled: pending || disabled,
-    onchange: (event) => {
-      const choice = event.currentTarget.value;
-      event.currentTarget.value = current;
-      return setAvailability({ name, key, route, availability, render, refresh }, choice);
-    },
-  }, pending ? el("option", { value: "saving", text: "Saving…" }) : [
-    offline ? el("option", { value: "off", text: "Offline", hidden: true, disabled: true }) : null,
-    el("option", { value: "online", text: "Online" }),
-    el("option", { value: "paused", text: "Pause", disabled: offline }),
-    el("optgroup", { label: "Offline" },
-      el("option", { value: "offline", text: "When idle", disabled: offline }),
-      el("option", { value: "now", text: "Now…", disabled: offline })),
-  ]);
-  select.value = pending ? "saving" : current;
-  return el("div", { class: "availability-control" }, select,
+  const choose = (choice) => () => choice === current ? undefined
+    : setAvailability({ name, key, route, availability, render, refresh }, choice);
+  return el("div", { class: "availability-control" },
+    menuButton({
+      id: key, label: pending ? "Saving…" : "Availability", ariaLabel: `Availability for ${name}`,
+      title: "Keep it online, pause its new work, or take it offline", disabled: pending || disabled,
+      items: [
+        { text: "Online", hint: "Takes new work", checked: current === "online", onclick: choose("online") },
+        { text: "Paused", hint: "Finishes what it's running; takes no new work", checked: current === "paused",
+          disabled: offline, onclick: choose("paused") },
+        { text: "Offline when idle", hint: "Goes offline once its work is done", checked: current === "offline",
+          disabled: offline, onclick: choose("offline") },
+        offline
+          ? { text: "Offline", hint: "Choose Online to bring it back", checked: true, disabled: true, onclick: choose("off") }
+          : { text: "Offline now…", hint: "Stops what it's running now", checked: false, danger: true, onclick: choose("now") },
+      ],
+    }),
     availabilityErrors.has(key) ? el("span", {
       class: "form-error", role: "alert", text: availabilityErrors.get(key),
     }) : null);
@@ -662,7 +674,30 @@ function peerAvailabilityMenu(peer) {
   });
 }
 
+const peerDescriptionsOpen = new Set();
+
+/** A peer's description: two lines, and More to read the rest. */
+function peerDescription(p) {
+  const long = p.role.length > 90;
+  const open = peerDescriptionsOpen.has(p.id);
+  const id = `peer-desc-${p.id}`;
+  return el("span", { class: "peer-desc" },
+    el("span", { class: long && !open ? "peer-desc-text clamped" : "peer-desc-text", text: p.role }),
+    long ? el("button", {
+      type: "button", id, class: "btn link small", "aria-expanded": String(open),
+      "aria-label": open ? `Show less of ${p.name}'s description` : `Show all of ${p.name}'s description`,
+      onclick: () => {
+        if (open) peerDescriptionsOpen.delete(p.id);
+        else peerDescriptionsOpen.add(p.id);
+        renderPeers();
+        document.getElementById(id)?.focus();
+      },
+    }, open ? "Less" : "More") : null);
+}
+
 function renderPeers() {
+  // An open availability menu stays put: the list redraws once it closes.
+  if (deferWhileMenuOpen([$("#peer-list")], renderPeers)) return;
   const list = $("#peer-list");
   list.replaceChildren();
   $("#peer-count").textContent = state.peers.length;
@@ -675,38 +710,45 @@ function renderPeers() {
   }
   for (const p of state.peers) {
     const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
-    list.append(el("li", {},
-      avatar(p.name, !p.availability?.standby),
-      el("div", { class: "who" },
-        el("span", { class: "name", text: p.name }),
-        p.version ? el("span", { class: "role" },
-          `Proofkin v${p.version}`, p.older_than_boss ? " · older than this boss" : null) : null,
-        p.upgrade_status ? el("span", { class: "role", text: p.upgrade_status === "waiting"
-          ? "Upgrading when idle" : "Installing upgrade" }) : null,
-        p.older_than_boss && !canAskForUpgrade ? el("span", { class: "role" },
-          p.upgrade_requests
-            ? ["To let this boss upgrade it, run ", el("code", { text: `proofkin peers upgrades ${state.me.name} on` }), " on it."]
-            : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
-          : null,
-        peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
-          text: peerUpgradeErrors.get(p.id) }) : null,
-        p.owner || p.role || p.agent
-          ? el("span", { class: "role", text: [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null, p.role].filter(Boolean).join(" · ") })
-          : null,
-        el("span", { class: "sub" },
-          el("span", { class: "mono", text: p.short }),
-          p.capabilities.length
-            ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
-            : el("span", { class: "badge neutral", text: "no providers" }),
-          loadBadge(p)),
-        machineLine(p)),
+    const about = [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null]
+      .filter(Boolean).join(" · ");
+    const actions = [
       peerAvailabilityMenu(p),
       p.can_control && p.paused ? peerPauseButton(p, true) : null,
       p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
         onclick: () => requestPeerUpgrade(p),
-      }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null));
+      }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
+    ].filter(Boolean);
+    // A title line (its name and what it's doing), a meta line, then what it is, then actions.
+    list.append(el("li", { class: "peer" },
+      avatar(p.name, !p.availability?.standby),
+      el("div", { class: "who" },
+        el("span", { class: "peer-head" },
+          el("span", { class: "name", text: p.name, title: p.name }),
+          loadBadge(p)),
+        el("span", { class: "peer-meta" },
+          p.version ? `Proofkin v${p.version} · ` : null,
+          el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` }),
+          p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null),
+        el("span", { class: "sub" },
+          p.capabilities.length
+            ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
+            : el("span", { class: "badge neutral", text: "no providers" })),
+        about ? el("span", { class: "peer-about", text: about }) : null,
+        p.role ? peerDescription(p) : null,
+        machineLine(p),
+        p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
+          ? "Upgrading when idle" : "Installing upgrade" }) : null,
+        p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
+          p.upgrade_requests
+            ? ["To let this boss upgrade it, run ", el("code", { text: `proofkin peers upgrades ${state.me.name} on` }), " on its machine."]
+            : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
+          : null,
+        peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
+          text: peerUpgradeErrors.get(p.id) }) : null,
+        actions.length ? el("div", { class: "peer-actions" }, actions) : null)));
   }
 
   const trust = $("#trust-list");
@@ -715,38 +757,41 @@ function renderPeers() {
     trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));
   }
   for (const t of state.trusted) {
-    trust.append(el("li", {},
+    trust.append(el("li", { class: "peer" },
       avatar(t.name, t.connected),
       el("div", { class: "who" },
-        el("span", { class: "name", text: t.name }),
-        el("span", { class: "sub" },
-          el("span", { text: t.connected ? "Connected" : "Offline" }),
-          t.paused ? el("span", { class: "badge paused", title: "Paused by you", text: "paused" }) : null,
-          t.can_delegate
-            ? [el("span", { class: "badge ok", title: "The access its tasks get here, and how many it may run an hour", text: `Tasks: ${ACCESS_SHORT[t.access] ?? "Read only"} · ${t.tasks_per_hour}/h` }),
-              // The folders as text: in the pill they wrap into a blob in a narrow column.
-              el("span", { class: "trust-shares", text: `in ${(t.shares ?? []).join(", ") || "no folder"}` })]
-            : el("span", { class: "badge neutral", title: "It can connect and chat, but can't run tasks on this agent's accounts", text: "Chat only" }),
-          t.m365
-            ? el("span", {
-              class: "trust-m365",
-              title: `It may receive Microsoft 365 content with these sensitivity labels${t.m365.tools ? ", and its tasks may use this agent's Work IQ (read only)" : ""}`,
-              text: `M365: ${(t.m365.labels ?? []).join(", ")}${t.m365.tools ? " · Work IQ tools" : ""}`,
-            })
-            : null,
-          t.github
-            ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
-            : null)),
-      el("div", { class: "row-actions" },
-        t.connected ? null : peerPauseButton(t, false),
-        el("button", {
-          type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
-          onclick: (e) => openGrantDialog(t, e.currentTarget),
-        }, "Change…"),
-        el("button", {
-          type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
-          onclick: () => removePeer(t),
-        }, icon(ICONS.trash)))));
+        el("span", { class: "peer-head" },
+          el("span", { class: "name", text: t.name, title: t.name }),
+          t.paused ? el("span", { class: "badge paused", title: "Paused by you: this agent sends it no new work", text: "paused" }) : null),
+        el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
+        // What it may ask of this agent, when it may run tasks here (the note above the list
+        // says the rest only chat).
+        t.can_delegate
+          ? el("span", { class: "trust-tasks" },
+            el("span", { class: "badge ok", title: "The access its tasks get here, and how many it may run an hour", text: `Runs tasks here: ${ACCESS_SHORT[t.access] ?? "Read only"} · ${t.tasks_per_hour}/h` }),
+            // The folders as text: in the pill they wrap into a blob in a narrow column.
+            el("span", { class: "trust-shares", text: ` in ${(t.shares ?? []).join(", ") || "no folder"}` }))
+          : null,
+        t.m365
+          ? el("span", {
+            class: "trust-m365",
+            title: `It may receive Microsoft 365 content with these sensitivity labels${t.m365.tools ? ", and its tasks may use this agent's Work IQ (read only)" : ""}`,
+            text: `M365: ${(t.m365.labels ?? []).join(", ")}${t.m365.tools ? " · Work IQ tools" : ""}`,
+          })
+          : null,
+        t.github
+          ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
+          : null,
+        el("div", { class: "peer-actions" },
+          el("button", {
+            type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
+            onclick: (e) => openGrantDialog(t, e.currentTarget),
+          }, "Change…"),
+          t.connected ? null : peerPauseButton(t, false),
+          el("button", {
+            type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
+            onclick: () => removePeer(t),
+          }, icon(ICONS.trash))))));
   }
   // The first steps are done once a peer is on the allowlist, online or not.
   if (state.trusted.length && $("#feed .get-started")) renderFeed();
@@ -805,27 +850,126 @@ function feedNode(item) {
   if (item.kind === "chat") {
     return el("div", { class: `msg${item.self ? " self" : ""}` },
       item.self ? null : avatar(item.from),
-      el("div", {},
+      el("div", { class: "msg-body" },
         el("div", { class: "meta" }, item.self ? "You" : item.from, " · ", el("time", { text: stamp(item.ts) })),
         el("div", { class: "bubble", text: item.text })));
   }
   const sleepWarning = item.action === "keep-awake-on-battery";
-  return el("div", { class: sleepWarning ? "sys sys-action" : "sys", "data-level": item.level },
-    el("span", { text: item.text }), el("time", { text: stamp(item.ts) }),
-    sleepWarning ? keepAwakeAction()
-      : item.peer && !resolvedRefusal(item.peer) ? refusalActions(item.peer) : null);
+  return el("div", { class: "sys", "data-level": item.level ?? "info" },
+    el("div", { class: "sys-body" },
+      ...feedText(item),
+      sleepWarning ? keepAwakeAction()
+        : item.peer && !resolvedRefusal(item.peer) ? refusalActions(item.peer) : null),
+    el("time", { text: stamp(item.ts) }));
+}
+
+/** Notices this long show their start, with Show more for the rest. */
+const FEED_SHORT = 240;
+const feedOpen = new Set();
+
+/** `text` cut at a word at most `max` characters in, with an ellipsis. */
+function shortText(text, max) {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  const space = head.lastIndexOf(" ");
+  return `${(space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:(]+$/, "")}…`;
+}
+
+/** A notice's words, and Show more when they're long. */
+function feedText(item) {
+  const text = item.text ?? "";
+  // A few more words aren't worth a click.
+  if (text.length <= FEED_SHORT + 40) return [el("p", { class: "sys-text" }, ...feedParts(text))];
+  let open = feedOpen.has(item.id);
+  const shown = () => feedParts(open ? text : shortText(text, FEED_SHORT));
+  const p = el("p", { class: "sys-text" }, ...shown());
+  const toggle = el("button", {
+    type: "button", class: "btn link small", "aria-expanded": String(open),
+    onclick: () => {
+      open = !open;
+      if (open) feedOpen.add(item.id);
+      else feedOpen.delete(item.id);
+      p.replaceChildren(...shown());
+      toggle.textContent = open ? "Show less" : "Show more";
+      toggle.setAttribute("aria-expanded", String(open));
+    },
+  }, open ? "Show less" : "Show more");
+  return [p, toggle];
+}
+
+// What a notice names, made short: GitHub issues and pull requests ("#492 (https://…/492)" is
+// just #492) and evidence runs as links, commits as their first 10 characters. Only GitHub
+// links: model-written text in a notice never links anywhere else.
+const FEED_LINKS = new RegExp([
+  String.raw`#(?<ref>\d+) \((?<refUrl>https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\k<ref>)\)`,
+  String.raw`(?<url>https:\/\/github\.com\/(?<repo>[\w.-]+\/[\w.-]+)\/(?<kind>pull|issues)\/(?<n>\d+))(?![\w/#?])`,
+  String.raw`\b(?<run>\d{8}-\d{6}-[0-9a-f]{4,8})\b`,
+  String.raw`\b(?<sha>[0-9a-f]{40})\b`,
+].join("|"), "g");
+
+function feedParts(text) {
+  const parts = [];
+  let at = 0;
+  for (const m of text.matchAll(FEED_LINKS)) {
+    const { ref, refUrl, url, repo, kind, n, run, sha } = m.groups;
+    parts.push(text.slice(at, m.index));
+    if (ref) {
+      parts.push(externalLink(refUrl, `#${ref}`, `#${ref} on GitHub`));
+    } else if (url) {
+      parts.push(externalLink(url, `${repo}#${n}`, `${kind === "pull" ? "Pull request" : "Issue"} ${repo}#${n} on GitHub`));
+    } else if (run) {
+      parts.push(el("button", {
+        type: "button", class: "btn link feed-run", "aria-label": `Open evidence run ${run}`,
+        onclick: () => openRun(run),
+      }, run));
+    } else {
+      parts.push(el("span", { class: "mono", title: sha, text: sha.slice(0, 10) }));
+    }
+    at = m.index + m[0].length;
+  }
+  parts.push(text.slice(at));
+  return parts.filter((p) => p !== "");
+}
+
+// What the conversation shows: everything, messages only, or activity only.
+const FEED_SHOW_KEY = "p2pagents-feed-show";
+let feedShow = ["all", "chat", "activity"].includes(localStorage.getItem(FEED_SHOW_KEY))
+  ? localStorage.getItem(FEED_SHOW_KEY) : "all";
+
+function feedShows(item) {
+  return feedShow === "all" || (feedShow === "chat") === (item.kind === "chat");
+}
+
+function setFeedShow(show) {
+  feedShow = show;
+  localStorage.setItem(FEED_SHOW_KEY, show);
+  for (const b of document.querySelectorAll("[data-feed-show]")) {
+    b.setAttribute("aria-checked", String(b.dataset.feedShow === show));
+    b.tabIndex = b.dataset.feedShow === show ? 0 : -1;
+  }
+  renderFeed();
 }
 
 function renderFeed() {
   const feed = $("#feed");
   feed.replaceChildren();
-  for (const item of state.feed) feed.append(feedNode(item));
+  for (const item of state.feed) if (feedShows(item)) feed.append(feedNode(item));
   // A new agent's first steps (nobody on its allowlist yet, whatever else happened);
   // else, until something happens beyond this agent's own notices, what will show up
   // here. Below those notices, never instead of them.
   const start = getStartedNode();
   if (start) {
     feed.append(start);
+  } else if (feedShow === "chat" && !state.feed.some((i) => i.kind === "chat")) {
+    feed.append(el("div", { class: "feed-empty" },
+      icon(ICONS.peers),
+      el("h2", { text: "No messages yet" }),
+      el("p", { text: "Messages from you and your peers show up here. All shows the activity too." })));
+  } else if (feedShow === "activity" && !state.feed.some((i) => i.kind !== "chat")) {
+    feed.append(el("div", { class: "feed-empty" },
+      icon(ICONS.peers),
+      el("h2", { text: "No activity yet" }),
+      el("p", { text: "Peers joining and leaving, plans and their results show up here." })));
   } else if (!state.feed.some((i) => i.kind === "chat" || i.level !== "info")) {
     feed.append(el("div", { class: "feed-empty" },
       icon(ICONS.peers),
@@ -838,10 +982,11 @@ function renderFeed() {
 function appendFeed(item) {
   if (state.ignored.includes(item.peer)) return;
   state.feed.push(item);
+  if (!feedShows(item)) return;
   const feed = $("#feed");
   const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
   const placeholder = feed.querySelector(".feed-empty, .get-started");
-  if (placeholder?.classList.contains("feed-empty") && (item.kind === "chat" || item.level !== "info")) {
+  if (placeholder?.classList.contains("feed-empty")) {
     renderFeed();
     return;
   }
@@ -1482,8 +1627,10 @@ function taskActivityNode(activity) {
   const age = seconds < 60 ? `${seconds}\u00a0s` : `${Math.floor(seconds / 60)}\u00a0min`;
   const idle = seconds >= 600;
   parts.push(idle ? `no activity for ${age}` : `active ${age} ago`);
-  if (activity.note) parts.push(`“${activity.note}”`);
-  return el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
+  const line = el("p", { class: `task-activity${idle ? " idle" : ""}`, text: parts.join(" · ") });
+  if (!activity.note) return [line];
+  // What its model said last, on a line of its own.
+  return [line, el("p", { class: "task-note", title: "What its model said last", text: activity.note })];
 }
 
 function taskNode(t, planGoing = false) {
@@ -1540,7 +1687,7 @@ function taskNode(t, planGoing = false) {
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
-    if (t.progress.activity) node.append(taskActivityNode(t.progress.activity));
+    if (t.progress.activity) node.append(...taskActivityNode(t.progress.activity));
   }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
@@ -1593,19 +1740,51 @@ function taskNode(t, planGoing = false) {
     const heading = t.redo ? "Earlier result" : t.status === "failed" ? "Error" : "Result";
     const details = el("details", { open: open || undefined },
       el("summary", { text: heading }),
-      // A pull request step's ending is in its own words (its pull request was closed),
-      // with the link: shown as written, not as raw text.
-      t.status === "failed" && !t.pull_request
-        ? el("pre", { text: t.output, tabindex: "0" })
-        : t.workiq_ask ? workiqAnswerNode(t)
-        : t.pull_request
-          ? linkPullRequests(el("div", { class: "result", tabindex: "0" }, renderMarkdown(t.output)))
-          : el("div", { class: "result", tabindex: "0" }, renderMarkdown(teamResult(t))),
-      el("button", { type: "button", class: "btn small", onclick: () => copy(t.output, t.redo ? heading : "Result") }, icon(ICONS.copy), "Copy"));
+      resultContent(t, `${heading} of ${title}`),
+      el("div", { class: "task-actions" },
+        el("button", {
+          type: "button", class: "btn small", "aria-label": `Open the ${heading.toLowerCase()} of ${title} in a large view`,
+          onclick: (e) => openResultView(t, heading, title, e.currentTarget),
+        }, icon(ICONS.expand), "Open"),
+        el("button", { type: "button", class: "btn small", onclick: () => copy(t.output, t.redo ? heading : "Result") }, icon(ICONS.copy), "Copy")));
     details.addEventListener("toggle", () => openResults.set(t.id, details.open));
     node.append(details);
   }
   return node;
+}
+
+/** A task's result as its card and the large view show it. A pull request step's ending is in
+ * its own words (its pull request was closed), with the link: shown as written, not as raw text. */
+function resultContent(t, label) {
+  return t.status === "failed" && !t.pull_request
+    ? el("pre", { text: t.output, tabindex: "0", "aria-label": label })
+    : t.workiq_ask ? workiqAnswerNode(t)
+      : t.pull_request
+        ? linkPullRequests(el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(t.output)))
+        : el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(teamResult(t)));
+}
+
+/** A task's whole result in a large view, to read, copy or save as a file. */
+function openResultView(t, heading, title, opener) {
+  const dialog = $("#result-dialog");
+  $("#result-h").textContent = heading;
+  $("#result-desc").textContent = title;
+  $("#result-body").replaceChildren(resultContent(t, `${heading} of ${title}`));
+  const name = `${t.step ? `step-${t.step}` : `task-${t.id}`}-${t.status === "failed" ? "error" : "result"}.md`;
+  $("#result-copy").onclick = () => copy(t.output, t.redo ? heading : "Result");
+  $("#result-download").onclick = () => {
+    const link = el("a", { href: URL.createObjectURL(new Blob([t.output], { type: "text/markdown" })), download: name });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  };
+  dialog.addEventListener("close", () => {
+    // Its card may have redrawn while it was open.
+    const back = opener.isConnected ? opener
+      : document.querySelector(`[data-task="${t.id}"] button[aria-label^="Open the"]`);
+    (back ?? $("#tasks-h")).focus();
+  }, { once: true });
+  dialog.showModal();
+  $("#result-body").focus();
 }
 
 /** The step of a plan, shown: its plan's steps open, and it in view and focused. */
@@ -3587,7 +3766,9 @@ function planKindChoice(prefix, input, changed, shown) {
       if (!other.parentNode) select.append(other);
     } else other.remove();
     select.value = value;
-    const parts = planText.trackerForPlan(input.value, tracker) ? planText.kindNote(input.value) : [];
+    const tracked = planText.trackerForPlan(input.value, tracker) && planText.trackOf(input.value).kind !== "off";
+    const parts = !tracked ? [] : value ? planText.kindNote(input.value)
+      : ["Pick a kind to label the run's issues, and set their type where the repository has issue types."];
     note.hidden = !parts.length;
     // Only a change is drawn: typing in the plan redraws nothing.
     const next = JSON.stringify(parts);
@@ -4982,6 +5163,8 @@ async function loadTracker() {
   box.replaceChildren();
   const btn = $("#tracker-btn");
   btn.hidden = !tracker.signed_in;
+  // Plan › From an issue… lists the tracker's open issues to plan.
+  $("#plan-from-issue").hidden = !tracker.linked;
   const linked = tracker.linked || Boolean(tracker.tasks);
   btn.textContent = linked ? "Change" : "Link";
   btn.setAttribute("aria-label", linked ? "Change the tracker" : "Link a tracker");
@@ -5224,16 +5407,32 @@ function trackerItemNode(i, all) {
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
   ].filter(Boolean).join(" · ");
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
+  const plannable = i.kind === "issue" && !i.repo;
   return el("li", { class: "tracker-item" },
     el("div", { class: "task-top" },
       i.url ? externalLink(i.url, name, name, { class: "task-title" }) : el("span", { class: "task-title", text: name }),
-      i.kind === "issue" && !i.repo ? el("button", {
-        type: "button", class: "btn small", "aria-label": `Plan #${i.number}`, onclick: () => planFromItem(i, all),
-      }, "Plan it") : null),
+      plannable ? el("span", { class: "tracker-item-actions" },
+        el("button", {
+          type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
+          title: "A plan that works on it: a step per open sub-issue, for you to check and run",
+          onclick: () => planFromItem(i, all),
+        }, "Plan it"),
+        el("button", {
+          type: "button", class: "btn small", "aria-label": `Draft a plan for #${i.number} with a model`,
+          title: "Your profile's model reads the issue and writes a plan for it, for you to review and run",
+          onclick: () => draftFromItem(i),
+        }, "Draft with a model…")) : null),
     facts ? el("p", { class: "muted small", text: facts }) : null);
 }
 
-/** A plan that works on issue `item`: a step per open sub-issue (or one for it). */
+/** The plan kind an issue's labels say (bug, feature, enhancement, documentation, task). */
+function kindOfLabels(labels = []) {
+  const names = labels.map((l) => l.toLowerCase());
+  return planText.KINDS.find((k) => names.includes(k.label))?.value ?? null;
+}
+
+/** A plan that works on issue `item`: a step per open sub-issue (or one for it), of the
+ * kind its labels say. */
 function planFromItem(item, all) {
   const workers = state.peers.filter((p) => p.capabilities.length);
   const share = workers.flatMap((p) => (p.shares ?? []).map((s) => ({ peer: p.name, ...s }))).find((s) => s.name !== "data");
@@ -5242,14 +5441,26 @@ function planFromItem(item, all) {
   const lines = [`track: #${item.number}`, ...(subs.length
     ? subs.map((s) => `i${s.number} ${target} issue=#${s.number} ${s.title}`)
     : [`do ${target} ${item.title}`])];
+  const kind = kindOfLabels(item.labels);
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
-  $("#composer-input").value = lines.join("\n");
   state.playbook = null;
-  renderPlanExplain();
-  schedulePlanCheck();
-  $("#composer-input").focus();
+  const composer = $("#composer-input");
+  composer.value = kind ? planText.setKind(lines.join("\n"), kind) : lines.join("\n");
+  // Checks the plan and brings Track on GitHub and Kind up to date with it.
+  composer.dispatchEvent(new Event("input", { bubbles: true }));
+  composer.focus();
   toast(`A plan for #${item.number}: check who does each step and how it is checked, then run it`);
+}
+
+/** Opens Describe with issue `item` named: the profile's model reads it and drafts the plan. */
+function draftFromItem(item) {
+  $("#tracker-items-dialog").close();
+  document.querySelector('[data-mode="plan"]')?.click();
+  openPlanDraft();
+  const issue = $("#plan-draft-issue");
+  issue.value = `#${item.number}`;
+  issue.removeAttribute("aria-invalid");
 }
 
 // ---------- audit log ----------
@@ -6133,6 +6344,11 @@ function init() {
     if (!viaKeyboard) $(state.mode === "chat" ? "#chat-input" : "#composer-input").focus();
   });
   for (const b of document.querySelectorAll("[data-mode]")) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
+  radioGroup($("#feed-filter"), (btn) => setFeedShow(btn.dataset.feedShow));
+  for (const b of document.querySelectorAll("[data-feed-show]")) {
+    b.setAttribute("aria-checked", String(b.dataset.feedShow === feedShow));
+    b.tabIndex = b.dataset.feedShow === feedShow ? 0 : -1;
+  }
 
   $("#composer").addEventListener("submit", submitComposer);
   window.addEventListener("pagehide", () => {
@@ -6305,6 +6521,7 @@ function init() {
   $("#tools-open").addEventListener("click", () => openTools());
   $("#plan-expand").addEventListener("click", openPlanEditor);
   $("#plan-draft-open").addEventListener("click", openPlanDraft);
+  $("#plan-from-issue").addEventListener("click", openTrackerItems);
   $("#plan-describe").addEventListener("submit", submitPlanDraft);
   $("#plan-draft-cancel").addEventListener("click", () => planBuilder.setView(planBuilder.view()));
   $("#plan-draft-provider").addEventListener("change", renderPlanDraftModels);
@@ -6342,7 +6559,8 @@ function init() {
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog"]) guardDialog($(id));
+    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog"]) guardDialog($(id));
+  $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();
   initResumeDialog();

@@ -115,17 +115,17 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .status-pill[data-state="offline"] { background: var(--warn-soft); color: var(--warn); }
 .status-pill[data-state="offline"] .dot { background: var(--warn); }
 
-.theme-switch, .segmented {
+.theme-switch, .segmented, .feed-filter {
   display: inline-flex; padding: 3px; gap: 2px;
   background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px;
 }
-.theme-switch button, .segmented button {
+.theme-switch button, .segmented button, .feed-filter button {
   display: inline-flex; align-items: center; gap: 6px;
   border: 0; background: transparent; color: var(--muted);
   padding: 5px 10px; border-radius: 6px; font: inherit; font-size: 13px; cursor: pointer;
 }
-.theme-switch button:hover, .segmented button:hover { color: var(--text); }
-.theme-switch button[aria-checked="true"], .segmented button[aria-checked="true"] {
+.theme-switch button:hover, .segmented button:hover, .feed-filter button:hover { color: var(--text); }
+.theme-switch button[aria-checked="true"], .segmented button[aria-checked="true"], .feed-filter button[aria-checked="true"] {
   background: var(--surface); color: var(--text); box-shadow: var(--shadow); font-weight: 600;
 }
 
@@ -133,7 +133,7 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .layout {
   flex: 1; min-height: 0;
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr) 340px;
+  grid-template-columns: clamp(300px, 22vw, 360px) minmax(0, 1fr) clamp(340px, 26vw, 440px);
   gap: 16px; padding: 16px 20px;
 }
 .sidebar, .tasks-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
@@ -237,24 +237,41 @@ textarea { resize: vertical; }
   display: flex; flex-direction: column; min-height: 0;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
 }
-.feed { flex: 1; min-height: 0; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 10px; }
+.feed { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 18px 18px; display: flex; flex-direction: column; gap: 6px; }
 .feed[hidden] { display: none; }
 .feed:focus-visible { outline-offset: -2px; }
-.msg { display: flex; gap: 10px; max-width: 78%; }
+/* What the conversation shows: everything, messages or activity (only over the public feed). */
+.feed-bar { display: flex; justify-content: flex-end; padding: 10px 18px 0; }
+.feed-bar:has(+ .feed[hidden]) { display: none; }
+.feed-filter button { padding: 3px 10px; font-size: 12.5px; min-height: 24px; }
+.msg { display: flex; gap: 10px; max-width: 78%; margin: 4px 0; }
+.msg-body { min-width: 0; }
 .msg .bubble { background: var(--surface-2); border: 1px solid var(--border); padding: 8px 12px; border-radius: 12px 12px 12px 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg .meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 .msg.self { align-self: flex-end; flex-direction: row-reverse; }
 .msg.self .bubble { background: var(--accent); border-color: var(--accent); color: var(--on-accent); border-radius: 12px 12px 4px 12px; }
 .msg.self .meta { text-align: right; }
-.sys { align-self: center; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); background: var(--surface-2); border-radius: 999px; padding: 3px 12px; text-align: center; }
-.sys[data-level="join"] { color: var(--success); background: var(--success-soft); }
-.sys[data-level="warn"] { color: var(--warn); background: var(--warn-soft); }
-.sys-action { flex-wrap: wrap; justify-content: center; border-radius: var(--radius); }
-.sys-action .form-error { flex-basis: 100%; }
-.sys-action .form-error:empty { display: none; }
+/* Activity: a row per notice, a mark of its kind, its words, then its time; never a bubble. */
+.sys {
+  display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: start; gap: 0 10px;
+  padding: 4px 10px; border-radius: var(--radius-sm); font-size: 12.5px; color: var(--muted);
+}
+.sys::before { content: ""; width: 7px; height: 7px; margin-top: 6px; border-radius: 50%; background: var(--muted); opacity: .55; }
+.sys[data-level="join"]::before { background: var(--success); opacity: 1; }
+.sys[data-level="task"]::before { background: var(--accent); opacity: 1; }
+.sys[data-level="warn"] { background: var(--warn-soft); color: var(--text); }
+.sys[data-level="warn"]::before { background: var(--warn); opacity: 1; }
+.sys[data-level="error"] { background: var(--danger-soft); color: var(--text); }
+.sys[data-level="error"]::before { background: var(--danger); opacity: 1; }
+.sys-body { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.sys-text { margin: 0; overflow-wrap: anywhere; }
+.sys-text .mono { font-size: 11.5px; }
+.sys .btn.link { padding: 0; font-size: 12.5px; }
+.sys .btn.link.feed-run { font-family: var(--mono); font-size: 11.5px; font-weight: 400; }
+.sys time { white-space: nowrap; font-size: 11.5px; }
 .sys time, .msg time { font-variant-numeric: tabular-nums; }
-.sys:has(.feed-peer-actions) { flex-wrap: wrap; justify-content: center; }
-.feed-peer-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
+.sys .form-error:empty { display: none; }
+.feed-peer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .feed-peer-actions .form-error:empty { display: none; }
 .feed-empty { margin: auto; text-align: center; color: var(--muted); max-width: 380px; }
 .feed-empty svg { width: 40px; height: 40px; stroke: var(--accent); margin-bottom: 8px; }
@@ -366,7 +383,43 @@ textarea { resize: vertical; }
 .status.failed { background: var(--danger-soft); color: var(--danger); }
 .status.cancelled { background: var(--warn-soft); color: var(--warn); }
 .status.waiting, .status.skipped { background: var(--surface-2); color: var(--muted); }
-.who .role { font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+.who .role { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+/* Peer cards and allowlist rows: a title line (name, what it's doing), meta lines, then actions. */
+.list li.peer { align-items: flex-start; }
+.list li.peer .avatar { margin-top: 1px; }
+.peer-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.peer-head .name { min-width: 0; max-width: 100%; }
+.peer-head .badge { flex: none; }
+.peer-meta, .peer-about, .peer-machine, .peer-desc, .trust-tasks, .peer .trust-m365, .peer .trust-github { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.peer-meta .mono { font-size: 11.5px; }
+.peer .sub { margin-top: 3px; }
+.peer-desc { display: block; }
+.peer-desc-text.clamped { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.peer-desc .btn.link { padding: 0; font-size: 12px; }
+.trust-tasks .badge { margin-right: 2px; }
+.card-note { margin: -4px 0 0; }
+.peer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.peer-actions .btn.small { align-self: center; }
+.peer-actions .icon-btn { margin-left: auto; }
+/* Menu buttons (ui/menu.js): the menu shows above the page, placed under its button. */
+.menu-btn::after { content: ""; border: 4px solid transparent; border-top-color: currentColor; border-bottom: 0; margin-left: 2px; }
+.menu-pop[popover] {
+  position: fixed; inset: auto; margin: 0; padding: 4px; min-width: 220px; max-width: min(320px, calc(100vw - 16px));
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 18%); font-size: 13px; overflow: auto; max-height: calc(100vh - 16px);
+}
+.menu-pop:popover-open { display: grid; gap: 1px; }
+.menu-item {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 10px; min-height: 28px;
+  border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.menu-item:hover, .menu-item:focus-visible { background: var(--surface-2); }
+.menu-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.menu-item[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.menu-item.danger { color: var(--danger); }
+.menu-check { width: 1em; flex: none; color: var(--accent); font-weight: 700; }
+.menu-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.menu-hint { font-size: 12px; color: var(--muted); }
 .squad { align-items: flex-start; }
 .row-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .list li.worker { align-items: flex-start; }
@@ -479,7 +532,6 @@ textarea { resize: vertical; }
 .worker .sub { margin-top: 2px; }
 .worker-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; }
 .availability-control { display: grid; justify-items: start; gap: 4px; min-width: 0; }
-.availability-control select { padding: 4px 8px; font-size: 13px; max-width: 100%; }
 .availability-control .form-error { margin: 0; }
 .check.small { font-size: 12.5px; align-items: center; color: var(--muted); }
 .pr-toggles { display: flex; flex-wrap: wrap; gap: 4px 14px; }
@@ -514,7 +566,7 @@ textarea { resize: vertical; }
 .audit-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; background: var(--surface); }
 .audit-item .task-meta { margin-top: 4px; overflow-wrap: anywhere; }
 .audit-error { margin-top: 4px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
-.audit-note { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.audit-note { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .share-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .share-list .small, .share-checks .mono { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 fieldset.field { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -630,6 +682,14 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-progress.peer_paused { color: var(--warn); }
 .task-activity { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 .task-activity.idle { color: var(--warn); }
+/* What the model said last, quoted on its own line. */
+.task-note { margin: 3px 0 0; padding-left: 8px; border-left: 2px solid var(--border); font-size: 12.5px; font-style: italic; color: var(--muted); overflow-wrap: anywhere; }
+/* A result in the large view: the whole of it, scrolling in the dialog. */
+.result-view { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 16px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.result-view:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.result-view .md { font-size: 13.5px; }
+.result-view pre { margin: 10px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12.5px; }
+.tracker-item-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; flex: none; }
 .plan-group { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
 .plan-group .task-meta { margin: 0; }
 .plan-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
@@ -853,10 +913,12 @@ dialog form > .dialog-footer {
   .me { order: 3; flex-basis: 100%; }
   .theme-switch { margin-left: auto; }
   .theme-switch span { display: none; }
-  .layout { grid-template-columns: 1fr; padding: 12px; }
+  .layout { grid-template-columns: minmax(0, 1fr); padding: 12px; }
   .layout-top { display: contents; }
   /* Phones: the conversation first, then tasks, then peers and identity. */
   .main { position: static; height: auto; min-height: 75vh; order: 1; }
+  /* The feed scrolls in itself, so the composer stays on the first screen. */
+  .main .feed { max-height: 50vh; }
   .tasks-panel { order: 2; }
   .sidebar { order: 3; }
   .msg { max-width: 92%; }

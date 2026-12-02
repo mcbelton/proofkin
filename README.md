@@ -463,9 +463,10 @@ In alice's [web UI](#web-ui), **Digital workers** does the same: **New worker** 
 says what it's for, picks what it runs on alice's sign-ins (and signs alice in to Copilot
 with a GitHub CLI account if she isn't yet) and the folders of hers it works in. Each
 worker shows whether it is online, starting, going offline, offline, or stopped on its
-own (with the end of its log). Its availability menu offers **Online**, **Pause** and
-**Offline**. **Offline → When idle** lets accepted work finish before stopping the
-process; **Offline → Now** stops it immediately. **Online** starts it again or resumes
+own (with the end of its log). Its **Availability** menu offers **Online**, **Paused**,
+**Offline when idle** and **Offline now…**, each saying what it does. **Offline when idle**
+lets accepted work finish before stopping the process; **Offline now…** stops it
+immediately. **Online** starts it again or resumes
 it if paused. A digital worker always grants its owner control. One explicitly taken
 offline stays stopped even if it is set to **Starts with this agent**; choose **Online**
 to start it again. **Delete** removes the worker and its identity.
@@ -592,7 +593,7 @@ If the peer's owner paused it instead, it says **paused by its owner**.
 A controlled peer in standby won't take new work. The boss refuses tasks with
 **offline (standby)** when it didn't request the change. Plan steps wait for the peer
 to come back online; squads and automatic resume use the same reason. When you choose
-**Offline → When idle**, the feed says the peer is going offline when idle, with any
+**Offline when idle**, the feed says the peer is going offline when idle, with any
 steps left, then that it went offline.
 
 Without control permission, a peer card offers **Pause** only if the peer serves a
@@ -2913,7 +2914,10 @@ when a run passes. An issue GitHub refuses to make is left out, and the run's tr
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status; **Plan it** starts a plan on an
-item, with a step per open sub-issue. **Add existing issues** (`tracker add`) puts the
+item, with a step per open sub-issue, of the kind its labels say (`bug`, `feature`,
+`enhancement`, `documentation` or `task`), and **Draft with a model…** has your profile's
+model draft the plan from the issue's text (**Plan › From an issue…** opens the same list).
+**Add existing issues** (`tracker add`) puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already
 set stay). Tracked steps link their issue, and a plan its run's.
@@ -3333,19 +3337,23 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   no work left. Hover to see who paused it; **Squads** shows the same state on each member.
   Without control permission, a peer card's **Pause**/**Resume** affects only work this
   agent sends to that peer, and **Pause** is shown only if it can take work from this agent.
-  With permission it offers **Online**, **Pause** and **Offline**
-  (**When idle** or **Now**). It says e.g. "going offline when idle · 1 step left" while
-  draining, and "offline at your request" afterward (or "offline (standby)" otherwise).
-  **Now** asks before stopping the named
+  With permission its **Availability** menu offers **Online**, **Paused**, **Offline when
+  idle** and **Offline now…**, each with a line on what it does to the work running there;
+  what the peer is doing stays in the badge beside its name. It says e.g. "going offline
+  when idle · 1 step left" while draining, and "offline at your request" afterward (or
+  "offline (standby)" otherwise). **Offline now…** asks before stopping the named
   steps. The feed reports requests' outcomes and pauses or resumes that peers announce.
-  The machine line still counts tasks and checks running on the machine, and checks
-  waiting for a slot.
+  The machine line names the peers that share the peer's machine and the tasks and checks
+  running there, or waiting for a slot, with every count in its tooltip. A long description
+  shows two lines, with **More**.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
   hourly limit and an access level: read only, edit files, or full, and with their GitHub
   account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)
   ask to review), change what one may do or its GitHub account (**Change…**: it stays
   connected), or remove one; changes are saved to the profile's `peers.json` and take
-  effect at once (removed peers are disconnected).
+  effect at once (removed peers are disconnected). Peers on the allowlist may connect and
+  chat; one that may also run tasks on this agent's accounts says **Runs tasks here**, with
+  its access, hourly limit and folders.
 
   The feed reports a refused connection from an unknown peer once when it first tries
   after each agent start, then at most once an hour with a count of the retries. Choose
@@ -3419,16 +3427,24 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the board's statuses or why it isn't updated (a missing scope with **Grant access**, and
   the commands to run in a terminal instead; anything else with the command that fixes
   it, to copy),
-  **Board items** (what is open, by status, with **Plan it**) and **Add existing issues**
+  **Board items** (what is open, by status, with **Plan it** and **Draft with a model…**) and
+  **Add existing issues**
   (the repository's issues and pull requests onto the board). A tracked plan's card
   links its issue, and each step its sub-issue (see
   [tracked work](#tracked-work)).
 - **Task cards** show up to four lines of the task; **Show all** / **Show less** expands a
-  longer one.
+  longer one. A result scrolls in its card; **Open** shows all of it in a large view, to
+  copy or download as Markdown. A running step's line under its progress counts its model's
+  tool calls, edits and checks, and quotes, on its own line, what the model last said (its
+  first line, cut at a word).
 - **Chat**: **All Peers** is public to you and your currently connected, allowlisted peers,
   not to the internet. This conversation is the activity feed, which also shows joins,
   leaves, refused connections (with **Allowlist…** for a teammate who allowlisted you first),
-  and tasks peers delegate to you. **New private chat** sends only to the peers you tick.
+  and tasks peers delegate to you. Notices are rows with their time; a long one shows its
+  start, with **Show more**. GitHub issues and pull requests a notice names link to GitHub
+  in short (*acme/app#712*), evidence runs open in the page, and commits show their first
+  10 characters. **All**, **Messages** and **Activity** above the feed choose what it shows
+  (remembered in the browser). **New private chat** sends only to the peers you tick.
   Choose one peer (your boss, a worker, or another teammate) or several for a group.
   **Select All** ticks the peers currently connected that support
   private chat; it does not switch to All Peers or add peers that connect later. The composer

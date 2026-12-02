@@ -630,7 +630,25 @@ function peerFolderChoices() {
   ]);
 }
 
+// Plan it on a board item: the plan tracks the issue and takes its kind from its labels.
+function planFromIssueKinds() {
+  const plan = (labels) => {
+    const composer = { value: "", dispatchEvent() {}, focus() {} };
+    vm.runInNewContext(codeBetween("function kindOfLabels(", "/** Opens Describe with issue")
+      + "planFromItem({ number: 7, title: 'Crash on start', labels }, []);", {
+      planText, labels, state: { peers: [], playbook: "release" },
+      $: (id) => id === "#composer-input" ? composer : { close() {} },
+      document: { querySelector: () => null }, Event: class {}, toast() {},
+    });
+    return composer.value;
+  };
+  assert.equal(plan(["P1", "Bug"]), "track: #7\nkind: bug\ndo @peer:folder Crash on start");
+  assert.equal(plan(["documentation"]), "track: #7\nkind: docs\ndo @peer:folder Crash on start");
+  assert.equal(plan(["question"]), "track: #7\ndo @peer:folder Crash on start");
+}
+
 peerFolderChoices();
+planFromIssueKinds();
 Promise.all([render, trackingControls()]).then(() => {
   assert.match(card.textContent, /Issues in acme[/]app.*Tasks: issues in acme[/]tasks [(]private[)].*On the board Tasks board.*Stop tracking tasks/);
   assert.match(card.textContent, /Left open until their sub-issues close.*acme[/]docs#30 Publish docs/);

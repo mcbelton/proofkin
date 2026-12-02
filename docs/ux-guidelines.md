@@ -63,7 +63,21 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   Cancelled. Text always, color second.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
-  the item, not hidden in menus.
+  the item, not hidden in menus. A peer's title line is its name and what it is doing (its
+  load badge); meta lines are muted, never link-colored, and a long description shows two
+  lines with **More**.
+- **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
+  a line saying what they do (a peer's or digital worker's **Availability**). The button
+  names the setting, not its value; the menu checks the current choice, disables the ones
+  that don't apply, and opens above the page (it never clips in a scrolling panel). Arrow
+  keys, Home and End move; Escape closes and focus goes back to the button. A list doesn't
+  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions.
+- **Activity feed:** messages are bubbles; notices are left-aligned rows: a mark of their
+  kind (warnings and errors tinted too), their words, then their time. A long notice shows
+  its start, cut at a word, with **Show more**. Notices link only the GitHub issues and pull
+  requests they name, in short (*acme/app#712*), and evidence runs, which open in the page;
+  commits show their first 10 characters with the rest in the tooltip. **All**,
+  **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
 - **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The

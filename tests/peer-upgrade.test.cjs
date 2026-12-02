@@ -1,9 +1,11 @@
 // Render the connected peer cards from ui/app.js as tests/ui.rs loads them.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 
 const app = fs.readFileSync(process.argv[2], "utf8");
+const menu = fs.readFileSync(path.join(path.dirname(process.argv[2]), "menu.js"), "utf8");
 const start = app.indexOf("const peerUpgradePending =");
 const end = app.indexOf("function resolvedRefusal(", start);
 assert(start >= 0 && end > start, "read the web UI's connected peer cards");
@@ -17,7 +19,7 @@ const list = () => ({
 const peers = list();
 const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": list() };
 const state = { me: { name: "release-boss" }, peers: [], trusted: [] };
-const renderPeers = vm.runInNewContext(`${app.slice(start, end)};renderPeers`, {
+const renderPeers = vm.runInNewContext(`${menu};${app.slice(start, end)};renderPeers`, {
   state,
   $: (sel) => elements[sel],
   el: (tag, attrs, ...children) => ({
@@ -44,7 +46,7 @@ const cases = [
   [{ version: "0.38.0", upgrade_requests: false, can_upgrade: true },
     "Run proofkin --upgrade on this peer, then restart its agent.", "proofkin --upgrade", []],
   [{ version: "0.39.0", upgrade_requests: true, can_upgrade: false },
-    "To let this boss upgrade it, run proofkin peers upgrades release-boss on on it.",
+    "To let this boss upgrade it, run proofkin peers upgrades release-boss on on its machine.",
     "proofkin peers upgrades release-boss on", []],
   [{ version: "0.39.0", upgrade_requests: true, can_upgrade: true },
     null, null, ["Upgrade to v0.40.0"]],
