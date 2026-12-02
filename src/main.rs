@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,6 +98,9 @@ enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Run an agent at sign-in and restart it after a failure (this machine only).
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// Invite a machine to join, or manage existing invites.
     Invite(proofkin::invite::InviteArgs),
     /// Set up this machine as a worker using an invite from its boss.
@@ -1930,6 +1933,32 @@ struct ProfileArg {
     name: String,
 }
 
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Set up an existing profile to start at sign-in. Pass its usual start options after --.
+    Install {
+        #[command(flatten)]
+        profile: ProfileArg,
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Show the sign-in entry, saved start options and whether the agent is running.
+    Status {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop the sign-in service and remove the entry and its saved start options.
+    Uninstall {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    #[command(hide = true)]
+    Run {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
 #[derive(ClapArgs)]
 struct BridgeArg {
     /// Node bridge script for the Claude and Codex SDKs (default: PROOFKIN_BRIDGE or the one
@@ -2078,10 +2107,11 @@ struct PeerStateArgs {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     if let Some(version) = cli.upgrade {
-        return run_upgrade(version).await;
+        run_upgrade(version).await?;
+        return Ok(ExitCode::SUCCESS);
     }
     match cli.command {
         Some(Command::Auth(command)) => run_auth(command).await,
@@ -2101,6 +2131,7 @@ async fn main() -> Result<()> {
             println!("{} is set to online", profile.name);
             Ok(())
         }
+        Some(Command::Service(command)) => run_service(command).await,
         Some(Command::Invite(args)) => args.run(),
         Some(Command::Join(args)) => run_join(args).await,
         Some(Command::Share(command)) => run_share(command),
@@ -2139,7 +2170,8 @@ async fn main() -> Result<()> {
                 bail!("profile '{name}' is running; stop its agent first");
             }
             if profile.config.owner.is_some() {
-                return remove_worker(&name);
+                remove_worker(&name)?;
+                return Ok(ExitCode::SUCCESS);
             }
             profile.delete()?;
             println!("profile '{name}' deleted");
@@ -2167,8 +2199,74 @@ async fn main() -> Result<()> {
         Some(Command::TaskChecks { dir, checks }) => {
             proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?).await
         }
-        None => run_agent(cli.run).await,
+        None => return run_agent(cli.run).await,
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn service_agent_args(profile: &str, args: &[String]) -> Result<RunArgs> {
+    let start = ["proofkin".into()]
+        .into_iter()
+        .chain(proofkin::service::profile_args(profile))
+        .chain(args.iter().cloned());
+    let parsed = Cli::try_parse_from(start)
+        .map_err(|error| anyhow!("invalid agent start arguments: {error}"))?;
+    anyhow::ensure!(
+        parsed.command.is_none() && parsed.upgrade.is_none(),
+        "give agent start options after --, not a Proofkin command"
+    );
+    Ok(parsed.run)
+}
+
+async fn run_service(command: ServiceCommand) -> Result<()> {
+    use proofkin::service;
+
+    match command {
+        ServiceCommand::Install { profile, args } => {
+            let profile = Profile::open(&profile.name)?;
+            service_agent_args(&profile.name, &args)?;
+            service::install(&profile, args)?;
+            println!(
+                "profile '{}': service installed; it starts at sign-in",
+                profile.name
+            );
+            if cfg!(target_os = "linux") {
+                println!("To start before you sign in on Linux, run: loginctl enable-linger");
+            }
+        }
+        ServiceCommand::Status { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let status = service::status(&profile)?;
+            let installed = if status.installed {
+                "installed"
+            } else {
+                "not installed"
+            };
+            let running = if status.running {
+                "running"
+            } else {
+                "not running"
+            };
+            println!(
+                "profile '{}': service {installed}; agent {running}",
+                profile.name
+            );
+            if let Some(args) = status.args {
+                let mut start = service::profile_args(&profile.name);
+                start.extend(args);
+                println!("Saved arguments: {}", serde_json::to_string(&start)?);
+            } else {
+                println!("No saved start arguments.");
+            }
+        }
+        ServiceCommand::Uninstall { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            service::uninstall(&profile)?;
+            println!("profile '{}': service uninstalled", profile.name);
+        }
+        ServiceCommand::Run { profile } => service::run(&profile.name).await?,
     }
+    Ok(())
 }
 
 fn release_api_base() -> Result<reqwest::Url> {
@@ -6060,7 +6158,8 @@ async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
             no_open: false,
             bridge,
         })
-        .await;
+        .await
+        .map(drop);
     }
     let local = listen.map_or_else(String::new, |addr| {
         format!(" --network local --listen {addr}")
@@ -6069,8 +6168,13 @@ async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_agent(args: RunArgs) -> Result<()> {
-    let Some(name) = args.name.clone() else {
+async fn run_agent(args: RunArgs) -> Result<ExitCode> {
+    let service = proofkin::service::running_under_service();
+    let Some(name) = args
+        .name
+        .clone()
+        .or_else(|| if service { args.profile.clone() } else { None })
+    else {
         use clap::CommandFactory;
         Cli::command()
             .error(
@@ -6126,6 +6230,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         config.trust = profile.trust()?;
         config.pause_profile = Some(profile.clone());
         config.upgrade_profile = Some(profile.clone());
+        config.service = service;
         config.updater =
             proofkin::upgrade::ReleaseUpdater::current(profile.name.clone(), release_api_base()?)?
                 .map(|updater| Arc::new(updater) as Arc<dyn proofkin::upgrade::PeerUpdater>);
@@ -6366,14 +6471,17 @@ async fn run_agent(args: RunArgs) -> Result<()> {
             println!("web UI: {address}");
             println!("Run {open} to open it.");
         }
-        println!("Press Ctrl+C to stop the agent.");
-        if !args.no_open
+        if !service {
+            println!("Press Ctrl+C to stop the agent.");
+        }
+        if !service
+            && !args.no_open
             && let Err(e) = open_browser(&server.url)
         {
             eprintln!("could not open a browser: {e}; run {open} --print to get the link");
         }
         let interrupted = tokio::select! {
-            interrupted = tokio::signal::ctrl_c() => interrupted,
+            interrupted = agent_interrupt(service) => interrupted,
             _ = agent.wait_restarting() => Ok(()),
             _ = agent.wait_worker_offline() => Ok(()),
         };
@@ -6383,7 +6491,7 @@ async fn run_agent(args: RunArgs) -> Result<()> {
         agent.shutdown().await;
         server.stopped().await?;
         interrupted?;
-        return Ok(());
+        return Ok(agent_exit_code(&agent));
     }
     let retries = automatic_resumes(&profile, &agent);
     retries.restore();
@@ -6565,15 +6673,15 @@ async fn run_agent(args: RunArgs) -> Result<()> {
 
     let tasks = RunningTasks::default();
     let mut m365 = None;
-    let read_stdin = !proofkin::upgrade::restarted_without_stdin(&profile.name);
+    let read_stdin = !service && !proofkin::upgrade::restarted_without_stdin(&profile.name);
     let mut stdin = read_stdin.then(terminal_lines);
-    if !read_stdin {
+    if !read_stdin && !service {
         println!(
             "Restarted without terminal input (process ID {}).",
             std::process::id()
         );
     }
-    let interrupt = tokio::signal::ctrl_c();
+    let interrupt = agent_interrupt(service);
     tokio::pin!(interrupt);
     let stopped = loop {
         let line = tokio::select! {
@@ -7096,7 +7204,33 @@ async fn run_agent(args: RunArgs) -> Result<()> {
     }
     agent.shutdown().await;
     stopped?;
-    Ok(())
+    Ok(agent_exit_code(&agent))
+}
+
+fn agent_exit_code(agent: &Agent) -> ExitCode {
+    if agent.service() && agent.restarting() {
+        ExitCode::from(proofkin::service::RESTART_EXIT)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+async fn agent_interrupt(service: bool) -> std::io::Result<()> {
+    if service {
+        // The Windows service has no console; its supervisor's job stops it.
+        #[cfg(windows)]
+        return std::future::pending().await;
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate())?;
+            return tokio::select! {
+                result = tokio::signal::ctrl_c() => result,
+                _ = terminate.recv() => Ok(()),
+            };
+        }
+    }
+    tokio::signal::ctrl_c().await
 }
 
 async fn ask_m365(
@@ -7534,6 +7668,61 @@ mod tests {
             let args = [&["proofkin"], args].concat();
             assert!(Cli::try_parse_from(args).is_err());
         }
+    }
+
+    #[test]
+    fn service_install_accepts_agent_options_after_double_dash_for_its_profile() {
+        let cli = Cli::try_parse_from([
+            "proofkin",
+            "service",
+            "install",
+            "--profile",
+            "worker",
+            "--",
+            "--ui",
+            "--ui-port",
+            "7420",
+            "--workspace",
+            "my workspace",
+        ])
+        .unwrap();
+        let Some(Command::Service(ServiceCommand::Install { profile, args })) = cli.command else {
+            panic!("expected a service install");
+        };
+        assert_eq!(
+            args,
+            ["--ui", "--ui-port", "7420", "--workspace", "my workspace"]
+        );
+        let run = service_agent_args(&profile.name, &args).unwrap();
+        assert_eq!(run.profile.as_deref(), Some("worker"));
+        assert!(run.ui);
+        assert_eq!(run.ui_port, Some(7420));
+        assert_eq!(run.workspace, PathBuf::from("my workspace"));
+        assert!(service_agent_args("worker", &[]).is_ok());
+        for invalid in [
+            vec!["--profile", "different"],
+            vec!["--upgrade"],
+            vec!["profile", "delete"],
+        ] {
+            assert!(
+                service_agent_args(
+                    "worker",
+                    &invalid.into_iter().map(str::to_owned).collect::<Vec<_>>()
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "proofkin",
+                "service",
+                "install",
+                "--profile",
+                "worker",
+                "--ui"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

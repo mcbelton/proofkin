@@ -768,6 +768,8 @@ impl Shared {
             "serving": self.info.serving,
             "paused": self.agent.paused(),
             "standby": self.agent.standby(),
+            "service": self.agent.service(),
+            "service_configured": crate::service::configured(&self.info.profile),
             "access": self.info.access,
             "workspace": self.info.workspace.display().to_string(),
             "providers": self.info.providers,

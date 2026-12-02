@@ -400,6 +400,8 @@ impl Supervisor {
     /// `ticket`.
     fn command(&self, worker: &Profile, ticket: &str) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.launch.exe);
+        // This worker belongs to its boss's supervisor, not to the sign-in service.
+        tokio::process::Command::env_remove(&mut cmd, crate::service::SERVICE_ENV);
         cmd.arg("--name").arg(&worker.name);
         let providers = &worker.config.providers;
         if !providers.is_empty() {

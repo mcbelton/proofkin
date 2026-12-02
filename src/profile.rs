@@ -1218,6 +1218,12 @@ impl Profile {
     /// Deletes the profile: its identity, stored secrets and folder (including
     /// the provider homes and their sign-ins).
     pub fn delete(self) -> Result<()> {
+        if crate::service::configured(&self) {
+            let args = crate::service::profile_args(&self.name).join(" ");
+            bail!(
+                "uninstall this profile's sign-in service first: proofkin service uninstall {args}"
+            );
+        }
         for provider in [Provider::Copilot, Provider::Claude, Provider::Codex] {
             self.delete_secret(provider)?;
         }

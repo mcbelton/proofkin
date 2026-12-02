@@ -390,6 +390,15 @@ function renderMe() {
   const fact = (k, v) => facts.append(el("dt", { text: k }), el("dd", {}, v));
   fact("Profile", me.profile);
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
+  const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
+  fact("Start at sign-in", me.service
+    ? "The sign-in service runs this agent and restarts it after a failure."
+    : el("span", {}, "This copy isn't running under the sign-in service. ",
+      me.service_configured ? ["Check the entry with ",
+        el("code", { text: `proofkin service status ${serviceProfile}` }), ". "] : null,
+      "To set it up, run ",
+      el("code", { text: `proofkin service install ${serviceProfile} -- --ui` }),
+      " on this machine with the options you usually use to start this agent."));
   fact("Work from peers", el("div", { class: "row-actions" },
     el("span", { role: "status", text: me.standby ? "Offline (standby)" : me.paused ? "Paused" : "Not paused" }),
     el("button", {
@@ -699,7 +708,8 @@ function renderPeers() {
           p.capabilities.length
             ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
             : el("span", { class: "badge neutral", text: "no providers" }),
-          loadBadge(p)),
+          loadBadge(p),
+          p.availability?.service ? el("span", { text: "restarts on its own" }) : null),
         machineLine(p)),
       peerAvailabilityMenu(p),
       p.can_control && p.paused ? peerPauseButton(p, true) : null,

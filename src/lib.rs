@@ -42,6 +42,7 @@ pub mod resume;
 pub mod retro;
 pub mod runs;
 pub mod schedule;
+pub mod service;
 pub mod setup;
 pub mod shares;
 mod signoff;

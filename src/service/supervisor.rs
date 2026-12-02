@@ -1,0 +1,415 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+use super::{
+    RESTART_EXIT, SERVICE_ENV, lock_supervisor, profile_args, read_settings, remove, settings_path,
+};
+use crate::Profile;
+
+const LOG_LIMIT: u64 = 10_000_000;
+const INSTANCE_POLL: Duration = Duration::from_secs(1);
+
+pub async fn run(name: &str) -> Result<()> {
+    crate::profile::validate_name(name)?;
+    // The sign-in entry's working directory identifies the profile even when the
+    // scheduler didn't inherit the PROOFKIN_HOME used to install the entry.
+    let cwd = std::env::current_dir()?;
+    let profile = if let Some(root) = cwd.parent().filter(|root| {
+        root.file_name() == Some(OsStr::new("profiles"))
+            && cwd.file_name() == Some(OsStr::new(name))
+    }) {
+        Profile::open_in(root, name)?
+    } else {
+        Profile::open(name)?
+    };
+    let Some(settings) = read_settings(&settings_path(&profile))? else {
+        anyhow::bail!("no service arguments saved for profile '{name}'");
+    };
+    let Some(_lock) = lock_supervisor(&profile)? else {
+        return Ok(());
+    };
+    // Keep the installed path, not a handle to the old image: an upgrade replaces
+    // this file while the supervisor keeps running.
+    let exe = std::env::current_exe().context("finding the installed Proofkin executable")?;
+    let home = std::path::absolute(&profile.dir)?;
+    let home = home
+        .parent()
+        .and_then(Path::parent)
+        .context("finding the Proofkin home")?;
+    #[cfg(windows)]
+    super::windows::detach_console();
+
+    let path = agent_path(
+        settings.path.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )?;
+    let command = || {
+        let mut child = Command::new(&exe);
+        child
+            .args(profile_args(name))
+            .args(&settings.args)
+            .current_dir(&settings.working_dir);
+        Command::env(&mut child, "PROOFKIN_HOME", home);
+        Command::env(&mut child, SERVICE_ENV, "1");
+        child
+    };
+    supervise(
+        &profile,
+        command,
+        path.as_deref(),
+        Retry::default(),
+        tokio::time::sleep,
+    )
+    .await
+}
+
+fn agent_path(saved: Option<&OsStr>, inherited: Option<&OsStr>) -> Result<Option<OsString>> {
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    let mut entries: Vec<_> = std::env::split_paths(saved).collect();
+    for path in inherited.into_iter().flat_map(std::env::split_paths) {
+        if !entries.contains(&path) {
+            entries.push(path);
+        }
+    }
+    Ok(Some(
+        std::env::join_paths(entries).context("joining the agent's PATH")?,
+    ))
+}
+
+struct Retry {
+    initial: Duration,
+    max: Duration,
+    reset_after: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_secs(5),
+            max: Duration::from_secs(300),
+            reset_after: Duration::from_secs(600),
+        }
+    }
+}
+
+impl Retry {
+    fn after_run(&self, delay: Duration, running: Duration) -> Duration {
+        if running >= self.reset_after {
+            self.initial
+        } else {
+            delay
+        }
+    }
+}
+
+async fn supervise(
+    profile: &Profile,
+    command: impl Fn() -> Command,
+    path: Option<&OsStr>,
+    retry: Retry,
+    mut sleep: impl AsyncFnMut(Duration),
+) -> Result<()> {
+    let mut log = Log::open(&profile.dir, LOG_LIMIT)?;
+    let mut delay = retry.initial;
+    loop {
+        // The agent still takes its own exclusive lock, closing the race with a
+        // copy started by hand between this check and the child's startup.
+        while profile.is_running() {
+            sleep(INSTANCE_POLL).await;
+        }
+        let started = Instant::now();
+        let mut child = command();
+        if let Some(path) = path {
+            child.env("PATH", path);
+        }
+        let result = run_child(child, &mut log).await;
+        delay = retry.after_run(delay, started.elapsed());
+        let problem = match result {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) if status.code() == Some(i32::from(RESTART_EXIT)) => continue,
+            Ok(status) => status.to_string(),
+            Err(error) => format!("{error:#}"),
+        };
+        log.append(
+            format!(
+                "Agent stopped: {problem}. Restarting in {} s.\n",
+                delay.as_secs()
+            )
+            .as_bytes(),
+        )?;
+        sleep(delay).await;
+        delay = (delay * 2).min(retry.max);
+    }
+}
+
+async fn run_child(mut command: Command, log: &mut Log) -> Result<ExitStatus> {
+    #[cfg(windows)]
+    let job = super::windows::Job::new(&mut command)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting the agent")?;
+    #[cfg(windows)]
+    job.attach(&mut child)?;
+    let mut stdout = child.stdout.take().expect("agent stdout was piped");
+    let mut stderr = child.stderr.take().expect("agent stderr was piped");
+    let output = async {
+        let (mut out, mut err) = ([0; 8192], [0; 8192]);
+        let (mut out_open, mut err_open) = (true, true);
+        while out_open || err_open {
+            tokio::select! {
+                n = stdout.read(&mut out), if out_open => {
+                    let n = n?;
+                    out_open = n != 0;
+                    log.append(&out[..n])?;
+                }
+                n = stderr.read(&mut err), if err_open => {
+                    let n = n?;
+                    err_open = n != 0;
+                    log.append(&err[..n])?;
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(output);
+    let status = tokio::select! {
+        status = child.wait() => status?,
+        result = &mut output => {
+            result?;
+            return Ok(child.wait().await?);
+        }
+    };
+    #[cfg(windows)]
+    drop(job);
+    // Drain output already written without waiting indefinitely for a descendant
+    // that inherited the agent's pipe to close it.
+    if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), output).await {
+        result?;
+    }
+    Ok(status)
+}
+
+struct Log {
+    path: PathBuf,
+    file: Option<File>,
+    len: u64,
+    limit: u64,
+}
+
+impl Log {
+    fn open(dir: &Path, limit: u64) -> Result<Self> {
+        let path = dir.join("service.log");
+        let file = Self::append_file(&path)?;
+        let len = file.metadata()?.len();
+        let mut log = Self {
+            path,
+            file: Some(file),
+            len,
+            limit,
+        };
+        if len >= limit {
+            log.rotate()?;
+        }
+        Ok(log)
+    }
+
+    fn append_file(path: &Path) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        drop(self.file.take());
+        let old = self.path.with_file_name("service.log.1");
+        remove(&old)?;
+        fs::rename(&self.path, &old).context("rotating service.log")?;
+        self.file = Some(Self::append_file(&self.path)?);
+        self.len = 0;
+        Ok(())
+    }
+
+    fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.len == self.limit {
+                self.rotate()?;
+            }
+            let n = bytes.len().min((self.limit - self.len) as usize);
+            self.file
+                .as_mut()
+                .context("service log is closed")?
+                .write_all(&bytes[..n])
+                .with_context(|| format!("writing {}", self.path.display()))?;
+            self.len += n as u64;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn supervisor_waits_for_the_profile_retries_failures_and_upgrade_then_stops_on_success() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        let mut existing = Some(profile.lock_instance().unwrap());
+        let attempts = Cell::new(0);
+        let exits = [1, 2, 75, 4, 5, 0];
+        let command = || {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            let mut agent = Command::new("node");
+            agent.args([
+                "-e",
+                "console.log('output'); console.error('error output'); process.exitCode = Number(process.argv[1]);",
+                &exits[attempt].to_string(),
+            ]);
+            agent
+        };
+        let ms = Duration::from_millis;
+        let retry = Retry {
+            initial: ms(4),
+            max: ms(12),
+            reset_after: Duration::from_secs(60),
+        };
+        let mut waits = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            supervise(&profile, command, None, retry, async |delay| {
+                if delay == INSTANCE_POLL {
+                    assert_eq!(attempts.get(), 0, "must wait for the other agent");
+                    drop(existing.take());
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+                waits.push((attempts.get(), delay));
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(attempts.get(), exits.len());
+        assert_eq!(
+            waits,
+            [
+                (0, INSTANCE_POLL),
+                (1, ms(4)),
+                (2, ms(8)),
+                (4, ms(12)),
+                (5, ms(12))
+            ]
+        );
+        let output = fs::read_to_string(profile.dir.join("service.log")).unwrap();
+        assert_eq!(
+            output.lines().filter(|line| *line == "output").count(),
+            exits.len()
+        );
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| *line == "error output")
+                .count(),
+            exits.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn supervised_agent_uses_saved_path_before_missing_scheduler_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        profile.save().unwrap();
+        let installed = home.path().join("install shell tools");
+        let shared = home.path().join("shared tools");
+        let scheduler = home.path().join("scheduler tools");
+        let saved = std::env::join_paths([&installed, &shared]).unwrap();
+        let parent_path = std::env::var_os("PATH").unwrap();
+        let inherited = std::env::join_paths(
+            [&shared, &scheduler, &scheduler]
+                .into_iter()
+                .cloned()
+                .chain(std::env::split_paths(&parent_path)),
+        )
+        .unwrap();
+        let path = agent_path(Some(&saved), Some(&inherited)).unwrap();
+        let command = || {
+            let mut agent = Command::new("node");
+            agent.args(["-e", "console.log(JSON.stringify(process.env.PATH));"]);
+            agent
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            supervise(
+                &profile,
+                command,
+                path.as_deref(),
+                Retry::default(),
+                tokio::time::sleep,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let log = fs::read_to_string(profile.dir.join("service.log")).unwrap();
+        let actual: String = serde_json::from_str(&log).unwrap();
+        let entries: Vec<_> = std::env::split_paths(OsStr::new(&actual)).collect();
+        assert!(entries.starts_with(&[installed, shared.clone(), scheduler.clone()]));
+        assert!(!entries[3..].contains(&shared));
+        assert!(!entries[3..].contains(&scheduler));
+    }
+
+    #[test]
+    fn retry_delay_resets_to_five_seconds_after_ten_minutes() {
+        let retry = Retry::default();
+        let secs = Duration::from_secs;
+        assert_eq!(retry.max, secs(300));
+        assert_eq!(retry.after_run(secs(120), secs(599)), secs(120));
+        assert_eq!(retry.after_run(secs(120), secs(600)), secs(5));
+    }
+
+    #[test]
+    fn service_log_rolls_during_a_run_and_replaces_the_old_rollover() {
+        let home = tempfile::tempdir().unwrap();
+        let mut log = Log::open(home.path(), 8).unwrap();
+        log.append(b"01234567abcdefghXYZ").unwrap();
+        assert_eq!(fs::read(home.path().join("service.log")).unwrap(), b"XYZ");
+        assert_eq!(
+            fs::read(home.path().join("service.log.1")).unwrap(),
+            b"abcdefgh"
+        );
+        drop(log);
+        let mut log = Log::open(home.path(), 8).unwrap();
+        log.append(b"12345!").unwrap();
+        assert_eq!(fs::read(home.path().join("service.log")).unwrap(), b"!");
+        assert_eq!(
+            fs::read(home.path().join("service.log.1")).unwrap(),
+            b"XYZ12345"
+        );
+    }
+}

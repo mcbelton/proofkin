@@ -754,7 +754,7 @@ impl Inner {
         // The controller can act on its current availability as soon as it sees Applied.
         self.publish_availability(false);
         self.report_control(request, ControlStatus::Applied);
-        if request.owner && request.state == ControlState::Offline {
+        if request.owner && request.state == ControlState::Offline && !self.service {
             self.controls.worker_stopping.send_replace(true);
         }
     }
@@ -820,6 +820,7 @@ impl Inner {
         if self.controls.is_standby() {
             return PeerAvailability {
                 standby: true,
+                service: self.service,
                 waiting_for_idle: None,
                 pause: None,
                 steps: Vec::new(),
@@ -870,6 +871,7 @@ impl Inner {
         steps.truncate(100);
         PeerAvailability {
             standby: false,
+            service: self.service,
             waiting_for_idle: draining.then_some(steps_left),
             pause: None,
             steps,

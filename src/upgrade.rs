@@ -65,7 +65,8 @@ pub type Restart = Box<dyn FnOnce() -> Result<()> + Send>;
 
 #[async_trait::async_trait]
 pub trait PeerUpdater: Send + Sync {
-    /// Install the named release and return the action that starts its replacement.
+    /// Install the named release and prepare its restart. The sign-in service, when
+    /// present, starts the replacement after this agent exits instead.
     async fn install(&self, version: Version) -> Result<Restart>;
 }
 
@@ -162,9 +163,14 @@ impl PeerUpdater for ReleaseUpdater {
         .run_with_lock(Some(version), try_binary)
         .await?;
         let command = self.command.clone();
+        let service = crate::service::running_under_service();
         Ok(Box::new(move || {
             // No other profile can replace this release between the swap and the spawn.
             let _lock = lock;
+            if service {
+                // The normal shutdown path returns 75; the supervisor starts the new image.
+                return Ok(());
+            }
             command.spawn_with(|command| command.spawn().map(drop))
         }))
     }
@@ -293,15 +299,39 @@ impl Upgrade<'_> {
             shown(&exe)
         );
         if let Some(root) = self.profiles_root {
-            let running: Vec<_> = Profile::list_in(root)
-                .into_iter()
-                .filter(|name| {
-                    Profile::open_in(root, name).is_ok_and(|profile| profile.is_running())
-                })
-                .collect();
-            if !running.is_empty() {
+            let mut manual = Vec::new();
+            let mut requested = Vec::new();
+            for name in Profile::list_in(root) {
+                let Ok(profile) = Profile::open_in(root, &name) else {
+                    continue;
+                };
+                if !profile.is_running() {
+                    continue;
+                }
+                match crate::service::request_restart(&profile, version) {
+                    Ok(true) => requested.push(name),
+                    Ok(false) => manual.push(name),
+                    Err(error) => {
+                        writeln!(result)?;
+                        write!(
+                            result,
+                            "Could not request a service restart for {name}: {error:#}."
+                        )?;
+                        manual.push(name);
+                    }
+                }
+            }
+            if !requested.is_empty() {
                 writeln!(result)?;
-                let names = running.join(", ");
+                write!(
+                    result,
+                    "Asked these agents to restart through their sign-in service when idle: {}.",
+                    requested.join(", ")
+                )?;
+            }
+            if !manual.is_empty() {
+                writeln!(result)?;
+                let names = manual.join(", ");
                 write!(
                     result,
                     "Agents running now keep {current} until you restart them (Ctrl+C or /quit, then start them as before): {names}."

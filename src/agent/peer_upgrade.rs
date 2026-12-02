@@ -296,6 +296,10 @@ impl Agent {
             .collect()
     }
 
+    pub fn restarting(&self) -> bool {
+        *self.inner.upgrades.restarting.borrow()
+    }
+
     pub async fn wait_restarting(&self) {
         let mut restarting = self.inner.upgrades.restarting.subscribe();
         let _ = restarting.wait_for(|restarting| *restarting).await;
@@ -721,6 +725,23 @@ impl Inner {
         Ok(())
     }
 
+    fn service_restart_when_idle(
+        &self,
+        profile: &Profile,
+    ) -> Result<Option<OwnedRwLockWriteGuard<()>>> {
+        if !crate::service::restart_requested(profile, self.service)? {
+            return Ok(None);
+        }
+        let Some(exclusive) = self.upgrades.try_idle() else {
+            return Ok(None);
+        };
+        if crate::service::take_restart_request(profile, &self.upgrades.version)? {
+            Ok(Some(exclusive))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) async fn watch_peer_upgrades(self: Arc<Self>) {
         let Some(profile) = self.upgrades.profile.as_ref() else {
             return;
@@ -732,6 +753,20 @@ impl Inner {
             tokio::select! {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
                 _ = tick.tick() => {}
+            }
+            match self.service_restart_when_idle(profile) {
+                Ok(Some(_exclusive)) => {
+                    println!(
+                        "Restarting profile '{}' through its sign-in service",
+                        profile.name
+                    );
+                    self.upgrades.restarting.send_replace(true);
+                    // Keep task admission closed until the old agent stops.
+                    let _ = shutdown.wait_for(|stopped| *stopped).await;
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("could not handle the service restart request: {error:#}"),
             }
             let saved = profile.trust().unwrap_or_default();
             let automatic = profile.reload().is_ok_and(|p| p.config.upgrade_peers);
