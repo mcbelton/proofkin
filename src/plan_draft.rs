@@ -485,6 +485,18 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     text += "## How a plan is written\n\n";
     text += FORMAT;
     text += "\n\n";
+    text += concat!(
+        "When the goal or issue describes features that build on each other in one folder, ",
+        "write one plan with a separate `pr` step for each feature. Make the next work step ",
+        "wait for the previous `pr` with `after`, not `apply=`; it starts from the merged ",
+        "repository. For example:\n\n",
+        "```plan\n",
+        "first @peer:folder Add CSV export\n",
+        "ship-first after first pr @peer:folder\n",
+        "second after ship-first @peer:folder Add CSV options\n",
+        "ship-second after second pr @peer:folder\n",
+        "```\n\n",
+    );
     text += DESCRIBE;
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
@@ -960,6 +972,28 @@ mod tests {
             !prompt.contains("KNOWLEDGE-TEXT-NEVER-SENT"),
             "topic names only"
         );
+    }
+
+    #[test]
+    fn the_prompt_shows_dependent_features_in_one_plan_with_a_pull_request_each() {
+        let f = fixture();
+        let asked = prompt(
+            &goal("Add CSV export, then add options to it"),
+            &f.available,
+        );
+        assert!(
+            asked.contains("When the goal or issue describes features that build on each other")
+        );
+        assert!(asked.contains("write one plan with a separate `pr` step for each feature"));
+        assert!(asked.contains("wait for the previous `pr` with `after`, not `apply=`"));
+        let example = asked
+            .split_once("```plan\nfirst @peer:folder")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        Plan::parse(&format!("first @peer:folder{example}")).unwrap();
     }
 
     #[test]

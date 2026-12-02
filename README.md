@@ -1252,6 +1252,10 @@ built-in [`#any:folder`](#squads-and-plans), unless your goal names a peer or a 
 profile with no squads gets plans that wait for no one peer. Sign-offs still go to a person
 (`@me` or `@name`), never to `#any`.
 
+When your goal or issue describes features in one folder that build on each other, the
+model can draft them as one plan. It gives each feature its own pull request step and
+makes the next feature wait for that pull request to merge.
+
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
   - Say *What should the plan do?*, name an issue if you like (`#42` in the main
@@ -1629,7 +1633,7 @@ proofkin share pull-requests shop --approve --profile alice   # you approve each
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
-**Ask me to approve each one**). The boss then ends its plan with one:
+**Ask me to approve each one**). The boss can then open a pull request from the plan:
 
 ```text
 claim: F-1 Reports can be exported as CSV
@@ -1639,12 +1643,25 @@ ok after review approve @carol claims=F-1 Ship the CSV export?
 ship after ok pr @alice:shop
 ```
 
-- The step opens the pull request from the branch of the work before it in that folder:
-  the branch of the step that has all of it (the others' work through `apply=`). An attempt
-  that leaves that branch with no changes fails at the model step, before checks. The plan
-  check refuses steps that work in the folder on separate branches: open a pull request
-  for each, or make one apply the other's work. A title after the folder names the pull
-  request; without one it takes the title of the step that started the work.
+- A pull request step opens only the work it waits for in its folder that an earlier
+  pull request step hasn't already covered. It uses the branch with all that work: use
+  `apply=` to combine several work steps, or put a pull request step between them. The
+  plan check refuses a pull request step with no new work or with work on separate
+  branches. An attempt that leaves the branch with no changes fails at the model step,
+  before checks. A title after the folder names the pull request; without one it takes
+  the title of the step that started the work.
+- To build another feature in the same folder, make its work step run `after` the earlier
+  pull request step, not `apply=` it. It waits for the merge, fetches the latest commit
+  before creating its worktree, and names that commit in progress. Its own pull request
+  then contains only the new feature. If the earlier pull request is closed without
+  merging, the steps that depend on it are skipped. For example, add to the plan above:
+
+  ```text
+  options after ship @alice:shop verify=test Add export options to the CSV report
+  ok-options after options approve @carol Ship the export options?
+  ship-options after ok-options pr @alice:shop
+  ```
+
 - A squad can open it with `ship after work pr #devs:shop`. The boss routes a squad
   step making the branch to a member that can also open the pull request, so the
   same peer holds and signs the branch. CI fixes (including when GitHub requires
@@ -2574,13 +2591,14 @@ proofkin repo pr shop p2p/boss/12-1794781234 --title "Add CSV export" --profile 
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it
-fetches the repository's branch (unless it did in the last minute) and fast-forwards the clone,
-so the task starts from the repository's latest commit, and its requester sees `updated folder
-'shop' to its repository's latest commit 1a2b3c4 (3 newer commits)`. The clone is left as it is
-when GitHub can't be reached, it has another branch checked out, its branch has commits the
-repository's hasn't, or the update would overwrite local changes: the task then starts from the
-clone's commit, and its result says which one and why. `repo sync` (**Sync** in the web UI)
-updates it by hand.
+fetches the repository's branch and fast-forwards the clone, so the task starts from the
+repository's latest commit. A task normally reuses a fetch from the last minute, but a
+plan work step after a pull request fetches again to get the merge. When the clone moves,
+its requester sees `updated folder 'shop' to its repository's latest commit 1a2b3c4 (3 newer
+commits)`. The clone is left as it is when GitHub can't be reached, it has another branch
+checked out, its branch has commits the repository's hasn't, or the update would overwrite
+local changes: the task then starts from the clone's commit, and its result says which one
+and why. `repo sync` (**Sync** in the web UI) updates it by hand.
 
 After the model runs in a linked folder's worktree, the agent fetches the repository's
 branch again before running checks. If it moved ahead, the agent merges the task's changes
@@ -2595,8 +2613,8 @@ is checked and committed on its current base. Progress and the result say why.
 the repository's default branch with the profile's account. In the web UI the **GitHub**
 card does the same: **Sign in to GitHub** (pick a GitHub CLI account), **Link repo**
 (with checks, and which peers to share it with), **Sync**, and **Open PR** on each task
-branch. Digital workers use their owner's GitHub account. A plan can also open the pull
-request itself, as its last step: see
+branch. Digital workers use their owner's GitHub account. A plan can also open pull
+requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
 #### When a task branch is done with

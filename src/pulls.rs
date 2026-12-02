@@ -414,8 +414,8 @@ pub trait PullRequests: Send + Sync {
 
     /// Brings folder `share`'s clone up to its repository's latest commit before a task
     /// starts in it, if the folder is a linked repository's clone (see
-    /// [`GithubCredentials::update_clone`]); other folders are left as they are.
-    async fn update(&self, _share: &str) -> Result<CloneUpdate> {
+    /// [`GithubCredentials::update_clone`] for `max_age`); other folders are left as they are.
+    async fn update(&self, _share: &str, _max_age: Duration) -> Result<CloneUpdate> {
         Ok(CloneUpdate::NotLinked)
     }
 
@@ -888,15 +888,12 @@ impl PullRequests for ProfilePulls {
         reviews
     }
 
-    async fn update(&self, share: &str) -> Result<CloneUpdate> {
+    async fn update(&self, share: &str, max_age: Duration) -> Result<CloneUpdate> {
         let profile = self.profile.reload()?;
         let Some(repo) = Self::linked_repo(&profile, share)? else {
             return Ok(CloneUpdate::NotLinked);
         };
-        profile
-            .github()?
-            .update_clone(&repo, crate::github::FETCH_AGE)
-            .await
+        profile.github()?.update_clone(&repo, max_age).await
     }
 
     async fn task_base(&self, share: &str, base: &str) -> Result<TaskBase> {

@@ -6829,7 +6829,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             inner: self.clone(),
         };
         // A linked repository's clone first gets the repository's latest commit.
-        let kept = self.update_folder(id, task_id, share).await;
+        let kept = self.update_folder(id, task_id, share, false).await;
         let prompt = runner.prompt(&agent, task, request, *id);
         let mut ask = LlmTask::new(provider, prompt.clone());
         let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
@@ -7006,11 +7006,26 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// `task_id` from `id` starts in it, if it is a linked repository's clone, telling the
     /// requester. Returns a note for the task's result when the task starts from the
     /// folder as it was instead.
-    async fn update_folder(&self, id: &EndpointId, task_id: u64, share: &Share) -> Option<String> {
+    async fn update_folder(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        fresh: bool,
+    ) -> Option<String> {
         use crate::github::CloneUpdate;
         let pulls = self.pulls.as_ref()?;
         let name = &share.name;
-        let (text, note) = match pulls.update(name).await {
+        let max_age = if fresh {
+            Duration::ZERO
+        } else {
+            crate::github::FETCH_AGE
+        };
+        let (text, note) = match pulls.update(name, max_age).await {
+            Ok(CloneUpdate::Current { head }) if fresh => (
+                format!("starting from commit {head} of folder '{name}'"),
+                None,
+            ),
             Ok(CloneUpdate::NotLinked | CloneUpdate::Current { .. }) => return None,
             Ok(CloneUpdate::Moved { head, commits }) => (
                 format!(
@@ -7194,7 +7209,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let kept = if task.question_only {
             None
         } else {
-            self.update_folder(id, task_id, share).await
+            self.update_folder(id, task_id, share, task.refresh_before_start)
+                .await
         };
         let mut worktree = if use_worktree {
             let stamp = std::time::SystemTime::now()

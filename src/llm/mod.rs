@@ -113,6 +113,10 @@ pub struct LlmTask {
     /// For delegated tasks: the peer's shared folder to run in (default: its `data` share).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
+    /// Fetch even if the linked clone fetched recently: this step waits for a merged
+    /// pull request. Older workers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_before_start: bool,
     /// Names of the folder's owner-defined checks the worker's runtime runs after the
     /// model, as evidence (see [`crate::evidence`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -225,6 +229,7 @@ impl LlmTask {
             exact_effort: false,
             question_only: false,
             share: None,
+            refresh_before_start: false,
             checks: Vec::new(),
             attempts: None,
             work_required_by: None,

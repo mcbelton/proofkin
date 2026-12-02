@@ -5,16 +5,16 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
-use proofkin::github::{GithubCredentials, Repo, RepoStore};
-use proofkin::plan::{Plan, StepState};
+use proofkin::github::{CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase};
+use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
 use proofkin::profile::GithubAuth;
 use proofkin::protocol::{Origin, Phase, WaitCounts};
 use proofkin::pulls::{
@@ -29,6 +29,7 @@ use proofkin::{
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{sleep, timeout};
 
 const BRANCH: &str = "p2p/boss/1";
@@ -225,6 +226,14 @@ impl PullRequests for FastPulls {
         self.inner.request_reviews(share, number, logins).await
     }
 
+    async fn update(&self, share: &str, max_age: Duration) -> Result<CloneUpdate> {
+        self.inner.update(share, max_age).await
+    }
+
+    async fn task_base(&self, share: &str, base: &str) -> Result<TaskBase> {
+        self.inner.task_base(share, base).await
+    }
+
     fn poll(&self) -> Duration {
         Duration::from_millis(50)
     }
@@ -381,17 +390,21 @@ async fn wait_for(case: Case, what: &str, ready: impl Fn() -> bool) {
 
 // Separate processes keep the fake gh and its state private to each test.
 fn with_fake_gh(test: &str, cases: &[Case]) {
+    with_fake_gh_run(test, async |gh| {
+        for &case in cases {
+            run_case(gh, case).await;
+        }
+    });
+}
+
+fn with_fake_gh_run(test: &str, run: impl AsyncFnOnce(&Path)) {
     const DIR: &str = "PROOFKIN_TEST_UPDATE_GH_DIR";
     if let Some(gh) = std::env::var_os(DIR) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async {
-                for &case in cases {
-                    run_case(Path::new(&gh), case).await;
-                }
-            });
+            .block_on(run(Path::new(&gh)));
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -401,6 +414,12 @@ fn with_fake_gh(test: &str, cases: &[Case]) {
         r#"@echo off
 if "%~1"=="auth" (
   echo fake-token
+  exit /b 0
+)
+if "%~1"=="pr" if "%~2"=="create" (
+  echo %~8 >> "%~dp0created-branches.txt"
+  findstr "^" >> "%~dp0pr-bodies.txt"
+  type "%~dp0create-url.txt"
   exit /b 0
 )
 if "%~1"=="run" if "%~2"=="view" (
@@ -436,6 +455,12 @@ case "$1" in
   run) [ "$2" = view ] || exit 1; echo 'fake CI failure'; exit 0 ;;
 esac
 cd "$(dirname "$0")" || exit 1
+if [ "$1" = pr ] && [ "$2" = create ]; then
+  echo "$8" >> created-branches.txt
+  cat >> pr-bodies.txt
+  cat create-url.txt
+  exit $?
+fi
 if [ "$2" = --method ]; then
   [ "$3" = POST ] && [ "$5" = --hostname ] && [ "$6" = github.com ] || exit 1
   [ "$7" = --input ] && [ "$8" = - ] && [ "$GH_TOKEN" = fake-token ] || exit 1
@@ -591,13 +616,300 @@ fn pull_request_steps_report_owner_and_github_waits_except_during_ci_fixes() {
     );
 }
 
-async fn run_case(gh: &Path, case: Case) {
+#[test]
+fn a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work() {
+    with_fake_gh_run(
+        "a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work",
+        async |gh| run_chain(gh, true).await,
+    );
+}
+
+#[test]
+fn closing_a_pull_request_without_merging_skips_the_rest_of_the_chain() {
+    with_fake_gh_run(
+        "closing_a_pull_request_without_merging_skips_the_rest_of_the_chain",
+        async |gh| run_chain(gh, false).await,
+    );
+}
+
+#[derive(Default)]
+struct ChainedFeatures {
+    calls: AtomicUsize,
+    control_base: Mutex<Option<String>>,
+    finish_control: Notify,
+}
+
+#[async_trait]
+impl Executor for ChainedFeatures {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert_eq!(task.title.as_deref(), Some("Add pause"));
+                fs::write(ctx.workspace.join("pause.txt"), "pause\n")?;
+            }
+            1 => {
+                assert_eq!(task.title.as_deref(), Some("Add control"));
+                let base = git(&ctx.workspace, &["rev-parse", "HEAD"]);
+                *self.control_base.lock().unwrap() = Some(base);
+                self.finish_control.notified().await;
+                assert_eq!(
+                    fs::read_to_string(ctx.workspace.join("pause.txt"))?,
+                    "pause\n"
+                );
+                fs::write(ctx.workspace.join("control.txt"), "control\n")?;
+            }
+            n => panic!("unexpected call to the model: {n}"),
+        }
+        Ok(Ran::new("Done", None))
+    }
+}
+
+fn created_branches(gh: &Path) -> Vec<String> {
+    fs::read_to_string(gh.join("created-branches.txt"))
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+async fn wait_for_chain_pr(opened: &mut UnboundedReceiver<String>, step: &str) {
+    let seen = timeout(wait(), opened.recv())
+        .await
+        .expect("the plan should report an open PR");
+    assert_eq!(seen.as_deref(), Some(step));
+}
+
+async fn run_chain(gh: &Path, merge_first: bool) {
     let temp = tempfile::tempdir().unwrap();
-    let origin = temp.path().join("origin");
-    let seed = temp.path().join("seed");
-    let clone = temp.path().join("clone");
+    let (origin, seed, clone) = local_clones(temp.path());
+    let initial = git(&clone, &["rev-parse", "HEAD"]);
+    let pulls = test_pulls(temp.path(), &clone, Case::Clean);
+    let model = Arc::new(ChainedFeatures::default());
+    let mut worker = AgentConfig::new("worker", SecretKey::generate());
+    worker.network = Network::Local;
+    worker.worktrees_dir = temp.path().join("worktrees");
+    worker.pulls = Some(pulls.clone());
+    worker.executor = Some(model.clone());
+    worker
+        .shares
+        .add_with("app", &clone, Access::Full, Default::default(), true)
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    let mut boss = AgentConfig::new("boss", SecretKey::generate());
+    boss.network = Network::Local;
+    worker.trust.allow(TrustedPeer {
+        name: "boss".into(),
+        id: boss.secret_key.public(),
+        addrs: Default::default(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::Full,
+        shares: vec!["app".into()],
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    boss.trust.allow(TrustedPeer {
+        name: "worker".into(),
+        id: worker.secret_key.public(),
+        addrs: Default::default(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    let answer = pull_reply("OPEN", "UNKNOWN", &initial, &initial);
+    fs::write(gh.join("answer.json"), answer.to_string()).unwrap();
+    let url = answer["data"]["repository"]["pullRequests"]["nodes"][0]["url"]
+        .as_str()
+        .unwrap();
+    fs::write(gh.join("create-url.txt"), url).unwrap();
+    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
+    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for(Case::Clean, "the peer handshake", || {
+        !boss.peers().is_empty() && !worker.peers().is_empty()
+    })
+    .await;
+
+    let plan = Plan::parse(concat!(
+        "pause @worker:app Add pause\n",
+        "review after pause approve @me Sign off on pause\n",
+        "open-pr after review pr @worker:app reviewers=none update=off comments=off ci=off\n",
+        "control after open-pr @worker:app Add control\n",
+        "review-control after control approve @me Sign off on control\n",
+        "open-pr-control after review-control pr @worker:app ",
+        "reviewers=none update=off comments=off ci=off",
+    ))
+    .unwrap();
+    let signer = {
+        let boss = boss.clone();
+        tokio::spawn(async move {
+            loop {
+                for approval in boss.approvals() {
+                    boss.answer_approval(approval.id, true, "Looks good")
+                        .await
+                        .unwrap();
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let (opened, mut opened_steps) = mpsc::unbounded_channel();
+    let run = {
+        let boss = boss.clone();
+        tokio::spawn(async move {
+            let mut control_progress = Vec::new();
+            let states = run_plan(&boss, &SquadStore::default(), &plan, |step, state| {
+                if let StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } = state
+                {
+                    if progress.phase == Phase::PullRequest && progress.text.contains("is open") {
+                        let _ = opened.send(step.to_owned());
+                    }
+                    if step == "control" {
+                        control_progress.push(progress.text.clone());
+                    }
+                }
+            })
+            .await;
+            (states, control_progress)
+        })
+    };
+
+    wait_for_chain_pr(&mut opened_steps, "open-pr").await;
+    wait_for(Case::Clean, "the first open PR to be polled", || {
+        pulls.polled.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let branches = created_branches(gh);
+    assert_eq!(branches.len(), 1);
+    let first = &branches[0];
+    assert_eq!(
+        bare_git(&origin, &["diff", "--name-only", "main", first]),
+        "pause.txt"
+    );
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "control ran before the merge"
+    );
+    assert!(!run.is_finished());
+
+    let signed = bare_git(&origin, &["rev-parse", first]);
+    let merged = if merge_first {
+        // The worker has just fetched main without the merge. Its next task must fetch
+        // again, even if the cached fetch would still be fresh.
+        git(&clone, &["fetch", "-q", "origin", "main"]);
+        git(&seed, &["fetch", "-q", "origin", first]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "merge",
+                "--no-ff",
+                "-qm",
+                "Merge pause",
+                "FETCH_HEAD",
+            ],
+        );
+        git(&seed, &["push", "-q", "origin", "main"]);
+        let merged = git(&seed, &["rev-parse", "HEAD"]);
+        assert_ne!(signed, merged);
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), initial);
+        reply(gh, "MERGED", "UNKNOWN", &merged, &signed);
+        wait_for(Case::Clean, "control to start", || {
+            model.control_base.lock().unwrap().is_some() || run.is_finished()
+        })
+        .await;
+        assert_eq!(
+            model.control_base.lock().unwrap().as_deref(),
+            Some(merged.as_str())
+        );
+
+        // Switch the fake to the second PR before its branch is ready to open.
+        let second_url = format!("{}8", url.strip_suffix('7').unwrap());
+        fs::write(gh.join("create-url.txt"), second_url).unwrap();
+        reply(gh, "OPEN", "UNKNOWN", &merged, &merged);
+        model.finish_control.notify_one();
+        wait_for_chain_pr(&mut opened_steps, "open-pr-control").await;
+        let branches = created_branches(gh);
+        assert_eq!(branches.len(), 2);
+        let second = &branches[1];
+        assert_eq!(
+            bare_git(&origin, &["show", "-s", "--format=%P", second]),
+            merged
+        );
+        assert_eq!(
+            bare_git(&origin, &["diff", "--name-only", "main", second]),
+            "control.txt"
+        );
+        let head = bare_git(&origin, &["rev-parse", second]);
+        reply(gh, "MERGED", "UNKNOWN", &merged, &head);
+        Some(merged)
+    } else {
+        reply(gh, "CLOSED", "UNKNOWN", &initial, &signed);
+        None
+    };
+
+    let (states, progress) = timeout(wait(), run).await.unwrap().unwrap();
+    signer.abort();
+    if let Some(merged) = merged {
+        assert!(
+            states.values().all(|s| matches!(s, StepState::Done { .. })),
+            "{states:?}"
+        );
+        let short = git(&seed, &["rev-parse", "--short", &merged]);
+        assert!(
+            progress.iter().any(|text| {
+                text.starts_with("updated folder 'app' to its repository's latest commit ")
+                    && text.contains(&short)
+            }),
+            "{progress:?}"
+        );
+    } else {
+        assert!(matches!(
+            &states["open-pr"],
+            StepState::Failed { error, .. } if error.contains("closed without being merged")
+        ));
+        for id in ["control", "review-control", "open-pr-control"] {
+            assert!(
+                matches!(states[id], StepState::Skipped { .. }),
+                "{id}: {:?}",
+                states[id]
+            );
+        }
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(created_branches(gh), branches);
+    }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+fn local_clones(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let origin = root.join("origin");
+    let seed = root.join("seed");
+    let clone = root.join("clone");
     git(
-        temp.path(),
+        root,
         &[
             "init",
             "-q",
@@ -607,7 +919,7 @@ async fn run_case(gh: &Path, case: Case) {
         ],
     );
     git(
-        temp.path(),
+        root,
         &[
             "clone",
             "-q",
@@ -624,7 +936,7 @@ async fn run_case(gh: &Path, case: Case) {
     );
     git(&seed, &["push", "-q", "origin", "main"]);
     git(
-        temp.path(),
+        root,
         &[
             "clone",
             "-q",
@@ -633,6 +945,38 @@ async fn run_case(gh: &Path, case: Case) {
         ],
     );
     git(&clone, &["config", "core.autocrlf", "false"]);
+    (origin, seed, clone)
+}
+
+fn test_pulls(home: &Path, clone: &Path, case: Case) -> Arc<FastPulls> {
+    let mut profile = Profile::open_in(home, "worker").unwrap();
+    profile.config.github = Some(GithubAuth::Gh {
+        user: "worker".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.to_owned(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    Arc::new(FastPulls {
+        inner: ProfilePulls::new(profile),
+        case,
+        polled: AtomicUsize::new(0),
+        commented: AtomicUsize::new(0),
+    })
+}
+
+async fn run_case(gh: &Path, case: Case) {
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, seed, clone) = local_clones(temp.path());
     let initial = git(&clone, &["rev-parse", "HEAD"]);
     let check = match case {
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
@@ -684,29 +1028,7 @@ async fn run_case(gh: &Path, case: Case) {
     wt.note(&signed, &note).await.unwrap();
     drop(wt);
 
-    let mut profile = Profile::open_in(&home, "worker").unwrap();
-    profile.config.github = Some(GithubAuth::Gh {
-        user: "worker".into(),
-        host: "github.com".into(),
-    });
-    profile.save().unwrap();
-    RepoStore {
-        repos: vec![Repo {
-            name: "app".into(),
-            slug: "acme/app".into(),
-            host: "github.com".into(),
-            path: clone.clone(),
-            branch: "main".into(),
-        }],
-    }
-    .save(&profile.repos_path())
-    .unwrap();
-    let pulls = Arc::new(FastPulls {
-        inner: ProfilePulls::new(profile),
-        case,
-        polled: AtomicUsize::new(0),
-        commented: AtomicUsize::new(0),
-    });
+    let pulls = test_pulls(&home, &clone, case);
     let resolver = Arc::new(Resolver {
         case,
         gh: gh.to_owned(),
