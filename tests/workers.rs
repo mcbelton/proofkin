@@ -335,6 +335,55 @@ async fn a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again
 }
 
 #[tokio::test]
+async fn a_plan_restarts_its_own_digital_worker_after_offline() {
+    let (ui, agent, supervisor, _bridge) = codex_worker_page("plan-owner").await;
+    let (status, created) = ui
+        .call(
+            "POST",
+            "/api/workers",
+            json!({
+                "name": "plan-helper", "providers": ["codex"], "start_with_owner": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    ui.until("plan-helper", "online", is_online).await;
+    let worker = Profile::open("plan-helper").unwrap();
+    let peer = agent.peers()[0].id;
+    let plan = Plan::parse(concat!(
+        "night offline @plan-helper\n",
+        "back after night online @plan-helper\n",
+        "build after back @plan-helper using codex Run after restarting",
+    ))
+    .unwrap();
+    let states = tokio::time::timeout(
+        wait(),
+        run_plan(&agent, &SquadStore::default(), &plan, |id, state| {
+            if id == "night" && state.finished() {
+                assert!(worker.reload().unwrap().config.standby);
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    for (id, output) in [
+        ("night", "plan-helper went offline"),
+        ("back", "plan-helper is online again"),
+        ("build", "Run after restarting"),
+    ] {
+        let state = serde_json::to_value(&states[id]).unwrap();
+        assert!(
+            state["output"].as_str().is_some_and(|s| s.contains(output)),
+            "{state}"
+        );
+    }
+    assert_eq!(agent.peers()[0].id, peer);
+    assert!(!worker.reload().unwrap().config.standby);
+    supervisor.stop_all().await;
+    agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
     let home = shared_home();
     let boss = Profile::open("boss").unwrap();

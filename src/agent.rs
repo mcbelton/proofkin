@@ -3747,6 +3747,7 @@ impl Inner {
         if left.get(&id).map(|outage| outage.conn_id) != Some(conn_id) {
             return false;
         }
+        self.control_disconnected(id);
         if self.announced.lock().unwrap().remove(&id) {
             let _ = self.events.send(Event::PeerDisconnected {
                 name: name.to_owned(),
@@ -8477,8 +8478,8 @@ async fn run_connection(
                 Message::UpgradeStatus { request_id, status } => {
                     inner.upgrade_status(peer_id, request_id, status);
                 }
-                Message::ControlRequest { request_id, state, now } => {
-                    inner.receive_control(peer_id, conn_id, request_id, state, now);
+                Message::ControlRequest { request_id, state, now, origin } => {
+                    inner.receive_control(peer_id, conn_id, request_id, state, now, origin);
                 }
                 Message::ControlStatus { request_id, status } => {
                     inner.control_status(peer_id, conn_id, request_id, status);

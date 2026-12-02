@@ -2245,8 +2245,11 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                     record.state,
                     &record.status,
                 );
+                let origin = record
+                    .origin
+                    .map_or_else(String::new, |origin| format!(" ({origin})"));
                 println!(
-                    "{:<20} {} asked: {text}",
+                    "{:<20} {} asked: {text}{origin}",
                     timestamp(record.ts_ms),
                     record.requested_by
                 );

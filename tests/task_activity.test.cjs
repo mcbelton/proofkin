@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const declarations = ["el", "progressParts", "taskActivityNode",
-  "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
+  "stepRetryChoice", "stepRetryNode", "taskNode", "planNode"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
   assert.ok(body, `app.js defines ${name}`);
@@ -18,13 +18,18 @@ class Node {
     this.tag = tag;
     this.textContent = textContent;
     this.children = [];
+    this.style = {};
   }
   append(...children) { this.children.push(...children); }
   setAttribute() {}
+  addEventListener() {}
 }
-const card = vm.runInNewContext(`${declarations.join(eol)}; taskNode`, {
+const { taskNode: card, planNode } = vm.runInNewContext(`${declarations.join(eol)}; ({ taskNode, planNode })`, {
   Node,
   state: { runs: [] },
+  openPlans: new Map(),
+  resumeOffer: () => ({}), resumeCardLine: () => null,
+  icon: () => null, ICONS: {},
   document: {
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => new Node(null, text),
@@ -61,4 +66,31 @@ assert.equal(idle.textContent, "162 tool calls · no activity for 12\u00a0min");
 assert.equal(idle.className, "task-activity idle");
 assert.equal(activityLine(render(undefined)), undefined);
 assert.equal(activityLine(render(activity, "done")), undefined);
-console.log("ok: live activity and idle warning appear only on running cards with activity");
+
+function findClass(node, name) {
+  if (node.className?.split(" ").includes(name)) return node;
+  for (const child of node.children) {
+    const found = findClass(child, name);
+    if (found) return found;
+  }
+}
+
+function availabilityStepCardsNameTheActionAndPeer() {
+  const target = "belton-devbox";
+  for (const [state, now, action] of [
+    ["online", false, "Bring online"],
+    ["paused", false, "Pause"],
+    ["offline", false, "Take offline"],
+    ["offline", true, "Take offline now"],
+  ]) {
+    for (const status of ["waiting", "running", "done"]) {
+      const plan = planNode(2, [{ ...step, id: 2, plan: 2, step: "night", target, status,
+        availability: { state, now }, progress: null }]);
+      const title = findClass(findClass(plan, "task"), "task-title");
+      assert.equal(title.textContent, `Step night · ${action} → ${target}`);
+      assert.equal(findClass(plan, "chip-who").textContent, target);
+    }
+  }
+}
+availabilityStepCardsNameTheActionAndPeer();
+console.log("ok: live activity, idle warnings, and availability step titles and chips");

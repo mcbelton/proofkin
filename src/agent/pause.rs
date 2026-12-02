@@ -185,13 +185,27 @@ impl Agent {
         self.refresh_peer_pauses(profile)
     }
 
-    /// The private pause of an allowlisted peer, even if it is offline.
+    /// A pause known here even without a connection: yours, or a worker on standby.
     pub fn local_peer_pause(&self, peer: &str) -> Option<PeerPaused> {
-        let trust = self.inner.trust.lock().unwrap();
-        let entry = trust
-            .get_by_name(peer)
-            .or_else(|| trust.get(&peer.parse().ok()?))?;
-        peer_pause(&entry.name, entry.paused, None, false, None)
+        let private = {
+            let trust = self.inner.trust.lock().unwrap();
+            let entry = trust
+                .get_by_name(peer)
+                .or_else(|| trust.get(&peer.parse().ok()?));
+            entry.and_then(|entry| peer_pause(&entry.name, entry.paused, None, false, None))
+        };
+        private.or_else(|| {
+            let worker = self.worker_supervisor()?.worker(peer)?;
+            worker.config.standby.then(|| PeerPaused {
+                name: worker.name,
+                source: if worker.config.availability_requester == Some(self.id()) {
+                    PauseSource::Request
+                } else {
+                    PauseSource::Owner
+                },
+                standby: true,
+            })
+        })
     }
 
     pub(super) fn refresh_pause(&self, profile: &Profile) -> Result<()> {

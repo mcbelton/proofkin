@@ -603,6 +603,12 @@ to come back online; squads and automatic resume use the same reason. When you c
 **Offline → When idle**, the feed says the peer is going offline when idle, with any
 steps left, then that it went offline.
 
+Plans can make the same requests. `night offline @belton-devbox` waits for running steps
+to finish and succeeds when the peer is on standby; `night offline @belton-devbox now`
+stops those steps so they can resume automatically when the peer comes back online.
+The step card names the action and peer, for example **Step night · Take offline → belton-devbox**.
+The peer's audit log names the plan run and step that asked.
+
 Without control permission, a peer card offers **Pause** only if the peer serves a
 provider, shares a folder with you, or can answer your chat questions. **Paused by you**
 means only that your agent won't send it new work; the peer isn't told. The card keeps
@@ -1101,9 +1107,15 @@ report after api,tests @helper Write a one-paragraph status report
   Steps without dependencies run at once.
 - If a step fails, the steps that depend on it are **skipped**; independent steps still run.
   Unknown steps, duplicate ids and dependency cycles are rejected before anything runs.
-- Every step is an ordinary delegated task, so each peer's allowlist, folder grants, hourly
-  limit, access level and audit log apply. Squads live only in the boss's profile
+- A delegated task uses the peer's allowlist, folder grants, hourly limit, access level
+  and audit log. Squads live only in the boss's profile
   (`squads.json`); members just see tasks from the boss.
+- `NAME [after STEPS] online @peer`, `NAME [after STEPS] pause @peer`, and
+  `NAME [after STEPS] offline @peer [now]` change one peer's availability. These steps take
+  no folder, options or task text. The boss sends a control request, not a task, and signs
+  its outcome. The peer must let the boss control it, unless it's the boss's own digital
+  worker. A task waiting for a peer paused or taken offline by a plan continues once the
+  peer is brought back online, by a later step or by a person.
 - With a [tracker](#tracked-work) linked, each run is a GitHub issue and each step a
   sub-issue on your project's board, which follows the run: `track: #12` works on issue 12,
   `issue=#15` makes a step work on issue 15, and `track: off` leaves a run untracked.
@@ -1911,6 +1923,16 @@ proofkin schedule add nightly-learn --when "daily 02:00" --playbook learn --set 
 proofkin schedule add smoke --when "every 1h" --plan smoke.plan --profile boss
 proofkin schedule list --profile boss          # next run and the last verdict
 proofkin schedule pause smoke --profile boss   # resume / remove
+```
+
+To take a devbox offline at 22:00 and bring it back at 07:00 on weekdays, give `boss`
+control on that peer, then schedule two plans:
+
+```powershell
+'night offline @belton-devbox' | Set-Content night.plan
+'morning online @belton-devbox' | Set-Content morning.plan
+proofkin schedule add night --when "weekdays 22:00" --plan night.plan --profile boss
+proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --profile boss
 ```
 
 | `--when` (local time) | Runs |

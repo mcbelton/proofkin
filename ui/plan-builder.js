@@ -73,6 +73,14 @@ const planBuilder = (() => {
     };
   }
 
+  function controllablePeers() {
+    const owned = new Set(workerState.list.map((w) => w.name));
+    const peers = state.peers.filter((p) => p.can_control && !owned.has(p.name)).map((p) => p.name);
+    const choices = (names) => [...names].map((name) => `@${name}`)
+      .filter(planText.isAvailabilityTarget).map((target) => [target, target.slice(1)]);
+    return { "Digital workers": choices(owned), Peers: choices(peers) };
+  }
+
   /// The folder a step runs in, as its peer (or a squad's online members) share it:
   /// checks, MCP servers, worktrees and access.
   function folderOf(target) {
@@ -183,14 +191,16 @@ const planBuilder = (() => {
     name.value = s.id;
     name.addEventListener("change", () => rename("step", s, name));
     const current = stepKind(s);
+    const kinds = [["task", "Agent task"], ["team", "Team task"], ["signoff", "Sign-off"],
+      ["pr", "Pull request"], ["online", "Bring online"], ["pause", "Pause peer"], ["offline", "Take offline"]];
     const kind = el("div", { class: "segmented pb-kind", role: "radiogroup", "aria-label": `Step ${s.id} is` },
-      ...[["task", "Agent task"], ["team", "Team task"], ["signoff", "Sign-off"], ["pr", "Pull request"]].map(([name, label]) => el("button", {
+      ...kinds.map(([name, label]) => el("button", {
         type: "button", role: "radio", "aria-checked": String(current === name),
         tabindex: current === name ? "0" : "-1", "data-key": `${k}-kind-${name}`,
       }, label)));
     radioGroup(kind, (btn) => setKind(s, btn.dataset.key.slice(btn.dataset.key.lastIndexOf("-") + 1)));
     const remove = removeButton(`Remove step ${s.id}`, async () => {
-      if (!planText.isTodo(planText.taskOf(s)) && !(await confirmDialog({
+      if ((s.availability || !planText.isTodo(planText.taskOf(s))) && !(await confirmDialog({
         title: `Remove step ${s.id}?`,
         body: "What it does goes, and steps that wait for it no longer do.",
         confirm: "Remove step", danger: true,
@@ -202,6 +212,22 @@ const planBuilder = (() => {
       field(`${k}-id`, "Step", name), kind,
       el("span", { class: "pb-badge", "data-badge": k, hidden: true, text: "Incomplete" }),
       remove);
+
+    if (s.availability) {
+      const peer = select(controllablePeers(), s.target, "Choose a peer…");
+      peer.addEventListener("change", () => { s.target = peer.value || null; changed(true); });
+      const offline = s.availability === "offline";
+      const hint = offline ? "Waits for the peer to finish its running steps before going offline"
+        : s.availability === "pause" ? "Stops the peer taking new steps; running steps can finish"
+          : "Brings the peer back from pause or standby";
+      const when = offline ? group(`${k}-now`, "When to go offline", [
+        checkbox(`${k}-stop-now`, "Stop running steps now", s.now === true,
+          (on) => { s.now = on; changed(); }),
+      ], "Stopped steps can resume automatically when the peer is online again") : null;
+      return el("li", { class: "pb-step", "data-card": k }, head,
+        field(`${k}-target`, "Which peer", peer, hint), when, waitsField(s, k),
+        el("div", { class: "pb-marks", "data-marks": k }));
+    }
 
     const workiq = !s.approve && !s.team && !s.pr && planText.isWorkiq(s.target);
     const who = select(s.approve ? signers() : s.team ? leads() : s.pr ? openers()
@@ -628,9 +654,10 @@ const planBuilder = (() => {
     const to = input.value.trim();
     const list = kind === "claim" ? plan.claims : plan.steps;
     if (to === item.id) return;
-    const why = !/^(?!\.)[A-Za-z0-9._-]{1,64}$/.test(to) || (kind === "step" && ["after", "approve", "team", "pr", "using"].includes(to))
+    const why = !/^(?!\.)[A-Za-z0-9._-]{1,64}$/.test(to)
       ? "Use letters, digits, '-', '_' or '.'"
-      : list.some((x) => x !== item && x.id === to) ? `There is already a ${kind} called ${to}` : null;
+      : kind === "step" && planText.KEYWORDS.has(to) ? `${to} is reserved; choose another step name`
+        : list.some((x) => x !== item && x.id === to) ? `There is already a ${kind} called ${to}` : null;
     if (why) {
       toast(why, "error");
       input.value = item.id;
@@ -640,8 +667,7 @@ const planBuilder = (() => {
     changed(true);
   }
 
-  /// What a step is: an agent task, a team task, a sign-off or a pull request.
-  const stepKind = (s) => (s.approve ? "signoff" : s.team ? "team" : s.pr ? "pr" : "task");
+  const stepKind = (s) => s.availability ?? (s.approve ? "signoff" : s.team ? "team" : s.pr ? "pr" : "task");
 
   function setKind(s, kind) {
     const was = stepKind(s);
@@ -649,6 +675,16 @@ const planBuilder = (() => {
     s.approve = kind === "signoff";
     s.team = kind === "team";
     s.pr = kind === "pr";
+    s.availability = planText.AVAILABILITY.includes(kind) ? kind : null;
+    s.now = false;
+    if (s.availability) {
+      if (!planText.isAvailabilityTarget(s.target)) s.target = null;
+      s.using = null;
+      s.options = [];
+      planText.setTask(s, "");
+      changed(true);
+      return;
+    }
     const prOptions = ["reviewers", "update", "comments", "ci", "draft"];
     if (kind !== "pr") {
       for (const option of prOptions) planText.setValues(s, option, null);
@@ -763,7 +799,7 @@ const planBuilder = (() => {
         el("button", { type: "button", class: "btn small", "data-key": "add-claim", onclick: addClaim }, "+ Add a claim")),
       el("section", { class: "pb-section" },
         el("h3", { class: "pb-h", text: "Steps" }),
-        el("p", { class: "muted small", text: "Each step is a task an agent does, or a sign-off by a person. Steps run at the same time unless one waits for another." }),
+        el("p", { class: "muted small", text: "Steps run at the same time unless one waits for another." }),
         plan.steps.length ? el("ol", { class: "pb-steps" }, ...plan.steps.map(stepCard)) : null,
         el("div", { class: "pb-add" },
           el("button", { type: "button", class: "btn small", "data-key": "add-step", onclick: () => addStep() }, "+ Add a step"),
