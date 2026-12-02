@@ -96,7 +96,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   title names the object; the body says what is lost and what stays; the confirm
   button repeats the verb ("Delete schedule").
 - **Toasts:** confirmation of something that happened ("Imported plugin x"). They
-  never carry the only copy of an error that belongs to a form.
+  never carry the only copy of an error that belongs to a form, and never cover the
+  composer: they show at the bottom left on wide screens and at the top on phones.
 
 ## States
 
@@ -107,7 +108,8 @@ Every list and panel defines three states:
 - **Loading:** keep the previous content, disable the triggering button and change
   its label; for longer waits say what is happening ("Fetching for review…").
 - **Error:** inline, next to what failed (`.form-error` with `role="alert"`), in
-  the server's words, with the input kept.
+  the server's words, with the input kept. A request no answer came back to says the
+  page can't reach the agent, never the browser's "Failed to fetch".
 
 **Live work:** work running on a peer says what it is doing now, in a line under
 its status ("waiting for a free slot on worker (next in line)", "attempt 2 of 3:

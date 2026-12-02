@@ -160,6 +160,8 @@ window.addEventListener("hashchange", async () => {
 });
 
 const SESSION_ENDED = "This tab is signed out";
+// A request no answer came back to: the browser's own words ("Failed to fetch") don't say why.
+const UNREACHABLE = "Can't reach this agent: it may have stopped or be restarting. Try again once it's running.";
 let authLost = false;
 // The page's timers: the health panel's refresh, and the running tasks' elapsed times.
 let opsRefresh = null;
@@ -240,10 +242,17 @@ async function api(path, options = {}) {
   // Once the session has ended nothing more goes out: the agent refuses the token.
   if (authLost) throw new Error(SESSION_ENDED);
   if (!token) throw new Error("Open the agent's link to sign in.");
-  const res = await fetch(path, {
-    ...options,
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      ...options,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
+    });
+  } catch (err) {
+    // A request the page cancelled stays cancelled.
+    if (err?.name === "AbortError") throw err;
+    throw new Error(UNREACHABLE);
+  }
   if (res.status === 401) {
     showAuthError();
     throw new Error(SESSION_ENDED);

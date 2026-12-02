@@ -916,8 +916,12 @@ dialog form > .dialog-footer {
 .run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
 .run-resume[hidden] { display: none; }
 
-/* Toasts */
-.toasts { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 20; }
+/* Toasts, away from the composer where you type: the bottom left on wide screens, over the
+   sidebar; the top on phones, where a bottom toast would sit on the message box. */
+.toasts { position: fixed; bottom: 16px; left: 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; z-index: 20; max-width: min(296px, calc(100vw - 32px)); }
+@media (max-width: 760px) {
+  .toasts { top: 12px; bottom: auto; left: 12px; right: 12px; max-width: none; align-items: center; }
+}
 .toast { background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; box-shadow: var(--shadow-lg); font-size: 13px; animation: toast-in .18s ease-out; }
 .toast.error { background: var(--danger); color: #fff; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
