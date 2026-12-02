@@ -941,8 +941,16 @@ struct CancelOnDrop {
 }
 
 impl CancelOnDrop {
-    fn pull_run(&self) -> Option<(PathBuf, String, String)> {
+    fn pull_run(&self) -> Option<(PathBuf, String, String, crate::pulls::retry::PullWork)> {
         let profile = self.inner.pull_retries.as_ref()?;
+        let peer = self
+            .inner
+            .trust
+            .lock()
+            .unwrap()
+            .get(&self.peer)?
+            .name
+            .clone();
         let pending = self.inner.pending.lock().unwrap();
         let request = pending.get(&self.task_id)?.request.as_ref()?;
         if let Message::TaskRequest {
@@ -950,12 +958,36 @@ impl CancelOnDrop {
             task,
             origin: Some(origin),
         } = request
-            && task.pull_request.is_some()
+            && let Some(ask) = &task.pull_request
         {
+            let run = origin.run.clone()?;
+            let step = origin.step.clone()?;
+            let folder = task.share.clone();
+            let branch = ask.branch.clone();
+            let commit = ask.commit.clone();
+            drop(pending);
+            let repo = self
+                .inner
+                .peers
+                .lock()
+                .unwrap()
+                .get(&self.peer)
+                .and_then(|p| p.shares.iter().find(|s| Some(&s.name) == folder.as_ref()))
+                .and_then(ShareInfo::repo_parts)
+                .map(|(host, slug)| crate::pulls::retry::PullRepo {
+                    host: host.to_owned(),
+                    slug: slug.to_owned(),
+                });
             return Some((
                 profile.pull_retries_dir(),
-                origin.run.clone()?,
-                origin.step.clone()?,
+                run,
+                step,
+                crate::pulls::retry::PullWork {
+                    peer,
+                    branch,
+                    commit,
+                    repo,
+                },
             ));
         }
         None
@@ -1019,8 +1051,14 @@ impl Delegation {
         let task = self.guard.task_id;
         let mut keep = |progress: &Progress| {
             let pull = progress.pull.as_ref()?;
-            let (dir, run, step) = run.take()?;
-            match crate::pulls::retry::Watching::keep(&dir, &run, &step, task, pull) {
+            let (dir, run, step, mut work) = run.take()?;
+            // A rejoined task may have started waiting before its peer connected.
+            if work.repo.is_none()
+                && let Some((_, _, _, latest)) = self.guard.pull_run()
+            {
+                work.repo = latest.repo;
+            }
+            match crate::pulls::retry::Watching::keep(&dir, &run, &step, task, pull, work) {
                 Ok(watch) => Some(watch),
                 Err(error) => {
                     eprintln!(
@@ -2776,6 +2814,10 @@ impl Agent {
         self.inner.new_task_id()
     }
 
+    pub(crate) fn sign_evidence(&self, evidence: Evidence, output: &str) -> Evidence {
+        evidence.sign(output, self.inner.endpoint.secret_key())
+    }
+
     /// Leaves task (or approval request) `task_id` running when this agent stops,
     /// instead of cancelling it: a plan run waits for it again after a restart (see
     /// [`Agent::rejoin_task`]). Its peer keeps a plan step for up to 24 h without this
@@ -4084,13 +4126,15 @@ impl Inner {
 
     /// Reports progress to the requester and keeps the last live update for a reconnect.
     fn send_progress(&self, peer: &EndpointId, task_id: u64, mut progress: Progress) {
-        progress.pull = self
-            .served
-            .lock()
-            .unwrap()
-            .pulls
-            .get(&(*peer, task_id))
-            .map(|(pull, _)| pull.clone());
+        if progress.pull.is_none() {
+            progress.pull = self
+                .served
+                .lock()
+                .unwrap()
+                .pulls
+                .get(&(*peer, task_id))
+                .map(|(pull, _)| pull.clone());
+        }
         if progress.retro.is_none() {
             self.last_progress
                 .lock()
@@ -4804,13 +4848,33 @@ impl Inner {
                 self.name
             );
         }
-        let CheckedWork { signed, resume } = crate::pulls::check_own_work(
-            &share.path,
-            ask,
-            &id.to_string(),
-            &self.endpoint.id().to_string(),
-        )
-        .await?;
+        let CheckedWork { signed, resume } = if let Some(takeover) = &ask.takeover {
+            let signed = &takeover.signed;
+            signed
+                .verify_record()
+                .context("the original work doesn't verify")?;
+            if signed.kind != EvidenceKind::Task
+                || signed.requester_id != id.to_string()
+                || !crate::pulls::task_branch_ok(&ask.branch)
+                || !signed.git.as_ref().is_some_and(|git| {
+                    git.branch == ask.branch && git.commit.as_ref() == Some(&ask.commit)
+                })
+            {
+                bail!("the pull request isn't for this requester's signed work");
+            }
+            CheckedWork {
+                signed: signed.clone(),
+                resume: None,
+            }
+        } else {
+            crate::pulls::check_own_work(
+                &share.path,
+                ask,
+                &id.to_string(),
+                &self.endpoint.id().to_string(),
+            )
+            .await?
+        };
         run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
@@ -4834,6 +4898,7 @@ impl Inner {
             };
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval
+                && ask.takeover.is_none()
                 && resume.is_none()
                 && pulls.find(&share.name, &checked).await?.is_none()
             {
@@ -4906,15 +4971,26 @@ impl Inner {
                 });
                 waiting.set(WaitKind::Github);
             }
-            self.send_progress(
-                id,
-                task_id,
-                Progress::new(
-                    Phase::PullRequest,
-                    format!("opening the pull request from {}", ask.branch),
-                ),
-            );
-            let opened = if let Some((head, number)) = &resume {
+            if ask.takeover.is_none() {
+                self.send_progress(
+                    id,
+                    task_id,
+                    Progress::new(
+                        Phase::PullRequest,
+                        format!("opening the pull request from {}", ask.branch),
+                    ),
+                );
+            }
+            let mut head = resume
+                .as_ref()
+                .map_or_else(|| ask.commit.clone(), |(head, _)| head.clone());
+            let opened = if let Some(takeover) = &ask.takeover {
+                let (opened, fetched) = self
+                    .adopt_pull_request(pulls.as_ref(), id, task_id, &share, ask, takeover)
+                    .await?;
+                head = fetched;
+                opened
+            } else if let Some((head, number)) = &resume {
                 let mut at_tip = checked.clone();
                 at_tip.commit.clone_from(head);
                 pulls
@@ -4929,6 +5005,16 @@ impl Inner {
                     .open(&share.name, &checked, &task.issues, &asked)
                     .await?
             };
+            if opened.state == "OPEN" {
+                self.send_progress(
+                    id,
+                    task_id,
+                    Progress {
+                        pull: Some((&opened).into()),
+                        ..pull_request_progress(&opened, "is open")
+                    },
+                );
+            }
             // Reviewers are asked once, when it is opened: asking again would ask those who
             // reviewed it already to review it again.
             let mut reviews = Vec::new();
@@ -4958,7 +5044,6 @@ impl Inner {
                 .filter(|r| r.not_asked.is_none())
                 .map(|r| r.login.as_str())
                 .collect();
-            let head = resume.map_or_else(|| ask.commit.clone(), |(head, _)| head);
             let state = self
                 .follow_pull_request(
                     pulls.as_ref(),
@@ -4997,7 +5082,9 @@ impl Inner {
                     }
                 ));
             }
-            if opened.existed {
+            if let Some(takeover) = &ask.takeover {
+                notes.push(takeover.note(&self.name));
+            } else if opened.existed {
                 notes.push(
                     if asked.step.is_some() {
                         "an earlier try of this step opened it"
@@ -6090,6 +6177,77 @@ impl Inner {
         wt.note_under(crate::worktree::PR_UPDATES_REF, commit, &record)
             .await?;
         wt.record_pull_commit(commit).await
+    }
+
+    async fn adopt_pull_request(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        ask: &PullRequestAsk,
+        takeover: &crate::pulls::PullTakeover,
+    ) -> Result<(Opened, String)> {
+        let (repo, _) = pulls.merge_repository(&share.name).await?;
+        if !takeover.pull.in_repo(&repo.host, &repo.slug) {
+            bail!("the pull request isn't in the folder's linked repository");
+        }
+        let number = takeover.pull.number;
+        let status = pulls.status(&share.name, number).await?;
+        let tip = status
+            .head
+            .context("GitHub didn't report this pull request's head")?;
+        if tip.branch != ask.branch {
+            bail!("the pull request isn't for this step's branch");
+        }
+        let opened = Opened {
+            number,
+            url: takeover.pull.url.clone(),
+            state: status.state,
+            existed: true,
+            proof: false,
+        };
+        if opened.state == "OPEN" {
+            self.send_progress(
+                id,
+                task_id,
+                Progress {
+                    pull: Some((&opened).into()),
+                    ..pull_request_progress(&opened, "checking the signed work before taking over")
+                },
+            );
+            if self
+                .inspect_pull_head(pulls, id, share, &tip, &ask.commit)
+                .await?
+                .is_none()
+            {
+                bail!(
+                    "the branch no longer contains the signed work; cannot adopt pull request #{number}"
+                );
+            }
+            let note = takeover.note(&self.name);
+            self.pull_progress(id, task_id, &opened, &note);
+            if takeover.from != self.name
+                && let Err(error) = pulls
+                    .comment(
+                        &share.name,
+                        &tip.id,
+                        &format!("Proofkin {} {note}.", self.name),
+                    )
+                    .await
+            {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                self.pull_progress(
+                    id,
+                    task_id,
+                    &opened,
+                    &format!("{note}; couldn't comment on GitHub: {why}"),
+                );
+            }
+        } else if !matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
+            bail!("GitHub didn't report whether pull request #{number} is open");
+        }
+        Ok((opened, tip.commit))
     }
 
     async fn inspect_pull_head(

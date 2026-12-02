@@ -166,7 +166,7 @@ pub(crate) async fn require_passed_checks(
     Ok(())
 }
 
-pub(super) async fn merged_evidence(
+pub(crate) async fn merged_evidence(
     api: &GhApi,
     slug: &str,
     number: u64,

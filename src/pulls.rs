@@ -77,6 +77,50 @@ pub struct PullRequestAsk {
     /// The requester's local profile name, which can differ from its name on the allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_profile: Option<String>,
+    /// Follow this PR only; never push the original branch or open a pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<Box<PullTakeover>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullTakeover {
+    pub pull: retry::PullRef,
+    pub signed: Evidence,
+    pub from: String,
+    pub why: String,
+}
+
+impl PullTakeover {
+    pub(crate) fn note(&self, peer: &str) -> String {
+        self.describe(
+            peer,
+            "took over the pull request from",
+            "following the open pull request again",
+        )
+    }
+
+    pub(crate) fn assignment_note(&self, peer: &str) -> String {
+        self.describe(
+            peer,
+            "asked to follow the pull request from",
+            "asked to follow the open pull request again",
+        )
+    }
+
+    fn describe(&self, peer: &str, moved: &str, same: &str) -> String {
+        let why = crate::redact::redact(&crate::runs::one_line(&self.why)).0;
+        let why = crate::plan::cut_text(&why.replace(['`', '@'], ""), 300);
+        if peer == self.from {
+            format!("{same}: {why}")
+        } else {
+            let from = if crate::profile::name_ok(&self.from) {
+                &self.from
+            } else {
+                "its previous peer"
+            };
+            format!("{moved} {from}: {why}")
+        }
+    }
 }
 
 /// A reviewer a pull request step asked for, and whether GitHub was asked to request its
@@ -227,7 +271,7 @@ fn checks_passed(checks: &[PullRequestCheck]) -> bool {
 pub struct Status {
     pub state: String,
     pub conflict: Option<Conflict>,
-    /// The head of an open pull request whose branch is in the linked repository.
+    /// The head of a pull request whose branch is in the linked repository.
     pub head: Option<PullHead>,
     pub merge_state: Option<String>,
     pub is_draft: bool,
@@ -714,7 +758,7 @@ impl PullRequests for ProfilePulls {
             )
         })?;
         let head = (|| {
-            if state != "OPEN" || pr["isCrossRepository"].as_bool() != Some(false) {
+            if pr["isCrossRepository"].as_bool() != Some(false) {
                 return None;
             }
             Some(PullHead {
@@ -979,6 +1023,7 @@ mod tests {
             ci_off: false,
             draft: false,
             retry_profile: None,
+            takeover: None,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

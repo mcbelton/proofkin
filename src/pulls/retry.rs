@@ -1,7 +1,7 @@
 //! The boss keeps which run follows each pull request, including after the run stops.
 //! A live delegation holds a file lock, so the owner can reach it from another process.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,21 @@ use crate::runs::RunRecord;
 pub struct PullRef {
     pub number: u64,
     pub url: String,
+}
+
+impl PullRef {
+    pub(crate) fn repository(&self) -> Option<(String, String)> {
+        let (url, number) = pull_url(&self.url)?;
+        let host = url.host_str()?;
+        let (slug, _) = url.path().strip_prefix('/')?.rsplit_once("/pull/")?;
+        (number == self.number && url.port().is_none() && crate::github::valid_repo_slug(slug))
+            .then(|| (host.to_owned(), slug.to_owned()))
+    }
+
+    pub(crate) fn in_repo(&self, host: &str, slug: &str) -> bool {
+        self.repository()
+            .is_some_and(|(h, s)| h.eq_ignore_ascii_case(host) && s.eq_ignore_ascii_case(slug))
+    }
 }
 
 impl From<&Opened> for PullRef {
@@ -45,11 +60,57 @@ fn pull_url(text: &str) -> Option<(reqwest::Url, u64)> {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Receipt {
+pub(crate) struct Receipt {
     run: String,
     step: String,
     task: u64,
-    pull: PullRef,
+    pub pull: PullRef,
+    #[serde(default)]
+    pub work: Option<PullWork>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct PullRepo {
+    pub host: String,
+    pub slug: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct PullWork {
+    pub peer: String,
+    pub branch: String,
+    pub commit: String,
+    /// The step folder's link, as advertised to the boss independently of the PR URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<PullRepo>,
+}
+
+/// Stopped-run receipts, including ones written before we kept the signed branch and commit.
+pub(crate) fn for_run(profile: &Profile, run: &str) -> Result<BTreeMap<String, Receipt>> {
+    let entries = match std::fs::read_dir(profile.pull_retries_dir()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).context("reading the profile's pull request steps"),
+    };
+    let mut latest: BTreeMap<String, Receipt> = BTreeMap::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let receipt: Receipt = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("reading pull request step in {}", path.display()))?;
+        if receipt.run == run
+            && latest
+                .get(&receipt.step)
+                .is_none_or(|old| old.task < receipt.task)
+        {
+            latest.insert(receipt.step.clone(), receipt);
+        }
+    }
+    Ok(latest)
 }
 
 fn receipt_path(dir: &Path, task: u64) -> PathBuf {
@@ -68,6 +129,30 @@ impl Watching {
         step: &str,
         task: u64,
         pull: &PullRef,
+        work: PullWork,
+    ) -> Result<Self> {
+        Self::save(dir, run, step, task, pull, work, false)
+    }
+
+    pub(crate) fn keep_for_merge(
+        dir: &Path,
+        run: &str,
+        step: &str,
+        task: u64,
+        pull: &PullRef,
+        work: PullWork,
+    ) -> Result<Self> {
+        Self::save(dir, run, step, task, pull, work, true)
+    }
+
+    fn save(
+        dir: &Path,
+        run: &str,
+        step: &str,
+        task: u64,
+        pull: &PullRef,
+        work: PullWork,
+        merge_only: bool,
     ) -> Result<Self> {
         crate::profile::validate_name(run)?;
         crate::profile::validate_name(step)?;
@@ -76,11 +161,24 @@ impl Watching {
         if number != pull.number {
             bail!("the peer reported a different pull request number than its URL");
         }
+        let repo = work
+            .repo
+            .as_ref()
+            .context("the folder's agent didn't identify its linked GitHub repository")?;
+        if !pull.in_repo(&repo.host, &repo.slug) {
+            bail!(
+                "the reported pull request isn't in the folder's linked repository ({}/{})",
+                repo.host,
+                repo.slug
+            );
+        }
         let receipt = Receipt {
             run: run.to_owned(),
             step: step.to_owned(),
             task,
             pull: pull.clone(),
+            work: Some(work),
+            merge_only,
         };
         std::fs::create_dir_all(dir)?;
         let path = receipt_path(dir, task);
@@ -191,6 +289,11 @@ pub fn request(profile: &Profile, pr: &str) -> Result<Requested> {
         .max_by_key(|(live, receipt)| (*live, receipt.task))
         .ok_or_else(missing)?;
     if live {
+        if receipt.merge_only {
+            bail!(
+                "the boss is watching pull request #{number} for merging only; stop the run and resume it on a peer to do maintenance"
+            );
+        }
         let path = receipt_path(&dir, receipt.task).with_extension("retry");
         crate::store::write_atomic(&path, b"retry")?;
         return Ok(Requested::Live(receipt.pull));

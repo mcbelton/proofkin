@@ -130,6 +130,16 @@ pub(crate) fn step_outcome(state: &StepState, pull_request: bool) -> Option<Stri
     };
     if pull_request
         && let Some(line) = text.and_then(|text| text.lines().next())
+        && let Some((number, why)) = line
+            .strip_prefix("Pull request #")
+            .and_then(|line| line.split_once(" merged by the boss: "))
+        && let Ok(number) = number.parse::<u64>()
+    {
+        let why = why.split_once(" (").map_or(why, |(why, _)| why);
+        return Some(format!("pull request #{number} merged by the boss: {why}"));
+    }
+    if pull_request
+        && let Some(line) = text.and_then(|text| text.lines().next())
         && let Some((number, ending)) = line
             .strip_prefix("Pull request #")
             .and_then(|line| line.split_once(" was "))

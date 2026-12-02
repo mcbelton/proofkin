@@ -720,6 +720,93 @@ impl GithubCredentials {
         Ok(())
     }
 
+    /// Reads an adopted PR without relying on a connected worker's readiness report.
+    pub(crate) async fn check_unattended_pull(
+        &self,
+        host: &str,
+        slug: &str,
+        pull: &crate::pulls::retry::PullRef,
+        branch: &str,
+        signed: &str,
+    ) -> Result<UnattendedPull> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        let data = reviews::confirmed(self.pull_request_state(slug, pull.number).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        check_plan_pull_branch(pr, branch)?;
+        match pr["state"].as_str() {
+            Some("MERGED") => return Ok(UnattendedPull::Merged),
+            Some("CLOSED") => return Ok(UnattendedPull::Closed),
+            Some("OPEN") => {}
+            _ => bail!("GitHub didn't report the pull request's state"),
+        }
+        let head = pr["headRefOid"]
+            .as_str()
+            .filter(|head| full_commit_id(head))
+            .context("GitHub didn't identify the pull request's head")?;
+        if pr["mergeable"].as_str() == Some("CONFLICTING") {
+            bail!("merge conflicts need to be resolved");
+        }
+        let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+        if matches!(checks.as_str(), Some("FAILURE" | "ERROR")) {
+            bail!("failed GitHub checks need to be fixed");
+        }
+        // An open thread needs a person or worker even when branch protection blocks the PR.
+        let id = self.check_plan_review_threads(slug, pr, false).await?;
+        if matches!(checks.as_str(), Some("PENDING" | "EXPECTED")) {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for GitHub checks to finish",
+            ));
+        }
+        if pr["mergeable"].as_str() == Some("UNKNOWN") {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for GitHub to report mergeability",
+            ));
+        }
+        check_plan_pull_clean(pr)?;
+        ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
+        self.require_pull_ancestry(slug, signed, head).await?;
+        let ready = ReadyPullRequest {
+            number: pull.number,
+            url: pull.url.clone(),
+            head: head.to_owned(),
+        };
+        Ok(UnattendedPull::Ready { id, ready })
+    }
+
+    async fn require_pull_ancestry(&self, slug: &str, signed: &str, head: &str) -> Result<()> {
+        if !full_commit_id(signed) || !full_commit_id(head) {
+            bail!("the signed work or the pull request's head isn't a full commit ID");
+        }
+        if head == signed {
+            return Ok(());
+        }
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            &format!("repos/{slug}/compare/{signed}...{head}?per_page=1"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the commit comparison")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub couldn't compare the signed work to the pull request's head: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let compared: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        if compared["merge_base_commit"]["sha"].as_str() != Some(signed) {
+            bail!("the branch no longer contains the signed work");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_plan_merge(
         &self,
         host: &str,
@@ -735,9 +822,7 @@ impl GithubCredentials {
         if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
             bail!("the ready pull request isn't in the folder's linked repository");
         }
-        if !matches!(ready.head.len(), 40 | 64)
-            || !ready.head.bytes().all(|c| c.is_ascii_hexdigit())
-        {
+        if !full_commit_id(&ready.head) {
             bail!("the folder's agent didn't report a full head commit ID");
         }
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
@@ -748,25 +833,29 @@ impl GithubCredentials {
         if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
             bail!("the pull request's head changed on GitHub");
         }
-        if pr["headRefName"].as_str() != Some(branch)
-            || pr["isCrossRepository"].as_bool() != Some(false)
-        {
-            bail!("the pull request isn't for this step's branch");
-        }
-        if pr["mergeable"].as_str() != Some("MERGEABLE")
-            || pr["mergeStateStatus"].as_str() != Some("CLEAN")
-            || pr["isDraft"].as_bool() != Some(false)
-        {
-            bail!("GitHub didn't report the pull request as clean and mergeable");
-        }
+        check_plan_pull_branch(pr, branch)?;
+        check_plan_pull_clean(pr)?;
+        let id = self.check_plan_review_threads(slug, pr, true).await?;
+        ci::require_passed_checks(&GhApi::new(self.clone()), slug, ready.number, &ready.head)
+            .await?;
+        Ok(id)
+    }
+
+    async fn check_plan_review_threads(
+        &self,
+        slug: &str,
+        pr: &serde_json::Value,
+        writer_only: bool,
+    ) -> Result<String> {
         let id = pr["id"]
             .as_str()
             .context("GitHub didn't identify the pull request")?;
-        if reviews::has_open_writer_thread(self, slug, id).await? {
-            bail!("a review thread from someone with write access is unresolved");
+        if reviews::has_open_thread(self, slug, id, writer_only).await? {
+            if writer_only {
+                bail!("a review thread from someone with write access is unresolved");
+            }
+            bail!("an open review thread needs to be resolved");
         }
-        ci::require_passed_checks(&GhApi::new(self.clone()), slug, ready.number, &ready.head)
-            .await?;
         Ok(id.to_owned())
     }
 
@@ -1135,12 +1224,45 @@ async fn local_git(dir: &Path, args: &[&str]) -> Result<(bool, String)> {
     ))
 }
 
+pub(crate) enum UnattendedPull {
+    Ready { id: String, ready: ReadyPullRequest },
+    Waiting(&'static str),
+    Merged,
+    Closed,
+}
+
+fn full_commit_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn check_plan_pull_branch(pr: &serde_json::Value, branch: &str) -> Result<()> {
+    if pr["headRefName"].as_str() != Some(branch)
+        || pr["isCrossRepository"].as_bool() != Some(false)
+    {
+        bail!("the pull request isn't for this step's branch");
+    }
+    Ok(())
+}
+
+fn check_plan_pull_clean(pr: &serde_json::Value) -> Result<()> {
+    if pr["mergeable"].as_str() != Some("MERGEABLE")
+        || pr["mergeStateStatus"].as_str() != Some("CLEAN")
+        || pr["isDraft"].as_bool() != Some(false)
+    {
+        bail!("GitHub didn't report the pull request as clean and mergeable");
+    }
+    Ok(())
+}
+
 /// The author of a fetched pull request head that still contains the signed work.
 pub(crate) async fn pull_head_author(
     dir: &Path,
     signed: &str,
     head: &str,
 ) -> Result<Option<String>> {
+    if !full_commit_id(signed) || !full_commit_id(head) {
+        bail!("the signed work or the pull request's head isn't a full commit ID");
+    }
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)

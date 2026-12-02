@@ -721,6 +721,7 @@ impl Fixture {
             ci_off: self.ci_off,
             draft: self.draft,
             retry_profile: None,
+            takeover: None,
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();

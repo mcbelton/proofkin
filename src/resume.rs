@@ -21,14 +21,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, Network, PeerInfo};
+use crate::evidence::{EvidenceKind, GitCommit};
 use crate::knowledge::{KnowledgeBase, union_labels};
+use crate::llm::Access;
 use crate::plan::{
     self, ANY_SQUAD, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework,
     RunCancellation, RunContext, SquadStore, Step, StepState, Target, WorkLog, WorkRecord,
     cut_text, result_labels,
 };
 use crate::profile::{InstanceLock, Profile, name_ok};
+use crate::pulls::retry::{self, PullRepo, Receipt};
+use crate::pulls::{PullRequestAsk, PullTakeover};
 use crate::runs::{RunRecord, context_path};
+use crate::shares::ShareInfo;
 use crate::tracker::TrackedRun;
 use crate::workiq::context::WorkContext;
 use crate::workiq::notice::Notifier;
@@ -241,6 +246,8 @@ pub struct Resuming {
     pub redo: BTreeMap<String, Rework>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic: Option<Automatic>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pulls: BTreeMap<String, ContinuedPull>,
 }
 
 /// Puts the steps of `plan` that `moved` names where it says they run now (`@peer:folder`,
@@ -319,6 +326,236 @@ pub struct Resumed {
     /// Each failed step, and the steps its work would be sent back to (none: it can only run
     /// again).
     pub send_back: BTreeMap<String, Vec<String>>,
+    pub(crate) pulls: BTreeMap<String, ContinuedPull>,
+    requested_pulls: BTreeSet<String>,
+}
+
+/// A stopped step continuing an existing pull request instead of opening one again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinuedPull {
+    pub(crate) request: PullTakeover,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<PullRepo>,
+    #[serde(default)]
+    pub(crate) on_boss: bool,
+}
+
+impl ContinuedPull {
+    fn from_receipt(
+        plan: &Plan,
+        step: &Step,
+        states: &BTreeMap<String, StepState>,
+        receipt: Receipt,
+    ) -> Option<Self> {
+        if !step.pr {
+            return None;
+        }
+        let (peer, why) = match &states[&step.id] {
+            StepState::Failed {
+                peer,
+                error,
+                machine_stop,
+                evidence: _,
+                verified: _,
+                model: _,
+                note: _,
+            } if !error
+                .lines()
+                .next()
+                .is_some_and(|s| s.contains("was closed without being merged")) =>
+            {
+                (peer, machine_stop.as_ref().unwrap_or(error).clone())
+            }
+            StepState::Cancelled { peer, by } => (peer, format!("the step was cancelled by {by}")),
+            _ => return None,
+        };
+        receipt.pull.repository()?;
+        let (from, branch, commit, repo) = if let Some(work) = receipt.work {
+            (work.peer, work.branch, work.commit, work.repo)
+        } else {
+            // Older receipts kept only the URL. Only the original signer could open it.
+            let from = peer.as_ref()?;
+            let ask = plan::pr_ask(plan, step, states, from).ok()?;
+            (from.clone(), ask.branch, ask.commit, None)
+        };
+        let signed = plan::ancestors(plan, &step.id).into_iter().find_map(|id| {
+            let StepState::Done {
+                evidence: Some(e),
+                verified: true,
+                peer: _,
+                output: _,
+                patch: _,
+                model: _,
+                note: _,
+            } = states.get(&id)?
+            else {
+                return None;
+            };
+            (e.kind == EvidenceKind::Task
+                && e.git
+                    .as_ref()
+                    .is_some_and(|g| g.branch == branch && g.commit.as_ref() == Some(&commit)))
+            .then(|| e.clone())
+        })?;
+        Some(Self {
+            request: PullTakeover {
+                pull: receipt.pull,
+                signed,
+                from,
+                why,
+            },
+            repo,
+            on_boss: false,
+        })
+    }
+
+    pub(crate) fn git(&self) -> &GitCommit {
+        self.request.signed.git.as_ref().expect("signed PR work")
+    }
+
+    pub(crate) fn ask(&self, step: &Step, peer: &PeerInfo) -> Option<PullRequestAsk> {
+        if self.repo.is_none()
+            && self
+                .signer_share(step, peer)
+                .is_some_and(|s| !s.pull_request_takeover)
+        {
+            return None;
+        }
+        Some(PullRequestAsk {
+            branch: self.git().branch.clone(),
+            commit: self.git().commit.clone().expect("signed PR commit"),
+            title: crate::llm::title_of(step.own_text()),
+            signoffs: Vec::new(),
+            reviewers: Vec::new(),
+            update_off: step.update_off,
+            comments_off: step.comments_off,
+            ci_off: step.ci_off,
+            draft: step.draft,
+            retry_profile: None,
+            takeover: Some(Box::new(self.request.clone())),
+        })
+    }
+
+    pub(crate) fn repository(&self) -> Result<&PullRepo> {
+        let repo = self
+            .repo
+            .as_ref()
+            .context("the receipt doesn't record the step folder's linked repository")?;
+        if !self.request.pull.in_repo(&repo.host, &repo.slug) {
+            bail!("the recorded pull request isn't in the step folder's linked repository");
+        }
+        Ok(repo)
+    }
+
+    pub(crate) fn repository_wait(&self, error: &anyhow::Error) -> String {
+        let who = if self.repo.is_none() {
+            format!(
+                "{}, the original signer, or a person",
+                self.request.signed.signer
+            )
+        } else {
+            "a person".to_owned()
+        };
+        format!(
+            "pull request #{}: {error}; waiting for {who}",
+            self.request.pull.number
+        )
+    }
+
+    fn accepts(&self, share: &ShareInfo) -> bool {
+        share.pull_request_takeover
+            && share.pull_requests
+            && share.worktrees
+            && share.access >= Access::WorkspaceWrite
+            && self.repository().is_ok_and(|repo| {
+                share.repo_parts().is_some_and(|(host, slug)| {
+                    host.eq_ignore_ascii_case(&repo.host) && slug.eq_ignore_ascii_case(&repo.slug)
+                })
+            })
+    }
+
+    pub(crate) fn accepts_peer(&self, step: &Step, peer: &PeerInfo) -> bool {
+        if self.repo.is_none() {
+            return self.signer_share(step, peer).is_some();
+        }
+        peer.shares
+            .iter()
+            .any(|s| Some(&s.name) == step.share.as_ref() && self.accepts(s))
+    }
+
+    fn places(&self, peers: &[PeerInfo]) -> Vec<String> {
+        let mut places: Vec<_> = peers
+            .iter()
+            .filter(|peer| available(peer))
+            .flat_map(|peer| {
+                peer.shares
+                    .iter()
+                    .filter(|s| self.accepts(s))
+                    .map(|s| format!("@{}:{}", peer.name, s.name))
+            })
+            .collect();
+        places.sort();
+        places
+    }
+
+    pub(crate) fn original_online(&self, step: &Step, peers: &[PeerInfo]) -> bool {
+        if self.repo.is_none() {
+            return peers
+                .iter()
+                .any(|peer| available(peer) && self.signer_share(step, peer).is_some());
+        }
+        self.repository().is_ok()
+            && (self.original_place(step, peers).is_some() || self.legacy_here(step, peers))
+    }
+
+    fn original_place(&self, step: &Step, peers: &[PeerInfo]) -> Option<String> {
+        let peer = peers
+            .iter()
+            .find(|p| p.name == self.request.from && available(p))?;
+        let share = peer
+            .shares
+            .iter()
+            .filter(|s| self.accepts(s))
+            .min_by(|a, b| {
+                let here = |name| Some(name) == step.share.as_ref();
+                (here(&b.name), &a.name).cmp(&(here(&a.name), &b.name))
+            })?;
+        Some(format!("@{}:{}", peer.name, share.name))
+    }
+
+    // Older original signers can still use the former resume path with their own clone.
+    fn legacy_here(&self, step: &Step, peers: &[PeerInfo]) -> bool {
+        peers.iter().any(|peer| {
+            available(peer)
+                && self
+                    .signer_share(step, peer)
+                    .is_some_and(|s| !s.pull_request_takeover)
+        })
+    }
+
+    /// An unbound receipt can only be used by the signer in the original folder.
+    fn signer_share<'a>(&self, step: &Step, peer: &'a PeerInfo) -> Option<&'a ShareInfo> {
+        if !matches!(&step.target, Target::Peer(target) if target == &peer.name)
+            || peer.name != self.request.from
+            || peer.id.to_string() != self.request.signed.signer_id
+        {
+            return None;
+        }
+        peer.shares.iter().find(|s| {
+            Some(&s.name) == step.share.as_ref()
+                && s.pull_requests
+                && s.worktrees
+                && s.access >= Access::WorkspaceWrite
+                && s.repo_parts()
+                    .map_or(!s.pull_request_takeover, |(host, slug)| {
+                        self.request.pull.in_repo(host, slug)
+                    })
+        })
+    }
+}
+
+fn available(peer: &PeerInfo) -> bool {
+    !peer.availability.standby && peer.pause().is_none()
 }
 
 /// Run `id` of `runs_dir` made ready to resume as `ask` asks, for the agent whose endpoint id
@@ -327,6 +564,27 @@ pub struct Resumed {
 /// fail or get skipped for missing model work, or if a record it reuses doesn't check out
 /// now (its signature, or its patch's hash), saying which step and why.
 pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
+    prepare_with(runs_dir, id, boss_id, ask, BTreeMap::new())
+}
+
+/// As [`prepare`], with the profile's receipts for PRs that steps already opened.
+pub fn prepare_profile(profile: &Profile, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
+    prepare_with(
+        &profile.runs_dir(),
+        id,
+        boss_id,
+        ask,
+        retry::for_run(profile, id)?,
+    )
+}
+
+fn prepare_with(
+    runs_dir: &Path,
+    id: &str,
+    boss_id: &str,
+    ask: &Ask,
+    mut receipts: BTreeMap<String, Receipt>,
+) -> Result<Resumed> {
     let earlier = RunRecord::load(runs_dir, id)?;
     if earlier.boss_id != boss_id {
         bail!("run {id} is another agent's: only the agent that ran it resumes it");
@@ -364,6 +622,16 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
             .map(|e| anyhow!("step {step} of run {id} doesn't check out: {e:#}"))
     };
 
+    let mut pulls: BTreeMap<_, _> = plan
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let receipt = receipts.remove(&step.id)?;
+            ContinuedPull::from_receipt(&plan, step, &states, receipt)
+                .map(|pull| (step.id.clone(), pull))
+        })
+        .collect();
+    let mut requested_pulls = BTreeSet::new();
     let send_back: BTreeMap<String, Vec<String>> = plan
         .steps
         .iter()
@@ -385,12 +653,18 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         }
         match how {
             GoOn::Again { on: Some(place) } => {
-                if !can_retarget(step, states.get(name)) {
+                if !pulls.contains_key(name) && !can_retarget(step, states.get(name)) {
                     bail!(
-                        "step {name} runs where the plan puts it: only a model, team, or unsent pull request step runs on another peer or folder"
+                        "step {name} runs where the plan puts it: only a model, team, unsent pull request step, or step with a recorded open pull request runs on another peer or folder"
                     );
                 }
-                parse_on(place).with_context(|| format!("step {name}"))?;
+                let (target, _) = parse_on(place).with_context(|| format!("step {name}"))?;
+                if pulls.contains_key(name) {
+                    if !matches!(target, Target::Peer(_)) {
+                        bail!("step {name} needs a peer with the same repository, not a squad");
+                    }
+                    requested_pulls.insert(name.clone());
+                }
             }
             GoOn::SendBack if !send_back.contains_key(name) => {
                 bail!(
@@ -469,6 +743,15 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         .collect();
     running.extend(redo.keys().cloned());
     with_steps_after(&plan, &mut running);
+    pulls.retain(|step, _| plan::ancestors(&plan, step).is_disjoint(&running));
+    if let Some(step) = requested_pulls
+        .iter()
+        .find(|step| !pulls.contains_key(*step))
+    {
+        bail!(
+            "step {step} can only move to follow the open pull request when the steps before it are reused"
+        );
+    }
     for step in &plan.steps {
         let reused = !running.contains(&step.id);
         if (reused || redo.contains_key(&step.id))
@@ -527,6 +810,8 @@ pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Re
         finished,
         workiq,
         send_back,
+        pulls,
+        requested_pulls,
     })
 }
 
@@ -672,6 +957,72 @@ fn committed_sources(
 }
 
 impl Resumed {
+    fn route_pulls(
+        &mut self,
+        peers: &[PeerInfo],
+        mut automatic: Option<&mut Automatic>,
+    ) -> Result<()> {
+        for step in &mut self.plan.steps {
+            let Some(pull) = self.pulls.get_mut(&step.id) else {
+                continue;
+            };
+            if let Some(auto) = automatic.as_deref_mut() {
+                auto.avoid.remove(&step.id);
+            }
+            if let Err(error) = pull.repository() {
+                if self.requested_pulls.contains(&step.id) {
+                    bail!("step {} cannot move: {error}", step.id);
+                }
+                pull.on_boss = false;
+                continue;
+            }
+            let places = pull.places(peers);
+            let here = place_of(step);
+            let to = if self.requested_pulls.contains(&step.id) {
+                if !places.contains(&here) {
+                    bail!(
+                        "step {} can only go on from a connected peer with edit access to a folder that takes pull request steps in the same repository",
+                        step.id
+                    );
+                }
+                Some(here.clone())
+            } else if let Some(original) = pull.original_place(step, peers) {
+                Some(original)
+            } else if pull.legacy_here(step, peers) {
+                self.pulls.remove(&step.id);
+                continue;
+            } else {
+                places.into_iter().next()
+            };
+            if let Some(to) = to {
+                let (target, folder) = parse_on(&to)?;
+                let from = &pull.request.from;
+                if let Some(auto) = automatic.as_deref_mut()
+                    && let Target::Peer(peer) = &target
+                    && peer != from
+                {
+                    pull.request.why = if peers.iter().any(|p| &p.name == from) {
+                        format!("{from} wasn't available to follow the pull request")
+                    } else {
+                        format!("{from} didn't connect again within an hour")
+                    };
+                    auto.message.push_str(&format!(
+                        "; moved the pull request step for #{} to {peer}: {}",
+                        pull.request.pull.number, pull.request.why
+                    ));
+                }
+                if to != here {
+                    step.target = target;
+                    step.share = folder;
+                    self.moved.insert(step.id.clone(), to);
+                }
+            } else {
+                pull.on_boss = true;
+            }
+        }
+        Ok(())
+    }
+
     /// What the new run starts from: the reused steps as they ended, and the steps done
     /// again from their earlier work.
     pub fn resume(&self) -> Resume {
@@ -680,6 +1031,7 @@ impl Resumed {
             sent: BTreeMap::new(),
             avoid: BTreeMap::new(),
             redo: self.redo.clone(),
+            pulls: self.pulls.clone(),
         }
     }
 
@@ -689,6 +1041,7 @@ impl Resumed {
         problems
             .iter()
             .filter(|p| p.error && p.step.as_ref().is_none_or(|s| self.runs.contains(s)))
+            .filter(|p| p.step.as_ref().is_none_or(|s| !self.pulls.contains_key(s)))
             .map(|p| match &p.step {
                 Some(step) => format!("step {step}: {}", p.message),
                 None => p.message.clone(),
@@ -710,6 +1063,7 @@ impl Resumed {
             moved: self.moved.clone(),
             redo: self.redo.clone(),
             automatic: None,
+            pulls: self.pulls.clone(),
         }
     }
 
@@ -764,7 +1118,8 @@ impl Resumed {
             .iter()
             .filter_map(|step| {
                 let state = ended(&step.id);
-                let movable = can_retarget(step, state);
+                let pull = self.pulls.get(&step.id);
+                let movable = pull.is_some() || can_retarget(step, state);
                 let (peer, cancelled) = match state {
                     Some(StepState::Failed { peer, .. }) => (peer, false),
                     Some(StepState::Cancelled { peer, .. }) if movable => (peer, true),
@@ -789,7 +1144,13 @@ impl Resumed {
                         .filter(|id| running.contains(*id))
                         .collect()
                 };
-                let places = if movable {
+                let places = if let Some(pull) = pull {
+                    let here = place_of(step);
+                    pull.places(peers)
+                        .into_iter()
+                        .filter(|p| p != &here)
+                        .collect()
+                } else if movable {
                     self.places(step, peers, squads, &check, &base)
                 } else {
                     Vec::new()
@@ -799,6 +1160,11 @@ impl Resumed {
                     "cancelled": cancelled,
                     "peer": peer,
                     "on": place_of(step),
+                    "pull_request": pull.map(|p| p.request.pull.number),
+                    "pull_request_wait": pull.and_then(|p| {
+                        p.repository().err().map(|error| p.repository_wait(&error))
+                    }),
+                    "original_online": pull.is_some_and(|p| p.original_online(step, peers)),
                     "send_back": send_back,
                     "runs_if_sent_back": then,
                     "movable": movable,
@@ -980,7 +1346,7 @@ pub fn start_with(
     if let Some(why) = still_going(&profile.runs_in_progress_dir(), id) {
         bail!("{why}");
     }
-    let resumed = prepare(&profile.runs_dir(), id, &agent.id().to_string(), ask)?;
+    let resumed = prepare_profile(profile, id, &agent.id().to_string(), ask)?;
     ready_with(agent, profile, squads, resumed, None)
 }
 
@@ -988,13 +1354,14 @@ pub(crate) fn ready_with(
     agent: &Agent,
     profile: &Profile,
     squads: SquadStore,
-    resumed: Resumed,
-    automatic: Option<Automatic>,
+    mut resumed: Resumed,
+    mut automatic: Option<Automatic>,
 ) -> Result<ReadyResume> {
     let kb = profile.knowledge();
     let skills = profile.skills();
     let recipients = Recipients::of(agent, profile);
     let peers = agent.peers();
+    resumed.route_pulls(&peers, automatic.as_mut())?;
     let problems = plan::preflight(&resumed.plan, &peers, &squads, &kb, &skills, &recipients);
     let id = &resumed.earlier.id;
     let errors = resumed.errors(&problems);

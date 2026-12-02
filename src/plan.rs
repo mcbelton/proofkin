@@ -4046,7 +4046,7 @@ fn pr_commit<'a>(
 /// What pull request step `step` asks its peer for: to open it from the branch of the work
 /// before it in its folder there (that of the step whose branch has all of it), titled
 /// with the step's own words, else that step's.
-fn pr_ask(
+pub(crate) fn pr_ask(
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
@@ -4126,6 +4126,7 @@ fn pr_ask(
         ci_off: step.ci_off,
         draft: step.draft,
         retry_profile: None,
+        takeover: None,
     })
 }
 
@@ -4460,6 +4461,7 @@ pub fn run_pull_request(
         ci_off: true,
         draft: false,
         retry_profile: None,
+        takeover: None,
     };
     Ok((work, ask))
 }
@@ -4741,6 +4743,8 @@ pub enum SentWork {
     /// A `@workiq apply=` step's Microsoft 365 changes, being made: after a restart they
     /// aren't made again (see [`rejoin`]).
     Changes,
+    /// The boss is watching an open PR, with any merge attempts journaled above.
+    PullWatch,
 }
 
 /// A run going on after its agent restarted: its steps that had finished, as they ended
@@ -4756,6 +4760,8 @@ pub struct Resume {
     /// Steps done again from their earlier work when they start (see [`Rework`]): a resumed
     /// run's steps whose work a failed step sent back (see [`crate::resume`]).
     pub redo: BTreeMap<String, Rework>,
+    /// An already-open pull request to follow without opening one again.
+    pub pulls: BTreeMap<String, crate::resume::ContinuedPull>,
 }
 
 /// Told a step's id and its work as it is sent (see [`Journal`]).
@@ -5038,6 +5044,11 @@ fn rejoin(
         (SentWork::Changes, _) => Box::pin(async {
             Err(anyhow!(
                 "this agent stopped while the step made Microsoft 365 changes: none is made again; check in Microsoft 365 which were made"
+            ))
+        }),
+        (SentWork::PullWatch, _) => Box::pin(async {
+            Err(anyhow!(
+                "the run didn't keep the pull request the boss was watching"
             ))
         }),
     };
@@ -5728,7 +5739,18 @@ pub(crate) async fn run_plan_reporting(
             route,
             checked_work_maker(plan, step, states),
             history,
-            |peer| pr_routes.refusal(step, peer, Some(states)),
+            |peer| {
+                if let Some(pull) = ctx.resume.pulls.get(&step.id) {
+                    (!pull.accepts_peer(step, peer)).then(|| {
+                        format!(
+                            "{} no longer shares a folder that can take over this pull request",
+                            peer.name
+                        )
+                    })
+                } else {
+                    pr_routes.refusal(step, peer, Some(states))
+                }
+            },
         )
     };
     // A resumed run's finished steps stay as they ended.
@@ -5759,6 +5781,7 @@ pub(crate) async fn run_plan_reporting(
     // The work it was waiting for before the restart, waited for again (once).
     let mut sent_before = ctx.resume.sent.clone();
     let mut merges = merges::Merges::default();
+    let (approvals, approved) = tokio::sync::watch::channel(false);
     let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
@@ -5819,6 +5842,74 @@ pub(crate) async fn run_plan_reporting(
                     .iter()
                     .all(|d| matches!(states[d], StepState::Done { .. }))
                 {
+                    continue;
+                }
+                let pull = ctx.resume.pulls.get(&step.id);
+                if let Some(pull) = pull
+                    && let Err(error) = pull.repository()
+                {
+                    if !pull.original_online(step, &agent.peers()) {
+                        wait_for_peer(
+                            &step.id,
+                            &mut states,
+                            pull.repository_wait(&error),
+                            &mut on_update,
+                        );
+                        continue;
+                    }
+                    // A watch saved before we required a repository must go back to the signer.
+                    if sent_before
+                        .get(&step.id)
+                        .is_some_and(|sent| matches!(sent.work, SentWork::PullWatch))
+                    {
+                        sent_before.remove(&step.id);
+                    }
+                }
+                if let Some(pull) = pull.filter(|p| p.on_boss && p.repository().is_ok()) {
+                    let id = step.id.clone();
+                    let peer = "you".to_owned();
+                    let sent = sent_before.remove(&id).unwrap_or_else(|| SentStep {
+                        peer: peer.clone(),
+                        peer_id: None,
+                        task_id: agent.new_task_id(),
+                        pr_note: None,
+                        merge_attempts: BTreeMap::new(),
+                        work: SentWork::PullWatch,
+                    });
+                    let state = StepState::Running {
+                        peer: peer.clone(),
+                        progress: Some(merges::watch_progress(
+                            pull,
+                            &format!(
+                                "the boss is watching for merging only because {} was gone",
+                                pull.request.from
+                            ),
+                        )),
+                    };
+                    on_update(&id, &state, None);
+                    states.insert(id.clone(), state);
+                    ctx.retro.started(&id, &peer);
+                    let report = ctx.retro.clone().reporting(id.clone(), progress_tx.clone());
+                    let agent = agent.clone();
+                    let ctx = ctx.clone();
+                    let step = step.clone();
+                    let pull = pull.clone();
+                    let approved = approved.clone();
+                    let record_checks = record_pull_request_checks && plan.claims.is_empty();
+                    approvals.send_replace(merges::all_approved(plan, &states));
+                    running.spawn(async move {
+                        let work = merges::watch_without_peer(
+                            &agent,
+                            &ctx,
+                            &step,
+                            &pull,
+                            sent,
+                            approved,
+                            record_checks,
+                            report,
+                        );
+                        (id, peer, within(step.timeout, work).await)
+                    });
                     continue;
                 }
                 if let Some(mut sent) = sent_before.remove(&step.id) {
@@ -6318,18 +6409,29 @@ pub(crate) async fn run_plan_reporting(
                         task.record_pull_request_checks = record_pull_request_checks;
                     }
                     if step.pr {
-                        match pr_ask(plan, step, &states, &peer.name) {
+                        let ask = pull
+                            .and_then(|pull| pull.ask(step, &peer))
+                            .map_or_else(|| pr_ask(plan, step, &states, &peer.name), Ok);
+                        match ask {
                             Ok(mut ask) => {
-                                ask.reviewers = reviewers_for(
-                                    step.reviewers.as_deref(),
-                                    &ask.signoffs,
-                                    &agent.id(),
-                                    &fresh_recipients(agent, ctx),
-                                );
-                                task.prompt = format!(
-                                    "Open a pull request from {}: {}",
-                                    ask.branch, ask.title
-                                );
+                                if let Some(takeover) = &ask.takeover {
+                                    note = Some(takeover.assignment_note(&peer.name));
+                                    task.prompt = format!(
+                                        "Follow open pull request #{} from {}",
+                                        takeover.pull.number, ask.branch
+                                    );
+                                } else {
+                                    ask.reviewers = reviewers_for(
+                                        step.reviewers.as_deref(),
+                                        &ask.signoffs,
+                                        &agent.id(),
+                                        &fresh_recipients(agent, ctx),
+                                    );
+                                    task.prompt = format!(
+                                        "Open a pull request from {}: {}",
+                                        ask.branch, ask.title
+                                    );
+                                }
                                 // Its prompt is the pull request's: no work context in it.
                                 task.context.clear();
                                 task.title = Some(ask.title.clone());
@@ -6443,6 +6545,9 @@ pub(crate) async fn run_plan_reporting(
             break;
         }
         merges.start_ready(agent, ctx, plan, &states);
+        if !ctx.resume.pulls.is_empty() {
+            approvals.send_replace(merges::all_approved(plan, &states));
+        }
         tokio::select! {
             biased;
             _ = ctx.cancellation.cancelled() => break,
@@ -6603,11 +6708,19 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
                         progress.text = format!("{}; {}", handoff.note(), progress.text);
                     }
-                    if let Some(note) = notes.get(&id)
+                    if let Some(note) = notes.get_mut(&id)
                         && plan.steps.iter().any(|step| step.id == id && step.pr)
                     {
-                        progress.text.push_str("; ");
-                        progress.text.push_str(note);
+                        if let Some(pull) = ctx.resume.pulls.get(&id) {
+                            let adopted = pull.request.note(peer);
+                            if progress.text.contains(&adopted) {
+                                *note = adopted;
+                            }
+                        }
+                        if !progress.text.contains(note.as_str()) {
+                            progress.text.push_str("; ");
+                            progress.text.push_str(note);
+                        }
                     }
                     merges.show_note(&id, &mut progress);
                     let state = StepState::Running {
@@ -8082,6 +8195,7 @@ send after ok @workiq apply=work",
             mcp_about: Default::default(),
             team: false,
             pull_requests: false,
+            pull_request_takeover: false,
             pull_request_approval: false,
         };
         let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
@@ -10528,6 +10642,7 @@ p after a pr @bob:app {option}"
                 mcp_about: Default::default(),
                 team: false,
                 pull_requests: false,
+                pull_request_takeover: false,
                 pull_request_approval: false,
             }],
             owner: None,
@@ -10767,6 +10882,7 @@ p after a pr @bob:app {option}"
                 mcp_about: Default::default(),
                 team: false,
                 pull_requests: false,
+                pull_request_takeover: false,
                 pull_request_approval: false,
             }],
             owner: None,
@@ -10905,6 +11021,7 @@ p after a pr @bob:app {option}"
                 mcp_about: Default::default(),
                 team: false,
                 pull_requests: false,
+                pull_request_takeover: false,
                 pull_request_approval: false,
             }],
             owner: None,
