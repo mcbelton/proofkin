@@ -541,8 +541,19 @@ fn unpack_archive(bytes: &[u8], root: &Path, max_files: usize, max_bytes: u64) -
             "archive entry {:?} is a symbolic link",
             entry.name()
         );
+        // enclosed_name() can make rooted or drive-prefixed names relative.
         let path = entry
-            .enclosed_name()
+            .name()
+            .ok()
+            .filter(|name| {
+                let separator = |byte: &u8| matches!(*byte, b'/' | 0x5c); // slash or backslash
+                let name = name.as_bytes();
+                !name.first().is_some_and(separator)
+                    && !name.split(separator).any(
+                        |part| matches!(part, [drive, b':', ..] if drive.is_ascii_alphabetic()),
+                    )
+            })
+            .and_then(|_| entry.enclosed_name())
             .filter(|path| {
                 !cfg!(windows)
                     || path.components().all(|component| match component {
