@@ -1520,10 +1520,17 @@ const WAITING_ON = {
 };
 
 /** What a task's card says it's doing. A running step that only waits for something
- * outside its peer (GitHub, the merge, a person, a sign-off) is waiting: no model or check
- * runs for it. Peers that don't say what they wait for show running. */
+ * outside its peer (GitHub, the merge, a person, a sign-off), or for a free task slot on
+ * it, is waiting: no model or check runs for it. Peers that don't say what they wait for
+ * show running. */
 function shownStatus(t) {
-  return t.status === "running" && t.progress?.waiting ? "waiting" : t.status;
+  return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
+}
+
+/** What a waiting step waits for, for its badge's tooltip. */
+function waitingTitle(progress) {
+  if (!progress?.waiting && progress?.phase === "queued") return "Waiting for a free task slot on its peer";
+  return WAITING_ON[progress?.waiting] ?? "Waiting for something outside its peer";
 }
 
 function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined) {
@@ -1728,14 +1735,17 @@ function taskNode(t, planGoing = false) {
   // run this agent leads for a peer.
   const via = t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
   // A task the agent stopped in the middle (it restarted since) has no end time.
-  const ran = t.status === "running" ? `running ${duration(elapsed)}` : t.finished_ms ? `took ${duration(elapsed)}` : null;
+  // A step that waits (see shownStatus) has been under way that long, not running.
+  const waits = t.status === "running" && shownStatus(t) === "waiting";
+  const ran = t.status === "running" ? (waits ? `${duration(elapsed)} so far` : `running ${duration(elapsed)}`)
+    : t.finished_ms ? `took ${duration(elapsed)}` : null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const meta = t.status === "waiting"
     ? t.approval_wait || paused ? null
       : el("div", { class: "task-meta", text: (t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via })
     : el("div", { class: "task-meta" }, `Started ${stamp(t.started_ms)}`,
       ran ? " · " : null,
-      ran ? el("span", { class: "elapsed", "data-start": t.status === "running" ? t.started_ms : null }, ran) : null,
+      ran ? el("span", { class: "elapsed", "data-start": t.status === "running" ? t.started_ms : null, "data-waiting": waits || null }, ran) : null,
       t.usage ? " · " : null,
       t.usage ? el("span", { title: "What the work used, as its provider reported it" }, `used ${usageText(t.usage)}`) : null,
       t.after?.length ? ` · after ${t.after.join(", ")}` : null, via || null);
@@ -1752,8 +1762,7 @@ function taskNode(t, planGoing = false) {
           : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
       retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
-        : statusNode(shownStatus(t), taskStatusText(t), shownStatus(t) === t.status ? undefined
-          : WAITING_ON[t.progress.waiting] ?? "Waiting for something outside its peer")),
+        : statusNode(shownStatus(t), taskStatusText(t), shownStatus(t) === t.status ? undefined : waitingTitle(t.progress))),
     promptNode(t),
     meta);
   const review = reviewText(t);
@@ -6720,7 +6729,8 @@ function init() {
   $("#invite-copy").addEventListener("click", copyInviteCommand);
   elapsedTicker = setInterval(() => {
     for (const span of document.querySelectorAll(".elapsed[data-start]")) {
-      span.textContent = `running ${duration(Date.now() - Number(span.dataset.start))}`;
+      const so = duration(Date.now() - Number(span.dataset.start));
+      span.textContent = span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`;
     }
   }, 1000);
 

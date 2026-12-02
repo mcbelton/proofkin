@@ -8,7 +8,7 @@ const vm = require("node:vm");
 
 const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "statusNode",
+const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitingTitle", "statusNode",
   "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
@@ -80,6 +80,9 @@ const pushed = step({
 assert.equal(badge(pushed).className, "status waiting");
 assert.equal(badge(pushed).textContent, "Waiting");
 assert.equal(badge(pushed).attrs.title, "Waiting on GitHub: its checks, a review or what it reports");
+// Under way that long, not running.
+assert.equal(byClass(pushed, "elapsed").textContent, "1 h so far");
+assert.equal(byClass(fixing, "elapsed").textContent, "running 1 h");
 assert.equal(byClass(pushed, "task-activity").textContent, "waiting since at 1700000000000");
 assert.ok(!find(pushed, (n) => n.className === "task-activity" && /tool call|changed/.test(n.textContent)),
   "no model activity while it waits");
@@ -107,6 +110,10 @@ assert.equal(badge(step({ phase: "pull_request", waiting: "other", text: "waitin
 // A peer that doesn't say what it waits for shows Running, as before; so does a finished step.
 const older = step({ phase: "pull_request", text: `pull request #711: waiting for GitHub checks to pass (${url})` });
 assert.equal(badge(older).className, "status running");
+// A step queued for a free task slot on its peer isn't running yet either.
+const queued = step({ phase: "queued", text: "waiting for a free slot on belton-devbox (next in line)" });
+assert.equal(badge(queued).textContent, "Waiting");
+assert.equal(badge(queued).attrs.title, "Waiting for a free task slot on its peer");
 const done = step(null, { status: "done", last_round: report });
 assert.equal(badge(done).className, "status done");
 assert.equal(byClass(done, "task-round"), undefined, "the last round shows only while it runs");

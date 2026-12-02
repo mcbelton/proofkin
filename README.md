@@ -1433,8 +1433,9 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   1 of 2: the model is fixing failed check `test`", "review round 1 of 3", "conflict update
   with main at `abc1234`"). After a round pushes, the step waits "for GitHub checks on
   `000ee40` (Fix CI: `test`)", and the card folds the round's report under **Last
-  maintenance round**. Peers on older versions don't say what they wait for, so their steps
-  show **Running** as before.
+  maintenance round**. A step queued for a free task slot on its peer says **Waiting** too.
+  Peers on older versions don't say what they wait for, so their steps show **Running** as
+  before.
 - **Copilot activity**: beneath the model's progress, the step shows its files changed
   and edit count (or tool calls if it hasn't edited), the checks it ran (`✓` passed, `✗`
   failed, `…` running), and how long since its last event. At ten minutes without an event,

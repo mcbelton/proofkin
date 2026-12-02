@@ -7,12 +7,13 @@ const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const composer = app.slice(app.indexOf("function chatAskTargets()"), app.indexOf("function showChatContext("));
-const declarations = ["el", "chatName", "externalLink", "async submitComposer", "shownStatus", "statusNode",
+const declarations = ["el", "chatName", "externalLink", "async submitComposer", "shownStatus", "waitingTitle", "statusNode",
   "taskStatusText", "reviewText", "stepRetryChoice", "stepRetryNode", "taskNode", "resultContent"].map((name) => {
   const start = name.startsWith("async ") ? `async function ${name.slice(6)}(` : `function ${name}(`;
   return start + app.split(start)[1].split(eol + "}")[0] + eol + "}";
 });
-const statuses = "const STATUS_TEXT = " + app.split("const STATUS_TEXT = ")[1].split("};")[0] + "};";
+const statuses = "const STATUS_TEXT = " + app.split("const STATUS_TEXT = ")[1].split("};")[0] + "};"
+  + eol + "const WAITING_ON = " + app.split("const WAITING_ON = ")[1].split("};")[0] + "};";
 assert(app.includes('$("#chat-new-ask").addEventListener("click", newWorkiqConversation)'));
 
 class Node {

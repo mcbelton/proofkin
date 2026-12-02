@@ -64,7 +64,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
 - **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
   Skipped, Cancelled. Text always, color second. Running means work happens for it now
   (a model or a check); a step that only waits for something outside its peer (GitHub, the
-  merge, a person, a sign-off) says Waiting, with what for in its tooltip.
+  merge, a person, a sign-off), or for a free task slot on it, says Waiting, with what for
+  in its tooltip.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
   the item, not hidden in menus. A peer's title line is its name and what it is doing (its
