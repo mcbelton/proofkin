@@ -4582,7 +4582,7 @@ function githubCopilotReview() {
       saving.textContent = "";
     }
   });
-  return el("div", {},
+  return el("div", { class: "github-review" },
     el("label", { class: "check" }, toggle, "Ask Copilot to review each pull request"),
     el("p", { class: "muted small", id: "github-copilot-review-hint", text: "For pull requests opened by this agent's plan steps. Your repository must support Copilot code review." }),
     saving, error);

@@ -2119,10 +2119,16 @@ Fixed formatting.
 
             let progress = f.finish(run, true).await;
             let (summary, _) = comments[0].rsplit_once("<!-- proofkin-ci-round:").unwrap();
+            // The round's report goes with the step's wait for the pushed fix's checks.
             assert!(
                 progress.iter().any(|p| {
-                    p.phase == Phase::PullRequest && p.text.contains(summary.trim_end())
-                })
+                    p.phase == Phase::PullRequest
+                        && p.waiting == Some(Waiting::Github)
+                        && p.last_round
+                            .as_deref()
+                            .is_some_and(|round| round.contains(summary.trim_end()))
+                }),
+                "{progress:?}"
             );
             f.shutdown().await;
         },

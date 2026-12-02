@@ -631,7 +631,10 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .approvals-panel { border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; background: var(--warn-soft); }
 .approvals-panel > p { margin: 0 0 8px; }
 .task.approval .approval-note { width: 100%; margin-top: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
-.approval-actions { display: flex; gap: 8px; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Buttons keep their labels on one line; the row wraps, Reject apart on the right. */
+.approval-actions .btn { white-space: nowrap; }
+.approval-actions .btn.danger { margin-left: auto; }
 .task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 .task-actions:empty { display: none; }
 .task-actions .btn.small { margin-top: 0; }
@@ -821,6 +824,7 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .tracker-problem summary { cursor: pointer; }
 .tracker-problem pre { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 #github-scopes p { margin: 4px 0; }
+.github-review .form-error:empty { display: none; }
 .device-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .device-code { font-family: var(--mono); font-size: 22px; font-weight: 700; letter-spacing: 2px; padding: 4px 12px; border-radius: 6px; background: var(--surface-3); user-select: all; }
 .gh-flow-status { display: flex; align-items: center; gap: 6px; min-height: 1.5em; margin: 0; }
