@@ -274,12 +274,24 @@ pub enum ControlStatus {
     Refused { reason: String },
 }
 
+/// A pause report for one controller, without identifying any other requester.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerPauseReport {
+    Online,
+    Paused,
+    AtYourRequest,
+}
+
 /// A separate snapshot for controllers, including when there was no request on
 /// this connection (e.g. the peer started up on standby).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerAvailability {
     pub standby: bool,
     pub waiting_for_idle: Option<usize>,
+    /// Older peers report pause only in Load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<PeerPauseReport>,
     /// Step identifiers, not prompts, results or task details.
     pub steps: Vec<String>,
     pub steps_left: usize,
@@ -847,6 +859,13 @@ mod tests {
                     reason: "owner chose pause".into(),
                 },
             },
+            Message::ControlAvailability {
+                availability: PeerAvailability {
+                    standby: true,
+                    pause: Some(PeerPauseReport::AtYourRequest),
+                    ..Default::default()
+                },
+            },
         ];
         for message in messages {
             let wire = serde_json::to_string(&message).unwrap();
@@ -856,6 +875,19 @@ mod tests {
                 Older::Unknown
             );
         }
+        let legacy = serde_json::json!({
+            "type": "control_availability",
+            "availability": { "standby": true, "steps": [], "steps_left": 0 },
+        });
+        assert_eq!(
+            serde_json::from_value::<Message>(legacy).unwrap(),
+            Message::ControlAvailability {
+                availability: PeerAvailability {
+                    standby: true,
+                    ..Default::default()
+                },
+            }
+        );
     }
 
     #[test]

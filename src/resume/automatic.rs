@@ -186,11 +186,10 @@ impl Retrier {
             let unavailable = running.steps.iter().find_map(|step| match &step.target {
                 Target::Peer(name) if name != "me" => {
                     match peers.iter().find(|peer| &peer.name == name) {
-                        Some(peer) if peer.availability.standby => {
-                            Some(format!("waiting for {name} to come online from standby"))
-                        }
-                        Some(peer) if !step.approve => peer.pause().map(|pause| pause.waiting()),
-                        Some(_) => None,
+                        Some(peer) => peer
+                            .pause()
+                            .filter(|pause| pause.standby || !step.approve)
+                            .map(|pause| pause.waiting()),
                         None => Some(format!("{name} did not connect again within an hour")),
                     }
                 }

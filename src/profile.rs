@@ -352,6 +352,9 @@ pub struct ProfileConfig {
     /// An absent choice with `paused` set is an owner pause from an older profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability_choice: Option<AvailabilityChoice>,
+    /// The controller whose pause or standby is still in effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_requester: Option<iroh::EndpointId>,
     /// Who merges ready pull requests from this profile's own plan runs.
     #[serde(default, skip_serializing_if = "PlanMerge::is_owner")]
     pub plan_merge: PlanMerge,
@@ -589,12 +592,16 @@ impl Profile {
         let mut profile = self.reload()?;
         let standby = paused && profile.config.standby;
         let changed = profile.config.paused != paused || profile.config.standby != standby;
-        if !changed && profile.config.availability_choice == Some(AvailabilityChoice::Owner) {
+        if !changed
+            && profile.config.availability_choice == Some(AvailabilityChoice::Owner)
+            && profile.config.availability_requester.is_none()
+        {
             return Ok(());
         }
         profile.config.paused = paused;
         profile.config.standby = standby;
         profile.config.availability_choice = Some(AvailabilityChoice::Owner);
+        profile.config.availability_requester = None;
         profile.write_config()?;
         if changed {
             let log = crate::audit::AuditLog::new(self.audit_path());
@@ -616,6 +623,7 @@ impl Profile {
     pub(crate) fn set_availability(
         &self,
         state: crate::protocol::ControlState,
+        requester: iroh::EndpointId,
         owner: bool,
         finishing_drain: bool,
         draining: bool,
@@ -655,6 +663,7 @@ impl Profile {
         } else {
             AvailabilityChoice::Peer
         });
+        c.availability_requester = c.paused.then_some(requester);
         profile.write_config()
     }
 

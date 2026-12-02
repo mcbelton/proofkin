@@ -26,6 +26,7 @@ const renderPeers = vm.runInNewContext(`${app.slice(start, end)};renderPeers`, {
   avatar: () => null,
   loadBadge: () => null,
   machineLine: () => null,
+  peerReportsPause: () => false,
   hideResolvedRefusals() {},
   renderTaskOptions() {},
   syncEditorModels() {},

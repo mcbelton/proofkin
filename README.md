@@ -571,6 +571,24 @@ the tasks it runs for you fail at once ("worker stopped before it finished the t
 and it cancels the tasks it gave its peers, except requests saved to
 [resume a plan after restart](#plan-resume).
 
+### Online, paused or offline
+
+A peer can let the boss set its availability with `proofkin peers control boss on`
+on the peer. Your digital workers already let you do this. While your request is still
+in effect, the boss shows **paused at your request** or **offline at your request**.
+If the peer's owner paused it instead, it says **paused by its owner**.
+
+A controlled peer in standby won't take new work. The boss refuses tasks with
+**offline (standby)** when it didn't request the change. Plan steps wait for the peer
+to come back online; squads and automatic resume use the same reason. When you choose
+**Offline → When idle**, the feed says the peer is going offline when idle, with any
+steps left, then that it went offline.
+
+Without control permission, a peer card offers **Pause** only if the peer serves a
+provider, shares a folder with you, or can answer your chat questions. **Paused by you**
+means only that your agent won't send it new work; the peer isn't told. The card keeps
+**Resume** for a peer you paused this way, even if it no longer offers work.
+
 ### Connect two machines
 
 ```powershell
@@ -604,7 +622,7 @@ with `/ticket`.
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), and ignored peer IDs |
 | `proofkin peers control <name> on\|off --profile P` | Let this peer set P's availability, or withdraw that permission (off by default) |
-| `proofkin peers pause <name> --profile P` | Pause a peer that lets P control it; otherwise stop sending it new work from P, without telling it |
+| `proofkin peers pause <name> --profile P` | Ask a controlled peer to pause (**paused at your request**); otherwise privately stop sending it new work from P (**paused by you**) |
 | `proofkin peers offline <name> [--now] --profile P` | Put a controlled peer on standby or stop a digital worker; finish accepted work first unless `--now` |
 | `proofkin peers online <name> --profile P` | Bring a controlled peer back from standby or pause, or start a digital worker |
 | `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
@@ -3272,9 +3290,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
   no work left. Hover to see who paused it; **Squads** shows the same state on each member.
   Without control permission, a peer card's **Pause**/**Resume** affects only work this
-  agent sends to that peer. With permission it offers **Online**, **Pause** and **Offline**
+  agent sends to that peer, and **Pause** is shown only if it can take work from this agent.
+  With permission it offers **Online**, **Pause** and **Offline**
   (**When idle** or **Now**). It says e.g. "going offline when idle · 1 step left" while
-  draining, and "offline (standby)" afterward. **Now** asks before stopping the named
+  draining, and "offline at your request" afterward (or "offline (standby)" otherwise).
+  **Now** asks before stopping the named
   steps. The feed reports requests' outcomes and pauses or resumes that peers announce.
   The machine line still counts tasks and checks running on the machine, and checks
   waiting for a slot.

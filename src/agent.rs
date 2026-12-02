@@ -730,7 +730,13 @@ pub struct PeerInfo {
 
 impl PeerInfo {
     pub fn pause(&self) -> Option<PeerPaused> {
-        pause::peer_pause(&self.name, self.paused, self.load)
+        pause::peer_pause(
+            &self.name,
+            self.paused,
+            self.load,
+            self.availability.standby,
+            self.availability.pause,
+        )
     }
 
     pub fn older_than_boss(&self) -> bool {
@@ -756,7 +762,8 @@ struct PeerHandle {
     advertised_upgrade: bool,
     can_control: bool,
     advertised_control: bool,
-    availability: crate::protocol::PeerAvailability,
+    availability: Option<crate::protocol::PeerAvailability>,
+    legacy_control: Option<crate::protocol::ControlState>,
     sent_availability: Option<crate::protocol::PeerAvailability>,
     standby_goodbye: bool,
     addr: EndpointAddr,
@@ -1681,7 +1688,7 @@ impl Agent {
                 load: p.load,
                 paused: trust.get(id).is_some_and(|entry| entry.paused),
                 can_control: p.can_control,
-                availability: p.availability.clone(),
+                availability: p.work_availability(),
                 machine: p.machine.clone(),
                 models: p.models.clone(),
                 offers: p.offers.clone(),
@@ -2075,10 +2082,7 @@ impl Agent {
                 .unwrap()
                 .iter()
                 .filter(|(id, peer)| {
-                    peer.private_chat
-                        && !peer.availability.standby
-                        && !peer.tx.is_closed()
-                        && allowed(id)
+                    peer.private_chat && !peer.standby() && !peer.tx.is_closed() && allowed(id)
                 })
                 .map(|(id, _)| *id)
                 .collect()
@@ -2107,7 +2111,7 @@ impl Agent {
                 let Some(peer) = peers.get(id).filter(|peer| !peer.tx.is_closed()) else {
                     bail!("A selected recipient is not connected.");
                 };
-                if peer.availability.standby {
+                if peer.standby() {
                     bail!("{} is offline (standby).", peer.name);
                 }
                 if !peer.private_chat {
@@ -2368,17 +2372,19 @@ impl Agent {
         if task.question_only && entry.is_none() {
             bail!("That responder is unavailable. Context is unavailable.");
         }
-        if let Some(paused) = entry.and_then(|p| pause::peer_pause(&p.name, p.paused, None)) {
-            return Err(paused.into());
-        }
         let peers = self.inner.peers.lock().unwrap();
         if self.standby() {
             return Err(self.work_stopped());
         }
-        let handle = peers
-            .get(&peer)
-            .ok_or_else(|| PeerGone(format!("not connected to {}", peer.fmt_short())))?;
-        if let Some(paused) = pause::peer_pause(&handle.name, false, handle.load) {
+        let Some(handle) = peers.get(&peer) else {
+            if let Some(paused) =
+                entry.and_then(|p| pause::peer_pause(&p.name, p.paused, None, false, None))
+            {
+                return Err(paused.into());
+            }
+            return Err(PeerGone(format!("not connected to {}", peer.fmt_short())).into());
+        };
+        if let Some(paused) = handle.pause(entry.is_some_and(|p| p.paused)) {
             return Err(paused.into());
         }
         if task.runs_model() && !handle.capabilities.contains(&task.provider) {
@@ -8100,7 +8106,8 @@ async fn run_connection(
         advertised_upgrade,
         can_control,
         advertised_control,
-        availability: Default::default(),
+        availability: None,
+        legacy_control: None,
         sent_availability: None,
         standby_goodbye: false,
         addr,
@@ -8255,23 +8262,14 @@ async fn run_connection(
                     {
                         handle.can_control = allowed;
                         if !allowed {
-                            handle.availability = Default::default();
+                            handle.availability = None;
+                            handle.legacy_control = None;
                         }
                         let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                     }
                 }
-                Message::ControlAvailability { mut availability } => {
-                    availability.steps.truncate(100);
-                    for step in &mut availability.steps {
-                        *step = peer_control::clean_label(step);
-                    }
-                    if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
-                        && handle.conn_id == conn_id && handle.can_control
-                        && handle.availability != availability
-                    {
-                        handle.availability = availability;
-                        let _ = inner.events.send(Event::PeerBusy { id: peer_id });
-                    }
+                Message::ControlAvailability { availability } => {
+                    inner.control_availability(peer_id, conn_id, availability);
                 }
                 Message::TaskRequest {
                     task_id,
@@ -8493,15 +8491,13 @@ async fn run_connection(
                             Some(report)
                         });
                         if handle.load != load || handle.machine != machine {
-                            if handle.load.is_some_and(|load| load.paused) != paused {
-                                let _ = inner.events.send(Event::PeerPauseChanged {
-                                    name: handle.name.clone(),
-                                    paused,
-                                    source: PauseSource::Owner,
-                                });
+                            let was = inner.owner_pause(peer_id, handle);
+                            if !paused {
+                                handle.legacy_control = None;
                             }
                             handle.load = load;
                             handle.machine = machine;
+                            inner.notice_owner_pause(peer_id, handle, was);
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
                     }
@@ -9019,7 +9015,8 @@ mod tests {
                 advertised_upgrade: false,
                 can_control: false,
                 advertised_control: false,
-                availability: Default::default(),
+                availability: None,
+                legacy_control: None,
                 sent_availability: None,
                 standby_goodbye: false,
                 addr: EndpointAddr::new(peer),
