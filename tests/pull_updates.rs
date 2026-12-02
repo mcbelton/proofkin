@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1670,13 +1671,17 @@ async fn run_chain(gh: &Path, merge_first: bool) {
         let boss = boss.clone();
         tokio::spawn(async move {
             let mut control_progress = Vec::new();
+            let mut reported_open = HashSet::new();
             let states = run_plan(&boss, &SquadStore::default(), &plan, |step, state| {
                 if let StepState::Running {
                     progress: Some(progress),
                     ..
                 } = state
                 {
-                    if progress.phase == Phase::PullRequest && progress.text.contains("is open") {
+                    if progress.phase == Phase::PullRequest
+                        && progress.text.contains("is open")
+                        && reported_open.insert(step.to_owned())
+                    {
                         let _ = opened.send(step.to_owned());
                     }
                     if step == "control" {

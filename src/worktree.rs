@@ -479,8 +479,8 @@ impl Worktree {
         }
     }
 
-    /// Starts from the verified PR head, even if the local branch hasn't caught up.
-    /// The local branch is only fast-forwarded after a successful push.
+    /// Starts from the verified PR head, even if the local branch is absent or behind.
+    /// The local branch is created or fast-forwarded only after a successful push.
     pub(crate) async fn for_pull_request(
         repo: &Path,
         root: &Path,
@@ -492,8 +492,6 @@ impl Worktree {
         let common = git(repo, &hooks, &["rev-parse", "--git-common-dir"]).await?;
         let git_lock = lock_of(repo, common.trim())?;
         let guard = git_lock.lock().await;
-        let branch_ref = format!("refs/heads/{branch}");
-        git(repo, &hooks, &["rev-parse", "--verify", &branch_ref]).await?;
         let (path, slot) = Slot::take(repo, root, &hooks, branch).await?;
         let path_arg = path.to_string_lossy();
         git(
@@ -824,7 +822,8 @@ impl Worktree {
         Ok(git(&self.path, &self.hooks, &args).await?.trim().to_owned())
     }
 
-    /// A local fast-forward after a successful push; fetch refuses checked-out branches.
+    /// Creates or fast-forwards the local branch after a successful push. Fetch refuses
+    /// to update checked-out branches.
     pub(crate) async fn record_pull_commit(&self, commit: &str) -> Result<()> {
         let refspec = format!("{commit}:refs/heads/{}", self.branch);
         git(
