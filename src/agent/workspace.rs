@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -40,12 +41,15 @@ impl Leftovers {
 }
 
 struct TaskStart {
+    // Order snapshots even when their process timestamps are in the same second.
+    captured: Instant,
     seconds: u64,
     running: HashSet<(Pid, u64)>,
 }
 
 impl TaskStart {
     fn capture() -> Option<Self> {
+        let captured = Instant::now();
         let seconds = process_clock()?;
         // sysinfo gives start times in whole seconds. A process in the first second
         // might have been running before the task, even if the timestamps match.
@@ -55,7 +59,11 @@ impl TaskStart {
             .filter(|process| process.start_time() >= seconds)
             .map(|process| (process.pid(), process.start_time()))
             .collect();
-        Some(Self { seconds, running })
+        Some(Self {
+            captured,
+            seconds,
+            running,
+        })
     }
 }
 
@@ -79,43 +87,87 @@ fn process_clock() -> Option<u64> {
 }
 
 struct FolderTasks {
+    // The shallowest folder covers the group, even after its own tasks end.
+    root: PathBuf,
     count: usize,
     start: Option<Arc<TaskStart>>,
 }
 
+impl FolderTasks {
+    fn add(&mut self, count: usize, start: &Option<Arc<TaskStart>>) {
+        self.count += count;
+        if let Some(start) = start
+            && self
+                .start
+                .as_ref()
+                .is_none_or(|current| start.captured < current.captured)
+        {
+            self.start = Some(start.clone());
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveWorkspaces {
+    folders: Vec<FolderTasks>,
+    worktrees: HashMap<PathBuf, usize>,
+}
+
 pub(super) struct Workspaces {
-    folders: Mutex<HashMap<PathBuf, FolderTasks>>,
+    active: Mutex<ActiveWorkspaces>,
     bridge_pid: Option<u32>,
 }
 
 impl Workspaces {
     pub(super) fn new(bridge_pid: Option<u32>) -> Self {
         Self {
-            folders: Mutex::default(),
+            active: Mutex::default(),
             bridge_pid,
         }
     }
 
     pub(super) fn worktree<'a>(&'a self, path: &Path, report: &'a Leftovers) -> Workspace<'a> {
+        let path = path.canonicalize().ok();
+        if let Some(path) = &path {
+            let mut active = self.active.lock().unwrap();
+            *active.worktrees.entry(path.clone()).or_default() += 1;
+        }
         Workspace {
             workspaces: self,
-            path: path.canonicalize().ok(),
+            path,
             scope: Scope::Worktree,
             report,
         }
     }
 
     pub(super) fn folder<'a>(&'a self, path: &Path, report: &'a Leftovers) -> Workspace<'a> {
-        // Count aliases together, only to coordinate provider cleanup. A plain folder
-        // is never registered for a working-directory-only sweep.
+        // Group aliases and overlapping folders for provider cleanup only.
         let path = path.canonicalize().ok();
         if let Some(path) = &path {
-            let mut folders = self.folders.lock().unwrap();
-            let tasks = folders.entry(path.clone()).or_insert_with(|| FolderTasks {
-                count: 0,
-                start: report.start.clone(),
-            });
-            tasks.count += 1;
+            let mut active = self.active.lock().unwrap();
+            if let Some(group) = active
+                .folders
+                .iter_mut()
+                .find(|group| path.starts_with(&group.root))
+            {
+                group.add(1, &report.start);
+            } else {
+                let mut group = FolderTasks {
+                    root: path.clone(),
+                    count: 1,
+                    start: report.start.clone(),
+                };
+                // A new outer folder can join several previously separate groups.
+                active.folders.retain(|other| {
+                    if other.root.starts_with(path) {
+                        group.add(other.count, &other.start);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                active.folders.push(group);
+            }
         }
         Workspace {
             workspaces: self,
@@ -141,9 +193,15 @@ pub(super) struct Workspace<'a> {
 }
 
 impl Workspace<'_> {
-    fn clean(&self, path: &Path, start: Option<&TaskStart>) {
+    fn clean(&self, path: &Path, start: Option<&TaskStart>, worktrees: &[&Path]) {
         if let Some(start) = start
-            && let Some(found) = stop_leftovers(path, self.scope, start, self.workspaces.bridge_pid)
+            && let Some(found) = stop_leftovers(
+                path,
+                self.scope,
+                start,
+                self.workspaces.bridge_pid,
+                worktrees,
+            )
         {
             self.report.add(found);
         }
@@ -154,16 +212,29 @@ impl Drop for Workspace<'_> {
     fn drop(&mut self) {
         let Some(path) = &self.path else { return };
         if self.scope == Scope::Worktree {
-            self.clean(path, self.report.start.as_deref());
+            // Leave this worktree registered until its own sweep has finished.
+            self.clean(path, self.report.start.as_deref(), &[]);
+            let mut active = self.workspaces.active.lock().unwrap();
+            let count = active.worktrees.get_mut(path).expect("registered worktree");
+            *count -= 1;
+            if *count == 0 {
+                active.worktrees.remove(path);
+            }
             return;
         }
-        let mut folders = self.workspaces.folders.lock().unwrap();
-        let tasks = folders.get_mut(path).expect("registered folder");
-        tasks.count -= 1;
-        if tasks.count == 0 {
-            // Hold the lock through cleanup so a new task can't start in this folder.
-            self.clean(path, tasks.start.as_deref());
-            folders.remove(path);
+        let mut active = self.workspaces.active.lock().unwrap();
+        let index = active
+            .folders
+            .iter()
+            .position(|group| path.starts_with(&group.root))
+            .expect("registered folder");
+        let group = &mut active.folders[index];
+        group.count -= 1;
+        if group.count == 0 {
+            let group = active.folders.swap_remove(index);
+            let worktrees: Vec<_> = active.worktrees.keys().map(PathBuf::as_path).collect();
+            // Hold the lock through cleanup so a new overlapping workspace can't start.
+            self.clean(&group.root, group.start.as_deref(), &worktrees);
         }
     }
 }
@@ -203,6 +274,7 @@ fn stop_leftovers(
     scope: Scope,
     start: &TaskStart,
     bridge_pid: Option<u32>,
+    active_worktrees: &[&Path],
 ) -> Option<WorkspaceProcesses> {
     let end = process_clock()?;
     let mut system = process_snapshot(UpdateKind::Always)?;
@@ -263,21 +335,25 @@ fn stop_leftovers(
         let time = process.start_time();
         (start.seconds..=end).contains(&time) && !start.running.contains(&(process.pid(), time))
     };
+    let locate = |cwd: &Path| {
+        (
+            cwd.starts_with(path),
+            active_worktrees
+                .iter()
+                .any(|worktree| cwd.starts_with(worktree)),
+        )
+    };
     #[cfg(windows)]
     let mut directories = HashMap::new();
-    let mut inside = |cwd: &Path| {
+    #[cfg(windows)]
+    let mut locate = |cwd: &Path| {
         // Windows reports DOS paths, possibly with a different spelling from the share.
-        #[cfg(windows)]
-        {
-            *directories
-                .entry(cwd.to_owned())
-                .or_insert_with(|| cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(path)))
-        }
-        #[cfg(not(windows))]
-        {
-            cwd.starts_with(path)
-        }
+        *directories.entry(cwd.to_owned()).or_insert_with(|| {
+            cwd.canonicalize()
+                .map_or((false, false), |cwd| locate(&cwd))
+        })
     };
+    let mut worktree_processes = Vec::new();
     let mut roots = Vec::new();
     let mut programs = Vec::new();
     for (&pid, process) in system.processes() {
@@ -288,12 +364,19 @@ fn stop_leftovers(
                 || live_ancestors(&system, process)
                     .find(|parent| protected.contains(&parent.pid()))
                     .is_some_and(|parent| providers.contains(&parent.pid())))
-            && process.cwd().is_some_and(&mut inside)
+            && let Some(cwd) = process.cwd()
         {
-            roots.push(pid);
-            programs.push(crate::redact::redact(&process.name().to_string_lossy()).0);
+            let (inside, in_worktree) = locate(cwd);
+            if in_worktree {
+                worktree_processes.push(pid);
+            } else if inside {
+                roots.push(pid);
+                programs.push(crate::redact::redact(&process.name().to_string_lossy()).0);
+            }
         }
     }
+    // Also leave worktree processes alone when a selected root is their ancestor.
+    protected.extend(worktree_processes);
     if !roots.is_empty() && !end_process_trees(&mut system, &roots, &protected, within_task) {
         eprintln!(
             "could not stop every leftover process in {}",
