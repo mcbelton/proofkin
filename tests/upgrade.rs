@@ -1159,6 +1159,60 @@ async fn running_profiles_are_named_in_the_restart_notice() {
 }
 
 #[tokio::test]
+async fn upgrade_requests_a_service_restart_only_for_supervised_running_profiles() {
+    let (_dir, exe) = installed();
+    let profiles = tempfile::tempdir().unwrap();
+    let open = |name| Profile::open_in(profiles.path(), name).unwrap();
+    let active = open("service-agent");
+    let stopped = open("stopped-service-agent");
+    let manual = open("manual-agent");
+    let manual_configured = open("manual-configured-agent");
+    manual.save().unwrap();
+    for profile in [&active, &stopped, &manual_configured] {
+        profile.save().unwrap();
+        fs::write(
+            profile.dir.join("service.json"),
+            serde_json::to_vec(&serde_json::json!({"args": [], "working_dir": profiles.path()}))
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    let hold_supervisor = |profile: &Profile| {
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(profile.dir.join("service-run.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        lock
+    };
+    let _active_supervisor = hold_supervisor(&active);
+    let _stopped_supervisor = hold_supervisor(&stopped);
+    // The file can outlive a supervisor; only a held lock means it is running.
+    fs::write(manual_configured.dir.join("service-run.lock"), b"").unwrap();
+
+    let _active_lock = active.lock_instance().unwrap();
+    let _manual_lock = manual.lock_instance().unwrap();
+    let _manual_configured_lock = manual_configured.lock_instance().unwrap();
+
+    let github = GitHub::start(Release::default()).await;
+    let upgrade = Upgrade {
+        profiles_root: Some(profiles.path()),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+    let result = upgrade.run(None, read_fake_version).await.unwrap();
+    assert!(result.contains("restart through their sign-in service when idle: service-agent."));
+    assert!(result.contains("start them as before): manual-agent, manual-configured-agent."));
+    assert_eq!(
+        fs::read_to_string(active.dir.join("service-restart")).unwrap(),
+        "0.0.2"
+    );
+    assert!(!manual.dir.join("service-restart").exists());
+    assert!(!manual_configured.dir.join("service-restart").exists());
+    assert!(!stopped.dir.join("service-restart").exists());
+}
+
+#[tokio::test]
 async fn default_try_reads_the_real_version_and_rejects_non_programs() {
     let exe = Path::new(EXE);
     let expected = concat!("proofkin ", env!("CARGO_PKG_VERSION"));

@@ -625,6 +625,120 @@ async fn peers_state_reports_upgrade_version_support_and_advertised_permission()
 }
 
 #[tokio::test]
+async fn a_service_agent_reports_to_controllers_and_exits_75_for_a_local_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("profiles");
+    let profile = Profile::open_in(&root, "worker").unwrap();
+    let (boss, server) = signoff_page(Profile::open_in(&root, "boss").unwrap(), None).await;
+    let mut grant = signoff_peer("boss", boss.agent.id());
+    grant.can_control = true;
+    profile
+        .update_trust(|trust| {
+            trust.allow(grant);
+            Ok(())
+        })
+        .unwrap();
+    boss.agent
+        .allow(signoff_peer("worker", profile.identity().unwrap().public()));
+    let ticket = proofkin::Ticket {
+        name: "boss".into(),
+        addr: boss.agent.addr(),
+    }
+    .encode();
+    std::fs::write(
+        profile.dir.join("service.json"),
+        serde_json::to_vec(&json!({"args": [], "working_dir": home.path()})).unwrap(),
+    )
+    .unwrap();
+
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+    tokio::process::Command::env(&mut cmd, "PROOFKIN_HOME", home.path());
+    tokio::process::Command::env(&mut cmd, "PROOFKIN_SECRET_STORE", "file");
+    tokio::process::Command::env(&mut cmd, "PROOFKIN_SERVICE", "1");
+    let mut child = cmd
+        .args([
+            "--profile",
+            "worker",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+            "--ui",
+            "--ui-port",
+            "0",
+            "--peer",
+        ])
+        .arg(ticket)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let await_peer = async |standby: bool| {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let state = boss.call("GET", "/api/state", None).await.json();
+                let peer = &state["peers"][0];
+                if peer["availability"]["service"] == true
+                    && peer["availability"]["standby"] == standby
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("controller hears the service agent's state");
+    };
+    await_peer(false).await;
+    boss.agent
+        .request_peer_control("worker", proofkin::protocol::ControlState::Offline, true)
+        .await
+        .unwrap();
+    await_peer(true).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "Offline leaves the process running"
+    );
+    boss.agent
+        .request_peer_control("worker", proofkin::protocol::ControlState::Online, false)
+        .await
+        .unwrap();
+    await_peer(false).await;
+
+    let link = tokio::time::timeout(wait(), async {
+        loop {
+            if let Some(link) = ui::running_link(&profile).await.unwrap() {
+                break link;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (address, token) = link.split_once("/#t=").unwrap();
+    let host = address.rsplit('/').next().unwrap();
+    let port = host.rsplit_once(':').unwrap().1.parse().unwrap();
+    let own = request(port, "GET", "/api/state", host, Some(token), None)
+        .await
+        .json();
+    assert_eq!(own["me"]["service"], true);
+
+    // This is the version request that --upgrade writes after replacing the executable.
+    proofkin::store::write_atomic(&profile.dir.join("service-restart"), b"999.0.0").unwrap();
+    assert_eq!(
+        tokio::time::timeout(wait(), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(75)
+    );
+    assert!(!profile.dir.join("service-restart").exists());
+    boss.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_upgrade_requests_refuse_unsupported_or_disallowed_peers_without_sending() {
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "boss").unwrap();
@@ -9872,6 +9986,20 @@ fn peer_cards_offer_local_pause_only_for_work_and_keep_resume() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the peer pause card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn peer_cards_and_local_settings_show_the_sign_in_service() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-service.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the service card tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

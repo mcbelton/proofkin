@@ -290,6 +290,9 @@ pub enum PeerPauseReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerAvailability {
     pub standby: bool,
+    /// The local sign-in service restarts the running agent on failure.
+    #[serde(default)]
+    pub service: bool,
     pub waiting_for_idle: Option<usize>,
     /// Older peers report pause only in Load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -929,6 +932,7 @@ mod tests {
             Message::ControlAvailability {
                 availability: PeerAvailability {
                     standby: true,
+                    service: true,
                     pause: Some(PeerPauseReport::AtYourRequest),
                     ..Default::default()
                 },

@@ -61,7 +61,9 @@ run `.\install.ps1 -Version v0.1.2` (Linux/macOS: `PROOFKIN_VERSION=v0.1.2 sh in
 Run `proofkin --upgrade` (or `proofkin --update`) to install the latest release.
 `proofkin --upgrade 0.32.1` installs that version, even if it's older. The command
 replaces the release binary in place after checking the download against `SHA256SUMS`.
-Running agents keep the old version until you restart them. A digital worker started by
+If both the agent and its [sign-in service](#running-an-agent-unattended) are running,
+the command asks the agent to restart through the service when idle. Otherwise, a
+running agent keeps the old version until you restart it. A digital worker started by
 its owner's agent restarts with that agent. For builds from source, update the way you
 built Proofkin. For private repositories, use the installer instead.
 
@@ -564,7 +566,8 @@ boss to ask. Only allowlisted peers can get this right. It's off by default, inc
 when you accept the defaults in `proofkin join`; that review asks about upgrades separately.
 An allowed peer keeps taking tasks while it waits for an idle moment, for up to six hours.
 It checks the release download for its platform, tries the new binary, and restarts with
-the same arguments. A terminal agent keeps serving after the shell takes back its input;
+the same arguments. If a sign-in service runs the agent, the service starts the new binary.
+A terminal agent started by hand keeps serving after the shell takes back its input;
 it prints its new process ID. You'll see **Upgrading when idle** on its card and the request,
 result and restart in both feeds. If the peer doesn't answer within 10 seconds, the boss's
 feed says so and tells you to run `proofkin --upgrade` on the peer. Source builds can't
@@ -591,6 +594,38 @@ the tasks it runs for you fail at once ("worker stopped before it finished the t
 and it cancels the tasks it gave its peers, except requests saved to
 [resume a plan after restart](#plan-resume).
 
+### Running an agent unattended
+
+On the agent's machine, sign in as the profile's owner and install a sign-in service.
+It uses the Proofkin binary you run this command with, so use the installed copy. No
+administrator rights are needed. Give the usual agent start options after `--`, without
+`--profile`; the service adds it. If you omit `--name`, it uses the profile name.
+
+```powershell
+proofkin service install --profile worker -- --ui --ui-port 7420
+proofkin service status --profile worker
+proofkin service uninstall --profile worker
+```
+
+Add options like `--providers copilot --serve` if the agent normally takes tasks from
+peers. Run install again to replace the saved options. If the profile already has an agent
+running, stop that copy to let the service take over. The service doesn't open a browser;
+run `proofkin open --profile worker` to open its web UI. The service restarts the agent
+after a failure (waiting from 5 seconds up to 5 minutes between repeated failures) or an
+upgrade, but not after a clean exit. Its standard output and errors go to `service.log`
+in the profile folder. Proofkin rolls that file at 10 MB, keeping one copy as `service.log.1`.
+Status checks the scheduler, lists the saved options and says whether the agent is running.
+Uninstall stops the service and removes the entry and saved options, not the profile or its log.
+Uninstall the service before deleting the profile.
+
+The service uses the `PATH` from the shell you install it from, followed by any additional
+entries from the scheduler. Run install again after moving tools such as Node.js, `gh`, or
+the Copilot CLI so the service can find them.
+
+Windows uses a Task Scheduler task, Linux a systemd user unit, and macOS a LaunchAgent.
+On Linux, if the service should run before you sign in or after you sign out, run
+`loginctl enable-linger` yourself if your system allows it. Proofkin doesn't enable lingering.
+
 ### Online, paused or offline
 
 A peer can let the boss set its availability with `proofkin peers control boss on`
@@ -609,6 +644,11 @@ to finish and succeeds when the peer is on standby; `night offline @belton-devbo
 stops those steps so they can resume automatically when the peer comes back online.
 The step card names the action and peer, for example **Step night · Take offline → belton-devbox**.
 The peer's audit log names the plan run and step that asked.
+
+For a peer reporting **restarts on its own**, a sign-in service keeps its agent running.
+**Offline** still leaves it on standby so **Online** can bring it back; it doesn't stop
+the process or remove the service. Only the owner on that machine can install or remove
+the service. There's no listener that lets the boss start a stopped process remotely.
 
 Without control permission, a peer card offers **Pause** only if the peer serves a
 provider, shares a folder with you, or can answer your chat questions. **Paused by you**

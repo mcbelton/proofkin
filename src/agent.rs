@@ -233,6 +233,8 @@ pub struct AgentConfig {
     pub upgrade_profile: Option<crate::profile::Profile>,
     /// None for a build without the release updater.
     pub updater: Option<Arc<dyn PeerUpdater>>,
+    /// The local sign-in service started this agent and restarts it on failure.
+    pub service: bool,
     /// Identity; the public half is the agent's endpoint id.
     pub secret_key: SecretKey,
     pub network: Network,
@@ -315,6 +317,7 @@ impl AgentConfig {
             version: env!("CARGO_PKG_VERSION").into(),
             upgrade_profile: None,
             updater: None,
+            service: false,
             secret_key,
             network: Network::Internet,
             bind: None,
@@ -1381,6 +1384,7 @@ struct Inner {
     name: String,
     upgrades: peer_upgrade::Upgrades,
     controls: peer_control::Controls,
+    service: bool,
     endpoint: Endpoint,
     trust: Mutex<TrustStore>,
     refusals: Mutex<HashMap<EndpointId, Refusals>>,
@@ -1552,6 +1556,7 @@ impl Agent {
                 config.updater,
             ),
             controls: peer_control::Controls::new(pause_profile.clone()),
+            service: config.service,
             endpoint,
             trust: Mutex::new(config.trust),
             refusals: Mutex::new(HashMap::new()),
@@ -1642,6 +1647,10 @@ impl Agent {
 
     pub fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    pub fn service(&self) -> bool {
+        self.inner.service
     }
 
     /// The factory release this agent runs as a deployed worker, if it runs one.
