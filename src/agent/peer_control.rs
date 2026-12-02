@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::peer_upgrade::IdleDeadline;
+use super::peer_upgrade::{IdleDeadline, MAX_IDLE_WAIT};
 use super::{
     Agent, Delivered, Event, Inner, PauseSource, PeerHandle, TaskStop, dial, refused_task,
 };
@@ -15,11 +15,14 @@ use crate::Profile;
 use crate::audit::AuditLog;
 use crate::profile::AvailabilityChoice;
 use crate::protocol::{
-    ControlState, ControlStatus, Message, PeerAvailability, PeerPauseReport, UpgradeStatus,
+    ControlOrigin, ControlState, ControlStatus, Message, PeerAvailability, PeerPauseReport,
+    UpgradeStatus,
 };
 use crate::trust::TrustStore;
+use crate::workers::Supervisor;
 
 pub(super) const STANDBY: &str = "This agent is offline (standby)";
+const CONTROL_ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 mod command;
 
@@ -57,6 +60,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             request_id: _,
             state: _,
             now: _,
+            origin: _,
         }
         | Message::ControlStatus {
             request_id: _,
@@ -89,8 +93,9 @@ pub(super) struct Controls {
     draining: AtomicBool,
     worker_stopping: watch::Sender<bool>,
     drain: Mutex<Option<Drain>>,
-    asked: Mutex<HashMap<EndpointId, Asked>>,
+    asked: Mutex<HashMap<(EndpointId, u64), Asked>>,
     reports: Mutex<HashMap<EndpointId, (u64, ControlStatus)>>,
+    workers: Mutex<Weak<Supervisor>>,
 }
 
 struct Request {
@@ -99,6 +104,7 @@ struct Request {
     id: u64,
     state: ControlState,
     owner: bool,
+    origin: Option<ControlOrigin>,
 }
 
 struct Drain {
@@ -107,11 +113,28 @@ struct Drain {
 }
 
 struct Asked {
-    id: u64,
     state: ControlState,
     now: bool,
     already_in_state: bool,
     first_report: Option<oneshot::Sender<ControlStatus>>,
+    latest: watch::Sender<Option<ControlStatus>>,
+}
+
+struct ControlReply<'a> {
+    controls: &'a Controls,
+    request: (EndpointId, u64),
+    first: oneshot::Receiver<ControlStatus>,
+    latest: watch::Receiver<Option<ControlStatus>>,
+    // The card and CLI leave the request in `asked` for activity reports.
+    remove_on_drop: bool,
+}
+
+impl Drop for ControlReply<'_> {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            self.controls.asked.lock().unwrap().remove(&self.request);
+        }
+    }
 }
 
 impl Controls {
@@ -132,6 +155,7 @@ impl Controls {
             drain: Mutex::default(),
             asked: Mutex::default(),
             reports: Mutex::default(),
+            workers: Mutex::default(),
         }
     }
 
@@ -218,17 +242,71 @@ impl Agent {
         state: ControlState,
         now: bool,
     ) -> Result<ControlStatus> {
-        let (id, request, first_report) = self.inner.ask_control(peer, state, now)?;
-        match tokio::time::timeout(Duration::from_secs(5), first_report).await {
-            Ok(Ok(ControlStatus::Refused { reason })) => bail!("{reason}"),
-            Ok(Ok(status)) => Ok(status),
-            _ => {
-                let mut asked = self.inner.controls.asked.lock().unwrap();
-                if asked.get(&id).is_some_and(|a| a.id == request) {
-                    asked.remove(&id);
+        self.request_peer_control_with(peer, state, now, None, None)
+            .await
+    }
+
+    pub(crate) fn set_worker_supervisor(&self, supervisor: &Arc<Supervisor>) {
+        *self.inner.controls.workers.lock().unwrap() = Arc::downgrade(supervisor);
+    }
+
+    pub(crate) fn worker_supervisor(&self) -> Option<Arc<Supervisor>> {
+        self.inner.controls.workers.lock().unwrap().upgrade()
+    }
+
+    /// With a progress callback, follow the request through the final report.
+    pub(crate) async fn request_peer_control_with(
+        &self,
+        peer: &str,
+        state: ControlState,
+        now: bool,
+        origin: Option<ControlOrigin>,
+        on_wait: Option<&mut (dyn FnMut(usize) + Send)>,
+    ) -> Result<ControlStatus> {
+        let mut reply = self.inner.ask_control(peer, state, now, origin)?;
+        let mut status = tokio::time::timeout(CONTROL_ANSWER_WAIT, &mut reply.first)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .with_context(|| format!("{peer} did not answer the control request"))?;
+        if let Some(on_wait) = on_wait {
+            status = tokio::time::timeout(MAX_IDLE_WAIT + CONTROL_ANSWER_WAIT, async {
+                let mut seen = None;
+                while let ControlStatus::Waiting { steps_left } = status {
+                    if seen.replace(steps_left) != Some(steps_left) {
+                        on_wait(steps_left);
+                    }
+                    reply.latest.changed().await?;
+                    status = reply
+                        .latest
+                        .borrow_and_update()
+                        .clone()
+                        .expect("a control report");
                 }
-                bail!("{peer} did not answer the control request")
-            }
+                Ok::<_, watch::error::RecvError>(status)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .with_context(|| {
+                if self
+                    .inner
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&reply.request.0)
+                {
+                    format!("{peer} did not report how the control request ended")
+                } else {
+                    format!("{peer} is not connected")
+                }
+            })?;
+        } else {
+            reply.remove_on_drop = false;
+        }
+        match status {
+            ControlStatus::Refused { reason } => bail!("{reason}"),
+            status => Ok(status),
         }
     }
 }
@@ -310,7 +388,8 @@ impl Inner {
         name: &str,
         state: ControlState,
         now: bool,
-    ) -> Result<(EndpointId, u64, oneshot::Receiver<ControlStatus>)> {
+        origin: Option<ControlOrigin>,
+    ) -> Result<ControlReply<'_>> {
         let peers = self.peers.lock().unwrap();
         let (&id, peer) = peers
             .iter()
@@ -328,24 +407,33 @@ impl Inner {
         };
         let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
         let (tx, rx) = oneshot::channel();
+        let (latest, reports) = watch::channel(None);
         peer.tx
             .send(Message::ControlRequest {
                 request_id,
                 state,
                 now,
+                origin,
             })
             .with_context(|| format!("connection to {} closed", peer.name))?;
+        let request = (id, request_id);
         self.controls.asked.lock().unwrap().insert(
-            id,
+            request,
             Asked {
-                id: request_id,
                 state,
                 now,
                 already_in_state,
                 first_report: Some(tx),
+                latest,
             },
         );
-        Ok((id, request_id, rx))
+        Ok(ControlReply {
+            controls: &self.controls,
+            request,
+            first: rx,
+            latest: reports,
+            remove_on_drop: true,
+        })
     }
 
     pub(super) fn control_status(
@@ -360,7 +448,8 @@ impl Inner {
             return;
         };
         let mut asked = self.controls.asked.lock().unwrap();
-        let Some(ask) = asked.get_mut(&peer).filter(|a| a.id == request_id) else {
+        let request = (peer, request_id);
+        let Some(ask) = asked.get_mut(&request) else {
             return;
         };
         let status = match status {
@@ -409,12 +498,21 @@ impl Inner {
             ControlStatus::Refused { reason: _ } | ControlStatus::TimedOut
         );
         let _ = self.events.send(Event::PeerControl { warn, text });
+        ask.latest.send_replace(Some(status.clone()));
         if let Some(reply) = ask.first_report.take() {
             let _ = reply.send(status.clone());
         }
         if !matches!(status, ControlStatus::Waiting { steps_left: _ }) {
-            asked.remove(&peer);
+            asked.remove(&request);
         }
+    }
+
+    pub(super) fn control_disconnected(&self, id: EndpointId) {
+        self.controls
+            .asked
+            .lock()
+            .unwrap()
+            .retain(|(peer, _), _| *peer != id);
     }
 
     /// Only an ordinary remote pause has an owner pause notice. Controlled peers
@@ -434,7 +532,13 @@ impl Inner {
             Some(PeerPauseReport::AtYourRequest) => None,
             None => {
                 if handle.legacy_control.is_some()
-                    || self.controls.asked.lock().unwrap().contains_key(&id)
+                    || self
+                        .controls
+                        .asked
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .any(|(peer, _)| *peer == id)
                 {
                     None
                 } else {
@@ -497,6 +601,7 @@ impl Inner {
         id: u64,
         state: ControlState,
         now: bool,
+        origin: Option<ControlOrigin>,
     ) {
         let Some(name) = self
             .peers
@@ -514,6 +619,9 @@ impl Inner {
             id,
             state,
             owner: self.owner_id == Some(peer),
+            origin: origin.filter(|origin| {
+                crate::profile::name_ok(&origin.run) && crate::profile::name_ok(&origin.step)
+            }),
         };
         let mut drain = self.controls.drain.lock().unwrap();
         let applied = (|| {
@@ -598,6 +706,7 @@ impl Inner {
                 Some(request.peer),
                 request.state,
                 status.clone(),
+                request.origin.clone(),
             );
         }
         reports.insert(request.peer, (request.id, status.clone()));
@@ -949,6 +1058,7 @@ mod tests {
             id: 5,
             state: ControlState::Offline,
             owner: false,
+            origin: None,
         };
         let mut drain = Some(Drain {
             request,

@@ -18,7 +18,7 @@ use crate::trust::TrustStore;
 use crate::upgrade::{PeerUpdater, Version};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
-const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
+pub(super) const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
 const HISTORY_LIMIT: usize = 100;
 const COMMAND_WAIT: Duration = Duration::from_secs(5);
 pub(super) const UPGRADING: &str = "This agent is installing a Proofkin upgrade; try again shortly";

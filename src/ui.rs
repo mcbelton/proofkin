@@ -30,7 +30,7 @@ use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, Outcome};
 use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::plan::{ANY_SQUAD, Plan, RunCancellation, SquadStore, StepState};
+use crate::plan::{ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore, StepState};
 use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
@@ -123,6 +123,9 @@ struct TaskView {
     /// A team step: its lead hands the work down to its own team (it runs no model).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     team_step: bool,
+    /// An availability step names the peer it controls in `target`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    availability: Option<AvailabilityStep>,
     /// A pull request step: its peer opens the pull request with the work before it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pull_request: bool,
@@ -261,6 +264,8 @@ struct StoredTask {
     approval: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     team_step: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    availability: Option<AvailabilityStep>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pull_request: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +326,7 @@ impl From<&TaskView> for StoredTask {
             after: t.after.clone(),
             approval: t.approval,
             team_step: t.team_step,
+            availability: t.availability,
             pull_request: t.pull_request,
             pull: t.pull.clone(),
             workiq: t.workiq,
@@ -371,6 +377,7 @@ impl StoredTask {
             approval: self.approval,
             owner_approval: false,
             team_step: self.team_step,
+            availability: self.availability,
             pull_request: self.pull_request,
             pull: self.pull,
             workiq: self.workiq,
@@ -2365,6 +2372,7 @@ fn standalone_task(
         approval: false,
         owner_approval: false,
         team_step: false,
+        availability: None,
         pull_request: false,
         pull: None,
         workiq: false,
@@ -2698,10 +2706,16 @@ struct StartedPlan {
 }
 
 /// The target a plan step's task shows before the step starts: its peer or squad and its
-/// folder, or for a `@workiq` step who answers it (`workiq` or `workiq:<agent id>`).
+/// folder, the controlled peer's name for an availability step, or who answers a
+/// `@workiq` step (`workiq` or `workiq:<agent id>`).
 fn first_target(step: &crate::plan::Step) -> String {
     if step.is_workiq() {
         return step.workiq_name();
+    }
+    if step.availability.is_some()
+        && let crate::plan::Target::Peer(name) = &step.target
+    {
+        return name.clone();
     }
     format!(
         "{}{}",
@@ -2714,9 +2728,13 @@ fn first_target(step: &crate::plan::Step) -> String {
 }
 
 /// Names `peer` in the target of plan step `t`, keeping the folder its target already has.
+/// An availability step names the peer it controls, not the boss that runs it.
 /// A `@workiq` step has no folder: its "peer" is who answered it, whose agent id may have
 /// colons of its own.
 fn step_target(t: &TaskView, peer: &str) -> String {
+    if t.availability.is_some() {
+        return t.target.clone();
+    }
     if t.workiq {
         return peer.to_owned();
     }
@@ -2907,7 +2925,9 @@ fn step_view(
         provider: step.provider,
         model: None,
         usage: None,
-        prompt: step.prompt.clone(),
+        prompt: step
+            .availability_line()
+            .unwrap_or_else(|| step.prompt.clone()),
         target: first_target(step),
         status: "waiting",
         output: None,
@@ -2919,6 +2939,7 @@ fn step_view(
         approval: step.approve,
         owner_approval: owner_approval(step),
         team_step: step.team.is_some(),
+        availability: step.availability,
         pull_request: step.pr,
         pull: None,
         workiq: step.is_workiq(),
@@ -5924,6 +5945,7 @@ async fn open_run_pull_request(
         approval: false,
         owner_approval: false,
         team_step: false,
+        availability: None,
         pull_request: true,
         pull: None,
         workiq: false,
@@ -6561,6 +6583,7 @@ mod tests {
             approval: false,
             owner_approval: false,
             team_step: false,
+            availability: None,
             pull_request: false,
             pull: None,
             workiq: false,
@@ -6580,6 +6603,26 @@ mod tests {
             squad: None,
             note: None,
             resumes: None,
+        }
+    }
+
+    #[test]
+    fn availability_step_cards_keep_the_controlled_peer_as_the_target() {
+        let plan = Plan::parse("night offline @belton-devbox now").unwrap();
+        let mut card = step_view(1, 1, &plan.steps[0], None);
+        card.target = step_target(&card, "you");
+        card.status = "done";
+        let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
+        let restored = serde_json::from_value::<StoredTask>(saved)
+            .unwrap()
+            .into_view();
+        for card in [card, restored] {
+            let view = serde_json::to_value(card).unwrap();
+            assert_eq!(view["target"], "belton-devbox");
+            assert_eq!(
+                view["availability"],
+                json!({ "state": "offline", "now": true })
+            );
         }
     }
 

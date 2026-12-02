@@ -480,7 +480,8 @@ function peerState(peer, tasks) {
   if (control) return { kind: "paused", text: control, squad: control, title: control };
   const load = peer.load ?? {};
   const { running = 0, queued = 0, slots = 0, yours = 0, waiting } = load;
-  const own = tasks.filter((t) => t.status === "running" && !t.workiq && t.target.split(":", 1)[0] === peer.name);
+  const own = tasks.filter((t) => t.status === "running" && !t.workiq && !t.availability
+    && t.target.split(":", 1)[0] === peer.name);
   const waits = [
     [waiting?.github, "on GitHub"],
     [waiting?.owner, "for its owner"],
@@ -1491,10 +1492,18 @@ function taskNode(t, planGoing = false) {
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
   const runs = (label) => t.model ? `${label} · ${t.model}` : label;
+  const stepLabel = () => {
+    switch (t.availability?.state) {
+      case "online": return "Bring online";
+      case "paused": return "Pause";
+      case "offline": return t.availability.now ? "Take offline now" : "Take offline";
+    }
+    return t.approval ? "Approval" : t.team_step ? "Team" : t.pull_request ? "Pull request" : runs(providerLabel(t.provider));
+  };
   const title = t.workiq
     ? `${t.step ? `Step ${t.step}` : `#${t.id}`} · ${workiqWho(t.target)}`
     : t.step
-      ? `Step ${t.step} · ${t.approval ? "Approval" : t.team_step ? "Team" : t.pull_request ? "Pull request" : runs(providerLabel(t.provider))} → ${t.target}`
+      ? `Step ${t.step} · ${stepLabel()} → ${t.target}`
       : `#${t.id} · ${runs(providerLabel(t.provider))} → ${t.target}${t.squad ? ` · #${t.squad}` : ""}`;
   // Started by another agent (over MCP or A2A), not in this UI; or a step of a team
   // run this agent leads for a peer.
@@ -5275,8 +5284,9 @@ async function loadAudit() {
         : status.state === "waiting" ? `${e.requested_by} asked to go offline when idle`
         : status.state === "timed_out" ? `${e.requested_by} asked to go offline: not idle within 6 hours`
         : `${e.requested_by} asked to go ${e.state}: ${status.reason}`;
+      const why = e.origin ? ` (asked by plan run ${e.origin.run} step ${e.origin.step})` : "";
       list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text }),
+        el("span", { class: "task-title", text: text + why }),
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }

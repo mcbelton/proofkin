@@ -615,6 +615,7 @@ impl Profile {
                     ControlState::Online
                 },
                 crate::protocol::ControlStatus::Applied,
+                None,
             );
         }
         Ok(())

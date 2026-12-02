@@ -1580,6 +1580,24 @@
       ]
     },
     {
+      "id": "PLAN-AVAIL-1",
+      "area": "plans",
+      "claim": "The plan text editor and Builder read and write `online @peer`, `pause @peer` and `offline @peer [now]` steps. The plan check requires the peer to allow control (except for the boss's own digital workers), and warns if a remote peer is disconnected. The boss sends a control request, not a task, and signs the outcome. Its step card names the action and controlled peer, and its plan chip names the peer. Offline when idle reports the steps left and finishes only once the peer is on standby; offline now stops steps for automatic resume. Other steps wait for the peer to come back online. A schedule can run an availability plan, and the peer's control audit names its run and step.",
+      "tests": [
+        "lib::plan::availability_steps_round_trip_without_a_task",
+        "lib::plan::availability_steps_refuse_bad_targets_options_text_and_reserved_names",
+        "lib::ui::availability_step_cards_keep_the_controlled_peer_as_the_target",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::running_task_cards_show_activity_and_warn_after_ten_minutes_without_events",
+        "control::a_plan_pauses_a_peer_until_an_online_step_brings_it_back",
+        "control::a_plan_waits_for_standby_and_the_peer_audits_the_run_and_step",
+        "control::an_offline_now_plan_stops_work_instead_of_waiting_for_it",
+        "control::the_plan_check_requires_control_permission_and_warns_when_disconnected",
+        "control::a_due_schedule_runs_an_offline_plan",
+        "workers::a_plan_restarts_its_own_digital_worker_after_offline"
+      ]
+    },
+    {
       "id": "NET-7",
       "area": "network",
       "claim": "A dropped connection doesn't fail ordinary tasks at once: they say they are reconnecting, and run once through repeated reconnects and replacements within the task grace (60 s of awake time by default, NET-8), their results arriving over the new connection. A requester that stays gone stops its ordinary tasks with 'stopped: boss was gone for 60 s' (using its name and grace); a TaskCancel says 'cancelled by boss', and the worker's activity reports the same reason. An agent that stops on purpose tells its peers first: the tasks it runs for them fail at once, saying it stopped, and the tasks it gave them are cancelled except steps kept for restart (PLAN-2).",
