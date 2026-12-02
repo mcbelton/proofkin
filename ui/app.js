@@ -439,12 +439,12 @@ function renderMe() {
   const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
   fact("Start at sign-in", me.service
     ? "The sign-in service runs this agent and restarts it after a failure."
-    : el("span", {}, "This copy isn't running under the sign-in service. ",
-      me.service_configured ? ["Check the entry with ",
-        el("code", { text: `proofkin service status ${serviceProfile}` }), ". "] : null,
-      "To set it up, run ",
-      el("code", { text: `proofkin service install ${serviceProfile} -- --ui` }),
-      " on this machine with the options you usually use to start this agent."));
+    : me.service_configured
+      ? el("span", {}, "Set up, but this copy was started by hand. Check it with ",
+        el("code", { text: `proofkin service status ${serviceProfile}` }), ".")
+      : el("span", {}, "Not set up. To start at sign-in and restart after a failure, run ",
+        el("code", { text: `proofkin service install ${serviceProfile} -- --ui` }),
+        " here, with your usual start options after --."));
   fact("Work from peers", el("div", { class: "row-actions" },
     el("span", { role: "status", text: me.standby ? "Offline (standby)" : me.paused ? "Paused" : "Not paused" }),
     el("button", {

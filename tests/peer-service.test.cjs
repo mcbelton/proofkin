@@ -51,6 +51,11 @@ assert.doesNotMatch(text($("#peer-list")), /restarts on its own/);
 
 renderMe();
 assert.match(text($("#facts")), /proofkin service install --profile boss -- --ui/);
+// Set up, but this copy was started by hand: check the entry, not set it up again.
+state.me.service_configured = true;
+renderMe();
+assert.match(text($("#facts")), /proofkin service status --profile boss/);
+assert.doesNotMatch(text($("#facts")), /proofkin service install/);
 state.me.service = true;
 renderMe();
 assert.match(text($("#facts")), /The sign-in service runs this agent/);
