@@ -1128,6 +1128,15 @@ impl Client {
         self.call_offered("list_agents", json!({})).await
     }
 
+    /// Find entries in the organization's catalog, optionally limited to these media types.
+    pub async fn discover(&self, intent: &str, types: &[&str], top: u32) -> Result<ToolResult> {
+        let mut arguments = json!({ "intent": intent, "top": top });
+        if !types.is_empty() {
+            arguments["types"] = json!(types);
+        }
+        self.call_offered("discover", arguments).await
+    }
+
     async fn call_offered(&self, name: &str, arguments: Value) -> Result<ToolResult> {
         self.call_offered_in(&self.context, name, arguments).await
     }

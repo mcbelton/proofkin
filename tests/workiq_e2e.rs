@@ -53,6 +53,8 @@ struct Fake {
     grants: Mutex<Vec<String>>,
     /// The name and arguments of each tool call.
     calls: Mutex<Vec<(String, Value)>>,
+    /// The MCP result for `discover`, set by the catalog test.
+    discover_result: Mutex<Value>,
 }
 
 impl Fake {
@@ -297,7 +299,15 @@ async fn mcp(
             "serverInfo": { "name": "fake-workiq", "version": "0" },
         }),
         "tools/list" => {
-            let tools = ["retrieve", "ask", "list_agents", "fetch", "fetch_blob"].map(|name| {
+            let tools = [
+                "retrieve",
+                "ask",
+                "list_agents",
+                "fetch",
+                "fetch_blob",
+                "discover",
+            ]
+            .map(|name| {
                 let mut schema = json!({ "type": "object" });
                 if name == "ask" {
                     schema["properties"] = json!({
@@ -314,7 +324,11 @@ async fn mcp(
             let arguments = message["params"]["arguments"].clone();
             let call = (name.clone(), arguments.clone());
             fake.calls.lock().unwrap().push(call);
-            tool_answer(&name, &arguments)
+            if name == "discover" {
+                fake.discover_result.lock().unwrap().clone()
+            } else {
+                tool_answer(&name, &arguments)
+            }
         }
         other => panic!("unexpected method {other}"),
     };
@@ -609,6 +623,224 @@ async fn terminal_microsoft_365_ask_follows_up_and_starts_fresh() {
             proofkin::evidence::sha256_hex(question.as_bytes())
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_discover_lists_the_catalog_with_add_commands_and_respects_the_budget() {
+    let (fake, base) = Fake::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let env = Env::new(home.path())
+        .with(TEST_WORKIQ_URL, &base)
+        .with(TEST_ENTRA_URL, &base);
+    let too_long = "x".repeat(1_001);
+    for intent in ["", too_long.as_str()] {
+        let (worked, out) = env
+            .run(&["plugin", "discover", intent, "--profile", "boss"])
+            .await;
+        assert!(
+            !worked && out.contains("intent must be 1 to 1,000 characters"),
+            "{out}"
+        );
+    }
+    for top in ["0", "21"] {
+        let (worked, out) = env
+            .run(&[
+                "plugin",
+                "discover",
+                "review",
+                "--top",
+                top,
+                "--profile",
+                "boss",
+            ])
+            .await;
+        assert!(!worked && out.contains("--top"), "{out}");
+    }
+
+    env.ok(&[
+        "auth",
+        "login",
+        "workiq",
+        "--tenant",
+        "contoso",
+        "--client-id",
+        "app-1",
+        "--device-code",
+        "--profile",
+        "boss",
+    ])
+    .await;
+    env.ok(&["workiq", "budget", "--per-day", "2", "--profile", "boss"])
+        .await;
+
+    // These are only printed, never followed.
+    let mut site = reqwest::Url::parse(&base).unwrap();
+    site.set_scheme("https").unwrap();
+    site.set_host(Some("catalog.example")).unwrap();
+    site.set_port(None).unwrap();
+    let plugin = site
+        .join("team's/reviewer.ZIP?channel=stable#file")
+        .unwrap();
+    let skill = site.join("assets/standup?id=2").unwrap();
+    let card = site.join("tickets.json").unwrap();
+    let unknown = site.join("template.json").unwrap();
+    let mut insecure = site.join("insecure.zip").unwrap();
+    insecure.set_scheme("http").unwrap();
+    let mut userinfo = site.join("private.zip").unwrap();
+    userinfo.set_username("alice").unwrap();
+    let pin = "ab".repeat(32);
+    *fake.discover_result.lock().unwrap() = json!({
+        "structuredContent": {
+            "specVersion": "1.0",
+            "entries": [
+                {
+                    "identifier": "contoso.reviewer",
+                    "type": "APPLICATION/AGENT-PLUGINS+ZIP",
+                    "displayName": "Reviewer",
+                    "description": "Review a pull request.",
+                    "version": "1.2.0",
+                    "publisher": { "displayName": "Contoso" },
+                    "url": plugin.as_str(),
+                    "digest": format!("SHA256:{}", pin.to_ascii_uppercase()),
+                },
+                {
+                    "identifier": "contoso.standup",
+                    "type": "application/agent-skills+zip",
+                    "url": skill.as_str(),
+                    "digest": "sha256:not-a-pin",
+                },
+                {
+                    "identifier": "contoso.tickets",
+                    "type": "application/mcp-server-card+json",
+                    "displayName": "Tickets",
+                    "url": card.as_str(),
+                },
+                {
+                    "identifier": "contoso.guidance",
+                    "type": "application/vnd.microsoft.agent-instructions+json",
+                    "displayName": "Writing guide",
+                    "data": { "instructions": "Not for the listing." },
+                },
+                {
+                    "identifier": "contoso.template",
+                    "type": "application/vnd.contoso.template+json",
+                    "url": unknown.as_str(),
+                },
+                { "type": "application/agent-plugins+zip", "url": plugin.as_str() },
+                { "identifier": "bad-type", "type": "", "data": 1 },
+                { "identifier": "both", "type": "other", "url": unknown.as_str(), "data": {} },
+                { "identifier": "neither", "type": "other" },
+                { "identifier": "insecure", "type": "other", "url": insecure.as_str() },
+                { "identifier": "userinfo", "type": "other", "url": userinfo.as_str() },
+            ],
+        },
+    });
+    let intent = "review and plan the work";
+    let out = env
+        .ok(&[
+            "plugin",
+            "discover",
+            intent,
+            "--top",
+            "20",
+            "--profile",
+            "boss",
+            "--type",
+            "plugin",
+            "--type",
+            "skill",
+            "--type",
+            "mcp",
+            "--type",
+            "instructions",
+        ])
+        .await;
+    let archive = site.join("team%27s/reviewer.ZIP?channel=stable").unwrap();
+    let expected = format!(
+        r#"Work IQ's catalog has 5 entries for "{intent}":
+
+Reviewer (plugin 1.2.0) from Contoso
+  Review a pull request.
+  contoso.reviewer
+  add it: proofkin plugin add '{archive}#sha256={pin}' --profile boss
+
+contoso.standup (skill)
+  contoso.standup
+  add it: proofkin plugin add 'zip:{skill}' --profile boss
+
+Tickets (MCP server card)
+  contoso.tickets
+  Proofkin can't add MCP server card entries yet: {card}
+
+Writing guide (instructions)
+  contoso.guidance
+  Proofkin can't add instructions entries yet: (inline)
+
+contoso.template (application/vnd.contoso.template+json)
+  contoso.template
+  Proofkin can't add application/vnd.contoso.template+json entries yet: {unknown}
+
+6 entries weren't valid AI Catalog entries and aren't shown.
+"#
+    );
+    assert_eq!(out, expected);
+
+    *fake.discover_result.lock().unwrap() = json!({
+        "content": [{ "type": "text", "text": json!({ "specVersion": "0.9", "entries": [] }).to_string() }],
+    });
+    let empty = ["plugin", "discover", "expense reports", "--profile", "boss"];
+    let out = env.ok(&empty).await;
+    assert_eq!(
+        out.trim_end(),
+        concat!(
+            r#"Work IQ's catalog has nothing for "expense reports" for this account. "#,
+            "Your organization makes skills, plugins and MCP servers available in the ",
+            "Microsoft 365 admin center, and chooses who may use them."
+        )
+    );
+    let (worked, out) = env.run(&empty).await;
+    assert!(
+        !worked && out.contains("daily Work IQ budget of 2 calls is used up"),
+        "{out}"
+    );
+    assert_eq!(
+        fake.calls(),
+        vec![
+            (
+                "discover".to_owned(),
+                json!({
+                    "intent": intent, "top": 20, "types": [
+                        "application/agent-plugins+zip", "application/agent-skills+zip",
+                        "application/mcp-server-card+json", "application/vnd.microsoft.agent-instructions+json",
+                    ],
+                })
+            ),
+            (
+                "discover".to_owned(),
+                json!({ "intent": "expense reports", "top": 10 })
+            ),
+        ]
+    );
+
+    let profile = home.path().join("profiles").join("boss");
+    let audit = read(&profile.join(proofkin::workiq::audit::FILE)).unwrap();
+    assert_eq!(audit.len(), 3, "{audit:?}");
+    for (row, outcome) in audit.iter().zip(["ok", "ok", "refused"]) {
+        assert_eq!(
+            (
+                row.tool.as_str(),
+                row.purpose.as_str(),
+                row.audience.as_str()
+            ),
+            ("discover", "command", "local")
+        );
+        assert_eq!(row.outcome, outcome);
+    }
+    assert_eq!(
+        audit[0].query_sha256,
+        proofkin::evidence::sha256_hex(intent.as_bytes())
+    );
+    assert_eq!(audit[0].query_chars, intent.chars().count());
 }
 
 #[tokio::test(flavor = "multi_thread")]

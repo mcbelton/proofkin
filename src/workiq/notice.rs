@@ -100,6 +100,14 @@ impl SignOff {
 /// characters that change how the text around them shows, its secrets redacted, cut to
 /// [`MAX_TITLE_CHARS`] characters.
 pub fn clean(text: &str) -> String {
+    clean_to(text, MAX_TITLE_CHARS)
+}
+
+/// Cleans untrusted text as for a notice, cutting it to at most `max` characters.
+pub fn clean_to(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     let plain: String = text
         .chars()
         .map(|c| {
@@ -112,10 +120,10 @@ pub fn clean(text: &str) -> String {
         .collect();
     // Redacted before it is cut, so a cut never leaves part of a secret unrecognized.
     let (redacted, _) = redact(&one_line(&plain));
-    if redacted.chars().count() <= MAX_TITLE_CHARS {
+    if redacted.chars().count() <= max {
         return redacted;
     }
-    let mut cut: String = redacted.chars().take(MAX_TITLE_CHARS - 1).collect();
+    let mut cut: String = redacted.chars().take(max - 1).collect();
     cut.push('…');
     cut
 }

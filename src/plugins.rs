@@ -1,6 +1,6 @@
 //! Plugins: skills and MCP servers packaged together, imported from a folder, a git
-//! repository or GitHub, in the layouts GitHub Copilot CLI, Claude Code and Agent
-//! Plugins use (`plugin.json`, `.claude-plugin/plugin.json`, `skills/*/SKILL.md`,
+//! repository, GitHub or an HTTPS ZIP archive, in the layouts GitHub Copilot CLI, Claude Code
+//! and Agent Plugins use (`plugin.json`, `.claude-plugin/plugin.json`, `skills/*/SKILL.md`,
 //! `mcp.json` / `.mcp.json`), or picked from a marketplace catalog
 //! (`marketplace.json`).
 //!
@@ -11,28 +11,39 @@
 //! allow and the values (keys, tokens) it needs. Commands, hooks and LSP servers are
 //! listed and left out; hooks never run.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::evidence::sha256_hex;
 use crate::mcp::{Fill, McpInput, McpOrigin, McpServer, McpTemplate};
 use crate::profile::validate_name;
+use crate::redact::redact;
 use crate::shares::ShareStore;
+use crate::upgrade::read_bounded;
+use crate::workiq::client::http_client_builder;
 
 /// The most a plugin may hold (files, bytes), and the longest skill.
 const MAX_FILES: usize = 5_000;
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 64 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Where a plugin comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// A folder on this machine.
     Folder(PathBuf),
+    /// An HTTPS ZIP archive, optionally pinned by its SHA-256 digest.
+    Archive { url: String, sha256: Option<String> },
     /// A git repository (`path`: the plugin's folder inside it).
     Git {
         url: String,
@@ -42,7 +53,57 @@ pub enum Source {
     },
 }
 
-const SOURCE_HELP: &str = "use owner/repo, owner/repo:path/to/plugin, a git URL (https://..., add #path for a folder in it) or a folder on this machine";
+const SOURCE_HELP: &str = "use owner/repo, owner/repo:path/to/plugin, a git URL (https://..., add #path for a folder in it), an HTTPS .zip archive URL or a folder on this machine";
+const ARCHIVE_MARKETPLACE: &str = "a .zip archive holds one plugin, not a marketplace";
+const ARCHIVE_USERINFO: &str = "an archive URL can't include a user name or password";
+
+fn zip_stem(path: &str) -> Option<&str> {
+    let (stem, ext) = path.rsplit_once('.')?;
+    ext.eq_ignore_ascii_case("zip").then_some(stem)
+}
+
+fn has_zip_path(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .and_then(|base| base.split_once("://"))
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .is_some_and(|(_, path)| zip_stem(path).is_some())
+}
+
+fn archive_spec_url(input: &str) -> Option<&str> {
+    let (scheme, rest) = input.split_once(':')?;
+    if scheme.eq_ignore_ascii_case("zip") {
+        return Some(rest);
+    }
+    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && rest.starts_with("//")
+        && has_zip_path(input))
+    .then_some(input)
+}
+
+/// Redacts archive URLs for display without changing the source used on update.
+pub fn display_source(spec: &str) -> Cow<'_, str> {
+    if archive_spec_url(spec.trim()).is_some() {
+        Cow::Owned(redact(spec).0)
+    } else {
+        Cow::Borrowed(spec)
+    }
+}
+
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn archive_url(url: &str) -> Result<Url> {
+    let url = Url::parse(url).context("invalid archive URL")?;
+    ensure!(url.scheme() == "https", "use https:// for archive URLs");
+    ensure!(!has_userinfo(&url), "{ARCHIVE_USERINFO}");
+    Ok(url)
+}
+
+pub(crate) fn is_sha256(pin: &str) -> bool {
+    pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 fn clean_subpath(path: &str) -> Result<Option<String>> {
     let path = path.trim().trim_start_matches("./").trim_matches('/');
@@ -64,6 +125,9 @@ impl Source {
         }
         if Path::new(input).is_dir() {
             return Ok(Source::Folder(PathBuf::from(input)));
+        }
+        if let Some(url) = archive_spec_url(input) {
+            return Self::parse_archive(url);
         }
         let lower = input.to_ascii_lowercase();
         if lower.starts_with("https://")
@@ -108,6 +172,42 @@ impl Source {
         })
     }
 
+    fn parse_archive(input: &str) -> Result<Self> {
+        let (url, fragment) = input
+            .split_once('#')
+            .map_or((input, None), |(url, fragment)| (url, Some(fragment)));
+        archive_url(url)?;
+        let sha256 = fragment
+            .map(|s| {
+                s.strip_prefix("sha256=")
+                    .filter(|pin| is_sha256(pin))
+                    .map(str::to_ascii_lowercase)
+                    .context("an archive URL takes only #sha256= and 64 hexadecimal digits")
+            })
+            .transpose()?;
+        Ok(Source::Archive {
+            url: url.into(),
+            sha256,
+        })
+    }
+
+    /// Applies a pin from `plugin add --sha256`, checking any pin already in the URL.
+    pub fn with_sha256(mut self, flag: Option<&str>) -> Result<Self> {
+        if let Some(flag) = flag {
+            let Source::Archive { sha256, .. } = &mut self else {
+                bail!("--sha256 is for a .zip archive URL");
+            };
+            ensure!(is_sha256(flag), "--sha256 takes 64 hexadecimal digits");
+            let pin = flag.to_ascii_lowercase();
+            ensure!(
+                sha256.as_deref().is_none_or(|old| old == pin),
+                "--sha256 does not match the archive URL's #sha256"
+            );
+            *sha256 = Some(pin);
+        }
+        Ok(self)
+    }
+
     /// The same source, pointing at `sub` inside it (a marketplace's relative entry).
     pub fn join(&self, sub: &str) -> Result<Source> {
         let Some(sub) = clean_subpath(sub)? else {
@@ -115,6 +215,7 @@ impl Source {
         };
         Ok(match self {
             Source::Folder(dir) => Source::Folder(dir.join(&sub)),
+            Source::Archive { .. } => bail!("{ARCHIVE_MARKETPLACE}"),
             Source::Git { url, path, host } => Source::Git {
                 url: url.clone(),
                 path: Some(match path {
@@ -130,6 +231,17 @@ impl Source {
     pub fn spec(&self) -> String {
         match self {
             Source::Folder(dir) => dir.display().to_string(),
+            Source::Archive { url, sha256 } => {
+                let spec = if has_zip_path(url) {
+                    url.clone()
+                } else {
+                    format!("zip:{url}")
+                };
+                match sha256 {
+                    Some(pin) => format!("{spec}#sha256={pin}"),
+                    None => spec,
+                }
+            }
             Source::Git { url, path, host } => {
                 let slug = host.as_ref().and_then(|h| {
                     url.strip_prefix(&format!("https://{h}/"))
@@ -205,11 +317,21 @@ fn inside(root: &Path, sub: Option<&str>) -> Result<PathBuf> {
 }
 
 /// Fetches `source` for review: a folder is read where it is; a git repository is
-/// cloned (shallow) into `staging`, with `creds` for its GitHub host if given.
+/// cloned (shallow) into `staging`, with `creds` for its GitHub host if given;
+/// an archive is downloaded over HTTPS and unpacked into `staging`.
 pub async fn fetch(
     source: &Source,
     staging: &Path,
     creds: Option<&crate::github::GithubCredentials>,
+) -> Result<Fetched> {
+    fetch_with(source, staging, creds, download_archive).await
+}
+
+async fn fetch_with(
+    source: &Source,
+    staging: &Path,
+    creds: Option<&crate::github::GithubCredentials>,
+    download: impl AsyncFnOnce(Url) -> Result<Vec<u8>>,
 ) -> Result<Fetched> {
     match source {
         Source::Folder(dir) => {
@@ -225,6 +347,15 @@ pub async fn fetch(
                 checkout: None,
                 temp: None,
             })
+        }
+        Source::Archive { url, .. } => {
+            let url = archive_url(url)?;
+            let stem = archive_stem(&url);
+            let bytes = download(url).await?;
+            let source = source.clone();
+            let staging = staging.to_path_buf();
+            tokio::task::spawn_blocking(move || stage_archive(source, &staging, &stem, &bytes))
+                .await?
         }
         Source::Git { url, path, host } => {
             std::fs::create_dir_all(staging)?;
@@ -253,7 +384,7 @@ pub async fn fetch(
             {
                 cmd.envs(creds.git_env());
             }
-            let out = tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output())
+            let out = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
                 .await
                 .map_err(|_| anyhow!("fetching {url} took over 3 minutes"))?
                 .context("running git (is git installed?)")?;
@@ -284,6 +415,178 @@ pub async fn fetch(
     }
 }
 
+async fn download_archive(url: Url) -> Result<Vec<u8>> {
+    let shown = redact(url.as_str()).0;
+    async {
+        let http = http_client_builder(FETCH_TIMEOUT)?
+            .user_agent(concat!("proofkin/", env!("CARGO_PKG_VERSION")))
+            .https_only(true)
+            // Don't forward signed URLs as a Referer.
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().scheme() != "https" {
+                    attempt.error("use https:// for archive URLs")
+                } else if has_userinfo(attempt.url()) {
+                    attempt.error(ARCHIVE_USERINFO)
+                } else if attempt.previous().len() > 5 {
+                    attempt.error("too many redirects (at most 5)")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .context("could not build the HTTP client")?;
+        let response = http
+            .get(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        ensure!(status.as_u16() < 400, "HTTP {status}");
+        read_bounded(response, MAX_BYTES as usize).await
+    }
+    .await
+    .map_err(|error| {
+        anyhow!(
+            "couldn't download {shown}: {}",
+            redact(&format!("{error:#}")).0
+        )
+    })
+}
+
+fn windows_archive_name_ok(name: &str) -> bool {
+    // Win32 treats these as aliases, streams or device names rather than ordinary paths.
+    if name.contains(':') || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_lowercase();
+    let port = base
+        .strip_prefix("com")
+        .or_else(|| base.strip_prefix("lpt"));
+    !matches!(
+        base.as_str(),
+        "aux" | "con" | "nul" | "prn" | "conin$" | "conout$"
+    ) && !matches!(
+        port,
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}")
+    )
+}
+
+fn archive_stem(url: &Url) -> String {
+    let name = url.path().rsplit('/').next().unwrap_or_default();
+    let stem = safe_name(zip_stem(name).unwrap_or(name));
+    if stem.is_empty() || (cfg!(windows) && !windows_archive_name_ok(&stem)) {
+        "plugin".to_owned()
+    } else {
+        stem
+    }
+}
+
+fn stage_archive(source: Source, staging: &Path, stem: &str, bytes: &[u8]) -> Result<Fetched> {
+    if let Source::Archive {
+        sha256: Some(expected),
+        ..
+    } = &source
+    {
+        let got = sha256_hex(bytes);
+        ensure!(
+            &got == expected,
+            "the archive's SHA-256 is {got}, not {expected}; nothing was imported"
+        );
+    }
+    std::fs::create_dir_all(staging)?;
+    let temp = staging.join(random_id());
+    std::fs::create_dir(&temp)?;
+    let mut fetched = Fetched {
+        source,
+        root: temp.join(stem),
+        commit: None,
+        checkout: None,
+        temp: Some(temp),
+    };
+    unpack_archive(bytes, &fetched.root, MAX_FILES, MAX_BYTES)?;
+    // A catalog can consist of just `.github/`, which would look like a wrapping folder.
+    let mut has_marketplace = first_file(&fetched.root, MARKETPLACES).is_some();
+    let mut entries = std::fs::read_dir(&fetched.root)?;
+    if let Some(first) = entries.next().transpose()?
+        && entries.next().transpose()?.is_none()
+        && first.file_type()?.is_dir()
+    {
+        fetched.root = first.path();
+        has_marketplace |= first_file(&fetched.root, MARKETPLACES).is_some();
+    }
+    ensure!(
+        !has_marketplace || first_file(&fetched.root, MANIFESTS).is_some(),
+        "{ARCHIVE_MARKETPLACE}"
+    );
+    Ok(fetched)
+}
+
+fn unpack_archive(bytes: &[u8], root: &Path, max_files: usize, max_bytes: u64) -> Result<()> {
+    std::fs::create_dir(root)?;
+    let mut zip =
+        zip::ZipArchive::new(Cursor::new(bytes)).context("couldn't open the .zip archive")?;
+    let (mut files, mut bytes) = (0, 0);
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name_for_error = || {
+            entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()))
+        };
+        ensure!(
+            !entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000),
+            "archive entry {:?} is a symbolic link",
+            name_for_error()
+        );
+        // enclosed_name() can make rooted or drive-prefixed names relative.
+        let path = entry
+            .name()
+            .ok()
+            .filter(|name| {
+                let separator = |byte: &u8| matches!(*byte, b'/' | 0x5c); // slash or backslash
+                let name = name.as_bytes();
+                !name.first().is_some_and(separator)
+                    && !name.split(separator).any(
+                        |part| matches!(part, [drive, b':', ..] if drive.is_ascii_alphabetic()),
+                    )
+            })
+            .and_then(|_| entry.enclosed_name())
+            .filter(|path| {
+                !cfg!(windows)
+                    || path.components().all(|component| match component {
+                        Component::Normal(name) => windows_archive_name_ok(&name.to_string_lossy()),
+                        _ => true,
+                    })
+            })
+            .with_context(|| format!("archive entry {:?} has an unsafe path", name_for_error()))?;
+        let target = root.join(path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(target)?;
+        } else {
+            files += 1;
+            ensure!(
+                files <= max_files,
+                "the archive has more than {max_files} files"
+            );
+            std::fs::create_dir_all(target.parent().context("missing archive entry folder")?)?;
+            let mut file = std::fs::File::create_new(target)?;
+            bytes += io::copy(&mut entry.by_ref().take(max_bytes - bytes), &mut file)?;
+            if bytes == max_bytes && entry.read(&mut [0])? != 0 {
+                bail!("the archive has more than {max_bytes} bytes of files");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Fetched {
     /// The plugin a marketplace entry points to: in the same repository or folder,
     /// or another source.
@@ -303,6 +606,7 @@ impl Fetched {
                         host: host.clone(),
                     },
                     Source::Folder(_) => Source::Folder(base.join(sub)),
+                    Source::Archive { .. } => bail!("{ARCHIVE_MARKETPLACE}"),
                 };
                 let root = inside(base, clean_subpath(sub)?.as_deref())?;
                 let source = match source {
@@ -362,7 +666,7 @@ pub struct Plugin {
     pub description: String,
     /// Which layout it uses (Agent Plugins, Copilot CLI, Claude Code, a skills folder...).
     pub format: String,
-    /// Where it came from (folder, owner/repo[:path] or git URL): updates fetch it again.
+    /// Where it came from (folder, git repository or archive URL): updates fetch it again.
     #[serde(default)]
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -679,15 +983,16 @@ const MARKETPLACES: &[&str] = &[
     "marketplace.json",
 ];
 
+fn first_file(root: &Path, paths: &[&str]) -> Option<PathBuf> {
+    paths.iter().map(|p| root.join(p)).find(|p| p.is_file())
+}
+
 /// What `root` holds: a plugin (with a manifest, or just skills and MCP servers),
 /// or a marketplace catalog.
 pub fn inspect(root: &Path) -> Result<Inspection> {
-    let manifest_path = MANIFESTS.iter().map(|m| root.join(m)).find(|p| p.is_file());
+    let manifest_path = first_file(root, MANIFESTS);
     if manifest_path.is_none()
-        && let Some(market) = MARKETPLACES
-            .iter()
-            .map(|m| root.join(m))
-            .find(|p| p.is_file())
+        && let Some(market) = first_file(root, MARKETPLACES)
     {
         return marketplace(&read_json(&market)?);
     }
@@ -1444,7 +1749,11 @@ pub fn refresh_offers(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+
+    const ZIP_URL: &str = "https://example.com/reviewer.zip";
 
     fn write(dir: &Path, rel: &str, text: &str) {
         let path = dir.join(rel);
@@ -1523,6 +1832,387 @@ mod tests {
         ] {
             assert!(Source::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn archive_sources_round_trip_with_or_without_a_pin() {
+        let upper = "AB01".repeat(16);
+        let lower = upper.to_ascii_lowercase();
+        for (prefix, url) in [
+            ("", "https://example.com/files/reviewer.ZiP?version=1"),
+            ("zip:", "https://example.com/download?name=reviewer.zip"),
+        ] {
+            for pin in [None, Some(upper.as_str())] {
+                let suffix = pin.map_or_else(String::new, |p| format!("#sha256={p}"));
+                let spec = format!("{prefix}{url}{suffix}");
+                let source = Source::parse(&spec).unwrap();
+                assert_eq!(
+                    source,
+                    Source::Archive {
+                        url: url.into(),
+                        sha256: pin.map(|_| lower.clone()),
+                    }
+                );
+                assert_eq!(
+                    source.spec(),
+                    format!("{prefix}{url}{}", suffix.to_ascii_lowercase())
+                );
+                assert_eq!(Source::parse(&source.spec()).unwrap(), source);
+            }
+        }
+        assert_eq!(
+            Source::parse(&format!("zip:{ZIP_URL}")).unwrap().spec(),
+            ZIP_URL
+        );
+        for git in [
+            "https://example.com/download?name=reviewer.zip",
+            "https://example.zip",
+        ] {
+            assert!(matches!(Source::parse(git).unwrap(), Source::Git { .. }));
+        }
+    }
+
+    #[test]
+    fn archive_sources_refuse_http_userinfo_and_bad_fragments() {
+        for spec in [
+            "http://example.com/reviewer.zip",
+            "zip:http://example.com/download",
+        ] {
+            assert_eq!(
+                Source::parse(spec).unwrap_err().to_string(),
+                "use https:// for archive URLs"
+            );
+        }
+        for spec in [
+            "https://alice@example.com/reviewer.zip",
+            "zip:https://:unused@example.com/download",
+        ] {
+            assert_eq!(
+                Source::parse(spec).unwrap_err().to_string(),
+                "an archive URL can't include a user name or password"
+            );
+        }
+        for suffix in [
+            "#",
+            "#skill",
+            "#sha256=1234",
+            &format!("#sha256={}", "z".repeat(64)),
+        ] {
+            assert_eq!(
+                Source::parse(&format!("{ZIP_URL}{suffix}"))
+                    .unwrap_err()
+                    .to_string(),
+                "an archive URL takes only #sha256= and 64 hexadecimal digits"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_source_displays_redact_signed_urls_without_changing_the_spec() {
+        let input = format!("{ZIP_URL}?sig={}", "x".repeat(44));
+        let spec = Source::parse(&input).unwrap().spec();
+        assert_eq!(spec, input);
+        assert_eq!(
+            display_source(&spec).into_owned(),
+            format!("{ZIP_URL}?sig=[REDACTED:azure-sas]")
+        );
+    }
+
+    #[test]
+    fn the_sha256_flag_only_pins_archives_and_must_agree_with_the_fragment() {
+        let pin = "CAFE".repeat(16);
+        let spec = format!("{ZIP_URL}#sha256={}", pin.to_ascii_lowercase());
+        let archive = Source::parse(ZIP_URL).unwrap();
+        let pinned = archive.clone().with_sha256(Some(&pin)).unwrap();
+        assert_eq!(pinned.spec(), spec);
+        assert_eq!(pinned.clone().with_sha256(Some(&pin)).unwrap(), pinned);
+        assert!(
+            pinned
+                .with_sha256(Some(&"0".repeat(64)))
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        for invalid in ["abc", &"z".repeat(64)] {
+            assert_eq!(
+                archive
+                    .clone()
+                    .with_sha256(Some(invalid))
+                    .unwrap_err()
+                    .to_string(),
+                "--sha256 takes 64 hexadecimal digits"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for spec in ["acme/tools", dir.path().to_str().unwrap()] {
+            assert_eq!(
+                Source::parse(spec)
+                    .unwrap()
+                    .with_sha256(Some(&pin))
+                    .unwrap_err()
+                    .to_string(),
+                "--sha256 is for a .zip archive URL"
+            );
+        }
+    }
+
+    fn archive_writer(files: &[(&str, &str)]) -> zip::ZipWriter<Cursor<Vec<u8>>> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for &(name, text) in files {
+            if name.ends_with('/') {
+                archive.add_directory(name, options).unwrap();
+            } else {
+                archive.start_file(name, options).unwrap();
+                archive.write_all(text.as_bytes()).unwrap();
+            }
+        }
+        archive
+    }
+
+    fn archive_bytes(files: &[(&str, &str)]) -> Vec<u8> {
+        archive_writer(files).finish().unwrap().into_inner()
+    }
+
+    async fn fetch_zip(source: &Source, store: &PluginStore, bytes: Vec<u8>) -> Result<Fetched> {
+        fetch_with(source, &store.staging(), None, async move |url: Url| {
+            assert!(url.fragment().is_none(), "the pin isn't sent to the server");
+            Ok(bytes)
+        })
+        .await
+    }
+
+    fn assert_staging_empty(store: &PluginStore) {
+        let staging = store.staging();
+        assert!(!staging.exists() || std::fs::read_dir(staging).unwrap().next().is_none());
+    }
+
+    fn assert_nothing_imported(store: &PluginStore) {
+        assert!(!store.index_path().exists());
+        assert!(!store.plugin_dir("reviewer").exists());
+        assert_staging_empty(store);
+    }
+
+    #[tokio::test]
+    async fn an_agent_plugins_archive_imports_its_skill_and_mcp_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let bytes = archive_bytes(&[
+            (
+                "plugin.json",
+                r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"deploy-kit"}"#,
+            ),
+            ("skills/a/SKILL.md", "Check the deployment."),
+            (
+                "mcp.json",
+                r#"{"mcpServers":{"cloud":{"type":"streamable-http","url":"https://c.example.com/mcp"}}}"#,
+            ),
+            ("hooks/hooks.json", "{}"),
+        ]);
+        let fetched = fetch_zip(&Source::parse(ZIP_URL).unwrap(), &store, bytes)
+            .await
+            .unwrap();
+        let plugin = store.install(&fetched, None).unwrap();
+        assert_eq!(plugin.name, "deploy-kit");
+        assert_eq!(plugin.format, "Agent Plugins");
+        assert_eq!(plugin.skills.len(), 1);
+        assert_eq!(plugin.skills[0].name, "a");
+        assert_eq!(plugin.skills[0].path, "skills/a/SKILL.md");
+        assert_eq!(
+            plugin.mcp["cloud"].url.as_deref(),
+            Some("https://c.example.com/mcp")
+        );
+        assert!(
+            plugin
+                .notes
+                .iter()
+                .any(|note| note.contains("hooks (they never run here)"))
+        );
+        drop(fetched);
+        assert_staging_empty(&store);
+        let installed_skill = store.plugin_dir("deploy-kit").join("skills/a/SKILL.md");
+        assert_eq!(
+            std::fs::read_to_string(installed_skill).unwrap(),
+            "Check the deployment."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_folder_in_an_archive_names_the_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let bytes = archive_bytes(&[("review/SKILL.md", "Review the changes.")]);
+        let fetched = fetch_zip(&Source::parse(ZIP_URL).unwrap(), &store, bytes)
+            .await
+            .unwrap();
+        let plugin = store.install(&fetched, None).unwrap();
+        assert_eq!(plugin.name, "review");
+        assert_eq!(plugin.skills.len(), 1);
+        assert_eq!(plugin.skills[0].path, "SKILL.md");
+    }
+
+    #[tokio::test]
+    async fn a_root_skill_in_an_archive_uses_the_archive_name() {
+        for (spec, name) in [
+            (
+                "https://example.com/tools/Team-Review.ZIP?version=2",
+                "team-review",
+            ),
+            ("zip:https://example.com/download", "download"),
+            ("https://example.com/.zip", "plugin"),
+            #[cfg(windows)]
+            ("https://example.com/NUL.zip", "plugin"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PluginStore::new(dir.path());
+            let bytes = archive_bytes(&[("SKILL.md", "Review the changes.")]);
+            let fetched = fetch_zip(&Source::parse(spec).unwrap(), &store, bytes)
+                .await
+                .unwrap();
+            let plugin = store.install(&fetched, None).unwrap();
+            assert_eq!(plugin.name, name);
+            assert_eq!(plugin.skills.len(), 1);
+            assert_eq!(plugin.skills[0].name, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_pin_must_match_before_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let bytes = archive_bytes(&[("SKILL.md", "Review the changes.")]);
+        let got = sha256_hex(&bytes);
+        let expected = sha256_hex(b"different bytes");
+        let wrong = Source::parse(&format!("{ZIP_URL}#sha256={expected}")).unwrap();
+        let error = fetch_zip(&wrong, &store, bytes.clone()).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("the archive's SHA-256 is {got}, not {expected}; nothing was imported")
+        );
+        assert_nothing_imported(&store);
+        let spec = format!("{ZIP_URL}#sha256={got}");
+        let fetched = fetch_zip(&Source::parse(&spec).unwrap(), &store, bytes)
+            .await
+            .unwrap();
+        let plugin = store.install(&fetched, None).unwrap();
+        assert_eq!(plugin.source, spec);
+        assert!(store.plugin_dir("reviewer").join("SKILL.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn archives_refuse_unsafe_paths_and_links_and_leave_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let source = Source::parse(ZIP_URL).unwrap();
+        let skill = ("SKILL.md", "Review the changes.");
+        let mut linked = archive_writer(&[skill]);
+        linked
+            .add_symlink("link", "SKILL.md", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let archive_bytes = |files: &[(&'static str, &str); 2]| (archive_bytes(files), files[1].0);
+        for ((bytes, name), reason) in [
+            (
+                archive_bytes(&[skill, ("../evil", "ignored")]),
+                "has an unsafe path",
+            ),
+            (
+                archive_bytes(&[skill, ("/abs", "ignored")]),
+                "has an unsafe path",
+            ),
+            (
+                (linked.finish().unwrap().into_inner(), "link"),
+                "is a symbolic link",
+            ),
+        ] {
+            let err = fetch_zip(&source, &store, bytes).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(r#"archive entry "{name}" {reason}"#)
+            );
+            assert_nothing_imported(&store);
+        }
+    }
+
+    #[test]
+    fn archive_limits_count_files_and_bytes_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive_bytes(&[("docs/", ""), ("a", "abc"), ("b", "de")]);
+        unpack_archive(&archive, &dir.path().join("exact"), 2, 5).unwrap();
+
+        let root = dir.path().join("too-many-files");
+        let err = unpack_archive(&archive, &root, 1, 5).unwrap_err();
+        assert_eq!(err.to_string(), "the archive has more than 1 files");
+        assert!(!root.join("b").exists());
+
+        let root = dir.path().join("too-many-bytes");
+        let err = unpack_archive(&archive, &root, 2, 4).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the archive has more than 4 bytes of files"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "abc");
+        assert_eq!(std::fs::read_to_string(root.join("b")).unwrap(), "d");
+    }
+
+    #[tokio::test]
+    async fn an_archive_marketplace_is_refused_and_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let source = Source::parse(ZIP_URL).unwrap();
+        for path in [
+            "marketplace.json",
+            ".github/plugin/marketplace.json",
+            "catalog/.github/plugin/marketplace.json",
+        ] {
+            let bytes = archive_bytes(&[(
+                path,
+                r#"{"name":"acme","plugins":[{"name":"review","source":"./plugins/review"}]}"#,
+            )]);
+            let err = fetch_zip(&source, &store, bytes).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "a .zip archive holds one plugin, not a marketplace"
+            );
+            assert_nothing_imported(&store);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_update_rechecks_its_saved_pin_and_keeps_the_installed_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let original = archive_bytes(&[("SKILL.md", "Original instructions.")]);
+        let expected = sha256_hex(&original);
+        let source = Source::parse(ZIP_URL)
+            .unwrap()
+            .with_sha256(Some(&expected))
+            .unwrap();
+        let fetched = fetch_zip(&source, &store, original).await.unwrap();
+        store.install(&fetched, None).unwrap();
+        drop(fetched);
+        let installed_index = std::fs::read(store.index_path()).unwrap();
+
+        let changed = archive_bytes(&[("SKILL.md", "Changed instructions.")]);
+        let got = sha256_hex(&changed);
+        let update = async {
+            let old = store.get("reviewer")?;
+            let fetched = fetch_zip(&Source::parse(&old.source)?, &store, changed).await?;
+            let mut shares = ShareStore::with_data(dir.path().join("data"));
+            store.update(&old.name, &fetched, &mut shares)
+        }
+        .await;
+        assert_eq!(
+            update.unwrap_err().to_string(),
+            format!("the archive's SHA-256 is {got}, not {expected}; nothing was imported")
+        );
+        assert_eq!(std::fs::read(store.index_path()).unwrap(), installed_index);
+        let installed = store.plugin_dir("reviewer").join("SKILL.md");
+        assert_eq!(
+            std::fs::read_to_string(installed).unwrap(),
+            "Original instructions."
+        );
+        assert_staging_empty(&store);
     }
 
     #[test]

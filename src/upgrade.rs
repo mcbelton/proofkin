@@ -423,7 +423,7 @@ async fn download(http: &Client, asset: &Asset, limit: usize) -> Result<Vec<u8>>
     .with_context(|| format!("could not download {}; nothing was changed", asset.name))
 }
 
-async fn read_bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(
         response
             .content_length()

@@ -102,7 +102,7 @@ function buildPluginsPanel() {
     },
   },
   field("Where is the plugin?", source,
-    "A folder on this machine, a GitHub repository (owner/repo, or owner/repo:path/to/plugin) or a git URL. GitHub Copilot CLI, Claude Code and Agent Plugins layouts and marketplaces work; private GitHub repositories use this profile's GitHub sign-in."),
+    "A folder on this machine, a GitHub repository (owner/repo, or owner/repo:path/to/plugin), a git URL, or an HTTPS ZIP archive. GitHub Copilot CLI, Claude Code and Agent Plugins layouts and marketplaces work; private GitHub repositories use this profile's GitHub sign-in."),
   el("p", { class: "form-error", id: "plugin-error", role: "alert" }),
   el("div", { class: "form-actions" }, fetchBtn));
   $("#panel-plugins").replaceChildren(
