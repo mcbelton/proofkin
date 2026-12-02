@@ -10006,6 +10006,20 @@ fn peer_cards_and_local_settings_show_the_sign_in_service() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+#[test]
+fn the_page_says_when_it_cant_reach_the_agent() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("api_errors.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the web UI request tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
 /// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
 /// own named any, saved before `#any` was built in, says it hides it and offers only Remove);
