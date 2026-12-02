@@ -90,6 +90,12 @@ function factoryLatest(a) {
   return `Evaluation ${label.toLowerCase()}${recommended}`;
 }
 
+/// Keyed by its publisher (this agent, unless it was imported) and name: the same agent
+/// looks the same in its publisher's list, the catalog, its dialog and where it was imported.
+function factoryAvatar(a) {
+  return avatar({ key: `agent:${a.imported?.publisher_id ?? state.me?.id}/${a.name}`, kind: "factory" });
+}
+
 function factoryNode(a) {
   const problems = a.errors || a.warnings
     ? [a.errors ? factoryPlural(a.errors, "error", "errors") : null, a.warnings ? factoryPlural(a.warnings, "warning", "warnings") : null].filter(Boolean).join(" · ")
@@ -112,9 +118,7 @@ function factoryNode(a) {
       ? el("span", { class: "badge neutral", title: `Published ${a.publication.versions.join(", ")} to ${a.publication.peers.join(", ")}`, text: `Published to ${factoryPlural(a.publication.peers.length, "peer", "peers")}` }) : null,
   ].filter(Boolean);
   return el("li", { class: "factory-agent", "data-agent": a.name },
-    // Keyed by its publisher (this agent, unless it was imported) and name: the same agent
-    // looks the same in its publisher's list, the catalog and where it was imported.
-    avatar({ key: `agent:${a.imported?.publisher_id ?? state.me?.id}/${a.name}`, kind: "factory" }),
+    factoryAvatar(a),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: a.name }),
         el("span", { class: `status ${a.state === "active" ? "done" : "waiting"}`, text: stateLabel })),
@@ -248,7 +252,7 @@ async function refreshFactoryAgent(force = true) {
   if (factoryState.open !== name) return;
   factoryState.agent = agent;
   factoryState.draft = draft;
-  $("#factory-agent-h").textContent = agent.title ? `${agent.name} · ${agent.title}` : agent.name;
+  $("#factory-agent-h").replaceChildren(factoryAvatar(agent), agent.title ? `${agent.name} · ${agent.title}` : agent.name);
   // Only what changed is drawn again: what the owner typed, picked or was shown stays.
   const draftChanged = force || JSON.stringify(draft) !== before.draft;
   const runningChanged = force || (factoryRunning()?.id ?? null) !== before.running;
@@ -339,11 +343,12 @@ function renderFactoryOverview() {
     onclick: (e) => checkFactoryFolders(e.currentTarget, result),
   }, "Check in its folders");
   panel.replaceChildren(facts,
-    el("h3", { text: "What it must do" }), requirements,
+    el("div", { class: "factory-section" }, el("h3", { text: "What it must do" }), requirements),
     ...(draft ? [
-      el("div", { class: "card-head" }, el("h3", { text: "Problems" }), check),
-      el("p", { class: "muted small", text: "Errors keep it from being built and evaluated; warnings point to less power it could ask for. Checking resolves what it asks for in the folders it is deployed to, and grants nothing." }),
-      factoryProblems(draft.problems), result,
+      el("div", { class: "factory-section" },
+        el("div", { class: "card-head" }, el("h3", { text: "Problems" }), check),
+        el("p", { class: "muted small", text: "Errors keep it from being built and evaluated; warnings point to less power it could ask for. Checking resolves what it asks for in the folders it is deployed to, and grants nothing." }),
+        factoryProblems(draft.problems), result),
     ] : [el("p", { class: "muted small", text: "Its files are its publisher's, exactly: it isn't edited here. Share says where it stands." })]),
     factoryLifecycle(agent));
 }

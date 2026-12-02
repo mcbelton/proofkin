@@ -455,6 +455,7 @@ textarea { resize: vertical; }
 .factory-panel h3 { font-size: 13px; margin: 0; }
 /* On a phone its seven tabs wrap rather than run past the dialog. */
 #factory-agent-dialog .tabs { flex-wrap: wrap; }
+#factory-agent-h { display: flex; align-items: center; gap: 8px; }
 #factory-new-progress:empty { display: none; }
 .factory-panel .card-head { margin: 0; }
 .factory-requirements { margin: 0; padding-left: 20px; font-size: 13px; display: grid; gap: 4px; }
@@ -521,8 +522,12 @@ textarea { resize: vertical; }
 .factory-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .factory-actions.start, .factory-lifecycle .factory-actions { justify-content: flex-start; }
 .factory-actions .btn.small { align-self: center; }
-.factory-lifecycle { display: flex; flex-direction: column; gap: 8px; }
-.factory-lifecycle > p { margin: 0; }
+/* A heading with what goes under it, closer together than the panel's sections. */
+.factory-lifecycle, .factory-section { display: flex; flex-direction: column; gap: 8px; }
+.factory-lifecycle > p, .factory-section > p, .factory-panel > p { margin: 0; }
+#factory-check-result:empty { display: none; }
+/* Nothing to say yet: no gap of the panel's for an empty estimate or error line. */
+#factory-estimate:empty, .factory-panel > .form-error:empty { display: none; }
 .factory-history { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; display: grid; gap: 3px; }
 .factory-history-box summary, .factory-release-details summary, .factory-own-answer summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
 .factory-own-answer { display: flex; flex-direction: column; gap: 6px; margin: 2px 0; padding: 8px 10px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--accent-soft); }
