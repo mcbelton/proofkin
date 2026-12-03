@@ -3445,7 +3445,14 @@ restarts, until the tab goes unused for 7 days or the profile forgets that sign-
 The agent reuses the profile's UI port after the first start unless you choose a
 new one with `--ui-port`. If another program has taken that port, the agent uses a free
 one and says so. If the port changes, open the current link to use the new
-address. Tabs opened with an older version need the new link once.
+address. Tabs opened before the UI kept sign-ins across restarts need the new link once.
+
+When a tab reconnects after its agent restarts on a different Proofkin version, it
+reloads to use the updated UI. If you have unsaved text in a message, the plan editor,
+or an open dialog, the tab keeps it and shows the new version with a **Reload** button.
+Finish editing first, or choose **Reload** and confirm that you want to discard the text.
+A restart on the same version refreshes the tab's state without reloading the page.
+Tabs opened before this feature was added need one manual reload to get it.
 
 To sign out every tab, run `proofkin open --sign-out --profile me`, even if the agent
 is stopped. It says how many sign-ins it forgot. Removing the profile's

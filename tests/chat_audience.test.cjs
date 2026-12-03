@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const ui = path.join(path.dirname(__dirname), "ui");
 const page = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-assert(page.includes('<script src="/chat-audience.js" defer>'));
+assert(page.includes('<script src="/chat-audience.js?v={{version}}" defer>'));
 const code = fs.readFileSync(path.join(ui, "chat-audience.js"), "utf8");
 const { selectAll, privateMessage } = vm.runInNewContext(code + ";chatAudience");
 

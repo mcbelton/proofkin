@@ -96,6 +96,15 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .skip-link { position: absolute; left: 8px; top: -40px; padding: 8px 12px; background: var(--accent); color: var(--on-accent); border-radius: var(--radius-sm); z-index: 10; }
 .skip-link:focus { top: 8px; }
 
+.update-banner {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 8px 12px;
+  background: var(--info-soft); border: 1px solid var(--border);
+}
+dialog[open]:has(> .update-banner:not([hidden])) { display: flex; flex-direction: column; }
+dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { min-height: 0; }
+
 /* Top bar */
 .topbar {
   display: flex; align-items: center; gap: 16px;

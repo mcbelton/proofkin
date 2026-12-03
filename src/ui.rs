@@ -773,6 +773,7 @@ impl Shared {
             "can_invite": self.can_invite,
             "short": self.agent.id().fmt_short().to_string(),
             "profile": self.info.profile.name,
+            "version": env!("CARGO_PKG_VERSION"),
             "network": match self.info.network { Network::Internet => "internet", Network::Local => "local" },
             "relay": addr.relay_urls().next().map(|u| u.to_string()),
             "serving": self.info.serving,
@@ -1915,7 +1916,9 @@ async fn forward_keep_awake(
 async fn ui_page(State(s): State<AppState>) -> Response {
     asset(
         "text/html; charset=utf-8",
-        INDEX_HTML.replace("{{profile}}", &s.info.profile.name),
+        INDEX_HTML
+            .replace("{{version}}", env!("CARGO_PKG_VERSION"))
+            .replace("{{profile}}", &s.info.profile.name),
     )
 }
 
