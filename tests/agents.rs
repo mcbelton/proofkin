@@ -3279,8 +3279,8 @@ async fn check_baseline_failure(attempts: u32) {
     let command = if cfg!(windows) {
         format!(
             concat!(
-                r#"if exist feature.txt (echo changed>>"{log}") "#,
-                r#"else (git rev-parse HEAD>>"{log}") & "#,
+                r#"(if exist feature.txt (echo changed>>"{log}") "#,
+                r#"else (git rev-parse HEAD>>"{log}")) & "#,
                 "echo error: worker setup & exit /b 1",
             ),
             log = log.display(),
