@@ -70,7 +70,7 @@ function confirmDialog({ title, body, confirm = "Confirm", danger = false, focus
   $("#confirm-body").textContent = body;
   const ok = $("#confirm-ok");
   ok.textContent = confirm;
-  ok.classList.toggle("danger", danger);
+  ok.classList.toggle("danger-fill", danger);
   ok.classList.toggle("primary", !danger);
   dialog.returnValue = "";
   return new Promise((resolve) => {

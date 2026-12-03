@@ -286,6 +286,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       cancel.focus();
       const cancelling = fire(cancel, "click");
       focusIs($("#confirm-cancel"));
+      assert.ok($("#confirm-ok").matches(".btn.danger-fill"));
       inOrder($("#confirm-dialog"), "#confirm-cancel", "#confirm-ok");
       audit($("#confirm-dialog"));
       await fire($("#confirm-cancel"), "click");
