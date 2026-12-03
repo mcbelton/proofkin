@@ -48,7 +48,7 @@ Use the CSS custom properties in `ui/app.css`; never hard-code colors.
 | `--bg`, `--surface`, `--surface-2`, `--surface-3` | page, cards, insets, chips |
 | `--text`, `--muted` | body text, secondary text (contrast at least 4.5:1 on its surface) |
 | `--accent`, `--accent-soft` | primary actions, links, selection |
-| `--success`, `--warn`, `--danger` (and their `-soft`) | status only, always with a word or icon |
+| `--success`, `--info`, `--warn`, `--danger` (and their `-soft`) | status only, always with a word or icon |
 | `--radius`, `--radius-sm` | cards and dialogs, controls |
 | `--font`, `--mono` | text; identifiers, commands, plan text |
 
@@ -63,9 +63,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   runs, the button is disabled and says so ("Importing…").
 - **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
   Skipped, Cancelled. Text always, color second. Running means work happens for it now
-  (a model or a check); a step that only waits for something outside its peer (GitHub, the
-  merge, a person, a sign-off), or for a free task slot on it, says Waiting, with what for
-  in its tooltip.
+  (a model or a check). A step that hasn't started says Waiting in gray. When a step
+  is underway but only waits, its badge and the chip's accessible name say what it waits
+  for: teal for GitHub, the merge, a retry, another peer, or a free slot; amber for a
+  person or a sign-off. The badge's tooltip keeps the details.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
   the item, not hidden in menus. A peer's title line is its name and what it is doing (its

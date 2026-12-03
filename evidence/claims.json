@@ -1611,7 +1611,7 @@
     {
       "id": "LIVE-5",
       "area": "live status",
-      "claim": "A pull request step says whether its peer works on it or waits for something outside it. Its progress marks a wait for GitHub (its checks on a named head, a requested review, or what GitHub reports), the merge, a person (a check or conflict that needs one, open review threads, or a branch behind its base) or a sign-off; peers that don't mark waits show as running, as before. Maintenance rounds say which they are: CI fix N of M with the failed check, review round N of M, or a conflict update with the base and its commit. After a round pushes, the step waits for GitHub's checks on that commit and carries the round's report as posted on the pull request. The step says who merges: the boss on its own (plan_merge auto without merge=owner), or the owner. The web UI's card says Waiting and what for instead of Running (as it does for a step queued for a free task slot on its peer, and for an availability step while its peer finishes its work before going offline), since when by the boss's clock, shows the model's activity only while one works, and folds the last round's report; plan cards count such steps as waiting.",
+      "claim": "A pull request step says whether its peer works on it or waits for something outside it. Its progress marks a wait for GitHub (its checks on a named head, a requested review, or what GitHub reports), the merge, a person (a check or conflict that needs one, open review threads, or a branch behind its base) or a sign-off; peers that don't mark waits show as running, as before. Maintenance rounds say which they are: CI fix N of M with the failed check, review round N of M, or a conflict update with the base and its commit. After a round pushes, the step waits for GitHub's checks on that commit and carries the round's report as posted on the pull request. The step says who merges: the boss on its own (plan_merge auto without merge=owner), or the owner. The web UI's card says what it waits for instead of Running (as it does for a step queued for a free task slot on its peer, and for an availability step while its peer finishes its work before going offline), since when by the boss's clock, shows the model's activity only while one works, folds the last round's report, and colors a step waiting on GitHub, the merge, a retry or a free slot (teal) apart from one waiting for a person or a sign-off (amber), with the wait named in its badge. Plan cards count such steps as waiting. A peer that only waits uses the same colors: teal for GitHub or its team, amber if it waits for its owner.",
       "tests": [
         "pull_reviews::ci_fix_rounds_say_which_they_are_and_then_wait_for_checks_on_their_push",
         "pull_reviews::a_ci_fix_reports_live_model_activity_until_the_run_ends",
@@ -1620,6 +1620,7 @@
         "pull_reviews::merge_owner_and_default_owner_mode_do_not_ask_github_to_merge",
         "pull_updates::pull_request_steps_keep_their_branches_mergeable_or_report_what_needs_a_person",
         "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
+        "ui::peer_badges_show_work_waiting_outside_task_slots",
         "control::a_plan_waits_for_standby_and_the_peer_audits_the_run_and_step"
       ]
     },

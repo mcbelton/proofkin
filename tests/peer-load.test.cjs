@@ -42,23 +42,33 @@ assert(title.includes("step open-pr: pull request #648: waiting for GitHub check
 assert(!title.includes("finished") && !title.includes("elsewhere"));
 show({ ...idle, queued: 1 }, [], "busy", "0/2 busy · 1 queued", "0 running · 1 queued");
 
-for (const [kind, where] of [["github", "on GitHub"], ["owner", "for its owner"], ["team", "on its team"]]) {
+for (const [kind, where, wait] of [
+  ["github", "on GitHub", "external"], ["owner", "for its owner", "person"], ["team", "on its team", "external"],
+]) {
   const load = { ...idle, waiting: { [kind]: 1 } };
   assert(show(load, [], "waiting", `waiting ${where}`).includes(`1 waiting ${where}`));
-  assert.equal(loadBadge({ ...peer, load }).class, "badge waiting");
+  const badge = loadBadge({ ...peer, load });
+  assert.equal(badge.class, "badge waiting");
+  assert.equal(badge["data-wait"], wait);
   show({ ...idle, waiting: { [kind]: 2 } }, [], "waiting", `2 waiting ${where}`);
 }
-const mixed = show({ ...idle, waiting: { github: 1, team: 2 } }, [], "waiting", "3 waiting");
+const mixedLoad = { ...idle, waiting: { github: 1, team: 2 } };
+const mixed = show(mixedLoad, [], "waiting", "3 waiting");
 assert(mixed.includes("1 waiting on GitHub"));
 assert(mixed.includes("2 waiting on its team"));
 assert(!mixed.includes("#648"), "another requester's work is only shown as counts");
+assert.equal(loadBadge({ ...peer, load: mixedLoad })["data-wait"], "external");
+const needsOwner = { ...mixedLoad, waiting: { ...mixedLoad.waiting, owner: 1 } };
+assert.equal(loadBadge({ ...peer, load: needsOwner })["data-wait"], "person", "an owner wait takes priority");
 
 assert(show(idle, [openPr], "waiting", "waiting").includes(`step open-pr: ${openPr.progress.text}`));
 assert(show(null, [openPr], "waiting", "waiting").includes("step open-pr"));
 state.tasks = [openPr];
 assert.equal(loadBadge({ ...peer, load: idle }).text, "waiting");
+assert.equal(loadBadge({ ...peer, load: idle })["data-wait"], null, "an inferred wait has no reported cause");
 state.tasks = [{ ...openPr, progress: { text: "fixing CI" } }];
 assert(loadBadge({ ...peer, load: busy }).title.includes("step open-pr: fixing CI"));
+assert.equal(loadBadge({ ...peer, load: busy })["data-wait"], null, "a busy peer is not only waiting");
 
 const paused = { ...idle, paused: true, running: 1, waiting: { github: 1 } };
 assert(show(paused, [openPr], "paused", "paused · finishing 2").startsWith("Paused by its owner"));

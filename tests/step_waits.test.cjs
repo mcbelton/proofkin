@@ -1,15 +1,15 @@
-// A pull request step's card (taskNode in ui/app.js) says whether its peer works on it or it
-// waits for something outside the peer (#713): the badge, the status line, the activity line
-// only while a model works and "waiting since" while it waits, and its last round's report.
+// A step's badge and chip name and color its wait (#764); the pull request card also
+// says when the wait started and shows its last round's report (#713).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const app = fs.readFileSync(path.join(path.dirname(__dirname), "ui", "app.js"), "utf8");
+const ui = path.join(path.dirname(__dirname), "ui");
+const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
-const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitingTitle", "statusNode",
-  "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode"].map((name) => {
+const declarations = ["el", "progressParts", "taskActivityNode", "shownStatus", "waitKind", "taskWait", "waitingTitle",
+  "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode", "planNode"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
   assert.ok(body, `app.js defines ${name}`);
@@ -27,6 +27,7 @@ class Node {
     this.text = text;
     this.children = [];
     this.attrs = {};
+    this.style = {};
   }
   set textContent(text) { this.text = text; }
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
@@ -34,16 +35,18 @@ class Node {
   setAttribute(name, value) { this.attrs[name] = value; }
   addEventListener() {}
 }
-const card = vm.runInNewContext(
-  [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();", ...declarations, "taskNode"].join(eol), {
+const { taskNode: card, planNode } = vm.runInNewContext(
+  [constant("STATUS_TEXT"), constant("WAITING_ON"), "const openRounds = new Set();", ...declarations,
+    "({ taskNode, planNode })"].join(eol), {
     Node,
-    state: { runs: [] },
+    state: { tasks: [], runs: [] }, openPlans: new Map(),
     document: {
       createElement: (tag) => new Node(tag),
       createTextNode: (text) => new Node(null, text),
     },
     stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
     promptNode: () => null, reviewText: () => "",
+    resumeOffer: () => ({}), resumeCardLine: () => null, ICONS: {}, icon: () => null,
     externalLink: (href, text) => new Node("a", text),
     renderMarkdown: (text) => new Node("markdown", text),
   });
@@ -52,17 +55,33 @@ const find = (node, test) => test(node) ? node : node.children.map((c) => find(c
 const byClass = (node, name) => find(node, (n) => n.className?.split(" ").includes(name));
 const badge = (node) => byClass(node, "status");
 const url = "https://github.com/acme/app/pull/711";
-const step = (progress, more = {}) => card({
+const step = (progress, more = {}) => ({
   id: 7, step: "open-pr", plan: 3, provider: "copilot", target: "belton-devbox:proofkin",
   pull_request: true, started_ms: 1, status: "running", progress, ...more,
 });
 const activity = { tool_calls: 3, files: ["src/ci.rs"], edits: 2, idle_secs: 4 };
 
+function waitingStep(t, kind, text, title) {
+  const plan = planNode(t.plan, [t]);
+  const task = byClass(plan, "task");
+  const status = badge(task);
+  const chip = byClass(plan, "step-chip");
+  assert.equal(status.className, "status waiting");
+  assert.match(chip.className, /^step-chip waiting(?: |$)/);
+  assert.equal(status.attrs["data-wait"], kind);
+  assert.equal(chip.attrs["data-wait"], kind);
+  assert.equal(status.textContent, text);
+  assert.equal(status.attrs.title, title);
+  const target = t.approval_wait ? "" : ` on ${t.target}`;
+  assert.equal(chip.attrs["aria-label"].split(/, |[.] Show it$/)[0], `Step ${t.step}: ${text}${target}`);
+  return task;
+}
+
 // A CI fix's model at work: Running, its round and failed check named, and what the model does.
-const fixing = step({
+const fixing = card(step({
   phase: "running", activity,
   text: "CI fix 2 of 2 · attempt 1 of 2: the model is fixing failed check `test`",
-});
+}));
 assert.equal(badge(fixing).className, "status running");
 assert.match(badge(fixing).textContent, /Running$/);
 assert.equal(badge(fixing).attrs.title, undefined);
@@ -73,13 +92,12 @@ assert.equal(byClass(fixing, "task-activity").textContent, "1 file changed (2 ed
 // After its push, the step waits for GitHub's checks on that commit: Waiting, since when, and
 // the round's report folded away. A model's last activity doesn't show on a wait.
 const report = "Fixed CI: `test`. Changed files: `src/ci.rs`.\n\nReason: the test used a stale fixture.";
-const pushed = step({
+const pushedStep = step({
   phase: "pull_request", waiting: "github", activity,
   text: `pull request #711: waiting for GitHub checks on \`000ee40\` (Fix CI: \`test\`) (${url})`,
 }, { waiting_since_ms: 1700000000000, last_round: report });
-assert.equal(badge(pushed).className, "status waiting");
-assert.equal(badge(pushed).textContent, "Waiting");
-assert.equal(badge(pushed).attrs.title, "Waiting on GitHub: its checks, a review or what it reports");
+const pushed = waitingStep(pushedStep, "external", "Waiting on GitHub",
+  "Waiting on GitHub: its checks, a review or what it reports");
 // Under way that long, not running.
 assert.equal(byClass(pushed, "elapsed").textContent, "1 h so far");
 assert.equal(byClass(fixing, "elapsed").textContent, "running 1 h");
@@ -93,29 +111,65 @@ assert.equal(round.children[0].textContent, "Last maintenance round");
 assert.equal(find(round, (n) => n.tag === "markdown").textContent, report);
 
 // Ready: whoever merges it, the step waits for the merge.
-const ready = step({ phase: "pull_request", waiting: "merge",
-  text: `pull request #711: ready to merge: boss merges it once it's green (${url})` });
-assert.equal(badge(ready).textContent, "Waiting");
-assert.equal(badge(ready).attrs.title, "Waiting for the pull request to be merged");
+const ready = waitingStep(
+  step({ phase: "pull_request", waiting: "merge",
+    text: `pull request #711: ready to merge: boss merges it once it's green (${url})` }),
+  "external", "Waiting to merge", "Waiting for the pull request to be merged",
+);
 assert.equal(byClass(ready, "task-activity"), undefined, "no since line without a start");
 
-// A person or a sign-off; a kind from a newer peer still waits.
-assert.equal(badge(step({ phase: "pull_request", waiting: "person", text: "waiting for a person to fix CI" })).attrs.title,
-  "Waiting for a person");
-assert.equal(badge(step({ phase: "pull_request", waiting: "signoff", text: "waiting for its owner" })).attrs.title,
-  "Waiting for a sign-off");
-assert.equal(badge(step({ phase: "pull_request", waiting: "other", text: "waiting" })).attrs.title,
+// Other waits that go on by themselves: a retry, a peer finishing, or a free slot.
+waitingStep(step({ phase: "pull_request", waiting: "retry" }), "external", "Waiting to retry", "Waiting to try again");
+waitingStep(step({ waiting: "peer" }), "external", "Waiting for its peer", "Waiting for the peer to finish its work");
+waitingStep(step({ phase: "queued", text: "waiting for a free slot on belton-devbox (next in line)" }),
+  "external", "Queued for a slot", "Waiting for a free task slot on its peer");
+
+// Person and sign-off waits are amber; approvals still name the person asked.
+waitingStep(step({ phase: "pull_request", waiting: "person", text: "waiting for a person to fix CI" }),
+  "person", "Waiting for a person", "Waiting for a person");
+waitingStep(step({ phase: "pull_request", waiting: "signoff", text: "waiting for its owner" }),
+  "person", "Waiting for a sign-off", "Waiting for a sign-off");
+for (const [owner, target, text] of [[true, "you", "Waiting for you"], [false, "reviewer", "Waiting for reviewer"]]) {
+  waitingStep(step(null, { step: "review", target, status: "waiting", pull_request: false,
+    approval: true, approval_wait: { kind: "answer", owner } }), "person", text);
+}
+
+// Steps that haven't started and reasons from newer peers stay neutral.
+waitingStep(step(null, { status: "waiting" }), undefined, "Waiting");
+waitingStep(step({ phase: "queued", waiting: "other", text: "waiting" }), undefined, "Waiting",
   "Waiting for something outside its peer");
 
-// A peer that doesn't say what it waits for shows Running, as before; so does a finished step.
-const older = step({ phase: "pull_request", text: `pull request #711: waiting for GitHub checks to pass (${url})` });
+// A peer that doesn't mark the wait still shows Running; finished steps show their outcome.
+const older = card(step({ phase: "pull_request", text: `pull request #711: waiting for GitHub checks to pass (${url})` }));
 assert.equal(badge(older).className, "status running");
-// A step queued for a free task slot on its peer isn't running yet either.
-const queued = step({ phase: "queued", text: "waiting for a free slot on belton-devbox (next in line)" });
-assert.equal(badge(queued).textContent, "Waiting");
-assert.equal(badge(queued).attrs.title, "Waiting for a free task slot on its peer");
-const done = step(null, { status: "done", last_round: report });
+assert.equal(badge(older).attrs["data-wait"], undefined);
+const done = card(step({ waiting: "github" }, { status: "done", last_round: report }));
 assert.equal(badge(done).className, "status done");
+assert.equal(badge(done).attrs["data-wait"], undefined);
 assert.equal(byClass(done, "task-round"), undefined, "the last round shows only while it runs");
 
-console.log("ok: pull request step cards say running or waiting, since when, and their last round");
+function waitingBadgeTextMeetsContrastInEveryTheme() {
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  const luminance = (hex) => hex.match(/[0-9a-f]{2}/gi)
+    .map((channel) => Number.parseInt(channel, 16) / 255)
+    .map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
+  for (const selector of [":root", ':root[data-theme="dark"]', ":root:not([data-theme])"]) {
+    const theme = css.split(`${selector} {`)[1]?.split("}")[0];
+    assert.ok(theme, `${selector} defines a theme`);
+    const color = (name) => {
+      const hex = theme.match(new RegExp(`--${name}: *#([0-9a-f]{6});`, "i"))?.[1];
+      assert.ok(hex, `${selector} defines --${name}`);
+      return luminance(hex);
+    };
+    for (const [text, background] of [["info", "info-soft"], ["warn", "warn-soft"], ["muted", "surface-2"]]) {
+      const a = color(text);
+      const b = color(background);
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      assert.ok(ratio >= 4.5, `${selector} --${text} on --${background} has contrast ${ratio.toFixed(2)}:1`);
+    }
+  }
+}
+waitingBadgeTextMeetsContrastInEveryTheme();
+
+console.log("ok: step badges and chips name and color the wait; pull request cards say since when and show the last round");
