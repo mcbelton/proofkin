@@ -1489,6 +1489,10 @@ async fn start_inner(
             get(upgrade_peers_setting).put(change_upgrade_peers_setting),
         )
         .route(
+            "/api/plans/install-releases",
+            get(install_releases_setting).put(change_install_releases_setting),
+        )
+        .route(
             "/api/plans/keep-awake",
             get(keep_awake_setting).put(change_keep_awake_setting),
         )
@@ -3188,6 +3192,23 @@ async fn change_upgrade_peers_setting(
     s.info
         .profile
         .set_upgrade_peers(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+async fn install_releases_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(json!({ "enabled": profile.config.install_releases })))
+}
+
+async fn change_install_releases_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_install_releases(setting.enabled)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "enabled": setting.enabled })))

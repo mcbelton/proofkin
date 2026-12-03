@@ -23,6 +23,7 @@ use reqwest::Url;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Notify, Semaphore};
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
 const TARGET: &str = env!("PROOFKIN_TARGET");
@@ -78,6 +79,7 @@ struct Release {
     status: StatusCode,
     headers: HeaderMap,
     tag: &'static str,
+    download_status: StatusCode,
     archive: Option<Vec<u8>>,
     sums: Option<Vec<u8>>,
 }
@@ -98,6 +100,7 @@ impl Release {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             tag: "v0.0.2",
+            download_status: StatusCode::OK,
             archive: Some(archive),
             sums: Some(sums),
         }
@@ -140,17 +143,23 @@ struct Request {
 struct GitHub {
     api: Url,
     requests: Arc<Mutex<Vec<Request>>>,
+    latest_finished: Notify,
     task: tokio::task::JoinHandle<()>,
 }
 
 struct Server {
     api: Url,
     release: Release,
+    latest_gate: Option<Arc<Semaphore>>,
     requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl GitHub {
     async fn start(release: Release) -> Self {
+        Self::start_with_latest_gate(release, None).await
+    }
+
+    async fn start_with_latest_gate(release: Release, latest_gate: Option<Arc<Semaphore>>) -> Self {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -159,12 +168,14 @@ impl GitHub {
         let router = Router::new().fallback(answer).with_state(Arc::new(Server {
             api: api.clone(),
             release,
+            latest_gate,
             requests: Arc::clone(&requests),
         }));
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self {
             api,
             requests,
+            latest_finished: Notify::new(),
             task,
         }
     }
@@ -189,6 +200,16 @@ impl GitHub {
             .iter()
             .map(|request| request.path.clone())
             .collect()
+    }
+
+    async fn wait_for_latest_lookup(&self) {
+        tokio::time::timeout(PEER_WAIT, async {
+            while !self.paths().iter().any(|path| path == LATEST) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the agent looked up the latest release");
     }
 
     fn assert_requests(&self, expected: &[(&str, Option<&str>)]) {
@@ -217,6 +238,11 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
     });
     match uri.path() {
         LATEST | NAMED | PEER_NAMED => {
+            if uri.path() == LATEST
+                && let Some(gate) = &server.latest_gate
+            {
+                gate.acquire().await.unwrap().forget();
+            }
             let release = &server.release;
             if !release.status.is_success() {
                 return (release.status, release.headers.clone()).into_response();
@@ -246,7 +272,11 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
             download.set_host(Some("localhost")).unwrap();
             Redirect::temporary(download.as_str()).into_response()
         }
-        "/download" => server.release.archive.clone().unwrap().into_response(),
+        "/download" => (
+            server.release.download_status,
+            server.release.archive.clone().unwrap(),
+        )
+            .into_response(),
         "/SHA256SUMS" => {
             // A transfer without a Content-Length must still respect the body limit.
             let chunk = Ok::<_, Infallible>(server.release.sums.clone().unwrap());
@@ -393,6 +423,19 @@ async fn cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss() {
             .unwrap(),
     );
     assert!(boss_profile.reload().unwrap().config.upgrade_peers);
+    assert!(!boss_profile.reload().unwrap().config.install_releases);
+    for (setting, enabled) in [("on", true), ("off", false)] {
+        stdout(
+            cli(&["plans", "install-releases", setting, "--profile", "boss"])
+                .output()
+                .await
+                .unwrap(),
+        );
+        let saved = boss_profile.reload().unwrap().config;
+        assert_eq!(saved.install_releases, enabled);
+        assert!(saved.upgrade_peers, "these settings are independent");
+        assert!(!worker_profile.reload().unwrap().config.install_releases);
+    }
     worker.shutdown().await;
     boss.shutdown().await;
 }
@@ -520,6 +563,16 @@ struct FakePeerUpdater {
 
 #[async_trait::async_trait]
 impl PeerUpdater for FakePeerUpdater {
+    async fn latest_release(&self) -> Result<Version> {
+        let version = self
+            .github
+            .upgrade(&self.command.exe, PEER_CURRENT)
+            .latest_release()
+            .await;
+        self.github.latest_finished.notify_one();
+        version
+    }
+
     async fn install(&self, version: Version) -> Result<proofkin::upgrade::Restart> {
         self.github
             .upgrade(&self.command.exe, PEER_CURRENT)
@@ -694,6 +747,156 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
     peer_report(&replacement, "This agent is restarting on v0.40.0").await;
     replacement.shutdown().await;
     boss.shutdown().await;
+}
+
+async fn start_idle_release_agent(profile: &Profile, updater: Arc<FakePeerUpdater>) -> Agent {
+    profile.set_install_releases(true).unwrap();
+    let mut config = peer_config(&profile.name, PEER_CURRENT);
+    config.upgrade_profile = Some(profile.clone());
+    config.updater = Some(updater);
+    Agent::bind(config).await.unwrap().0
+}
+
+fn release_updater(
+    github: GitHub,
+    profile: &Profile,
+    exe: &Path,
+    args: Vec<OsString>,
+) -> Arc<FakePeerUpdater> {
+    Arc::new(FakePeerUpdater {
+        github,
+        command: RestartCommand {
+            exe: exe.to_owned(),
+            args,
+            profile: profile.name.clone(),
+        },
+        spawned: Arc::default(),
+    })
+}
+
+#[tokio::test]
+async fn latest_release_check_admits_work_and_installs_and_restarts_only_when_idle() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let github = GitHub::start_with_latest_gate(Release::for_peer(), Some(gate.clone())).await;
+    let args = vec!["--profile".into(), "worker".into(), "--ui".into()];
+    let updater = release_updater(github, &profile, &exe, args.clone());
+    let agent = start_idle_release_agent(&profile, updater.clone()).await;
+    updater.github.wait_for_latest_lookup().await;
+    let work = agent
+        .try_work_in_progress()
+        .expect("the release lookup is still pending");
+    gate.add_permits(1);
+
+    peer_report(&agent, "Proofkin v0.40.0 is available").await;
+    peer_report(&agent, "will upgrade to v0.40.0 when idle").await;
+    let more_work = agent.try_work_in_progress().unwrap();
+    drop(work);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), agent.wait_restarting())
+            .await
+            .is_err(),
+        "the last task is still running"
+    );
+    assert_eq!(updater.github.paths(), [LATEST]);
+    assert_only_binary(&exe, OLD);
+    drop(more_work);
+
+    tokio::time::timeout(PEER_WAIT, agent.wait_restarting())
+        .await
+        .unwrap();
+    assert_eq!(*updater.spawned.lock().unwrap(), [(exe.clone(), args)]);
+    assert_only_binary(&exe, PEER_NEW);
+    assert_eq!(
+        updater.github.paths(),
+        [LATEST, PEER_NAMED, "/archive", "/download", "/SHA256SUMS"]
+    );
+    peer_report(&agent, "This agent is restarting on v0.40.0").await;
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_release_upgrades_never_download_an_older_or_equal_version() {
+    for tag in ["v0.9.0", "v0.39.0"] {
+        let (_dir, exe) = installed();
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        let github = GitHub::start(Release {
+            tag,
+            ..Release::for_peer()
+        })
+        .await;
+        let updater = release_updater(github, &profile, &exe, Vec::new());
+        let agent = start_idle_release_agent(&profile, updater.clone()).await;
+        tokio::time::timeout(PEER_WAIT, updater.github.latest_finished.notified())
+            .await
+            .expect("the latest release lookup completed");
+        assert_eq!(updater.github.paths(), [LATEST]);
+        assert!(agent.upgrade_activity().is_empty());
+        assert!(!agent.restarting());
+        assert_only_binary(&exe, OLD);
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn idle_release_upgrade_failures_leave_the_binary_and_explain_why_in_the_feed() {
+    let cases: [(Release, &str, &[&str]); 4] = [
+        (
+            Release {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..Release::for_peer()
+            },
+            "could not look up latest in test/proofkin: HTTP 503",
+            &[LATEST],
+        ),
+        (
+            Release {
+                download_status: StatusCode::BAD_GATEWAY,
+                ..Release::for_peer()
+            },
+            "HTTP 502 Bad Gateway",
+            &[LATEST, PEER_NAMED, "/archive", "/download"],
+        ),
+        (
+            Release {
+                sums: Some(b"bad checksum".to_vec()),
+                ..Release::for_peer()
+            },
+            "doesn't match v0.40.0's SHA256SUMS; nothing was changed",
+            &[LATEST, PEER_NAMED, "/archive", "/download", "/SHA256SUMS"],
+        ),
+        (
+            Release {
+                tag: "v0.40.0",
+                ..Release::default()
+            },
+            "the new binary doesn't run here",
+            &[LATEST, PEER_NAMED, "/archive", "/download", "/SHA256SUMS"],
+        ),
+    ];
+    for (release, reason, paths) in cases {
+        let (_dir, exe) = installed();
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        let updater = release_updater(GitHub::start(release).await, &profile, &exe, Vec::new());
+        let agent = start_idle_release_agent(&profile, updater.clone()).await;
+        peer_report(&agent, reason).await;
+        assert!(
+            agent
+                .upgrade_activity()
+                .iter()
+                .any(|note| note.warn && note.text.contains(reason))
+        );
+        assert_eq!(updater.github.paths(), paths);
+        assert!(!agent.restarting());
+        assert!(agent.try_work_in_progress().is_ok());
+        assert!(updater.spawned.lock().unwrap().is_empty());
+        assert_only_binary(&exe, OLD);
+        agent.shutdown().await;
+    }
 }
 
 #[tokio::test]

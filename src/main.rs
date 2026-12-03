@@ -1082,6 +1082,13 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Install new Proofkin releases when idle (off by default).
+    InstallReleases {
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Turn automatic resumes of plans stopped by the machine on or off.
     AutoResume {
         #[arg(value_enum)]
@@ -4051,6 +4058,16 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
             let state = if enabled { "on" } else { "off" };
             println!(
                 "Automatic peer upgrades are {state} for '{}'.",
+                profile.name
+            );
+        }
+        PlanCommand::InstallReleases { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let enabled = setting == Switch::On;
+            profile.set_install_releases(enabled)?;
+            let state = if enabled { "on" } else { "off" };
+            println!(
+                "Install new releases when idle is {state} for '{}'.",
                 profile.name
             );
         }

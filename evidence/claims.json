@@ -55,6 +55,19 @@
       ]
     },
     {
+      "id": "UPG-3",
+      "area": "install",
+      "claim": "The owner can opt a profile in to installing new releases when idle from the Plans card or the command line. Only when enabled, a release build looks up the latest release at startup and every four hours without blocking work. It announces newer releases in the feed and uses the same idle installer and restart as a peer upgrade. It never downloads the running version or an older one. Source builds explain why they cannot replace themselves, and failed lookups, downloads or checks leave the current binary running with the reason in the feed.",
+      "tests": [
+        "ui::plans_idle_release_setting_is_opt_in_and_source_builds_explain_why_they_cannot_update",
+        "upgrade::cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss",
+        "lib::agent::peer_upgrade::idle_release_checks_wait_for_opt_in_and_repeat_every_four_hours",
+        "upgrade::latest_release_check_admits_work_and_installs_and_restarts_only_when_idle",
+        "upgrade::idle_release_upgrades_never_download_an_older_or_equal_version",
+        "upgrade::idle_release_upgrade_failures_leave_the_binary_and_explain_why_in_the_feed"
+      ]
+    },
+    {
       "id": "SERVICE-1",
       "area": "install",
       "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. On Windows the entry starts the supervisor through conhost --headless so no window opens. Ending the task stops the supervisor and agent, and status gives the command, with its saved start arguments, to reinstall an older entry. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",

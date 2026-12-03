@@ -67,13 +67,25 @@ running agent keeps the old version until you restart it. A digital worker start
 its owner's agent restarts with that agent. For builds from source, update the way you
 built Proofkin. For private repositories, use the installer instead.
 
+To let an agent update itself, turn on **Install new releases when idle** beside
+**Automatic peer upgrades** in the **Plans** card, or run
+`proofkin plans install-releases on --profile boss` (`off` to stop). It is off by
+default. A release build checks GitHub when the agent starts and every four hours
+without holding up work. It announces a newer version in the feed, then waits until
+it is idle to verify its platform download against `SHA256SUMS`, try the binary, and
+restart with the same arguments or through its sign-in service. It never installs an
+older version. Failed lookups, downloads and verification leave it running on the
+current version and say why in the feed. A build from source cannot replace itself.
+If the boss also has automatic peer upgrades on, after it restarts, its older peers
+that allow it can follow it to the new release without checking GitHub themselves.
+
 On a shared network, set `GH_TOKEN` (or `GITHUB_TOKEN` if `GH_TOKEN` is unset or blank)
 so GitHub counts release lookups against your account's limit instead of the network's
 shared limit. If the limit is used up, the error says which limit was reached, gives its
 reset time in local time when GitHub provides it, and suggests setting `GH_TOKEN` for a
-lookup without a token or trying again after the reset. The binary is unchanged. For a
-peer upgrade, set the token in the peer's environment before starting it; the boss's
-feed reports the same reason if the lookup fails.
+lookup without a token or trying again after the reset. The binary is unchanged. For
+idle or peer upgrades, set the token in the upgrading agent's environment before starting
+it; for a peer upgrade the boss's feed reports the same reason if the lookup fails.
 
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:

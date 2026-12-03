@@ -345,6 +345,9 @@ pub struct ProfileConfig {
     /// Ask older peers that allow upgrades to install this agent's release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upgrade_peers: bool,
+    /// Install newer Proofkin releases when idle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub install_releases: bool,
     /// Finish accepted work, but do not take new work from peers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
@@ -583,6 +586,13 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.upgrade_peers = enabled;
+        profile.write_config()
+    }
+
+    pub fn set_install_releases(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.install_releases = enabled;
         profile.write_config()
     }
 
