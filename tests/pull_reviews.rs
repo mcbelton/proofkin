@@ -574,6 +574,7 @@ impl Fixture {
             command: check.into(),
             exit_code: Some(0),
             passed: true,
+            fails_without_change: false,
             millis: 1,
             output: String::new(),
         });

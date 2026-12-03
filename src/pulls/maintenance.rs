@@ -95,11 +95,11 @@ impl RetryRound {
 }
 
 /// Summaries of the checks that found a problem, without quoting raw check output on GitHub.
-pub(crate) fn failed_checks(results: &[crate::evidence::CheckResult]) -> String {
+pub(crate) fn failed_checks(results: &[crate::evidence::CheckResult], defer_to_ci: bool) -> String {
     use crate::worktree::conflicts_named;
     let checks: Vec<_> = results
         .iter()
-        .filter(|result| !result.passed)
+        .filter(|result| result.blocks(defer_to_ci))
         .map(|result| {
             let mut tests = Vec::new();
             for line in result.output.lines().map(str::trim) {

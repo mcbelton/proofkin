@@ -604,6 +604,7 @@ impl Ops {
                 command: String::new(),
                 exit_code: None,
                 passed: false,
+                fails_without_change: false,
                 millis: 0,
                 output: format!("folder '{}' or its check '{}' is gone", m.share, m.check),
             },

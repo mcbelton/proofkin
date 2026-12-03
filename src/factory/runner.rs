@@ -1602,6 +1602,7 @@ mod tests {
                 command: "x".into(),
                 exit_code: Some(if *passed { 0 } else { 1 }),
                 passed: *passed,
+                fails_without_change: false,
                 millis: 5,
                 output: String::new(),
             })

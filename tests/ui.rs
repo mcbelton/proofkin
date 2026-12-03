@@ -10079,6 +10079,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         command: "cargo test".into(),
         exit_code: Some(0),
         passed: true,
+        fails_without_change: false,
         millis: 12_000,
         output: String::new(),
     }];

@@ -6530,6 +6530,13 @@ pub(crate) async fn run_plan_reporting(
                         let before = ancestors(plan, &step.id);
                         task.refresh_before_start =
                             plan.steps.iter().any(|s| s.pr && before.contains(&s.id));
+                        task.for_pull_request = plan.steps.iter().any(|later| {
+                            later.pr
+                                && pr_routes.includes(&later.target, &peer)
+                                && pr_sources(plan, later)
+                                    .iter()
+                                    .any(|source| source.id == step.id)
+                        });
                         task.work_required_by = plan.steps.iter().find_map(|later| {
                             let applies =
                                 later.runs_model() && later.apply.as_ref() == Some(&step.id);

@@ -3259,6 +3259,56 @@ async fn checks_run_by_the_worker_prove_results_and_failures_are_retried() {
 }
 
 #[tokio::test]
+async fn a_step_without_a_pull_request_still_fails_on_a_baseline_failure() {
+    let repo = git_repo();
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    mutual(&mut worker, &mut boss);
+    let command = if cfg!(windows) {
+        "echo error: worker setup & exit /b 1"
+    } else {
+        "echo 'error: worker setup'; exit 1"
+    };
+    let checks = parse_checks(&[format!("local-check={command}")]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, false)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let plan = Plan::parse("make @worker:app verify=local-check create feature.txt").unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let StepState::Failed {
+        error,
+        evidence: Some(evidence),
+        verified: true,
+        ..
+    } = &states["make"]
+    else {
+        panic!("{:?}", states["make"]);
+    };
+    let check = &evidence.checks[0];
+    assert!(!check.passed && check.fails_without_change);
+    assert!(
+        error.contains(
+            "local-check fails on this worker without the change too: error: worker setup"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("the pull request's CI checks it"));
+    assert!(repo.path().join("feature.txt").is_file());
+}
+
+#[tokio::test]
 async fn built_in_spec_checks_prove_a_spec_package_with_read_only_access() {
     let dir = tempfile::tempdir().unwrap();
     proofkin::spec::init(dir.path(), "Wishlist", false).unwrap();
@@ -4458,7 +4508,8 @@ async fn an_empty_step_retries_and_fails_before_its_work_is_applied() {
         matches!(&states["review"], StepState::Skipped { reason } if reason == "step impl did not succeed")
     );
     assert_eq!(asked.len(), 3);
-    assert_eq!(asked[0], "make feature");
+    assert!(asked[0].contains("The worker runs these checks after you finish: stamp."));
+    assert!(asked[0].ends_with("make feature"));
     for (i, prompt) in asked[1..].iter().enumerate() {
         assert!(
             prompt.starts_with(proofkin::boundary::DIRECTIVE),
@@ -4513,7 +4564,8 @@ async fn a_step_that_nothing_applies_can_finish_without_changes() {
     else {
         panic!("{:?}", states["review"]);
     };
-    assert_eq!(asked, ["read the code"]);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].ends_with("read the code"));
     assert_eq!(e.attempts, 1);
     assert_eq!(e.checks.len(), 1);
     assert!(e.checks[0].passed);
@@ -11443,6 +11495,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             command: exists_check("ok.txt"),
             exit_code,
             passed: exit_code == Some(0),
+            fails_without_change: false,
             millis: secs * 1000,
             output: String::new(),
         })

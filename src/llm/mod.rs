@@ -128,6 +128,9 @@ pub struct LlmTask {
     /// The plan step that needs this task to leave work it can use. Older workers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_required_by: Option<String>,
+    /// The plan sends the work to a later pull request step in this folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_pull_request: bool,
     /// A patch (e.g. from another peer's step) applied in the task's own worktree
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,6 +236,7 @@ impl LlmTask {
             checks: Vec::new(),
             attempts: None,
             work_required_by: None,
+            for_pull_request: false,
             patch: None,
             mcp: Vec::new(),
             team: None,

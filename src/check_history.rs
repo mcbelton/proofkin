@@ -437,6 +437,7 @@ pub(crate) mod testing {
                 command: format!("run {name}"),
                 exit_code,
                 passed: exit_code == Some(0),
+                fails_without_change: false,
                 millis: secs * 1000,
                 output: String::new(),
             })

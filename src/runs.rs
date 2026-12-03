@@ -1191,6 +1191,7 @@ mod tests {
             command: "cargo test".into(),
             exit_code: Some(if passed { 0 } else { 101 }),
             passed,
+            fails_without_change: false,
             millis: 1500,
             output: if passed { "ok" } else { "boom" }.into(),
         });
