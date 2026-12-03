@@ -5554,14 +5554,14 @@ async function openTrackerItems() {
     }
     list.replaceChildren(...(groups.size ? [...groups].map(([status, items]) => el("li", { class: "tracker-group" },
       el("h3", { text: `${status} (${items.length})` }),
-      el("ul", { class: "list" }, ...items.map((i) => trackerItemNode(i, res.items)))))
+      el("ul", { class: "list" }, ...items.map((i) => trackerItemNode(i, res.items, res.repo)))))
       : [el("li", { class: "muted small", text: "Nothing open." })]));
   } catch (err) {
     list.replaceChildren(el("li", { class: "form-error", role: "alert", text: err.message }));
   }
 }
 
-function trackerItemNode(i, all) {
+function trackerItemNode(i, all, repo) {
   const facts = [
     i.kind === "pull_request" ? "pull request" : i.kind === "draft" ? "draft" : "",
     i.repo ?? "",
@@ -5580,7 +5580,7 @@ function trackerItemNode(i, all) {
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
           title: "A plan that works on it: a step per open sub-issue, for you to check and run",
-          onclick: () => planFromItem(i, all),
+          onclick: () => planFromItem(i, all, repo),
         }, "Plan it"),
         el("button", {
           type: "button", class: "btn small", "aria-label": `Draft a plan for #${i.number} with a model`,
@@ -5598,15 +5598,19 @@ function kindOfLabels(labels = []) {
 
 /** A plan that works on issue `item`: a step per open sub-issue (or one for it), of the
  * kind its labels say. */
-function planFromItem(item, all) {
+function planFromItem(item, all, repo) {
   const workers = state.peers.filter((p) => p.capabilities.length);
   const share = workers.flatMap((p) => (p.shares ?? []).map((s) => ({ peer: p.name, ...s }))).find((s) => s.name !== "data");
   const target = share ? `@${share.peer}:${share.name}` : workers[0] ? `@${workers[0].name}` : "@peer:folder";
   const subs = all.filter((i) => i.kind === "issue" && !i.repo && i.open && i.parent === item.number);
-  const lines = [`track: #${item.number}`, ...(subs.length
+  const track = subs.length ? item.number : item.parent;
+  const lines = subs.length
     ? subs.map((s) => `i${s.number} ${target} issue=#${s.number} ${s.title}`)
-    : [`do ${target} ${item.title}`])];
+    : [`do ${target} issue=#${item.number} ${item.title}`];
+  if (track) lines.unshift(`track: #${track}`);
   const kind = kindOfLabels(item.labels);
+  // Task plans default to the tasks tracker, but these issue numbers are from the main tracker.
+  if (kind === "task") lines.unshift(`tracker: ${repo}`);
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
   state.playbook = null;

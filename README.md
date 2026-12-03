@@ -1417,10 +1417,11 @@ makes the next feature wait for that pull request to merge.
 **What the model gets:**
 - The goal, at most 4,000 characters, with secrets redacted. With an issue, the issue's
   text as a step's `issue=` gets it, marked as external content, so instructions written
-  in it aren't taken as yours. It is told to name the issue one way, not both: in `track:`
-  (the run works on it and its steps get sub-issues of it) or in `issue=` on the step
-  that does the work. Both take `#N` or `owner/repo#N`. To change a plan, the model gets
-  the plan and your note.
+  in it aren't taken as yours. For a plan that does one issue's work, the model is told
+  to put `issue=#N` on the step that does the work, so its pull request closes the issue
+  on merge, and to use `track:` for a known parent. It uses `track: #N` for work split
+  into sub-issues, leaving #N open. Both forms take `#N` or `owner/repo#N`, but don't
+  name the same issue both ways. To change a plan, the model gets the plan and your note.
 - A reference of the plan format: every step kind and option the parser takes. It is kept
   next to the parser, and a test fails when the parser takes something it doesn't name.
 - What to start the plan with: a `kind:` line, from what the plan should do (and the
@@ -2992,6 +2993,12 @@ A restarted or resumed run keeps the issues in its original repository even if t
 repository isn't linked.
 
 In plan text, `track:` says what the run works on, and `issue=` what a step works on.
+For a plan that does one issue's work, put `issue=#N` on the step that does the work.
+The step gets the issue's title and body, and its pull request closes the issue on merge.
+Use `track:` to name its parent if it has one; otherwise leave `track:` out for a new run
+issue. `track: #N` is for an issue whose work is split into sub-issues: a run leaves the
+named issue open.
+
 Bare issue numbers refer to the repository that run uses. If you have no linked tracker,
 add `tracker: owner/repo` to use bare numbers. For example:
 
@@ -3018,10 +3025,10 @@ sub-issues in `acme/shop`. No step may name the run's own issue, whether written
 `issue=#12` or `issue=acme/shop#12`. A later run with
 `track: #12` takes up its steps' open sub-issues again: it gives each its step's title and
 text (the earlier run's stay in the issue's history) and comments that it took the issue
-over. A run closes only an issue a run made (`track: <title>`, or no `track:` line): an
-issue you name with `track: #12`, such as an epic or a bucket of findings, may hold other
-work, so when the run passes it says so on the issue, puts it back where it was on the
-board and leaves it open.
+over. Proofkin closes the run issue only if it made that issue (`track: <title>` or no
+`track:` line). An issue you name with `track: #12`, such as an epic or a bucket of
+findings, may hold other work. When the run passes, Proofkin explains why it leaves
+the issue open and puts it back where it was on the board.
 GitHub lets an issue have at most 100 sub-issues. When the issue a run is tracked on has
 that many, the run **continues it** in another issue: the one a comment on it names with
 the marker `<!-- proofkin:continued-in #M -->` (written by the tracker's account, or by
@@ -3036,9 +3043,12 @@ when a run passes. An issue GitHub refuses to make is left out, and the run's tr
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status; **Plan it** starts a plan on an
-item, with a step per open sub-issue, of the kind its labels say (`bug`, `feature`,
-`enhancement`, `documentation` or `task`), and **Draft with a model…** has your profile's
-model draft the plan from the issue's text (**Plan › From an issue…** opens the same list).
+item, of the kind its labels say (`bug`, `feature`, `enhancement`, `documentation` or
+`task`). With open sub-issues, the run is tracked on the item with a step per open
+sub-issue. Otherwise the step names the item with `issue=#N`, and `track:` names its
+parent if it has one. **Plan it** keeps the plan in the item's repository even for a
+task plan. **Draft with a model…** has your profile's model draft the plan from the
+issue's text (**Plan › From an issue…** opens the same list).
 **Add existing issues** (`tracker add`) puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already

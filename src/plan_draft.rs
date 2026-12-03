@@ -462,10 +462,12 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         };
         text += &format!(
             "## The issue it is for\n\nThe plan works on issue {reference}{where_}. Name it one way, not both:\n\
-             - `track: {reference}`: the run works on {reference}, and its steps get sub-issues of {reference}; or\n\
-             - `issue={reference}` on the step that does the work, which then gets the issue's text. \
-             `track:` may then name the issue {reference} belongs under, or a title, or be left out \
-             (a new run issue).\n\n\
+             - For a plan that does this issue's work directly, put `issue={reference}` on the \
+             step that does the work. The step gets the issue's text, and its pull request \
+             closes the issue when merged. If the issue has a parent, use `track:` for the parent; \
+             if no parent is known, leave `track:` out for a new run issue.\n\
+             - Use `track: {reference}` only when the issue's work is split into sub-issues. \
+             The steps work on its sub-issues, and {reference} stays open when the run passes.\n\n\
              The plan check refuses a step whose `issue=` is the run's own `track: #N`, so a \
              plan that gives both `track: {reference}` and `issue={reference}` doesn't check out.\n\n"
         );
@@ -1119,19 +1121,24 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_for_an_issue_says_not_to_give_both_track_and_issue() {
+    fn the_prompt_for_an_issue_explains_which_form_closes_it() {
         let f = fixture();
         let request = Request {
             issue: Some((NamedIssue::Local(12), "acme/app#12 Ship the tracker".into())),
             ..Request::default()
         };
         let prompt = prompt(&request, &f.available);
-        // One way or the other: the run works on the issue, or the step that does the work.
         for said in [
             "Name it one way, not both:\n",
-            "\n- `track: #12`: the run works on #12, and its steps get sub-issues of #12; or\n",
-            "\n- `issue=#12` on the step that does the work, which then gets the issue's text. \
-             `track:` may then name the issue #12 belongs under, or a title, or be left out",
+            concat!(
+                "For a plan that does this issue's work directly, put `issue=#12` on the ",
+                "step that does the work.",
+            ),
+            "The step gets the issue's text, and its pull request closes the issue when merged.",
+            "If the issue has a parent, use `track:` for the parent;",
+            "if no parent is known, leave `track:` out for a new run issue.",
+            "Use `track: #12` only when the issue's work is split into sub-issues.",
+            "The steps work on its sub-issues, and #12 stays open when the run passes.",
         ] {
             assert!(prompt.contains(said), "{said:?} in {prompt}");
         }
