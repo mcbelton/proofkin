@@ -586,8 +586,14 @@ function peerState(peer, tasks) {
 
 function loadBadge(p) {
   const { kind, text, title } = peerState(p, state.tasks);
+  const waiting = p.load?.waiting;
+  let wait = null;
+  if (kind === "waiting") {
+    if (waiting?.owner > 0) wait = "person";
+    else if (waiting?.github > 0 || waiting?.team > 0) wait = "external";
+  }
   return el("span", { id: `peer-load-${p.id}`, class: `badge ${kind === "idle" ? "neutral" : kind}`,
-    hidden: kind === "idle" && (!p.load || !p.capabilities.length), title, text });
+    "data-wait": wait, hidden: kind === "idle" && (!p.load || !p.capabilities.length), title, text });
 }
 
 /** The machine a peer runs on, short: who shares it and only the work running there now;
@@ -1551,23 +1557,41 @@ function shownStatus(t) {
   return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
 }
 
+function waitKind(t) {
+  return taskWait(t)?.kind ?? null;
+}
+
+function taskWait(t) {
+  if (t.approval_wait?.kind === "answer") {
+    return { kind: "person", text: t.approval_wait.owner ? "Waiting for you" : `Waiting for ${t.target}` };
+  }
+  if (t.status !== "running") return null;
+  const { waiting, phase } = t.progress ?? {};
+  switch (waiting) {
+    case "github": return { kind: "external", text: "Waiting on GitHub" };
+    case "merge": return { kind: "external", text: "Waiting to merge" };
+    case "retry": return { kind: "external", text: "Waiting to retry" };
+    case "peer": return { kind: "external", text: "Waiting for its peer" };
+    case "person": return { kind: "person", text: "Waiting for a person" };
+    case "signoff": return { kind: "person", text: "Waiting for a sign-off" };
+    default: return !waiting && phase === "queued" ? { kind: "external", text: "Queued for a slot" } : null;
+  }
+}
+
 /** What a waiting step waits for, for its badge's tooltip. */
 function waitingTitle(progress) {
   if (!progress?.waiting && progress?.phase === "queued") return "Waiting for a free task slot on its peer";
   return WAITING_ON[progress?.waiting] ?? "Waiting for something outside its peer";
 }
 
-function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined) {
-  return el("span", { class: `status ${status}`, title },
+function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined, wait = null) {
+  return el("span", { class: `status ${status}`, title, "data-wait": wait },
     status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, label);
 }
 
 function taskStatusText(t) {
-  if (t.approval_wait?.kind === "answer") {
-    return t.approval_wait.owner ? "Waiting for you" : `Waiting for ${t.target}`;
-  }
   const status = shownStatus(t);
-  return STATUS_TEXT[status] ?? status;
+  return taskWait(t)?.text ?? STATUS_TEXT[status] ?? status;
 }
 
 const openRounds = new Set();
@@ -1768,7 +1792,8 @@ function taskNode(t, planGoing = false) {
   const via = t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
   // A task the agent stopped in the middle (it restarted since) has no end time.
   // A step that waits (see shownStatus) has been under way that long, not running.
-  const waits = t.status === "running" && shownStatus(t) === "waiting";
+  const status = shownStatus(t);
+  const waits = t.status === "running" && status === "waiting";
   const ran = t.status === "running" ? (waits ? `${duration(elapsed)} so far` : `running ${duration(elapsed)}`)
     : t.finished_ms ? `took ${duration(elapsed)}` : null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
@@ -1794,7 +1819,7 @@ function taskNode(t, planGoing = false) {
           : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
       retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
-        : statusNode(shownStatus(t), taskStatusText(t), shownStatus(t) === t.status ? undefined : waitingTitle(t.progress))),
+        : statusNode(status, taskStatusText(t), status === t.status ? undefined : waitingTitle(t.progress), waitKind(t))),
     promptNode(t),
     meta);
   const review = reviewText(t);
@@ -1812,7 +1837,7 @@ function taskNode(t, planGoing = false) {
   if ((t.status === "running" || paused) && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text)));
     // What the model is doing, only while one works: while the step waits, since when.
-    if (shownStatus(t) !== t.status) {
+    if (status !== t.status) {
       if (t.waiting_since_ms) node.append(el("p", { class: "task-activity", text: `waiting since ${stamp(t.waiting_since_ms)}` }));
     } else if (t.progress.activity) {
       node.append(...taskActivityNode(t.progress.activity));
@@ -1976,6 +2001,7 @@ function planNode(planId, steps) {
         const detail = [review, redo?.note, s.status === "running" ? s.progress?.text : null].filter(Boolean).join(" · ");
         return el("button", {
           type: "button", class: `step-chip ${shownStatus(s)}${chipText ? " has-review" : ""}`,
+          "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
           "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
           onclick: () => showStep(s.id),

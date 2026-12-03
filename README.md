@@ -3548,9 +3548,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   copy or download as Markdown. A running step's line under its progress counts its model's
   tool calls, edits and checks, and quotes, on its own line, what the model last said (its
   first line, cut at a word). A pull request step that waits for GitHub, the merge, a person
-  or a sign-off says **Waiting** (hover it for what), since when, and folds its **Last
-  maintenance round**; plan cards count it as waiting. So does an availability step while
-  its peer finishes its work.
+  or a sign-off names the wait, shows when it began, and folds its **Last maintenance
+  round**; plan cards count it as waiting, as they do for an availability step while its
+  peer finishes its work. Plan step badges and chips are teal for waits like GitHub checks
+  or a free slot, amber for a person or sign-off, and gray for steps that haven't started.
 - **Chat**: **All Peers** is public to you and your currently connected, allowlisted peers,
   not to the internet. This conversation is the activity feed, which also shows joins,
   leaves, refused connections (with **Allowlist…** for a teammate who allowlisted you first),

@@ -9529,10 +9529,9 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// A pull request step's card says Waiting, not Running, while its peer only waits for
-/// something outside it (GitHub's checks, the merge, a person, a sign-off), since when, and
-/// its last maintenance round's report; a model's activity shows only while one works
-/// (tests/step_waits.test.cjs, run in node).
+/// Plan step badges and chips name and color waits, with text contrast in both themes.
+/// Pull request cards show when the wait began and the last maintenance round's report;
+/// a model's activity shows only while one works (tests/step_waits.test.cjs, run in node).
 #[test]
 fn pull_request_step_cards_say_whether_they_run_or_wait_and_since_when() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_waits.test.cjs");
@@ -9928,7 +9927,8 @@ fn the_page_exchanges_only_this_agents_link_and_stores_the_session() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Connected peers distinguishes busy and off-slot work, and shows your task progress.
+/// Connected peers distinguishes busy and off-slot work, colors waits on GitHub or its
+/// team apart from waits for its owner, and shows your task progress.
 #[test]
 fn peer_badges_show_work_waiting_outside_task_slots() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
