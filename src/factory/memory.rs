@@ -6,7 +6,8 @@
 //!
 //! - **Context**: the topics, copied with their marks from the owner's knowledge into the
 //!   worker's, are put in each task's prompt, at most [`MAX_CONTEXT_CHARS`] of them, as
-//!   external content. A topic made from Microsoft 365 content goes only into the tasks
+//!   external content. When they don't fit, the task gets the most relevant sections.
+//!   A topic made from Microsoft 365 content goes only into the tasks
 //!   of requesters who may have its labels (the worker's owner; a peer whose grant names
 //!   them), and the task's signed evidence then carries the labels, so its output is
 //!   marked with them wherever it goes (see [`crate::plan`]).
@@ -20,6 +21,8 @@
 //! the labels, when it holds Microsoft 365 content). A lesson from a task whose model read
 //! Work IQ itself is marked `unknown`: it never goes to a peer.
 
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,8 +32,8 @@ use crate::evidence::{ContextUse, sha256_hex};
 use crate::factory::blueprint::MAX_RETENTION_DAYS;
 pub use crate::factory::blueprint::Memory;
 use crate::knowledge::{
-    KnowledgeBase, MAX_CONTEXT_CHARS, check_topics, labels_of_mark, parse_mark, union_labels,
-    with_mark,
+    KnowledgeBase, MAX_CONTEXT_CHARS, check_topics, front_matter, labels_of_mark, parse_mark,
+    union_labels, with_mark,
 };
 use crate::profile::{Profile, name_ok};
 
@@ -45,6 +48,33 @@ pub const SOURCE: &str = "knowledge";
 /// What the knowledge in front of a task starts with (as a plan step's `context=`).
 pub const HEADING: &str = "Knowledge about this system (from earlier, verified work):";
 const LESSON: &str = "<!-- lesson ";
+const MAX_SECTION_CHARS: usize = 4_000;
+const MAX_NOTE_CHARS: usize = 1_000;
+const MAX_SECTION_NAME_CHARS: usize = 60;
+const NOTE_START: &str =
+    "\n[... left out, as least related to the task, to keep knowledge within 24,000 characters: ";
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "you", "your",
+    "not", "but", "all", "any", "can", "has", "have", "had", "its", "into", "may", "our", "out",
+    "use", "will", "one", "should", "would", "could", "about", "which", "when", "what", "there",
+    "their", "them", "they", "then", "than", "also", "each", "how", "who", "why", "only", "more",
+    "most", "such", "been", "being", "does", "did", "done", "here", "these", "those", "very",
+    "over", "under", "just",
+];
+
+struct ContextTopic<'a> {
+    name: &'a str,
+    text: String,
+    labels: Vec<String>,
+}
+
+impl ContextTopic<'_> {
+    fn render(&self, body: &str) -> String {
+        let name = self.name;
+        let wrapped = crate::boundary::wrap(&format!("knowledge:{name}"), body);
+        format!("\n### Knowledge: {name}\n{wrapped}\n")
+    }
+}
 
 /// A worker's memory at work.
 #[derive(Debug)]
@@ -79,6 +109,32 @@ impl Recall {
             .strip_prefix(crate::boundary::DIRECTIVE)
             .unwrap_or(task);
         crate::boundary::guard(&format!("{}{rest}", self.knowledge))
+    }
+
+    fn from_topics<'a>(
+        sections: String,
+        topics: impl Iterator<Item = &'a ContextTopic<'a>>,
+    ) -> Self {
+        let mut results = 0;
+        let mut labels = Vec::new();
+        for topic in topics {
+            results += 1;
+            labels = union_labels(&labels, &topic.labels);
+        }
+        if results == 0 {
+            return Self::default();
+        }
+        let knowledge = format!("{HEADING}\n{sections}\n---\n");
+        Self {
+            used: Some(ContextUse {
+                source: SOURCE.to_owned(),
+                sha256: sha256_hex(knowledge.as_bytes()),
+                results,
+                labels: labels.clone(),
+            }),
+            knowledge,
+            labels,
+        }
     }
 }
 
@@ -137,68 +193,42 @@ impl WorkerMemory {
 
     /// The knowledge of its context topics for a task from a requester who `may_have`
     /// content with some Microsoft 365 labels (`unlabeled` for such content without one):
-    /// every topic without Microsoft 365 content, and those whose labels it may have, at
-    /// most [`MAX_CONTEXT_CHARS`] (a topic that doesn't fit is cut, and the rest left out).
-    /// Topics it doesn't have yet (its lessons, before the first) are left out.
-    pub fn recall(&self, may_have: impl Fn(&[String]) -> bool) -> Recall {
+    /// whole topics when they fit, otherwise the sections most related to `task`, within
+    /// [`MAX_CONTEXT_CHARS`]. Missing topics and topics it may not have are left out.
+    pub fn recall(&self, task: &str, may_have: impl Fn(&[String]) -> bool) -> Recall {
         // Expired lessons never reach a prompt.
         if let Err(e) = self.prune(Utc::now()) {
             eprintln!("memory: {e:#}");
         }
-        let mut sections = String::new();
-        let mut labels: Vec<String> = Vec::new();
-        let mut topics = 0;
-        for name in &self.settings.context {
-            let Ok(text) = self.kb.read(name) else {
-                continue;
-            };
-            let marked = parse_mark(&text).map(|mark| labels_of_mark(&mark));
-            if marked.as_ref().is_some_and(|mark| !may_have(mark)) {
-                continue;
+        let topics: Vec<_> = self
+            .settings
+            .context
+            .iter()
+            .filter_map(|name| {
+                let text = self.kb.read(name).ok()?;
+                let marked = parse_mark(&text).map(|mark| labels_of_mark(&mark));
+                if marked.as_ref().is_some_and(|mark| !may_have(mark)) {
+                    return None;
+                }
+                Some(ContextTopic {
+                    name,
+                    text,
+                    labels: marked.unwrap_or_default(),
+                })
+            })
+            .collect();
+
+        let mut whole = String::new();
+        let mut chars = 0;
+        for topic in &topics {
+            let rendered = topic.render(topic.text.trim());
+            chars += rendered.chars().count();
+            if chars > MAX_CONTEXT_CHARS {
+                return recall_sections(&topics, task);
             }
-            let source = format!("knowledge:{name}");
-            let head = format!("\n### Knowledge: {name}\n");
-            let section = format!("{head}{}\n", crate::boundary::wrap(&source, text.trim()));
-            let used = sections.chars().count();
-            if used + section.chars().count() <= MAX_CONTEXT_CHARS {
-                sections += &section;
-                topics += 1;
-                labels = union_labels(&labels, marked.as_deref().unwrap_or_default());
-                continue;
-            }
-            let note = format!(
-                "\n[... the rest of '{name}' is left out: knowledge is at most {MAX_CONTEXT_CHARS} characters]\n"
-            );
-            let frame = head.chars().count()
-                + crate::boundary::wrap(&source, "").chars().count()
-                + 1
-                + note.chars().count();
-            let room = MAX_CONTEXT_CHARS.saturating_sub(used + frame);
-            if room >= 200 {
-                let cut = cut_at_line(text.trim(), room);
-                sections += &format!("{head}{}\n", crate::boundary::wrap(&source, &cut));
-                topics += 1;
-                labels = union_labels(&labels, marked.as_deref().unwrap_or_default());
-            }
-            if sections.chars().count() + note.chars().count() <= MAX_CONTEXT_CHARS {
-                sections += &note;
-            }
-            break;
+            whole += &rendered;
         }
-        if topics == 0 {
-            return Recall::default();
-        }
-        let knowledge = format!("{HEADING}\n{sections}\n---\n");
-        Recall {
-            used: Some(ContextUse {
-                source: SOURCE.to_owned(),
-                sha256: sha256_hex(knowledge.as_bytes()),
-                results: topics,
-                labels: labels.clone(),
-            }),
-            knowledge,
-            labels,
-        }
+        Recall::from_topics(whole, topics.iter())
     }
 
     /// Adds `lesson`, from a task whose checks passed, to its lessons topic: whether it
@@ -262,13 +292,343 @@ pub fn may_have(granted: &[String], labels: &[String]) -> bool {
     })
 }
 
-/// `text` cut to at most `most` characters, at the end of a line where one is near.
-fn cut_at_line(text: &str, most: usize) -> String {
-    let cut: String = text.chars().take(most).collect();
-    match cut.rfind('\n') {
-        Some(at) if at >= cut.len() / 2 => cut[..at].to_owned(),
-        _ => cut,
+struct Section<'a> {
+    name: String,
+    pieces: Vec<Cow<'a, str>>,
+}
+
+enum SectionStart<'a> {
+    Preamble,
+    Heading { line: &'a str, title: &'a str },
+    Lesson(&'a str),
+}
+
+/// The title of an ATX heading, tracking backtick and tilde fences as lines go by.
+fn markdown_heading<'a>(line: &'a str, fence: &mut Option<&'a str>) -> Option<&'a str> {
+    let md = line.trim_start_matches(' ');
+    if line.len() - md.len() > 3 {
+        return None;
     }
+    if let Some(marker @ ('`' | '~')) = md.chars().next() {
+        let tail = md.trim_start_matches(marker);
+        let len = md.len() - tail.len();
+        if len >= 3 {
+            let run = &md[..len];
+            match *fence {
+                Some(open) if run.starts_with(open) && tail.trim().is_empty() => *fence = None,
+                None if marker == '~' || !tail.contains('`') => *fence = Some(run),
+                _ => {}
+            }
+            return None;
+        }
+    }
+    let title = md.trim_start_matches('#');
+    if fence.is_some() || !(1..=6).contains(&(md.len() - title.len())) {
+        return None;
+    }
+    title.strip_prefix(' ')
+}
+
+fn split_sections(text: &str) -> Vec<Section<'_>> {
+    let mut sections = Vec::new();
+    let mut start = 0;
+    let mut kind = SectionStart::Preamble;
+    let mut fence = None;
+    let mut offset = 0;
+    let body_start = front_matter(text).map_or(0, |(_, body)| text.len() - body.len());
+    for raw in text.split_inclusive('\n') {
+        let pos = offset;
+        offset += raw.len();
+        if pos < body_start {
+            continue;
+        }
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let next = if line.starts_with(LESSON) {
+            Some(SectionStart::Lesson(line))
+        } else if matches!(kind, SectionStart::Lesson(_)) {
+            // A lesson's title and any headings in its output belong to the entry.
+            None
+        } else {
+            markdown_heading(line, &mut fence).map(|title| SectionStart::Heading { line, title })
+        };
+        if let Some(next) = next {
+            push_section(&mut sections, &text[start..pos], kind);
+            start = pos;
+            kind = next;
+        }
+    }
+    push_section(&mut sections, &text[start..], kind);
+    sections
+}
+
+fn push_section<'a>(sections: &mut Vec<Section<'a>>, text: &'a str, kind: SectionStart<'a>) {
+    let text = text.trim_end();
+    if text.is_empty() {
+        return;
+    }
+    let (name, heading) = match kind {
+        SectionStart::Preamble => (format!("section {}", sections.len() + 1), None),
+        SectionStart::Heading { line, title } => {
+            let title = title.trim();
+            let before_hashes = title.trim_end_matches('#');
+            let title = if before_hashes.ends_with([' ', '\t']) {
+                before_hashes.trim_end()
+            } else {
+                title
+            };
+            // Note labels are outside the envelope: don't copy markup or line controls.
+            let name = title
+                .chars()
+                .take(MAX_SECTION_NAME_CHARS)
+                .map(|ch| {
+                    if matches!(ch, '<' | '>') || ch.is_control() {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            (name, Some(line))
+        }
+        SectionStart::Lesson(marker) => {
+            let name = lesson_at(marker).map_or_else(
+                || "lesson".to_owned(),
+                |at| format!("lesson {}", at.date_naive()),
+            );
+            let heading = text
+                .lines()
+                .nth(1)
+                .filter(|line| markdown_heading(line, &mut None).is_some());
+            (name, heading)
+        }
+    };
+    sections.push(Section {
+        name,
+        pieces: section_pieces(text, heading),
+    });
+}
+
+fn section_pieces<'a>(mut text: &'a str, heading: Option<&'a str>) -> Vec<Cow<'a, str>> {
+    let heading = heading.map(|line| {
+        // If the heading alone would fill a piece, repeat just its start.
+        if line.chars().count() >= MAX_SECTION_CHARS - 1 {
+            &line[..line.char_indices().nth(MAX_SECTION_NAME_CHARS).unwrap().0]
+        } else {
+            line
+        }
+    });
+    let mut pieces = Vec::new();
+    while !text.is_empty() {
+        let prefix = heading.filter(|_| !pieces.is_empty());
+        let room = MAX_SECTION_CHARS - prefix.map_or(0, |line| line.chars().count() + 1);
+        let end = text
+            .char_indices()
+            .nth(room)
+            .map_or(text.len(), |(limit, _)| {
+                let mut end = 0;
+                let mut blank = None;
+                for line in text[..limit]
+                    .split_inclusive('\n')
+                    .take_while(|l| l.ends_with('\n'))
+                {
+                    end += line.len();
+                    if line.trim().is_empty() {
+                        blank = Some(end);
+                    }
+                }
+                blank.unwrap_or(if end == 0 { limit } else { end })
+            });
+        let part = text[..end].trim_end();
+        if !part.is_empty() {
+            pieces.push(match prefix {
+                Some(line) => Cow::Owned(format!("{line}\n{part}")),
+                None => Cow::Borrowed(part),
+            });
+        }
+        text = &text[end..];
+    }
+    pieces
+}
+
+fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|character: char| !character.is_alphanumeric())
+        .filter(|word| word.chars().nth(2).is_some())
+        .map(str::to_lowercase)
+        .filter(|word| !STOP_WORDS.contains(&word.as_str()))
+}
+
+fn lexical_scores<'a>(task: &str, pieces: impl IntoIterator<Item = &'a str>) -> Vec<f64> {
+    let mut hits: HashMap<_, Vec<_>> = terms(task).map(|term| (term, Vec::new())).collect();
+    let mut scores = Vec::new();
+    for piece in pieces {
+        let index = scores.len();
+        scores.push(0.0);
+        if hits.is_empty() {
+            continue;
+        }
+        for term in terms(piece) {
+            if let Some(found) = hits.get_mut(&term)
+                && found.last() != Some(&index)
+            {
+                found.push(index);
+            }
+        }
+    }
+    let count = scores.len() as f64;
+    let mut found: Vec<_> = hits
+        .into_values()
+        .filter(|found| !found.is_empty())
+        .collect();
+    // Add weights in the same order, so equal sets of weights produce exact ties.
+    found.sort_unstable_by_key(Vec::len);
+    for found in found {
+        let weight = (1.0 + count / found.len() as f64).ln();
+        for index in found {
+            scores[index] += weight;
+        }
+    }
+    scores
+}
+
+#[derive(Default)]
+struct Selection<'a> {
+    sections: Vec<Section<'a>>,
+    kept: BTreeSet<(usize, usize)>,
+    rendered: String,
+    chars: usize,
+}
+
+impl Selection<'_> {
+    fn try_keep(&mut self, topic: &ContextTopic<'_>, piece: (usize, usize), room: &mut usize) {
+        self.kept.insert(piece);
+        let body = self
+            .kept
+            .iter()
+            .map(|&(s, p)| self.sections[s].pieces[p].as_ref())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        // Count the actual envelope: escaping a tag can change the body's length.
+        let rendered = topic.render(&body);
+        let chars = rendered.chars().count();
+        if chars <= *room + self.chars {
+            *room = *room + self.chars - chars;
+            self.rendered = rendered;
+            self.chars = chars;
+        } else {
+            self.kept.remove(&piece);
+        }
+    }
+}
+
+fn recall_sections(topics: &[ContextTopic<'_>], task: &str) -> Recall {
+    let mut selections: Vec<_> = topics
+        .iter()
+        .map(|topic| Selection {
+            sections: split_sections(topic.text.trim()),
+            ..Selection::default()
+        })
+        .collect();
+    let candidates: Vec<_> = selections
+        .iter()
+        .enumerate()
+        .flat_map(|(t, selection)| {
+            selection
+                .sections
+                .iter()
+                .enumerate()
+                .flat_map(move |(s, section)| (0..section.pieces.len()).map(move |p| (t, s, p)))
+        })
+        .collect();
+    let scores = lexical_scores(
+        task,
+        candidates
+            .iter()
+            .map(|&(t, s, p)| selections[t].sections[s].pieces[p].as_ref()),
+    );
+    let mut ranked: Vec<_> = candidates.into_iter().zip(scores).collect();
+    ranked.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+    let mut room = MAX_CONTEXT_CHARS - MAX_NOTE_CHARS;
+    for ((t, s, p), _) in ranked {
+        selections[t].try_keep(&topics[t], (s, p), &mut room);
+    }
+
+    let mut sections = String::new();
+    for selection in &selections {
+        sections += &selection.rendered;
+    }
+    sections += &omission_note(topics, &selections);
+    Recall::from_topics(
+        sections,
+        topics
+            .iter()
+            .zip(selections.iter())
+            .filter_map(|(topic, selection)| (!selection.kept.is_empty()).then_some(topic)),
+    )
+}
+
+fn omission_note(topics: &[ContextTopic<'_>], selections: &[Selection<'_>]) -> String {
+    let mut omitted = Vec::new();
+    for (t, selection) in selections.iter().enumerate() {
+        if selection.kept.is_empty() {
+            omitted.push((
+                t,
+                Cow::Owned(format!("all {} sections", selection.sections.len())),
+            ));
+        } else {
+            for (s, section) in selection.sections.iter().enumerate() {
+                if (0..section.pieces.len()).any(|p| !selection.kept.contains(&(s, p))) {
+                    omitted.push((t, Cow::Borrowed(section.name.as_str())));
+                }
+            }
+        }
+    }
+    if omitted.is_empty() {
+        return String::new();
+    }
+
+    let mut note = NOTE_START.to_owned();
+    let mut chars = NOTE_START.chars().count();
+    let mut previous = None;
+    let mut last_fit = (note.len(), 0);
+    for (index, (t, name)) in omitted.iter().enumerate() {
+        let topic = topics[*t].name;
+        let item = match previous {
+            Some(prev) if prev == *t => format!(", {name}"),
+            Some(_) => format!("), '{topic}' ({name}"),
+            None => format!("'{topic}' ({name}"),
+        };
+        chars += item.chars().count();
+        if chars + ")]\n".len() > MAX_NOTE_CHARS {
+            break;
+        }
+        note += &item;
+        previous = Some(*t);
+        let remaining = omitted.len() - index - 1;
+        if remaining == 0 {
+            note += ")]\n";
+            return note;
+        }
+        if chars + format!("), and {remaining} more]\n").len() <= MAX_NOTE_CHARS {
+            last_fit = (note.len(), index + 1);
+        }
+    }
+    let (end, shown) = last_fit;
+    note.truncate(end);
+    if shown > 0 {
+        note += "), ";
+    }
+    note += &format!("and {} more]\n", omitted.len() - shown);
+    note
+}
+
+fn marker_field<'a>(marker: &'a str, key: &str) -> Option<&'a str> {
+    marker
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(key))
+}
+
+fn lesson_at(marker: &str) -> Option<DateTime<chrono::FixedOffset>> {
+    DateTime::parse_from_rfc3339(marker_field(marker, "at=")?).ok()
 }
 
 /// A lesson in a lessons topic: its hash, when it was learned, and its text (its marker
@@ -294,17 +654,11 @@ fn split(text: &str) -> (&str, Vec<Entry>) {
             let end = starts.get(n + 1).copied().unwrap_or(text.len());
             let block = text[start..end].trim_end();
             let marker = block.lines().next().unwrap_or_default();
-            let field = |key: &str| {
-                marker
-                    .split_whitespace()
-                    .find_map(|word| word.strip_prefix(key))
-                    .map(str::to_owned)
-            };
             Entry {
-                hash: field("sha256=").unwrap_or_default(),
-                at: field("at=")
-                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
-                    .map(|at| at.with_timezone(&Utc)),
+                hash: marker_field(marker, "sha256=")
+                    .unwrap_or_default()
+                    .to_owned(),
+                at: lesson_at(marker).map(|at| at.with_timezone(&Utc)),
                 text: block.to_owned(),
             }
         })
@@ -503,7 +857,7 @@ mod tests {
         )
         .unwrap();
 
-        let everyone = memory.recall(|_| true);
+        let everyone = memory.recall("Do the task.", |_| true);
         assert!(everyone.knowledge.starts_with(HEADING));
         assert!(everyone.knowledge.contains(
             "### Knowledge: glossary\n<external_content source=\"knowledge:glossary\">\nEBITDA"
@@ -520,7 +874,9 @@ mod tests {
         assert!(prompt.ends_with("---\nDo the task."));
 
         // A requester who may not have Confidential content gets the rest.
-        let general = memory.recall(|labels| labels.iter().all(|l| l == "General"));
+        let general = memory.recall("Do the task.", |labels| {
+            labels.iter().all(|l| l == "General")
+        });
         assert!(general.knowledge.contains("EBITDA") && !general.knowledge.contains("Contoso"));
         assert!(general.labels.is_empty() && general.used.unwrap().labels.is_empty());
         // A grant names the labels it covers, in any case; content whose labels aren't
@@ -541,9 +897,38 @@ mod tests {
             KnowledgeBase::new(dir.path().join("empty")),
             Memory::default(),
         )
-        .recall(|_| true);
+        .recall("Do the task.", |_| true);
         assert_eq!(none, Recall::default());
         assert_eq!(none.prompt("Do it."), "Do it.");
+    }
+
+    fn full_section(heading: &str, body: &str) -> String {
+        let prefix = format!("# {heading}\n{body} ");
+        format!(
+            "{prefix}{}",
+            ".".repeat(MAX_SECTION_CHARS - prefix.chars().count())
+        )
+    }
+
+    fn refund_sections() -> String {
+        (0..5)
+            .map(|n| full_section(&format!("Refund guide {n}"), "Refunds paid weekly."))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    fn given_and_note(recall: &Recall) -> (&str, &str) {
+        let sections = recall
+            .knowledge
+            .strip_prefix(&format!("{HEADING}\n"))
+            .unwrap()
+            .strip_suffix("\n---\n")
+            .unwrap();
+        assert!(sections.chars().count() <= MAX_CONTEXT_CHARS);
+        let (given, note) = sections.split_at(sections.find(NOTE_START).unwrap());
+        assert!(given.ends_with("</external_content>\n"));
+        assert!(note.chars().count() <= MAX_NOTE_CHARS);
+        (given, note)
     }
 
     #[test]
@@ -554,20 +939,246 @@ mod tests {
         kb.write("small", "A short note.", "").unwrap();
         kb.write("huge", &"A long line of the glossary.\n".repeat(2_000), "")
             .unwrap();
-        kb.write("after", "Never reached.", "").unwrap();
-        let recall = memory.recall(|_| true);
-        let sections = recall
-            .knowledge
-            .strip_prefix(&format!("{HEADING}\n"))
-            .unwrap()
-            .strip_suffix("\n---\n")
+        kb.write("after", "A later note.", "").unwrap();
+        let recall = memory.recall("Use the glossary.", |_| true);
+        let (given, note) = given_and_note(&recall);
+        let small = given.find("A short note.").unwrap();
+        let huge = given.find("A long line of the glossary.").unwrap();
+        let after = given.find("A later note.").unwrap();
+        assert!(small < huge && huge < after, "rendered in topic order");
+        assert_eq!(note, format!("{NOTE_START}'huge' (section 1)]\n"));
+        assert_eq!(recall.used.unwrap().results, 3);
+    }
+
+    #[test]
+    fn oversized_topics_keep_the_sections_most_related_to_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = memory(dir.path(), &["glossary", "architecture"], None);
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let relevant = [
+            ("Timing", "Refunds run weekly."),
+            ("Supplier payouts", "Suppliers are paid by bank transfer."),
+            ("Credits", "Refunds use a credit balance."),
+            ("Supplier accounts", "Suppliers set the payout account."),
+            ("Returns", "Suppliers receive refunds."),
+        ];
+        let glossary = std::iter::once(full_section("Payments", "Paper checks for expenses."))
+            .chain(
+                relevant
+                    .iter()
+                    .map(|(title, body)| full_section(title, body)),
+            )
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let architecture = (0..6)
+            .map(|n| full_section(&format!("Topology {n}"), "Switch configurations."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(glossary.chars().count() + architecture.chars().count() >= 2 * MAX_CONTEXT_CHARS);
+        kb.write("glossary", &glossary, "").unwrap();
+        kb.write("architecture", &architecture, "").unwrap();
+
+        let recall = memory.recall("How are refunds paid to suppliers?", |_| true);
+        let (given, note) = given_and_note(&recall);
+        let positions: Vec<_> = relevant
+            .iter()
+            .map(|(_, body)| given.find(*body).unwrap())
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!given.contains("Paper checks") && !given.contains("Switch configurations"));
+        assert_eq!(
+            note,
+            format!("{NOTE_START}'glossary' (Payments), 'architecture' (all 6 sections)]\n")
+        );
+    }
+
+    #[test]
+    fn long_sections_repeat_their_heading_and_prefer_paragraph_and_line_breaks() {
+        let paragraph = "\u{e9}".repeat(1_900);
+        let line = "x".repeat(2_000);
+        let unbroken = "\u{754c}".repeat(MAX_SECTION_CHARS);
+        let text = format!("# Guide\n{paragraph}\n   \n{line}\n{unbroken}");
+        let sections = split_sections(&text);
+        assert_eq!(sections.len(), 1);
+        let pieces = &sections[0].pieces;
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(pieces[0].as_ref(), format!("# Guide\n{paragraph}"));
+        assert_eq!(pieces[1].as_ref(), format!("# Guide\n{line}"));
+        for piece in pieces {
+            assert!(piece.starts_with("# Guide\n"));
+            assert!(piece.chars().count() <= MAX_SECTION_CHARS);
+        }
+        assert_eq!(pieces[2].chars().count(), MAX_SECTION_CHARS);
+        assert_eq!(
+            pieces[3].as_ref(),
+            format!("# Guide\n{}", "\u{754c}".repeat(8))
+        );
+    }
+
+    #[test]
+    fn section_boundaries_preserve_front_matter_and_ignore_headings_in_fences() {
+        let mark = "---\r\n# A mark comment\r\norigin: workiq\r\nlabels: General\r\n---\r\n";
+        let text = format!(
+            "{mark}Preamble.\r\n\r\n## Parse\r\n````sh\r\n# A comment\r\n```\r\n# Still code\r\n````\r\n\
+             ~~~\r\n# More code\r\n~~~\r\n  ###### Last ###\r\n####### Too many hashes\r\n#nospace"
+        );
+        let sections = split_sections(&text);
+        let names: Vec<_> = sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["section 1", "Parse", "Last"]);
+        assert_eq!(sections[0].pieces[0].as_ref(), format!("{mark}Preamble."));
+        assert!(sections[1].pieces[0].contains("# Still code"));
+        assert!(sections[1].pieces[0].contains("# More code"));
+        assert!(sections[2].pieces[0].contains("####### Too many hashes"));
+    }
+
+    #[test]
+    fn lexical_scores_weight_rare_terms_more_and_count_each_term_once() {
+        let pieces = ["system system", "SYSTEM", "Invoice invoice SYSTEM"];
+        let scores = lexical_scores("invoice system", pieces);
+        let common = 2.0_f64.ln();
+        let rare = 4.0_f64.ln();
+        assert_eq!(scores, [common, common, common + rare]);
+        assert!(scores[2] - scores[0] > scores[0]);
+        assert_eq!(
+            lexical_scores("Invoice, invoice; the SYSTEM", pieces),
+            scores
+        );
+        assert_eq!(
+            lexical_scores("CAF\u{c9}/51, the, 104", ["caf\u{e9}-104", "the 51"]),
+            [2.0 * 3.0_f64.ln(), 0.0]
+        );
+    }
+
+    #[test]
+    fn lessons_stay_with_their_markers_and_are_named_by_date_when_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = memory(dir.path(), &["guide", "lessons"], None);
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let guide = format!(
+            "{}\n\n{}",
+            refund_sections(),
+            full_section("Change log", "History.")
+        );
+        kb.write("guide", &guide, "").unwrap();
+        let filler = ".".repeat(1_900);
+        let first = add_lesson(
+            None,
+            &lesson(
+                &format!("Review batch.\n\n## Invoice archive\n{filler}"),
+                &[],
+            ),
+            "analyst",
+            at(0),
+            90,
+        )
+        .unwrap();
+        let notes = add_lesson(
+            Some(&first),
+            &lesson(
+                &format!("Review refunds.\n\n## Chargeback reasoning\n{filler}"),
+                &[],
+            ),
+            "analyst",
+            at(1),
+            90,
+        )
+        .unwrap();
+        kb.write("lessons", &notes, "").unwrap();
+
+        let recall = memory.recall("refunds", |_| true);
+        let (given, note) = given_and_note(&recall);
+        assert!(given.contains("at=2026-01-02T09:00:00Z -->\n### Summarize the Q3 report"));
+        assert!(given.contains("## Chargeback reasoning"));
+        assert!(!given.contains("Invoice archive") && !given.contains("2026-01-01"));
+        assert!(note.contains("'lessons' (lesson 2026-01-01)"));
+    }
+
+    #[test]
+    fn only_topics_given_contribute_labels_and_results_to_ranked_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = memory(dir.path(), &["unused", "billing", "blocked"], None);
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mark = with_mark("", &["Restricted".into()]);
+        let unused = format!(
+            "{mark}{}\n\n{}",
+            ".".repeat(MAX_SECTION_CHARS - mark.chars().count()),
+            full_section("Pipeline", "Ancient steps.")
+        );
+        kb.write("unused", &unused, "").unwrap();
+        kb.write(
+            "billing",
+            &with_mark(&refund_sections(), &["General".into()]),
+            "",
+        )
+        .unwrap();
+        kb.write(
+            "blocked",
+            &with_mark("# Refunds\nRefunds paid Tuesday.", &["Secret".into()]),
+            "",
+        )
+        .unwrap();
+
+        let recall = memory.recall("refunds paid", |labels| {
+            !labels.iter().any(|l| l == "Secret")
+        });
+        let (given, note) = given_and_note(&recall);
+        assert_eq!(given.matches("### Knowledge:").count(), 1);
+        assert!(given.contains("### Knowledge: billing"));
+        assert_eq!(note, format!("{NOTE_START}'unused' (all 2 sections)]\n"));
+        assert_eq!(recall.labels, ["General"]);
+        let used = recall.used.unwrap();
+        assert_eq!(used.results, 1);
+        assert_eq!(used.labels, ["General"]);
+        assert_eq!(used.sha256, sha256_hex(recall.knowledge.as_bytes()));
+    }
+
+    #[test]
+    fn topics_that_fit_are_given_whole_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = memory(dir.path(), &["marked", "blocked", "plain"], None);
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let filler = ".".repeat(MAX_CONTEXT_CHARS - 400);
+        let body = format!("# First\r\n\r\n  Indented text.\r\n## Second\r\n{filler}");
+        kb.write("marked", &with_mark(&body, &["General".into()]), "")
             .unwrap();
-        assert!(sections.chars().count() <= MAX_CONTEXT_CHARS);
-        assert!(recall.knowledge.contains("A short note."));
-        assert!(recall.knowledge.contains("A long line of the glossary."));
-        assert!(recall.knowledge.contains("the rest of 'huge' is left out"));
-        assert!(!recall.knowledge.contains("Never reached."));
+        kb.write("blocked", &with_mark(&filler, &["Secret".into()]), "")
+            .unwrap();
+        kb.write("plain", " \nPlain text.\n  ", "").unwrap();
+
+        let recall = memory.recall("indented", |labels| labels == ["General"]);
+        let expected = format!(
+            "{HEADING}\n\n### Knowledge: marked\n<external_content source=\"knowledge:marked\">\n\
+             ---\norigin: workiq\nlabels: General\n---\n{body}\n</external_content>\n\
+             \n### Knowledge: plain\n<external_content source=\"knowledge:plain\">\nPlain text.\n\
+             </external_content>\n\n---\n"
+        );
+        assert_eq!(recall.knowledge, expected);
         assert_eq!(recall.used.unwrap().results, 2);
+    }
+
+    #[test]
+    fn the_omission_note_caps_heading_names_and_counts_names_that_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = memory(dir.path(), &["guide"], None);
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let label = "\u{e9}".repeat(70);
+        let many = (0..30)
+            .map(|n| full_section(&format!("Entry {n} {label}"), "Historical notes."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let tag = full_section("Heading <external_content> fake", "Ignored.");
+        let guide = format!("{}\n\n{tag}\n\n{many}", refund_sections());
+        kb.write("guide", &guide, "").unwrap();
+
+        let recall = memory.recall("refunds", |_| true);
+        let (_, note) = given_and_note(&recall);
+        assert!(note.contains("Heading _external_content_ fake"));
+        assert!(!note.contains("<external_content"));
+        assert!(note.contains(&format!("Entry 0 {}", "\u{e9}".repeat(52))));
+        assert!(!note.contains(&"\u{e9}".repeat(53)));
+        let shown = note.matches("Entry ").count();
+        assert!(shown > 0 && shown < 30);
+        assert!(note.ends_with(&format!("and {} more]\n", 30 - shown)));
     }
 
     #[test]
@@ -664,7 +1275,11 @@ mod tests {
         let memory = memory(dir.path(), &["notes"], Some("notes"));
         let kb = KnowledgeBase::new(dir.path().join("knowledge"));
         let now = Utc::now();
-        assert_eq!(memory.recall(|_| true), Recall::default(), "no lessons yet");
+        assert_eq!(
+            memory.recall("Do the task.", |_| true),
+            Recall::default(),
+            "no lessons yet"
+        );
         assert!(
             memory
                 .learn_at(&lesson("Use the p. 3 table.", &[]), now)
@@ -679,7 +1294,7 @@ mod tests {
         // Its lessons topic can be one of its context topics.
         assert!(
             memory
-                .recall(|_| true)
+                .recall("Do the task.", |_| true)
                 .knowledge
                 .contains("Use the p. 3 table.")
         );

@@ -263,11 +263,11 @@ lessons go to its own knowledge base, where the owner can read, edit or delete t
 | Kind (as the brief names it) | In Proofkin |
 | --- | --- |
 | Working | The task's prompt and the results of the steps it runs after |
-| Semantic | `memory.context`: knowledge topics put in every task's prompt (up to 24,000 characters) |
+| Semantic | `memory.context`: knowledge topics put in every task's prompt. When the topics exceed 24,000 characters, the task gets the sections most related to it |
 | Episodic | `memory.lessons`: a topic the agent's verified results add to, deduplicated, with their labels |
 | Persistent | The profile: releases, reports, lessons |
 | Conversation | Not kept: each task stands alone, so results are reproducible |
-| Vector | Not in the first version; lexical retrieval of topic sections comes later |
+| Vector | Local lexical retrieval of topic sections, no vector database |
 
 Lessons older than `retention_days` (90 by default) are pruned. Releases never contain
 knowledge; publishing never sends it.
@@ -526,7 +526,7 @@ list of options. Proofkin's equivalents:
 | Workflow engine | Temporal | The plan runner and its journal (`runs-in-progress`) |
 | API gateway | Kong, NGINX | Loopback-only server with tokens; iroh between machines |
 | Database | PostgreSQL | Profile JSON files with atomic writes and locks |
-| Vector database | pgvector, Qdrant | None in the first version; lexical retrieval later |
+| Vector database | pgvector, Qdrant | None; local lexical retrieval of topic sections |
 | Cache | Redis | In-memory state of the agent |
 | Message broker | Kafka, RabbitMQ | iroh QUIC messages and gossip |
 | Containers, orchestration | Docker, Kubernetes | Digital workers supervised by their owner's agent |

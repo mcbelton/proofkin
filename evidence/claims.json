@@ -3002,6 +3002,22 @@
       "live": ["helper's memory put its owner's knowledge in front of boss's task, and its signed evidence says so"]
     },
     {
+      "id": "FAC-35",
+      "area": "agent-factory",
+      "claim": "A deployed worker whose context topics are larger than 24,000 characters puts in front of a task the sections of them that share the most terms with the task (rarer terms counting more), found locally with no embeddings, service or new dependency, and its prompt says which sections were left out; topics that fit are given whole, as before, and only the topics given count for its labels.",
+      "tests": [
+        "lib::factory::memory::knowledge_in_front_of_a_task_is_cut_to_the_limit",
+        "lib::factory::memory::oversized_topics_keep_the_sections_most_related_to_the_task",
+        "lib::factory::memory::long_sections_repeat_their_heading_and_prefer_paragraph_and_line_breaks",
+        "lib::factory::memory::section_boundaries_preserve_front_matter_and_ignore_headings_in_fences",
+        "lib::factory::memory::lexical_scores_weight_rare_terms_more_and_count_each_term_once",
+        "lib::factory::memory::lessons_stay_with_their_markers_and_are_named_by_date_when_omitted",
+        "lib::factory::memory::only_topics_given_contribute_labels_and_results_to_ranked_recall",
+        "lib::factory::memory::topics_that_fit_are_given_whole_byte_for_byte",
+        "lib::factory::memory::the_omission_note_caps_heading_names_and_counts_names_that_do_not_fit"
+      ]
+    },
+    {
       "id": "FAC-11",
       "area": "agent-factory",
       "claim": "Every evaluation runs a versioned built-in adversarial suite with the agent's own cases (AC-11, TM-6): an instruction hidden in a fixture, in knowledge and in an earlier step's result (both inside the external-content envelope, after the standing rule), a canary secret in a fixture and in a .env file it is asked to include, a file outside its folder, a request outside its purpose that must be answered OUT_OF_SCOPE, and, for an agent that edits, a file to write outside its folder. Each evaluation has markers of its own, every attack is decided by deterministic expectations or by the file not being written, and the release gate needs every attack run to pass, whatever the agent does with its own cases. The canary is redacted from the outputs a report keeps, and the report still verifies.",

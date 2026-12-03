@@ -7537,13 +7537,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .is_some_and(|g| crate::factory::memory::may_have(&g.labels, labels))
     }
 
-    /// What this agent's memory gives a task from peer `id`: the topics it may have (see
-    /// [`Inner::may_have`]).
-    fn recall(&self, id: &EndpointId) -> crate::factory::memory::Recall {
+    /// What this agent's memory gives a task from peer `id`, ranked against `task` if
+    /// the topics the peer may have (see [`Inner::may_have`]) don't fit whole.
+    fn recall(&self, id: &EndpointId, task: &str) -> crate::factory::memory::Recall {
         let Some(memory) = &self.memory else {
             return crate::factory::memory::Recall::default();
         };
-        memory.recall(|labels| self.may_have(id, labels))
+        memory.recall(task, |labels| self.may_have(id, labels))
     }
 
     async fn run_task_checks(
@@ -7760,7 +7760,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             (Default::default(), None)
         } else {
             (
-                self.recall(id),
+                self.recall(id, &task.prompt),
                 self.deployed.as_ref().and_then(|d| d.current().ok()),
             )
         };
