@@ -282,6 +282,8 @@ pub fn instantiate(template: &str, name: &str, catalog: &Catalog) -> Result<Valu
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::factory::blueprint::check_value;
     use crate::factory::evals::check_fixtures;
@@ -299,6 +301,24 @@ mod tests {
                 .collect(),
             providers: [Provider::Copilot, Provider::Claude, Provider::Codex].into(),
             ..Catalog::default()
+        }
+    }
+
+    #[test]
+    fn every_built_in_template_blueprint_checks_in_under_one_second() {
+        let catalog = fresh_profile();
+        for template in names() {
+            let blueprint = instantiate(template, "template-check", &catalog).unwrap();
+
+            let started = Instant::now();
+            let problems = check_value(&blueprint, &catalog);
+            let elapsed = started.elapsed();
+
+            assert!(problems.is_empty(), "{template}: {problems:#?}");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "checking {template} took {elapsed:?} (budget: under 1s)"
+            );
         }
     }
 

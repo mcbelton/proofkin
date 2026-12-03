@@ -425,9 +425,8 @@ impl Catalog {
             peers: profile.trust()?.peers.into_iter().map(|p| p.name).collect(),
             // The factory's own agents are under `factory`.
             agents: skills
-                .agents()
+                .non_factory_agents()
                 .into_iter()
-                .filter(|a| a.source != "factory")
                 .map(|a| a.name)
                 .collect(),
             profiles: Profile::list().unwrap_or_default().into_iter().collect(),

@@ -944,6 +944,17 @@ pub fn load(store: &FactoryStore, name: &str, version: &str) -> Result<Release> 
         .with_context(|| format!("release {version} of {name} doesn't verify"))
 }
 
+/// Whether a verified release is waiting for sign-off, without verifying finished releases.
+pub(crate) fn is_waiting(store: &FactoryStore, name: &str, version: &str) -> bool {
+    if version.parse::<Version>().is_err() {
+        return false;
+    }
+    let dir = store.release_dir(name, version);
+    read_json::<Release>(&dir.join(RELEASE_FILE))
+        .is_ok_and(|r| r.is_some_and(|r| r.state == ReleaseState::PendingApproval))
+        && verify_dir(&dir, name, version).is_ok_and(|r| !r.pending().is_empty())
+}
+
 /// Checks the release in `dir` offline: its manifest's hash and signature, every file
 /// against its hash (and nothing more in its folder), the build's hash, its report
 /// (signed, of exactly that build, passed), and each approval: signed by its approver for

@@ -3392,6 +3392,16 @@
         "worker1 released notes 1.0.1, deployed it and rolled its deployment back to 1.0.0",
         "worker2 delegated a task to worker1's deployed notes agent, which answered with real Copilot"
       ]
+    },
+    {
+      "id": "FAC-38",
+      "area": "agent-factory",
+      "claim": "A blueprint made from each built-in template checks in under one second. On a populated local store with four agents, their signed releases and evaluations, each read-only factory API route responds in under two seconds at the 95th percentile, without a model call. The factory card, its dialogs and all agent tabs (including both Configure modes) have named controls and dialog and list semantics, follow keyboard focus order and restore focus on close, and meet WCAG 2.2 AA text contrast in both themes.",
+      "tests": [
+        "lib::factory::templates::every_built_in_template_blueprint_checks_in_under_one_second",
+        "ui::every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast"
+      ]
     }
   ]
 }
