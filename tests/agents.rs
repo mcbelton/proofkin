@@ -7982,7 +7982,7 @@ async fn plans_prove_claims_with_checks_and_a_team_members_approval() {
 
     let text = "claim: C-1 the build passes its checks\n\
                 claim: C-2 a reviewer signed it off\n\
-                impl @worker:repo verify=ok claims=C-1 build it\n\
+                impl @worker:repo verify=ok claims=C-1 create build.txt\n\
                 signoff after impl approve @alice claims=C-2 Please approve the build";
     let plan = Plan::parse(text).unwrap();
     let squads = SquadStore::default();
@@ -8002,8 +8002,10 @@ async fn plans_prove_claims_with_checks_and_a_team_members_approval() {
             };
             let request = alice.approvals().into_iter().find(|a| a.id == id).unwrap();
             assert!(
-                request.text.contains("copilot did: build it")
-                    && request.text.contains("Please approve"),
+                request.text.contains("Its result:\nwrote build.txt")
+                    && request
+                        .text
+                        .ends_with("Your task:\nPlease approve the build"),
                 "the approver sees the work and the request: {}",
                 request.text
             );
