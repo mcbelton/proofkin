@@ -23,7 +23,8 @@
 //!   of its sub-issues are (waiting for pull requests, or other work) and is closed by
 //!   [`Tracker::settle`] once all of them are. Only an issue a run made is closed so
 //!   (`track: <title>`, or no `track:`): one a person named with `track: #N` may hold
-//!   other work, so it goes back where it was on the board and stays open;
+//!   other work, so it goes back where it was on the board (Todo if that was Done, which
+//!   would have the board close it) and stays open;
 //! - the issues a run makes say what kind of work its plan is (`kind:`): they get the
 //!   kind's label (made if the repository has none) and, where the repository has issue
 //!   types, a type: the run's issue the kind's (Bug, Feature or Task), each step's issue
@@ -1841,6 +1842,15 @@ impl Tracker {
         Some(Self::select_op(board, field, item, field.named(name)?))
     }
 
+    /// Whether `name` is the board's status option for `status`.
+    fn status_is(&self, name: &str, status: Status) -> bool {
+        let Some(field) = self.board.as_ref().and_then(|b| b.status.as_ref()) else {
+            return false;
+        };
+        let option = field.option(status);
+        option.is_some() && field.named(name) == option
+    }
+
     fn select_op(board: &Board, field: &SelectField, item: &str, option: &str) -> Op {
         op(
             "updateProjectV2ItemFieldValue",
@@ -3652,9 +3662,10 @@ impl Run {
     }
 
     /// Ends the run on its issue: the verdict, then done (nothing left to merge), in
-    /// review (its steps' work waits for pull requests) or back where it was. An issue a
-    /// person named (`track: #N`, see [`made_by_a_run`]), or one continuing it, always goes
-    /// back where it was, and stays open.
+    /// review (its steps' work waits for pull requests) or back where it was (to do if that
+    /// was Done and the issue is open: the board would close it). An issue a person named
+    /// (`track: #N`, see [`made_by_a_run`]), or one continuing it, always goes back where it
+    /// was, and stays open.
     async fn finish(&mut self, run: &RunRecord) {
         let succeeded = run.passed()
             || (run.claims.is_empty()
@@ -3678,22 +3689,21 @@ impl Run {
             "AddCommentInput",
             json!({ "subjectId": self.issue.id, "body": comment }),
         )];
-        let open_subs: Vec<String> = match self.tracker.issues(&[self.issue.number]).await {
-            Ok(now) => now
-                .get(&self.issue.number)
-                .map(|i| {
-                    i.subs
-                        .iter()
-                        .filter(|s| s.open)
-                        .map(|s| s.id.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
+        let now = match self.tracker.issues(&[self.issue.number]).await {
+            Ok(mut now) => now.remove(&self.issue.number),
             Err(e) => {
                 self.problem(format!("reading the run's issue: {e:#}"));
-                Vec::new()
+                None
             }
         };
+        // Whether the issue is open now: a person may have closed it while the run ran.
+        let open = now.as_ref().map_or(self.issue.open, |i| i.open);
+        let open_subs: Vec<String> = now
+            .iter()
+            .flat_map(|i| &i.subs)
+            .filter(|s| s.open)
+            .map(|s| s.id.clone())
+            .collect();
         let ours: HashSet<&String> = self.steps.values().map(|s| &s.id).collect();
         // A run that passed leaves its own issue open only while some of its sub-issues
         // are: in review if they are all its own steps' (waiting for pull requests), else
@@ -3715,9 +3725,12 @@ impl Run {
         if let Some(item) = self.issue.item.clone() {
             let set = match status {
                 Some(status) => self.tracker.status_op(&item, status),
+                // Back where it was, but to do instead of Done while the issue is open: the
+                // board's workflow would close it (#801).
                 None => self
                     .previous
                     .as_deref()
+                    .filter(|name| !(open && self.tracker.status_is(name, Status::Done)))
                     .and_then(|name| self.tracker.status_named_op(&item, name))
                     .or_else(|| self.tracker.status_op(&item, Status::Todo)),
             };
@@ -4577,6 +4590,9 @@ mod tests {
         /// The board puts an issue's sub-issues on it when the issue goes on it, and
         /// adding one that is on it then fails (GitHub's Auto-add sub-issues workflow).
         auto_add_sub_issues: bool,
+        /// The board closes an issue whose status is set to Done (GitHub's Auto-close
+        /// issue workflow).
+        auto_close_done: bool,
         /// The repository's labels, `(id, name)`.
         labels: Mutex<Vec<(String, String)>>,
         /// Its issue types' names (none: it has no issue types).
@@ -4808,7 +4824,11 @@ mod tests {
                     {
                         let n: u64 = s("itemId").trim_start_matches("PVTI").parse().unwrap();
                         let name = STATUSES.iter().find(|(id, _)| *id == option).unwrap().1;
-                        issues.get_mut(&n).unwrap().status = Some(name.to_owned());
+                        let issue = issues.get_mut(&n).unwrap();
+                        issue.status = Some(name.to_owned());
+                        if self.auto_close_done && option == "o-done" {
+                            issue.open = false;
+                        }
                     }
                     json!({ "clientMutationId": null })
                 }
@@ -6671,6 +6691,87 @@ mod tests {
         assert_eq!(tracker.config.open_runs, [11, 99]);
         let config_now = TrackerConfig::load(&path).unwrap().unwrap();
         assert_eq!(config_now.open_runs, [11, 99, 13]);
+    }
+
+    /// Issue #10, open and on the board in `status`: one a person names with `track: #10`.
+    fn named_issue(status: &str) -> FakeIssue {
+        FakeIssue {
+            number: 10,
+            open: true,
+            body: "Small findings, one sub-issue each.".into(),
+            status: Some(status.into()),
+            item: Some("PVTI10".into()),
+            ..FakeIssue::default()
+        }
+    }
+
+    /// Runs a plan with `track: #10` in `repo` (one of its own: claims are per process, and
+    /// tests run at once) while `meanwhile` happens: its one step is done, changing no
+    /// files, so the run passes.
+    async fn pass_a_run_on_issue_10(fake: &Arc<Fake>, repo: &str, meanwhile: impl FnOnce()) {
+        let tracker = TrackerConfig {
+            repo: repo.into(),
+            ..config()
+        };
+        let text = "track: #10\nnotes @worker Write the release notes";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        tracking.update("notes", &done("worker", None));
+        meanwhile();
+        let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+    }
+
+    /// An issue a person named that is Done on the board yet open (closed, then reopened by
+    /// hand) goes to do when a run leaves it open, and the run says it stays open: back to
+    /// Done, the board's Auto-close issue workflow would close it (#801).
+    #[tokio::test]
+    async fn a_named_issue_that_was_done_is_left_open_with_the_to_do_status() {
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(BTreeMap::from([(10, named_issue("Done"))])),
+            review_column: true,
+            auto_close_done: true,
+            ..Fake::default()
+        });
+        pass_a_run_on_issue_10(&fake, "acme/reopened", || {}).await;
+        assert!(fake.open(10) && fake.status(10).as_deref() == Some("Todo"));
+        let comments = fake.calls("addComment");
+        let end = comments
+            .iter()
+            .rfind(|c| c["subjectId"] == "I10")
+            .and_then(|c| c["body"].as_str())
+            .unwrap();
+        let stays = "This issue stays open: a run closes only an issue it made (`track: \
+                     <title>`, or no `track:`), and this one was named with `track: #10`, so \
+                     it may hold other work.";
+        assert!(end.ends_with(stays), "{end}");
+    }
+
+    /// A named issue a run leaves open goes back to any status it had other than Done.
+    #[tokio::test]
+    async fn a_named_issue_goes_back_to_any_other_earlier_status() {
+        for status in ["Todo", "🏗 In progress", "👀 In review"] {
+            let fake = Fake::with(&[named_issue(status)]);
+            pass_a_run_on_issue_10(&fake, "acme/earlier", || {}).await;
+            assert!(fake.open(10), "{status}");
+            assert_eq!(fake.status(10).as_deref(), Some(status));
+        }
+    }
+
+    /// A named issue that was Done goes back to Done if a person closed it while the run
+    /// ran: only one the run leaves open goes to do instead.
+    #[tokio::test]
+    async fn a_named_issue_closed_while_its_run_ran_goes_back_to_done() {
+        let fake = Fake::with(&[named_issue("Done")]);
+        let close = || fake.issues.lock().unwrap().get_mut(&10).unwrap().open = false;
+        pass_a_run_on_issue_10(&fake, "acme/closed", close).await;
+        assert!(!fake.open(10));
+        assert_eq!(fake.status(10).as_deref(), Some("Done"));
     }
 
     /// Issue `n`, "Small findings", and its sub-issues `subs`, closed: GitHub's maximum of

@@ -2977,7 +2977,8 @@ When a run is tracked:
   issue waits *In review* until then (or, if it has other open sub-issues, where it was)
   and is closed once all its sub-issues are (checked every 10 minutes by a running
   agent, or now with `tracker sync`), if a run made it: an issue you named with
-  `track: #N` or `track: owner/repo#N` goes back where it was and stays open. The
+  `track: #N` or `track: owner/repo#N` goes back where it was and stays open (from *Done*
+  it goes to *Todo* instead, as the board's workflow would close it). The
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
@@ -3052,7 +3053,8 @@ text (the earlier run's stay in the issue's history) and comments that it took t
 over. Proofkin closes the run issue only if it made that issue (`track: <title>` or no
 `track:` line). An issue you name with `track: #12`, such as an epic or a bucket of
 findings, may hold other work. When the run passes, Proofkin explains why it leaves
-the issue open and puts it back where it was on the board.
+the issue open and puts it back where it was on the board, or in *Todo* if that was
+*Done*: the board's workflow would close an open issue set to *Done*.
 GitHub lets an issue have at most 100 sub-issues. When the issue a run is tracked on has
 that many, the run **continues it** in another issue: the one a comment on it names with
 the marker `<!-- proofkin:continued-in #M -->` (written by the tracker's account, or by
