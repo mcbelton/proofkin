@@ -82,6 +82,14 @@ fn load(path: &Path) -> Result<Setting> {
     Ok(setting)
 }
 
+fn is_loopback_endpoint(url: &Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+}
+
+fn collector_base(url: &Url) -> &str {
+    url.as_str().trim_end_matches('/')
+}
+
 fn parse_endpoint(input: &str) -> Result<Url> {
     ensure!(
         input.chars().count() <= 2048,
@@ -108,7 +116,8 @@ fn parse_endpoint(input: &str) -> Result<Url> {
     );
     let url = Url::parse(input).map_err(|_| invalid())?;
     match (url.scheme(), url.host_str()) {
-        ("https", Some(_)) | ("http", Some("127.0.0.1" | "[::1]" | "localhost")) => {}
+        ("https", Some(_)) => {}
+        ("http", _) if is_loopback_endpoint(&url) => {}
         ("http", _) => {
             bail!("HTTP collectors must use 127.0.0.1, [::1] or localhost; use HTTPS otherwise")
         }
@@ -168,32 +177,55 @@ fn require_owner(owner: &Profile) -> Result<()> {
 
 pub(super) fn configure(
     owner: &Profile,
-    endpoint: &str,
+    endpoint: Option<&str>,
     header: Option<&str>,
     every: Option<&str>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     require_owner(owner)?;
-    parse_endpoint(endpoint)?;
-    let every_secs = every.map(parse_every).transpose()?.unwrap_or(DEFAULT_EVERY);
-    let header = header.map(parse_header).transpose()?;
+    let new_base = endpoint.map(parse_endpoint).transpose()?;
     let path = settings_path(owner);
     let _lock = FileLock::acquire(&path)?;
     let mut setting = load(&path)?;
-    if let Some((_, value)) = &header {
+    ensure!(
+        new_base.is_some() || setting.endpoint.is_some(),
+        "factory telemetry is off; turn the export on first with --endpoint URL"
+    );
+    let every_secs = every.map(parse_every).transpose()?;
+    let header = header.map(parse_header).transpose()?;
+    let mut notice = None;
+    if let Some((name, value)) = header {
         // A failed settings write must not send a new secret to an old endpoint.
-        if setting.header.is_some() && setting.endpoint.take().is_some() {
+        if setting.header.is_some() && setting.endpoint.is_some() {
+            let previous_endpoint = setting.endpoint.take();
             write_json(&path, &setting)?;
+            setting.endpoint = previous_endpoint;
         }
         owner.set_telemetry_header(value).map_err(|_| {
             anyhow!("could not save the collector header in the profile's secret store")
         })?;
-    } else if setting.header.is_some() {
+        setting.header = Some(name.as_str().to_owned());
+    } else if let Some(base) = &new_base
+        && let Some(old_header) = setting.header.as_deref()
+        && !setting.endpoint.as_deref().is_some_and(|old| {
+            parse_endpoint(old).is_ok_and(|old| collector_base(&old) == collector_base(base))
+        })
+    {
         delete_header(owner)?;
+        let name =
+            header_name(old_header).map_or_else(|_| String::new(), |name| format!(" {name}"));
+        notice = Some(format!(
+            "the header{name} was for the old collector and is deleted; give --header again if the new one needs it"
+        ));
+        setting.header = None;
     }
-    setting.endpoint = Some(endpoint.to_owned());
-    setting.header = header.map(|(name, _)| name.as_str().to_owned());
-    setting.every_secs = every_secs;
-    write_json(&path, &setting)
+    if let Some(endpoint) = endpoint {
+        setting.endpoint = Some(endpoint.to_owned());
+    }
+    if let Some(every_secs) = every_secs {
+        setting.every_secs = every_secs;
+    }
+    write_json(&path, &setting)?;
+    Ok(notice)
 }
 
 fn delete_header(owner: &Profile) -> Result<()> {
@@ -420,9 +452,15 @@ fn build_payloads(owner: &str, agents: &Audits, cursor: &Cursor, now: DateTime<U
 }
 
 async fn send(base: &Url, header: Option<&CollectorHeader>, payloads: &Payloads) -> Result<()> {
-    let http = http_client_builder(Duration::from_secs(10))?
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    let builder =
+        http_client_builder(Duration::from_secs(10))?.redirect(reqwest::redirect::Policy::none());
+    // Loopback collectors are local to this machine and must not go through a proxy.
+    let builder = if is_loopback_endpoint(base) {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let http = builder
         .build()
         .context("could not build the collector's HTTP client")?;
     post(&http, base, header, "metrics", &payloads.metrics).await?;
@@ -439,7 +477,7 @@ async fn post(
     signal: &str,
     body: &Value,
 ) -> Result<()> {
-    let url = format!("{}/v1/{signal}", base.as_str().trim_end_matches('/'));
+    let url = format!("{}/v1/{signal}", collector_base(base));
     let mut request = http
         .post(url)
         .header(CONTENT_TYPE, "application/json")
@@ -1235,6 +1273,111 @@ mod tests {
             .clone()
     }
 
+    #[test]
+    fn reapplying_the_same_endpoint_keeps_its_header_and_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(dir.path(), "alice").unwrap();
+        let endpoint = format!("{HTTPS}collector.example/otlp/");
+        configure(
+            &owner,
+            Some(&endpoint),
+            Some(&format!("X-API-Key={TEST_KEY}")),
+            Some("2m"),
+        )
+        .unwrap();
+
+        for endpoint in [endpoint, format!("{HTTPS}COLLECTOR.example:443/otlp")] {
+            let notice = configure(&owner, Some(&endpoint), None, None).unwrap();
+            assert!(notice.is_none());
+            let setting = load(&settings_path(&owner)).unwrap();
+            assert_eq!(setting.every_secs, 120);
+            assert_eq!(setting.header.as_deref(), Some("x-api-key"));
+            assert_eq!(owner.telemetry_header().unwrap().as_deref(), Some(TEST_KEY));
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_collector_deletes_its_old_header_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(dir.path(), "alice").unwrap();
+        let (old_collector, old_endpoint) = collector().await;
+        let (new_collector, new_endpoint) = collector().await;
+        configure(
+            &owner,
+            Some(&old_endpoint),
+            Some(&format!("X-API-Key={TEST_KEY}")),
+            Some("2m"),
+        )
+        .unwrap();
+
+        let notice = configure(&owner, Some(&new_endpoint), None, None).unwrap();
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "the header x-api-key was for the old collector and is deleted; give --header again if the new one needs it"
+            )
+        );
+        let setting = load(&settings_path(&owner)).unwrap();
+        assert!(setting.header.is_none());
+        assert!(owner.telemetry_header().unwrap().is_none());
+        assert_eq!(setting.every_secs, 120);
+
+        export_with(&owner, || at(NOW_MS), |_| Ok(BTreeMap::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(old_collector.take_requests().is_empty());
+        let requests = new_collector.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn updates_only_the_given_settings_without_an_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(dir.path(), "alice").unwrap();
+        let endpoint = format!("{HTTP}127.0.0.1:4318");
+        configure(
+            &owner,
+            Some(&endpoint),
+            Some(&format!("X-API-Key={TEST_KEY}")),
+            None,
+        )
+        .unwrap();
+
+        configure(&owner, None, None, Some("5m")).unwrap();
+        let setting = load(&settings_path(&owner)).unwrap();
+        assert_eq!(setting.endpoint.as_deref(), Some(endpoint.as_str()));
+        assert_eq!(setting.every_secs, 300);
+        assert_eq!(setting.header.as_deref(), Some("x-api-key"));
+        assert_eq!(owner.telemetry_header().unwrap().as_deref(), Some(TEST_KEY));
+
+        configure(&owner, None, Some("Authorization=rotated-test-value"), None).unwrap();
+        let setting = load(&settings_path(&owner)).unwrap();
+        assert_eq!(setting.endpoint.as_deref(), Some(endpoint.as_str()));
+        assert_eq!(setting.every_secs, 300);
+        assert_eq!(setting.header.as_deref(), Some("authorization"));
+        assert_eq!(
+            owner.telemetry_header().unwrap().as_deref(),
+            Some("rotated-test-value")
+        );
+    }
+
+    #[test]
+    fn partial_updates_require_export_to_be_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(dir.path(), "alice").unwrap();
+        for (header, every) in [(None, Some("5m")), (Some("X-API-Key=test-value"), None)] {
+            let error = configure(&owner, None, header, every).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "factory telemetry is off; turn the export on first with --endpoint URL"
+            );
+        }
+        assert!(!settings_path(&owner).is_file());
+        assert!(owner.telemetry_header().unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn exports_exact_otlp_metrics_and_text_free_spans_for_each_release() {
         let dir = tempfile::tempdir().unwrap();
@@ -1242,7 +1385,7 @@ mod tests {
         let (collector, endpoint) = collector().await;
         configure(
             &owner,
-            &endpoint,
+            Some(&endpoint),
             Some(&format!("X-API-Key={TEST_KEY}")),
             None,
         )
@@ -1395,7 +1538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(dir.path(), "alice").unwrap();
         let (collector, endpoint) = collector().await;
-        configure(&owner, &endpoint, None, None).unwrap();
+        configure(&owner, Some(&endpoint), None, None).unwrap();
         let old = entry("1.1.0", Outcome::Done, RECENT_MS, 10_000, 1);
         let settling = entry("1.1.0", Outcome::Done, NOW_MS - 60_000, 50_001, 2);
         let arrived_late = entry("1.1.0", Outcome::Done, NOW_MS - 70_000, 50_000, 3);
@@ -1429,7 +1572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(dir.path(), "alice").unwrap();
         let (collector, endpoint) = collector().await;
-        configure(&owner, &endpoint, None, None).unwrap();
+        configure(&owner, Some(&endpoint), None, None).unwrap();
         let one = entry("1.1.0", Outcome::Done, RECENT_MS, 10_000, 0);
         let mut entries: Vec<_> = (0..1002)
             .map(|id| AuditEntry {
@@ -1477,7 +1620,7 @@ mod tests {
         let (collector, endpoint) = collector().await;
         configure(
             &owner,
-            &endpoint,
+            Some(&endpoint),
             Some(&format!("Authorization={TEST_KEY}")),
             Some("10s"),
         )
@@ -1539,7 +1682,7 @@ mod tests {
         assert!(!settings_path(&owner).is_file());
         configure(
             &owner,
-            &endpoint,
+            Some(&endpoint),
             Some(&format!("X-API-Key={TEST_KEY}")),
             None,
         )

@@ -396,20 +396,22 @@ factory:fin-analyst, and its incidents are ops incidents (proofkin ops report)."
     #[command(after_help = "examples:
   proofkin factory telemetry --endpoint http://127.0.0.1:4318 --profile alice
   proofkin factory telemetry --endpoint https://collector.example --header X-API-Key=KEY --every 5m --profile alice
+  proofkin factory telemetry --every 5m --profile alice    (change the interval while export is on)
   proofkin factory telemetry --now --profile alice    (send once; your agent may be running)
   proofkin factory telemetry --off --profile alice    (stop sending and delete the header's value)")]
     Telemetry {
         /// Send to this OTLP/HTTP base URL (HTTPS, or HTTP to loopback).
+        /// A different URL drops the old header unless a new one is supplied.
         #[arg(long, value_name = "URL")]
         endpoint: Option<String>,
         /// A header for this collector; its value is kept in the profile's secret store.
-        #[arg(long, requires = "endpoint", value_name = "NAME=VALUE")]
+        #[arg(long, value_name = "NAME=VALUE")]
         header: Option<String>,
-        /// How often to send, from 10s to 3600s (default: 60s).
-        #[arg(long, requires = "endpoint", value_name = "TIME")]
+        /// How often to send, from 10s to 3600s (initially 60s).
+        #[arg(long, value_name = "TIME")]
         every: Option<String>,
         /// Stop exporting and forget the header's value.
-        #[arg(long, conflicts_with_all = ["endpoint", "now"])]
+        #[arg(long, conflicts_with_all = ["endpoint", "header", "every", "now"])]
         off: bool,
         /// Export once here, even while your agent is running.
         #[arg(long)]
@@ -783,9 +785,16 @@ pub async fn run(command: FactoryCommand) -> Result<()> {
             let owner = Profile::open(&profile.name)?;
             if off {
                 telemetry::disable(&owner)?;
-            }
-            if let Some(endpoint) = endpoint {
-                telemetry::configure(&owner, &endpoint, header.as_deref(), every.as_deref())?;
+            } else if endpoint.is_some() || header.is_some() || every.is_some() {
+                let notice = telemetry::configure(
+                    &owner,
+                    endpoint.as_deref(),
+                    header.as_deref(),
+                    every.as_deref(),
+                )?;
+                if let Some(notice) = notice {
+                    println!("{notice}");
+                }
             }
             if now {
                 let Some(sent) = telemetry::export(&owner).await? else {
