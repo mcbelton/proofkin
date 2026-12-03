@@ -525,10 +525,24 @@
           </label>
         </div>
       </fieldset>
-      <p class="form-error" id="add-error" role="alert"></p>
-      <div class="dialog-actions">
-        <button type="button" class="btn" id="add-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="add-submit">Add peer</button>
+      <fieldset class="field" id="management-field" hidden>
+        <legend>Manage this agent</legend>
+        <label class="check">
+          <input id="add-upgrade" type="checkbox">
+          <span id="add-upgrade-label"></span>
+        </label>
+        <label class="check">
+          <input id="add-control" type="checkbox" aria-describedby="control-hint">
+          <span id="add-control-label"></span>
+        </label>
+        <span class="muted small" id="control-hint">This peer can bring this agent online, pause it, or take it offline if you allow it.</span>
+      </fieldset>
+      <div class="dialog-footer">
+        <p class="form-error" id="add-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="add-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="add-submit">Add peer</button>
+        </div>
       </div>
     </form>
   </dialog>

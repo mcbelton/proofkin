@@ -46,7 +46,9 @@ const cases = [
   [{ version: "0.38.0", upgrade_requests: false, can_upgrade: true },
     "Run proofkin --upgrade on this peer, then restart its agent.", "proofkin --upgrade", []],
   [{ version: "0.39.0", upgrade_requests: true, can_upgrade: false },
-    "On its machine, run proofkin peers upgrades release-boss on to let this boss upgrade it.",
+    "If its web UI has the setting, open Allowlist → Change… for this boss. " +
+    "Turn on “Let release-boss upgrade this agent” and save. " +
+    "Or, on its machine, run proofkin peers upgrades release-boss on.",
     "proofkin peers upgrades release-boss on", []],
   [{ version: "0.39.0", upgrade_requests: true, can_upgrade: true },
     null, null, ["Upgrade to v0.40.0"]],
