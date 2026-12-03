@@ -106,7 +106,7 @@ impl Tsg {
 
 /// The front matter of `text` (the lines between the `---` lines) and what follows its
 /// closing `---`.
-fn front_matter(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn front_matter(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix("---")?.trim_start_matches(['\r', '\n']);
     rest.split_once("\n---")
 }
