@@ -149,7 +149,7 @@ If PowerShell refuses to run the script, use
 
 | Tool | Version | Needed for |
 | --- | --- | --- |
-| Rust toolchain (`rustc`, `cargo`) via rustup | **stable**, selected by `rust-toolchain.toml` (locked dependencies need Rust 1.95 or newer) | Build, run, test |
+| Rust toolchain (`rustc`, `cargo`) via rustup | **1.94+** (Copilot SDK minimum); tested on 1.100 | Build, run, test |
 | `clippy`, `rustfmt` rustup components | matches toolchain | Lint and format |
 | Linker toolchain: MinGW-w64 **or** MSVC Build Tools (Windows only) | any recent | Linking; the GNU target also needs `dlltool` |
 | Node.js + npm | 18+; tested on 24 | `claude` and `codex` providers (bridge), bridge tests |
@@ -785,7 +785,7 @@ work, remove the boss from the worker's allowlist.
 ## Verify the setup
 
 ```powershell
-rustc --version          # 1.95 or newer
+rustc --version          # 1.94 or newer
 rustup show              # active toolchain, e.g. stable-x86_64-pc-windows-gnu
 cargo clippy --version
 dlltool --version        # Windows Option A only
@@ -4581,8 +4581,8 @@ Workflow for a change:
 | `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](#install-no-source-code-or-rust-needed) to install into a folder you own. |
 | `cargo` / `rustc` is not recognized | The terminal was opened before Rust was installed. VS Code terminals keep VS Code's old `PATH`, so **fully quit and reopen VS Code** (a new terminal tab is not enough), or use `.\scripts\p2p.ps1`, which reloads `PATH` itself. |
 | `error calling dlltool 'dlltool.exe': program not found` | GNU toolchain without MinGW-w64: do Option A step 3, then open a new terminal. |
-| `linker 'link.exe' not found` | MSVC toolchain without Build Tools: do Option B step 1, or use Option A and run `rustup override set stable-x86_64-pc-windows-gnu` in the repository. |
-| A locked dependency needs a newer `rustc` | `rustup update stable`; check for a Rust toolchain override with `rustup show`. |
+| `linker 'link.exe' not found` | MSVC toolchain without Build Tools: do Option B step 1, or switch with `rustup default stable-x86_64-pc-windows-gnu` and use Option A. |
+| `github-copilot-sdk` requires rustc 1.94 | `rustup update stable` |
 | `Copilot CLI not found` | Install the Copilot CLI and open a new terminal, or set `COPILOT_CLI_PATH`. |
 | `the Copilot CLI at ... speaks protocol v4, but this proofkin speaks v3` | The Copilot CLI updated itself past the protocol this proofkin's Copilot SDK speaks. If it kept an earlier version that matches, agents use that one by themselves (`proofkin doctor` says which). Otherwise set `COPILOT_CLI_PATH` to a Copilot CLI that matches (e.g. `npm install -g @github/copilot@<version>`), or update proofkin when a release supports the new protocol. |
 | `bridge script ... not found` / `Cannot find package '@anthropic-ai/claude-agent-sdk'` | Run `npm install` in `bridge\`, or pass `--bridge`. |
