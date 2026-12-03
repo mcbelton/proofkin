@@ -49,6 +49,10 @@ const PROTECTED_DIRS: &[&str] = &[
 ];
 const PROTECTED_FILES: &[&str] = &[".mcp.json", ".gitmodules"];
 
+/// The file headers of the `apply_patch` format (`*** Add File: <path>`...), in lowercase:
+/// each names a file a patch adds, changes or deletes, or the path a file moves to.
+const PATCH_HEADERS: &[&str] = &["add file", "update file", "delete file", "move to"];
+
 /// Credential locations in the home folder, relative to it.
 const HOME_SECRETS: &[&str] = &[
     ".ssh",
@@ -194,6 +198,22 @@ impl Workspace {
         }
     }
 
+    /// Why applying the `apply_patch` patch `patch` is refused, or `None` if allowed: each
+    /// file it adds, changes or deletes, and both paths of a move, are checked as
+    /// [`Self::check_write`] checks a file, as written and without quotes around them. One
+    /// refused path refuses the whole patch, and so does a patch whose paths can't be read
+    /// ([`patch_paths`]).
+    pub fn check_patch(&self, patch: &str) -> Option<String> {
+        let quote = |c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace();
+        match patch_paths(patch) {
+            Ok(paths) => paths.iter().find_map(|path| {
+                self.check_write(path)
+                    .or_else(|| self.check_write(path.trim_matches(quote)))
+            }),
+            Err(reason) => Some(reason),
+        }
+    }
+
     /// Why the shell command `text` is refused, or `None`. Best effort only: it
     /// catches plain URLs, paths outside the workspace and credential files named
     /// in the command, not obfuscated ones, so it is no sandbox.
@@ -243,6 +263,44 @@ impl Workspace {
             .map(Path::to_path_buf)
             .map_err(|_| outside())
     }
+}
+
+/// The paths the `apply_patch` patch `patch` names: each file it adds, changes or deletes,
+/// and each path a file moves to. Every line that reads as one of its file headers counts,
+/// wherever it is in the patch and however it is spaced or cased, so no path a lenient
+/// reader of the patch would act on is missed. Fails if a header names no path, or the
+/// patch names none.
+pub(super) fn patch_paths(patch: &str) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    // JavaScript's line terminators: a header after a lone `\r` or U+2028 counts too.
+    for line in patch.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        let line = trim_patch_text(line);
+        let Some(header) = line.strip_prefix("***") else {
+            continue;
+        };
+        let Some((name, path)) = header.split_once(':') else {
+            continue;
+        };
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !PATCH_HEADERS.contains(&name.to_lowercase().as_str()) {
+            continue;
+        }
+        let path = trim_patch_text(path);
+        if path.is_empty() {
+            return Err(format!("the patch's line {line:?} names no file"));
+        }
+        paths.push(path.to_owned());
+    }
+    if paths.is_empty() {
+        return Err("the patch names no file to add, change, move or delete".into());
+    }
+    Ok(paths)
+}
+
+/// `text` without the whitespace around it, nor the byte-order mark JavaScript's `trim()`
+/// removes too.
+fn trim_patch_text(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
 /// Absolute, `..`-free path with symlinks resolved on the part that exists.
@@ -526,5 +584,36 @@ mod tests {
                 "{var:?} isn't a folder at an absolute path"
             );
         }
+    }
+
+    #[test]
+    fn a_patch_is_checked_for_every_line_that_reads_as_a_file_header() {
+        let (_ws, _outside, w) = setup();
+        let ok = "*** Add File: src/ok.rs\n+x\n";
+        // Each of these gets past a reader stricter than the CLI's may be: a header broken from
+        // the line before it, indented, oddly spaced or cased, after the end, or quoting a path.
+        for hidden in [
+            format!("{ok}*** Update File: src/main.rs\r*** Delete File: ../escape.txt\n"),
+            format!("{ok}   *** Delete File: .env\n"),
+            format!("{ok}***add file :  .git/config\n+x\n"),
+            format!("{ok}*** UPDATE  FILE: src/main.rs\n*** move TO: .mcp.json\n"),
+            format!("*** Begin Patch\n{ok}*** End Patch\n*** Delete File: ../escape.txt\n"),
+            format!("{ok}\u{feff}*** Delete File: .env\n"),
+            format!("{ok}*** Delete File: src/old.rs\u{2028}*** Delete File: .env\n"),
+            format!("{ok}*** Delete File: \"../escape.txt\"\n"),
+        ] {
+            assert!(
+                w.check_patch(&hidden).is_some(),
+                "{hidden:?} should be refused"
+            );
+        }
+        // The lines a patch adds or removes are content, not headers.
+        let content =
+            "*** Update File: src/main.rs\n@@\n-*** Delete File: .env\n+*** Add File: ../x\n";
+        assert_eq!(w.check_patch(content), None);
+        assert_eq!(
+            patch_paths("*** Begin Patch\r\n*** Add File: src/a.rs\r\n+a\r\n*** End Patch\r\n"),
+            Ok(vec!["src/a.rs".to_owned()])
+        );
     }
 }

@@ -402,18 +402,24 @@
     {
       "id": "SEC-2",
       "area": "security",
-      "claim": "Writes need workspace-write access, stay in the workspace, and can't plant files that run code later (.git hooks, editor tasks, agent settings).",
+      "claim": "Writes need workspace-write access, stay in the workspace, and can't plant files that run code later (.git hooks, editor tasks, agent settings). A Copilot apply_patch call (the file-edit tool of GPT models) is checked before it runs for every file its patch adds, changes or deletes and both paths of a move, and refused whole if one of them is refused or its paths can't be read.",
       "tests": [
         "lib::llm::policy::writes_cannot_plant_code_that_runs_later",
-        "lib::llm::copilot::writes_need_write_access_and_stay_in_the_workspace"
+        "lib::llm::policy::a_patch_is_checked_for_every_line_that_reads_as_a_file_header",
+        "lib::llm::copilot::writes_need_write_access_and_stay_in_the_workspace",
+        "lib::llm::copilot::a_patch_inside_the_workspace_may_add_change_move_and_delete_files",
+        "lib::llm::copilot::a_patch_touching_an_outside_credential_or_protected_path_is_refused",
+        "lib::llm::copilot::a_patch_with_one_refused_path_among_allowed_ones_is_refused_whole",
+        "lib::llm::copilot::a_patch_whose_paths_cant_be_read_is_refused"
       ]
     },
     {
       "id": "SEC-3",
       "area": "security",
-      "claim": "Only the tools of the granted access level are offered; web, memory and sub-agents are never available to tasks, and MCP tools only from servers the folder's owner offers (MCP-1, MCP-2).",
+      "claim": "Only the tools of the granted access level are offered; web, memory and sub-agents are never available to tasks, and MCP tools only from servers the folder's owner offers (MCP-1, MCP-2). Copilot's file-edit tools (create, edit, and apply_patch for GPT models) come at workspace-write and full, whatever the model, and none at read-only.",
       "tests": [
         "lib::llm::copilot::tools_grow_with_access",
+        "lib::llm::copilot::apply_patch_is_offered_wherever_edit_is_and_never_at_read_only",
         "lib::llm::copilot::network_mcp_and_other_tools_are_always_refused"
       ]
     },
@@ -1613,6 +1619,7 @@
         "pull_reviews::a_review_fix_reports_live_model_activity_until_the_run_ends",
         "pull_reviews::a_stopped_ci_fix_resumes_with_its_changes_and_activity",
         "lib::llm::copilot::activity_counts_tools_and_relative_edits_and_tracks_each_checks_result",
+        "lib::llm::copilot::activity_lists_the_files_a_patch_touches",
         "lib::llm::copilot::activity_keeps_three_first_lines_and_redacts_a_note_before_truncating_it",
         "lib::llm::activity::activity_updates_coalesce_at_15_seconds_and_heartbeat_at_two_minutes",
         "lib::llm::activity::a_long_note_is_cut_after_a_word_with_an_ellipsis",

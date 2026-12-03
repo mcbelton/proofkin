@@ -8,7 +8,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use github_copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use github_copilot_sdk::hooks::{HookContext, PostToolUseInput, PostToolUseOutput, SessionHooks};
+use github_copilot_sdk::hooks::{
+    HookContext, PostToolUseInput, PostToolUseOutput, PreToolUseInput, PreToolUseOutput,
+    SessionHooks,
+};
 use github_copilot_sdk::rpc::SandboxConfig;
 use github_copilot_sdk::session::Session;
 use github_copilot_sdk::session_events::UsageGetMetricsResult;
@@ -22,7 +25,7 @@ use github_copilot_sdk::{Client, ClientOptions};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::policy::{RustToolchain, Workspace, home_secret_paths};
+use super::policy::{RustToolchain, Workspace, home_secret_paths, patch_paths};
 use super::{Access, ActivityReporter, LlmTask, Ran, Usage};
 use crate::mcp::McpServer;
 use crate::profile::{
@@ -41,9 +44,10 @@ const SDK_WAIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Built-in Copilot CLI tools a session may use, per access level. Everything
 /// else (web_fetch, sub-agents, skills, MCP servers such as GitHub's) is not
-/// offered to the model at all.
+/// offered to the model at all. GPT models edit files with [`PATCH_TOOL`] rather than
+/// `create` and `edit`, so it is offered wherever they are, with the same path checks.
 const READ_TOOLS: &[&str] = &["view", "glob", "grep"];
-const WRITE_TOOLS: &[&str] = &["create", "edit"];
+const WRITE_TOOLS: &[&str] = &["create", "edit", PATCH_TOOL];
 const SHELL_TOOLS: &[&str] = &[
     "powershell",
     "read_powershell",
@@ -56,6 +60,10 @@ const SHELL_TOOLS: &[&str] = &[
     "stop_bash",
     "list_bash",
 ];
+
+/// The CLI's file-edit tool for GPT models. Its patch may add, change, move and delete
+/// files, and is refused whole before it runs if one of them is refused ([`patch_refusal`]).
+const PATCH_TOOL: &str = "apply_patch";
 
 pub(crate) fn available_tools(access: Access) -> Vec<&'static str> {
     let mut tools = READ_TOOLS.to_vec();
@@ -343,6 +351,11 @@ impl CopilotBackend {
             mcp: mcp.clone(),
         };
         let activity_workspace = activity.map(|_| policy.workspace.clone());
+        let hooks = TaskHooks {
+            access,
+            workspace: policy.workspace.clone(),
+        };
+        let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
         let mut tools = Vec::new();
         if !task.question_only {
             tools.extend(available_tools(access).into_iter().map(String::from));
@@ -356,9 +369,11 @@ impl CopilotBackend {
             .with_enable_file_hooks(false);
         config = with_question_rules(config, task.question_only, !mcp.is_empty());
         if !mcp.is_empty() {
-            config = config
-                .with_mcp_servers(mcp_servers(mcp))
-                .with_hooks(Arc::new(McpSpotlight));
+            config = config.with_mcp_servers(mcp_servers(mcp));
+        }
+        // Patches are checked before they run, and MCP tools' results enveloped after.
+        if patches || !mcp.is_empty() {
+            config = config.with_hooks(Arc::new(hooks));
         }
         if access == Access::Full {
             config = config.with_sandbox_config(sandbox_config(self.sandbox.denied_paths()));
@@ -637,14 +652,24 @@ impl ActivityEvents {
                         });
                     }
                 } else if data["mcpServerName"].is_null()
-                    && data["toolName"]
+                    && let Some(tool) = data["toolName"]
                         .as_str()
-                        .is_some_and(|tool| WRITE_TOOLS.contains(&tool))
+                        .filter(|tool| WRITE_TOOLS.contains(tool))
                 {
                     summary.edits += 1;
-                    if let Some(path) = data["arguments"]["path"].as_str()
-                        && let Ok(path) = workspace.relative(path)
-                    {
+                    let paths = if tool == PATCH_TOOL {
+                        patch_paths(&patch_text(&data["arguments"])).unwrap_or_default()
+                    } else {
+                        data["arguments"]["path"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .into_iter()
+                            .collect()
+                    };
+                    for path in paths {
+                        let Ok(path) = workspace.relative(&path) else {
+                            continue;
+                        };
                         let path = path
                             .to_string_lossy()
                             .replace(std::path::MAIN_SEPARATOR, "/");
@@ -979,12 +1004,43 @@ pub async fn check_cli() -> Result<(PathBuf, Option<String>)> {
     started.map(|(_, program, note)| (program, note))
 }
 
-/// Puts the results of the task's MCP tools in the external-content envelope (see
+/// A task's session hooks. An `apply_patch` call is refused before it runs if a path its
+/// patch touches is refused ([`patch_refusal`]), so no part of it is applied. And the
+/// results of the task's MCP tools go in the external-content envelope (see
 /// [`crate::boundary`]): they come from outside the task, e.g. a web page.
-struct McpSpotlight;
+struct TaskHooks {
+    access: Access,
+    workspace: Workspace,
+}
+
+impl TaskHooks {
+    /// The decision on a call of `tool` with the arguments `args` before it runs: a refused
+    /// patch is denied; `None` leaves the call to the permission handler.
+    fn before_tool(&self, tool: &str, args: &Value) -> Option<PreToolUseOutput> {
+        if tool != PATCH_TOOL {
+            return None;
+        }
+        let reason = patch_refusal(self.access, &self.workspace, args)?;
+        eprintln!("  copilot: denied {PATCH_TOOL} ({reason})");
+        Some(PreToolUseOutput {
+            permission_decision: Some("deny".into()),
+            permission_decision_reason: Some(format!("denied by proofkin: {reason}")),
+            ..Default::default()
+        })
+    }
+}
 
 #[async_trait]
-impl SessionHooks for McpSpotlight {
+impl SessionHooks for TaskHooks {
+    async fn on_pre_tool_use(
+        &self,
+        input: PreToolUseInput,
+        _ctx: HookContext,
+    ) -> Option<PreToolUseOutput> {
+        let args = serde_json::to_value(&input.tool_args).unwrap_or_default();
+        self.before_tool(&input.tool_name, &args)
+    }
+
     async fn on_post_tool_use(
         &self,
         input: PostToolUseInput,
@@ -1233,6 +1289,37 @@ pub(crate) fn refusal(
     }
 }
 
+/// The patch in the arguments `args` of an `apply_patch` call: all the text in them, as the
+/// CLI may pass the patch as `{"input": patch}`, as the bare patch, or as JSON text of
+/// either.
+fn patch_text(args: &Value) -> String {
+    match args {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed @ (Value::String(_) | Value::Array(_) | Value::Object(_))) => {
+                patch_text(&parsed)
+            }
+            _ => text.clone(),
+        },
+        Value::Array(items) => items.iter().map(patch_text).collect::<Vec<_>>().join("\n"),
+        Value::Object(fields) => fields
+            .values()
+            .map(patch_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Why the `apply_patch` call with the arguments `args` is refused at `access`, or `None` to
+/// let it run: each file its patch adds, changes or deletes, and both paths of a move, must
+/// be one `edit` may write ([`Workspace::check_patch`]).
+fn patch_refusal(access: Access, workspace: &Workspace, args: &Value) -> Option<String> {
+    if access < Access::WorkspaceWrite {
+        return Some(format!("{access} access does not allow editing files"));
+    }
+    workspace.check_patch(&patch_text(args))
+}
+
 #[async_trait]
 impl PermissionHandler for AccessPolicy {
     async fn handle(
@@ -1473,6 +1560,135 @@ mod tests {
             "fileEdits": [{ "after": { "path": "../escape.txt", "content": "" } }],
         });
         assert!(refusal(Access::Full, &ws, Some(&Write), &sneaky).is_some());
+    }
+
+    #[test]
+    fn apply_patch_is_offered_wherever_edit_is_and_never_at_read_only() {
+        // The tools don't depend on the model: GPT models' apply_patch comes with edit.
+        let read = available_tools(Access::ReadOnly);
+        for tool in ["create", "edit", "apply_patch"] {
+            assert!(!read.contains(&tool), "{tool} offered at read-only");
+            for access in [Access::WorkspaceWrite, Access::Full] {
+                assert!(
+                    available_tools(access).contains(&tool),
+                    "{tool} not offered at {access}"
+                );
+            }
+        }
+    }
+
+    /// `apply_patch`'s arguments, with the patch `body` between its begin and end lines.
+    fn patch_args(body: &str) -> Value {
+        json!({ "input": format!("*** Begin Patch\n{body}\n*** End Patch\n") })
+    }
+
+    #[test]
+    fn a_patch_inside_the_workspace_may_add_change_move_and_delete_files() {
+        let (_dir, ws) = workspace();
+        let readme = file(&ws, "README.md");
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: src/new.rs\n+fn main() {{}}\n\
+             *** Update File: src/lib.rs\n*** Move to: src/core.rs\n@@\n-old\n+new\n\
+             *** Delete File: notes.txt\n\
+             *** Update File: {readme}\n@@\n-a\n+b\n*** End Patch\n"
+        );
+        // As `{"input": patch}`, as the bare patch, or as JSON text of the arguments.
+        for args in [
+            json!({ "input": patch }),
+            json!(patch),
+            json!(json!({ "input": patch }).to_string()),
+        ] {
+            for access in [Access::WorkspaceWrite, Access::Full] {
+                assert_eq!(patch_refusal(access, &ws, &args), None, "{args}");
+            }
+            assert_eq!(
+                patch_refusal(Access::ReadOnly, &ws, &args).as_deref(),
+                Some("read-only access does not allow editing files")
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_touching_an_outside_credential_or_protected_path_is_refused() {
+        let (_dir, ws) = workspace();
+        let outside = std::env::temp_dir().join("escape.txt");
+        for bad in [
+            outside.to_str().unwrap(),
+            "../escape.txt",
+            "src/../../escape.txt",
+            ".env",
+            "deploy/server.pem",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".github/hooks/hook.json",
+            ".vscode/tasks.json",
+            ".claude/settings.json",
+            ".mcp.json",
+        ] {
+            // Whether the patch adds, changes or deletes it, or moves a file from or to it.
+            for body in [
+                format!("*** Add File: {bad}\n+x"),
+                format!("*** Update File: {bad}\n@@\n-a\n+b"),
+                format!("*** Delete File: {bad}"),
+                format!("*** Update File: {bad}\n*** Move to: src/moved.rs\n@@\n-a\n+b"),
+                format!("*** Update File: src/lib.rs\n*** Move to: {bad}\n@@\n-a\n+b"),
+            ] {
+                let reason = patch_refusal(Access::Full, &ws, &patch_args(&body));
+                assert!(
+                    reason.as_deref().is_some_and(|reason| reason.contains(bad)),
+                    "{body}: {reason:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_with_one_refused_path_among_allowed_ones_is_refused_whole() {
+        let (_dir, ws) = workspace();
+        let hooks = TaskHooks {
+            access: Access::WorkspaceWrite,
+            workspace: ws.clone(),
+        };
+        let body = |refused: &str| {
+            format!(
+                "*** Add File: src/a.rs\n+a\n{refused}*** Update File: src/b.rs\n@@\n-b\n+c\n\
+                 *** Delete File: src/c.rs"
+            )
+        };
+        let good = patch_args(&body(""));
+        assert_eq!(patch_refusal(Access::WorkspaceWrite, &ws, &good), None);
+        assert!(hooks.before_tool("apply_patch", &good).is_none());
+        let bad = patch_args(&body("*** Delete File: .git/config\n"));
+        let reason = patch_refusal(Access::WorkspaceWrite, &ws, &bad).expect("refused");
+        assert!(reason.contains(".git/config"), "{reason}");
+        // The call is denied before it runs, so none of the patch's files change.
+        let decision = hooks.before_tool("apply_patch", &bad).expect("a decision");
+        assert_eq!(decision.permission_decision.as_deref(), Some("deny"));
+        assert_eq!(
+            decision.permission_decision_reason,
+            Some(format!("denied by proofkin: {reason}"))
+        );
+        // Other tools' calls go on to the permission handler, which checks each write.
+        assert!(hooks.before_tool("edit", &bad).is_none());
+    }
+
+    #[test]
+    fn a_patch_whose_paths_cant_be_read_is_refused() {
+        let (_dir, ws) = workspace();
+        for args in [
+            json!({}),
+            Value::Null,
+            json!({ "input": 42 }),
+            json!("not a patch"),
+            patch_args(""),
+            patch_args("*** Add File:\n+x"),
+            patch_args("*** Update File: src/a.rs\n*** Move to:  \n@@\n-a\n+b"),
+        ] {
+            assert!(
+                patch_refusal(Access::Full, &ws, &args).is_some(),
+                "{args} should be refused"
+            );
+        }
     }
 
     #[test]
@@ -1763,6 +1979,29 @@ mod tests {
                 ("claims", ActivityCheckStatus::Running),
             ]
         );
+    }
+
+    #[test]
+    fn activity_lists_the_files_a_patch_touches() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let activity = ActivityReporter::default();
+        let mut events = ActivityEvents::default();
+        let lib = workspace.root().join("src").join("lib.rs");
+        let body = format!(
+            "*** Add File: src/new.rs\n+x\n*** Update File: {}\n*** Move to: src/core.rs\n\
+             @@\n-a\n+b\n*** Delete File: ../outside.txt",
+            lib.display()
+        );
+        events.note(
+            &activity,
+            &workspace,
+            "tool.execution_start",
+            &json!({"toolName": "apply_patch", "arguments": patch_args(&body)}),
+        );
+        let summary = activity.snapshot();
+        assert_eq!((summary.tool_calls, summary.edits), (1, 1));
+        assert_eq!(summary.files, ["src/new.rs", "src/lib.rs", "src/core.rs"]);
     }
 
     #[test]
