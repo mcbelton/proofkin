@@ -2744,7 +2744,7 @@ impl Agent {
         }
         let input = review.prepare(ask, steps)?;
         let verdict = review
-            .verdict(profile, self.inner.executor.as_deref(), input, ask.changes)
+            .verdict(profile, self.review_executor(), input, ask.changes)
             .await?;
         let (fresh, _) = self.reload_delegate_setting(&review.profile)?;
         if !fresh.config.delegate_signoffs {
@@ -2752,6 +2752,10 @@ impl Agent {
         }
         self.answer_as(id, verdict.answer, &verdict.note, Some((review, &verdict)))
             .await
+    }
+
+    pub(crate) fn review_executor(&self) -> Option<&dyn Executor> {
+        self.inner.executor.as_deref()
     }
 
     fn approval_review_failed(
@@ -5656,7 +5660,7 @@ impl Inner {
                 continue; // Never report readiness from the snapshot before a push.
             }
 
-            match snapshot.map(|snapshot| snapshot.unresolved) {
+            match snapshot.as_ref().map(|snapshot| snapshot.unresolved) {
                 Some(0) => (),
                 Some(1) => waiting.push(("1 unresolved review thread".to_owned(), Waiting::Person)),
                 Some(n) => {
@@ -5726,7 +5730,19 @@ impl Inner {
                     Waiting::Github
                 };
                 if last_wait != note {
-                    self.pull_retry_wait(id, task_id, opened, &note, kind, can_retry);
+                    let mut progress = pull_request_wait(opened, &note, kind);
+                    progress.retry = can_retry;
+                    if kind == Waiting::Person
+                        && !ask.comments_off
+                        && let Some(reviews) = &snapshot
+                    {
+                        progress.declined_reviews = reviews
+                            .replied
+                            .iter()
+                            .filter_map(ReviewThread::worker_decline)
+                            .collect();
+                    }
+                    self.send_progress(id, task_id, progress);
                     last_wait = note;
                 }
                 continue;
@@ -5816,25 +5832,6 @@ impl Inner {
         waiting: Waiting,
     ) {
         self.send_progress(id, task_id, pull_request_wait(opened, note, waiting));
-    }
-
-    fn pull_retry_wait(
-        &self,
-        id: &EndpointId,
-        task_id: u64,
-        opened: &Opened,
-        note: &str,
-        waiting: Waiting,
-        retry: bool,
-    ) {
-        self.send_progress(
-            id,
-            task_id,
-            Progress {
-                retry,
-                ..pull_request_wait(opened, note, waiting)
-            },
-        );
     }
 
     /// A maintenance round ended with `report`, as posted on the pull request. The step
@@ -6193,7 +6190,7 @@ impl Inner {
             summary += &format!("\n\nDeclined: {}.", conflicts_named(&declined));
         }
         if commit.is_none() && declined_human {
-            problems.push("declined review threads from people are still open".to_owned());
+            problems.push(reviews::DECLINED_THREADS.to_owned());
         }
         if commit.is_none() {
             let state = if problems.is_empty() {

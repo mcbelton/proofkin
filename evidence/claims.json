@@ -942,6 +942,20 @@
       ]
     },
     {
+      "id": "PR-4",
+      "area": "plans",
+      "claim": "With delegated sign-offs on, the boss reviews the review comments a pull request round declined: its model upholds a decline (the thread is resolved with the reason) or asks for the change (the worker's next round makes it), each decline once and audited, so the pull request can merge without a person; with delegation off, a person decides as before.",
+      "tests": [
+        "pull_reviews::delegated_declines_are_upheld_or_redone_and_the_boss_merges_after_ci",
+        "pull_reviews::delegating_declines_can_be_turned_off_for_the_profile_plan_or_step",
+        "pull_reviews::a_thread_declined_again_after_a_redo_waits_for_a_person_even_after_restart",
+        "pull_reviews::invalid_decline_verdicts_leave_all_threads_open_for_a_person",
+        "pull_reviews::upholding_all_declines_clears_the_decline_status_without_pushing",
+        "ui::the_plan_parser_accepts_only_delegate_off_on_signoffs_and_pull_request_steps",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
       "id": "PLAN-4",
       "area": "plans",
       "claim": "The profile's own model drafts a plan (the plan editor's Describe view, POST /api/plans/draft, plan draft and the draft_plan MCP tool) from a goal (at most 4,000 characters, secrets redacted), a GitHub issue of the main tracker's repository, or any repository as owner/repo#N (its text as external content, and how to name the issue one way, not both: track: #N, where the run works on it and its steps get sub-issues of it, or issue=#N on the step that does the work, as the plan check refuses a step whose issue= is the run's own track: #N), or a plan and a note saying what should change. Describe shares the Model and Reasoning choices of Run task on this agent, from the profile's settings and account offers. When Describe opens, it lists missing Copilot account offers in the background, at most one listing per provider, shared with the Models dialog. GET /api/plans/draft reports listing without waiting and retains list_errors per provider until success. Describe keeps the default available while listing, updates both menus from the me event on success, and shows the first line of a failure while keeping the fallback choices. Reopening Describe retries a failed listing. The requested model and effort are checked against the profile before an issue is read or a model runs; omissions use its defaults. Every try uses those choices and the answer gives the model and effort that ran. Its prompt has the plan format reference, which names every step kind and option the parser takes and says, under track: and issue=, that a step's issue= can't be the run's own track: #N, and what this agent may use as the plan check sees it (peers, their folders, checks and flags, squads, skills, agents, knowledge topic and MCP server names, Work IQ, the trackers, playbooks including brief), never the text of other knowledge topics (plan-lessons is the exception, see PLAN-7). With a tracker, the prompt leaves tracking to the owner, explains that leaving out track: creates a new run issue with sub-issues and result comments while keeping results that may hold Microsoft 365 content off GitHub, and only allows naming an issue or title at the owner's request or as the named issue section says. It names the tasks tracker and its visibility, or says that none is linked. When the owner's request or the issue is about another repository, the draft names it with tracker: owner/repo and uses owner/repo#N for issues outside it. kind: task is for work that isn't a change to a repository, and defaults to the tasks tracker if linked. The draft allows track: off with a reason at the owner's request or for private work that would otherwise be posted to an inappropriate repository. Without a linked tracker the draft can still name a tracking repository, but without one it leaves out track: and issue=. The plan is read from the answer's fenced block, checked as Run plan checks it and, while it has errors, written again with them, at most 3 tries; the last plan comes back with its problems, headed by a comment naming the model and the goal. The draft keeps its track: off directive, reports untracked: true only for such drafts, and Describe, plan draft and the draft_plan MCP tool explain that there will be no issues or results on GitHub and how to track the run. Drafting runs, grants and sends nothing: it starts no task or run, and is recorded in the activity and the audit with who asked, the provider, model and reasoning, the tries and the goal's SHA-256, not its text (TM-16).",
@@ -2682,7 +2696,7 @@
         "ui::delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up",
         "ui::restarting_a_pending_sign_off_does_not_restore_spent_change_rounds",
         "ui::opt_outs_and_microsoft_365_changes_leave_sign_offs_for_the_owner",
-        "ui::the_plan_parser_requires_off_and_only_sign_offs_take_delegate_options",
+        "ui::the_plan_parser_accepts_only_delegate_off_on_signoffs_and_pull_request_steps",
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::the_owners_answer_wins_while_the_delegate_is_reviewing",
         "ui::a_model_failure_or_incomplete_review_leaves_the_sign_off_open_with_a_reason",

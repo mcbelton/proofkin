@@ -16,8 +16,8 @@ use proofkin::audit::AuditLog;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{GithubCredentials, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
-use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
-use proofkin::profile::{GithubAuth, PlanMerge};
+use proofkin::plan::{Journal, Plan, RunContext, SentStep, SquadStore, StepState, run_plan_with};
+use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress, Waiting};
 use proofkin::pulls::{
     Asked, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened, ProfilePulls,
@@ -48,6 +48,7 @@ const STOP_NOTE: &str = "Found the formatting problem";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Replies,
+    HonorRedo,
     ManyCiFiles,
     ReportActivity,
     HoldForStatus,
@@ -171,7 +172,21 @@ impl Executor for Reviewer {
             assert_eq!(thread["comments"][0]["diffHunk"], "@@ -1 +1 @@");
             let decision = match id {
                 "fix" | "second" | "third" => "fixed",
-                "copilot" | "human" => "declined",
+                "redo" if attempt > 1 => {
+                    let last = thread["comments"].as_array().unwrap().last().unwrap();
+                    assert!(
+                        last["body"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("The boss disagrees: ")
+                    );
+                    if self.mode == Mode::HonorRedo {
+                        "fixed"
+                    } else {
+                        "declined"
+                    }
+                }
+                "copilot" | "human" | "uphold" | "redo" => "declined",
                 _ => panic!("the model saw a thread that doesn't count: {id}"),
             };
             answers.push(json!({"thread_id": id, "answer": decision, "reply": format!("Reviewed. {REDACTED_SAMPLE}")}));
@@ -183,12 +198,13 @@ impl Executor for Reviewer {
                 "all new threads in one task"
             );
         }
-        if ids.iter().any(|id| id != "copilot" && id != "human") {
+        if answers.iter().any(|answer| answer["answer"] == "fixed") {
             let text = match self.mode {
                 Mode::FailingCheck => "broken",
                 Mode::Markers => "<<<<<<< HEAD",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
                 Mode::Replies if ids.iter().any(|id| id == "third") => "valid third review",
+                Mode::HonorRedo => "valid accepted review change",
                 Mode::Replies
                 | Mode::ReportActivity
                 | Mode::HoldForStatus
@@ -470,6 +486,32 @@ fn assert_live_activity(progress: &[Progress], text: &str) {
 
 type Run = JoinHandle<(Delivered, Vec<Progress>)>;
 
+fn boss_config(
+    key: SecretKey,
+    worker: iroh::EndpointId,
+    executor: Option<Arc<dyn Executor>>,
+) -> AgentConfig {
+    let mut boss = AgentConfig::new("boss", key);
+    boss.network = Network::Local;
+    boss.executor = executor;
+    boss.trust.allow(TrustedPeer {
+        name: "worker".into(),
+        id: worker,
+        addrs: Default::default(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    });
+    boss
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     gh: PathBuf,
@@ -477,6 +519,7 @@ struct Fixture {
     draft: bool,
     ci_off: bool,
     boss: Agent,
+    boss_key: SecretKey,
     boss_events: mpsc::UnboundedReceiver<Event>,
     worker: Agent,
     reviewer: Arc<Reviewer>,
@@ -497,6 +540,16 @@ impl Fixture {
         mode: Mode,
         threads: Vec<Value>,
         status_pause: Option<Arc<StatusPause>>,
+    ) -> Self {
+        Self::with_boss_model(gh, mode, threads, status_pause, None).await
+    }
+
+    async fn with_boss_model(
+        gh: &Path,
+        mode: Mode,
+        threads: Vec<Value>,
+        status_pause: Option<Arc<StatusPause>>,
+        boss_model: Option<Arc<dyn Executor>>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -646,23 +699,7 @@ impl Fixture {
             github: None,
             agents: Vec::new(),
         });
-        let mut boss = AgentConfig::new("boss", boss_key);
-        boss.network = Network::Local;
-        boss.trust.allow(TrustedPeer {
-            name: "worker".into(),
-            id: worker.secret_key.public(),
-            addrs: Default::default(),
-            can_delegate: false,
-            can_upgrade: false,
-            can_control: false,
-            paused: false,
-            tasks_per_hour: 0,
-            access: Access::ReadOnly,
-            shares: Vec::new(),
-            m365: None,
-            github: None,
-            agents: Vec::new(),
-        });
+        let boss = boss_config(boss_key.clone(), worker.secret_key.public(), boss_model);
         let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
         let (boss, boss_events) = Agent::bind(boss).await.unwrap();
         boss.connect(worker.addr()).await.unwrap();
@@ -681,6 +718,7 @@ impl Fixture {
             draft: false,
             ci_off: false,
             boss,
+            boss_key,
             boss_events,
             worker,
             reviewer,
@@ -1022,12 +1060,16 @@ impl Fixture {
         if signoff {
             lines.push("ok after impl approve @me Sign off on the work");
         }
-        let plan = Plan::parse(&lines.join(&char::from(10).to_string())).unwrap();
-        let mut ctx = RunContext {
+        let ctx = RunContext {
             owner_profile: Some(profile.clone()),
             run_id: Some("boss-merge-test".into()),
             ..RunContext::default()
         };
+        (profile, self.run_merge_plan(&lines, ctx))
+    }
+
+    fn run_merge_plan(&self, lines: &[&str], mut ctx: RunContext) -> MergePlan {
+        let plan = Plan::parse(&lines.join("\n")).unwrap();
         ctx.resume.finished.insert(
             "impl".into(),
             StepState::Done {
@@ -1062,7 +1104,7 @@ impl Fixture {
             )
             .await
         });
-        (profile, MergePlan { task, updates })
+        MergePlan { task, updates }
     }
 
     async fn waits_for_owner(&mut self, run: MergePlan, reason: &str) {
@@ -1328,6 +1370,445 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
             assert!(std::iter::from_fn(|| f.boss_events.try_recv().ok()).any(
                 |event| matches!(event, Event::AutomaticMerge { text: notice } if notice == text)
             ));
+            f.shutdown().await;
+        },
+    );
+}
+
+const REVIEW_THREADS_SOURCE: &str = r#"<external_content source="GitHub declined review threads">"#;
+const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+const UPHOLD_REASON: &str = "The signed work already handles this.";
+const REDO_REASON: &str = "Fix this in the signed work's README.";
+
+struct DeclineBoss {
+    calls: AtomicUsize,
+    threads: Vec<String>,
+    answer: Value,
+}
+
+impl DeclineBoss {
+    fn new(threads: &[&str], answer: Value) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            threads: threads.iter().map(|id| (*id).to_owned()).collect(),
+            answer,
+        })
+    }
+
+    fn split_decisions() -> Arc<Self> {
+        Self::new(&["uphold", "redo"], split_declines())
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+fn split_declines() -> Value {
+    // Answers need not follow the thread order. The secret-looking text must not be posted.
+    json!([
+        {"thread_id": "redo", "decision": "redo", "reason": REDO_REASON},
+        {"thread_id": "uphold", "decision": "uphold", "reason": format!("{UPHOLD_REASON} {REDACTED_SAMPLE}")},
+    ])
+}
+
+#[async_trait]
+impl Executor for DeclineBoss {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+        assert_eq!(task.model.as_deref(), Some("boss-reviewer"));
+        assert_eq!(ctx.access, Access::ReadOnly);
+        assert!(ctx.review_files && ctx.mcp.is_empty());
+        assert!(fs::read_dir(&ctx.workspace)?.next().is_none());
+        assert!(task.prompt.starts_with(proofkin::boundary::DIRECTIVE));
+        let (before, wrapped) = task.prompt.split_once(REVIEW_THREADS_SOURCE).unwrap();
+        let (body, after) = wrapped.split_once("</external_content>").unwrap();
+        for outside in [before, after] {
+            assert!(!outside.contains("Review this line."));
+            assert!(!outside.contains("Not changed: Reviewed."));
+        }
+        assert!(before.contains("The pull request from GitHub"));
+        assert!(before.contains("Signed work"));
+        assert!(after.contains("+valid signed work"));
+        assert!(!task.prompt.contains("off-the-end of the diff"));
+        assert!(task.prompt.len() <= 64_000);
+        let threads: Vec<Value> = serde_json::from_str(body.trim()).unwrap();
+        assert_eq!(threads.len(), self.threads.len());
+        for (thread, expected) in threads.iter().zip(&self.threads) {
+            assert_eq!(thread["id"], expected.as_str());
+            assert_eq!(thread["path"], "README.md");
+            assert_eq!(thread["line"], 1);
+            let comments = thread["comments"].as_array().unwrap();
+            assert!(
+                comments[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Review this line.")
+            );
+            let decline = comments.last().unwrap()["body"].as_str().unwrap();
+            assert!(decline.starts_with("Not changed: Reviewed."));
+            assert!(decline.ends_with(REPLY_MARKER));
+        }
+        Ok(Ran::new(
+            self.answer.to_string(),
+            Some("boss-reviewer-v2".into()),
+        ))
+    }
+}
+
+impl Fixture {
+    async fn for_declines(gh: &Path, mode: Mode, model: Arc<DeclineBoss>) -> Self {
+        let mut f = Self::with_boss_model(
+            gh,
+            mode,
+            model
+                .threads
+                .iter()
+                .map(|id| thread(id, "writer", "User"))
+                .collect(),
+            None,
+            Some(model),
+        )
+        .await;
+        f.state["permissions"]["boss"] = json!("admin");
+        f.state["mergeStateStatus"] = json!("CLEAN");
+        f.save();
+        f
+    }
+
+    async fn rebind_boss(&mut self, model: Arc<DeclineBoss>) {
+        let config = boss_config(self.boss_key.clone(), self.worker.id(), Some(model));
+        let (boss, events) = Agent::bind(config).await.unwrap();
+        boss.connect(self.worker.addr()).await.unwrap();
+        self.boss = boss;
+        self.boss_events = events;
+        wait_for("the boss reconnects to the worker", || {
+            !self.boss.peers().is_empty()
+        })
+        .await;
+    }
+
+    fn decline_profile(&self, delegate: bool) -> Profile {
+        let mut profile = Profile::open_in(self.profile.dir.parent().unwrap(), "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "boss".into(),
+            host: "github.com".into(),
+        });
+        profile.config.copilot = Some(CopilotAuth::Token {
+            host: "github.com".into(),
+        });
+        profile
+            .config
+            .models
+            .entry(Provider::Copilot)
+            .or_default()
+            .default = Some("boss-reviewer".into());
+        profile.config.delegate_signoffs = delegate;
+        profile.config.plan_merge = PlanMerge::Auto;
+        profile.save().unwrap();
+        profile
+    }
+
+    fn decline_plan(
+        &self,
+        profile: &Profile,
+        plan_option: &str,
+        step_option: &str,
+        mut ctx: RunContext,
+    ) -> MergePlan {
+        ctx.owner_profile = Some(profile.clone());
+        ctx.run_id = Some("boss-decline-test".into());
+        let ship =
+            format!("ship after impl pr @worker:app update=off ci=off {step_option} Ship it");
+        self.run_merge_plan(
+            &[
+                "track: off",
+                "retro: off",
+                plan_option,
+                "impl @worker:app Signed work",
+                &ship,
+            ],
+            ctx,
+        )
+    }
+}
+
+fn decline_journal() -> (Journal, Arc<Mutex<Option<SentStep>>>) {
+    let sent = Arc::new(Mutex::new(None::<SentStep>));
+    let saved = sent.clone();
+    let journal = Journal(Arc::new(move |step, work| {
+        assert_eq!(step, "ship");
+        *saved.lock().unwrap() = Some(work.clone());
+    }));
+    (journal, sent)
+}
+
+#[test]
+fn delegated_declines_are_upheld_or_redone_and_the_boss_merges_after_ci() {
+    with_fake_gh(
+        "delegated_declines_are_upheld_or_redone_and_the_boss_merges_after_ci",
+        async |gh| {
+            let model = DeclineBoss::split_decisions();
+            let mut f = Fixture::for_declines(gh, Mode::HonorRedo, model.clone()).await;
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.save();
+            let profile = f.decline_profile(true);
+            let (journal, sent) = decline_journal();
+            let run = f.decline_plan(
+                &profile,
+                "",
+                "",
+                RunContext {
+                    journal: Some(journal),
+                    ..RunContext::default()
+                },
+            );
+            run.says("2 unresolved review threads").await;
+            run.says("the boss upheld 1 declined comment and asked for 1 to be redone")
+                .await;
+            wait_for("the worker resolved the redone thread", || {
+                f.calls("ResolveReviewThread") == [json!({"id":"redo"})]
+            })
+            .await;
+            assert_eq!(f.calls("BossResolveReviewThread"), [json!({"id":"uphold"})]);
+            assert_eq!(model.calls(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            let replies = f.calls("BossReplyToReviewThread");
+            assert_eq!(replies.len(), 2);
+            let agreed = replies[0]["body"].as_str().unwrap();
+            assert_eq!(replies[0]["id"], "uphold");
+            assert!(agreed.starts_with(&format!("The boss agrees: {UPHOLD_REASON}")));
+            assert!(agreed.ends_with(REPLY_MARKER));
+            assert!(!agreed.contains(REDACTED_SAMPLE));
+            assert_eq!(
+                replies[1],
+                json!({"id":"redo", "body": format!("The boss disagrees: {REDO_REASON}")})
+            );
+            let saved = serde_json::to_value(sent.lock().unwrap().as_ref().unwrap()).unwrap();
+            let pulls = saved["reviewed_declines"].as_object().unwrap();
+            assert_eq!(pulls.len(), 1);
+            assert_eq!(
+                *pulls.values().next().unwrap(),
+                json!({"uphold":"uphold-own-0", "redo":"redo-own-0"})
+            );
+            let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+            assert_eq!(audit.len(), 1);
+            let origin = audit[0].origin.as_deref().unwrap();
+            assert!(
+                origin.contains("pull request #7")
+                    && origin.contains("step ship of run boss-decline-test")
+            );
+            assert_eq!(audit[0].model.as_deref(), Some("boss-reviewer-v2"));
+            let note = audit[0].approval_note.as_deref().unwrap();
+            assert!(note.contains(&format!("uphold: uphold: {UPHOLD_REASON}")));
+            assert!(note.contains(&format!("redo: redo: {REDO_REASON}")));
+            assert!(!note.contains(REDACTED_SAMPLE));
+
+            let head = f.head();
+            assert_ne!(head, f.signed);
+            assert!(
+                bare_git(&f.reviewer.origin, &["show", "p2p/boss/1:README.md"])
+                    .contains("valid accepted review change")
+            );
+            f.wait_polls(2).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss must wait for CI"
+            );
+            f.state["checkHead"] = json!(head);
+            f.state["checks"] = json!([{"context":"tests", "state":"SUCCESS", "isRequired":true}]);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head":head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn delegating_declines_can_be_turned_off_for_the_profile_plan_or_step() {
+    with_fake_gh(
+        "delegating_declines_can_be_turned_off_for_the_profile_plan_or_step",
+        async |gh| {
+            for (delegated, plan, step) in [
+                (false, "", ""),
+                (true, "delegate: off", ""),
+                (true, "", "delegate=off"),
+            ] {
+                let model = DeclineBoss::split_decisions();
+                let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
+                let profile = f.decline_profile(delegated);
+                let run = f.decline_plan(&profile, plan, step, RunContext::default());
+                wait_for(
+                    "the worker waits for a person on the declined threads",
+                    || {
+                        run.updates.lock().unwrap().iter().any(|progress| {
+                            progress.waiting == Some(Waiting::Person)
+                                && progress.declined_reviews.len() == 2
+                        })
+                    },
+                )
+                .await;
+                f.waits_for_owner(run, "2 unresolved review threads").await;
+                assert_eq!(model.calls(), 0);
+                assert!(f.calls("BossReviewThreads").is_empty());
+                assert!(f.calls("BossReplyToReviewThread").is_empty());
+                assert!(
+                    AuditLog::read(&profile.audit_path(), 10)
+                        .unwrap()
+                        .is_empty()
+                );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_thread_declined_again_after_a_redo_waits_for_a_person_even_after_restart() {
+    with_fake_gh(
+        "a_thread_declined_again_after_a_redo_waits_for_a_person_even_after_restart",
+        async |gh| {
+            let model = DeclineBoss::split_decisions();
+            let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
+            let profile = f.decline_profile(true);
+            let (journal, sent) = decline_journal();
+            let run = f.decline_plan(
+                &profile,
+                "",
+                "",
+                RunContext {
+                    journal: Some(journal.clone()),
+                    ..RunContext::default()
+                },
+            );
+            let waiting_again = |run: &MergePlan| {
+                run.updates.lock().unwrap().iter().any(|progress| {
+                    progress.waiting == Some(Waiting::Person)
+                        && progress
+                            .declined_reviews
+                            .iter()
+                            .any(|reply| reply.comment_id == "redo-own-2")
+                })
+            };
+            run.says("the boss upheld 1 declined comment and asked for 1 to be redone")
+                .await;
+            wait_for("the worker declines the redo and waits again", || {
+                waiting_again(&run)
+            })
+            .await;
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert_eq!(model.calls(), 1);
+
+            let state = serde_json::to_string(&*sent.lock().unwrap()).unwrap();
+            f.boss.shutdown().await;
+            // Drop the old plan runner after shutdown so it doesn't cancel the kept worker task.
+            run.task.abort();
+            let stopped = timeout(TEST_WAIT, run.task).await.unwrap();
+            assert!(stopped.unwrap_err().is_cancelled());
+            f.rebind_boss(model.clone()).await;
+            let mut ctx = RunContext {
+                journal: Some(journal),
+                ..RunContext::default()
+            };
+            ctx.resume
+                .sent
+                .insert("ship".into(), serde_json::from_str(&state).unwrap());
+            let resumed = f.decline_plan(&profile, "", "", ctx);
+            wait_for("the rejoined worker still waits for a person", || {
+                waiting_again(&resumed)
+            })
+            .await;
+            f.waits_for_owner(resumed, "1 unresolved review thread")
+                .await;
+            assert_eq!(f.calls("BossReplyToReviewThread").len(), 2);
+            assert_eq!(f.calls("BossPullRequestDiff").len(), 1);
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            assert_eq!(model.calls(), 1);
+            assert_eq!(AuditLog::read(&profile.audit_path(), 10).unwrap().len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn invalid_decline_verdicts_leave_all_threads_open_for_a_person() {
+    with_fake_gh(
+        "invalid_decline_verdicts_leave_all_threads_open_for_a_person",
+        async |gh| {
+            for (field, invalid, error) in [
+                (
+                    "thread_id",
+                    json!("another-thread"),
+                    "each requested review thread",
+                ),
+                ("thread_id", json!("redo"), "more than once"),
+                ("missing", Value::Null, "each review thread exactly once"),
+                ("reason", json!(""), "short, one-line"),
+                (
+                    "reason",
+                    json!("first line\nsecond line"),
+                    "short, one-line",
+                ),
+            ] {
+                let mut answer = split_declines();
+                if field == "missing" {
+                    answer.as_array_mut().unwrap().remove(1);
+                } else {
+                    answer[1][field] = invalid;
+                }
+                let model = DeclineBoss::new(&["uphold", "redo"], answer);
+                let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
+                let profile = f.decline_profile(true);
+                let run = f.decline_plan(&profile, "", "", RunContext::default());
+                run.says("the boss left the declined comments to you").await;
+                f.waits_for_owner(run, error).await;
+                assert_eq!(model.calls(), 1);
+                assert!(f.calls("BossReplyToReviewThread").is_empty());
+                assert!(f.calls("BossResolveReviewThread").is_empty());
+                let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+                assert_eq!(audit.len(), 1);
+                assert_eq!(audit[0].outcome, proofkin::audit::Outcome::Failed);
+                assert_eq!(audit[0].model.as_deref(), Some("boss-reviewer-v2"));
+                assert!(audit[0].approval_note.is_none());
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn upholding_all_declines_clears_the_decline_status_without_pushing() {
+    with_fake_gh(
+        "upholding_all_declines_clears_the_decline_status_without_pushing",
+        async |gh| {
+            let model = DeclineBoss::new(
+                &["uphold"],
+                json!([
+                    {"thread_id":"uphold", "decision":"uphold", "reason":UPHOLD_REASON},
+                ]),
+            );
+            let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
+            f.state["honorProofkinStatus"] = json!(true);
+            f.state["diffSuffix"] = json!(format!("{}off-the-end of the diff", "+".repeat(30_000)));
+            f.save();
+            let profile = f.decline_profile(true);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(model.calls(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let statuses = f.calls("BossCommitStatus");
+            assert_eq!(statuses.len(), 1);
+            assert_eq!(statuses[0]["context"], "proofkin");
+            assert_eq!(statuses[0]["state"], "success");
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
             f.shutdown().await;
         },
     );

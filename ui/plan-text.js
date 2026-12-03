@@ -27,7 +27,7 @@ const planText = (() => {
   const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base"]);
   // A team step is done and proven by the lead's team plan.
   const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base"]);
-  const IN_PR = new Set(["timeout", "issue", "reviewers", "update", "comments", "ci", "draft", "merge"]);
+  const IN_PR = new Set(["timeout", "issue", "reviewers", "update", "comments", "ci", "draft", "merge", "delegate"]);
   // A @workiq step asks Microsoft 365 for an answer: context, never proof. Its agent= is a Work IQ
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
@@ -55,7 +55,7 @@ const planText = (() => {
     workiqOption: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it has no checks, claims, retries, skills, MCP servers, model, reasoning effort or search of its own.",
     workiqKind: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it can't be a sign-off or a team step.",
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
-    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on and merge=owner.",
+    prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews it, update=off, comments=off, ci=off, draft=on, merge=owner and delegate=off.",
     prTarget: "A pull request step needs the folder of a peer or squad (@peer:folder or #squad:folder).",
     availabilityTarget: "Choose a peer (@peer), not a folder, a squad, @me or @workiq.",
     availabilityText: "An availability step takes no options or task text.",
@@ -276,8 +276,8 @@ const planText = (() => {
       }
       if (!step.approve && optionOf(part) === "changes") return { error: ERRORS.changesOption };
       if (optionOf(part) === "delegate") {
-        if (!step.approve) return { error: "Only a sign-off can use delegate=off." };
-        if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to keep a sign-off for yourself." };
+        if (!step.approve && !step.pr) return { error: "Only a sign-off or pull request step can use delegate=off." };
+        if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to leave this review to a person." };
       }
       if (step.target === WORKIQ && NOT_IN_WORKIQ.has(optionOf(part))) return { error: ERRORS.workiqOption };
       if (optionOf(part) === "workiq") {

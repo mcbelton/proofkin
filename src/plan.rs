@@ -256,7 +256,7 @@ pub struct Step {
     /// A team member's sign-off instead of an LLM task (`approve @person`).
     #[serde(default)]
     pub approve: bool,
-    /// Keep this sign-off for a person (`delegate=off`).
+    /// Keep this sign-off or this pull request step's declined comments for a person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate_off: bool,
     /// Knowledge base topics put in the prompt (`context=a,b` or `context=all`).
@@ -755,7 +755,7 @@ pub struct Plan {
     /// Don't write a retrospective for this run (`retro: off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retro_off: bool,
-    /// Keep all of this plan's sign-offs for the owner (`delegate: off`).
+    /// Keep this plan's sign-offs and declined PR comments for people (`delegate: off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate_off: bool,
     /// Don't automatically resume this plan (`resume: off`).
@@ -1620,7 +1620,7 @@ repository, which must match `tracker:` if given), `track: a title` (a new issue
 title), or `track: off` (don't track the run): at most one. Without it, a run with a \
 tracking repository gets a new issue. A step's `issue=` can't be the run's own `track: #N` \
 or `track: owner/repo#N`: name the same issue one way, not both.
-- `delegate: off`: keep this plan's sign-offs for the owner, even if the profile delegates \
+- `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
 - A step: `id [after a,b] [approve|team|pr] who [using provider] [options] what to do`.
 
@@ -1679,7 +1679,7 @@ makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets yo
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,login] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
@@ -1690,6 +1690,7 @@ review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
 `merge=owner` leaves the merge to the owner even when the boss is set to merge automatically. \
+`delegate=off` leaves the pull request's declined review comments to people. \
 Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
@@ -1988,8 +1989,8 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                 }
                 match key {
                     "delegate" => {
-                        if !approve {
-                            bail!("delegate=off is only for sign-offs (approve @person)");
+                        if !approve && !pr {
+                            bail!("delegate=off is only for sign-offs and pull request steps");
                         }
                         if !value.eq_ignore_ascii_case("off") {
                             bail!(
@@ -4843,6 +4844,9 @@ pub struct SentStep {
     /// Ready heads the boss has already tried to merge: empty note on success.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merge_attempts: BTreeMap<String, String>,
+    /// Per PR URL: thread id and the worker comment reserved for the boss's review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reviewed_declines: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(flatten)]
     pub work: SentWork,
 }
@@ -6083,6 +6087,7 @@ pub(crate) async fn run_plan_reporting(
                         task_id: agent.new_task_id(),
                         pr_note: None,
                         merge_attempts: BTreeMap::new(),
+                        reviewed_declines: BTreeMap::new(),
                         work: SentWork::PullWatch,
                     });
                     let state = StepState::Running {
@@ -6294,6 +6299,7 @@ pub(crate) async fn run_plan_reporting(
                                         task_id,
                                         pr_note: None,
                                         merge_attempts: BTreeMap::new(),
+                                        reviewed_declines: BTreeMap::new(),
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -6400,6 +6406,7 @@ pub(crate) async fn run_plan_reporting(
                                         task_id: agent.new_task_id(),
                                         pr_note: None,
                                         merge_attempts: BTreeMap::new(),
+                                        reviewed_declines: BTreeMap::new(),
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -6693,8 +6700,8 @@ pub(crate) async fn run_plan_reporting(
                         step: Some(step.id.clone()),
                         task: None,
                     };
-                    let keep_work = ctx.journal.is_some()
-                        || (ctx.owner_profile.is_some() && step.pr && !step.merge_owner);
+                    let keep_work =
+                        ctx.journal.is_some() || (ctx.owner_profile.is_some() && step.pr);
                     let sent_work = keep_work.then(|| (task.clone(), origin.clone()));
                     let delegation = match agent.send_task(peer.id, task, Some(origin)) {
                         Ok(delegation) => delegation,
@@ -6721,6 +6728,7 @@ pub(crate) async fn run_plan_reporting(
                             task_id: delegation.task_id(),
                             pr_note: note.clone().filter(|_| step.pr),
                             merge_attempts: BTreeMap::new(),
+                            reviewed_declines: BTreeMap::new(),
                             work: SentWork::Task {
                                 task: Box::new(task),
                                 origin: Some(origin),

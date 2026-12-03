@@ -305,6 +305,8 @@ cases.push(
     `step0.target: ${ERRORS.mergeOption}`],
   ["a step cannot override the profile to merge automatically", needs(planText.parsePlan("ship pr @alice:app merge=auto Add it")),
     `step0.target: ${ERRORS.mergeValue}`],
+  ["a pull request step can leave declined comments to people", part("ship pr @alice:app Add| it", "delegate=off"),
+    "ship pr @alice:app delegate=off Add it[]"],
   ["a pull request step can leave review comments to people", part("ship pr @alice:app Add| it", "comments=off"),
     "ship pr @alice:app comments=off Add it[]"],
   ["only a pull request step can turn off addressing comments", part("build @alice:app Build| it", "comments=off"),

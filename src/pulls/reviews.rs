@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use data_encoding::BASE64URL_NOPAD;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::github::{GithubCredentials, Repo};
+use crate::github::GithubCredentials;
+use crate::protocol::DeclinedReview;
 use crate::pulls::maintenance::RetryRound;
 use crate::tracker::{Api, GhApi, Reply};
 
@@ -17,6 +19,9 @@ const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+pub(crate) const DECLINED_THREADS: &str = "declined review threads from people are still open";
+pub(crate) const DECLINED_STATUS: &str =
+    "review comments need a person: declined review threads from people are still open";
 const CI_MARKER: &str = "<!-- proofkin-ci-round: ";
 const READY_MARKER: &str = "<!-- proofkin-ready-to-merge: ";
 
@@ -56,6 +61,30 @@ impl ReviewThread {
             None => self.path.clone(),
         }
     }
+
+    pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
+        let last = self.decline()?;
+        self.latest_from_worker.then(|| DeclinedReview {
+            thread_id: self.id.clone(),
+            comment_id: last.id.clone(),
+        })
+    }
+
+    pub(crate) fn matches_decline(&self, comment_id: &str) -> bool {
+        self.decline().is_some_and(|last| last.id == comment_id)
+    }
+
+    fn decline(&self) -> Option<&ReviewComment> {
+        if self.comments.len() < 2 {
+            return None;
+        }
+        let first = self.comments.first()?.author.as_ref()?;
+        let last = self.comments.last()?;
+        (first.kind == "User"
+            && last.body.starts_with("Not changed: ")
+            && last.body.trim_end().ends_with(REPLY_MARKER))
+        .then_some(last)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -76,7 +105,7 @@ impl Author {
 
     async fn counts(
         &self,
-        repo: &Repo,
+        slug: &str,
         creds: &GithubCredentials,
         checked: &mut HashMap<String, bool>,
     ) -> Result<bool> {
@@ -87,7 +116,7 @@ impl Author {
         if let Some(ok) = checked.get(&login) {
             return Ok(*ok);
         }
-        let ok = creds.collaborator_can_write(&repo.slug, &login).await?;
+        let ok = creds.collaborator_can_write(slug, &login).await?;
         checked.insert(login, ok);
         Ok(ok)
     }
@@ -233,8 +262,8 @@ pub(crate) async fn has_open_thread(
     }
 }
 
-pub(super) async fn read(
-    repo: &Repo,
+pub(crate) async fn read(
+    slug: &str,
     creds: &GithubCredentials,
     id: &str,
     history: bool,
@@ -256,7 +285,7 @@ pub(super) async fn read(
                 reviews.ignored += 1;
                 continue;
             };
-            if !first.counts(repo, creds, &mut checked).await? {
+            if !first.counts(slug, creds, &mut checked).await? {
                 reviews.ignored += 1;
                 continue;
             }
@@ -278,7 +307,7 @@ pub(super) async fn read(
             }
             if let Some(last) = comments.last()
                 && let Some(author) = &last.author
-                && author.counts(repo, creds, &mut checked).await?
+                && author.counts(slug, creds, &mut checked).await?
             {
                 let replied = last.body.trim_end().ends_with(REPLY_MARKER);
                 let thread = ReviewThread {
@@ -333,9 +362,29 @@ pub(super) async fn read(
 }
 
 pub(super) async fn reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
+    post_reply(api, thread, &format!("{body}\n\n{REPLY_MARKER}")).await
+}
+
+pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {
+    let prefix = match answer.decision {
+        DeclineDecision::Uphold => "The boss agrees",
+        DeclineDecision::Redo => "The boss disagrees",
+    };
+    let thread = &answer.thread_id;
+    let body = crate::redact::redact(&format!("{prefix}: {}", answer.reason)).0;
+    match answer.decision {
+        DeclineDecision::Uphold => {
+            reply(api, thread, &body).await?;
+            resolve(api, thread).await
+        }
+        DeclineDecision::Redo => post_reply(api, thread, &body).await,
+    }
+}
+
+async fn post_reply(api: &GhApi, thread: &str, body: &str) -> Result<()> {
     let data = confirmed(api.graphql(
         "mutation ReplyToReviewThread($id: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } } }",
-        json!({ "id": thread, "body": format!("{body}\n\n{REPLY_MARKER}") }),
+        json!({ "id": thread, "body": body }),
     ).await?)?;
     if !data["addPullRequestReviewThreadReply"]["comment"]["id"].is_string() {
         bail!("GitHub didn't confirm that it replied to the review thread");
@@ -574,22 +623,76 @@ pub(crate) struct ReviewAnswer {
 }
 
 pub(crate) fn answers(output: &str, threads: &[&ReviewThread]) -> Result<Vec<ReviewAnswer>> {
+    read_answers(
+        output,
+        threads.iter().map(|t| t.id.as_str()),
+        |answer: &ReviewAnswer| (&answer.thread_id, &answer.reply),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeclineDecision {
+    Uphold,
+    Redo,
+}
+
+impl DeclineDecision {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Uphold => "uphold",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeclineAnswer {
+    pub(crate) thread_id: String,
+    pub(crate) decision: DeclineDecision,
+    pub(crate) reason: String,
+}
+
+pub(crate) fn decline_answers(
+    output: &str,
+    threads: &[&ReviewThread],
+) -> Result<Vec<DeclineAnswer>> {
+    let mut answers = read_answers(
+        output,
+        threads.iter().map(|t| t.id.as_str()),
+        |answer: &DeclineAnswer| (&answer.thread_id, &answer.reason),
+    )?;
+    for answer in &mut answers {
+        answer.reason = crate::redact::redact(answer.reason.trim()).0;
+        if answer.reason.contains(REPLY_MARKER) {
+            bail!("a review reason cannot include the reply marker");
+        }
+    }
+    Ok(answers)
+}
+
+fn read_answers<'ids, T: DeserializeOwned>(
+    output: &str,
+    ids: impl ExactSizeIterator<Item = &'ids str>,
+    fields: impl Fn(&T) -> (&str, &str),
+) -> Result<Vec<T>> {
     // The model's answer may be fenced, and the runtime adds the files it changed after it:
     // read the first JSON list and nothing after it.
     let answer = crate::team::written_plan(output);
     let not_a_list = || anyhow::anyhow!("the model didn't return a JSON list of review answers");
     let start = answer.find('[').ok_or_else(not_a_list)?;
-    let list: Vec<ReviewAnswer> = serde_json::Deserializer::from_str(&answer[start..])
+    let list: Vec<T> = serde_json::Deserializer::from_str(&answer[start..])
         .into_iter()
         .next()
         .ok_or_else(not_a_list)?
         .context("the model didn't return a JSON list of review answers")?;
-    if list.len() != threads.len() {
+    if list.len() != ids.len() {
         bail!("the model must answer each review thread exactly once");
     }
     let mut by_id = HashMap::new();
     for answer in list {
-        let reply = &answer.reply;
+        let (id, reply) = fields(&answer);
         if reply.trim().is_empty()
             || reply.len() > 1000
             || reply
@@ -598,18 +701,16 @@ pub(crate) fn answers(output: &str, threads: &[&ReviewThread]) -> Result<Vec<Rev
         {
             bail!("each review answer must have a short, one-line reply");
         }
-        if by_id.insert(answer.thread_id.clone(), answer).is_some() {
+        if by_id.insert(id.to_owned(), answer).is_some() {
             bail!("the model answered a review thread more than once");
         }
     }
-    threads
-        .iter()
-        .map(|thread| {
-            by_id
-                .remove(&thread.id)
-                .context("the model didn't answer each requested review thread")
-        })
-        .collect()
+    ids.map(|id| {
+        by_id
+            .remove(id)
+            .context("the model didn't answer each requested review thread")
+    })
+    .collect()
 }
 
 #[cfg(test)]

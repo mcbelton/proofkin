@@ -36,6 +36,11 @@ if (args[0] === "-C") {
 const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
 const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
 const user = (login) => ({ login, __typename: "User" });
+const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread"];
+const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
+const replyMarker = "<!-- proofkin-review-reply -->";
+const statusFor = (commit) => prior.findLast((c) =>
+  ["CommitStatus", "BossCommitStatus"].includes(c.op) && c.variables.commit === commit)?.variables;
 
 if (args[0] === "pr") {
   if (args[1] === "merge") {
@@ -78,13 +83,14 @@ if (statusEndpoint) {
   assert.equal(args[args.indexOf("--method") + 1], "POST");
   assert.equal(args[args.indexOf("--input") + 1], "-");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
-  assert.equal(process.env.GH_TOKEN, "fake-token");
+  if (boss) assert.ok(state.honorProofkinStatus, "unexpected status from the boss");
+  else assert.equal(process.env.GH_TOKEN, "fake-token");
   const body = JSON.parse(fs.readFileSync(0, "utf8"));
   assert.ok(["pending", "success", "failure"].includes(body.state));
   assert.equal(body.context, "proofkin");
   assert.ok(Array.from(body.description).length <= 140);
   if (body.state !== "failure") assert.equal(commit, head());
-  record({ op: "CommitStatus", variables: { commit, ...body } });
+  record({ op: boss ? "BossCommitStatus" : "CommitStatus", variables: { commit, ...body } });
   console.log(JSON.stringify(body));
   process.exit(0);
 }
@@ -98,6 +104,15 @@ if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   record({ op: "RequestCopilot", variables: { head: head(), code } });
   fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
   process.exit(code >= 400 ? 1 : 0);
+}
+if (args.at(-1) === "repos/acme/app/pulls/7") {
+  assert.ok(boss, "only the boss reads the diff for a delegated review");
+  assert.deepEqual(args, ["api", "--hostname", "github.com", "--header",
+    "Accept: application/vnd.github.diff", "repos/acme/app/pulls/7"]);
+  record({ op: "BossPullRequestDiff", variables: { head: head() } });
+  fs.writeSync(1, execFileSync("git", ["--git-dir", state.origin, "diff", `main...${state.branch}`]));
+  if (state.diffSuffix) fs.writeSync(1, state.diffSuffix);
+  process.exit(0);
 }
 if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
@@ -127,8 +142,10 @@ function head() {
   return execFileSync("git", ["--git-dir", state.origin, "rev-parse", state.branch], { encoding: "utf8" }).trim();
 }
 const comments = (thread) => {
-  const replies = prior.filter((c) => c.op === "ReplyToReviewThread" && c.variables.id === thread.id)
-    .map((c, i) => ({ id: `${thread.id}-own-${i}`, author: user("Worker"), body: c.variables.body, diffHunk: "" }));
+  const replies = prior.filter((c) => replyOps.includes(c.op) && c.variables.id === thread.id)
+    .map((c, i) => ({ id: `${thread.id}-own-${i}`,
+      author: user(c.op === "BossReplyToReviewThread" ? "Boss" : "Worker"),
+      body: c.variables.body, diffHunk: "" }));
   return thread.followUp
     ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
     : [...thread.comments, ...replies];
@@ -152,15 +169,34 @@ switch (op) {
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
     const conflict = state.conflict && state.conflict.head === head();
-    const rollup = state.checkHead === head() ? state.ciRollup : state.draftChecks;
+    const status = statusFor(head());
+    const proofkin = status && { state: status.state.toUpperCase(), description: status.description };
+    const rollup = (state.checkHead === head() ? state.ciRollup : state.draftChecks)
+      ?? (state.honorProofkinStatus ? proofkin?.state : undefined);
+    const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
+      ? "UNSTABLE" : state.mergeStateStatus;
     data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
       mergedBy: prior.some((call) => call.op === "Merged") ? user("boss") : null,
       mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
-      mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : state.mergeStateStatus,
+      mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : mergeState,
       isDraft, baseRefName: "main", baseRefOid: state.conflict?.base,
       commits: { nodes: [{ commit: { statusCheckRollup: rollup ? { state: rollup } : null } }] },
       headRefName: state.branch, headRefOid: (boss && state.bossHead) || head(),
       isCrossRepository: false } } });
+    break;
+  }
+  case "PullRequestDeclineRevision": {
+    assert.ok(boss);
+    assert.equal(variables.number, 7);
+    const oid = head();
+    const status = statusFor(oid);
+    const context = status && { state: status.state.toUpperCase(), description: status.description };
+    const base = execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"], { encoding: "utf8" }).trim();
+    data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
+      title: "The pull request from GitHub", baseRefOid: base, headRefOid: state.bossHead || oid,
+      headRefName: state.branch, isCrossRepository: false,
+      commits: { nodes: [{ commit: { oid, status: { context } } }] },
+    } } });
     break;
   }
   case "PullRequestFailedChecks":
@@ -170,7 +206,11 @@ switch (op) {
     assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
     const current = head();
     const oid = state.checkCommitOverride ?? current;
-    const checks = boss && state.bossChecks ? state.bossChecks : state.checkHead === current ? state.checks : [];
+    const checks = (boss && state.bossChecks ? state.bossChecks : state.checkHead === current ? state.checks : []) ?? [];
+    const status = statusFor(current);
+    if (state.honorProofkinStatus && status) {
+      checks.push({ context: status.context, state: status.state.toUpperCase(), isRequired: false });
+    }
     data({ repository: { pullRequest: { state: pullState(prior), headRefOid: current,
       headRefName: state.branch, isCrossRepository: false,
       commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },
@@ -196,7 +236,7 @@ switch (op) {
     assert.ok(query.includes("id isResolved isOutdated path line"));
     data({ node: { reviewThreads: page(threads.map((thread) => ({
       ...thread, comments: page(comments(thread), 2, null), isResolved: thread.isResolved
-        || prior.some((c) => c.op === "ResolveReviewThread" && c.variables.id === thread.id),
+        || prior.some((c) => resolveOps.includes(c.op) && c.variables.id === thread.id),
     })), 4) } });
     break;
   case "ReviewThreadComments":
@@ -215,7 +255,12 @@ switch (op) {
   case "ReplyToReviewThread":
     assert.ok(query.includes("addPullRequestReviewThreadReply"));
     assert.ok(known(variables.id));
-    assert.ok(variables.body.endsWith("<!-- proofkin-review-reply -->"));
+    if (boss && variables.body.startsWith("The boss disagrees: ")) {
+      assert.ok(!variables.body.includes(replyMarker));
+    } else {
+      if (boss) assert.ok(variables.body.startsWith("The boss agrees: "));
+      assert.ok(variables.body.endsWith(replyMarker));
+    }
     if (variables.body.startsWith("Fixed in")) {
       assert.ok(variables.body.startsWith("Fixed in `" + head().slice(0, 7) + "`: "));
     }
@@ -223,7 +268,8 @@ switch (op) {
     break;
   case "ResolveReviewThread":
     assert.ok(query.includes("resolveReviewThread"));
-    assert.ok(prior.some((c) => c.op === "ReplyToReviewThread" && c.variables.id === variables.id));
+    assert.ok(prior.some((c) => c.op === (boss ? "BossReplyToReviewThread" : "ReplyToReviewThread")
+      && c.variables.id === variables.id));
     data({ resolveReviewThread: { thread: { isResolved: true } } });
     break;
   case "PullRequestUpdateComment":
