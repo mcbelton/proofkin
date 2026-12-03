@@ -114,6 +114,7 @@ fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> std::process::Command
         .arg(dir)
         .arg("-c")
         .arg(format!("core.hooksPath={}", hooks.display()))
+        .args(["-c", "core.safecrlf=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
@@ -1973,6 +1974,34 @@ mod tests {
             numstat_paths("0\t0\t\0old.rs\0new.rs\0"),
             ["old.rs", "new.rs"]
         );
+    }
+
+    #[tokio::test]
+    async fn strict_safecrlf_does_not_block_conflict_marker_checks_or_commits() {
+        let repo = repo().await;
+        let hooks = repo.path().join("hooks");
+        git(repo.path(), &hooks, &["config", "core.autocrlf", "true"])
+            .await
+            .unwrap();
+        git(repo.path(), &hooks, &["config", "core.safecrlf", "true"])
+            .await
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/line-endings")
+            .await
+            .unwrap();
+        let file = wt.path.join("a.txt");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\r\n");
+        fs::write(&file, b"one\ntwo\n").unwrap();
+
+        assert!(wt.conflict_markers().await.unwrap().is_empty());
+        let (record, _) = wt.commit("Add an LF line").await.unwrap();
+        assert!(record.commit.is_some());
+        let blob = git(&wt.path, &wt.hooks, &["show", "HEAD:a.txt"])
+            .await
+            .unwrap();
+        assert_eq!(blob, "one\ntwo\n");
     }
 
     #[tokio::test]
