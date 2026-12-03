@@ -1362,6 +1362,8 @@ plan, then run it yourself. The model puts a step any peer sharing the folder ca
 built-in [`#any:folder`](#squads-and-plans), unless your goal names a peer or a squad, so a
 profile with no squads gets plans that wait for no one peer. Sign-offs still go to a person
 (`@me` or `@name`), never to `#any`.
+For a plan that does a sub-issue's work directly, the model gets its parent from GitHub
+so it can use the parent in `track:`.
 When an issue calls for adding a Rust crate or changing a Cargo dependency, the drafter
 puts `deps` first in the `verify=` list of the step that edits `Cargo.toml`, rather than
 asking the model to run Cargo in a separate step.

@@ -30,7 +30,7 @@ use crate::team::{
     again_prompt, changes_prompt, clip, one_line, peers_text, skills_text, squads_text,
     written_plan,
 };
-use crate::tracker::{self, Destination, Slot, TrackerConfig};
+use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
 pub use crate::factory::draft::TRIES;
 
@@ -150,8 +150,8 @@ impl Ask {
         )
     }
 
-    /// The request this asks for, with issue text `issue` (see [`issue_text`]).
-    pub fn request(&self, issue: Option<String>) -> Request {
+    /// The request this asks for, with the issue read by [`read_issue`].
+    pub fn request(&self, issue: Option<IssueForDraft>) -> Request {
         Request {
             goal: self.goal().to_owned(),
             issue: self.issue.clone().zip(issue),
@@ -168,8 +168,8 @@ impl Ask {
 pub struct Request {
     /// What the plan should do, in the owner's words.
     pub goal: String,
-    /// The issue it is for: its number and its text, as the tracker gives a step's `issue=`.
-    pub issue: Option<(NamedIssue, String)>,
+    /// The issue it is for: its reference, text and optional parent.
+    pub issue: Option<(NamedIssue, IssueForDraft)>,
     /// A plan to write again, and what should change in it.
     pub change: Option<Change>,
 }
@@ -471,6 +471,9 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              The plan check refuses a step whose `issue=` is the run's own `track: #N`, so a \
              plan that gives both `track: {reference}` and `issue={reference}` doesn't check out.\n\n"
         );
+        if let Some(parent) = &issue.parent {
+            text += &format!("{reference} is a sub-issue of {parent}.\n\n");
+        }
         if let Some(repo) = repo {
             text += &format!(
                 "If the plan's linked default isn't {repo}, write `tracker: {repo}` for \
@@ -485,7 +488,7 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              `verify=deps,fmt,clippy` if the folder offers those checks. Let the runtime \
              update Cargo.lock; don't make a separate step asking the model to run Cargo.\n\n\
              The issue's text, as GitHub has it:\n\n{}\n\n",
-            wrap(&source, issue)
+            wrap(&source, &issue.text)
         );
     }
     text += "## How a plan is written\n\n";
@@ -709,7 +712,8 @@ pub fn provider_for(profile: &Profile, asked: Option<Provider>) -> Result<Provid
     }
 }
 
-pub async fn issue_text(profile: &Profile, issue: &NamedIssue) -> Result<String> {
+/// Reads the issue and its parent from the named repository or the main tracker.
+pub async fn read_issue(profile: &Profile, issue: &NamedIssue) -> Result<IssueForDraft> {
     let tracker = match issue.repo() {
         Some(repo) => tracker::open_repo(profile, repo, Slot::Main).await?,
         None => match tracker::open(profile, Slot::Main).await? {
@@ -720,7 +724,7 @@ pub async fn issue_text(profile: &Profile, issue: &NamedIssue) -> Result<String>
             ),
         },
     };
-    tracker.issue_text(issue.number()).await
+    tracker.issue_for_draft(issue.number()).await
 }
 
 /// Records `drafted`, which `by` asked for at `started`, in the profile's audit (whose own
@@ -833,7 +837,7 @@ pub async fn draft_offline(
     let provider = provider_for(profile, ask.provider)?;
     let model = ask.pick_model(profile, provider)?;
     let issue = match &ask.issue {
-        Some(issue) => Some(issue_text(profile, issue).await?),
+        Some(issue) => Some(read_issue(profile, issue).await?),
         None => None,
     };
     let (peers, recipients) = connected(profile, wait, network).await?;
@@ -1105,7 +1109,10 @@ mod tests {
         f.available.tracker = None;
         let ask: Ask =
             serde_json::from_value(serde_json::json!({"issue": "acme/other#7"})).unwrap();
-        let request = ask.request(Some("acme/other#7 Fix the parser".into()));
+        let request = ask.request(Some(IssueForDraft {
+            text: "acme/other#7 Fix the parser".into(),
+            parent: None,
+        }));
         let prompt = prompt(&request, &f.available);
         for said in [
             "No tracker is linked. A plan with `tracker: owner/repo`",
@@ -1124,7 +1131,13 @@ mod tests {
     fn the_prompt_for_an_issue_explains_which_form_closes_it() {
         let f = fixture();
         let request = Request {
-            issue: Some((NamedIssue::Local(12), "acme/app#12 Ship the tracker".into())),
+            issue: Some((
+                NamedIssue::Local(12),
+                IssueForDraft {
+                    text: "acme/app#12 Ship the tracker".into(),
+                    parent: None,
+                },
+            )),
             ..Request::default()
         };
         let prompt = prompt(&request, &f.available);
@@ -1161,7 +1174,10 @@ mod tests {
         let request = Request {
             issue: Some((
                 NamedIssue::Local(12),
-                "Add a Rust crate to Cargo.toml".into(),
+                IssueForDraft {
+                    text: "Add a Rust crate to Cargo.toml".into(),
+                    parent: None,
+                },
             )),
             ..Request::default()
         };
