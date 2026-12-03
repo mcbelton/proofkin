@@ -1457,6 +1457,16 @@
       "live": ["the MCP tool result reached the model inside the external-content envelope"]
     },
     {
+      "id": "SEC-8",
+      "area": "security",
+      "claim": "A Copilot model's sandboxed shell may read the Rust toolchain: Cargo's home (CARGO_HOME, else ~/.cargo) and Rustup's (RUSTUP_HOME, else ~/.rustup), each only where it exists, with no new write grants. Cargo's credential files in its home (credentials.toml, credentials), wherever it is, are denied with the home folder's credential stores; where the sandbox can't deny paths, a toolchain home that holds any of them isn't made readable.",
+      "tests": [
+        "lib::llm::policy::toolchain_homes_come_from_their_variables_else_from_the_home_folder",
+        "lib::llm::policy::a_toolchain_home_that_doesnt_exist_is_left_out",
+        "lib::llm::copilot::the_shell_may_read_the_rust_toolchain_but_not_cargos_credentials"
+      ]
+    },
+    {
       "id": "SCH-2",
       "area": "squads",
       "claim": "A due scheduled run that can't start (e.g. its peer is still reconnecting after a restart) is tried again every two minutes for an hour, then recorded as missed with why; Run now says why it can't start; resuming counts from now without a made-up run; a run that crashes never leaves its schedule stuck as running; schedules are edited in the web UI with a picker that previews the next runs.",
