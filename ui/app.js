@@ -2720,42 +2720,53 @@ async function changeMergeSetting() {
   }
 }
 
-let upgradePeersEnabled;
-let savingUpgradePeers = false;
+function upgradeToggle(name, label) {
+  const selector = `#plan-${name}`;
+  const path = `/api/plans/${name}`;
+  let enabled;
+  let saving = false;
 
-function renderUpgradePeersSetting() {
-  const button = $("#plan-upgrade-peers");
-  button.disabled = savingUpgradePeers || upgradePeersEnabled === undefined;
-  button.textContent = savingUpgradePeers ? "Saving…" : upgradePeersEnabled === undefined ? "Loading…"
-    : `Turn ${upgradePeersEnabled ? "off" : "on"} automatic peer upgrades`;
+  function render() {
+    const button = $(selector);
+    button.disabled = saving || enabled === undefined;
+    button.textContent = saving ? "Saving…" : enabled === undefined ? "Loading…" : label(enabled);
+  }
+
+  return {
+    async load() {
+      try {
+        const setting = await api(path);
+        if (!saving) enabled = setting.enabled;
+        $(`${selector}-error`).textContent = "";
+      } catch (err) {
+        $(`${selector}-error`).textContent = err.message;
+      }
+      render();
+    },
+    async change() {
+      saving = true;
+      $(`${selector}-error`).textContent = "";
+      render();
+      try {
+        const setting = await api(path, { method: "PUT", body: JSON.stringify({ enabled: !enabled }) });
+        enabled = setting.enabled;
+      } catch (err) {
+        $(`${selector}-error`).textContent = err.message;
+      } finally {
+        saving = false;
+        render();
+      }
+    },
+  };
 }
 
-async function loadUpgradePeersSetting() {
-  try {
-    const { enabled } = await api("/api/plans/upgrade-peers");
-    if (!savingUpgradePeers) upgradePeersEnabled = enabled;
-    $("#plan-upgrade-peers-error").textContent = "";
-  } catch (err) {
-    $("#plan-upgrade-peers-error").textContent = err.message;
-  }
-  renderUpgradePeersSetting();
-}
+const upgradePeersSetting = upgradeToggle("upgrade-peers", (enabled) =>
+  `Turn ${enabled ? "off" : "on"} automatic peer upgrades`);
+const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
+  enabled ? "Stop installing new releases when idle" : "Install new releases when idle");
 
-async function changeUpgradePeersSetting() {
-  savingUpgradePeers = true;
-  $("#plan-upgrade-peers-error").textContent = "";
-  renderUpgradePeersSetting();
-  try {
-    const { enabled } = await api("/api/plans/upgrade-peers", {
-      method: "PUT", body: JSON.stringify({ enabled: !upgradePeersEnabled }),
-    });
-    upgradePeersEnabled = enabled;
-  } catch (err) {
-    $("#plan-upgrade-peers-error").textContent = err.message;
-  } finally {
-    savingUpgradePeers = false;
-    renderUpgradePeersSetting();
-  }
+function loadUpgradeSettings() {
+  return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load()]);
 }
 
 let keepAwake;
@@ -6457,7 +6468,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradePeersSetting(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
 }
 
@@ -6487,7 +6498,7 @@ function connectEvents() {
       loadAutoResume();
       loadDelegateSetting();
       loadMergeSetting();
-      loadUpgradePeersSetting();
+      loadUpgradeSettings();
     }
     else if (msg.type === "tools") {
       loadTools().catch((err) => toast(err.message, "error"));
@@ -6744,7 +6755,8 @@ function init() {
   });
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
-  $("#plan-upgrade-peers").addEventListener("click", changeUpgradePeersSetting);
+  $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
+  $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

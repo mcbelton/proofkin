@@ -8,7 +8,11 @@ use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+    mpsc, watch,
+};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::{Agent, Event, Inner, PeerHandle, PeerInfo};
@@ -19,6 +23,7 @@ use crate::upgrade::{PeerUpdater, Version};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 pub(super) const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
+const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 const HISTORY_LIMIT: usize = 100;
 const COMMAND_WAIT: Duration = Duration::from_secs(5);
 pub(super) const UPGRADING: &str = "This agent is installing a Proofkin upgrade; try again shortly";
@@ -54,6 +59,7 @@ pub(super) struct Upgrades {
     profile: Option<Profile>,
     updater: Option<Arc<dyn PeerUpdater>>,
     pub(super) work: Arc<RwLock<()>>,
+    active: Arc<AsyncMutex<()>>,
     attempts: Mutex<Attempts>,
     runtime: Handle,
     pub(super) restarting: watch::Sender<bool>,
@@ -61,8 +67,6 @@ pub(super) struct Upgrades {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Attempts {
-    #[serde(skip)]
-    active: bool,
     asked: HashMap<String, Asked>,
     // A changed announcement can replace `asked` while an earlier request is still in flight.
     #[serde(skip)]
@@ -128,6 +132,12 @@ struct Incoming {
     version: Option<Version>,
 }
 
+#[derive(Clone, Copy)]
+enum UpgradeOrigin<'a> {
+    Peer(&'a Incoming),
+    Latest(&'a Profile),
+}
+
 impl Incoming {
     fn release(&self) -> String {
         self.version
@@ -156,10 +166,18 @@ impl Upgrades {
             profile,
             updater,
             work: Arc::default(),
+            active: Arc::default(),
             attempts: Mutex::new(attempts),
             runtime: Handle::current(),
             restarting: watch::Sender::new(false),
         }
+    }
+
+    fn reserve_installation(&self) -> Result<OwnedMutexGuard<()>> {
+        self.active
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow::anyhow!("this agent already has an upgrade request"))
     }
 
     /// Do not queue a writer: accepted work can still need to take another read lock.
@@ -619,23 +637,19 @@ impl Inner {
                 .updater
                 .clone()
                 .context("this build has no release updater (built from source)")?;
-            let mut attempts = self.upgrades.attempts.lock().unwrap();
-            ensure!(
-                !attempts.active,
-                "this agent already has an upgrade request"
-            );
-            attempts.active = true;
-            Ok((version, updater))
+            let active = self.upgrades.reserve_installation()?;
+            Ok((version, updater, active))
         })();
         let inner = self.clone();
         tokio::spawn(async move {
-            let (version, updater) = match accepted {
+            let (version, updater, _active) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => return inner.refuse_upgrade(&request, error),
             };
-            let result = inner.perform_upgrade(&request, version, &*updater).await;
-            inner.upgrades.attempts.lock().unwrap().active = false;
-            if let Err(error) = result {
+            if let Err(error) = inner
+                .perform_upgrade(UpgradeOrigin::Peer(&request), version, &*updater)
+                .await
+            {
                 inner.refuse_upgrade(&request, error);
             }
         });
@@ -680,14 +694,62 @@ impl Inner {
         self.report_upgrade(request, UpgradeStatus::Refused { reason });
     }
 
+    fn note_release(&self, warn: bool, text: String) {
+        self.note_upgrade(&mut self.upgrades.attempts.lock().unwrap(), warn, text);
+    }
+
+    fn release_status(&self, version: Version, status: UpgradeStatus) {
+        let (warn, text) = describe_status("This agent", &format!("v{version}"), &status);
+        self.note_release(warn, text);
+    }
+
+    async fn check_latest_release(&self, profile: &Profile) -> Result<()> {
+        if !profile.reload()?.config.install_releases {
+            return Ok(());
+        }
+        let Some(updater) = self.upgrades.updater.as_deref() else {
+            self.note_release(
+                true,
+                "This agent was built from source, so it can't replace itself".into(),
+            );
+            return Ok(());
+        };
+        let current: Version = self.upgrades.version.parse()?;
+        let version = updater.latest_release().await?;
+        if version <= current || !profile.reload()?.config.install_releases {
+            return Ok(());
+        }
+
+        self.note_release(
+            false,
+            format!("Proofkin v{version} is available (running v{current})"),
+        );
+        let result = match self.upgrades.reserve_installation() {
+            Ok(_active) => {
+                self.perform_upgrade(UpgradeOrigin::Latest(profile), version, updater)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            let reason = crate::redact::redact(&format!("{error:#}")).0;
+            self.release_status(version, UpgradeStatus::Refused { reason });
+        }
+        Ok(())
+    }
+
     async fn perform_upgrade(
         &self,
-        request: &Incoming,
+        origin: UpgradeOrigin<'_>,
         version: Version,
         updater: &dyn PeerUpdater,
     ) -> Result<()> {
+        let report = |status| match origin {
+            UpgradeOrigin::Peer(request) => self.report_upgrade(request, status),
+            UpgradeOrigin::Latest(_) => self.release_status(version, status),
+        };
         let deadline = IdleDeadline::new();
-        self.report_upgrade(request, UpgradeStatus::Waiting);
+        report(UpgradeStatus::Waiting);
         let mut shutdown = self.shutdown.subscribe();
         let mut poll = tokio::time::interval(Duration::from_millis(200));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -702,23 +764,29 @@ impl Inner {
                 !deadline.expired(),
                 "this agent did not become idle within 6 hours"
             );
-            ensure!(
-                self.allows_peer_upgrade(&request.addr.id),
-                "upgrade permission was withdrawn"
-            );
+            match origin {
+                UpgradeOrigin::Peer(request) => ensure!(
+                    self.allows_peer_upgrade(&request.addr.id),
+                    "upgrade permission was withdrawn"
+                ),
+                UpgradeOrigin::Latest(profile) => ensure!(
+                    profile.reload()?.config.install_releases,
+                    "installing new releases was turned off"
+                ),
+            }
             if let Some(exclusive) = self.upgrades.try_idle() {
                 break exclusive;
             }
         };
-        self.report_upgrade(request, UpgradeStatus::Installing);
+        report(UpgradeStatus::Installing);
         let restart = updater.install(version).await?;
-        self.report_upgrade(request, UpgradeStatus::Installed);
+        report(UpgradeStatus::Installed);
         if let Err(error) = restart() {
             let reason = crate::redact::redact(&format!("{error:#}")).0;
-            self.report_upgrade(request, UpgradeStatus::RestartFailed { reason });
+            report(UpgradeStatus::RestartFailed { reason });
             return Ok(());
         }
-        self.report_upgrade(request, UpgradeStatus::Restarting);
+        report(UpgradeStatus::Restarting);
         self.upgrades.restarting.send_replace(true);
         // Keep task admission closed until the old agent stops.
         let _ = shutdown.wait_for(|stopped| *stopped).await;
@@ -748,6 +816,8 @@ impl Inner {
         };
         let mut shutdown = self.shutdown.subscribe();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut next_release_check = None;
+        let mut release_checks = JoinSet::new();
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -769,7 +839,31 @@ impl Inner {
                 Err(error) => eprintln!("could not handle the service restart request: {error:#}"),
             }
             let saved = profile.trust().unwrap_or_default();
-            let automatic = profile.reload().is_ok_and(|p| p.config.upgrade_peers);
+            let config = profile.reload();
+            let automatic = config.as_ref().is_ok_and(|p| p.config.upgrade_peers);
+            let install_releases = config.is_ok_and(|p| p.config.install_releases);
+            if let Some(Err(error)) = release_checks.try_join_next() {
+                eprintln!("automatic release check stopped unexpectedly: {error}");
+            }
+            if !install_releases {
+                next_release_check = None;
+            } else if release_checks.is_empty()
+                && next_release_check.is_none_or(|next| Instant::now() >= next)
+            {
+                next_release_check = Some(Instant::now() + RELEASE_CHECK_INTERVAL);
+                // A slow release lookup must not hold up peer commands or service restarts.
+                let inner = self.clone();
+                let profile = profile.clone();
+                release_checks.spawn(async move {
+                    if let Err(error) = inner.check_latest_release(&profile).await {
+                        let reason = crate::redact::redact(&format!("{error:#}")).0;
+                        inner.note_release(
+                            true,
+                            format!("Could not check for new Proofkin releases: {reason}"),
+                        );
+                    }
+                });
+            }
             {
                 let live = self.trust.lock().unwrap();
                 for (id, peer) in self.peers.lock().unwrap().iter_mut() {
@@ -877,6 +971,61 @@ mod tests {
         }
     }
 
+    struct ReleaseChecks(mpsc::UnboundedSender<Instant>);
+
+    #[async_trait::async_trait]
+    impl PeerUpdater for ReleaseChecks {
+        async fn latest_release(&self) -> Result<Version> {
+            self.0.send(Instant::now()).unwrap();
+            Ok(env!("CARGO_PKG_VERSION").parse().unwrap())
+        }
+
+        async fn install(&self, _: Version) -> Result<crate::upgrade::Restart> {
+            panic!("the latest release is already installed")
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_release_checks_wait_for_opt_in_and_repeat_every_four_hours() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        let (checked, mut checks) = mpsc::unbounded_channel();
+        let mut config = AgentConfig::new("worker", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.upgrade_profile = Some(profile.clone());
+        config.updater = Some(Arc::new(ReleaseChecks(checked)));
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+
+        tokio::time::pause();
+        let second = Duration::from_secs(1);
+        let four_hours = Duration::from_secs(4 * 3600);
+        assert!(tokio::time::timeout(second, checks.recv()).await.is_err());
+        profile.set_install_releases(true).unwrap();
+        let first = tokio::time::timeout(second, checks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        tokio::time::advance(four_hours - second).await;
+        assert!(
+            tokio::time::timeout(second / 2, checks.recv())
+                .await
+                .is_err()
+        );
+        let next = tokio::time::timeout(2 * second, checks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next - first >= four_hours);
+
+        profile.set_install_releases(false).unwrap();
+        tokio::time::advance(four_hours).await;
+        assert!(tokio::time::timeout(second, checks.recv()).await.is_err());
+        tokio::time::resume();
+        worker.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_busy_agent_waits_six_hours_then_refuses_the_upgrade() {
         let boss = SecretKey::generate().public();
@@ -910,7 +1059,11 @@ mod tests {
         let inner = worker.inner.clone();
         let upgrade = tokio::spawn(async move {
             inner
-                .perform_upgrade(&request, request.version.unwrap(), &NoInstall)
+                .perform_upgrade(
+                    UpgradeOrigin::Peer(&request),
+                    request.version.unwrap(),
+                    &NoInstall,
+                )
                 .await
         });
         loop {

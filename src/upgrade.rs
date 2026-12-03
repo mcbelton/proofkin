@@ -65,6 +65,11 @@ pub type Restart = Box<dyn FnOnce() -> Result<()> + Send>;
 
 #[async_trait::async_trait]
 pub trait PeerUpdater: Send + Sync {
+    /// Look up the latest release without touching the installed binary.
+    async fn latest_release(&self) -> Result<Version> {
+        bail!("this updater does not check for new releases")
+    }
+
     /// Install the named release and prepare its restart. The sign-in service, when
     /// present, starts the replacement after this agent exits instead.
     async fn install(&self, version: Version) -> Result<Restart>;
@@ -145,12 +150,9 @@ impl ReleaseUpdater {
             },
         }))
     }
-}
 
-#[async_trait::async_trait]
-impl PeerUpdater for ReleaseUpdater {
-    async fn install(&self, version: Version) -> Result<Restart> {
-        let (_, lock) = Upgrade {
+    fn upgrade(&self) -> Upgrade<'_> {
+        Upgrade {
             repo: self.repo,
             target: env!("PROOFKIN_TARGET"),
             current_version: env!("CARGO_PKG_VERSION"),
@@ -160,8 +162,20 @@ impl PeerUpdater for ReleaseUpdater {
             token_env: self.token_env,
             profiles_root: None,
         }
-        .run_with_lock(Some(version), try_binary)
-        .await?;
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerUpdater for ReleaseUpdater {
+    async fn latest_release(&self) -> Result<Version> {
+        self.upgrade().latest_release().await
+    }
+
+    async fn install(&self, version: Version) -> Result<Restart> {
+        let (_, lock) = self
+            .upgrade()
+            .run_with_lock(Some(version), try_binary)
+            .await?;
         let command = self.command.clone();
         let service = crate::service::running_under_service();
         Ok(Box::new(move || {
@@ -200,6 +214,11 @@ struct Asset {
 }
 
 impl Upgrade<'_> {
+    pub async fn latest_release(&self) -> Result<Version> {
+        let http = self.http(Duration::from_secs(15))?;
+        self.find_release(&http, None).await?.tag_name.parse()
+    }
+
     /// Returns the result to print, after reporting download progress as it happens.
     pub async fn run(
         self,
@@ -221,11 +240,7 @@ impl Upgrade<'_> {
             .canonicalize()
             .map_err(|error| replace_error(self.exe, error))?;
 
-        let http = http_client_builder(Duration::from_secs(300))?
-            .user_agent(format!("proofkin/{}", self.current_version))
-            .https_only(self.api_base.scheme() == "https")
-            .build()
-            .context("could not build the HTTP client; nothing was changed")?;
+        let http = self.http(Duration::from_secs(300))?;
         let Release {
             tag_name: tag,
             assets,
@@ -339,6 +354,14 @@ impl Upgrade<'_> {
             }
         }
         Ok((result, Some(lock)))
+    }
+
+    fn http(&self, timeout: Duration) -> Result<Client> {
+        http_client_builder(timeout)?
+            .user_agent(format!("proofkin/{}", self.current_version))
+            .https_only(self.api_base.scheme() == "https")
+            .build()
+            .context("could not build the HTTP client; nothing was changed")
     }
 
     async fn find_release(&self, http: &Client, requested: Option<Version>) -> Result<Release> {

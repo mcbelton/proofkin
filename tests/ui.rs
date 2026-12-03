@@ -897,6 +897,61 @@ async fn an_unanswered_upgrade_request_warns_once_in_the_feed_after_ten_seconds(
 }
 
 #[tokio::test]
+async fn plans_idle_release_setting_is_opt_in_and_source_builds_explain_why_they_cannot_update() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page_with_config(profile.clone(), None, None, |config| {
+        config.upgrade_profile = Some(profile.clone());
+    })
+    .await;
+    let html = page.call("GET", "/", None).await.body;
+    let peers = html.find(r#"id="plan-upgrade-peers""#).unwrap();
+    let releases = html.find(r#"id="plan-install-releases""#).unwrap();
+    let keep_awake = html.find(r#"id="plan-keep-awake-form""#).unwrap();
+    assert!(peers < releases && releases < keep_awake);
+    let js = page.call("GET", "/app.js", None).await.body;
+    assert!(js.contains("Install new releases when idle"));
+
+    let setting = "/api/plans/install-releases";
+    assert_eq!(
+        page.call("GET", setting, None).await.json(),
+        json!({"enabled": false})
+    );
+    for enabled in [true, false] {
+        let body = json!({"enabled": enabled});
+        let reply = page.call("PUT", setting, Some(body.clone())).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.json(), body);
+        assert_eq!(page.call("GET", setting, None).await.json(), body);
+        let saved = profile.reload().unwrap().config;
+        assert_eq!(saved.install_releases, enabled);
+        assert!(!saved.upgrade_peers, "these settings are independent");
+        if enabled {
+            tokio::time::timeout(wait(), async {
+                loop {
+                    let state = page.call("GET", "/api/state", None).await.json();
+                    if state["feed"].as_array().unwrap().iter().any(|item| {
+                        item["level"] == "warn"
+                            && item["text"].as_str().is_some_and(|text| {
+                                text.contains("built from source")
+                                    && text.contains("can't replace itself")
+                            })
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a source build explains why it cannot update in the feed");
+            assert!(!page.agent.restarting());
+        }
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
 async fn plans_ask_allowed_older_peers_once_per_version() {
     use proofkin::protocol::UpgradeStatus;
 
