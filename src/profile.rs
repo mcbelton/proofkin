@@ -117,6 +117,7 @@ pub const DEFAULT_GITHUB_HOST: &str = "github.com";
 
 /// Secret store key of the integration token (see [`Profile::integration_token`]).
 const INTEGRATION_TOKEN: &str = "integration-token";
+const TELEMETRY_HEADER: &str = "telemetry-header";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "kebab-case")]
@@ -921,6 +922,21 @@ impl Profile {
         self.secret_delete(INTEGRATION_TOKEN)
     }
 
+    /// The secret value of the factory telemetry collector's HTTP header, if set.
+    pub fn telemetry_header(&self) -> Result<Option<String>> {
+        self.secret_get(TELEMETRY_HEADER)
+    }
+
+    /// Keeps the collector's header value in the profile's secret store.
+    pub fn set_telemetry_header(&self, value: &str) -> Result<()> {
+        self.secret_set(TELEMETRY_HEADER, value)
+    }
+
+    /// Forgets the collector's header value when factory telemetry is turned off.
+    pub fn delete_telemetry_header(&self) -> Result<()> {
+        self.secret_delete(TELEMETRY_HEADER)
+    }
+
     pub fn workiq_login_hint(&self) -> String {
         format!("proofkin auth login workiq --profile {}", self.name)
     }
@@ -1228,6 +1244,7 @@ impl Profile {
             self.delete_secret(provider)?;
         }
         self.delete_integration_token()?;
+        self.delete_telemetry_header()?;
         self.delete_workiq_token()?;
         self.delete_identity()?;
         if self.dir.exists() {

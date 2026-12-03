@@ -3193,6 +3193,23 @@
       ]
     },
     {
+      "id": "FAC-37",
+      "area": "agent-factory",
+      "claim": "With an OpenTelemetry collector its owner names (off by default), the owner's agent exports its factory agents' metrics by release (tasks by outcome and refusal, attempts, checks, models, usage, p50 and p95 duration) and one span per task as OTLP over HTTP, each span sent once, never with any prompt, output or error text or who asked; a header the collector needs is kept in the profile's secret store.",
+      "tests": [
+        "lib::factory::telemetry::exports_exact_otlp_metrics_and_text_free_spans_for_each_release",
+        "lib::factory::telemetry::sends_only_new_spans_and_waits_until_they_ended_ten_seconds_ago",
+        "lib::factory::telemetry::concurrent_exports_resume_after_a_thousand_spans_even_with_equal_end_times",
+        "lib::factory::telemetry::failed_and_redirected_trace_requests_keep_the_cursor_and_record_the_reason",
+        "lib::factory::telemetry::never_configured_or_disabled_sends_nothing_and_disabling_forgets_the_header",
+        "lib::factory::telemetry::validates_collector_endpoints_headers_and_export_intervals",
+        "lib::factory::telemetry::reapplying_the_same_endpoint_keeps_its_header_and_interval",
+        "lib::factory::telemetry::changing_collector_deletes_its_old_header_and_reports_it",
+        "lib::factory::telemetry::updates_only_the_given_settings_without_an_endpoint",
+        "lib::factory::telemetry::partial_updates_require_export_to_be_on"
+      ]
+    },
+    {
       "id": "FAC-25",
       "area": "agent-factory",
       "claim": "A deployed agent's worker keeps to its budgets before any model call: a task over its tasks a day, or asking for more attempts than it allows, is refused saying which budget, and a task that runs past its timeout stops (AC-23, AC-25, TM-9). Budgets out of range are refused saying the range; the owner changes them for every deployment of the agent from the CLI or the web UI.",

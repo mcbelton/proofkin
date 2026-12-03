@@ -3,7 +3,7 @@
 //! them), p50 and p95 duration, attempts, check pass rate, model mix and usage where
 //! providers report it. Audit entries hold no prompt or output text, so neither do these.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -59,7 +59,11 @@ fn quantile(secs: &[f64], p: f64) -> f64 {
 }
 
 /// The metrics of agent `name` from `entries` (any worker's audit), those since `since`.
-pub fn of_entries(name: &str, entries: &[AuditEntry], since: DateTime<Utc>) -> Metrics {
+pub fn of_entries<'a>(
+    name: &str,
+    entries: impl IntoIterator<Item = &'a AuditEntry>,
+    since: DateTime<Utc>,
+) -> Metrics {
     let prefix = format!("{name}@");
     let mut by_version: BTreeMap<String, Vec<&AuditEntry>> = BTreeMap::new();
     for entry in entries {
@@ -83,8 +87,8 @@ pub fn of_entries(name: &str, entries: &[AuditEntry], since: DateTime<Utc>) -> M
                 ..VersionMetrics::default()
             };
             let mut secs = Vec::new();
-            let (mut attempts, mut ran) = (0u32, 0u32);
-            let (mut passed, mut checks) = (0u32, 0u32);
+            let (mut attempts, mut ran) = (0u64, 0u64);
+            let (mut passed, mut checks) = (0u64, 0u64);
             for e in &list {
                 match e.outcome {
                     Outcome::Done => m.done += 1,
@@ -100,12 +104,12 @@ pub fn of_entries(name: &str, entries: &[AuditEntry], since: DateTime<Utc>) -> M
                 }
                 secs.push(e.duration_ms as f64 / 1000.0);
                 if let Some(n) = e.attempts {
-                    attempts += n;
+                    attempts += u64::from(n);
                     ran += 1;
                 }
                 if let Some(tally) = e.checks {
-                    passed += tally.passed;
-                    checks += tally.total;
+                    passed += u64::from(tally.passed);
+                    checks += u64::from(tally.total);
                 }
                 if let Some(model) = &e.model {
                     *m.models.entry(model.clone()).or_default() += 1;
@@ -119,9 +123,9 @@ pub fn of_entries(name: &str, entries: &[AuditEntry], since: DateTime<Utc>) -> M
             m.attempts = if ran == 0 {
                 0.0
             } else {
-                f64::from(attempts) / f64::from(ran)
+                attempts as f64 / ran as f64
             };
-            m.check_pass_rate = (checks > 0).then(|| f64::from(passed) / f64::from(checks));
+            m.check_pass_rate = (checks > 0).then(|| passed as f64 / checks as f64);
             m
         })
         .collect();
@@ -151,18 +155,31 @@ pub fn metrics(owner: &Profile, name: &str, since: DateTime<Utc>) -> Result<Metr
     of_state(owner, &state, since)
 }
 
-fn of_state(owner: &Profile, state: &AgentState, since: DateTime<Utc>) -> Result<Metrics> {
-    let mut entries = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+pub(super) struct WorkerAudit {
+    pub worker: String,
+    pub entries: Vec<AuditEntry>,
+}
+
+pub(super) fn worker_audits(owner: &Profile, state: &AgentState) -> Result<Vec<WorkerAudit>> {
+    let mut audits = Vec::new();
+    let mut seen = BTreeSet::new();
     for deployment in &state.deployments {
-        if !seen.insert(deployment.worker.clone()) {
-            continue;
-        }
-        if let Ok(worker) = crate::workers::worker_of(owner, &deployment.worker) {
-            entries.extend(AuditLog::read(&worker.audit_path(), usize::MAX)?);
+        if seen.insert(&deployment.worker)
+            && let Ok(worker) = crate::workers::worker_of(owner, &deployment.worker)
+        {
+            audits.push(WorkerAudit {
+                entries: AuditLog::read(&worker.audit_path(), usize::MAX)?,
+                worker: worker.name,
+            });
         }
     }
-    Ok(of_entries(&state.name, &entries, since))
+    Ok(audits)
+}
+
+fn of_state(owner: &Profile, state: &AgentState, since: DateTime<Utc>) -> Result<Metrics> {
+    let audits = worker_audits(owner, state)?;
+    let entries = audits.iter().flat_map(|audit| &audit.entries);
+    Ok(of_entries(&state.name, entries, since))
 }
 
 /// The ops report's section on the agents `owner` deployed (`proofkin ops report`): each

@@ -404,6 +404,11 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
 - **Metrics** per agent and version, from the audit: tasks, done, failed, refused (by
   reason), p50 and p95 duration, attempts, check pass rate, model mix and usage
   (`proofkin factory metrics fin-analyst`).
+- **OpenTelemetry export** (`proofkin factory telemetry`) is off by default. The owner's
+  agent sends metrics by release and one span per task to a collector the owner names:
+  never prompts, outputs, errors, or who asked. Counters cover the audit; duration and check
+  pass rate cover the last 24 hours. An optional collector header's value stays in the
+  profile's secret store.
 - **Budgets** per deployed agent: tasks per day, attempts and timeout. The worker refuses
   a task that would exceed them before any model call, with a one-line reason, audited.
 - **Drift watch**: `proofkin factory watch fin-analyst --when "daily 03:00" --fail-after 2`
@@ -538,7 +543,7 @@ list of options. Proofkin's equivalents:
 | Cache | Redis | In-memory state of the agent |
 | Message broker | Kafka, RabbitMQ | iroh QUIC messages and gossip |
 | Containers, orchestration | Docker, Kubernetes | Digital workers supervised by their owner's agent |
-| Observability | OpenTelemetry, Prometheus, Grafana | Audit, ops metrics and incidents, the web UI; OpenTelemetry export later |
+| Observability | OpenTelemetry, Prometheus, Grafana | Audit, ops metrics and incidents, the web UI; OpenTelemetry export (OTLP over HTTP, JSON) |
 | Frontend | React, Next.js | The embedded web UI (HTML, CSS, JavaScript) |
 | Authentication | OAuth 2.0, OIDC | ed25519 keys and allowlists; Entra ID only for Work IQ |
 | Deployment | Cloud or on-premises | Each person's machines, connected peer to peer |

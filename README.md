@@ -2600,6 +2600,7 @@ proofkin factory diff fin-analyst 1.1.0 1.2.0 --profile alice # what changed: re
 proofkin factory deploy fin-analyst --start --profile alice   # a digital worker runs it; its canary first (--no-canary), --folders, --version
 proofkin factory rollback fin-analyst --reason "misses tables" --profile alice   # every deployment back to the release before (--to VERSION)
 proofkin factory metrics fin-analyst --since 7d --profile alice   # tasks by release: done, failed, refused, p50/p95, attempts, checks, models, usage
+proofkin factory telemetry --endpoint http://127.0.0.1:4318 --profile alice   # opt in to OpenTelemetry export
 proofkin factory budget fin-analyst --tasks-per-day 50 --attempts 2 --timeout 20m --profile alice   # --clear: the release's
 proofkin factory deprecate fin-analyst --replacement fin-analyst-2 --profile alice   # reactivate NAME undoes it
 proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --purge deletes its releases and reports after 90 days
@@ -2630,6 +2631,10 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
 - Its tasks' audit entries name the release (`fin-analyst@1.2.0`), the attempts and checks,
   and what refused them, never their text: `factory metrics` and the **Agents** section of
   `proofkin ops report` count them by release.
+- **OpenTelemetry export** is off by default. `proofkin factory telemetry` sends metrics by
+  release and one span per task to the collector you name, never prompts, outputs, errors,
+  or who asked. Use `--now` to send once or `--off` to stop. If the collector needs a header,
+  `--header NAME=VALUE` keeps its value in your profile's secret store.
 - The factory's own audit log (`factory/audit.jsonl`) keeps every release, sign-off,
   deployment, rollback, budget, deprecation and retirement.
 

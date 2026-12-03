@@ -6586,6 +6586,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     ));
                 });
             tokio::spawn(proofkin::factory::drift::drive(host, changed, notify));
+            tokio::spawn(proofkin::factory::telemetry::drive(profile.clone()));
         }
     }
 

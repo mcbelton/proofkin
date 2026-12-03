@@ -486,8 +486,8 @@ pub(super) fn watch_view(profile: &crate::profile::Profile, name: &str, w: &Drif
 }
 
 /// Starts the factory's drivers for the owner's agent: sign-off requests for waiting
-/// releases, the canaries of new deployments, and drift watches. A digital worker owns no
-/// factory.
+/// releases, deployment canaries, drift watches and telemetry. A digital worker owns no
+/// factory of its own.
 pub(super) fn start(s: &AppState) {
     let profile = &s.info.profile;
     if profile.config.owner.is_some() {
@@ -525,5 +525,6 @@ pub(super) fn start(s: &AppState) {
                 shared.send(json!({ "type": "ops" }));
             });
         tokio::spawn(crate::factory::drift::drive(host, changed, notify));
+        tokio::spawn(crate::factory::telemetry::drive(profile.clone()));
     }
 }
