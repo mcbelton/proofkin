@@ -7880,9 +7880,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
                 Err(error) if task.question_only => return Err(error),
+                // A provider failure goes on on the next route its release passed on. With
+                // none it can run on, and no switch yet, it is handled as before: retried.
                 Err(error)
                     if routes.len() >= 2
-                        && AttemptEnd::stopped(&error) != AttemptEnd::ModelTimedOut =>
+                        && AttemptEnd::stopped(&error) != AttemptEnd::ModelTimedOut
+                        && (tried.len() > 1
+                            || next_fallback(
+                                routes,
+                                &tried,
+                                &self.models.lock().unwrap(),
+                                !ctx.mcp.is_empty(),
+                            )
+                            .is_some()) =>
                 {
                     let route = tried.last().unwrap();
                     let why = crate::redact::redact(&format!("{error:#}")).0;
@@ -7893,13 +7903,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         &self.models.lock().unwrap(),
                         !ctx.mcp.is_empty(),
                     );
+                    report(
+                        used,
+                        Observation::AttemptEnded {
+                            reason: AttemptEnd::ModelStopped,
+                        },
+                    );
                     let Some(next) = next else {
-                        report(
-                            used,
-                            Observation::AttemptEnded {
-                                reason: AttemptEnd::ModelStopped,
-                            },
-                        );
                         stopped = Some(format!("the model's run stopped: {first}"));
                         reports.push(format!("{route}'s run failed: {why}"));
                         results.clear();

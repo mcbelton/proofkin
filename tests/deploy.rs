@@ -568,6 +568,59 @@ async fn a_single_route_still_retries_after_a_provider_failure() {
     assert!(evidence.fallback.is_none());
 }
 
+/// A model whose first run fails, as its provider would, and whose later runs answer.
+#[derive(Default)]
+struct FailsOnce {
+    calls: Mutex<Vec<Route>>,
+}
+
+#[async_trait]
+impl Executor for FailsOnce {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Codex]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let first = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Route {
+                provider: task.provider,
+                model: task.model.clone(),
+                effort: task.effort.clone(),
+            });
+            calls.len() == 1
+        };
+        if first {
+            anyhow::bail!("{COPILOT_ERROR}");
+        }
+        Ok(Ran::new(CLAUDE_ANSWER, task.model.clone()))
+    }
+}
+
+#[tokio::test]
+async fn a_provider_failure_with_no_eligible_route_is_retried_on_the_same_route() {
+    let model = Arc::new(FailsOnce::default());
+    let [copilot, _] = passing_pair();
+    let codex = route(Provider::Codex, "codex-z");
+    let w = world(routed([copilot.clone(), codex]), model.clone()).await;
+    // Codex can't use the task's MCP server, so no other passing route can take it.
+    let mut task = copilot_task().with_checks(Vec::new(), Some(2));
+    task.mcp = vec!["docs".into()];
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    assert!(
+        done.output
+            .contains("Attempt 2 of 2, after the model's run stopped"),
+        "{}",
+        done.output
+    );
+    assert_eq!(*model.calls.lock().unwrap(), [copilot.clone(), copilot]);
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    assert!(evidence.fallback.is_none());
+    assert!(audited(&w.audit)[0].fallback.is_none());
+}
+
 #[tokio::test]
 async fn a_fallback_skips_codex_when_the_task_has_mcp_servers() {
     let model = Arc::new(SwitchingModel::new(COPILOT_ERROR, None));
