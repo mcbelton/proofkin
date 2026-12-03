@@ -38,6 +38,12 @@ use tokio::time::{sleep, timeout};
 
 const BRANCH: &str = "p2p/boss/1";
 const CHECK: &str = "both-intents";
+const WORKER_FAILURE: &str =
+    r#"node -e "console.error('error: worker setup'); process.exitCode = 1""#;
+const DEFERRED_CHECK: &str = concat!(
+    "both-intents fails on this worker without the change too: error: worker setup; ",
+    "the pull request's CI checks it",
+);
 const RUN: &str = "retry-test";
 const OTHER_REPO: &str = "acme/another-app";
 
@@ -50,6 +56,9 @@ enum Case {
     Markers,
     CheckFailure,
     CheckTimeout,
+    ReviewBaseline,
+    ReviewRegression,
+    CiBaseline,
     ManualRetry,
     RetryProgress,
     ResumeStopped,
@@ -74,6 +83,14 @@ enum Case {
 }
 
 impl Case {
+    fn reviews(self) -> bool {
+        matches!(self, Self::ReviewBaseline | Self::ReviewRegression)
+    }
+
+    fn fixes_ci(self) -> bool {
+        matches!(self, Self::WaitLoad | Self::CiBaseline)
+    }
+
     fn stops_after_opening(self) -> bool {
         self.takeover()
             || matches!(
@@ -114,11 +131,31 @@ impl Executor for Resolver {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(task.attempts, Some(2));
         assert_eq!(task.checks, [CHECK]);
-        if self.case == Case::WaitLoad {
-            assert_eq!(n, 0, "only one CI fix should run");
+        if self.case.reviews() {
+            assert_worker_check_guidance(&task.prompt);
+            assert!(task.prompt.contains("## Pull request review comments"));
+            if n > 0 {
+                assert!(task.prompt.contains("### Check `both-intents`"));
+            }
+            fs::write(
+                ctx.workspace.join("README.md"),
+                readme_with("review fixed", "last"),
+            )?;
+            return Ok(Ran::new(
+                r#"[{"thread_id":"review-1","answer":"fixed","reply":"Updated the README."}]"#,
+                None,
+            ));
+        }
+        if self.case.fixes_ci() {
+            assert_worker_check_guidance(&task.prompt);
             assert!(task.prompt.contains("Fix a failing pull request check"));
             assert!(task.prompt.contains("fake CI failure"));
-            self.finish_ci.notified().await;
+            if n == 0 {
+                self.finish_ci.notified().await;
+            } else {
+                assert_eq!(self.case, Case::CiBaseline);
+                assert!(task.prompt.contains("### Check `both-intents`"));
+            }
             fs::write(
                 ctx.workspace.join("README.md"),
                 readme_with("both intents", "last"),
@@ -224,11 +261,23 @@ impl PullRequests for FastPulls {
 
     async fn review_threads(
         &self,
-        _share: &str,
-        _id: &str,
-        _history: bool,
+        share: &str,
+        id: &str,
+        history: bool,
     ) -> Result<Option<ReviewThreads>> {
-        Ok((self.case == Case::WaitLoad || self.case.takeover()).then(ReviewThreads::default))
+        if self.case.reviews() {
+            self.inner.review_threads(share, id, history).await
+        } else {
+            Ok((self.case.fixes_ci() || self.case.takeover()).then(ReviewThreads::default))
+        }
+    }
+
+    async fn reply_to_review(&self, share: &str, thread: &str, body: &str) -> Result<()> {
+        self.inner.reply_to_review(share, thread, body).await
+    }
+
+    async fn resolve_review(&self, share: &str, thread: &str) -> Result<()> {
+        self.inner.resolve_review(share, thread).await
     }
 
     async fn failed_check(
@@ -358,6 +407,27 @@ fn pull_reply(state: &str, mergeable: &str, base: &str, head: &str) -> Value {
 
 fn reply(gh: &Path, state: &str, mergeable: &str, base: &str, head: &str) {
     let answer = pull_reply(state, mergeable, base, head);
+    fs::write(gh.join("answer.json"), answer.to_string()).unwrap();
+}
+
+fn reply_with_review(gh: &Path, base: &str, head: &str) {
+    let mut answer = pull_reply("OPEN", "MERGEABLE", base, head);
+    answer["data"]["node"]["comments"] = json!({
+        "nodes": [], "pageInfo": {"hasNextPage": false}
+    });
+    answer["data"]["node"]["reviewThreads"]["nodes"] = json!([{
+        "id": "review-1", "path": "README.md", "line": 1,
+        "isResolved": false, "isOutdated": false,
+        "comments": {
+            "nodes": [{
+                "id": "comment-1", "body": "Please update the README.", "diffHunk": "",
+                "author": {"login": "copilot-pull-request-reviewer[bot]", "__typename": "Bot"}
+            }],
+            "pageInfo": {"hasNextPage": false}
+        }
+    }]);
+    answer["data"]["addPullRequestReviewThreadReply"] = json!({"comment": {"id": "reply-1"}});
+    answer["data"]["resolveReviewThread"] = json!({"thread": {"isResolved": true}});
     fs::write(gh.join("answer.json"), answer.to_string()).unwrap();
 }
 
@@ -1518,7 +1588,7 @@ impl StoppedPull<'_> {
 fn a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work() {
     with_fake_gh_run(
         "a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work",
-        async |gh| run_chain(gh, true).await,
+        async |gh| run_chain(gh, true, None).await,
     );
 }
 
@@ -1526,8 +1596,62 @@ fn a_chained_feature_starts_at_the_merged_commit_and_opens_only_its_work() {
 fn closing_a_pull_request_without_merging_skips_the_rest_of_the_chain() {
     with_fake_gh_run(
         "closing_a_pull_request_without_merging_skips_the_rest_of_the_chain",
-        async |gh| run_chain(gh, false).await,
+        async |gh| run_chain(gh, false, None).await,
     );
+}
+
+#[test]
+fn a_review_pushes_and_resolves_the_thread_when_its_check_also_fails_without_the_fix() {
+    with_fake_gh(
+        "a_review_pushes_and_resolves_the_thread_when_its_check_also_fails_without_the_fix",
+        &[Case::ReviewBaseline],
+    );
+}
+
+#[test]
+fn a_review_retries_and_does_not_push_a_fix_that_breaks_a_check() {
+    with_fake_gh(
+        "a_review_retries_and_does_not_push_a_fix_that_breaks_a_check",
+        &[Case::ReviewRegression],
+    );
+}
+
+#[test]
+fn a_ci_fix_needs_a_person_when_its_check_also_fails_without_the_fix() {
+    with_fake_gh(
+        "a_ci_fix_needs_a_person_when_its_check_also_fails_without_the_fix",
+        &[Case::CiBaseline],
+    );
+}
+
+#[test]
+fn a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it() {
+    with_fake_gh_run(
+        "a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
+        async |gh| run_chain(gh, false, Some(PlanCheck::BothFail)).await,
+    );
+}
+
+#[test]
+fn a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change() {
+    with_fake_gh_run(
+        "a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change",
+        async |gh| run_chain(gh, false, Some(PlanCheck::Regression)).await,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanCheck {
+    BothFail,
+    Regression,
+}
+
+fn assert_worker_check_guidance(prompt: &str) {
+    assert!(prompt.contains(concat!(
+        "Do not change the build setup (toolchain files, CI workflows, dependency versions or ",
+        "lockfiles) to make this worker's checks pass, unless the task or the review thread asks ",
+        "for it. If a check can't run on this worker, say so."
+    )));
 }
 
 #[derive(Default)]
@@ -1544,7 +1668,17 @@ impl Executor for ChainedFeatures {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
-        match self.calls.fetch_add(1, Ordering::SeqCst) {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        if task.checks == ["local-check"] {
+            assert_worker_check_guidance(&task.prompt);
+            assert!(task.for_pull_request);
+            if attempt > 0 {
+                assert!(task.prompt.contains("### Check `local-check`"));
+            }
+            fs::write(ctx.workspace.join("pause.txt"), "pause")?;
+            return Ok(Ran::new("Done", None));
+        }
+        match attempt {
             0 => {
                 assert_eq!(task.title.as_deref(), Some("Add pause"));
                 fs::write(ctx.workspace.join("pause.txt"), "pause\n")?;
@@ -1581,10 +1715,36 @@ async fn wait_for_chain_pr(opened: &mut UnboundedReceiver<String>, step: &str) {
     assert_eq!(seen.as_deref(), Some(step));
 }
 
-async fn run_chain(gh: &Path, merge_first: bool) {
+async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
     let temp = tempfile::tempdir().unwrap();
     let (origin, seed, clone) = local_clones(temp.path());
     let initial = git(&clone, &["rev-parse", "HEAD"]);
+    let check_log = temp.path().join("check-runs.txt");
+    let checks = check.map_or_else(Default::default, |case| {
+        let path = temp.path().join("local-check.cjs");
+        let log = serde_json::to_string(&check_log).unwrap();
+        let always_fails = case == PlanCheck::BothFail;
+        fs::write(
+            &path,
+            format!(
+                "const fs = require('node:fs');
+const changed = fs.existsSync('pause.txt');
+fs.appendFileSync({log}, (changed ? 'changed' : 'baseline') + String.fromCharCode(10));
+if (changed || {always_fails}) {{
+    console.log('Checking the project');
+    console.error(changed ? 'error: changed checkout' : 'error: worker setup');
+    console.error('a'.repeat(5000));
+    process.exitCode = 1;
+}}"
+            ),
+        )
+        .unwrap();
+        [(
+            "local-check".to_owned(),
+            format!(r#"node "{}""#, path.display()),
+        )]
+        .into()
+    });
     let (pulls, _) = test_pulls(temp.path(), &clone, Case::Clean);
     let model = Arc::new(ChainedFeatures::default());
     let mut worker = AgentConfig::new("worker", SecretKey::generate());
@@ -1594,7 +1754,7 @@ async fn run_chain(gh: &Path, merge_first: bool) {
     worker.executor = Some(model.clone());
     worker
         .shares
-        .add_with("app", &clone, Access::Full, Default::default(), true)
+        .add_with("app", &clone, Access::Full, checks, true)
         .unwrap();
     worker.shares.set_pull_requests("app", true, false).unwrap();
     let mut boss = AgentConfig::new("boss", SecretKey::generate());
@@ -1643,14 +1803,18 @@ async fn run_chain(gh: &Path, merge_first: bool) {
     })
     .await;
 
-    let plan = Plan::parse(concat!(
-        "add-pause @worker:app Add pause\n",
-        "review after add-pause approve @me Sign off on pause\n",
-        "open-pr after review pr @worker:app reviewers=none update=off comments=off ci=off\n",
-        "control after open-pr @worker:app Add control\n",
-        "review-control after control approve @me Sign off on control\n",
-        "open-pr-control after review-control pr @worker:app ",
-        "reviewers=none update=off comments=off ci=off",
+    let verify = if check.is_some() {
+        "verify=local-check attempts=2 "
+    } else {
+        ""
+    };
+    let plan = Plan::parse(&format!(
+        "add-pause @worker:app {verify}Add pause
+review after add-pause approve @me Sign off on pause
+open-pr after review pr @worker:app reviewers=none update=off comments=off ci=off
+control after open-pr @worker:app Add control
+review-control after control approve @me Sign off on control
+open-pr-control after review-control pr @worker:app reviewers=none update=off comments=off ci=off"
     ))
     .unwrap();
     let signer = {
@@ -1684,7 +1848,7 @@ async fn run_chain(gh: &Path, merge_first: bool) {
                     {
                         let _ = opened.send(step.to_owned());
                     }
-                    if step == "control" {
+                    if matches!(step, "control" | "add-pause") {
                         control_progress.push(progress.text.clone());
                     }
                 }
@@ -1693,6 +1857,30 @@ async fn run_chain(gh: &Path, merge_first: bool) {
             (states, control_progress)
         })
     };
+
+    if check == Some(PlanCheck::Regression) {
+        let (states, _) = timeout(wait(), run).await.unwrap().unwrap();
+        signer.abort();
+        assert!(
+            matches!(&states["add-pause"], StepState::Failed { error, .. }
+                if error.contains("local-check passes on this worker without the change")),
+            "{states:?}"
+        );
+        assert!(matches!(states["open-pr"], StepState::Skipped { .. }));
+        assert!(!gh.join("created-branches.txt").exists());
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fs::read_to_string(&check_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["changed", "baseline", "changed", "baseline"]
+        );
+        assert_eq!(git(&clone, &["worktree", "list"]).lines().count(), 1);
+        boss.shutdown().await;
+        worker.shutdown().await;
+        return;
+    }
 
     wait_for_chain_pr(&mut opened_steps, "open-pr").await;
     wait_for(Case::Clean, "the first open PR to be polled", || {
@@ -1774,6 +1962,40 @@ async fn run_chain(gh: &Path, merge_first: bool) {
 
     let (states, progress) = timeout(wait(), run).await.unwrap().unwrap();
     signer.abort();
+    if check == Some(PlanCheck::BothFail) {
+        let StepState::Done {
+            evidence: Some(evidence),
+            output,
+            verified: true,
+            ..
+        } = &states["add-pause"]
+        else {
+            panic!("{:?}", states["add-pause"]);
+        };
+        assert_eq!(evidence.attempts, 1);
+        assert!(!evidence.checks[0].passed && evidence.checks[0].fails_without_change);
+        assert!(
+            output.contains(concat!(
+                "local-check fails on this worker without the change too: error: worker setup; ",
+                "the pull request's CI checks it"
+            )),
+            "{output}"
+        );
+        assert!(
+            progress.iter().any(|text| {
+                text.contains("checking whether local-check fails without the change")
+            }),
+            "{progress:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&check_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["changed", "baseline"]
+        );
+        assert_eq!(git(&clone, &["worktree", "list"]).lines().count(), 1);
+    }
     if let Some(merged) = merged {
         assert!(
             states.values().all(|s| matches!(s, StepState::Done { .. })),
@@ -1883,6 +2105,9 @@ async fn run_case(gh: &Path, case: Case) {
     let (origin, seed, clone) = local_clones(temp.path());
     let initial = git(&clone, &["rev-parse", "HEAD"]);
     let check = match case {
+        Case::ReviewBaseline | Case::CiBaseline => WORKER_FAILURE,
+        Case::ReviewRegression if cfg!(windows) => r#"findstr /c:"ours" README.md"#,
+        Case::ReviewRegression => "grep -F 'ours' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
             concat!(
                 r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
@@ -1936,6 +2161,7 @@ async fn run_case(gh: &Path, case: Case) {
         command: check.into(),
         exit_code: Some(0),
         passed: true,
+        fails_without_change: false,
         millis: 1,
         output: String::new(),
     });
@@ -1975,7 +2201,7 @@ async fn run_case(gh: &Path, case: Case) {
         .unwrap();
     worker
         .shares
-        .set_pull_requests("app", true, case == Case::WaitLoad)
+        .set_pull_requests("app", true, case.fixes_ci())
         .unwrap();
     worker.trust.allow(TrustedPeer {
         name: "requester-alias".into(),
@@ -2029,10 +2255,12 @@ async fn run_case(gh: &Path, case: Case) {
     if case == Case::StatusRefused {
         fs::write(gh.join("refuse-status"), "").unwrap();
     }
-    if case == Case::WaitLoad {
+    if case.fixes_ci() {
         let mut unopened = pull_reply("OPEN", "UNKNOWN", &initial, &signed);
         unopened["data"]["repository"]["pullRequests"]["nodes"] = json!([]);
         fs::write(gh.join("answer.json"), unopened.to_string()).unwrap();
+    } else if case.reviews() {
+        reply_with_review(gh, &initial, &signed);
     } else {
         reply(gh, "OPEN", "UNKNOWN", &initial, &signed);
     }
@@ -2068,7 +2296,7 @@ async fn run_case(gh: &Path, case: Case) {
         signoffs: Vec::new(),
         reviewers: Vec::new(),
         update_off: case == Case::Off,
-        comments_off: true,
+        comments_off: !case.reviews(),
         ci_off: false,
         draft: false,
         retry_profile: None,
@@ -2094,7 +2322,55 @@ async fn run_case(gh: &Path, case: Case) {
     });
     let polled = || pulls.polled.load(Ordering::SeqCst);
     let commented = || pulls.commented.load(Ordering::SeqCst);
-    if case == Case::WaitLoad {
+    if case.reviews() {
+        wait_for(case, "the review round's comment", || commented() > 0).await;
+        let head = bare_git(&origin, &["rev-parse", BRANCH]);
+        let summary = comments(gh).join(" ");
+        let calls = fs::read_to_string(gh.join("calls.jsonl")).unwrap();
+        if case == Case::ReviewBaseline {
+            assert_ne!(head, signed, "the review fix was not pushed");
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &head]),
+                signed
+            );
+            assert!(
+                bare_git(&origin, &["show", &format!("{head}:README.md")])
+                    .starts_with("review fixed")
+            );
+            assert!(summary.contains("1 fixed, 0 declined"), "{summary}");
+            assert!(summary.contains(DEFERRED_CHECK), "{summary}");
+            assert!(calls.contains("Fixed in"), "{calls}");
+            assert!(calls.contains("resolveReviewThread"), "{calls}");
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(head, signed, "the regression was pushed");
+            assert!(
+                summary.contains("review comments need a person: checks failed"),
+                "{summary}"
+            );
+            assert!(
+                summary.contains("both-intents passes on this worker without the change"),
+                "{summary}"
+            );
+            assert!(
+                !calls.contains("addPullRequestReviewThreadReply"),
+                "{calls}"
+            );
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        }
+        reply(gh, "MERGED", "MERGEABLE", &initial, &head);
+        let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
+        assert!(done.ok, "{}", done.output);
+        assert!(progress.iter().any(|p| {
+            p.text
+                .contains("checking whether both-intents fails without the change")
+        }));
+        assert_eq!(git(&clone, &["worktree", "list"]).lines().count(), 1);
+        boss.shutdown().await;
+        worker.shutdown().await;
+        return;
+    }
+    if case.fixes_ci() {
         let load_is = |running, waiting| {
             boss.peers()
                 .first()
@@ -2132,14 +2408,24 @@ async fn run_case(gh: &Path, case: Case) {
         )
         .await;
         resolver.finish_ci.notify_one();
-        wait_for(
-            case,
-            "the PR to wait on GitHub again after fixing CI",
-            || commented() > 0 && load_is(0, github),
-        )
+        wait_for(case, "the CI round's report", || {
+            commented() > 0 && (case == Case::CiBaseline || load_is(0, github))
+        })
         .await;
         let head = bare_git(&origin, &["rev-parse", BRANCH]);
-        assert_ne!(head, signed, "the CI fix was pushed");
+        if case == Case::CiBaseline {
+            assert_eq!(head, signed, "the unverified CI fix was pushed");
+            let summary = comments(gh).join(" ");
+            assert!(summary.starts_with("CI needs a person:"), "{summary}");
+            assert!(summary.contains("checks failed: both-intents"), "{summary}");
+            assert!(
+                summary.contains("both-intents fails on this worker without the change too:"),
+                "{summary}"
+            );
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        } else {
+            assert_ne!(head, signed, "the CI fix was not pushed");
+        }
 
         reply(gh, "MERGED", "MERGEABLE", &initial, &head);
         let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();

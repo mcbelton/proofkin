@@ -32,6 +32,12 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const OUTPUT_TAIL: usize = 4_000;
 const DOMAIN: &[u8] = b"p2pagents-evidence-v1\n";
 
+pub(crate) const WORKER_CHECK_GUIDANCE: &str = concat!(
+    "Do not change the build setup (toolchain files, CI workflows, dependency versions or ",
+    "lockfiles) to make this worker's checks pass, unless the task or the review thread asks ",
+    "for it. If a check can't run on this worker, say so.",
+);
+
 pub fn sha256_hex(data: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(data))
 }
@@ -44,12 +50,19 @@ pub struct CheckResult {
     /// None if it timed out or couldn't start.
     pub exit_code: Option<i32>,
     pub passed: bool,
+    /// The same check failed on the clean starting commit; this is not a local pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fails_without_change: bool,
     pub millis: u64,
     /// The end of its combined stdout and stderr.
     pub output: String,
 }
 
 impl CheckResult {
+    pub(crate) fn blocks(&self, defer_to_ci: bool) -> bool {
+        !(self.passed || defer_to_ci && self.fails_without_change)
+    }
+
     /// A check the machine couldn't finish, not a check that found a problem in the work.
     pub(crate) fn stop_reason(&self) -> Option<String> {
         if self.passed {
@@ -536,6 +549,7 @@ pub(crate) async fn run_built_in_reporting(
         command: format!("built-in {name}"),
         exit_code: Some(if passed { 0 } else { 1 }),
         passed,
+        fails_without_change: false,
         millis: started.elapsed().as_millis() as u64,
         output: tail(&crate::redact::redact(&report.text()).0, OUTPUT_TAIL),
     }
@@ -560,6 +574,7 @@ async fn refresh_cargo_lock(
                 None,
                 0,
                 &format!("could not read {LOCK}: {error}"),
+                output_tail,
             );
         }
     };
@@ -584,6 +599,7 @@ async fn refresh_cargo_lock(
                 None,
                 result.millis,
                 &format!("could not read {LOCK} after running Cargo: {error}"),
+                output_tail,
             );
         }
         _ => {}
@@ -624,12 +640,46 @@ pub(crate) async fn run_check_reporting(
     run_check_in(slots.as_ref(), name, command, dir, timeout, progress).await
 }
 
+/// Same runner and limit as the changed checkout, keeping the first diagnostic for the report.
+pub(crate) async fn run_check_baseline(
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    let slots = CheckSlots::for_user();
+    run_check_with_output(
+        slots.as_ref(),
+        name,
+        command,
+        dir,
+        timeout,
+        first_error_line,
+        progress,
+    )
+    .await
+    .0
+}
+
 pub(crate) async fn run_check_in(
     slots: Result<&CheckSlots, &anyhow::Error>,
     name: &str,
     command: &str,
     dir: &Path,
     timeout: Duration,
+    progress: impl FnMut(CheckProgress),
+) -> (CheckResult, Option<Duration>) {
+    run_check_with_output(slots, name, command, dir, timeout, output_tail, progress).await
+}
+
+async fn run_check_with_output(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    keep: fn(&str) -> String,
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
     let admission: Result<_> = async {
@@ -650,7 +700,7 @@ pub(crate) async fn run_check_in(
     match admission {
         Ok((history, slot)) => {
             progress(CheckProgress::Starting);
-            let check = run_check_command(name, command, dir, timeout);
+            let check = run_check_command(name, command, dir, timeout, keep);
             let (result, overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
@@ -669,6 +719,7 @@ pub(crate) async fn run_check_in(
                 None,
                 0,
                 &format!("could not take a check slot: {:#}", e),
+                keep,
             ),
             None,
         ),
@@ -680,6 +731,7 @@ async fn run_check_command(
     command: &str,
     dir: &Path,
     timeout: Duration,
+    keep: fn(&str) -> String,
 ) -> CheckResult {
     let started = Instant::now();
     let mut cmd = shell(command);
@@ -730,6 +782,7 @@ async fn run_check_command(
         exit_code,
         started.elapsed().as_millis() as u64,
         &output,
+        keep,
     )
 }
 
@@ -739,17 +792,42 @@ fn check_result(
     exit_code: Option<i32>,
     millis: u64,
     output: &str,
+    keep: fn(&str) -> String,
 ) -> CheckResult {
-    // Results leave this machine: redact the whole output before keeping its end,
-    // so a secret cut in half (e.g. a key block's BEGIN line) can't slip through.
+    // Redact before clipping; do not let a secret cut in half slip through.
     CheckResult {
         name: name.to_owned(),
         command: crate::redact::redact(command).0,
         exit_code,
         passed: exit_code == Some(0),
+        fails_without_change: false,
         millis,
-        output: tail(&crate::redact::redact(output).0, OUTPUT_TAIL),
+        output: keep(&crate::redact::redact(output).0),
     }
+}
+
+fn output_tail(output: &str) -> String {
+    tail(output, OUTPUT_TAIL)
+}
+
+fn first_error_line(output: &str) -> String {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return "no error output".to_owned();
+    };
+    let line = std::iter::once(first)
+        .chain(lines)
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("error:")
+                || lower.starts_with("error[")
+                || lower.starts_with("fatal:")
+        })
+        .unwrap_or(first);
+    crate::runs::one_line(line).chars().take(500).collect()
 }
 
 /// Kills a check's process and everything it started, when dropped while armed.
@@ -912,6 +990,14 @@ fn tail(text: &str, max: usize) -> String {
 
 /// The prompt for another attempt after checks failed: what failed, then the task.
 pub fn retry_prompt(task: &str, checks: &[CheckResult]) -> String {
+    retry_prompt_with_ci(task, checks, false)
+}
+
+pub(crate) fn retry_prompt_with_ci(
+    task: &str,
+    checks: &[CheckResult],
+    defer_to_ci: bool,
+) -> String {
     let mut prompt = String::from(
         "Your previous attempt at this task did not pass the checks the folder's owner runs \
          after every attempt. Fix the cause of these failures (don't weaken or skip the checks), \
@@ -919,7 +1005,7 @@ pub fn retry_prompt(task: &str, checks: &[CheckResult]) -> String {
     );
     for c in checks
         .iter()
-        .filter(|c| !c.passed && c.stop_reason().is_none())
+        .filter(|c| c.blocks(defer_to_ci) && c.stop_reason().is_none())
     {
         // The output comes from the folder's code, which the model may have written.
         prompt += &format!(
@@ -1073,6 +1159,7 @@ mod tests {
             command: "cargo test".into(),
             exit_code: Some(0),
             passed: true,
+            fails_without_change: false,
             millis: 10,
             output: "ok".into(),
         });
@@ -1229,7 +1316,7 @@ mod tests {
 
     #[test]
     fn only_a_timeout_or_a_known_machine_error_stops_a_check() {
-        let failed = |code, text| check_result("test", "verify", code, 1, text);
+        let failed = |code, text| check_result("test", "verify", code, 1, text, output_tail);
         for (code, output, reason) in [
             (None, "timed out after 1800s", "timed out after 1800s"),
             (
@@ -1280,7 +1367,7 @@ mod tests {
 
     #[test]
     fn a_retry_after_a_failed_assertion_does_not_ask_to_fix_machine_errors() {
-        let check = |name, code, output| check_result(name, "verify", code, 1, output);
+        let check = |name, code, output| check_result(name, "verify", code, 1, output, output_tail);
         let prompt = retry_prompt(
             "Fix the parser",
             &[

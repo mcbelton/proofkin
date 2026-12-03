@@ -19,7 +19,8 @@ use crate::chat_context as context;
 use crate::check_slots::{Machine, RunningTask, machine_id};
 use crate::evidence::{
     CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit, MAX_ATTEMPTS,
-    retry_prompt, run_built_in_reporting, run_check_reporting, sha256_hex,
+    WORKER_CHECK_GUIDANCE, retry_prompt_with_ci, run_built_in_reporting, run_check_baseline,
+    run_check_reporting, sha256_hex,
 };
 use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::github::{GithubCredentials, Repo};
@@ -88,6 +89,13 @@ struct VerifiedPullTask {
     details: String,
     ci_reason: Option<String>,
     answers: Vec<ReviewAnswer>,
+}
+
+#[derive(Clone, Copy)]
+struct CheckBaseline<'a> {
+    share: &'a Share,
+    start: Option<(&'a str, &'a Path)>,
+    defer_to_ci: bool,
 }
 
 enum ReviewPoll {
@@ -6325,8 +6333,10 @@ impl Inner {
             }
             Err(error) => {
                 let summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                // Keep the baseline note in the round report, not the commit status.
+                let description = summary.lines().next().unwrap_or(&summary);
                 statuses
-                    .set(&tip.commit, CommitStatus::Failure, &summary)
+                    .set(&tip.commit, CommitStatus::Failure, description)
                     .await;
                 (None, summary)
             }
@@ -6844,6 +6854,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         } else {
             None
         };
+        // A CI fix starts from a failing head, so the baseline only helps explain the failure.
+        let defer_to_ci = matches!(work, PullTask::Reviews(_));
+        let baseline = (!matches!(work, PullTask::Conflicts(_))).then_some(CheckBaseline {
+            share,
+            start: Some((&wt.base, Path::new(""))),
+            defer_to_ci,
+        });
         let first = 1 + u32::try_from(retry.failures.len()).expect("at most two attempts");
         if let Some(failure) = retry.failures.last() {
             task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
@@ -6954,7 +6971,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(deps) = &deps {
                     // The lockfile update is part of the tree to verify. Other checks
                     // must still leave that tree unchanged.
-                    results = self
+                    (results, _) = self
                         .run_task_checks(
                             id,
                             task_id,
@@ -6962,6 +6979,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             std::slice::from_ref(deps),
                             (used, attempts),
                             check_timeout,
+                            None,
                         )
                         .await;
                     if results[0].passed {
@@ -6975,29 +6993,35 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         tree = updated;
                     }
                 }
-                if !results.iter().any(|r| r.stop_reason().is_some()) {
-                    results.extend(
-                        self.run_task_checks(
-                            id,
-                            task_id,
-                            &ctx.workspace,
-                            &checks,
-                            (used, attempts),
-                            check_timeout,
-                        )
-                        .await,
-                    );
-                }
                 if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
                     return Err(MachineStop(why).into());
                 }
-                if results.iter().any(|r| !r.passed) {
-                    let why = failed_checks(&results);
+                let (checked, notes) = self
+                    .run_task_checks(
+                        id,
+                        task_id,
+                        &ctx.workspace,
+                        &checks,
+                        (used, attempts),
+                        check_timeout,
+                        baseline,
+                    )
+                    .await;
+                results.extend(checked);
+                if let Some(why) = results
+                    .iter()
+                    .filter(|r| r.blocks(defer_to_ci))
+                    .find_map(CheckResult::stop_reason)
+                {
+                    return Err(MachineStop(why).into());
+                }
+                if results.iter().any(|r| r.blocks(defer_to_ci)) {
+                    let why = with_task_notes(failed_checks(&results, defer_to_ci), &notes);
                     retry.failures.push(why.clone());
                     if used == attempts {
                         bail!("{why}");
                     }
-                    task.prompt = retry_prompt(&asked, &results);
+                    task.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
                     continue;
                 }
                 if !work.stage(wt, &workspace).await?.1.is_empty()
@@ -7009,18 +7033,24 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     || format!("{provider} (model not reported)"),
                     |model| format!("{} ({provider})", conflicts_named(&[model])),
                 );
-                let passed = if task.checks.is_empty() {
-                    "No checks were requested.".to_owned()
-                } else {
-                    format!("Checks passed: {}.", conflicts_named(&task.checks))
-                };
+                let mut details = format!("Model: {model}.");
+                let passed: Vec<_> = results
+                    .iter()
+                    .filter(|r| r.passed)
+                    .map(|r| r.name.clone())
+                    .collect();
+                if task.checks.is_empty() {
+                    details += " No checks were requested.";
+                } else if !passed.is_empty() {
+                    details += &format!(" Checks passed: {}.", conflicts_named(&passed));
+                }
                 let ci_reason = match work {
                     PullTask::Ci(..) => FailedCheck::fix_reason(&ran.output),
                     _ => None,
                 };
                 return Ok(VerifiedPullTask {
                     tree,
-                    details: format!("Model: {model}. {passed}"),
+                    details: with_task_notes(details, &notes),
                     ci_reason,
                     answers,
                 });
@@ -7551,6 +7581,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         memory.recall(task, |labels| self.may_have(id, labels))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_task_checks(
         &self,
         id: &EndpointId,
@@ -7559,9 +7590,23 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         checks: &[(&String, Option<&String>)],
         attempt: (u32, u32),
         timeout: Duration,
-    ) -> Vec<CheckResult> {
+        baseline: Option<CheckBaseline<'_>>,
+    ) -> (Vec<CheckResult>, Vec<String>) {
         let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
+        let mut notes = Vec::new();
+        let defer_to_ci = baseline.is_some_and(|comparison| comparison.defer_to_ci);
+        let checking = |text| {
+            self.send_progress(
+                id,
+                task_id,
+                Progress {
+                    attempt: Some(used),
+                    attempts: Some(attempts),
+                    ..Progress::new(Phase::Checking, text)
+                },
+            );
+        };
         // The lock update must finish before any other check uses the dependencies.
         let is_deps = |name: &str| name == crate::spec::DEPS;
         let ordered = checks
@@ -7580,7 +7625,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             if !results.is_empty() {
                 let earlier: Vec<String> = results
                     .iter()
-                    .map(|r| format!("{} {}", r.name, if r.passed { "passed" } else { "failed" }))
+                    .map(|r| {
+                        let status = if r.passed {
+                            "passed"
+                        } else if r.blocks(defer_to_ci) {
+                            "failed"
+                        } else {
+                            "left to pull request CI"
+                        };
+                        format!("{} {status}", r.name)
+                    })
                     .collect();
                 text += &format!("; {}", earlier.join(", "));
             }
@@ -7590,17 +7644,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     CheckProgress::Starting => text.clone(),
                     CheckProgress::CargoLock(changes) => changes,
                 };
-                self.send_progress(
-                    id,
-                    task_id,
-                    Progress {
-                        attempt: Some(used),
-                        attempts: Some(attempts),
-                        ..Progress::new(Phase::Checking, text)
-                    },
-                );
+                checking(text);
             };
-            let result = match command {
+            let mut result = match command {
                 Some(command) => {
                     run_check_reporting(name, command, workspace, timeout, report)
                         .await
@@ -7608,13 +7654,69 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 None => run_built_in_reporting(name, workspace, timeout, report).await,
             };
-            let stopped = result.stop_reason().is_some();
+            if !result.passed
+                && let (Some(command), Some(baseline)) = (command, baseline)
+            {
+                if let Some(previous) = results.iter().find(|r| r.name == result.name && !r.passed)
+                {
+                    result.fails_without_change = previous.fails_without_change;
+                } else {
+                    let checked = async {
+                        let (commit, prefix) = baseline.start.context("no Git starting commit")?;
+                        let comparison =
+                            format!("checking whether {name} fails without the change");
+                        checking(comparison.clone());
+                        let root = self.worktrees_dir.join(&baseline.share.name);
+                        let wt = Worktree::for_check(&baseline.share.path, &root, commit).await?;
+                        let dir = wt.path.join(prefix);
+                        let report = |state| {
+                            if let CheckProgress::Waiting(n) = state {
+                                checking(format!(
+                                    "{comparison}; {}",
+                                    crate::check_slots::waiting_text(n)
+                                ));
+                            } else {
+                                checking(comparison.clone());
+                            }
+                        };
+                        Ok::<_, anyhow::Error>(
+                            run_check_baseline(name, command, &dir, timeout, report).await,
+                        )
+                    }
+                    .await;
+                    notes.push(match checked {
+                        Ok(check) if check.passed => {
+                            format!("{name} passes on this worker without the change")
+                        }
+                        Ok(check) => {
+                            result.fails_without_change = true;
+                            let ci = if defer_to_ci {
+                                "; the pull request's CI checks it"
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "{name} fails on this worker without the change too: {}{ci}",
+                                check.output
+                            )
+                        }
+                        Err(error) => {
+                            let why = crate::redact::redact(&format!("{error:#}")).0;
+                            let why = crate::runs::one_line(&why);
+                            format!(
+                                "could not check whether {name} fails without the change: {why}"
+                            )
+                        }
+                    });
+                }
+            }
+            let stopped = result.blocks(defer_to_ci) && result.stop_reason().is_some();
             results.push(result);
             if stopped {
                 break;
             }
         }
-        results
+        (results, notes)
     }
 
     /// Runs an admitted task: in its own worktree if the folder uses them, applying
@@ -7690,6 +7792,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             })
             .collect();
+        let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+        let direct_base = if worktree.is_none() && checks.iter().any(|(_, cmd)| cmd.is_some()) {
+            Worktree::check_base(&share.path).await.ok()
+        } else {
+            None
+        };
         // The model may run those checks itself while it works; they run again after it,
         // and only those runs count (see crate::checks_mcp).
         let commands: Vec<(String, String)> = checks
@@ -7758,6 +7866,26 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 &task.prompt,
                 &crate::worktree::conflicts_named(&applied.conflicts),
             )
+        };
+        let task_prompt = if checks.is_empty() || origin.is_none_or(|origin| origin.step.is_none())
+        {
+            task_prompt
+        } else {
+            let own = task_prompt
+                .strip_prefix(crate::boundary::DIRECTIVE)
+                .unwrap_or(&task_prompt);
+            crate::boundary::guard(&format!(
+                "The worker runs these checks after you finish: {}.
+{WORKER_CHECK_GUIDANCE}
+
+Your task:
+{own}",
+                checks
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
         };
         // What its memory knows goes in front of the task, for a requester who may have
         // it; every attempt gets it.
@@ -8084,7 +8212,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     continue;
                 }
             }
-            results = self
+            let start = worktree
+                .as_ref()
+                .map(|wt| (wt.base.as_str(), Path::new("")))
+                .or_else(|| {
+                    direct_base
+                        .as_ref()
+                        .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
+                });
+            let baseline = CheckBaseline {
+                share,
+                start,
+                defer_to_ci,
+            };
+            let (checked, notes) = self
                 .run_task_checks(
                     id,
                     task_id,
@@ -8092,8 +8233,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     &checks,
                     (used, attempts),
                     CHECK_TIMEOUT,
+                    Some(baseline),
                 )
                 .await;
+            results = checked;
+            updates.extend(notes);
             for result in &results {
                 // A later attempt may need no lock update, but earlier updates are part of
                 // the step's work too. Keep them in the signed output and the run report.
@@ -8111,16 +8255,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     },
                 );
             }
-            let passed = results.iter().all(|r| r.passed);
+            let passed = results.iter().all(|r| !r.blocks(defer_to_ci));
             failed_before = results
                 .iter()
-                .filter(|r| !r.passed && r.stop_reason().is_none())
+                .filter(|r| r.blocks(defer_to_ci) && r.stop_reason().is_none())
                 .map(|r| r.name.clone())
                 .collect();
             // Only a check that found a problem in the work costs a retry. If the machine
             // stopped the checks, send the work back so a squad can finish it elsewhere.
             if failed_before.is_empty()
-                && let Some(why) = results.iter().find_map(CheckResult::stop_reason)
+                && let Some(why) = results
+                    .iter()
+                    .filter(|r| r.blocks(defer_to_ci))
+                    .find_map(CheckResult::stop_reason)
             {
                 report(
                     used,
@@ -8154,7 +8301,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     failed_before.join(", ")
                 ));
             }
-            prompt.prompt = retry_prompt(&asked, &results);
+            prompt.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
         }
         // Checks verified it: what it did is a lesson, with the labels of what it was given.
         if !results.is_empty()
@@ -8342,7 +8489,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             let _ = wt.note(commit, &record).await;
         }
         Ok(Served {
-            ok: stopped.is_none() && evidence.checks_passed(),
+            ok: stopped.is_none() && evidence.checks.iter().all(|r| !r.blocks(defer_to_ci)),
             output,
             evidence,
             patch,

@@ -64,6 +64,7 @@ pub struct Worktree {
     pub base: String,
     hooks: PathBuf,
     slot: Slot,
+    keep_caches: bool,
     /// What to commit what is left with if the worktree goes before its work was committed
     /// (see [`Worktree::keep_unfinished`]).
     unfinished: Option<String>,
@@ -456,6 +457,7 @@ impl Worktree {
             base: base.to_owned(),
             hooks,
             slot,
+            keep_caches: true,
             unfinished: None,
         };
         wt.restore_caches().await?;
@@ -488,6 +490,38 @@ impl Worktree {
         branch: &str,
         head: &str,
     ) -> Result<Self> {
+        let wt = Self::detached(repo, root, branch, head, true).await?;
+        wt.restore_caches().await?;
+        Ok(wt)
+    }
+
+    /// The commit and repository-relative folder for a task running in the share itself.
+    pub(crate) async fn check_base(repo: &Path) -> Result<(String, PathBuf)> {
+        let info = git(
+            repo,
+            Path::new(".no-hooks"),
+            &["rev-parse", "--show-prefix", "HEAD^{commit}"],
+        )
+        .await?;
+        let mut lines = info.lines();
+        let (Some(prefix), Some(commit), None) = (lines.next(), lines.next(), lines.next()) else {
+            bail!("git did not report the folder and starting commit");
+        };
+        Ok((commit.to_owned(), PathBuf::from(prefix)))
+    }
+
+    /// A clean checkout for one check, with no task files or saved build caches.
+    pub(crate) async fn for_check(repo: &Path, root: &Path, base: &str) -> Result<Self> {
+        Self::detached(repo, root, "check-baseline", base, false).await
+    }
+
+    async fn detached(
+        repo: &Path,
+        root: &Path,
+        branch: &str,
+        head: &str,
+        keep_caches: bool,
+    ) -> Result<Self> {
         let hooks = root.join(".no-hooks");
         std::fs::create_dir_all(&hooks)?;
         let common = git(repo, &hooks, &["rev-parse", "--git-common-dir"]).await?;
@@ -502,7 +536,7 @@ impl Worktree {
         )
         .await?;
         drop(guard);
-        let wt = Self {
+        Ok(Self {
             repo: repo.to_owned(),
             git_lock,
             path,
@@ -510,10 +544,9 @@ impl Worktree {
             base: head.to_owned(),
             hooks,
             slot,
+            keep_caches,
             unfinished: None,
-        };
-        wt.restore_caches().await?;
-        Ok(wt)
+        })
     }
 
     async fn restore_caches(&self) -> Result<()> {
@@ -1365,7 +1398,9 @@ impl Drop for Worktree {
         if let Some(message) = self.unfinished.take() {
             let _ = self.commit_left(&message);
         }
-        if let Err(error) = self.save_caches() {
+        if self.keep_caches
+            && let Err(error) = self.save_caches()
+        {
             eprintln!(
                 "could not save caches from {}: {error:#}",
                 self.path.display()
@@ -2167,6 +2202,7 @@ mod tests {
             command: "cargo test --secret-flag".into(),
             exit_code: Some(0),
             passed: true,
+            fails_without_change: false,
             millis: 2100,
             output: "ok".into(),
         });

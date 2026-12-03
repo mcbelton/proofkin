@@ -435,12 +435,11 @@ async fn wait_for(what: &str, ready: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-/// Checks the step ran: a wait for one of the machine's check slots, which other tests'
-/// checks can hold, is reported as checking too.
+/// Count check starts on the proposed change, not slot waits or baseline comparisons.
 fn check_runs(progress: &[Progress]) -> usize {
     progress
         .iter()
-        .filter(|p| p.phase == Phase::Checking && !p.text.starts_with("waiting for a check slot"))
+        .filter(|p| p.phase == Phase::Checking && p.text.contains("running check "))
         .count()
 }
 
@@ -574,6 +573,7 @@ impl Fixture {
             command: check.into(),
             exit_code: Some(0),
             passed: true,
+            fails_without_change: false,
             millis: 1,
             output: String::new(),
         });

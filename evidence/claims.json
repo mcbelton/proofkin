@@ -909,6 +909,19 @@
       ]
     },
     {
+      "id": "PR-5",
+      "area": "plans",
+      "claim": "A check that fails on a worker without the change too is left to the pull request's CI only in a review round or a plan step feeding a pull request, and the result says so. Otherwise, failed checks still block the work. Models are told not to change the build setup to make a worker's checks pass.",
+      "tests": [
+        "pull_updates::a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
+        "pull_updates::a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change",
+        "pull_updates::a_review_pushes_and_resolves_the_thread_when_its_check_also_fails_without_the_fix",
+        "pull_updates::a_review_retries_and_does_not_push_a_fix_that_breaks_a_check",
+        "pull_updates::a_ci_fix_needs_a_person_when_its_check_also_fails_without_the_fix",
+        "agents::a_step_without_a_pull_request_still_fails_on_a_baseline_failure"
+      ]
+    },
+    {
       "id": "PR-3",
       "area": "plans",
       "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off is approved. It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log, which marks it as a merge rather than a task: the web UI's audit log and proofkin audit show it as one, as they do entries recorded before the mark. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",

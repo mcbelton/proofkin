@@ -920,6 +920,7 @@ mod tests {
             command: "PRIVATE-CHECK-COMMAND".into(),
             output: "RAW-CHECK-OUTPUT".into(),
             passed: false,
+            fails_without_change: false,
             exit_code: Some(1),
             millis: 987,
         });
