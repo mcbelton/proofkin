@@ -4521,11 +4521,13 @@ async fn opt_outs_and_microsoft_365_changes_leave_sign_offs_for_the_owner() {
 fn the_plan_parser_accepts_only_delegate_off_on_signoffs_and_pull_request_steps() {
     use proofkin::plan::Plan;
 
-    let plan = Plan::parse("ship pr @worker:app delegate=off Publish").unwrap();
-    assert!(plan.steps[0].delegate_off);
+    let plan =
+        Plan::parse("impl @worker:app Build\nship after impl pr @worker:app delegate=off Publish")
+            .unwrap();
+    assert!(plan.steps[1].delegate_off);
     for (text, reason) in [
         (
-            "ship pr @worker:app delegate=on Publish",
+            "impl @worker:app Build\nship after impl pr @worker:app delegate=on Publish",
             "only takes 'off'",
         ),
         ("delegate: on\nok approve @me Review", "only takes 'off'"),

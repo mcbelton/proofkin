@@ -1709,7 +1709,10 @@ fn a_thread_declined_again_after_a_redo_waits_for_a_person_even_after_restart() 
 
             let state = serde_json::to_string(&*sent.lock().unwrap()).unwrap();
             f.boss.shutdown().await;
-            timeout(TEST_WAIT, run.task).await.unwrap().unwrap();
+            // Drop the old plan runner after shutdown so it doesn't cancel the kept worker task.
+            run.task.abort();
+            let stopped = timeout(TEST_WAIT, run.task).await.unwrap();
+            assert!(stopped.unwrap_err().is_cancelled());
             f.rebind_boss(model.clone()).await;
             let mut ctx = RunContext {
                 journal: Some(journal),
