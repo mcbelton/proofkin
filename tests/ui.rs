@@ -1,6 +1,8 @@
 //! Web UI server: access token, Host check, security headers and the task API.
 
 mod common;
+#[path = "common/factory.rs"]
+mod factory_fixture;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3191,6 +3193,160 @@ async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
     let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
     let (port, token) = rest.split_once("/#t=").unwrap();
     (agent, port.parse().unwrap(), token.to_owned())
+}
+
+#[tokio::test]
+async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    use proofkin::factory::blueprint::{Catalog, from_value};
+    use proofkin::factory::release::{Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, release, templates};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("boss");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("profile.json"), r#"{"codex":{"source":"login"}}"#).unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let store = FactoryStore::of(&profile);
+    let key = SecretKey::generate();
+    let names = ["review-a", "review-b", "review-c", "review-d"];
+    let catalog = Catalog {
+        providers: [Provider::Codex].into(),
+        ..Catalog::default()
+    };
+    let mut latest = Vec::new();
+    for name in names {
+        let mut blueprint = templates::instantiate("code-reviewer", name, &catalog).unwrap();
+        blueprint["approvers"] = json!([]);
+        for revision in 0..2 {
+            blueprint["instructions"] = json!(format!(
+                "Review the change and cite lines. Revision {revision}."
+            ));
+            let draft = Draft {
+                blueprint: blueprint.clone(),
+                provenance: Provenance {
+                    source: "template".into(),
+                    template: Some("code-reviewer".into()),
+                    at: "2026-11-24T09:00:00Z".into(),
+                    ..Provenance::default()
+                },
+                tries: 0,
+            };
+            store.save_draft(name, &draft, "boss", "drafted").unwrap();
+            let bp = from_value(&blueprint).unwrap();
+            let build = build::build(&bp, &profile.skills()).unwrap();
+            store.save_build(&build).unwrap();
+            let evaluation = factory_fixture::passed(&store, &bp, &build.hash, &key, revision);
+            let release = release::request(
+                &store,
+                "boss",
+                &key,
+                name,
+                &Asked {
+                    evaluation: evaluation.id.clone(),
+                    version: Some(format!("1.0.{revision}")),
+                    note: None,
+                    by: "boss".into(),
+                    dir: None,
+                    commit: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(release.state, ReleaseState::Released);
+            if revision == 1 {
+                latest.push(evaluation.id);
+            }
+        }
+    }
+
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let host = format!("127.0.0.1:{port}");
+    let routes = [
+        "/api/factory/templates",
+        "/api/factory/drafts/{name}",
+        "/api/factory/agents",
+        "/api/factory/agents/{name}",
+        "/api/factory/evaluations/{id}",
+        "/api/factory/agents/{name}/releases/{version}",
+        "/api/factory/agents/{name}/metrics",
+        "/api/factory/catalog",
+    ];
+    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/agent-factory/spec/openapi.json");
+    let contract: Value = serde_json::from_slice(&std::fs::read(spec).unwrap()).unwrap();
+    let gets: BTreeSet<_> = contract["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, methods)| methods.get("get").is_some())
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(BTreeSet::from(routes), gets, "time every factory GET");
+
+    // Warm up each route once, then take 40 sequential samples per route on loopback.
+    // Fixture setup and JSON assertions are outside the measured interval.
+    const SAMPLES: usize = 40;
+    for route in routes {
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for i in 0..=SAMPLES {
+            let index = i % names.len();
+            let path = route
+                .replace("{name}", names[index])
+                .replace("{version}", "1.0.1")
+                .replace("{id}", &latest[index]);
+            let start = Instant::now();
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                request(port, "GET", &path, &host, Some(&token), None),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("GET {path} timed out"));
+            let elapsed = start.elapsed();
+            assert_eq!(response.status, 200, "GET {path}: {}", response.body);
+            if i == 0 {
+                let result = response.json();
+                match route {
+                    "/api/factory/templates" => assert_eq!(
+                        result["templates"].as_array().unwrap().len(),
+                        templates::names().len()
+                    ),
+                    "/api/factory/drafts/{name}" => {
+                        assert_eq!(result["blueprint"]["name"], names[index]);
+                    }
+                    "/api/factory/agents" => {
+                        assert_eq!(result["agents"].as_array().unwrap().len(), names.len());
+                    }
+                    "/api/factory/agents/{name}" => {
+                        assert_eq!(result["releases"].as_array().unwrap().len(), 2);
+                        assert_eq!(result["evaluations"].as_array().unwrap().len(), 2);
+                        assert_eq!(result["releases"][0]["state"], "released");
+                    }
+                    "/api/factory/evaluations/{id}" => assert_eq!(result["verified"], true),
+                    "/api/factory/agents/{name}/releases/{version}" => {
+                        assert_eq!(result["version"], "1.0.1");
+                        assert_eq!(result["state"], "released");
+                    }
+                    "/api/factory/agents/{name}/metrics" => {
+                        assert_eq!(result["agent"], names[index]);
+                    }
+                    "/api/factory/catalog" => assert!(result["entries"].is_array()),
+                    _ => unreachable!("unaccounted route: {route}"),
+                }
+            } else {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+        assert!(
+            p95 < Duration::from_secs(2),
+            "GET {route}: p95 {p95:?} (budget: under 2s)"
+        );
+    }
+    agent.shutdown().await;
 }
 
 async fn new_ui_session(port: u16, link: &str) -> String {
@@ -9938,6 +10094,22 @@ fn the_deploy_form_says_why_it_cant_deploy_before_it_sends() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs the factory's actual views in the Node page harness, including both Configure
+/// modes, the import and confirmation dialogs, and light and dark text colors.
+#[test]
+fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--accessibility")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }

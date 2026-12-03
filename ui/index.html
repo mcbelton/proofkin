@@ -128,7 +128,7 @@
             </button>
           </span>
         </div>
-        <ul class="list" id="factory-list"></ul>
+        <ul class="list" role="list" id="factory-list"></ul>
       </section>
 
       <section class="card" aria-labelledby="squads-h">
@@ -958,20 +958,20 @@
     <form method="dialog" id="factory-new-form" novalidate>
       <h2 id="factory-new-h">New agent</h2>
       <p class="muted small">An agent is a blueprint: what it is for, what it must do, what it may use, and the cases that prove it. A draft grants nothing: you check and evaluate it before it works.</p>
-      <label class="field">
-        <span>Name</span>
-        <input id="factory-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. fin-analyst…" aria-describedby="factory-name-hint">
-        <span class="muted small" id="factory-name-hint">How plans name it: letters, digits, '-', '_' and '.'</span>
-      </label>
+      <div class="field">
+        <label for="factory-name">Name</label>
+        <input id="factory-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="factory-name-hint">
+        <span class="muted small" id="factory-name-hint">How plans name it, for example fin-analyst. Use letters, digits, '-', '_' and '.'.</span>
+      </div>
       <fieldset class="field">
         <legend>Start from</legend>
         <div id="factory-templates" class="factory-templates"></div>
       </fieldset>
-      <label class="field">
-        <span>What it should do <span class="muted">(optional with a template)</span></span>
-        <textarea id="factory-description" rows="4" maxlength="4000" placeholder="e.g. Analyze quarterly reports, extract key metrics, flag risks and write an executive summary…" aria-describedby="factory-description-hint"></textarea>
-        <span class="muted small" id="factory-description-hint">Your model writes the draft from your words, read-only in an empty folder; it takes a minute. Without words, the template is the draft.</span>
-      </label>
+      <div class="field">
+        <label for="factory-description">What it should do <span class="muted">(optional with a template)</span></label>
+        <textarea id="factory-description" rows="4" maxlength="4000" aria-describedby="factory-description-hint"></textarea>
+        <span class="muted small" id="factory-description-hint">For example: Analyze quarterly reports, flag risks and write a summary. Your model writes the draft from your words, read-only in an empty folder. Without words, the template is the draft.</span>
+      </div>
       <div class="dialog-footer">
         <p class="muted small" id="factory-new-progress" role="status"></p>
         <p class="form-error" id="factory-new-error" role="alert"></p>
@@ -1031,7 +1031,7 @@
         <button type="button" class="btn small" id="factory-catalog-close">Close</button>
       </div>
       <p class="muted small">Agent releases your peers publish to you, as they say while connected: what each is for, the most access it asks for and how its evaluation went on its publisher's accounts. Importing one verifies it against its publisher's signature and runs nothing; it becomes active once it passes an evaluation on your accounts.</p>
-      <ul class="list" id="factory-catalog-list"></ul>
+      <ul class="list" role="list" id="factory-catalog-list"></ul>
     </div>
   </dialog>
 

@@ -39,7 +39,7 @@ function renderFactoryDrift() {
 }
 
 function factoryWatchForm(agent, w) {
-  const when = el("input", { type: "text", maxlength: "60", spellcheck: "false", autocomplete: "off", placeholder: "e.g. daily 03:00, every 6h…", value: w?.when ?? "daily 03:00" });
+  const when = el("input", { type: "text", maxlength: "60", spellcheck: "false", autocomplete: "off", value: w?.when ?? "daily 03:00" });
   const failAfter = el("input", { type: "number", min: "1", max: "10", step: "1", inputmode: "numeric", class: "factory-number", value: String(w?.fail_after ?? 2) });
   const error = el("p", { class: "form-error", role: "alert" });
   const save = el("button", { type: "submit", class: "btn primary", id: "factory-watch-btn" }, !w ? "Watch it" : w.enabled ? "Save" : "Resume");
@@ -127,7 +127,7 @@ function factoryTrend(w) {
   };
   return el("div", { class: "factory-trend-box" },
     el("h3", { text: "Trend" }),
-    el("ol", { class: "factory-trend", "aria-label": "Each run's pass rate, oldest first" },
+    el("ol", { class: "factory-trend", role: "list", "aria-label": "Each run's pass rate, oldest first" },
       ...runs.map((r) => el("li", { class: r.ok ? "ok" : "bad", title: say(r) },
         bar(r),
         el("span", { class: "visually-hidden", text: say(r) })))),
@@ -140,7 +140,7 @@ function factoryIncidents(w) {
   const kinds = { opened: ["Opened", "failed"], resolved: ["Resolved", "done"] };
   return el("div", {},
     el("h3", { text: "Incidents" }),
-    el("ul", { class: "factory-items" }, ...events.map((e) => {
+    el("ul", { class: "factory-items", role: "list" }, ...events.map((e) => {
       const [label, kind] = kinds[e.kind] ?? [e.kind, "waiting"];
       return el("li", { class: "factory-item" },
         el("div", { class: "worker-head" }, el("span", { class: `status ${kind}`, text: label }),
@@ -165,7 +165,7 @@ function renderFactoryImprove() {
   const cases = (factoryState.draft?.blueprint?.evals?.cases ?? agent.blueprint?.evals?.cases ?? [])
     .map((c) => [c.id, `${c.id} (${c.requirement})`, c.input]);
   const picks = factoryChips("improve-cases", "Cases to improve", cases, [], "None ticked: every case that failed in the last evaluation of what runs.");
-  const note = el("textarea", { rows: "3", maxlength: "2000", placeholder: "e.g. Quote the sentence each risk comes from; don't paraphrase it…" });
+  const note = el("textarea", { rows: "3", maxlength: "2000" });
   const providers = agent.choices?.providers ?? [];
   const using = providers.length > 1 ? el("select", {}, ...providers.map((p) => el("option", { value: p, text: providerLabel(p) }))) : null;
   const evaluate = el("input", { type: "checkbox", id: "factory-improve-evaluate", checked: true });
@@ -175,7 +175,7 @@ function renderFactoryImprove() {
   const form = el("form", { class: "factory-inline", novalidate: true },
     el("h3", { text: "Propose an improvement" }),
     picks,
-    factoryField("factory-improve-note", "Your note (optional)", note, "What to improve, in your words, at most 2,000 characters: it's kept with the proposal."),
+    factoryField("factory-improve-note", "Your note (optional)", note, "What to improve, in your words, at most 2,000 characters. For example: Quote the sentence each risk comes from. Your note stays with the proposal."),
     using ? factoryField("factory-improve-using", "Written by", using) : null,
     el("label", { class: "check", for: "factory-improve-evaluate" }, evaluate,
       el("span", { text: "Evaluate it next, on the model its active release runs on" })),
@@ -213,7 +213,7 @@ function renderFactoryImprove() {
 function factoryProposalList(agent) {
   const proposals = agent.proposals ?? [];
   return proposals.length
-    ? el("ul", { class: "factory-items", id: "factory-proposals" }, ...proposals.map(factoryProposalItem))
+    ? el("ul", { class: "factory-items", role: "list", id: "factory-proposals" }, ...proposals.map(factoryProposalItem))
     : el("p", { class: "muted small", text: "None yet." });
 }
 
@@ -231,7 +231,7 @@ function renderFactoryProposals() {
 
 /// A diff, a line each: added lines green, removed ones red.
 function factoryChange(lines, label) {
-  return el("pre", { class: "factory-change", tabindex: "0", "aria-label": label },
+  return el("pre", { class: "factory-change", tabindex: "0", role: "region", "aria-label": label },
     ...lines.map((l) => el("span", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("~") ? "chg" : "", text: `${l}\n` })));
 }
 
@@ -330,7 +330,7 @@ function renderFactoryShare() {
 
 function factoryImportedBox(agent) {
   const o = agent.imported;
-  const versions = el("ul", { class: "factory-items" }, ...(o.versions ?? []).map((v) => {
+  const versions = el("ul", { class: "factory-items", role: "list" }, ...(o.versions ?? []).map((v) => {
     const [label, kind] = FACTORY_IMPORT[v.state] ?? [v.state, "waiting"];
     return el("li", { class: "factory-item" },
       el("div", { class: "worker-head" }, el("span", { class: "name mono", text: v.version }), el("span", { class: `status ${kind}`, text: label })),
@@ -363,16 +363,22 @@ async function loadFactoryCatalog() {
   if ($("#factory-catalog-dialog").open) renderFactoryCatalog();
 }
 
+function factoryCatalogControl(entry, tag) {
+  return document.querySelector(`#factory-catalog-list [data-entry="${CSS.escape(entry)}"] ${tag}`)
+    ?? $("#factory-catalog-close");
+}
+
 function renderFactoryCatalog() {
   const list = $("#factory-catalog-list");
+  const active = document.activeElement;
+  const focused = active?.closest?.("#factory-catalog-list [data-entry]")?.dataset.entry;
   if (!factoryCatalog.entries.length) {
     list.replaceChildren(el("li", { class: "empty" }, "No peer publishes an agent to you right now. A peer who publishes one (",
       el("strong", { text: "Share" }), " on its agent) shows here while you're connected."));
-    return;
+  } else {
+    list.replaceChildren(...factoryCatalog.entries.map(factoryCatalogItem));
   }
-  const focused = document.activeElement?.closest?.("#factory-catalog-list [data-entry]")?.dataset.entry;
-  list.replaceChildren(...factoryCatalog.entries.map(factoryCatalogItem));
-  if (focused) list.querySelector(`[data-entry="${CSS.escape(focused)}"] button, [data-entry="${CSS.escape(focused)}"] input`)?.focus();
+  if (focused) factoryCatalogControl(focused, active.localName).focus();
 }
 
 function factoryCatalogItem(e) {
@@ -404,10 +410,12 @@ function factoryCatalogItem(e) {
 async function importFactoryEntry(e, accept, button, error) {
   error.textContent = "";
   if (accept) {
+    const entry = button.closest("[data-entry]").dataset.entry;
     const ok = await confirmDialog({
       title: `Accept ${e.publisher}'s report for ${e.name} ${e.version}?`,
       body: `It becomes active without an evaluation on your accounts: its models, folders and grants were ${e.publisher}'s when it passed. This is kept in its history. What it asks for beyond read-only access still needs your sign-off.`,
       confirm: "Import and accept",
+      focusFallback: () => factoryCatalogControl(entry, "button"),
     });
     if (!ok) return;
   }
@@ -439,7 +447,7 @@ async function openFactoryCatalog() {
   }
   renderFactoryCatalog();
   $("#factory-catalog-dialog").showModal();
-  ($("#factory-catalog-list button") ?? $("#factory-catalog-close")).focus();
+  $("#factory-catalog-close").focus();
 }
 
 let factoryCatalogTimer = null;

@@ -42,7 +42,7 @@ class Element extends Node {
     this.attrs = new Map();
     this.childNodes = [];
     this.listeners = {};
-    this.tabIndex = 0;
+    this.style = {};
     this.dataset = new Proxy({}, {
       get: (_, k) => (typeof k === "string" ? this.getAttribute(`data-${kebab(k)}`) ?? undefined : undefined),
       set: (_, k, v) => {
@@ -74,6 +74,17 @@ class Element extends Node {
   }
   set className(v) {
     this.setAttribute("class", v);
+  }
+  get classList() {
+    return { toggle: (k, on) => {
+      const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+      if (on) classes.add(k);
+      else classes.delete(k);
+      this.className = [...classes].join(" ");
+    } };
+  }
+  set tabIndex(n) {
+    this.setAttribute("tabindex", n);
   }
   get children() {
     return this.childNodes.filter((c) => c instanceof Element);
@@ -173,11 +184,11 @@ class Element extends Node {
   querySelector(selector) {
     return this.querySelectorAll(selector)[0] ?? null;
   }
-  addEventListener(type, fn) {
-    (this.listeners[type] ??= []).push(fn);
+  addEventListener(type, fn, options) {
+    (this.listeners[type] ??= []).push({ fn, once: options?.once });
   }
   removeEventListener(type, fn) {
-    this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== fn);
+    this.listeners[type] = (this.listeners[type] ??= []).filter((l) => l.fn !== fn);
   }
   // Calls the listeners as the page would (bubbling up); what they return is kept on the
   // event, so a test can wait for an async handler to end.
@@ -186,7 +197,8 @@ class Element extends Node {
     event.pending ??= [];
     for (let n = this; n && !event.stopped; n = n.parentNode) {
       event.currentTarget = n;
-      for (const fn of n.listeners?.[event.type] ?? []) {
+      for (const { fn, once } of n.listeners?.[event.type] ?? []) {
+        if (once) n.removeEventListener(event.type, fn);
         const result = fn.call(n, event);
         if (result && typeof result.then === "function") event.pending.push(result);
       }
@@ -246,7 +258,7 @@ function splitTop(s, comma) {
 
 function parseCompound(s) {
   const c = { tag: null, id: null, classes: [], attrs: [], checked: false, not: [] };
-  let i = 0;
+  let i = s.startsWith("*") ? 1 : 0;
   const name = () => {
     const m = /^[\w-]+/.exec(s.slice(i));
     if (!m) throw new Error(`the fake page can't read the selector ${s}`);
@@ -348,10 +360,11 @@ html.parentNode = document;
 const $ = (s) => document.querySelector(s);
 
 /// Fires `type` on `node` and waits for its handlers to end.
-async function fire(node, type) {
-  const event = newEvent(type);
+async function fire(node, type, attrs) {
+  const event = Object.assign(newEvent(type), attrs);
   node.dispatchEvent(event);
   await Promise.all(event.pending);
+  return event;
 }
 
 // ---------- the page's API, answered by `routes` ----------
@@ -375,14 +388,15 @@ const helpers = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m].m
   assert.ok(found, `app.js has ${re}`);
   return found[0];
 });
+for (const [source] of app.matchAll(/^function (guardDialog|confirmDialog)[\s\S]*?^}/gm)) helpers.push(source);
 const sandbox = {
   document,
   Node,
+  HTMLElement: Element,
   CSS: { escape: (s) => String(s) },
   state: { me: { profile: "boss" }, approvals: [] },
   api,
   toast: () => {},
-  confirmDialog: async () => true,
   stamp: (ms) => new Date(ms).toISOString(),
   providerLabel: (p) => p,
   ACCESS_SHORT: { "read-only": "Read only", "workspace-write": "Edit files", full: "Full" },
@@ -400,30 +414,47 @@ vm.createContext(sandbox);
 vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
 const el = (...args) => sandbox.el(...args);
 
-// What initFactory() wires up when the script loads (ui/index.html).
-const TABS = ["overview", "blueprint", "evaluate", "reports", "releases", "deployments", "metrics"];
-body.append(
-  el("div", { id: "factory-list" }),
-  el("button", { type: "button", id: "factory-new-btn" }, "New agent"),
-  el("dialog", { id: "factory-new-dialog" },
-    el("form", { id: "factory-new-form" },
-      el("p", { id: "factory-new-progress" }),
-      el("p", { id: "factory-new-error" }),
-      el("button", { type: "button", id: "factory-new-cancel" }, "Cancel"))),
-  el("dialog", { id: "factory-agent-dialog" },
-    el("h2", { id: "factory-agent-h" }),
-    el("button", { type: "button", id: "factory-agent-close" }, "Close"),
-    el("div", { role: "tablist" }, ...TABS.map((t) => el("button", {
-      type: "button", role: "tab", id: `ftab-${t}`, "data-tab": t, "aria-controls": `fpanel-${t}`,
-    }, t))),
-    ...TABS.map((t) => el("section", { role: "tabpanel", id: `fpanel-${t}` },
-      ...(t === "blueprint"
-        ? [el("div", { id: "factory-edit-mode" }), el("div", { id: "factory-form-box" }), el("div", { id: "factory-json-box" })]
-        : [])))),
-);
-vm.runInContext(fs.readFileSync(path.join(ui, "factory.js"), "utf8"), sandbox, { filename: "factory.js" });
+// Mount the factory's HTML fragments rather than duplicating their labels, roles and order.
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+function mount(tag, attr) {
+  const start = index.indexOf(`<${tag} ${attr}`);
+  const close = `</${tag}>`;
+  const end = index.indexOf(close, start);
+  assert.ok(start >= 0 && end > start, `missing ${tag} ${attr} in index.html`);
+  const parents = [body];
+  for (const part of index.slice(start, end + close.length).match(/<[^>]+>|[^<]+/g)) {
+    if (!part.startsWith("<")) {
+      parents.at(-1).append(part);
+      continue;
+    }
+    if (part.startsWith("<!")) continue;
+    if (part.startsWith("</")) {
+      assert.equal(parents.pop().localName, part.slice(2, -1));
+      continue;
+    }
+    const [, name, attrs] = /^<([a-z0-9-]+)(.*)>$/s.exec(part);
+    const node = new Element(name);
+    for (const [, key, value] of attrs.matchAll(/([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g)) node.setAttribute(key, value ?? "");
+    parents.at(-1).append(node);
+    if (!["br", "hr", "img", "input", "wbr"].includes(name) && !part.endsWith("/>")) parents.push(node);
+  }
+  assert.deepEqual(parents, [body]);
+}
+mount("section", 'class="card" aria-labelledby="factory-h"');
+for (const id of ["factory-new-dialog", "factory-agent-dialog", "factory-catalog-dialog", "confirm-dialog"]) mount("dialog", `id="${id}"`);
+const guardEnd = app.indexOf("]) guardDialog($(id));");
+assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
+const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
+for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
+const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
+assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
+vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
+for (const file of ["factory.js", "factory-share.js"]) {
+  vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
+}
 const F = vm.runInContext(
-  "({ factoryState, renderFactoryDeployments, renderFactoryEvaluate, renderFactoryReleases, selectFactoryTab, factoryLastText })",
+  `({ factoryState, loadFactory, loadFactoryCatalog, renderFactoryDeployments, renderFactoryEvaluate,
+    renderFactoryReleases, refreshFactoryAgent, selectFactoryTab, factoryLastText })`,
   sandbox,
 );
 
@@ -440,11 +471,11 @@ const agentWith = (more) => ({
   releases: [release("1.0.0", [])], deployments: [], evaluations: [], history: [],
   candidates: [route], left_out: [], ...more,
 });
-function open(agent, draft = { blueprint: { deploy: { folders: [] } } }) {
+function open(agent, draft = { blueprint: { deploy: { folders: [] } } }, answers = {}) {
   F.factoryState.open = NAME;
   F.factoryState.agent = agent;
   F.factoryState.draft = draft;
-  routes = { [`GET ${AGENT}`]: agent, [`GET /api/factory/drafts/${NAME}`]: draft };
+  routes = { [`GET ${AGENT}`]: agent, [`GET /api/factory/drafts/${NAME}`]: draft, ...answers };
   calls.length = 0;
 }
 const form = () => $("#fpanel-deployments form");
@@ -452,7 +483,7 @@ const formError = () => $("#fpanel-deployments form .form-error");
 const hint = (tail) => `It works in the folders you tick (and its own data folder). None ticked: ${tail}`;
 const SHARED = [{ name: "reports", access: "read-only" }, { name: "ledger", access: "workspace-write" }];
 
-(async () => {
+async function deploymentCases() {
   // No folder to offer, and its release names none: it says so before anything is clicked,
   // and Deploy is disabled; Enter in the form sends nothing either.
   open(agentWith({ choices: { folders: [] } }));
@@ -567,7 +598,14 @@ const SHARED = [{ name: "reports", access: "read-only" }, { name: "ledger", acce
   assert.strictEqual(document.activeElement, $("#ftab-releases"));
 
   console.log("ok: the deploy form says why it can't deploy before it sends, Evaluate shows the last result, and a sign-off redraws Deployments");
-})().catch((err) => {
+}
+
+const run = process.argv[2] === "--accessibility"
+  ? require("./factory-accessibility.cjs")({
+    $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox,
+  })
+  : deploymentCases();
+run.catch((err) => {
   console.error(err);
   process.exit(1);
 });

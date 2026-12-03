@@ -2728,6 +2728,12 @@ agent's dialog has:
 **Catalog** lists what peers publish to you while they are connected, each with its
 publisher's key, and imports one.
 
+Use the arrow keys to move between an agent's tabs and between Form and JSON; Escape
+closes a dialog and returns focus to its opener. If the opener is gone, focus goes to
+the factory card's main action or to Close in Catalog. Catalog starts at Close, then
+reaches each release's report choice before Import. The factory identifies lists and
+scrollable results for screen readers, and field examples stay visible as you type.
+
 A deployed agent's worker shows the release it runs under **Digital workers** (with **Open
 agent**), under **Connected peers** and in **Run task**'s **Run on** list; the plan editor's
 **Agent** field and **Plugins & tools › Agents** list the factory's agents with their active

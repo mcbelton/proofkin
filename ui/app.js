@@ -63,20 +63,21 @@ media.addEventListener("change", applyTheme);
 // ---------- dialogs ----------
 /// Asks before something is lost, in the page (never window.confirm). Resolves
 /// true when confirmed. `body` says what is lost and what stays.
-function confirmDialog({ title, body, confirm = "Confirm", danger = false }) {
+function confirmDialog({ title, body, confirm = "Confirm", danger = false, focusFallback }) {
   const dialog = $("#confirm-dialog");
   const opener = document.activeElement;
   $("#confirm-h").textContent = title;
   $("#confirm-body").textContent = body;
   const ok = $("#confirm-ok");
   ok.textContent = confirm;
-  ok.classList.toggle("danger-fill", danger);
+  ok.classList.toggle("danger", danger);
   ok.classList.toggle("primary", !danger);
   dialog.returnValue = "";
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => {
       resolve(dialog.returnValue === "ok");
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      else focusFallback?.()?.focus();
     }, { once: true });
     dialog.showModal();
     (danger ? $("#confirm-cancel") : ok).focus();

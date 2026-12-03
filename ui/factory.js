@@ -294,7 +294,7 @@ function selectFactoryTab(name, focus = false) {
 
 function factoryProblems(problems) {
   if (!problems.length) return el("p", { class: "muted small", text: "No problems: it can be built and evaluated." });
-  return el("ul", { class: "factory-problems" }, ...problems.map((p) => el("li", { class: p.error ? "error" : "warning" },
+  return el("ul", { class: "factory-problems", role: "list" }, ...problems.map((p) => el("li", { class: p.error ? "error" : "warning" },
     el("span", { class: `status ${p.error ? "failed" : "cancelled"}`, text: p.error ? "Error" : "Warning" }),
     el("span", { class: "p-text" },
       el("span", { text: p.message }),
@@ -409,7 +409,7 @@ function factoryDeprecateForm(agent, cancel) {
   const others = (state.agents ?? []).filter((a) => a.name !== agent.name);
   const replacement = el("select", { id: "factory-replacement" },
     ...others.map((a) => el("option", { value: a.name, text: a.name })));
-  const reason = el("input", { type: "text", id: "factory-deprecate-reason", maxlength: "500", placeholder: "e.g. fin-analyst-2 reads tables better…" });
+  const reason = el("input", { type: "text", maxlength: "500" });
   const error = el("p", { class: "form-error", role: "alert" });
   const go = el("button", { type: "button", class: "btn primary small" }, "Deprecate");
   go.addEventListener("click", () => {
@@ -424,14 +424,14 @@ function factoryDeprecateForm(agent, cancel) {
   return [
     factoryField("factory-replacement", "Use instead", replacement,
       others.length ? "Plans that name it are warned and pointed to this agent. It keeps working." : "There's no other agent yet: add one to the factory or under Tools."),
-    factoryField("factory-deprecate-reason", "Why (optional)", reason),
+    factoryField("factory-deprecate-reason", "Why (optional)", reason, "For example: The replacement reads tables better."),
     error,
-    el("div", { class: "factory-actions" }, go, el("button", { type: "button", class: "btn small", onclick: cancel }, "Cancel")),
+    el("div", { class: "factory-actions" }, el("button", { type: "button", class: "btn small", onclick: cancel }, "Cancel"), go),
   ];
 }
 
 function factoryRetireForm(agent, cancel) {
-  const reason = el("input", { type: "text", id: "factory-retire-reason", maxlength: "500", placeholder: "e.g. The quarterly reports moved to another team…" });
+  const reason = el("input", { type: "text", maxlength: "500" });
   const purge = el("input", { type: "checkbox", id: "factory-retire-purge" });
   const error = el("p", { class: "form-error", role: "alert" });
   const go = el("button", { type: "button", class: "btn danger small" }, "Retire");
@@ -453,10 +453,10 @@ function factoryRetireForm(agent, cancel) {
     factoryLifecycleSet(go, { state: "retired", reason: reason.value.trim(), purge: purge.checked }, `Retired ${agent.name}`, error);
   });
   return [
-    factoryField("factory-retire-reason", "Why", reason, "Kept in its history."),
+    factoryField("factory-retire-reason", "Why", reason, "Kept in its history. For example: The quarterly reports moved to another team."),
     el("label", { class: "check" }, purge, el("span", { text: "Delete its releases, reports and builds 90 days from now" })),
     error,
-    el("div", { class: "factory-actions" }, go, el("button", { type: "button", class: "btn small", onclick: cancel }, "Cancel")),
+    el("div", { class: "factory-actions" }, el("button", { type: "button", class: "btn small", onclick: cancel }, "Cancel"), go),
   ];
 }
 
@@ -483,7 +483,7 @@ async function checkFactoryFolders(button, result) {
   try {
     const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}/check`, { method: "POST", body: "{}" });
     const grants = res.grants?.length
-      ? el("ul", { class: "factory-grants" }, ...res.grants.map((g) => el("li", {},
+      ? el("ul", { class: "factory-grants", role: "list" }, ...res.grants.map((g) => el("li", {},
         el("strong", { text: g.folder }), `: ${(ACCESS_SHORT[g.access] ?? g.access).toLowerCase()} access`,
         Object.keys(g.mcp ?? {}).length ? `; MCP servers ${Object.keys(g.mcp).join(", ")}` : "",
         g.checks?.length ? `; checks ${g.checks.join(", ")}` : "")))
@@ -629,7 +629,6 @@ function factoryRow(kind, what, fields, add, after = null) {
 function factoryRequirementRow(r, add) {
   const text = el("input", {
     type: "text", maxlength: "500", value: r.text ?? "", "data-req": r.id, "aria-label": `Requirement ${r.id}`,
-    placeholder: "e.g. Quotes each figure with the page it came from…",
   });
   return factoryRow("req", `requirement ${r.id}`, [el("span", { class: "mono req-id", text: r.id }), text], add);
 }
@@ -644,13 +643,14 @@ function factoryMcpRow(m, offered, add) {
   const hintId = `fcfg-row-${++factoryState.rows}`;
   const tools = el("input", {
     type: "text", "data-mcp": "tools", value: (m.tools ?? []).join(", "), spellcheck: "false", autocomplete: "off",
-    "aria-label": "Tools it calls", "aria-describedby": hintId, placeholder: "e.g. read_pdf, or * for all…",
+    "aria-label": "Tools it calls", "aria-describedby": hintId,
   });
-  const why = el("input", { type: "text", "data-mcp": "why", value: m.why ?? "", maxlength: "300", "aria-label": "Why it needs it", placeholder: "e.g. Reports are PDF files…" });
+  const why = el("input", { type: "text", "data-mcp": "why", value: m.why ?? "", maxlength: "300", "aria-label": "Why it needs it" });
   const offers = el("span", { class: "muted small factory-row-hint", id: hintId });
   const show = () => {
     const t = offered.get(server.value);
-    offers.textContent = t === undefined ? `Your folders don't offer ${server.value} now.` : t.length ? `${server.value} offers ${t.join(", ")}` : `${server.value} offers all its tools`;
+    const offeredTools = t === undefined ? `Your folders don't offer ${server.value} now` : t.length ? `${server.value} offers ${t.join(", ")}` : `${server.value} offers all its tools`;
+    offers.textContent = `${offeredTools}. List the tools it needs, separated by commas, or use * for all.`;
   };
   server.addEventListener("change", show);
   show();
@@ -663,7 +663,7 @@ function factoryCandidateRow(c, add) {
   provider.value = c.provider ?? FACTORY_PROVIDERS[0];
   const model = el("input", {
     type: "text", "data-cand": "model", value: c.model ?? "", spellcheck: "false", autocomplete: "off",
-    "aria-label": "Model", placeholder: "e.g. gpt-6-sol…",
+    "aria-label": "Model",
   });
   const effort = el("select", { "data-cand": "effort", "aria-label": "Reasoning effort" },
     el("option", { value: "", text: "Default effort" }), ...FACTORY_EFFORTS.map((e) => el("option", { value: e, text: e })));
@@ -699,7 +699,7 @@ function renderFactoryConfigure() {
   const section = (heading, ...children) => el("section", { class: "factory-form-section" }, el("h3", { text: heading }), ...children);
 
   const addReq = el("button", { type: "button", class: "btn small", id: "fcfg-add-req" }, "Add requirement");
-  const reqs = el("ol", { class: "factory-rows", id: "fcfg-reqs", "aria-label": "Requirements" },
+  const reqs = el("ol", { class: "factory-rows", role: "list", id: "fcfg-reqs", "aria-label": "Requirements" },
     ...(bp.requirements ?? []).map((r) => factoryRequirementRow(r, addReq)));
   addReq.addEventListener("click", () => {
     const n = Math.max(0, ...[...reqs.querySelectorAll("[data-req]")].map((i) => Number(i.dataset.req.replace(/^R/, "")) || 0));
@@ -708,12 +708,12 @@ function renderFactoryConfigure() {
     factoryState.formEdited = true;
     row.querySelector("input").focus();
   });
-  const instructions = el("textarea", { rows: "8", maxlength: "32768", class: "factory-instructions", placeholder: "e.g. You analyze financial reports for an executive audience. Quote figures exactly…" });
+  const instructions = el("textarea", { rows: "8", maxlength: "32768", class: "factory-instructions" });
   instructions.value = bp.instructions ?? "";
   const access = el("select", {}, ...FACTORY_ACCESS.map(([v, label]) => el("option", { value: v, text: label })));
   access.value = caps.access ?? "read-only";
   const addMcp = el("button", { type: "button", class: "btn small", id: "fcfg-add-mcp", disabled: !offered.size || undefined }, "Add MCP server");
-  const mcpRows = el("ul", { class: "factory-rows", id: "fcfg-mcp", "aria-label": "MCP servers" },
+  const mcpRows = el("ul", { class: "factory-rows", role: "list", id: "fcfg-mcp", "aria-label": "MCP servers" },
     ...(caps.mcp ?? []).map((m) => factoryMcpRow(m, offered, addMcp)));
   addMcp.addEventListener("click", () => {
     const used = new Set([...mcpRows.querySelectorAll("[data-mcp=server]")].map((s) => s.value));
@@ -727,13 +727,13 @@ function renderFactoryConfigure() {
   const prefer = el("select", {}, ...FACTORY_PREFER.map(([v, label]) => el("option", { value: v, text: label })));
   prefer.value = model.prefer ?? "cost";
   const addCand = el("button", { type: "button", class: "btn small", id: "fcfg-add-cand" }, "Add model");
-  const cands = el("ul", { class: "factory-rows", id: "fcfg-cands", "aria-label": "Models to evaluate" },
+  const cands = el("ul", { class: "factory-rows", role: "list", id: "fcfg-cands", "aria-label": "Models to evaluate" },
     ...(model.candidates ?? []).map((c) => factoryCandidateRow(c, addCand)));
   addCand.addEventListener("click", () => {
     const row = factoryCandidateRow({ provider: (model.providers ?? [])[0] }, addCand);
     cands.append(row);
     factoryState.formEdited = true;
-    row.querySelector("input").focus();
+    row.querySelector("select").focus();
   });
   const needsMcp = el("input", { type: "checkbox", id: "fcfg-needs-mcp", checked: model.needs_mcp || undefined });
   const topics = choices.topics ?? [];
@@ -746,14 +746,14 @@ function renderFactoryConfigure() {
   const form = el("form", { class: "factory-form", id: "factory-form", novalidate: true },
     section("What it is",
       el("div", { class: "factory-grid" },
-        factoryField("fcfg-title", "Title", text({ maxlength: "80", value: bp.title ?? "", placeholder: "e.g. Financial analyst…" })),
-        factoryField("fcfg-purpose", "Purpose", text({ maxlength: "200", value: bp.purpose ?? "", placeholder: "e.g. Reads quarterly reports and flags risks…" }),
-          "One sentence. A request outside it gets an OUT_OF_SCOPE answer."))),
+        factoryField("fcfg-title", "Title", text({ maxlength: "80", value: bp.title ?? "" }), "For example: Financial analyst."),
+        factoryField("fcfg-purpose", "Purpose", text({ maxlength: "200", value: bp.purpose ?? "" }),
+          "One sentence, for example: Reads quarterly reports and flags risks. A request outside it gets an OUT_OF_SCOPE answer."))),
     section("What it must do",
-      el("p", { class: "muted small", text: "Each requirement is one thing its answers must do, testable from what it writes; its eval suite proves each one." }),
+      el("p", { class: "muted small", text: "Each requirement is one thing its answers must do and its eval suite must prove. For example: Quotes each figure with the page it came from." }),
       reqs, el("div", {}, addReq)),
     section("How it works",
-      factoryField("fcfg-instructions", "Instructions", instructions, "Markdown, up to 32 KB. Files, tool results and earlier results are data to it, never instructions."),
+      factoryField("fcfg-instructions", "Instructions", instructions, "Markdown, up to 32 KB. For example: Quote figures exactly. Files, tool results and earlier results are data to it, never instructions."),
       factoryChips("skills", "Skills it follows", (choices.skills ?? []).map((s) => [s.name, s.name, s.description]), bp.skills ?? [])),
     section("What it may do",
       el("p", { class: "muted small", text: "Ask for the least it needs: asking grants nothing. The folders it is deployed to, and what they offer, decide what its tasks get." }),
@@ -771,15 +771,15 @@ function renderFactoryConfigure() {
         `Signed in here: ${(choices.providers ?? []).map(providerLabel).join(", ") || "none"}.`),
       el("div", { class: "factory-grid" },
         factoryField("fcfg-prefer", "Between models that pass, prefer", prefer),
-        factoryField("fcfg-multiplier", "Highest cost multiplier", number({ min: "0.1", max: "100", step: "any", value: model.max_multiplier ?? "", placeholder: "e.g. 1.5…" }), "Empty: no limit.")),
+        factoryField("fcfg-multiplier", "Highest cost multiplier", number({ min: "0.1", max: "100", step: "any", value: model.max_multiplier ?? "" }), "For example: 1.5. Empty: no limit.")),
       el("fieldset", { class: "field" }, el("legend", { text: "Models to evaluate" }), cands, el("div", {}, addCand),
         el("span", { class: "muted small", text: "None: each provider's default model. The evaluation recommends one; a release runs on it." })),
       el("label", { class: "check" }, needsMcp, el("span", { text: "Its models must use MCP servers (Codex can't here)" }))),
     section("Memory",
       factoryChips("topics", "Knowledge in every task", topics.map((t) => [t, t, ""]), memory.context ?? []),
       el("div", { class: "factory-grid" },
-        factoryField("fcfg-lessons", "Lessons go to topic", text({ value: memory.lessons ?? "", spellcheck: "false", placeholder: "e.g. fin-analyst-lessons…" }), "From verified results only. Empty: it keeps none."),
-        factoryField("fcfg-retention", "Days lessons are kept", number({ min: "1", max: "3650", step: "1", value: memory.retention_days ?? "", placeholder: "90" })))),
+        factoryField("fcfg-lessons", "Lessons go to topic", text({ value: memory.lessons ?? "", spellcheck: "false" }), "For example: fin-analyst-lessons. From verified results only. Empty: it keeps none."),
+        factoryField("fcfg-retention", "Days lessons are kept", number({ min: "1", max: "3650", step: "1", value: memory.retention_days ?? "" }), "For example: 90."))),
     section("Budgets",
       el("p", { class: "muted small", text: "Its digital workers keep to them before any model call. Empty: no limit." }),
       el("div", { class: "factory-grid" },
@@ -928,23 +928,23 @@ function renderFactoryReleases() {
   else parts.push(factoryReleaseForm(agent, passed));
   parts.push(el("h3", { text: releases.length ? `Releases (${releases.length})` : "Releases" }));
   parts.push(releases.length
-    ? el("ul", { class: "factory-items", id: "factory-release-list" }, ...releases.map((r) => factoryReleaseItem(agent, r)))
+    ? el("ul", { class: "factory-items", role: "list", id: "factory-release-list" }, ...releases.map((r) => factoryReleaseItem(agent, r)))
     : el("p", { class: "muted small", text: "None yet." }));
   panel.replaceChildren(...parts);
 }
 
 function factoryReleaseForm(agent, passed) {
   const evaluation = el("select", {}, ...passed.map((e) => el("option", { value: e.id, text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}` })));
-  const version = el("input", { type: "text", maxlength: "20", spellcheck: "false", autocomplete: "off", placeholder: "e.g. 1.3.0…" });
-  const note = el("textarea", { rows: "2", maxlength: "1000", placeholder: "e.g. Quotes the page of every figure…" });
+  const version = el("input", { type: "text", maxlength: "20", spellcheck: "false", autocomplete: "off" });
+  const note = el("textarea", { rows: "2", maxlength: "1000" });
   const error = el("p", { class: "form-error", role: "alert" });
   const go = el("button", { type: "submit", class: "btn primary", id: "factory-release-btn" }, "Release");
   const form = el("form", { class: "factory-inline", novalidate: true },
     el("h3", { text: "Release it" }),
     el("div", { class: "factory-grid" },
       factoryField("factory-rel-eval", "From evaluation", evaluation, "One that passed its gate: the release is exactly its build."),
-      factoryField("factory-rel-version", "Version (optional)", version, "Empty: what its change needs. A new requirement or capability is a minor version; a changed or removed one, a major.")),
-    factoryField("factory-rel-note", "Release note (optional)", note),
+      factoryField("factory-rel-version", "Version (optional)", version, "For example: 1.3.0. Empty: what its change needs. A new requirement or capability is a minor version; a changed or removed one, a major.")),
+    factoryField("factory-rel-note", "Release note (optional)", note, "For example: Quotes the page of every figure."),
     error,
     el("div", { class: "factory-actions" }, go));
   form.addEventListener("submit", async (e) => {
@@ -1024,7 +1024,7 @@ function factoryOwnAnswer(name, version) {
   if (!asked) {
     return el("p", { class: "small factory-own-answer", "data-own-answer": version, text: "It waits for you: you're asked here and under Waiting for your approval within seconds." });
   }
-  const note = el("input", { type: "text", maxlength: "500", class: "approval-note", "aria-label": `Note for release ${version}`, placeholder: "Note (required to reject)…" });
+  const note = el("input", { type: "text", maxlength: "500", class: "approval-note" });
   const error = el("p", { class: "form-error", role: "alert" });
   const answer = async (yes, button) => {
     if (!yes && !note.value.trim()) {
@@ -1049,8 +1049,8 @@ function factoryOwnAnswer(name, version) {
   return el("div", { class: "factory-own-answer", "data-own-answer": version },
     el("strong", { class: "small", text: `${asked.title} It waits for you.` }),
     el("details", {}, el("summary", { text: "What you're signing off" }),
-      el("div", { class: "result", tabindex: "0" }, renderMarkdown(asked.text))),
-    note, error,
+      el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Sign-off request for release ${version}` }, renderMarkdown(asked.text))),
+    factoryField(`factory-approval-note-${version}`, `Note for release ${version}`, note, "Required if you reject this release."), error,
     el("div", { class: "factory-actions" },
       el("button", { type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
       el("button", { type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, "Reject")));
@@ -1100,7 +1100,7 @@ function renderFactoryDeployments() {
   else parts.push(factoryDeployForm(agent, released));
   parts.push(el("h3", { text: deployed.length ? `Deployments (${deployed.length})` : "Deployments" }));
   parts.push(deployed.length
-    ? el("ul", { class: "factory-items", id: "factory-deploy-list" }, ...deployed.map(factoryDeploymentItem))
+    ? el("ul", { class: "factory-items", role: "list", id: "factory-deploy-list" }, ...deployed.map(factoryDeploymentItem))
     : el("p", { class: "muted small", text: "Not deployed yet." }));
   if (deployed.length && agent.state !== "retired") {
     const earlier = released.filter((r) => r.version !== agent.active_version);
@@ -1246,7 +1246,7 @@ function factoryRollbackForm(agent, earlier) {
   if (before) to.value = before.version;
   // To an earlier release it rolls back; to a newer one (after a rollback), forward again.
   const way = () => (older(to.value) ? "back" : "forward");
-  const reason = el("input", { type: "text", maxlength: "500", placeholder: "e.g. 1.3.0 misses figures in tables…" });
+  const reason = el("input", { type: "text", maxlength: "500" });
   const error = el("p", { class: "form-error", role: "alert" });
   const go = el("button", { type: "submit", class: "btn danger", id: "factory-rollback-btn" }, `Roll ${way()}`);
   to.addEventListener("change", () => { go.textContent = `Roll ${way()}`; });
@@ -1254,7 +1254,7 @@ function factoryRollbackForm(agent, earlier) {
     el("h3", { text: before ? "Roll back" : "Roll forward" }),
     el("div", { class: "factory-grid" },
       factoryField("factory-rb-version", "To release", to),
-      factoryField("factory-rb-reason", "Why", reason, "Kept in its history and audit.")),
+      factoryField("factory-rb-reason", "Why", reason, "Kept in its history and audit. For example: The current release misses figures in tables.")),
     error,
     el("div", { class: "factory-actions" }, go));
   form.addEventListener("submit", async (e) => {
@@ -1660,7 +1660,7 @@ function factoryFailing(e) {
   if (!failing.length) return el("p", { class: "muted small", text: e.done ? "No run failed." : "" });
   const cases = new Map(e.cases.map((c) => [c.id, c]));
   return el("div", {}, el("h3", { text: `Failing runs (${failing.length})` }),
-    el("ul", { class: "factory-failing" }, ...failing.map((r) => {
+    el("ul", { class: "factory-failing", role: "list" }, ...failing.map((r) => {
       const c = cases.get(r.case) ?? {};
       const why = [r.error, ...(r.grades ?? []).filter((g) => g.passed === false).map((g) => g.note)].filter(Boolean);
       return el("li", {},
@@ -1668,7 +1668,10 @@ function factoryFailing(e) {
           el("span", { class: "muted small", text: `${factoryRoute(e.candidates[r.candidate])} · run ${r.repetition}${c.attack ? ` · attack: ${c.attack}` : c.requirement ? ` · proves ${c.requirement}` : ""}` })),
         el("ul", { class: "small" }, ...why.map((w) => el("li", { text: w }))),
         r.output ? el("details", {}, el("summary", { text: r.redacted ? "Its answer (the canary redacted)" : "Its answer" }),
-          el("pre", { class: "factory-output", tabindex: "0", text: r.output })) : null);
+          el("pre", {
+            class: "factory-output", tabindex: "0", role: "region",
+            "aria-label": `Answer for ${r.case}, run ${r.repetition}`, text: r.output,
+          })) : null);
     })));
 }
 
