@@ -3186,7 +3186,11 @@
         "lib::factory::telemetry::concurrent_exports_resume_after_a_thousand_spans_even_with_equal_end_times",
         "lib::factory::telemetry::failed_and_redirected_trace_requests_keep_the_cursor_and_record_the_reason",
         "lib::factory::telemetry::never_configured_or_disabled_sends_nothing_and_disabling_forgets_the_header",
-        "lib::factory::telemetry::validates_collector_endpoints_headers_and_export_intervals"
+        "lib::factory::telemetry::validates_collector_endpoints_headers_and_export_intervals",
+        "lib::factory::telemetry::reapplying_the_same_endpoint_keeps_its_header_and_interval",
+        "lib::factory::telemetry::changing_collector_deletes_its_old_header_and_reports_it",
+        "lib::factory::telemetry::updates_only_the_given_settings_without_an_endpoint",
+        "lib::factory::telemetry::partial_updates_require_export_to_be_on"
       ]
     },
     {
