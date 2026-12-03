@@ -2198,7 +2198,10 @@ mod tests {
             policy_paths(&config, "readonlyPaths"),
             [cargo.clone(), rustup.clone()]
         );
-        assert_eq!(policy_paths(&config, "deniedPaths"), [ssh.clone()]);
+        assert_eq!(
+            policy_paths(&config, "deniedPaths"),
+            std::slice::from_ref(&ssh)
+        );
         assert!(
             policy_paths(&config, "readwritePaths").is_empty(),
             "writes stay in the workspace, temp and tool caches"
@@ -2225,7 +2228,10 @@ mod tests {
 
         // Where the sandbox can't deny paths, a home holding credentials isn't made readable.
         let config = policy(false, &rust);
-        assert_eq!(policy_paths(&config, "readonlyPaths"), [rustup.clone()]);
+        assert_eq!(
+            policy_paths(&config, "readonlyPaths"),
+            std::slice::from_ref(&rustup)
+        );
         assert!(policy_paths(&config, "deniedPaths").is_empty());
         std::fs::remove_file(&token).unwrap();
         std::fs::remove_file(&legacy).unwrap();
@@ -2236,7 +2242,10 @@ mod tests {
         );
         let wide = RustToolchain::locate(Some(home.path().as_os_str()), None, Some(home.path()));
         let config = policy(false, &wide);
-        assert_eq!(policy_paths(&config, "readonlyPaths"), [rustup.clone()]);
+        assert_eq!(
+            policy_paths(&config, "readonlyPaths"),
+            std::slice::from_ref(&rustup)
+        );
 
         // Cargo's credentials are denied in its home wherever it is.
         let moved = tempfile::tempdir().unwrap();
