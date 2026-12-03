@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::evidence::CheckComparisons;
+
 pub(crate) const RETRY_DELAYS: [Duration; 2] =
     [Duration::from_secs(600), Duration::from_secs(1800)];
 
@@ -20,6 +22,7 @@ impl std::error::Error for MachineStop {}
 #[derive(Default)]
 pub(crate) struct RetryRound {
     pub(crate) failures: Vec<String>,
+    pub(crate) check_comparisons: CheckComparisons,
     stops: usize,
     wait: Option<RetryWait>,
     pub(crate) done: bool,

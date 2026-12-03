@@ -640,6 +640,15 @@ pub(crate) async fn run_check_reporting(
     run_check_in(slots.as_ref(), name, command, dir, timeout, progress).await
 }
 
+pub(crate) struct CheckComparison {
+    pub(crate) fails_without_change: bool,
+    pub(crate) note: String,
+}
+
+/// A task or maintenance round's comparisons by check name and starting commit.
+/// With no starting commit, only the note about the unavailable comparison is kept.
+pub(crate) type CheckComparisons = HashMap<(String, Option<String>), CheckComparison>;
+
 /// Same runner and limit as the changed checkout, keeping the first diagnostic for the report.
 pub(crate) async fn run_check_baseline(
     name: &str,

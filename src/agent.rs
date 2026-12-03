@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::net::SocketAddr;
@@ -18,9 +19,9 @@ use crate::audit::{AuditEntry, AuditLog, Outcome, QuestionFailure};
 use crate::chat_context as context;
 use crate::check_slots::{Machine, RunningTask, machine_id};
 use crate::evidence::{
-    CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit, MAX_ATTEMPTS,
-    WORKER_CHECK_GUIDANCE, retry_prompt_with_ci, run_built_in_reporting, run_check_baseline,
-    run_check_reporting, sha256_hex,
+    CHECK_TIMEOUT, CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence,
+    EvidenceKind, GitCommit, MAX_ATTEMPTS, WORKER_CHECK_GUIDANCE, retry_prompt_with_ci,
+    run_built_in_reporting, run_check_baseline, run_check_reporting, sha256_hex,
 };
 use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::github::{GithubCredentials, Repo};
@@ -91,11 +92,83 @@ struct VerifiedPullTask {
     answers: Vec<ReviewAnswer>,
 }
 
-#[derive(Clone, Copy)]
 struct CheckBaseline<'a> {
     share: &'a Share,
     start: Option<(&'a str, &'a Path)>,
     defer_to_ci: bool,
+    comparisons: &'a mut CheckComparisons,
+}
+
+impl CheckBaseline<'_> {
+    async fn compare(
+        &mut self,
+        worktrees_dir: &Path,
+        name: &str,
+        command: &str,
+        timeout: Duration,
+        checking: impl Fn(String),
+    ) -> &CheckComparison {
+        let key = (
+            name.to_owned(),
+            self.start.map(|(commit, _)| commit.to_owned()),
+        );
+        let entry = match self.comparisons.entry(key) {
+            Entry::Occupied(entry) => return entry.into_mut(),
+            Entry::Vacant(entry) => entry,
+        };
+        let checked = async {
+            let (commit, prefix) = self.start.context("no Git starting commit")?;
+            let comparison = format!("checking whether {name} fails without the change");
+            checking(comparison.clone());
+            let root = worktrees_dir.join(&self.share.name);
+            let wt = Worktree::for_check(&self.share.path, &root, commit).await?;
+            let dir = wt.path.join(prefix);
+            let report = |state| {
+                if let CheckProgress::Waiting(n) = state {
+                    checking(format!(
+                        "{comparison}; {}",
+                        crate::check_slots::waiting_text(n)
+                    ));
+                } else {
+                    checking(comparison.clone());
+                }
+            };
+            Ok::<_, anyhow::Error>(run_check_baseline(name, command, &dir, timeout, report).await)
+        }
+        .await;
+        let (fails_without_change, note) = match checked {
+            Ok(check) if check.passed => (
+                false,
+                format!("{name} passes on this worker without the change"),
+            ),
+            Ok(check) => {
+                let ci = if self.defer_to_ci {
+                    "; the pull request's CI checks it"
+                } else {
+                    ""
+                };
+                (
+                    true,
+                    format!(
+                        "{name} fails on this worker without the change too: {}{ci}",
+                        check.output
+                    ),
+                )
+            }
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                let why = crate::runs::one_line(&why);
+                (
+                    false,
+                    format!("could not check whether {name} fails without the change: {why}"),
+                )
+            }
+        };
+        entry.insert(CheckComparison {
+            fails_without_change,
+            note,
+        })
+    }
 }
 
 enum ReviewPoll {
@@ -6853,11 +6926,6 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         // A CI fix starts from a failing head, so the baseline only helps explain the failure.
         let defer_to_ci = matches!(work, PullTask::Reviews(_));
-        let baseline = (!matches!(work, PullTask::Conflicts(_))).then_some(CheckBaseline {
-            share,
-            start: Some((&wt.base, Path::new(""))),
-            defer_to_ci,
-        });
         let first = 1 + u32::try_from(retry.failures.len()).expect("at most two attempts");
         if let Some(failure) = retry.failures.last() {
             task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
@@ -6993,6 +7061,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
                     return Err(MachineStop(why).into());
                 }
+                let baseline = (!matches!(work, PullTask::Conflicts(_))).then_some(CheckBaseline {
+                    share,
+                    start: Some((&wt.base, Path::new(""))),
+                    defer_to_ci,
+                    comparisons: &mut retry.check_comparisons,
+                });
                 let (checked, notes) = self
                     .run_task_checks(
                         id,
@@ -7587,12 +7661,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         checks: &[(&String, Option<&String>)],
         attempt: (u32, u32),
         timeout: Duration,
-        baseline: Option<CheckBaseline<'_>>,
+        mut baseline: Option<CheckBaseline<'_>>,
     ) -> (Vec<CheckResult>, Vec<String>) {
         let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
         let mut notes = Vec::new();
-        let defer_to_ci = baseline.is_some_and(|comparison| comparison.defer_to_ci);
+        let defer_to_ci = baseline
+            .as_ref()
+            .is_some_and(|comparison| comparison.defer_to_ci);
         let checking = |text| {
             self.send_progress(
                 id,
@@ -7652,59 +7728,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 None => run_built_in_reporting(name, workspace, timeout, report).await,
             };
             if !result.passed
-                && let (Some(command), Some(baseline)) = (command, baseline)
+                && let (Some(command), Some(baseline)) = (command, baseline.as_mut())
             {
                 if let Some(previous) = results.iter().find(|r| r.name == result.name && !r.passed)
                 {
                     result.fails_without_change = previous.fails_without_change;
                 } else {
-                    let checked = async {
-                        let (commit, prefix) = baseline.start.context("no Git starting commit")?;
-                        let comparison =
-                            format!("checking whether {name} fails without the change");
-                        checking(comparison.clone());
-                        let root = self.worktrees_dir.join(&baseline.share.name);
-                        let wt = Worktree::for_check(&baseline.share.path, &root, commit).await?;
-                        let dir = wt.path.join(prefix);
-                        let report = |state| {
-                            if let CheckProgress::Waiting(n) = state {
-                                checking(format!(
-                                    "{comparison}; {}",
-                                    crate::check_slots::waiting_text(n)
-                                ));
-                            } else {
-                                checking(comparison.clone());
-                            }
-                        };
-                        Ok::<_, anyhow::Error>(
-                            run_check_baseline(name, command, &dir, timeout, report).await,
-                        )
-                    }
-                    .await;
-                    notes.push(match checked {
-                        Ok(check) if check.passed => {
-                            format!("{name} passes on this worker without the change")
-                        }
-                        Ok(check) => {
-                            result.fails_without_change = true;
-                            let ci = if defer_to_ci {
-                                "; the pull request's CI checks it"
-                            } else {
-                                ""
-                            };
-                            format!(
-                                "{name} fails on this worker without the change too: {}{ci}",
-                                check.output
-                            )
-                        }
-                        Err(error) => {
-                            let why = crate::redact::redact(&format!("{error:#}")).0;
-                            let why = crate::runs::one_line(&why);
-                            format!(
-                                "could not check whether {name} fails without the change: {why}"
-                            )
-                        }
-                    });
+                    let comparison = baseline
+                        .compare(&self.worktrees_dir, name, command, timeout, checking)
+                        .await;
+                    result.fails_without_change = comparison.fails_without_change;
+                    notes.push(comparison.note.clone());
                 }
             }
             let stopped = result.blocks(defer_to_ci) && result.stop_reason().is_some();
@@ -7943,6 +7977,7 @@ Your task:
         };
         let mut results = Vec::<CheckResult>::new();
         let (mut reports, mut used) = (Vec::<String>::new(), 0);
+        let mut check_comparisons = CheckComparisons::new();
         let mut failed_before = Vec::<String>::new();
         // The last attempt ended because the model's run stopped, not because checks failed.
         let mut stopped_before = false;
@@ -8221,6 +8256,7 @@ Your task:
                 share,
                 start,
                 defer_to_ci,
+                comparisons: &mut check_comparisons,
             };
             let (checked, notes) = self
                 .run_task_checks(
@@ -8234,7 +8270,11 @@ Your task:
                 )
                 .await;
             results = checked;
-            updates.extend(notes);
+            for note in notes {
+                if !updates.contains(&note) {
+                    updates.push(note);
+                }
+            }
             for result in &results {
                 // A later attempt may need no lock update, but earlier updates are part of
                 // the step's work too. Keep them in the signed output and the run report.
