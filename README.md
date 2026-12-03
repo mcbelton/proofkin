@@ -4283,7 +4283,7 @@ Per provider:
 
 | | `read-only` | `workspace-write` | `full` |
 | --- | --- | --- | --- |
-| Copilot | only tools `view`, `glob`, `grep`; every read request is path-checked | adds `create`, `edit` (path-checked) | adds the shell tool (`powershell`/`bash`), run in the Copilot CLI's OS sandbox |
+| Copilot | only tools `view`, `glob`, `grep`; every read request is path-checked | adds `create`, `edit` (path-checked) and `apply_patch`, the file-edit tool of GPT models: every file a patch adds, changes or deletes, and both paths of a move, is path-checked before it runs, and one refused path refuses the whole patch | adds the shell tool (`powershell`/`bash`), run in the Copilot CLI's OS sandbox |
 | Claude | `dontAsk` mode, tools `Read`, `Glob`, `Grep`, a PreToolUse hook path-checks every call; user/project settings not loaded | adds `Edit`, `Write`, `NotebookEdit` | adds `Bash`, run in Claude's OS sandbox |
 | Codex | sandbox `read-only`, approvals `never`, no network or web search | sandbox `workspace-write` | same as `workspace-write` (never `danger-full-access`) |
 
