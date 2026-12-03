@@ -824,7 +824,7 @@ impl PullRequests for ProfilePulls {
         history: bool,
     ) -> Result<Option<ReviewThreads>> {
         let (repo, creds) = self.linked(share)?;
-        Ok(Some(reviews::read(&repo, &creds, id, history).await?))
+        Ok(Some(reviews::read(&repo.slug, &creds, id, history).await?))
     }
 
     async fn failed_check(
@@ -900,18 +900,14 @@ impl PullRequests for ProfilePulls {
         description: &str,
     ) -> Result<()> {
         let (repo, creds) = self.linked(share)?;
-        let description: String = crate::redact::redact(description)
-            .0
-            .replace(char::is_control, " ")
-            .chars()
-            .take(140)
-            .collect();
-        crate::tracker::GhApi::new(creds)
-            .post(
-                &format!("repos/{}/statuses/{commit}", repo.slug),
-                json!({ "state": state, "context": STATUS_CONTEXT, "description": description }),
-            )
-            .await
+        set_maintenance_status(
+            &crate::tracker::GhApi::new(creds),
+            &repo.slug,
+            commit,
+            state,
+            description,
+        )
+        .await
     }
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
@@ -951,6 +947,26 @@ impl PullRequests for ProfilePulls {
         };
         profile.github()?.task_base(&repo, base).await
     }
+}
+
+pub(crate) async fn set_maintenance_status(
+    api: &crate::tracker::GhApi,
+    slug: &str,
+    commit: &str,
+    state: CommitStatus,
+    description: &str,
+) -> Result<()> {
+    let description: String = crate::redact::redact(description)
+        .0
+        .replace(char::is_control, " ")
+        .chars()
+        .take(140)
+        .collect();
+    api.post(
+        &format!("repos/{slug}/statuses/{commit}"),
+        json!({ "state": state, "context": STATUS_CONTEXT, "description": description }),
+    )
+    .await
 }
 
 /// The newest pull request from `ask.branch` whose head is `ask.commit`, if there is one:

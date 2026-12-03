@@ -807,6 +807,84 @@ impl GithubCredentials {
         Ok(())
     }
 
+    pub(crate) async fn check_review_pull(
+        &self,
+        slug: &str,
+        number: u64,
+        branch: &str,
+    ) -> Result<ReviewPull> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let data = reviews::confirmed(GhApi::new(self.clone()).graphql(
+            "query PullRequestDeclineRevision($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                    id state title baseRefOid headRefName headRefOid isCrossRepository
+                    commits(last: 1) { nodes { commit {
+                        oid status { context(name: \"proofkin\") { state description } }
+                    } } }
+                } }
+            }",
+            serde_json::json!({ "owner": owner, "name": name, "number": number }),
+        ).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("OPEN") {
+            bail!("GitHub didn't report the pull request as open");
+        }
+        check_plan_pull_branch(pr, branch)?;
+        let oid = |field: &str| {
+            pr[field]
+                .as_str()
+                .filter(|oid| full_commit_id(oid))
+                .map(str::to_owned)
+                .with_context(|| format!("GitHub didn't report the pull request's {field}"))
+        };
+        let head = oid("headRefOid")?;
+        let commit = &pr["commits"]["nodes"][0]["commit"];
+        let status = &commit["status"]["context"];
+        let decline_status = commit["oid"].as_str() == Some(head.as_str())
+            && status["state"].as_str() == Some("FAILURE")
+            && status["description"]
+                .as_str()
+                .is_some_and(|description| description.starts_with(reviews::DECLINED_STATUS));
+        Ok(ReviewPull {
+            id: pr["id"]
+                .as_str()
+                .context("GitHub didn't identify the pull request")?
+                .to_owned(),
+            title: pr["title"]
+                .as_str()
+                .context("GitHub didn't report the pull request's title")?
+                .to_owned(),
+            head,
+            base: oid("baseRefOid")?,
+            decline_status,
+        })
+    }
+
+    pub(crate) async fn pull_request_diff(&self, slug: &str, number: u64) -> Result<String> {
+        let mut cmd = self.gh_command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            "--header",
+            "Accept: application/vnd.github.diff",
+            &format!("repos/{slug}/pulls/{number}"),
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .context("GitHub didn't answer the pull request diff request")?
+            .context("running the GitHub CLI (gh)")?;
+        if !out.status.success() {
+            bail!(
+                "GitHub couldn't provide the pull request diff: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     pub(crate) async fn check_plan_merge(
         &self,
         host: &str,
@@ -1222,6 +1300,23 @@ async fn local_git(dir: &Path, args: &[&str]) -> Result<(bool, String)> {
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     ))
+}
+
+pub(crate) struct ReviewPull {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) head: String,
+    pub(crate) base: String,
+    pub(crate) decline_status: bool,
+}
+
+impl ReviewPull {
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.head == other.head
+            && self.base == other.base
+            && self.title == other.title
+    }
 }
 
 pub(crate) enum UnattendedPull {

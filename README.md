@@ -1947,6 +1947,14 @@ ship after ok pr @alice:shop
   passed, and no unresolved review thread from someone with write access is open. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person.
+- With delegated sign-offs on, the boss's model uses the pull request diff to review
+  comments from people that the worker declined. It either replies with a reason and
+  resolves the thread, or asks the worker to address it in the next review round. The
+  boss reviews each thread once per run and records the decision and reason in its audit
+  log. A redo waits for a person if the worker declines it again or the round limit is
+  reached. When delegation is off or the worker doesn't report declines, a person decides
+  as before. Use `delegate=off` on the pull request step or `delegate: off` on the plan to
+  keep these decisions for people.
 - Only opening the pull request needs the peer that signed the work. On [resume](#plan-resume),
   a peer taking over an open pull request fetches its branch and follows it only if the
   branch still contains the signed commit. It never opens a replacement pull request.
@@ -1965,7 +1973,7 @@ ship after ok pr @alice:shop
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `update=off`,
-  `comments=off`, `ci=off`, `draft=on` and `merge=owner`. It needs edit access
+  `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. It needs edit access
   (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
@@ -2061,7 +2069,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `tracker: owner/repo` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link. |
 | `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
-| `delegate: off` | Keeps this plan's sign-offs for you, even if delegated sign-offs are on. |
+| `delegate: off` | Keeps this plan's sign-offs and declined pull request comments for people, even if delegated sign-offs are on. |
 | `model: name` | Sets the model for steps that don't have `model=`, e.g. `model: claude-sonnet-5.5`. Use it only when all model steps use the same provider. |
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
@@ -2099,8 +2107,9 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes only `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off` and `draft=on`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
+| `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, or a GitHub login; `none` asks no one). Without it, those who signed off before it are asked. |

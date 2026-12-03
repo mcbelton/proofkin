@@ -489,6 +489,9 @@ pub struct Progress {
     /// The pull request step needs a person after an unsuccessful maintenance round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
+    /// Open human threads whose latest comment is this worker's decline, when waiting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_reviews: Vec<DeclinedReview>,
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
@@ -500,6 +503,12 @@ pub struct Progress {
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclinedReview {
+    pub thread_id: String,
+    pub comment_id: String,
 }
 
 /// What a step waits for outside the agent running it (see [`Progress::waiting`]).

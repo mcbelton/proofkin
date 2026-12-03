@@ -9304,6 +9304,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
             task_id: boss.new_task_id(),
             pr_note: None,
             merge_attempts: Default::default(),
+            reviewed_declines: Default::default(),
             work: SentWork::Approval {
                 title: request.title,
                 text: request.text,
