@@ -6333,8 +6333,10 @@ impl Inner {
             }
             Err(error) => {
                 let summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                // Keep the baseline note in the round report, not the commit status.
+                let description = summary.lines().next().unwrap_or(&summary);
                 statuses
-                    .set(&tip.commit, CommitStatus::Failure, &summary)
+                    .set(&tip.commit, CommitStatus::Failure, description)
                     .await;
                 (None, summary)
             }
@@ -6852,8 +6854,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         } else {
             None
         };
-        let defer_to_ci = !matches!(work, PullTask::Conflicts(_));
-        let baseline = defer_to_ci.then_some(CheckBaseline {
+        // A CI fix starts from a failing head, so the baseline only helps explain the failure.
+        let defer_to_ci = matches!(work, PullTask::Reviews(_));
+        let baseline = (!matches!(work, PullTask::Conflicts(_))).then_some(CheckBaseline {
             share,
             start: Some((&wt.base, Path::new(""))),
             defer_to_ci,

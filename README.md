@@ -2110,7 +2110,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 A failing owner-defined check is rerun on a clean checkout of the starting commit when
 available, and the result says what happened. If it fails there too, a step feeding a pull
-request or a pull request review or CI round leaves that check to the pull request's CI;
+request or a review round leaves that check to the pull request's CI;
 otherwise failed checks still block the work.
 
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options

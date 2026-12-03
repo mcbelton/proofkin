@@ -148,10 +148,14 @@ impl Executor for Resolver {
         }
         if self.case.fixes_ci() {
             assert_worker_check_guidance(&task.prompt);
-            assert_eq!(n, 0, "only one CI fix should run");
             assert!(task.prompt.contains("Fix a failing pull request check"));
             assert!(task.prompt.contains("fake CI failure"));
-            self.finish_ci.notified().await;
+            if n == 0 {
+                self.finish_ci.notified().await;
+            } else {
+                assert_eq!(self.case, Case::CiBaseline);
+                assert!(task.prompt.contains("### Check `both-intents`"));
+            }
             fs::write(
                 ctx.workspace.join("README.md"),
                 readme_with("both intents", "last"),
@@ -1613,9 +1617,9 @@ fn a_review_retries_and_does_not_push_a_fix_that_breaks_a_check() {
 }
 
 #[test]
-fn a_ci_fix_pushes_when_the_same_owner_check_fails_without_it() {
+fn a_ci_fix_needs_a_person_when_its_check_also_fails_without_the_fix() {
     with_fake_gh(
-        "a_ci_fix_pushes_when_the_same_owner_check_fails_without_it",
+        "a_ci_fix_needs_a_person_when_its_check_also_fails_without_the_fix",
         &[Case::CiBaseline],
     );
 }
@@ -2404,18 +2408,23 @@ async fn run_case(gh: &Path, case: Case) {
         )
         .await;
         resolver.finish_ci.notify_one();
-        wait_for(
-            case,
-            "the PR to wait on GitHub again after fixing CI",
-            || commented() > 0 && load_is(0, github),
-        )
+        wait_for(case, "the CI round's report", || {
+            commented() > 0 && (case == Case::CiBaseline || load_is(0, github))
+        })
         .await;
         let head = bare_git(&origin, &["rev-parse", BRANCH]);
-        assert_ne!(head, signed, "the CI fix was pushed");
         if case == Case::CiBaseline {
+            assert_eq!(head, signed, "the unverified CI fix was pushed");
             let summary = comments(gh).join(" ");
-            assert!(summary.contains(DEFERRED_CHECK), "{summary}");
-            assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+            assert!(summary.starts_with("CI needs a person:"), "{summary}");
+            assert!(summary.contains("checks failed: both-intents"), "{summary}");
+            assert!(
+                summary.contains("both-intents fails on this worker without the change too:"),
+                "{summary}"
+            );
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+        } else {
+            assert_ne!(head, signed, "the CI fix was not pushed");
         }
 
         reply(gh, "MERGED", "MERGEABLE", &initial, &head);
