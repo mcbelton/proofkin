@@ -3014,7 +3014,7 @@
         "lib::factory::memory::lessons_stay_with_their_markers_and_are_named_by_date_when_omitted",
         "lib::factory::memory::only_topics_given_contribute_labels_and_results_to_ranked_recall",
         "lib::factory::memory::topics_that_fit_are_given_whole_byte_for_byte",
-        "lib::factory::memory::the_omission_note_caps_heading_names_and_counts_names_that_do_not_fit"
+        "lib::factory::memory::the_omission_note_wraps_and_caps_heading_names_and_counts_the_rest"
       ]
     },
     {
