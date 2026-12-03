@@ -3260,14 +3260,39 @@ async fn checks_run_by_the_worker_prove_results_and_failures_are_retried() {
 
 #[tokio::test]
 async fn a_step_without_a_pull_request_still_fails_on_a_baseline_failure() {
+    check_baseline_failure(1).await;
+}
+
+#[tokio::test]
+async fn a_step_reuses_its_baseline_failure_across_attempts() {
+    check_baseline_failure(2).await;
+}
+
+async fn check_baseline_failure(attempts: u32) {
     let repo = git_repo();
+    let start = git_revision(repo.path(), "HEAD");
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("check-runs.txt");
     let mut boss = Node::new("boss");
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
     mutual(&mut worker, &mut boss);
     let command = if cfg!(windows) {
-        "echo error: worker setup & exit /b 1"
+        format!(
+            concat!(
+                r#"(if exist feature.txt (echo changed>>"{log}") "#,
+                r#"else (git rev-parse HEAD>>"{log}")) & "#,
+                "echo error: worker setup & exit /b 1",
+            ),
+            log = log.display(),
+        )
     } else {
-        "echo 'error: worker setup'; exit 1"
+        format!(
+            concat!(
+                r#"if [ -f feature.txt ]; then echo changed; else git rev-parse HEAD; fi >> "{log}"; "#,
+                "echo 'error: worker setup'; exit 1",
+            ),
+            log = log.display(),
+        )
     };
     let checks = parse_checks(&[format!("local-check={command}")]).unwrap();
     worker
@@ -3280,7 +3305,10 @@ async fn a_step_without_a_pull_request_still_fails_on_a_baseline_failure() {
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
 
-    let plan = Plan::parse("make @worker:app verify=local-check create feature.txt").unwrap();
+    let plan = Plan::parse(&format!(
+        "make @worker:app verify=local-check attempts={attempts} create feature.txt"
+    ))
+    .unwrap();
     let states = timeout(
         wait(),
         run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
@@ -3296,12 +3324,23 @@ async fn a_step_without_a_pull_request_still_fails_on_a_baseline_failure() {
     else {
         panic!("{:?}", states["make"]);
     };
+    assert_eq!(evidence.attempts, attempts);
+    let mut expected = vec!["changed"; attempts as usize];
+    expected.insert(1, start.as_str());
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        expected
+    );
     let check = &evidence.checks[0];
     assert!(!check.passed && check.fails_without_change);
-    assert!(
-        error.contains(
-            "local-check fails on this worker without the change too: error: worker setup"
-        ),
+    assert_eq!(
+        error
+            .matches("local-check fails on this worker without the change too: error: worker setup")
+            .count(),
+        1,
         "{error}"
     );
     assert!(!error.contains("the pull request's CI checks it"));

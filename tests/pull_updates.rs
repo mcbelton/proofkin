@@ -1715,20 +1715,14 @@ async fn wait_for_chain_pr(opened: &mut UnboundedReceiver<String>, step: &str) {
     assert_eq!(seen.as_deref(), Some(step));
 }
 
-async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
-    let temp = tempfile::tempdir().unwrap();
-    let (origin, seed, clone) = local_clones(temp.path());
-    let initial = git(&clone, &["rev-parse", "HEAD"]);
-    let check_log = temp.path().join("check-runs.txt");
-    let checks = check.map_or_else(Default::default, |case| {
-        let path = temp.path().join("local-check.cjs");
-        let log = serde_json::to_string(&check_log).unwrap();
-        let always_fails = case == PlanCheck::BothFail;
-        fs::write(
-            &path,
-            format!(
-                "const fs = require('node:fs');
-const changed = fs.existsSync('pause.txt');
+fn logged_check(dir: &Path, is_changed: &str, always_fails: bool) -> String {
+    let path = dir.join("local-check.cjs");
+    let log = serde_json::to_string(&dir.join("check-runs.txt")).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "const fs = require('node:fs');
+const changed = {is_changed};
 fs.appendFileSync({log}, (changed ? 'changed' : 'baseline') + String.fromCharCode(10));
 if (changed || {always_fails}) {{
     console.log('Checking the project');
@@ -1736,14 +1730,24 @@ if (changed || {always_fails}) {{
     console.error('a'.repeat(5000));
     process.exitCode = 1;
 }}"
-            ),
-        )
-        .unwrap();
-        [(
-            "local-check".to_owned(),
-            format!(r#"node "{}""#, path.display()),
-        )]
-        .into()
+        ),
+    )
+    .unwrap();
+    format!(r#"node "{}""#, path.display())
+}
+
+async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, seed, clone) = local_clones(temp.path());
+    let initial = git(&clone, &["rev-parse", "HEAD"]);
+    let check_log = temp.path().join("check-runs.txt");
+    let checks = check.map_or_else(Default::default, |case| {
+        let command = logged_check(
+            temp.path(),
+            "fs.existsSync('pause.txt')",
+            case == PlanCheck::BothFail,
+        );
+        [("local-check".to_owned(), command)].into()
     });
     let (pulls, _) = test_pulls(temp.path(), &clone, Case::Clean);
     let model = Arc::new(ChainedFeatures::default());
@@ -1874,7 +1878,7 @@ open-pr-control after review-control pr @worker:app reviewers=none update=off co
                 .unwrap()
                 .lines()
                 .collect::<Vec<_>>(),
-            ["changed", "baseline", "changed", "baseline"]
+            ["changed", "baseline", "changed"]
         );
         assert_eq!(git(&clone, &["worktree", "list"]).lines().count(), 1);
         boss.shutdown().await;
@@ -2104,8 +2108,17 @@ async fn run_case(gh: &Path, case: Case) {
     let temp = tempfile::tempdir().unwrap();
     let (origin, seed, clone) = local_clones(temp.path());
     let initial = git(&clone, &["rev-parse", "HEAD"]);
+    let logged_ci_check;
     let check = match case {
-        Case::ReviewBaseline | Case::CiBaseline => WORKER_FAILURE,
+        Case::ReviewBaseline => WORKER_FAILURE,
+        Case::CiBaseline => {
+            logged_ci_check = logged_check(
+                temp.path(),
+                "fs.readFileSync('README.md', 'utf8').startsWith('both intents')",
+                true,
+            );
+            logged_ci_check.as_str()
+        }
         Case::ReviewRegression if cfg!(windows) => r#"findstr /c:"ours" README.md"#,
         Case::ReviewRegression => "grep -F 'ours' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
@@ -2419,10 +2432,19 @@ async fn run_case(gh: &Path, case: Case) {
             assert!(summary.starts_with("CI needs a person:"), "{summary}");
             assert!(summary.contains("checks failed: both-intents"), "{summary}");
             assert!(
-                summary.contains("both-intents fails on this worker without the change too:"),
+                summary.contains(
+                    "both-intents fails on this worker without the change too: error: worker setup"
+                ),
                 "{summary}"
             );
             assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                fs::read_to_string(temp.path().join("check-runs.txt"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["changed", "baseline", "changed"]
+            );
         } else {
             assert_ne!(head, signed, "the CI fix was not pushed");
         }
