@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::future::BoxFuture;
 use iroh::EndpointId;
 
 use crate::agent::{Answer, ApprovalAsk, ApprovalSteps};
@@ -144,9 +145,14 @@ impl Review {
             first_unreadable: None,
         };
         let ctx = TaskContext::for_review(folder.path());
-        let result = with_review_model(profile, executor, run.task.provider, async |executor| {
-            run.ask(executor, &ctx, changes).await
-        })
+        let result = with_review_model(
+            profile,
+            executor,
+            run.task.provider,
+            &mut run,
+            &ctx,
+            |executor, run, ctx| Box::pin(run.ask(executor, ctx, changes)),
+        )
         .await;
         let model = run
             .model
@@ -295,12 +301,21 @@ pub(crate) async fn review_declines(
     let started = SystemTime::now();
     let mut task = review_task(&profile, guard(&prompt))?;
     let ctx = TaskContext::for_review(folder.path());
-    let result = with_review_model(profile, executor, task.provider, async |executor| {
-        if task.effort.is_none() {
-            task.effort = review_effort(executor, &task).await;
-        }
-        executor.execute(&task, &ctx).await
-    })
+    let result = with_review_model(
+        profile,
+        executor,
+        task.provider,
+        &mut task,
+        &ctx,
+        |executor, task, ctx| {
+            Box::pin(async move {
+                if task.effort.is_none() {
+                    task.effort = review_effort(executor, task).await;
+                }
+                executor.execute(task, ctx).await
+            })
+        },
+    )
     .await;
     let model = result.as_ref().ok().and_then(|ran| ran.model.clone());
     let usage = result.as_ref().ok().and_then(|ran| ran.usage.clone());
@@ -324,15 +339,23 @@ fn review_task(profile: &Profile, prompt: String) -> Result<LlmTask> {
     Ok(model.task(prompt))
 }
 
-async fn with_review_model<Output>(
+// Review jobs run in Send plan futures. Borrow the state and context for the same
+// lifetime as the executor so either executor can be used by the Send callback future.
+async fn with_review_model<State, Output>(
     profile: Profile,
     executor: Option<&dyn Executor>,
     provider: Provider,
-    run: impl AsyncFnOnce(&dyn Executor) -> Result<Output>,
+    state: &mut State,
+    ctx: &TaskContext,
+    run: impl for<'a> FnOnce(
+        &'a dyn Executor,
+        &'a mut State,
+        &'a TaskContext,
+    ) -> BoxFuture<'a, Result<Output>>,
 ) -> Result<Output> {
     crate::awake::timeout(MODEL_TIMEOUT, async {
         if let Some(executor) = executor.filter(|e| e.providers().contains(&provider)) {
-            return run(executor).await;
+            return run(executor, state, ctx).await;
         }
         let sdk = SdkExecutor::start(ExecutorConfig {
             providers: vec![provider],
@@ -343,7 +366,7 @@ async fn with_review_model<Output>(
         })
         .await
         .context("starting the review model")?;
-        let result = run(sdk.as_ref()).await;
+        let result = run(sdk.as_ref(), state, ctx).await;
         sdk.stop().await;
         result
     })
