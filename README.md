@@ -575,9 +575,11 @@ it once to install the boss's exact version. If the peer hasn't allowed the boss
 the card and command say how to turn on permission. On a peer from before v0.39.0,
 run `proofkin --upgrade` on the peer, then restart its agent instead.
 
-On the other machine, `proofkin peers upgrades boss on --profile worker` allows that
-boss to ask. Only allowlisted peers can get this right. It's off by default, including
-when you accept the defaults in `proofkin join`; that review asks about upgrades separately.
+In the peer's web UI, find the boss in **Allowlist**, choose **Change…**, turn on
+**Let boss upgrade this agent**, and save. Or run `proofkin peers upgrades boss on --profile worker`
+on the peer's machine. Turn the setting off to withdraw permission. Neither change needs a
+restart. Only allowlisted peers can get this right. It's off by default, including when you
+accept the defaults in `proofkin join`; that review asks about upgrades separately.
 An allowed peer keeps taking tasks while it waits for an idle moment, for up to six hours.
 It checks the release download for its platform, tries the new binary, and restarts with
 the same arguments. If a sign-in service runs the agent, the service starts the new binary.
@@ -645,9 +647,11 @@ On Linux, if the service should run before you sign in or after you sign out, ru
 
 ### Online, paused or offline
 
-A peer can let the boss set its availability with `proofkin peers control boss on`
-on the peer. Your digital workers already let you do this. While your request is still
-in effect, the boss shows **paused at your request** or **offline at your request**.
+In the peer's web UI, find the boss in **Allowlist**, choose **Change…**, turn on
+**Let boss set this agent's availability**, and save. Or run `proofkin peers control boss on`
+on the peer. Either way, no restart is needed. Your digital workers already let you do this.
+While your request is still in effect, the boss shows
+**paused at your request** or **offline at your request**.
 If the peer's owner paused it instead, it says **paused by its owner**.
 
 A controlled peer in standby won't take new work. The boss refuses tasks with

@@ -526,8 +526,10 @@ impl Inner {
     pub(super) fn upgrade_permission(&self, peer: EndpointId, conn_id: u64, allowed: bool) {
         if let Some(handle) = self.peers.lock().unwrap().get_mut(&peer)
             && handle.conn_id == conn_id
+            && handle.can_upgrade != allowed
         {
             handle.can_upgrade = allowed;
+            let _ = self.events.send(Event::PeerBusy { id: peer });
         }
     }
 

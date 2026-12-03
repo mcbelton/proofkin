@@ -818,7 +818,10 @@ function renderPeers() {
           ? "Upgrading when idle" : "Installing upgrade" }) : null,
         p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
           p.upgrade_requests
-            ? ["On its machine, run ", el("code", { text: `proofkin peers upgrades ${state.me.name} on` }), " to let this boss upgrade it."]
+            ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
+              `Turn on “Let ${state.me.name} upgrade this agent” and save. Or, on its machine, run `,
+              el("code", { text: `proofkin peers upgrades ${state.me.name} on` }),
+              "."]
             : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
           : null,
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
@@ -6088,6 +6091,7 @@ function setAddMode(peer) {
     : "";
   $("#ticket-field").hidden = !!peer;
   $("#name-field").hidden = !!peer;
+  $("#management-field").hidden = !peer;
   $("#add-submit").textContent = peer ? "Save" : "Add peer";
 }
 
@@ -6123,6 +6127,10 @@ function openGrantDialog(peer, opener) {
   $("#add-m365-labels").value = peer.m365?.labels?.join(", ") ?? "";
   $("#add-m365-labels").removeAttribute("aria-invalid");
   $("#add-m365-tools").checked = !!peer.m365?.tools;
+  $("#add-upgrade").checked = !!peer.can_upgrade;
+  $("#add-upgrade-label").textContent = `Let ${peer.name} upgrade this agent`;
+  $("#add-control").checked = !!peer.can_control;
+  $("#add-control-label").textContent = `Let ${peer.name} set this agent's availability`;
   syncDelegateFields();
   syncM365Fields();
   $("#add-error").textContent = "";
@@ -6172,7 +6180,17 @@ async function submitAdd(e) {
   button.textContent = peer ? "Saving…" : "Adding…";
   try {
     if (peer) {
-      await api(`/api/trust/${encodeURIComponent(peer.id)}`, { method: "PUT", body: JSON.stringify({ ...grant, m365, github }) });
+      const upgrade = $("#add-upgrade").checked;
+      const control = $("#add-control").checked;
+      await api(`/api/trust/${encodeURIComponent(peer.id)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          ...grant, m365, github,
+          // Don't overwrite a CLI change to a permission that wasn't edited here.
+          can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
+          can_control: control !== !!peer.can_control ? control : undefined,
+        }),
+      });
       if (dialog.open) dialog.close();
       toast(`Saved what ${peer.name} may do`);
     } else {

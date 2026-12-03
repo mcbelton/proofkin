@@ -438,12 +438,14 @@ fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize) {
 }
 
 #[derive(Default, PartialEq, Eq)]
-struct ChatListing {
+struct PeerListing {
     private_chat: HashSet<iroh::EndpointId>,
     ignored: HashSet<String>,
+    upgrade_grants: HashSet<iroh::EndpointId>,
+    control_grants: HashSet<iroh::EndpointId>,
 }
 
-impl ChatListing {
+impl PeerListing {
     fn prune_ignored_refusals(&self, feed: &mut VecDeque<Value>) {
         if !self.ignored.is_empty() {
             // Only refusal notices have a `peer` field.
@@ -459,7 +461,7 @@ impl ChatListing {
 struct Shared {
     agent: Agent,
     trust_edits: Mutex<()>,
-    listed_chat: Mutex<ChatListing>,
+    listed_peers: Mutex<PeerListing>,
     can_invite: bool,
     info: UiInfo,
     executor: Option<Arc<dyn Executor>>,
@@ -605,19 +607,31 @@ impl Shared {
         self.push_feed(json!({ "kind": "system", "level": level, "text": text.into() }));
     }
 
-    fn chat_listing(&self) -> ChatListing {
-        // The CLI changes the saved ignores without reloading the live allowlist.
+    fn peer_listing(&self) -> PeerListing {
+        // The CLI changes these saved settings without reloading the live allowlist.
         let saved = self.info.profile.trust().unwrap_or_else(|error| {
-            eprintln!("could not read saved ignores, using the live allowlist: {error:#}");
+            eprintln!("could not read saved peer settings, using the live allowlist: {error:#}");
             self.agent.trusted()
         });
-        ChatListing {
+        PeerListing {
             private_chat: self.agent.private_chat_peers(),
             ignored: saved.ignored.iter().map(ToString::to_string).collect(),
+            upgrade_grants: saved
+                .peers
+                .iter()
+                .filter(|p| p.can_upgrade)
+                .map(|p| p.id)
+                .collect(),
+            control_grants: saved
+                .peers
+                .iter()
+                .filter(|p| p.can_control)
+                .map(|p| p.id)
+                .collect(),
         }
     }
 
-    fn peers_json(&self, chat: &ChatListing) -> Value {
+    fn peers_json(&self, listing: &PeerListing) -> Value {
         let peers = self.agent.peers();
         let exact_effort = self.agent.exact_effort_peers();
         let chat_context = self.agent.chat_context_peers();
@@ -635,7 +649,7 @@ impl Shared {
                     "upgrade_requests": p.takes_upgrade_requests(),
                     "upgrade_to": self.agent.version(),
                     "upgrade_status": self.agent.peer_upgrade_status(p.id),
-                    "private_chat": chat.private_chat.contains(&p.id),
+                    "private_chat": listing.private_chat.contains(&p.id),
                     "exact_effort": exact_effort.contains(&p.id),
                     "chat_context": chat_context.contains(&p.id),
                     "chat_workiq": chat_context.contains(&p.id) && chat_workiq.contains(&p.id),
@@ -675,7 +689,8 @@ impl Shared {
                     "m365": t.m365,
                     "github": t.github,
                     "paused": t.paused,
-                    "can_control": t.can_control,
+                    "can_upgrade": listing.upgrade_grants.contains(&t.id),
+                    "can_control": listing.control_grants.contains(&t.id),
                     "connected": peers.iter().any(|p| p.id == t.id),
                 })
             })
@@ -717,7 +732,7 @@ impl Shared {
         json!({
             "peers": peers_json,
             "trusted": trusted,
-            "ignored": chat.ignored,
+            "ignored": listing.ignored,
             "squads": squads,
         })
     }
@@ -734,17 +749,17 @@ impl Shared {
         self.broadcast_peers();
     }
 
-    fn publish_peers(&self, chat_changes_only: bool) {
-        let mut listed = self.listed_chat.lock().unwrap();
-        let chat = self.chat_listing();
-        if chat_changes_only && *listed == chat {
+    fn publish_peers(&self, changed_only: bool) {
+        let mut listed = self.listed_peers.lock().unwrap();
+        let listing = self.peer_listing();
+        if changed_only && *listed == listing {
             return;
         }
-        chat.prune_ignored_refusals(&mut self.feed.lock().unwrap());
-        let mut msg = self.peers_json(&chat);
+        listing.prune_ignored_refusals(&mut self.feed.lock().unwrap());
+        let mut msg = self.peers_json(&listing);
         msg["type"] = json!("peers");
         self.send(msg);
-        *listed = chat;
+        *listed = listing;
     }
 
     /// This agent changed (e.g. its models): pages show it again.
@@ -1157,7 +1172,7 @@ async fn start_inner(
     let shared = Arc::new(Shared {
         agent,
         trust_edits: Mutex::new(()),
-        listed_chat: Mutex::default(),
+        listed_peers: Mutex::default(),
         can_invite: invites.is_some() && info.profile.config.owner.is_none(),
         info,
         executor,
@@ -1221,10 +1236,10 @@ async fn start_inner(
 
     let pump = shared.clone();
     tokio::spawn(async move {
-        // A CLI edit doesn't emit an agent event. Refresh chat recipients and ignored
-        // refusals on open pages without reloading the live allowlist.
-        let mut chat_grants = tokio::time::interval(Duration::from_secs(1));
-        chat_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A CLI edit doesn't emit an agent event. Refresh the settings it changes
+        // on open pages without reloading the live allowlist.
+        let mut peer_settings = tokio::time::interval(Duration::from_secs(1));
+        peer_settings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let event = tokio::select! {
                 event = events.recv() => event,
@@ -1246,7 +1261,7 @@ async fn start_inner(
                     }
                     continue;
                 }
-                _ = chat_grants.tick() => {
+                _ = peer_settings.tick() => {
                     pump.publish_peers(true);
                     continue;
                 }
@@ -2064,12 +2079,12 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
 }
 
 async fn state(State(s): State<AppState>) -> Json<Value> {
-    let chat = s.chat_listing();
-    let mut v = s.peers_json(&chat);
+    let listing = s.peer_listing();
+    let mut v = s.peers_json(&listing);
     v["me"] = s.me_json();
     v["feed"] = {
         let mut feed = s.feed.lock().unwrap();
-        chat.prune_ignored_refusals(&mut feed);
+        listing.prune_ignored_refusals(&mut feed);
         json!(*feed)
     };
     v["tasks"] = json!(s.tasks.lock().unwrap().clone());
@@ -6381,6 +6396,12 @@ fn grant_words(peer: &TrustedPeer) -> Vec<String> {
             }
         ));
     }
+    if peer.can_upgrade {
+        words.push("may upgrade this agent".to_owned());
+    }
+    if peer.can_control {
+        words.push("may set this agent's availability".to_owned());
+    }
     words
 }
 
@@ -6393,6 +6414,9 @@ struct PeerGrantBody {
     #[serde(default)]
     access: Access,
     shares: Option<Vec<String>>,
+    /// Omitted settings keep their saved values.
+    can_upgrade: Option<bool>,
+    can_control: Option<bool>,
     /// The peer's Microsoft 365 grant; absent keeps the one set, null removes it.
     #[serde(default, deserialize_with = "nullable")]
     m365: Option<Option<M365Body>>,
@@ -6425,6 +6449,12 @@ async fn change_peer(
                 if let Some(given) = github {
                     peer.github = given;
                 }
+                if let Some(allowed) = body.can_upgrade {
+                    peer.can_upgrade = allowed;
+                }
+                if let Some(allowed) = body.can_control {
+                    peer.can_control = allowed;
+                }
                 peer.can_delegate = body.delegate;
                 peer.tasks_per_hour = body
                     .tasks_per_hour
@@ -6440,10 +6470,23 @@ async fn change_peer(
             |agent, peer| agent.allow(peer.clone()),
         )
         .map_err(trust_edit_error)?;
+    if body.can_control == Some(true) {
+        // Like `peers control … on`, let controllers change an explicit Online choice.
+        s.info.profile.release_online_choice().map_err(|error| {
+            internal(format!(
+                "permissions saved, but could not release this agent's online choice: {error:#}"
+            ))
+        })?;
+    }
     let name = peer.name.clone();
     let mut words = grant_words(&peer);
     if !peer.can_delegate {
-        words.insert(0, "chat only (it may not delegate tasks)".to_owned());
+        let tasks = if peer.can_upgrade || peer.can_control {
+            "may not delegate tasks"
+        } else {
+            "chat only (it may not delegate tasks)"
+        };
+        words.insert(0, tasks.to_owned());
     }
     s.system(
         "info",

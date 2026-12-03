@@ -627,6 +627,136 @@ async fn peers_state_reports_upgrade_version_support_and_advertised_permission()
 }
 
 #[tokio::test]
+async fn the_allowlist_grants_and_withdraws_upgrade_and_control_while_connected() {
+    use proofkin::protocol::ControlStatus;
+
+    let home = tempfile::tempdir().unwrap();
+    let boss_profile = Profile::open_in(home.path(), "boss").unwrap();
+    let worker_profile = Profile::open_in(home.path(), "worker").unwrap();
+    // Like turning control on in the CLI, granting it while explicitly online lets the boss
+    // choose again.
+    worker_profile.set_paused(false).unwrap();
+    let (boss, boss_server) =
+        signoff_page_with_config(boss_profile.clone(), None, None, |config| {
+            config.version = "0.40.0".into();
+            config.upgrade_profile = Some(boss_profile.clone());
+        })
+        .await;
+    let (worker, worker_server) =
+        signoff_page_with_config(worker_profile.clone(), None, None, |config| {
+            config.name = "worker".into();
+            config.version = "0.39.0".into();
+            config.upgrade_profile = Some(worker_profile.clone());
+            config.pause_profile = Some(worker_profile.clone());
+        })
+        .await;
+    for (page, peer) in [(&worker, &boss), (&boss, &worker)] {
+        let ticket = proofkin::Ticket {
+            name: peer.agent.name().into(),
+            addr: peer.agent.addr(),
+        }
+        .encode();
+        let added = page
+            .call("POST", "/api/trust", Some(json!({ "ticket": ticket })))
+            .await;
+        assert_eq!(added.status, 200, "{}", added.body);
+    }
+    connect_chat(&boss, &worker).await;
+
+    let path = format!("/api/trust/{}", boss.id());
+    let worker_id = worker.id();
+    let assert_grants = async |upgrade, control| {
+        let saved = worker_profile.trust().unwrap();
+        let peer = saved.get(&boss.agent.id()).unwrap();
+        assert_eq!((peer.can_upgrade, peer.can_control), (upgrade, control));
+        let state = worker.call("GET", "/api/state", None).await.json();
+        let entry = &state["trusted"][0];
+        assert_eq!(entry["can_upgrade"], upgrade, "{entry}");
+        assert_eq!(entry["can_control"], control, "{entry}");
+        assert_eq!(entry["connected"], true, "{entry}");
+    };
+    assert_grants(false, false).await;
+    let state = boss.call("GET", "/api/state", None).await.json();
+    let card = &state["peers"][0];
+    assert_eq!(card["older_than_boss"], true, "{card}");
+    assert_eq!(card["upgrade_requests"], true, "{card}");
+    assert_eq!(card["can_upgrade"], false, "{card}");
+    assert_eq!(card["can_control"], false, "{card}");
+    let mut events = boss.events("/api/events").await;
+    let change = async |events: &mut Lines<BufReader<TcpStream>>, body, upgrade, control| {
+        let changed = worker.call("PUT", &path, Some(body)).await;
+        assert_eq!(changed.status, 200, "{}", changed.body);
+        assert_grants(upgrade, control).await;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let event = next_chat_event(events, false).await;
+                let card = &event["peers"][0];
+                if event["type"] == "peers"
+                    && card["id"] == worker_id
+                    && card["can_upgrade"] == upgrade
+                    && card["can_control"] == control
+                {
+                    assert_eq!(card["upgrade_to"], "0.40.0", "{card}");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the boss's open page learns about the updated permission");
+    };
+    // Test the card updates with automatic upgrades off, so an upgrade request can't be
+    // what refreshed the card. Leaving the other setting out preserves it.
+    change(&mut events, json!({ "can_upgrade": true }), true, false).await;
+    change(&mut events, json!({ "can_control": true }), true, true).await;
+    let control = boss
+        .call(
+            "POST",
+            &format!("/api/peers/{worker_id}/control"),
+            Some(json!({ "state": "paused" })),
+        )
+        .await;
+    assert_eq!(control.status, 200, "{}", control.body);
+    assert_eq!(
+        serde_json::from_value::<ControlStatus>(control.json()).unwrap(),
+        ControlStatus::Applied
+    );
+    assert!(worker.agent.paused());
+    change(&mut events, json!({ "can_upgrade": false }), false, true).await;
+    change(&mut events, json!({ "can_control": false }), false, false).await;
+
+    boss_profile.set_upgrade_peers(true).unwrap();
+    change(&mut events, json!({ "can_upgrade": true }), true, false).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !boss
+            .agent
+            .upgrade_activity()
+            .iter()
+            .any(|note| note.text == "Asked worker to upgrade to v0.40.0")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss asks to upgrade right after permission is granted");
+
+    // The CLI changes the on-disk grant without changing the agent's live allowlist.
+    worker_profile
+        .update_trust(|trust| {
+            trust.peers[0].can_upgrade = false;
+            trust.peers[0].can_control = true;
+            Ok(())
+        })
+        .unwrap();
+    assert_grants(false, true).await;
+
+    drop(events);
+    boss.agent.shutdown().await;
+    worker.agent.shutdown().await;
+    boss_server.stopped().await.unwrap();
+    worker_server.stopped().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_service_agent_reports_to_controllers_and_exits_75_for_a_local_upgrade() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("profiles");
@@ -10212,6 +10342,22 @@ fn peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the peer upgrade card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn the_allowlist_dialog_only_offers_peer_permissions_in_change_mode() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-permissions.test.cjs"))
+        .arg(root.join("ui"))
+        .output()
+        .expect("node must be installed to run the peer permissions dialog tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
