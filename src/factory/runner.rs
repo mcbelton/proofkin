@@ -725,6 +725,7 @@ fn commit_all(repo: &Path, dir: &Path) -> Result<()> {
             .arg("-C")
             .arg(repo)
             .args(["-c", &hooks_path, "-c", "core.autocrlf=false"])
+            .args(["-c", "core.safecrlf=false"])
             .args([
                 "-c",
                 "user.name=proofkin",

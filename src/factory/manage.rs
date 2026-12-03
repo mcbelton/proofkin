@@ -161,6 +161,7 @@ fn from_folder(
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
+            .args(["-c", "core.safecrlf=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()
@@ -1171,6 +1172,7 @@ mod tests {
                 "user.email=alice@example.com",
             ])
             .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.safecrlf=false"])
             .args(args)
             .output()
             .unwrap();

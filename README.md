@@ -2162,6 +2162,8 @@ review @alice:app verify=test Check the change:
   first line of its own words, at most 100 characters), followed by who asked and who did it.
   A plan step that works on an issue (`issue=#N` or `issue=owner/repo#N`) is committed with the issue's title as the
   subject instead, its own title under it.
+  Proofkin's git commands won't abort on line endings, even with `core.safecrlf` enabled.
+  Git still normalizes files according to the worker's settings and `.gitattributes`.
   Within the profile's worktrees directory, tasks and pull request worktrees use
   `<folder>/<peer>/<number>` (`1`, `2`, and so on), using the peer named in the branch.
   Each takes the lowest free number. When a worktree is removed, only its untracked

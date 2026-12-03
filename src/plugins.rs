@@ -2512,6 +2512,7 @@ mod tests {
             let ok = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
+                .args(["-c", "core.safecrlf=false"])
                 .args(args)
                 .output()
                 .unwrap();
