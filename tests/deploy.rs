@@ -16,8 +16,11 @@ use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
 use proofkin::factory::blueprint::Budgets;
 use proofkin::factory::deploy::{Deployed, Pinned};
+use proofkin::factory::routing::{Fallback, Route, pin};
 use proofkin::factory::runner::SHARE;
 use proofkin::factory::store::DeployState;
+use proofkin::llm::ActivityReporter;
+use proofkin::mcp::McpServer;
 use proofkin::shares::{DATA_SHARE, ShareStore};
 use proofkin::team::TeamRequest;
 use proofkin::{
@@ -53,6 +56,7 @@ fn pinned(state: DeployState, delegate: bool, budgets: Budgets) -> Pinned {
         state,
         instructions: "\n### Agent: fin-analyst 1.2.0\nYou analyze financial reports.\n".into(),
         budgets,
+        routes: Vec::new(),
         delegate,
         access: Access::ReadOnly,
     }
@@ -78,18 +82,17 @@ fn allowed(name: &str, key: &SecretKey, shares: &[&str]) -> TrustedPeer {
 }
 
 /// The deployed worker `fin-analyst` (running `deployed`), its owner `alice` and a peer
-/// `bob`, connected. The worker shares `reports` read-only, as a deployment of a read-only
-/// agent does, and the folder of its canary.
+/// `bob`, connected. The worker shares `reports` at the release's access level, and the
+/// folder of its canary.
 struct World {
     _tmp: tempfile::TempDir,
-    model: Arc<Model>,
     owner: Agent,
     bob: Agent,
     worker: Agent,
     audit: std::path::PathBuf,
 }
 
-async fn world(deployed: Arc<Deployed>) -> World {
+async fn world(deployed: Arc<Deployed>, executor: Arc<dyn Executor>) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let (owner_key, bob_key, worker_key) = (
         SecretKey::generate(),
@@ -101,16 +104,20 @@ async fn world(deployed: Arc<Deployed>) -> World {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };
+    let release = deployed.current().unwrap();
     let mut shares = ShareStore::with_data(folder("data"));
     shares
         .add_with(
             "reports",
             &folder("reports"),
-            Access::ReadOnly,
-            Default::default(),
+            release.access,
+            [("always-fails".into(), "exit 1".into())].into(),
             false,
         )
         .unwrap();
+    let mut docs = McpServer::local("fake-mcp", Vec::new());
+    docs.access = Access::ReadOnly;
+    shares.add_mcp("reports", "docs", docs).unwrap();
     shares
         .add_with(
             SHARE,
@@ -127,13 +134,15 @@ async fn world(deployed: Arc<Deployed>) -> World {
         &[DATA_SHARE, "reports", SHARE],
     ));
     trust.allow(allowed("bob", &bob_key, &["reports"]));
-    let model = Arc::new(Model::default());
     let audit = tmp.path().join("audit.jsonl");
     let mut config = AgentConfig::new("fin-analyst", worker_key.clone());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     config.trust = trust;
-    config.executor = Some(model.clone());
+    config.executor = Some(executor);
+    if let Some(chosen) = release.routes.first() {
+        config.models = pin(chosen, &release.routes).unwrap();
+    }
     config.shares = shares;
     config.audit = Some(Arc::new(AuditLog::new(audit.clone())));
     config.worktrees_dir = tmp.path().join("worktrees");
@@ -161,7 +170,6 @@ async fn world(deployed: Arc<Deployed>) -> World {
     wait_until(|| owner.peers().len() == 1 && bob.peers().len() == 1).await;
     World {
         _tmp: tmp,
-        model,
         owner,
         bob,
         worker,
@@ -197,11 +205,11 @@ async fn refused(from: &Agent, to: proofkin::EndpointId, task: LlmTask) -> Strin
 /// delegating, and the worker can hand work to no peer that hasn't granted it.
 #[tokio::test]
 async fn a_deployed_worker_runs_its_release_on_every_task_at_the_access_it_asks_for() {
-    let w = world(Deployed::fixed(pinned(
-        DeployState::Running,
-        false,
-        Budgets::default(),
-    )))
+    let model = Arc::new(Model::default());
+    let w = world(
+        Deployed::fixed(pinned(DeployState::Running, false, Budgets::default())),
+        model.clone(),
+    )
     .await;
     let id = w.worker.id();
     assert_eq!(
@@ -218,7 +226,7 @@ async fn a_deployed_worker_runs_its_release_on_every_task_at_the_access_it_asks_
     );
     let evidence = done.evidence.unwrap();
     assert_eq!(evidence.agent.as_deref(), Some("fin-analyst@1.2.0"));
-    let (prompt, access) = w.model.calls.lock().unwrap()[0].clone();
+    let (prompt, access) = model.calls.lock().unwrap()[0].clone();
     assert!(
         prompt.starts_with(
             "Follow these instructions:\n\n### Agent: fin-analyst 1.2.0\nYou analyze financial reports.\n\n---\n"
@@ -266,7 +274,7 @@ async fn a_deployed_worker_runs_its_release_on_every_task_at_the_access_it_asks_
     assert_eq!(done.agent.as_deref(), Some("fin-analyst@1.2.0"));
     assert_eq!(done.attempts, Some(1));
     assert_eq!(
-        w.model.calls.lock().unwrap().len(),
+        model.calls.lock().unwrap().len(),
         1,
         "refused tasks ran no model"
     );
@@ -281,11 +289,11 @@ async fn a_deployed_worker_refuses_what_its_budgets_dont_allow_before_any_model_
         attempts: Some(1),
         timeout_secs: None,
     };
-    let w = world(Deployed::fixed(pinned(
-        DeployState::Running,
-        false,
-        budgets,
-    )))
+    let model = Arc::new(Model::default());
+    let w = world(
+        Deployed::fixed(pinned(DeployState::Running, false, budgets)),
+        model.clone(),
+    )
     .await;
     let id = w.worker.id();
     let task = LlmTask::new(Provider::Copilot, "Summarize q3.md.").in_share("reports");
@@ -301,7 +309,7 @@ async fn a_deployed_worker_refuses_what_its_budgets_dont_allow_before_any_model_
         why.contains("fin-analyst@1.2.0 took its budget of 1 task today"),
         "{why}"
     );
-    assert_eq!(w.model.calls.lock().unwrap().len(), 1);
+    assert_eq!(model.calls.lock().unwrap().len(), 1);
     let entries = audited(&w.audit);
     let by_budget: Vec<_> = entries
         .iter()
@@ -319,11 +327,10 @@ async fn a_deployed_worker_refuses_what_its_budgets_dont_allow_before_any_model_
 /// to another member) and takes its owner's canary tasks.
 #[tokio::test]
 async fn a_deployment_in_its_canary_takes_only_its_owners_canary_tasks() {
-    let w = world(Deployed::fixed(pinned(
-        DeployState::Canary,
-        false,
-        Budgets::default(),
-    )))
+    let w = world(
+        Deployed::fixed(pinned(DeployState::Canary, false, Budgets::default())),
+        Arc::new(Model::default()),
+    )
     .await;
     let id = w.worker.id();
     let task = LlmTask::new(Provider::Copilot, "Summarize q3.md.").in_share("reports");
@@ -344,4 +351,316 @@ async fn a_deployment_in_its_canary_takes_only_its_owners_canary_tasks() {
             .count(),
         2
     );
+}
+
+const COPILOT_ERROR: &str = "Copilot task failed: not signed in";
+const CLAUDE_ERROR: &str = "Claude task failed: quota exhausted";
+const CLAUDE_ANSWER: &str = "Revenue: 12M (p. 4).";
+
+struct Call {
+    task: LlmTask,
+    has_mcp: bool,
+    activity: bool,
+}
+
+struct SwitchingModel {
+    calls: Mutex<Vec<Call>>,
+    copilot_error: String,
+    claude_error: Option<&'static str>,
+}
+
+impl SwitchingModel {
+    fn new(copilot_error: impl Into<String>, claude_error: Option<&'static str>) -> Self {
+        Self {
+            calls: Mutex::default(),
+            copilot_error: copilot_error.into(),
+            claude_error,
+        }
+    }
+
+    fn called_routes(&self) -> Vec<Route> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| Route {
+                provider: call.task.provider,
+                model: call.task.model.clone(),
+                effort: call.task.effort.clone(),
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Executor for SwitchingModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Claude, Provider::Codex]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.execute_with_activity(task, ctx, None).await
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        self.calls.lock().unwrap().push(Call {
+            task: task.clone(),
+            has_mcp: !ctx.mcp.is_empty(),
+            activity: activity.is_some(),
+        });
+        if let Some(activity) = activity {
+            activity.record(Some("I started reading the revenue table."), |_| {});
+        }
+        match task.provider {
+            Provider::Copilot => anyhow::bail!("{}", self.copilot_error),
+            Provider::Claude => match self.claude_error {
+                Some(error) => anyhow::bail!("{error}"),
+                None => Ok(Ran::new(CLAUDE_ANSWER, task.model.clone())),
+            },
+            Provider::Codex => Ok(Ran::new("Codex answered.", task.model.clone())),
+        }
+    }
+}
+
+fn route(provider: Provider, name: &str) -> Route {
+    Route {
+        provider,
+        model: Some(name.into()),
+        effort: None,
+    }
+}
+
+fn passing_pair() -> [Route; 2] {
+    [
+        route(Provider::Copilot, "gpt-x"),
+        route(Provider::Claude, "claude-y"),
+    ]
+}
+
+fn routed(routes: impl Into<Vec<Route>>) -> Arc<Deployed> {
+    let mut release = pinned(DeployState::Running, false, Budgets::default());
+    release.routes = routes.into();
+    Deployed::fixed(release)
+}
+
+fn copilot_task() -> LlmTask {
+    LlmTask::new(Provider::Copilot, "Extract the revenue from q3.md.").in_share("reports")
+}
+
+#[tokio::test]
+async fn provider_failure_resumes_on_an_evaluated_route_and_signs_and_audits_the_switch() {
+    let model = Arc::new(SwitchingModel::new(COPILOT_ERROR, None));
+    let w = world(routed(passing_pair()), model.clone()).await;
+    let mut progress = Vec::new();
+    let done = w
+        .bob
+        .send_task(w.worker.id(), copilot_task(), None)
+        .unwrap()
+        .finish(|event| progress.push(event))
+        .await
+        .unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    assert!(
+        progress.iter().any(|p| {
+            p.attempt == Some(1)
+                && p.text
+                    == concat!(
+                        "copilot gpt-x's run failed: going on on claude claude-y, ",
+                        "another model its release passed its evaluation on"
+                    )
+        }),
+        "{progress:?}"
+    );
+    let (routing, answer) = done.output.split_once(CLAUDE_ANSWER).unwrap();
+    for text in ["copilot gpt-x", "claude claude-y", COPILOT_ERROR] {
+        assert!(routing.contains(text), "{routing}");
+    }
+    assert!(answer.contains("**Model** `claude-y` (claude)"), "{answer}");
+
+    let [from, to] = passing_pair();
+    let expected = Fallback {
+        from,
+        to,
+        error: COPILOT_ERROR.into(),
+    };
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.provider, Some(Provider::Copilot));
+    assert_eq!(evidence.attempts, 1);
+    assert_eq!(evidence.fallback.as_ref(), Some(&expected));
+    let entries = audited(&w.audit);
+    assert_eq!(entries[0].model.as_deref(), Some("claude-y"));
+    assert_eq!(entries[0].attempts, Some(1));
+    assert_eq!(entries[0].fallback.as_ref(), Some(&expected));
+
+    assert_eq!(model.called_routes(), passing_pair());
+    let calls = model.calls.lock().unwrap();
+    assert!(calls[0].activity && !calls[1].activity);
+    let resumed = &calls[1].task.prompt;
+    for text in [
+        "Your previous attempt at this task stopped before you finished",
+        COPILOT_ERROR,
+        "I started reading the revenue table.",
+        "You analyze financial reports.",
+        "Extract the revenue from q3.md.",
+    ] {
+        assert!(resumed.contains(text), "{resumed}");
+    }
+}
+
+#[tokio::test]
+async fn exhausting_the_passing_routes_keeps_the_first_error_and_reports_each_failure() {
+    let model = Arc::new(SwitchingModel::new(COPILOT_ERROR, Some(CLAUDE_ERROR)));
+    let w = world(routed(passing_pair()), model.clone()).await;
+    let task = copilot_task().with_checks(Vec::new(), Some(2));
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(!done.ok && !done.refused, "{done:?}");
+    let first = format!("the model's run stopped: {COPILOT_ERROR}");
+    assert_eq!(done.stopped.as_deref(), Some(first.as_str()));
+    let copilot = format!("copilot gpt-x's run failed: {COPILOT_ERROR}");
+    let claude = format!("claude claude-y's run failed: {CLAUDE_ERROR}");
+    assert!(done.output.find(&copilot).unwrap() < done.output.find(&claude).unwrap());
+    assert_eq!(model.called_routes(), passing_pair());
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 1);
+    assert!(evidence.fallback.is_none(), "neither route did the work");
+    let entries = audited(&w.audit);
+    assert_eq!(entries[0].outcome, Outcome::Failed);
+    assert_eq!(entries[0].error.as_deref(), Some(first.as_str()));
+}
+
+#[tokio::test]
+async fn a_timeout_retries_the_original_route_without_falling_back() {
+    let timeout = "Copilot task failed: timed out after 1200s";
+    let model = Arc::new(SwitchingModel::new(timeout, None));
+    let w = world(routed(passing_pair()), model.clone()).await;
+    let task = copilot_task().with_checks(Vec::new(), Some(2));
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(!done.ok && !done.refused, "{done:?}");
+    let stopped = format!("the model's run stopped: {timeout}");
+    assert_eq!(done.stopped.as_deref(), Some(stopped.as_str()));
+    let [copilot, _] = passing_pair();
+    assert_eq!(model.called_routes(), [copilot.clone(), copilot]);
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    assert!(evidence.fallback.is_none());
+}
+
+#[tokio::test]
+async fn a_single_route_still_retries_after_a_provider_failure() {
+    let model = Arc::new(SwitchingModel::new(COPILOT_ERROR, None));
+    let [copilot, _] = passing_pair();
+    let w = world(routed([copilot.clone()]), model.clone()).await;
+    let task = copilot_task().with_checks(Vec::new(), Some(2));
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(!done.ok && !done.refused, "{done:?}");
+    assert!(
+        done.output
+            .contains("Attempt 2 of 2, after the model's run stopped")
+    );
+    assert_eq!(model.called_routes(), [copilot.clone(), copilot]);
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    assert!(evidence.fallback.is_none());
+}
+
+/// A model whose first run fails, as its provider would, and whose later runs answer.
+#[derive(Default)]
+struct FailsOnce {
+    calls: Mutex<Vec<Route>>,
+}
+
+#[async_trait]
+impl Executor for FailsOnce {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Codex]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let first = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Route {
+                provider: task.provider,
+                model: task.model.clone(),
+                effort: task.effort.clone(),
+            });
+            calls.len() == 1
+        };
+        if first {
+            anyhow::bail!("{COPILOT_ERROR}");
+        }
+        Ok(Ran::new(CLAUDE_ANSWER, task.model.clone()))
+    }
+}
+
+#[tokio::test]
+async fn a_provider_failure_with_no_eligible_route_is_retried_on_the_same_route() {
+    let model = Arc::new(FailsOnce::default());
+    let [copilot, _] = passing_pair();
+    let codex = route(Provider::Codex, "codex-z");
+    let w = world(routed([copilot.clone(), codex]), model.clone()).await;
+    // Codex can't use the task's MCP server, so no other passing route can take it.
+    let mut task = copilot_task().with_checks(Vec::new(), Some(2));
+    task.mcp = vec!["docs".into()];
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    assert!(
+        done.output
+            .contains("Attempt 2 of 2, after the model's run stopped"),
+        "{}",
+        done.output
+    );
+    assert_eq!(*model.calls.lock().unwrap(), [copilot.clone(), copilot]);
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    assert!(evidence.fallback.is_none());
+    assert!(audited(&w.audit)[0].fallback.is_none());
+}
+
+#[tokio::test]
+async fn a_fallback_skips_codex_when_the_task_has_mcp_servers() {
+    let model = Arc::new(SwitchingModel::new(COPILOT_ERROR, None));
+    let [copilot, claude] = passing_pair();
+    let codex = route(Provider::Codex, "codex-z");
+    let w = world(routed([copilot, codex, claude.clone()]), model.clone()).await;
+    let mut task = copilot_task();
+    task.mcp = vec!["docs".into()];
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    assert_eq!(model.called_routes(), passing_pair());
+    assert!(model.calls.lock().unwrap().iter().all(|call| call.has_mcp));
+    assert_eq!(done.evidence.unwrap().fallback.unwrap().to, claude);
+}
+
+#[tokio::test]
+async fn check_retries_keep_the_fallback_route_and_record_a_redacted_bounded_error() {
+    let secret = format!("ghp_{}", "a".repeat(36));
+    let error = format!("{COPILOT_ERROR}: {secret} {}", "detail ".repeat(80));
+    let model = Arc::new(SwitchingModel::new(error, None));
+    let [copilot, mut claude] = passing_pair();
+    claude.effort = Some("low".into());
+    let mut release = pinned(DeployState::Running, false, Budgets::default());
+    release.access = Access::Full;
+    release.routes = vec![copilot.clone(), claude.clone()];
+    let w = world(Deployed::fixed(release), model.clone()).await;
+    let task = copilot_task().with_checks(vec!["always-fails".into()], Some(2));
+    let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+    assert!(
+        !done.ok && done.verified && done.stopped.is_none(),
+        "{done:?}"
+    );
+    assert_eq!(model.called_routes(), [copilot, claude.clone(), claude]);
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    assert_eq!(evidence.checks[0].exit_code, Some(1));
+    let fallback = evidence.fallback.unwrap();
+    assert_eq!(fallback.error.chars().count(), 300);
+    assert!(fallback.error.contains("[REDACTED:github-token]"));
+    assert!(!done.output.contains(&secret));
+    assert!(!model.calls.lock().unwrap()[1].task.prompt.contains(&secret));
+    assert_eq!(audited(&w.audit)[0].fallback.as_ref(), Some(&fallback));
 }

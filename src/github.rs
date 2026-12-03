@@ -2302,6 +2302,7 @@ mod tests {
                 origin: Some(origin.into()),
                 team: false,
                 model: None,
+                fallback: None,
                 usage: None,
                 agent: None,
                 attempts: None,

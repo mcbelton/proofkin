@@ -13,6 +13,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::factory::routing::Fallback;
 use crate::llm::{Access, LlmTask, Provider, Usage};
 
 const MAX_ERROR_CHARS: usize = 300;
@@ -59,6 +60,9 @@ pub struct AuditEntry {
     /// The model that did the work, as its provider said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Another evaluated route did the work after the requested route failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
     /// What the work used, as its provider reported it (none if it reported none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
@@ -232,6 +236,7 @@ impl AuditEntry {
             origin: None,
             team: task.team.is_some(),
             model: None,
+            fallback: None,
             usage: None,
             agent: task.agent.clone(),
             attempts: None,

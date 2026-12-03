@@ -208,6 +208,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
         origin: Some("step ui of run 20261121-183724-726e7".into()),
         team: false,
         model: None,
+        fallback: None,
         usage: None,
         agent: None,
         attempts: None,

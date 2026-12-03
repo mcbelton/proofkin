@@ -2625,6 +2625,8 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
   until they pass it takes only those tasks, and a canary that fails goes back to the
   release before (or stops the worker). It keeps to its **budgets** before any model call:
   tasks a day, attempts and a timeout; a task over them is refused and says why.
+  If a provider fails, the task continues on the next eligible model that passed the release's
+  evaluation, and its result and audit say which model failed, why, and which did the work.
 - Its tasks' audit entries name the release (`fin-analyst@1.2.0`), the attempts and checks,
   and what refused them, never their text: `factory metrics` and the **Agents** section of
   `proofkin ops report` count them by release.

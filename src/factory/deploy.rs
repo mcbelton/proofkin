@@ -34,6 +34,7 @@ use crate::factory::blueprint::{
 };
 use crate::factory::release::{self, Release, ReleaseState};
 use crate::factory::report::{EvalState, Evaluation};
+use crate::factory::routing::Route;
 use crate::factory::store::{
     AgentState, Canary, DeployState, DeploymentRecord, FactoryStore, Lifecycle, now, read_json,
     write_json,
@@ -75,6 +76,8 @@ pub struct Pinned {
     /// Its agent file's instructions and its skills', as each task gets them first.
     pub instructions: String,
     pub budgets: Budgets,
+    /// The chosen route, then the other routes that passed, in release order.
+    pub routes: Vec<Route>,
     /// It may hand work to other agents (team steps).
     pub delegate: bool,
     /// The most access its tasks get.
@@ -163,9 +166,17 @@ pub fn read_pin(dir: &Path, owner: Option<&EndpointId>) -> Result<Option<Pinned>
         version: pin.version,
         state: pin.state,
         budgets: pin.budgets,
+        routes: ordered_routes(release.manifest.model),
         delegate: blueprint.capabilities.delegate,
         access: blueprint.capabilities.access,
     }))
+}
+
+fn ordered_routes(model: release::ModelPin) -> Vec<Route> {
+    let mut routes = model.passing;
+    routes.retain(|route| *route != model.chosen);
+    routes.insert(0, model.chosen);
+    routes
 }
 
 /// The release a worker runs, as it serves tasks: reloaded whenever its pin changes, its
@@ -1219,6 +1230,7 @@ mod tests {
         write_json(&dir.join(PIN_FILE), &pin).unwrap();
         let pinned = read_pin(&dir, Some(&f.owner.public())).unwrap().unwrap();
         assert_eq!(pinned.label(), "fin-analyst@1.0.0");
+        assert_eq!(pinned.routes, ordered_routes(release.manifest.model));
         assert!(pinned.instructions.contains("### Agent: fin-analyst 1.0.0"));
         assert!(
             pinned
@@ -1238,6 +1250,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_lists_the_chosen_route_then_other_passing_routes_in_release_order() {
+        use crate::factory::report::tests::route;
+
+        let (first, chosen, last) = (route("z-model"), route("chosen"), route("a-model"));
+        let model = release::ModelPin {
+            chosen: chosen.clone(),
+            passing: vec![first.clone(), chosen.clone(), last.clone()],
+        };
+        assert_eq!(ordered_routes(model), [chosen, first, last]);
+    }
+
+    #[test]
     fn budgets_refuse_tasks_before_any_model_call_and_a_canary_takes_only_its_owners() {
         let pinned = Pinned {
             agent: "fin-analyst".into(),
@@ -1249,6 +1273,7 @@ mod tests {
                 attempts: Some(2),
                 timeout_secs: Some(600),
             },
+            routes: Vec::new(),
             delegate: false,
             access: Access::ReadOnly,
         };

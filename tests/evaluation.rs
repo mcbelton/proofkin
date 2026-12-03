@@ -1089,6 +1089,7 @@ async fn a_canary_runs_the_releases_smoke_cases_on_its_deployed_worker() {
                 "\n### Agent: notes 1.0.0\nYou read project notes and report the risks they name.\n"
                     .into(),
             budgets: proofkin::factory::blueprint::Budgets::default(),
+            routes: Vec::new(),
             delegate: false,
             access: Access::ReadOnly,
         };
@@ -1192,6 +1193,7 @@ async fn a_drift_watch_opens_an_incident_after_failed_runs_in_a_row_and_resolves
             "\n### Agent: notes 1.0.0\nYou read project notes and report the risks they name.\n"
                 .into(),
         budgets: proofkin::factory::blueprint::Budgets::default(),
+        routes: Vec::new(),
         delegate: false,
         access: Access::ReadOnly,
     };
