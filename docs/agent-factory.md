@@ -5,7 +5,7 @@ Status: built with Proofkin, phase by phase. Tracked in
 [Work items](#work-items)); the items marked later
 ([#194](https://github.com/mcbelton/proofkin/issues/194),
 [#208](https://github.com/mcbelton/proofkin/issues/208),
-[#215](https://github.com/mcbelton/proofkin/issues/215)) don't exist yet.
+[#215](https://github.com/mcbelton/proofkin/issues/215)) came after phase 5, and are built too.
 Phase 1 (Foundation) is built: blueprints, the factory store and `proofkin factory`, eval
 suites, templates, drafts, and usage in task results and the audit. Phase 2 (Generation) is
 built: builds kept by their hash, capabilities resolved against the owner's folders, the
