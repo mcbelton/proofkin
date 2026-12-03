@@ -6460,10 +6460,10 @@ async fn change_peer(
     let name = peer.name.clone();
     let mut words = grant_words(&peer);
     if !peer.can_delegate {
-        let tasks = if words.is_empty() {
-            "chat only (it may not delegate tasks)"
-        } else {
+        let tasks = if peer.can_upgrade || peer.can_control {
             "may not delegate tasks"
+        } else {
+            "chat only (it may not delegate tasks)"
         };
         words.insert(0, tasks.to_owned());
     }

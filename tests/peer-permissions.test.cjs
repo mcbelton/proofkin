@@ -6,8 +6,9 @@ const vm = require("node:vm");
 
 const ui = process.argv[2];
 const html = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const dialog = html.split('<dialog id="add-dialog"')[1]?.split("</dialog>")[0];
-assert(dialog, "the allowlist dialog exists");
+const dialogStart = html.indexOf('<dialog id="add-dialog"');
+assert(dialogStart >= 0, "the allowlist dialog exists");
+const dialog = html.slice(dialogStart).split("</dialog>")[0];
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const start = app.indexOf("// ---------- allowlist ----------");
 const end = app.indexOf("async function removePeer", start);
