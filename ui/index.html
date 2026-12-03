@@ -5,26 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" id="theme-color" content="#f5f6f8">
+  <meta name="proofkin-version" content="{{version}}">
   <title>Proofkin</title>
   <link rel="icon" id="favicon" href="data:,">
-  <link rel="stylesheet" href="/app.css">
-  <script src="/plan-text.js" defer></script>
-  <script src="/chat-audience.js" defer></script>
-  <script src="/markdown.js" defer></script>
-  <script src="/models.js" defer></script>
-  <script src="/branches.js" defer></script>
-  <script src="/resume.js" defer></script>
-  <script src="/m365.js" defer></script>
-  <script src="/link.js" defer></script>
-  <script src="/menu.js" defer></script>
-  <script src="/avatars.js" defer></script>
-<script src="/app.js" defer></script>
-  <script src="/tools.js" defer></script>
-<script src="/plan-builder.js" defer></script>
-<script src="/workers.js" defer></script>
-<script src="/factory.js" defer></script>
-  <script src="/factory-share.js" defer></script>
-<script src="/connect.js" defer></script>
+  <link rel="stylesheet" href="/app.css?v={{version}}">
+  <script src="/plan-text.js?v={{version}}" defer></script>
+  <script src="/chat-audience.js?v={{version}}" defer></script>
+  <script src="/markdown.js?v={{version}}" defer></script>
+  <script src="/models.js?v={{version}}" defer></script>
+  <script src="/branches.js?v={{version}}" defer></script>
+  <script src="/resume.js?v={{version}}" defer></script>
+  <script src="/m365.js?v={{version}}" defer></script>
+  <script src="/link.js?v={{version}}" defer></script>
+  <script src="/menu.js?v={{version}}" defer></script>
+  <script src="/avatars.js?v={{version}}" defer></script>
+  <script src="/app.js?v={{version}}" defer></script>
+  <script src="/tools.js?v={{version}}" defer></script>
+  <script src="/plan-builder.js?v={{version}}" defer></script>
+  <script src="/workers.js?v={{version}}" defer></script>
+  <script src="/factory.js?v={{version}}" defer></script>
+  <script src="/factory-share.js?v={{version}}" defer></script>
+  <script src="/connect.js?v={{version}}" defer></script>
 </head>
 <body>
   <section class="session-banner" id="session-banner" role="alert" aria-labelledby="session-h" hidden>
@@ -44,6 +45,10 @@
   </section>
   <a class="skip-link" href="#composer-input">Skip to message box</a>
 
+  <div class="update-banner" id="update-banner" hidden>
+    <span id="update-message" role="status"></span>
+    <button type="button" class="btn" id="update-reload">Reload</button>
+  </div>
   <header class="topbar">
     <div class="brand">
       <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">

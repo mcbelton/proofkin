@@ -3127,6 +3127,35 @@ async fn ui_cancels_running_tasks_and_shows_the_audit_log() {
     agent.shutdown().await;
 }
 
+#[tokio::test]
+async fn the_page_and_its_assets_match_the_agents_version() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let session = new_ui_session(port, &link).await;
+    let state = request(port, "GET", "/api/state", &host, Some(&session), None).await;
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(state.status, 200);
+    assert_eq!(state.json()["me"]["version"], version);
+
+    let page = request(port, "GET", "/", &host, None, None).await;
+    assert_eq!(page.status, 200);
+    assert!(page.headers.contains("cache-control: no-store"));
+    let meta = format!(r#"<meta name="proofkin-version" content="{version}">"#);
+    assert!(page.body.contains(&meta));
+    assert!(page.body.contains(r#"id="update-banner" hidden>"#));
+    assert!(page.body.contains(r#"id="update-message" role="status">"#));
+    assert!(page.body.contains(r#"id="update-reload">Reload</button>"#));
+    let app = format!("/app.js?v={version}");
+    let script_tag = format!(r#"<script src="{app}" defer>"#);
+    assert!(page.body.contains(&script_tag));
+    let script = request(port, "GET", &app, &host, None, None).await;
+    assert_eq!(script.status, 200);
+    assert!(script.headers.contains("cache-control: no-store"));
+    assert!(script.body.contains("function checkUiUpdate("));
+    agent.shutdown().await;
+}
+
 /// Starts the web UI of profile `solo` in `home`, running its tasks with [`Echo`]:
 /// its agent, port and access token.
 async fn solo_ui(home: &std::path::Path) -> (Agent, u16, String) {
@@ -9333,21 +9362,6 @@ async fn the_page_follows_the_ux_guidelines() {
     let host = format!("127.0.0.1:{port}");
     let page = request(port, "GET", "/", &host, None, None).await.body;
     assert!(page.contains(r#"<meta name="theme-color""#));
-    assert!(page.contains(r#"<script src="/tools.js" defer>"#));
-    assert!(page.contains(r#"<script src="/markdown.js" defer>"#));
-    assert!(page.contains(r#"<script src="/models.js" defer>"#));
-    assert!(page.contains(r#"<script src="/branches.js" defer>"#));
-    assert!(page.contains(r#"<script src="/resume.js" defer>"#));
-    assert!(page.contains(r#"<script src="/m365.js" defer>"#));
-    assert!(page.contains(r#"<script src="/link.js" defer>"#));
-    assert!(page.contains(r#"<script src="/menu.js" defer>"#));
-    assert!(page.contains(r#"<script src="/avatars.js" defer>"#));
-    assert!(page.contains(r#"<script src="/plan-text.js" defer>"#));
-    assert!(page.contains(r#"<script src="/plan-builder.js" defer>"#));
-    assert!(page.contains(r#"<script src="/workers.js" defer>"#));
-    assert!(page.contains(r#"<script src="/factory.js" defer>"#));
-    assert!(page.contains(r#"<script src="/factory-share.js" defer>"#));
-    assert!(page.contains(r#"<script src="/connect.js" defer>"#));
     for id in [
         "confirm-dialog",
         "plan-editor",
@@ -9443,6 +9457,7 @@ async fn the_page_follows_the_ux_guidelines() {
     )
     .unwrap();
     let mut declarations = std::collections::HashMap::new();
+    let version = env!("CARGO_PKG_VERSION");
     for script in [
         "/app.js",
         "/markdown.js",
@@ -9462,8 +9477,14 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory-share.js",
         "/connect.js",
     ] {
-        let js = request(port, "GET", script, &host, None, None).await;
+        let url = format!("{script}?v={version}");
+        assert!(
+            page.contains(&format!(r#"<script src="{url}" defer>"#)),
+            "{url}"
+        );
+        let js = request(port, "GET", &url, &host, None, None).await;
         assert_eq!(js.status, 200, "{script}");
+        assert!(js.headers.contains("cache-control: no-store"), "{script}");
         assert!(
             js.headers.contains("content-type: text/javascript"),
             "{script}"
@@ -9492,9 +9513,12 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(guide.contains("## Definition of done"));
     // Below 1180 px the conversation keeps the window's height and stays in view, so
     // its composer never scrolls off; empty states read as sentences.
-    let css = request(port, "GET", "/app.css", &host, None, None)
-        .await
-        .body;
+    let stylesheet = format!("/app.css?v={version}");
+    assert!(page.contains(&format!(r#"<link rel="stylesheet" href="{stylesheet}">"#)));
+    let css = request(port, "GET", &stylesheet, &host, None, None).await;
+    assert_eq!(css.status, 200);
+    assert!(css.headers.contains("cache-control: no-store"));
+    let css = css.body;
     let narrow = css
         .split("@media (max-width: 1180px)")
         .nth(1)
@@ -10036,6 +10060,30 @@ fn the_page_loads_its_panels_only_once_signed_in() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the web UI sign-in tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn the_page_reloads_on_a_version_change_unless_it_has_unsaved_text() {
+    reconnect_case("different-version");
+}
+
+#[test]
+fn the_page_reconnects_on_the_same_version_without_a_reload_or_banner() {
+    reconnect_case("same-version");
+}
+
+fn reconnect_case(case: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("ui_reconnect.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the web UI reconnect tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

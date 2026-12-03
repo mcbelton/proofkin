@@ -181,6 +181,7 @@ function showAuthError() {
   pill.dataset.state = "offline";
   pill.querySelector(".label").textContent = "Signed out";
   for (const c of document.querySelectorAll("#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn")) c.disabled = true;
+  $("#update-banner").hidden = true;
   // Inert before the dialogs close, so their openers don't take the focus back.
   for (const part of document.querySelectorAll("body > :not(#session-banner):not(dialog):not(#toasts)")) part.inert = true;
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
@@ -6390,8 +6391,56 @@ async function copyInviteCommand() {
 }
 
 // ---------- live updates ----------
+function hasUnsavedText() {
+  if ($("#chat-input").value || $("#composer-input").value) return true;
+  // The text box, not the copy stored when switching away, owns the active draft.
+  for (const [conversation, text] of chat.drafts) if (conversation !== chat.active && text) return true;
+  return Array.from(document.querySelectorAll("dialog[open] :is(input, textarea)")).some(({ type, value }) =>
+    value && !["button", "checkbox", "color", "hidden", "image", "radio", "range", "reset", "submit"].includes(type));
+}
+
+async function reloadUpdatedUi() {
+  if (hasUnsavedText() && !(await confirmDialog({
+    title: "Reload Proofkin?",
+    body: "Reloading discards any unsaved text in this tab. Saved work on the agent stays as it is.",
+    confirm: "Reload",
+    danger: true,
+  }))) return;
+  location.reload();
+}
+
+// Returns true when the page is leaving, so it doesn't render state with the old script.
+function checkUiUpdate(version) {
+  const loaded = $('meta[name="proofkin-version"]')?.content;
+  const banner = $("#update-banner");
+  if (!loaded || !version || version === loaded) {
+    banner.hidden = true;
+    return false;
+  }
+  if (!hasUnsavedText()) {
+    location.reload();
+    return true;
+  }
+  // The rest of the page is inert behind a modal; keep the banner with the editor.
+  const dialog = document.activeElement?.closest("dialog[open]:not(#confirm-dialog)");
+  if (dialog && !dialog.contains(banner)) {
+    dialog.prepend(banner);
+    dialog.addEventListener("close", () => {
+      if (dialog.contains(banner)) $(".topbar").before(banner);
+    }, { once: true });
+  }
+  const message = $("#update-message");
+  const text = `Proofkin was updated to v${version}. Reload to use it.`;
+  if (banner.hidden || message.textContent !== text) {
+    banner.hidden = false;
+    message.textContent = text;
+  }
+  return false;
+}
+
 async function loadState() {
-  const s = await api("/api/state");
+  const s = await api("/api/state", { cache: "no-store" });
+  if (authLost || checkUiUpdate(s.me?.version)) return;
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
     ignored: s.ignored,
@@ -6521,6 +6570,7 @@ async function startSession() {
 
 function init() {
   applyTheme();
+  $("#update-reload").addEventListener("click", reloadUpdatedUi);
   $("#session-form").addEventListener("submit", openNewLink);
   $("#session-link").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   radioGroup($(".theme-switch"), (btn) => {

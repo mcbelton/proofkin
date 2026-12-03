@@ -442,6 +442,16 @@
       ]
     },
     {
+      "id": "UI-9",
+      "area": "web ui",
+      "claim": "When a tab reconnects to an agent running a different Proofkin version, it reloads with versioned assets if it has no unsaved text. Otherwise it keeps the text and shows the agent's version with a Reload button. A same-version restart refreshes state without a reload or banner.",
+      "tests": [
+        "ui::the_page_and_its_assets_match_the_agents_version",
+        "ui::the_page_reloads_on_a_version_change_unless_it_has_unsaved_text",
+        "ui::the_page_reconnects_on_the_same_version_without_a_reload_or_banner"
+      ]
+    },
+    {
       "id": "UI-2",
       "area": "web ui",
       "claim": "Any agent, including a boss that only delegates, can allowlist peers from the web UI; folder grants are checked only for peers that may delegate. A refused connection shows in the activity feed with the peer's endpoint id, so the page offers to allowlist it (a teammate who allowlisted this agent first), and a new agent with nobody on its allowlist shows its first steps there.",
