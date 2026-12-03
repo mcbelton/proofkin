@@ -736,9 +736,18 @@ impl Skills {
             .collect()
     }
 
-    /// Every agent: the profile's own, then plugins' (by short name when no other
-    /// agent has it). One that can't be read is left out.
+    /// Every agent: the profile's own, the factory's, then plugins' (by short name
+    /// when no other agent has it). One that can't be read is left out.
     pub fn agents(&self) -> Vec<AgentDef> {
+        self.list_agents(true)
+    }
+
+    /// The profile's and plugins' agents, without loading unrelated factory releases.
+    pub(crate) fn non_factory_agents(&self) -> Vec<AgentDef> {
+        self.list_agents(false)
+    }
+
+    fn list_agents(&self, include_factory: bool) -> Vec<AgentDef> {
         let mut names: Vec<String> = std::fs::read_dir(&self.agents_dir)
             .into_iter()
             .flatten()
@@ -752,13 +761,19 @@ impl Skills {
             .collect();
         names.sort();
         let mut agents: Vec<AgentDef> = names.iter().filter_map(|n| self.agent(n).ok()).collect();
-        for def in self.factory_agents() {
-            if !agents.iter().any(|x| x.name == def.name) {
-                agents.push(def);
+        if include_factory {
+            for def in self.factory_agents() {
+                if !agents.iter().any(|x| x.name == def.name) {
+                    agents.push(def);
+                }
             }
         }
         for a in &self.plugin_agents {
-            let reference = if agents.iter().any(|x| x.name == a.name) {
+            // Even when omitted from the list, a factory agent can take a plugin's short name.
+            let taken = agents.iter().any(|x| x.name == a.name)
+                || (!include_factory
+                    && self.factory_agent(&a.name, None).is_ok_and(|d| d.is_some()));
+            let reference = if taken {
                 format!("{}.{}", a.plugin, a.name)
             } else {
                 a.name.clone()
@@ -766,6 +781,9 @@ impl Skills {
             if let Ok(def) = self.agent(&reference) {
                 agents.push(def);
             }
+        }
+        if !include_factory {
+            agents.retain(|a| a.source != "factory");
         }
         agents
     }

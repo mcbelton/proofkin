@@ -414,10 +414,7 @@ fn agent_json(store: &FactoryStore, s: &Shared, name: &str, all: bool) -> Result
         .map(|st| {
             st.versions
                 .iter()
-                .filter(|v| {
-                    crate::factory::release::load(store, name, v)
-                        .is_ok_and(|r| !r.pending().is_empty())
-                })
+                .filter(|v| crate::factory::release::is_waiting(store, name, v))
                 .count()
         })
         .unwrap_or(0);

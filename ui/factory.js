@@ -289,7 +289,7 @@ function selectFactoryTab(name, focus = false) {
     $(`#${tab.getAttribute("aria-controls")}`).hidden = !on;
     if (on && focus) tab.focus();
   }
-  if (name === "metrics") loadFactoryMetrics();
+  if (name === "metrics") return loadFactoryMetrics();
 }
 
 function factoryProblems(problems) {
@@ -997,10 +997,10 @@ function factoryReleaseItem(agent, r) {
   const body = el("div", { class: "small" });
   details.append(body);
   // Opening it (or drawing it open) loads what the release holds.
-  details.addEventListener("toggle", () => {
+  details.addEventListener("toggle", async () => {
     if (details.open) {
       factoryState.releaseOpen.add(r.version);
-      factoryReleaseDetails(agent.name, r.version, body);
+      await factoryReleaseDetails(agent.name, r.version, body);
     } else {
       factoryState.releaseOpen.delete(r.version);
     }
@@ -1736,7 +1736,7 @@ function onFactoryEvent(msg) {
   const tablist = $("#factory-agent-dialog [role=tablist]");
   tablist.addEventListener("click", (e) => {
     const tab = e.target.closest("[role=tab]");
-    if (tab) selectFactoryTab(tab.dataset.tab);
+    if (tab) return selectFactoryTab(tab.dataset.tab);
   });
   tablist.addEventListener("keydown", (e) => {
     const tabs = [...tablist.querySelectorAll("[role=tab]")];
@@ -1744,7 +1744,7 @@ function onFactoryEvent(msg) {
     const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
     if (next === undefined) return;
     e.preventDefault();
-    selectFactoryTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
+    return selectFactoryTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
   });
   // Configure: the form or JSON, a radio group (arrow keys move between them).
   const modes = $("#factory-edit-mode");
