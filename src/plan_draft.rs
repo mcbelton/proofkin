@@ -743,6 +743,7 @@ pub fn record(profile: &Profile, drafted: &Drafted, by: &str, own_id: &str, star
         origin: Some("a plan draft".into()),
         team: false,
         model: crate::models::with_effort(drafted.model.clone(), drafted.effort.as_deref()),
+        fallback: None,
         usage: None,
         agent: None,
         attempts: Some(drafted.tries),

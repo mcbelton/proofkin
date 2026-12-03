@@ -48,6 +48,50 @@ impl fmt::Display for Route {
     }
 }
 
+impl Route {
+    fn same_as(&self, other: &Self) -> bool {
+        let same = |left: Option<&str>, right: Option<&str>| match (left, right) {
+            (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+            _ => left == right,
+        };
+        self.provider == other.provider
+            && same(self.model.as_deref(), other.model.as_deref())
+            && same(self.effort.as_deref(), other.effort.as_deref())
+    }
+}
+
+/// A task went on on another model its release passed its evaluation on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fallback {
+    pub from: Route,
+    pub to: Route,
+    /// The first route's error, redacted and limited to 300 characters.
+    pub error: String,
+}
+
+/// The first untried route that can run as evaluated under the current settings.
+pub(crate) fn next_fallback<'a>(
+    routes: &'a [Route],
+    tried: &[Route],
+    models: &Models,
+    has_mcp: bool,
+) -> Option<&'a Route> {
+    routes.iter().find(|route| {
+        if (has_mcp && route.provider == Provider::Codex) || tried.iter().any(|r| r.same_as(route))
+        {
+            return false;
+        }
+        // A setting can also replace an evaluated default with a different value.
+        let choice = crate::models::choice(models, route.provider);
+        choice
+            .pick(route.model.as_deref())
+            .is_ok_and(|model| model == route.model)
+            && choice
+                .pick_effort(route.effort.as_deref())
+                .is_ok_and(|effort| effort == route.effort)
+    })
+}
+
 /// A model left out of the candidates, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
@@ -546,6 +590,57 @@ mod tests {
         assert!(
             pin(&chosen, &passing[..1]).is_err(),
             "only a candidate that passed"
+        );
+    }
+
+    #[test]
+    fn fallback_skips_tried_routes_and_currently_disallowed_models_and_efforts_in_order() {
+        let copilot = Provider::Copilot;
+        let first = route(copilot, Some("gpt-x"), Some("medium"));
+        let other_effort = route(copilot, Some("gpt-x"), Some("high"));
+        let other_model = route(copilot, Some("gpt-z"), Some("medium"));
+        let other_default = route(copilot, Some("gpt-x"), None);
+        let earlier = route(Provider::Claude, Some("claude-z"), None);
+        let later = route(Provider::Claude, Some("claude-a"), None);
+        let routes = [
+            first,
+            other_effort.clone(),
+            other_model,
+            other_default,
+            earlier,
+            later,
+        ];
+        let mut tried = vec![route(copilot, Some("GPT-X"), Some("medium"))];
+        let mut models = Models::from([(
+            copilot,
+            ModelChoice {
+                default: Some("gpt-x".into()),
+                allowed: vec!["gpt-x".into(), "untested-model".into()],
+                effort: Some("medium".into()),
+                efforts: vec!["medium".into()],
+            },
+        )]);
+
+        assert_eq!(
+            next_fallback(&routes, &tried, &models, false),
+            Some(&routes[4])
+        );
+        tried.push(routes[4].clone());
+        assert_eq!(
+            next_fallback(&routes, &tried, &models, false),
+            Some(&routes[5])
+        );
+        tried.push(routes[5].clone());
+        assert_eq!(next_fallback(&routes, &tried, &models, false), None);
+
+        models
+            .get_mut(&copilot)
+            .unwrap()
+            .efforts
+            .push("high".into());
+        assert_eq!(
+            next_fallback(&routes, &tried, &models, false),
+            Some(&other_effort)
         );
     }
 }

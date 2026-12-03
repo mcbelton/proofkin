@@ -3136,6 +3136,21 @@
       ]
     },
     {
+      "id": "FAC-36",
+      "area": "agent-factory",
+      "claim": "When a deployed agent's provider fails (not a timeout), its task goes on, without using an attempt, on the next model its release passed its evaluation on, in the release's order, and never on another; its signed result and audit entry name the model that failed, why, and the one that did the work, and with none left it fails with the first error.",
+      "tests": [
+        "lib::factory::deploy::a_pin_lists_the_chosen_route_then_other_passing_routes_in_release_order",
+        "lib::factory::routing::fallback_skips_tried_routes_and_currently_disallowed_models_and_efforts_in_order",
+        "deploy::provider_failure_resumes_on_an_evaluated_route_and_signs_and_audits_the_switch",
+        "deploy::exhausting_the_passing_routes_keeps_the_first_error_and_reports_each_failure",
+        "deploy::a_timeout_retries_the_original_route_without_falling_back",
+        "deploy::a_single_route_still_retries_after_a_provider_failure",
+        "deploy::a_fallback_skips_codex_when_the_task_has_mcp_servers",
+        "deploy::check_retries_keep_the_fallback_route_and_record_a_redacted_bounded_error"
+      ]
+    },
+    {
       "id": "FAC-22",
       "area": "agent-factory",
       "claim": "A new deployment first runs its release's smoke cases on its worker (its canary), and takes only those tasks of its owner's until they pass; a canary that fails pins the release before again, or stops the worker when there is none (AC-19).             factory rollback, and the web UI, make another release active on every deployment within seconds, with a reason kept in its history and the factory's audit (AC-20, AC-22). Deleting a deployment's worker (the web UI's Delete, worker remove) ends the deployment: its record goes, with a line in the agent's history and the audit saying why, and the delete's answer names the agents whose deployment ended. Rollback and budgets pass by a deployment whose worker is gone, instead of failing for the whole agent.",

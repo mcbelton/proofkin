@@ -250,7 +250,10 @@ tools, checks, Work IQ sources, delegation); each needs the owner's sign-off at 
   (`quality`).
 - The release pins the chosen candidate. Deploying sets the worker's model settings to it
   (default model and effort, allowed list = the passing candidates), so a task can't pick a
-  model the agent wasn't evaluated on.
+  model the agent wasn't evaluated on. If a provider fails during a task (not a timeout), the
+  worker continues on the next untried passing candidate in release order that its settings
+  allow and that can use the task's tools. The signed result and the audit name the failed
+  route, its error, and the route that did the work.
 
 ### 6. Memory
 
@@ -362,6 +365,11 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   starts; every task it runs gets them first, so it works by its instructions, not only a
   200-character role. Its model settings follow the release's policy and its folders are
   shared as the owner shares them. Peers see `[agent fin-analyst 1.2.0 of alice]`.
+- If a provider fails during a task, the deployment falls back to another passing candidate
+  in the release's order, without using an attempt or discarding work already done. The
+  signed result and the audit name the requested route, its redacted error, and the route
+  that did the work. If none can continue, the task fails with the first error and reports
+  each route that failed. A timeout does not switch models.
 - The **canary** runs the release's smoke cases on the new deployment before it takes work
   (the worker refuses tasks meanwhile; squad steps move on). If one fails, the worker goes
   back to the previous release, or stops when there is none, and the owner sees which case

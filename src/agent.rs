@@ -21,6 +21,7 @@ use crate::evidence::{
     CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit, MAX_ATTEMPTS,
     retry_prompt, run_built_in_reporting, run_check_reporting, sha256_hex,
 };
+use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{
@@ -934,6 +935,7 @@ struct Served {
     stopped: Option<String>,
     /// The model that did the work, if the provider said (none for a team step).
     model: Option<String>,
+    fallback: Option<Fallback>,
     /// What its model runs used, as the provider reported it (all its attempts').
     usage: Option<Usage>,
 }
@@ -4683,6 +4685,7 @@ impl Inner {
             entry.agent = Some(pinned.label());
         }
         if let Ok(served) = &result {
+            entry.fallback = served.fallback.clone();
             entry.attempts = Some(served.evidence.attempts).filter(|n| *n > 0);
             let checks = &served.evidence.checks;
             if !checks.is_empty() {
@@ -5203,6 +5206,7 @@ impl Inner {
                 patch: None,
                 stopped: None,
                 model: None,
+                fallback: None,
                 usage: None,
             })
         };
@@ -7219,6 +7223,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             ok: outcome.ok,
             stopped: None,
             model: None,
+            fallback: None,
             usage: None,
         })
     }
@@ -7798,6 +7803,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         prompt.effort = choice.pick_effort(task.effort.as_deref())?;
         use crate::retro::{AttemptEnd, Observation};
 
+        let routes: &[Route] = pinned.as_ref().map_or(&[], |p| &p.routes);
+        let mut tried = vec![Route {
+            provider: prompt.provider,
+            model: prompt.model.clone(),
+            effort: prompt.effort.clone(),
+        }];
+        let mut first_error = None;
+        let mut fallback: Option<Fallback> = None;
         let report = |attempt, observation: Observation| {
             if origin.is_some_and(|origin| origin.run.is_some()) {
                 self.send_progress(id, task_id, observation.progress(attempt, attempts));
@@ -7814,21 +7827,24 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
         let mut updates = Vec::new();
         let mut resolving_update = false;
-        while used < attempts || resolving_update {
+        let mut fallback_progress = None;
+        while used < attempts || resolving_update || fallback_progress.is_some() {
             let resolving = std::mem::take(&mut resolving_update);
-            if !resolving {
+            let switching = fallback_progress.take();
+            if !resolving && switching.is_none() {
                 used += 1;
             }
-            let text = match (attempts, used) {
+            let text = match (switching, attempts, used) {
+                (Some(text), _, _) => text,
                 _ if resolving => {
                     "the model is resolving conflicts from the repository update".to_owned()
                 }
-                (1, _) => "the model is working".to_owned(),
-                (n, 1) => format!("attempt 1 of {n}: the model is working"),
-                (n, k) if stopped_before => format!(
+                (_, 1, _) => "the model is working".to_owned(),
+                (_, n, 1) => format!("attempt 1 of {n}: the model is working"),
+                (_, n, k) if stopped_before => format!(
                     "attempt {k} of {n}: the model is working, going on from where its last run stopped"
                 ),
-                (n, k) => format!(
+                (_, n, k) => format!(
                     "attempt {k} of {n}: the model is working, told what failed ({})",
                     failed_before.join(", ")
                 ),
@@ -7839,7 +7855,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 ..Progress::new(Phase::Running, text)
             };
             self.send_progress(id, task_id, progress.clone());
-            let activity = (task.provider == Provider::Copilot && !task.question_only)
+            let activity = (prompt.provider == Provider::Copilot && !task.question_only)
                 .then(ActivityReporter::default);
             let ran = if let Some(activity) = &activity {
                 activity
@@ -7864,6 +7880,53 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
                 Err(error) if task.question_only => return Err(error),
+                Err(error)
+                    if routes.len() >= 2
+                        && AttemptEnd::stopped(&error) != AttemptEnd::ModelTimedOut =>
+                {
+                    let route = tried.last().unwrap();
+                    let why = crate::redact::redact(&format!("{error:#}")).0;
+                    let first = first_error.get_or_insert_with(|| why.clone());
+                    let next = next_fallback(
+                        routes,
+                        &tried,
+                        &self.models.lock().unwrap(),
+                        !ctx.mcp.is_empty(),
+                    );
+                    let Some(next) = next else {
+                        report(
+                            used,
+                            Observation::AttemptEnded {
+                                reason: AttemptEnd::ModelStopped,
+                            },
+                        );
+                        stopped = Some(format!("the model's run stopped: {first}"));
+                        reports.push(format!("{route}'s run failed: {why}"));
+                        results.clear();
+                        break;
+                    };
+                    reports.push(format!(
+                        "{route}'s run failed: {why}; continuing on {next}."
+                    ));
+                    let evaluated = "another model its release passed its evaluation on";
+                    fallback_progress = Some(format!(
+                        "{route}'s run failed: going on on {next}, {evaluated}"
+                    ));
+                    prompt.provider = next.provider;
+                    prompt.model.clone_from(&next.model);
+                    prompt.effort.clone_from(&next.effort);
+                    tried.push(next.clone());
+                    prompt.prompt = self
+                        .resume_after_stop(
+                            task_id,
+                            &asked,
+                            &why,
+                            worktree.as_ref(),
+                            activity.as_ref(),
+                        )
+                        .await;
+                    continue;
+                }
                 // The run stopped before the model finished (it ran out of time, or its
                 // provider failed): the next attempt goes on from what it changed.
                 Err(e) if used < attempts => {
@@ -7880,30 +7943,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         used + 1
                     ));
                     stopped_before = true;
-                    let changes = if let (Some(_), Some(wt)) = (&activity, &worktree) {
-                        match wt.diff_stat().await {
-                            Ok(stat) => Some(stat),
-                            Err(error) => {
-                                eprintln!(
-                                    "{}: could not summarize the worktree for task {task_id}: {error:#}",
-                                    self.name
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let (checks, notes) = activity
-                        .as_ref()
-                        .map_or_else(Default::default, ActivityReporter::handoff);
-                    prompt.prompt = crate::evidence::resume_prompt(
-                        &asked,
-                        &why,
-                        changes.as_deref(),
-                        &checks,
-                        &notes,
-                    );
+                    prompt.prompt = self
+                        .resume_after_stop(
+                            task_id,
+                            &asked,
+                            &why,
+                            worktree.as_ref().filter(|_| activity.is_some()),
+                            activity.as_ref(),
+                        )
+                        .await;
                     continue;
                 }
                 Err(e) => {
@@ -7919,6 +7967,21 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     break;
                 }
             };
+            if let Some(error) = &first_error
+                && tried.len() > 1
+                && fallback
+                    .as_ref()
+                    .is_none_or(|f| tried.last() != Some(&f.to))
+            {
+                fallback = Some(Fallback {
+                    from: tried[0].clone(),
+                    to: tried.last().unwrap().clone(),
+                    error: error.chars().take(300).collect(),
+                });
+                // A new route's answer must not inherit another model's details.
+                model = None;
+                effort = None;
+            }
             model = ran.model.or(model);
             effort = ran.effort.or(effort);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
@@ -8159,6 +8222,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         evidence.context.extend(labeled);
         evidence.attempts = used;
         evidence.checks = results;
+        evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
         evidence.agent = pinned
             .as_ref()
@@ -8238,7 +8302,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .map(|m| {
                 format!(
                     "**Model** `{m}` ({}){}\n",
-                    task.provider,
+                    fallback.as_ref().map_or(task.provider, |f| f.to.provider),
                     effort
                         .as_deref()
                         .map(|e| format!(", {e} reasoning"))
@@ -8275,8 +8339,35 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             stopped: stopped.map(|why| clean_stop_reason(&why)),
             // Results name the model with its effort: every version shows it as it is.
             model: crate::models::with_effort(model, effort.as_deref()),
+            fallback,
             usage,
         })
+    }
+
+    async fn resume_after_stop(
+        &self,
+        task_id: u64,
+        asked: &str,
+        why: &str,
+        worktree: Option<&Worktree>,
+        activity: Option<&ActivityReporter>,
+    ) -> String {
+        let changes = if let Some(wt) = worktree {
+            match wt.diff_stat().await {
+                Ok(stat) => Some(stat),
+                Err(error) => {
+                    eprintln!(
+                        "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                        self.name
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (checks, notes) = activity.map_or_else(Default::default, ActivityReporter::handoff);
+        crate::evidence::resume_prompt(asked, why, changes.as_deref(), &checks, &notes)
     }
 }
 

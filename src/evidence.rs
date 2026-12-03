@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::check_slots::CheckSlots;
+use crate::factory::routing::Fallback;
 use crate::llm::Provider;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
@@ -296,6 +297,9 @@ pub struct Evidence {
     /// On a pull request step, the GitHub checks observed for the merged head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<crate::pulls::MergedPullRequest>,
+    /// Another passing route did the work after the requested route failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
     /// Ed25519 signature (hex) over everything above.
     #[serde(default)]
     pub signature: String,
@@ -333,6 +337,7 @@ impl Evidence {
             delegated: false,
             model: None,
             pull_request: None,
+            fallback: None,
             signature: String::new(),
         }
     }
