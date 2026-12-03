@@ -1721,9 +1721,9 @@ pub(crate) fn parse_timeout(value: &str) -> Result<u64> {
     })?;
     let secs = match unit {
         "s" | "sec" | "secs" => n,
-        "m" | "min" | "mins" => n * 60,
-        "h" | "hr" | "hrs" => n * 3600,
-        "d" | "day" | "days" => n * 86_400,
+        "m" | "min" | "mins" => n.saturating_mul(60),
+        "h" | "hr" | "hrs" => n.saturating_mul(3600),
+        "d" | "day" | "days" => n.saturating_mul(86_400),
         _ => bail!("timeout= needs a unit (s, m, h or d), e.g. 30m, got {value:?}"),
     };
     if secs == 0 || secs > MAX_TIMEOUT {

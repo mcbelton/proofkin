@@ -52,6 +52,7 @@ pub mod routing;
 pub mod runner;
 pub mod signoff;
 pub mod store;
+pub mod telemetry;
 pub mod templates;
 
 pub use blueprint::{Blueprint, Catalog, Problem};
