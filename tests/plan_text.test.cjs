@@ -649,25 +649,35 @@ function peerFolderChoices() {
   ]);
 }
 
-// Plan it on a board item: the plan tracks the issue and takes its kind from its labels.
-function planFromIssueKinds() {
-  const plan = (labels) => {
+function planItNamesTheIssueOrItsOpenSubIssues() {
+  const plan = (item, all = []) => {
     const composer = { value: "", dispatchEvent() {}, focus() {} };
     vm.runInNewContext(codeBetween("function kindOfLabels(", "/** Opens Describe with issue")
-      + "planFromItem({ number: 7, title: 'Crash on start', labels }, []);", {
-      planText, labels, state: { peers: [], playbook: "release" },
+      + "planFromItem(item, all, 'acme/app');", {
+      planText, item, all, state: { peers: [], playbook: "release" },
       $: (id) => id === "#composer-input" ? composer : { close() {} },
       document: { querySelector: () => null }, Event: class {}, toast() {},
     });
     return composer.value;
   };
-  assert.equal(plan(["P1", "Bug"]), "track: #7\nkind: bug\ndo @peer:folder Crash on start");
-  assert.equal(plan(["documentation"]), "track: #7\nkind: docs\ndo @peer:folder Crash on start");
-  assert.equal(plan(["question"]), "track: #7\ndo @peer:folder Crash on start");
+  const item = { number: 7, title: "Crash on start", labels: ["P1", "Bug"] };
+  assert.equal(plan(item), "kind: bug\ndo @peer:folder issue=#7 Crash on start");
+  assert.equal(plan({ ...item, labels: ["documentation"] }),
+    "kind: docs\ndo @peer:folder issue=#7 Crash on start");
+  assert.equal(plan({ ...item, labels: ["question"] }), "do @peer:folder issue=#7 Crash on start");
+  assert.equal(plan({ ...item, labels: ["task"], parent: 3 }),
+    "tracker: acme/app\ntrack: #3\nkind: task\ndo @peer:folder issue=#7 Crash on start");
+
+  const closed = { kind: "issue", number: 8, title: "Record the crash", open: false, parent: 7 };
+  const open = { kind: "issue", number: 9, title: "Fix the crash", open: true, parent: 7 };
+  assert.equal(plan({ ...item, parent: 3 }, [closed]),
+    "track: #3\nkind: bug\ndo @peer:folder issue=#7 Crash on start");
+  assert.equal(plan({ ...item, parent: 3 }, [closed, open]),
+    "track: #7\nkind: bug\ni9 @peer:folder issue=#9 Fix the crash");
 }
 
 peerFolderChoices();
-planFromIssueKinds();
+planItNamesTheIssueOrItsOpenSubIssues();
 Promise.all([render, trackingControls()]).then(() => {
   assert.match(card.textContent, /Issues in acme[/]app.*Tasks: issues in acme[/]tasks [(]private[)].*On the board Tasks board.*Stop tracking tasks/);
   assert.match(card.textContent, /Left open until their sub-issues close.*acme[/]docs#30 Publish docs/);

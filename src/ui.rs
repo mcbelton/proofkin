@@ -4658,7 +4658,7 @@ async fn draft_plan(
         .map_err(|error| bad_request(format!("{error:#}")))?;
     let issue = match &ask.issue {
         Some(n) => Some(
-            plan_draft::issue_text(&profile, n)
+            plan_draft::read_issue(&profile, n)
                 .await
                 .map_err(|e| bad_request(format!("{e:#}")))?,
         ),
