@@ -3861,6 +3861,7 @@ async fn run_plan_here(
         ),
         retro: crate::retro::Trace::new(&plan),
         owner_profile: Some(shared.info.profile.clone()),
+        merge_checks: Default::default(),
     };
     let agent = shared.agent.clone();
     let states = crate::plan::run_plan_reporting(

@@ -17,7 +17,7 @@ use tokio::process::Command;
 
 use crate::profile::{DEFAULT_GITHUB_HOST, INHERITED_CREDENTIAL_VARS, validate_name};
 use crate::protocol::ReadyPullRequest;
-use crate::pulls::{ci, reviews};
+use crate::pulls::{ChecksVerdict, ChecksWait, ci, reviews};
 use crate::tracker::{Api, GhApi, Reply};
 
 #[derive(Clone)]
@@ -698,7 +698,11 @@ impl GithubCredentials {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
                         id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
                         mergedBy { login }
-                        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+                        commits(last: 1) { nodes { commit { oid statusCheckRollup { state
+                            contexts(first: 10) { nodes {
+                                ... on CheckRun { name } ... on StatusContext { context }
+                            } }
+                        } } } }
                     } }
                 }",
                 serde_json::json!({ "owner": owner, "name": name, "number": number }),
@@ -765,6 +769,12 @@ impl GithubCredentials {
             ));
         }
         check_plan_pull_clean(pr)?;
+        // Without branch protection GitHub reports a head clean before its CI starts.
+        if !crate::pulls::ci_started(pr) {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for GitHub checks to start",
+            ));
+        }
         ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
         self.require_pull_ancestry(slug, signed, head).await?;
         let ready = ReadyPullRequest {
@@ -885,12 +895,18 @@ impl GithubCredentials {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Checks the pull request the folder's agent reported `ready` before the boss merges it,
+    /// and returns its ID. It passes only once CI ran on the ready head and passed. Older
+    /// agents report a head ready as soon as GitHub calls it clean, even before its CI
+    /// starts, so this asks GitHub again every `wait.every`, for up to `wait.up_to`, while
+    /// the checks haven't started or finished.
     pub(crate) async fn check_plan_merge(
         &self,
         host: &str,
         slug: &str,
         branch: &str,
         ready: &ReadyPullRequest,
+        wait: ChecksWait,
     ) -> Result<String> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
@@ -903,20 +919,53 @@ impl GithubCredentials {
         if !full_commit_id(&ready.head) {
             bail!("the folder's agent didn't report a full head commit ID");
         }
-        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
-        let pr = &data["repository"]["pullRequest"];
-        if pr["state"].as_str() != Some("OPEN") {
-            bail!("GitHub didn't report the pull request as open");
+        let api = GhApi::new(self.clone());
+        let short = &ready.head[..7];
+        let deadline = tokio::time::Instant::now() + wait.up_to;
+        loop {
+            let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+            let pr = &data["repository"]["pullRequest"];
+            if pr["state"].as_str() != Some("OPEN") {
+                bail!("GitHub didn't report the pull request as open");
+            }
+            if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
+                bail!("the pull request's head changed on GitHub");
+            }
+            check_plan_pull_branch(pr, branch)?;
+            // Waiting for CI won't resolve a conflict or mark a draft ready for review.
+            if pr["mergeable"].as_str() == Some("CONFLICTING")
+                || pr["isDraft"].as_bool() != Some(false)
+            {
+                bail!("GitHub didn't report the pull request as clean and mergeable");
+            }
+            let verdict = ci::ready_checks(&api, slug, ready.number, &ready.head).await?;
+            if let ChecksVerdict::Failed(name) = &verdict {
+                bail!("not all GitHub checks passed: `{name}` failed on `{short}`");
+            }
+            // The pull request's state may predate checks that finished since it was read.
+            let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+            let pending = verdict == ChecksVerdict::Pending
+                || matches!(rollup.as_str(), Some("PENDING" | "EXPECTED"));
+            // GitHub may still be working out whether the pull request can be merged.
+            let unknown = pr["mergeable"].as_str() == Some("UNKNOWN")
+                || pr["mergeStateStatus"].as_str() == Some("UNKNOWN");
+            if verdict == ChecksVerdict::Passed && !pending && !unknown {
+                check_plan_pull_clean(pr)?;
+                return self.check_plan_review_threads(slug, pr, true).await;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let waited = crate::pulls::duration_words(wait.up_to);
+                if verdict == ChecksVerdict::NotStarted {
+                    bail!("no GitHub checks started on `{short}` in {waited}");
+                }
+                if pending {
+                    bail!("GitHub checks on `{short}` didn't finish in {waited}");
+                }
+                bail!("GitHub didn't report the pull request as clean and mergeable in {waited}");
+            }
+            tokio::time::sleep(wait.every.min(deadline.saturating_duration_since(now))).await;
         }
-        if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
-            bail!("the pull request's head changed on GitHub");
-        }
-        check_plan_pull_branch(pr, branch)?;
-        check_plan_pull_clean(pr)?;
-        let id = self.check_plan_review_threads(slug, pr, true).await?;
-        ci::require_passed_checks(&GhApi::new(self.clone()), slug, ready.number, &ready.head)
-            .await?;
-        Ok(id)
     }
 
     async fn check_plan_review_threads(

@@ -33,7 +33,42 @@ pub use reviews::ReviewThreads;
 /// How often an open pull request's state is asked of GitHub.
 pub const POLL: Duration = Duration::from_secs(60);
 
+/// How long a pull request step, and the boss before it merges one, wait for GitHub to
+/// start a check on a head before leaving the merge to a person.
+pub const CHECKS_START_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// What a pull request step waits for while GitHub reports no CI check on its clean head.
+pub(crate) const CHECKS_TO_START: &str = "GitHub checks to start";
+
 const STATUS_CONTEXT: &str = "proofkin";
+
+/// How the boss waits for CI on a ready head before it merges: it asks GitHub again
+/// `every` so often, for `up_to` in all.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChecksWait {
+    pub every: Duration,
+    pub up_to: Duration,
+}
+
+impl Default for ChecksWait {
+    fn default() -> Self {
+        Self {
+            every: Duration::from_secs(30),
+            up_to: CHECKS_START_WAIT,
+        }
+    }
+}
+
+/// `wait` in words: whole seconds under a minute, else whole minutes, rounded up.
+pub(crate) fn duration_words(wait: Duration) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let (n, unit) = match seconds {
+        0..=59 => (seconds, "second"),
+        _ => (seconds.div_ceil(60), "minute"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
 
 /// The state of Proofkin's informational commit status during pull request maintenance.
 #[derive(Clone, Copy, Serialize)]
@@ -255,19 +290,79 @@ pub struct PullRequestCheck {
 impl MergedPullRequest {
     pub(crate) fn has_passing_checks(&self) -> bool {
         // Proofkin's own maintenance status isn't CI evidence on its own.
-        self.checks
-            .iter()
-            .any(|c| !c.name.eq_ignore_ascii_case(STATUS_CONTEXT))
-            && checks_passed(&self.checks)
+        checks_verdict(&self.checks) == ChecksVerdict::Passed
     }
 }
 
-fn checks_passed(checks: &[PullRequestCheck]) -> bool {
+/// What a head's checks say about merging it (see [`checks_verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChecksVerdict {
+    /// GitHub reports no check other than Proofkin's own status: CI hasn't started.
+    NotStarted,
+    /// A check that counts hasn't finished.
+    Pending,
+    /// A check that counts failed: its name, as plain text.
+    Failed(String),
+    /// CI ran, and every check that counts passed.
+    Passed,
+}
+
+/// The verdict on a head's checks. The required ones count, or all of them when none are
+/// required. Green means CI ran: at least one check other than Proofkin's own `proofkin`
+/// status, so a head without checks isn't green.
+pub(crate) fn checks_verdict(checks: &[PullRequestCheck]) -> ChecksVerdict {
     let any_required = checks.iter().any(|check| check.required);
-    checks
-        .iter()
-        .filter(|check| check.required || !any_required)
-        .all(|check| matches!(check.result.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED"))
+    let mut pending = false;
+    for check in checks {
+        if any_required && !check.required {
+            continue;
+        }
+        match check.result.as_str() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            result if check_pending(result) => pending = true,
+            _ => {
+                let name = check.name.replace(char::is_control, " ");
+                return ChecksVerdict::Failed(name.replace('`', "'").trim().to_owned());
+            }
+        }
+    }
+    if checks.iter().all(|check| own_status(&check.name)) {
+        ChecksVerdict::NotStarted
+    } else if pending {
+        ChecksVerdict::Pending
+    } else {
+        ChecksVerdict::Passed
+    }
+}
+
+/// Whether a check is Proofkin's own maintenance status, which isn't CI.
+fn own_status(name: &str) -> bool {
+    name.eq_ignore_ascii_case(STATUS_CONTEXT)
+}
+
+/// Whether a check's result (see [`PullRequestCheck::result`]) means it hasn't finished.
+fn check_pending(result: &str) -> bool {
+    matches!(
+        result,
+        "EXPECTED" | "PENDING" | "QUEUED" | "REQUESTED" | "WAITING" | "IN_PROGRESS"
+    )
+}
+
+/// Whether GitHub reports a check on the head of pull request `pr` (as
+/// [`GithubCredentials::pull_request_state`] reads it) other than Proofkin's own status.
+pub(crate) fn ci_started(pr: &serde_json::Value) -> bool {
+    let commit = &pr["commits"]["nodes"][0]["commit"];
+    let head = pr["headRefOid"].as_str();
+    if head.is_none() || commit["oid"].as_str() != head {
+        return false;
+    }
+    let rollup = &commit["statusCheckRollup"];
+    let checks = rollup["contexts"]["nodes"].as_array();
+    checks.into_iter().flatten().any(|check| {
+        let name = check["name"].as_str();
+        let name = name.or(check["context"].as_str());
+        name.is_some_and(|name| !own_status(name))
+    })
 }
 
 /// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
@@ -284,6 +379,10 @@ pub struct Status {
     pub checks_pending_or_failed: bool,
     /// GitHub reports a failed or errored check in the head's rollup.
     pub checks_failed: bool,
+    /// GitHub reports a check on the head other than Proofkin's own `proofkin` status: its
+    /// CI started. Without one, a head isn't ready to merge even when GitHub reports `CLEAN`
+    /// (as it does for a head without checks in a repository without branch protection).
+    pub ci_started: bool,
 }
 
 impl Status {
@@ -293,6 +392,7 @@ impl Status {
                 Some("the draft to be marked ready for review")
             }
             Some("DRAFT") => Some("GitHub to confirm the draft's mergeability and checks"),
+            Some("CLEAN") if !self.ci_started => Some(CHECKS_TO_START),
             Some("CLEAN") => None,
             Some("BEHIND") => Some("the branch to be brought up to date"),
             Some("BLOCKED") => Some("GitHub's required reviews or checks"),
@@ -476,6 +576,13 @@ pub trait PullRequests: Send + Sync {
     /// How long to wait before asking again about an open pull request.
     fn poll(&self) -> Duration {
         POLL
+    }
+
+    /// How long a step waits for GitHub to start a check on a head it first saw before it
+    /// says a person is needed.
+    #[doc(hidden)]
+    fn checks_start_wait(&self) -> Duration {
+        CHECKS_START_WAIT
     }
 
     #[doc(hidden)]
@@ -803,6 +910,7 @@ impl PullRequests for ProfilePulls {
             checks_pending_or_failed: !checks.is_null()
                 && checks["state"].as_str() != Some("SUCCESS"),
             checks_failed: matches!(checks["state"].as_str(), Some("FAILURE" | "ERROR")),
+            ci_started: ci_started(pr),
         })
     }
 
@@ -1174,5 +1282,116 @@ mod tests {
             body.contains("they are in boss's evidence run `20261123-064022-169d7`, which `proofkin runs verify` checks again"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn a_clean_head_is_ready_to_merge_only_once_its_ci_started() {
+        let clean = |ci_started: bool| Status {
+            state: "OPEN".into(),
+            merge_state: Some("CLEAN".into()),
+            ci_started,
+            ..Default::default()
+        };
+        // GitHub calls a head without checks clean when nothing requires them.
+        assert_eq!(clean(false).merge_wait(), Some(CHECKS_TO_START));
+        assert_eq!(clean(true).merge_wait(), None);
+        // A clean draft is still marked ready for review first.
+        let draft = Status {
+            is_draft: true,
+            ..clean(false)
+        };
+        assert_eq!(
+            draft.merge_wait(),
+            Some("the draft to be marked ready for review")
+        );
+    }
+
+    #[test]
+    fn green_means_ci_ran_and_the_checks_that_count_passed() {
+        use ChecksVerdict::{Failed, NotStarted, Passed, Pending};
+        fn checks(list: &[(&str, bool, &str)]) -> Vec<PullRequestCheck> {
+            list.iter()
+                .map(|&(name, required, result)| PullRequestCheck {
+                    name: name.into(),
+                    required,
+                    result: result.into(),
+                })
+                .collect()
+        }
+        let verdict = |list: &[(&str, bool, &str)]| checks_verdict(&checks(list));
+        // No checks, or only Proofkin's own status, means CI hasn't started.
+        assert_eq!(verdict(&[]), NotStarted);
+        for result in ["SUCCESS", "PENDING"] {
+            assert_eq!(verdict(&[("proofkin", false, result)]), NotStarted);
+            assert_eq!(verdict(&[("Proofkin", true, result)]), NotStarted);
+        }
+        assert_eq!(verdict(&[("test", false, "QUEUED")]), Pending);
+        assert_eq!(verdict(&[("test", false, "IN_PROGRESS")]), Pending);
+        let passed = [("test", false, "SUCCESS"), ("proofkin", false, "SUCCESS")];
+        assert_eq!(verdict(&passed), Passed);
+        let passed = [("test", false, "NEUTRAL"), ("docs", false, "SKIPPED")];
+        assert_eq!(verdict(&passed), Passed);
+        // Without required checks, every check counts.
+        let failed = [("test", false, "SUCCESS"), ("lint", false, "FAILURE")];
+        assert_eq!(verdict(&failed), Failed("lint".into()));
+        let failed = [("test", false, "TIMED_OUT")];
+        assert_eq!(verdict(&failed), Failed("test".into()));
+        // A failure counts even while other checks run.
+        let failed = [("test", false, "IN_PROGRESS"), ("lint", false, "ERROR")];
+        assert_eq!(verdict(&failed), Failed("lint".into()));
+        // Required checks decide when there are any.
+        let required = [("test", true, "SUCCESS"), ("lint", false, "FAILURE")];
+        assert_eq!(verdict(&required), Passed);
+        let required = [("test", true, "EXPECTED"), ("lint", false, "SUCCESS")];
+        assert_eq!(verdict(&required), Pending);
+        // A failed check's name is plain text in a note.
+        let name = format!(" `x`{}build ", char::from(10));
+        let failed = [(name.as_str(), false, "FAILURE")];
+        assert_eq!(verdict(&failed), Failed("'x' build".into()));
+        // A merged head is evidence only when the same holds.
+        let merged = |list: &[(&str, bool, &str)]| MergedPullRequest {
+            number: 7,
+            head: "c".into(),
+            checks: checks(list),
+        };
+        let own = [("proofkin", false, "SUCCESS")];
+        assert!(!merged(&[]).has_passing_checks());
+        assert!(!merged(&own).has_passing_checks());
+        assert!(merged(&passed).has_passing_checks());
+    }
+
+    #[test]
+    fn ci_started_needs_a_check_other_than_proofkin_on_the_head() {
+        fn checks(nodes: serde_json::Value) -> serde_json::Value {
+            json!({"state": "SUCCESS", "contexts": {"nodes": nodes}})
+        }
+        let head = "a".repeat(40);
+        let pr = |oid: &str, rollup: serde_json::Value| {
+            json!({
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": rollup}}]},
+            })
+        };
+        assert!(!ci_started(&pr(&head, serde_json::Value::Null)));
+        assert!(!ci_started(&pr(&head, checks(json!([])))));
+        let own = json!([{"context": "proofkin"}, {"context": "ProofKin"}]);
+        assert!(!ci_started(&pr(&head, checks(own))));
+        let ci = json!([{"context": "proofkin"}, {"name": "test"}]);
+        assert!(ci_started(&pr(&head, checks(ci.clone()))));
+        let status = json!([{"context": "ci/build"}]);
+        assert!(ci_started(&pr(&head, checks(status))));
+        // Checks GitHub reports for another commit aren't this head's.
+        assert!(!ci_started(&pr(&"b".repeat(40), checks(ci))));
+    }
+
+    #[test]
+    fn waits_are_said_in_whole_seconds_or_minutes() {
+        assert_eq!(duration_words(CHECKS_START_WAIT), "30 minutes");
+        assert_eq!(duration_words(Duration::from_secs(60)), "1 minute");
+        assert_eq!(duration_words(Duration::from_secs(61)), "2 minutes");
+        assert_eq!(duration_words(Duration::from_millis(59_500)), "1 minute");
+        assert_eq!(duration_words(Duration::from_secs(45)), "45 seconds");
+        assert_eq!(duration_words(Duration::from_millis(1)), "1 second");
+        assert_eq!(duration_words(Duration::ZERO), "0 seconds");
     }
 }

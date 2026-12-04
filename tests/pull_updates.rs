@@ -73,6 +73,7 @@ enum Case {
     AutomaticTakeover,
     TakeoverRewritten,
     BossMerge,
+    BossNoChecks,
     BossConflicts,
     BossFailedChecks,
     BossOpenThread,
@@ -96,6 +97,7 @@ impl Case {
             || matches!(
                 self,
                 Self::BossMerge
+                    | Self::BossNoChecks
                     | Self::BossConflicts
                     | Self::BossFailedChecks
                     | Self::BossOpenThread
@@ -783,6 +785,14 @@ fn the_boss_merges_a_green_pull_request_when_no_peer_can_take_over() {
 }
 
 #[test]
+fn the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over() {
+    with_fake_gh(
+        "the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over",
+        &[Case::BossNoChecks],
+    );
+}
+
+#[test]
 fn the_boss_waits_when_a_pull_request_needs_maintenance_and_no_peer_can_take_over() {
     with_fake_gh(
         "the_boss_waits_when_a_pull_request_needs_maintenance_and_no_peer_can_take_over",
@@ -1321,6 +1331,14 @@ impl StoppedPull<'_> {
                 reply_with_checks(self.gh, &base, &head, "PENDING");
                 None
             }
+            Case::BossNoChecks => {
+                // Without branch protection GitHub calls a head without checks clean.
+                let mut answer = self.green(&base, &head);
+                answer["data"]["repository"]["pullRequest"]["commits"] =
+                    json!({"nodes": [{"commit": {"oid": head, "statusCheckRollup": null}}]});
+                fs::write(self.gh.join("answer.json"), answer.to_string()).unwrap();
+                None
+            }
             Case::BossOpenThread => {
                 let mut answer = self.green(&base, &head);
                 answer["data"]["repository"]["pullRequest"]["mergeStateStatus"] = json!("BLOCKED");
@@ -1413,12 +1431,17 @@ impl StoppedPull<'_> {
             )
             .unwrap();
         }
-        if self.case == Case::BossMerge {
+        if matches!(self.case, Case::BossMerge | Case::BossNoChecks) {
+            let waiting = if self.case == Case::BossMerge {
+                "waiting for GitHub checks to finish"
+            } else {
+                "waiting for GitHub checks to start"
+            };
             let message = timeout(wait(), async {
                 loop {
                     let (peer, text) = updates.recv().await.unwrap();
                     assert_eq!(peer, "you");
-                    if text.contains("waiting for GitHub checks to finish") {
+                    if text.contains(waiting) {
                         break text;
                     }
                 }
@@ -1478,7 +1501,7 @@ impl StoppedPull<'_> {
             .unwrap()
             .state;
         match self.case {
-            Case::Takeover | Case::AutomaticTakeover | Case::BossMerge => {
+            Case::Takeover | Case::AutomaticTakeover | Case::BossMerge | Case::BossNoChecks => {
                 let StepState::Done {
                     peer,
                     output,

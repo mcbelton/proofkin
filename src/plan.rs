@@ -4825,6 +4825,9 @@ pub struct RunContext {
     pub retro: crate::retro::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
+    #[doc(hidden)]
+    pub merge_checks: crate::pulls::ChecksWait,
 }
 
 /// A step's work as it was sent: a run keeps it to go on after its agent restarts,
