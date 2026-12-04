@@ -10659,6 +10659,83 @@ async fn no_count_shows_a_number_before_its_list_loads() {
     agent.shutdown().await;
 }
 
+/// In Plan mode a short window never squeezes "What is a plan?" to a sliver: in the composer's
+/// column the explanation keeps its height (open, up to 280 px, then it scrolls in itself;
+/// closed, its summary line), and the composer, a column with a maximum height, scrolls as a
+/// whole to the plan's text box and Run plan. A box that scrolls in itself is the first a flex
+/// column shrinks, down to its padding, so no rule that styles the explanation, in any window,
+/// may let it shrink or set its height.
+#[tokio::test]
+async fn the_plan_explanation_keeps_its_height_and_the_composer_scrolls_instead() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let page = request(port, "GET", "/", &host, None, None).await.body;
+    let composer = page
+        .split(r#"<form class="composer" id="composer""#)
+        .nth(1)
+        .and_then(|rest| rest.split("</form>").next())
+        .expect("the page has the composer");
+    for part in [
+        r#"<div id="plan-explain" class="plan-explain""#,
+        r#"<textarea id="composer-input""#,
+        r#"<button type="submit" class="btn primary" id="send-btn""#,
+    ] {
+        assert!(composer.contains(part), "{part}");
+    }
+    let css = request(port, "GET", "/app.css", &host, None, None)
+        .await
+        .body;
+    let column = styles_of(&css, "composer");
+    for (property, value) in [
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("overflow-y", "auto"),
+    ] {
+        let always = (true, property.to_owned(), value.to_owned());
+        assert!(
+            column.contains(&always),
+            "{property}: {value} in {column:?}"
+        );
+    }
+    assert!(
+        column
+            .iter()
+            .any(|(always, property, _)| *always && property == "max-height"),
+        "{column:?}"
+    );
+    let explain = styles_of(&css, "plan-explain");
+    for (property, value) in [("max-height", "280px"), ("overflow", "auto")] {
+        let always = (true, property.to_owned(), value.to_owned());
+        assert!(
+            explain.contains(&always),
+            "{property}: {value} in {explain:?}"
+        );
+    }
+    let no_shrink = |property: &str, value: &str| {
+        matches!(
+            (property, value),
+            ("flex", "none" | "0 0 auto") | ("flex-shrink", "0")
+        )
+    };
+    assert!(
+        explain
+            .iter()
+            .any(|(always, property, value)| *always && no_shrink(property, value)),
+        "the explanation can shrink: {explain:?}"
+    );
+    for (_, property, value) in &explain {
+        let keeps = match property.as_str() {
+            "flex" | "flex-shrink" => no_shrink(property, value),
+            "flex-basis" | "height" | "block-size" => false,
+            "max-height" | "max-block-size" => value == "280px",
+            _ => true,
+        };
+        assert!(keeps, "the explanation can shrink: {property}: {value}");
+    }
+    agent.shutdown().await;
+}
+
 /// The block of `script` (JavaScript or CSS) that opens with `head`, up to its `}` at the
 /// start of a line.
 fn body_of<'a>(script: &'a str, head: &str) -> &'a str {
@@ -10667,6 +10744,66 @@ fn body_of<'a>(script: &'a str, head: &str) -> &'a str {
         .nth(1)
         .and_then(|rest| rest.split("\n}").next())
         .unwrap_or_else(|| panic!("no {head}"))
+}
+
+/// The declarations of every rule in the stylesheet `css` that styles the element of class or
+/// id `name` itself (not what is inside it, nor its pseudo-elements), media queries included,
+/// in order: whether each applies in every window (outside any @media), its property and its
+/// value.
+fn styles_of(css: &str, name: &str) -> Vec<(bool, String, String)> {
+    let css = regex::Regex::new(r"(?s)/\*.*?\*/")
+        .unwrap()
+        .replace_all(css, "")
+        .into_owned();
+    let rule = regex::Regex::new(r"([^{}]+)\{([^{}]*)\}").unwrap();
+    let named = regex::Regex::new(&format!(r"[.#]{}(?:[^\w-]|$)", regex::escape(name))).unwrap();
+    let (mut depth, mut end) = (0, 0);
+    let mut styles = Vec::new();
+    for found in rule.captures_iter(&css) {
+        let whole = found.get(0).unwrap();
+        // What lies between two rules opens and closes the @media blocks around them.
+        let between = &css[end..whole.start()];
+        depth += between.matches('{').count() as isize - between.matches('}').count() as isize;
+        end = whole.end();
+        let styled = selector_subjects(&found[1])
+            .iter()
+            .any(|subject| named.is_match(subject) && !subject.contains("::"));
+        if styled {
+            for (property, value) in found[2].split(';').filter_map(|d| d.split_once(':')) {
+                let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                styles.push((depth == 0, property.trim().to_owned(), value));
+            }
+        }
+    }
+    styles
+}
+
+/// What each selector of a CSS selector list styles: its last compound selector, without
+/// attribute selectors and the arguments of pseudo-classes (`.a:has(.b) > .c, .d .e` styles
+/// `.c` and `.e`).
+fn selector_subjects(selectors: &str) -> Vec<String> {
+    let (mut depth, mut combinator) = (0, false);
+    let mut subjects = vec![String::new()];
+    for c in selectors.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ if depth > 0 => {}
+            ',' => {
+                subjects.push(String::new());
+                combinator = false;
+            }
+            ' ' | '\n' | '\r' | '\t' | '>' | '+' | '~' => combinator = true,
+            _ => {
+                let subject = subjects.last_mut().unwrap();
+                if std::mem::take(&mut combinator) {
+                    subject.clear();
+                }
+                subject.push(c);
+            }
+        }
+    }
+    subjects
 }
 
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

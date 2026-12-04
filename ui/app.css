@@ -811,7 +811,11 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-problems li { overflow-wrap: anywhere; }
 .plan-problems .fixes { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
 .plan-problems .fixes .btn { color: var(--text); }
-.plan-explain { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); max-height: 280px; overflow: auto; }
+/* What a plan (or its playbook) is keeps its height in the composer's column: open, up to
+   280 px (beyond that it scrolls in itself), closed, its summary line. A box that scrolls in
+   itself would be the first to shrink, to a sliver, in a short window; the composer scrolls
+   instead. */
+.plan-explain { flex: none; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); max-height: 280px; overflow: auto; }
 .plan-explain summary { cursor: pointer; color: var(--accent); font-weight: 600; font-size: 12.5px; }
 .plan-explain .md { font-size: 12.5px; }
 .skills-box { margin-top: 8px; }

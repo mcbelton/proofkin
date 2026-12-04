@@ -33,7 +33,10 @@ its definition of done.
   one line with its label, no keyboard hint), so both fit the first screen.
 - The composer never hides its text box or its main button: long helper content
   (the plan explainer) is collapsed by default, remembers whether its owner opened
-  it, and the composer scrolls inside itself rather than overflowing.
+  it, and the composer scrolls inside itself rather than overflowing. Open, the plan
+  explainer keeps its height (`flex: none`; past its maximum it scrolls in itself): a
+  box that scrolls in itself is the first a flex column shrinks, so a short window
+  would otherwise squeeze it to a sliver.
 - Large editing (plans) gets a dedicated full-size editor dialog with the tools for
   the job beside it, instead of a cramped text box.
 - Dialogs are at most `100vw - 32px` wide and `100vh - 64px` tall; their body
