@@ -243,10 +243,19 @@ pub enum Message {
 pub enum UpgradeStatus {
     Waiting,
     Installing,
-    Refused { reason: String },
-    Installed,
+    Refused {
+        reason: String,
+    },
+    Installed {
+        /// Added to the feed, such as that the GitHub CLI's sign-in found the release.
+        /// Older peers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     Restarting,
-    RestartFailed { reason: String },
+    RestartFailed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +699,39 @@ mod tests {
             r#"{"type":"task_request","task_id":7,"task":{"provider":"codex","prompt":"fix it"}}"#
         );
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
+    }
+
+    /// The note of an installed upgrade is new: older peers read a report with one, and a
+    /// report without one, as older peers send it, still reads.
+    #[test]
+    fn an_upgrade_note_keeps_older_peers_working() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum OlderUpgradeStatus {
+            Installed,
+        }
+
+        let status = UpgradeStatus::Installed {
+            note: Some("used the GitHub CLI's sign-in".into()),
+        };
+        let noted = Message::UpgradeStatus {
+            request_id: 4,
+            status: status.clone(),
+        };
+        let json = serde_json::to_string(&noted).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"upgrade_status","request_id":4,"status":{"state":"installed","note":"used the GitHub CLI's sign-in"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), noted);
+        let older: OlderUpgradeStatus =
+            serde_json::from_value(serde_json::to_value(&status).unwrap()).unwrap();
+        assert_eq!(older, OlderUpgradeStatus::Installed);
+
+        let plain = UpgradeStatus::Installed { note: None };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert_eq!(json, r#"{"state":"installed"}"#);
+        assert_eq!(serde_json::from_str::<UpgradeStatus>(&json).unwrap(), plain);
     }
 
     #[test]

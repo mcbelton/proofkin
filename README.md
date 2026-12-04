@@ -79,13 +79,38 @@ current version and say why in the feed. A build from source cannot replace itse
 If the boss also has automatic peer upgrades on, after it restarts, its older peers
 that allow it can follow it to the new release without checking GitHub themselves.
 
-On a shared network, set `GH_TOKEN` (or `GITHUB_TOKEN` if `GH_TOKEN` is unset or blank)
-so GitHub counts release lookups against your account's limit instead of the network's
-shared limit. If the limit is used up, the error says which limit was reached, gives its
-reset time in local time when GitHub provides it, and suggests setting `GH_TOKEN` for a
-lookup without a token or trying again after the reset. The binary is unchanged. For
-idle or peer upgrades, set the token in the upgrading agent's environment before starting
-it; for a peer upgrade the boss's feed reports the same reason if the lookup fails.
+Release lookups use `GH_TOKEN`, then `GITHUB_TOKEN` if `GH_TOKEN` is unset or blank, then
+no token. Without a token, GitHub allows 60 requests an hour per public IP address, and
+every machine behind the same address (a cloud devbox's or an office's) shares them. When
+that limit is used up, Proofkin asks the GitHub CLI for its sign-in: if `gh` is on `PATH`,
+it runs `gh auth token --hostname github.com` without input for at most 10 seconds, and
+looks the release up once more with that token. The result then says *GitHub's limit on
+requests without a token from this network was used up, so this used the GitHub CLI's
+sign-in*. The GitHub CLI is never asked when `GH_TOKEN` or `GITHUB_TOKEN` is set, or when
+the lookup without a token works. Its token is handled like `GH_TOKEN`: it goes only with
+the release lookup to GitHub's API, never with the downloads, and it is never printed,
+logged or shown in an error.
+
+If the lookup still fails, the binary is unchanged and the error says why, with the reset
+time in local time when GitHub gives it:
+
+- No GitHub CLI sign-in (no `gh`, not signed in, or it fails or takes too long): *GitHub's
+  limit on requests without a token from this network is used up until HH:MM; sign in the
+  GitHub CLI (gh auth login) or set GH_TOKEN to use your account's limit, or try again
+  then; nothing was changed*.
+- The GitHub CLI's limit is used up too: *GitHub's limit for the GitHub CLI's sign-in is
+  used up until HH:MM; try again then; nothing was changed*.
+- GitHub refuses the GitHub CLI's token: *GitHub refused the GitHub CLI's token (HTTP
+  401): run gh auth login again, or set GH_TOKEN; nothing was changed*.
+- With `GH_TOKEN` or `GITHUB_TOKEN` set, the error names the variable whose limit is used
+  up or whose token GitHub refused.
+
+This is the same for `--upgrade`, `--update`, an agent's idle installs and peer upgrades,
+whichever provider the agents use (Copilot, Claude or Codex): upgrades only talk to
+GitHub's releases. An upgrading agent uses the token in its own environment, or the
+GitHub CLI on its own `PATH`, signed in as the user it runs as; set either up before
+starting it. For a peer upgrade, the boss's feed shows the same messages, and says when
+the peer used the GitHub CLI's sign-in.
 
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:
@@ -4243,7 +4268,10 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   the binary. It downloads over HTTPS and checks the archive against the release's
   `SHA256SUMS` (a checksum, not a signature). It runs the verified binary once with
   `--version` before swapping it in. Only the command line can start an upgrade, not
-  the web UI, an MCP tool or a peer message.
+  the web UI, an MCP tool or a peer message. Its release token (`GH_TOKEN`,
+  `GITHUB_TOKEN`, or the GitHub CLI's when GitHub's limit without a token is used up)
+  goes only with the release lookup to GitHub's API, never with the downloads, and is
+  never printed, logged or shown in an error.
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
@@ -4778,6 +4806,8 @@ Workflow for a change:
 | --- | --- |
 | `this proofkin was built from source` | Update it the way you built it, or use the [installer](#install-no-source-code-or-rust-needed) to switch to a release binary. |
 | `vX.Y.Z has no SHA256SUMS` | This older release can't be checked by `--upgrade`. If you need that version, use the [installer](#install-no-source-code-or-rust-needed). |
+| `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](#install-no-source-code-or-rust-needed). |
+| `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
 | `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](#install-no-source-code-or-rust-needed) to install into a folder you own. |
 | `cargo` / `rustc` is not recognized | The terminal was opened before Rust was installed. VS Code terminals keep VS Code's old `PATH`, so **fully quit and reopen VS Code** (a new terminal tab is not enough), or use `.\scripts\p2p.ps1`, which reloads `PATH` itself. |
 | `error calling dlltool 'dlltool.exe': program not found` | GNU toolchain without MinGW-w64: do Option A step 3, then open a new terminal. |

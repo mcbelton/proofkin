@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +18,9 @@ use chrono::{DateTime, Local};
 use iroh::SecretKey;
 use iroh::endpoint::presets;
 use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
-use proofkin::upgrade::{PeerUpdater, RestartCommand, Upgrade, Version, try_binary};
+use proofkin::upgrade::{
+    GitHubCli, Installed, PeerUpdater, RestartCommand, Upgrade, Version, try_binary,
+};
 use proofkin::{Access, Agent, AgentConfig, Network, Profile, TrustedPeer};
 use reqwest::Url;
 use serde_json::json;
@@ -38,6 +41,10 @@ const NAMED: &str = "/repos/test/proofkin/releases/tags/v0.0.2";
 const TOKEN: &str = "fake-token";
 const BEARER: &str = "Bearer fake-token";
 const RESET_AT: &str = "1800000000";
+/// The GitHub CLI's token in these tests; never the machine's own gh.
+const GH_CLI_TOKEN: &str = "gh-cli-token";
+const GH_BEARER: &str = "Bearer gh-cli-token";
+const USED_GH: &str = "GitHub's limit on requests without a token from this network was used up, so this used the GitHub CLI's sign-in";
 const OLD: &[u8] = b"the previously installed binary";
 const NEW: &[u8] = b"proofkin 0.0.2";
 const PEER_CURRENT: &str = "0.39.0";
@@ -78,10 +85,23 @@ fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
 struct Release {
     status: StatusCode,
     headers: HeaderMap,
+    /// The answer to a release lookup that carries a token, if not the same.
+    signed: Option<(StatusCode, HeaderMap)>,
+    /// Puts a lookup's Authorization header in its answer, where a token must not show.
+    echo_token: bool,
     tag: &'static str,
     download_status: StatusCode,
     archive: Option<Vec<u8>>,
     sums: Option<Vec<u8>>,
+}
+
+fn rate_limit_headers(reset: Option<&'static str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+    if let Some(reset) = reset {
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static(reset));
+    }
+    headers
 }
 
 impl Release {
@@ -99,6 +119,8 @@ impl Release {
         Self {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
+            signed: None,
+            echo_token: false,
             tag: "v0.0.2",
             download_status: StatusCode::OK,
             archive: Some(archive),
@@ -107,15 +129,21 @@ impl Release {
     }
 
     fn rate_limited(status: StatusCode, reset: Option<&'static str>) -> Self {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-        if let Some(reset) = reset {
-            headers.insert("x-ratelimit-reset", HeaderValue::from_static(reset));
-        }
         Self {
             status,
-            headers,
+            headers: rate_limit_headers(reset),
             ..Self::default()
+        }
+    }
+
+    /// GitHub's limit without a token is used up until RESET_AT; a lookup with a token gets
+    /// `status` and `headers`.
+    fn used_up_without_a_token(self, status: StatusCode, headers: HeaderMap) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            headers: rate_limit_headers(Some(RESET_AT)),
+            signed: Some((status, headers)),
+            ..self
         }
     }
 
@@ -140,10 +168,33 @@ struct Request {
     authorization: Option<String>,
 }
 
+/// The GitHub CLI's sign-in for the upgrade, so no test runs the machine's own gh. Without
+/// a token it is not signed in.
+#[derive(Default)]
+struct FakeGh {
+    token: Option<&'static str>,
+    asked: AtomicUsize,
+}
+
+impl FakeGh {
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl GitHubCli for FakeGh {
+    async fn token(&self) -> Option<String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.token.map(str::to_owned)
+    }
+}
+
 struct GitHub {
     api: Url,
     requests: Arc<Mutex<Vec<Request>>>,
     latest_finished: Notify,
+    gh: FakeGh,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -176,8 +227,15 @@ impl GitHub {
             api,
             requests,
             latest_finished: Notify::new(),
+            gh: FakeGh::default(),
             task,
         }
+    }
+
+    /// The same GitHub, for an upgrade whose GitHub CLI is signed in.
+    fn signed_in(mut self) -> Self {
+        self.gh.token = Some(GH_CLI_TOKEN);
+        self
     }
 
     fn upgrade<'a>(&'a self, exe: &'a Path, current_version: &'a str) -> Upgrade<'a> {
@@ -189,6 +247,7 @@ impl GitHub {
             api_base: &self.api,
             token: None,
             token_env: "GH_TOKEN",
+            github_cli: &self.gh,
             profiles_root: None,
         }
     }
@@ -244,8 +303,20 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
                 gate.acquire().await.unwrap().forget();
             }
             let release = &server.release;
-            if !release.status.is_success() {
-                return (release.status, release.headers.clone()).into_response();
+            let authorization = headers.get(header::AUTHORIZATION);
+            let (status, reply_headers) = match (&release.signed, authorization) {
+                (Some((status, signed_headers)), Some(_)) => (*status, signed_headers.clone()),
+                _ => (release.status, release.headers.clone()),
+            };
+            if !status.is_success() {
+                return (status, reply_headers).into_response();
+            }
+            if release.echo_token
+                && let Some(authorization) = authorization
+            {
+                // Not a list of assets: the lookup's error quotes it.
+                let echoed = authorization.to_str().unwrap();
+                return Json(json!({"tag_name": release.tag, "assets": echoed})).into_response();
             }
             let mut assets = Vec::new();
             let mut asset = |name: &str, path| {
@@ -261,7 +332,7 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
                 asset("SHA256SUMS", "SHA256SUMS");
             }
             (
-                release.headers.clone(),
+                reply_headers,
                 Json(json!({"tag_name": release.tag, "assets": assets})),
             )
                 .into_response()
@@ -573,23 +644,27 @@ impl PeerUpdater for FakePeerUpdater {
         version
     }
 
-    async fn install(&self, version: Version) -> Result<proofkin::upgrade::Restart> {
-        self.github
+    async fn install(&self, version: Version) -> Result<Installed> {
+        let (note, _lock) = self
+            .github
             .upgrade(&self.command.exe, PEER_CURRENT)
-            .run(Some(version), read_fake_version)
+            .install(version, read_fake_version)
             .await?;
         let restart = self.command.clone();
         let spawned = self.spawned.clone();
-        Ok(Box::new(move || {
-            restart.spawn_with(|command| {
-                assert_eq!(fs::read(&restart.exe)?, PEER_NEW);
-                spawned.lock().unwrap().push((
-                    PathBuf::from(command.get_program()),
-                    command.get_args().map(ToOwned::to_owned).collect(),
-                ));
-                Ok(())
-            })
-        }))
+        Ok(Installed {
+            restart: Box::new(move || {
+                restart.spawn_with(|command| {
+                    assert_eq!(fs::read(&restart.exe)?, PEER_NEW);
+                    spawned.lock().unwrap().push((
+                        PathBuf::from(command.get_program()),
+                        command.get_args().map(ToOwned::to_owned).collect(),
+                    ));
+                    Ok(())
+                })
+            }),
+            note,
+        })
     }
 }
 
@@ -673,14 +748,99 @@ async fn peer_rate_limit_is_reported_in_the_boss_feed() {
     boss.request_peer_upgrade("worker").unwrap();
     let until = local_reset_time();
     let why = format!(
-        "GitHub's limit on requests without a token from this network is used up until {until}"
+        "GitHub's limit on requests without a token from this network is used up until {until}; sign in the GitHub CLI (gh auth login) or set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
     );
     peer_report(&boss, &why).await;
     updater.github.assert_requests(&[(PEER_NAMED, None)]);
+    assert_eq!(updater.github.gh.asked(), 1);
     assert_only_binary(&exe, OLD);
     assert!(updater.spawned.lock().unwrap().is_empty());
     worker.shutdown().await;
     boss.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_peer_upgrade_uses_the_github_cli_sign_in_and_both_feeds_say_so() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let release = Release::for_peer().used_up_without_a_token(StatusCode::OK, HeaderMap::new());
+    let github = GitHub::start(release).await.signed_in();
+    let updater = release_updater(github, &profile, &exe, Vec::new());
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    peer_report(
+        &worker,
+        &format!("This agent upgraded to v0.40.0; {USED_GH}"),
+    )
+    .await;
+    peer_report(&boss, &format!("worker upgraded to v0.40.0; {USED_GH}")).await;
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    assert_only_binary(&exe, PEER_NEW);
+    assert_eq!(updater.spawned.lock().unwrap().len(), 1);
+    updater.github.assert_requests(&[
+        (PEER_NAMED, None),
+        (PEER_NAMED, Some(GH_BEARER)),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
+    assert_eq!(updater.github.gh.asked(), 1);
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_peer_reports_a_limited_or_refused_github_cli_token_in_the_boss_feed() {
+    let until = local_reset_time();
+    let cases = [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            rate_limit_headers(Some(RESET_AT)),
+            format!(
+                "GitHub's limit for the GitHub CLI's sign-in is used up until {until}; try again then; nothing was changed"
+            ),
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            HeaderMap::new(),
+            "GitHub refused the GitHub CLI's token (HTTP 401): run gh auth login again, or set GH_TOKEN; nothing was changed".to_owned(),
+        ),
+    ];
+    for (status, headers, why) in cases {
+        let (_dir, exe) = installed();
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        let release = Release::for_peer().used_up_without_a_token(status, headers);
+        let github = GitHub::start(release).await.signed_in();
+        let updater = release_updater(github, &profile, &exe, Vec::new());
+        let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+        boss.request_peer_upgrade("worker").unwrap();
+        peer_report(
+            &boss,
+            &format!("worker refused the upgrade to v0.40.0: {why}"),
+        )
+        .await;
+        peer_report(&worker, &why).await;
+        for agent in [&boss, &worker] {
+            assert!(
+                agent
+                    .upgrade_activity()
+                    .iter()
+                    .all(|note| !note.text.contains(GH_CLI_TOKEN))
+            );
+        }
+        updater
+            .github
+            .assert_requests(&[(PEER_NAMED, None), (PEER_NAMED, Some(GH_BEARER))]);
+        assert_eq!(updater.github.gh.asked(), 1);
+        assert_only_binary(&exe, OLD);
+        assert!(updater.spawned.lock().unwrap().is_empty());
+        worker.shutdown().await;
+        boss.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -900,6 +1060,40 @@ async fn idle_release_upgrade_failures_leave_the_binary_and_explain_why_in_the_f
 }
 
 #[tokio::test]
+async fn an_idle_release_install_uses_the_github_cli_sign_in_and_says_so() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let release = Release::for_peer().used_up_without_a_token(StatusCode::OK, HeaderMap::new());
+    let github = GitHub::start(release).await.signed_in();
+    let updater = release_updater(github, &profile, &exe, Vec::new());
+    let agent = start_idle_release_agent(&profile, updater.clone()).await;
+    tokio::time::timeout(PEER_WAIT, agent.wait_restarting())
+        .await
+        .unwrap();
+    peer_report(
+        &agent,
+        &format!("This agent upgraded to v0.40.0; {USED_GH}"),
+    )
+    .await;
+    assert_only_binary(&exe, PEER_NEW);
+    assert_eq!(updater.spawned.lock().unwrap().len(), 1);
+    // The check and the install each look the release up once more with the GitHub CLI's
+    // sign-in; no download carries its token.
+    updater.github.assert_requests(&[
+        (LATEST, None),
+        (LATEST, Some(GH_BEARER)),
+        (PEER_NAMED, None),
+        (PEER_NAMED, Some(GH_BEARER)),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
+    assert_eq!(updater.github.gh.asked(), 2);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn latest_replaces_only_the_binary_after_verification() {
     let (_dir, exe) = installed();
     let github = GitHub::start(Release::default()).await;
@@ -1089,10 +1283,11 @@ async fn rate_limited_lookups_report_the_local_reset_without_downloading() {
         assert_eq!(
             error.to_string(),
             format!(
-                "GitHub's limit on requests without a token from this network is used up until {until}; set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
+                "GitHub's limit on requests without a token from this network is used up until {until}; sign in the GitHub CLI (gh auth login) or set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
             )
         );
         github.assert_requests(&[(LATEST, None)]);
+        assert_eq!(github.gh.asked(), 1, "the GitHub CLI isn't signed in");
         assert_only_binary(&exe, OLD);
     }
 }
@@ -1149,6 +1344,188 @@ async fn unauthorized_lookups_name_the_token_variable_and_leave_the_binary() {
         assert_only_binary(&exe, OLD);
     }
     github.assert_requests(&[(LATEST, Some(BEARER)), (LATEST, Some(BEARER))]);
+}
+
+#[tokio::test]
+async fn a_used_up_limit_without_a_token_retries_once_with_the_github_cli_sign_in() {
+    let (_dir, exe) = installed();
+    let used_up = || Release::default().used_up_without_a_token(StatusCode::OK, HeaderMap::new());
+    let github = GitHub::start(used_up()).await.signed_in();
+    let result = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, read_fake_version)
+        .await
+        .unwrap();
+    let mut lines = result.lines();
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_eq!(lines.next(), Some(USED_GH));
+    assert_eq!(lines.next(), None);
+    // Only the second lookup carries the GitHub CLI's token, and no download carries any.
+    github.assert_requests(&[
+        (LATEST, None),
+        (LATEST, Some(GH_BEARER)),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
+    assert_eq!(github.gh.asked(), 1);
+    assert_only_binary(&exe, NEW);
+
+    // With nothing to install it still says how it found the release.
+    for (requested, path, status) in [
+        (None, LATEST, "the latest release"),
+        (Some("0.0.2"), NAMED, "already installed"),
+    ] {
+        let github = GitHub::start(used_up()).await.signed_in();
+        let requested = requested.map(|version: &str| version.parse::<Version>().unwrap());
+        let result = github
+            .upgrade(&exe, "0.0.2")
+            .run(requested, unexpected_try)
+            .await
+            .unwrap();
+        assert_eq!(result, format!("proofkin 0.0.2 is {status}\n{USED_GH}"));
+        github.assert_requests(&[(path, None), (path, Some(GH_BEARER))]);
+        assert_eq!(github.gh.asked(), 1);
+    }
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
+async fn the_github_cli_is_never_asked_with_a_token_or_a_lookup_that_works() {
+    let (_dir, exe) = installed();
+    let until = local_reset_time();
+    for token_env in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        let releases = [
+            (
+                Release::rate_limited(StatusCode::FORBIDDEN, Some(RESET_AT)),
+                format!(
+                    "GitHub's limit for the token in {token_env} is used up until {until}; try again then; nothing was changed"
+                ),
+            ),
+            (
+                Release {
+                    status: StatusCode::UNAUTHORIZED,
+                    ..Release::default()
+                },
+                format!(
+                    "GitHub refused the token in {token_env} (HTTP 401 Unauthorized): check it or unset it; nothing was changed"
+                ),
+            ),
+        ];
+        for (release, expected) in releases {
+            let github = GitHub::start(release).await.signed_in();
+            let upgrade = Upgrade {
+                token: Some(TOKEN),
+                token_env,
+                ..github.upgrade(&exe, "0.0.1")
+            };
+            let error = upgrade.run(None, unexpected_try).await.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            github.assert_requests(&[(LATEST, Some(BEARER))]);
+            assert_eq!(github.gh.asked(), 0);
+        }
+    }
+    assert_only_binary(&exe, OLD);
+
+    let github = GitHub::start(Release::default()).await.signed_in();
+    let result = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, read_fake_version)
+        .await
+        .unwrap();
+    assert!(!result.contains("GitHub CLI"), "{result}");
+    github.assert_requests(&[
+        (LATEST, None),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
+    assert_eq!(github.gh.asked(), 0);
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
+async fn a_rate_limited_or_refused_github_cli_token_explains_why_without_downloading() {
+    let (_dir, exe) = installed();
+    let until = local_reset_time();
+    let cases = [
+        (
+            StatusCode::FORBIDDEN,
+            rate_limit_headers(Some(RESET_AT)),
+            format!(
+                "GitHub's limit for the GitHub CLI's sign-in is used up until {until}; try again then; nothing was changed"
+            ),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            rate_limit_headers(None),
+            "GitHub's limit for the GitHub CLI's sign-in is used up for now; try again then; nothing was changed".to_owned(),
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            HeaderMap::new(),
+            "GitHub refused the GitHub CLI's token (HTTP 401): run gh auth login again, or set GH_TOKEN; nothing was changed".to_owned(),
+        ),
+    ];
+    for (status, headers, expected) in cases {
+        let release = Release::default().used_up_without_a_token(status, headers);
+        let github = GitHub::start(release).await.signed_in();
+        let error = github
+            .upgrade(&exe, "0.0.1")
+            .run(None, unexpected_try)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(!format!("{error:#} {error:?}").contains(GH_CLI_TOKEN));
+        github.assert_requests(&[(LATEST, None), (LATEST, Some(GH_BEARER))]);
+        assert_eq!(github.gh.asked(), 1);
+        assert_only_binary(&exe, OLD);
+    }
+}
+
+#[tokio::test]
+async fn a_release_token_never_shows_in_an_error_even_when_github_echoes_it() {
+    let (_dir, exe) = installed();
+    let mut release = Release::default().used_up_without_a_token(StatusCode::OK, HeaderMap::new());
+    release.echo_token = true;
+    let github = GitHub::start(release).await.signed_in();
+    let error = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, unexpected_try)
+        .await
+        .unwrap_err();
+    let shown = format!("{error:#} {error:?}");
+    assert!(
+        shown.contains("could not read latest in test/proofkin"),
+        "{shown}"
+    );
+    assert!(shown.contains("Bearer [REDACTED:github-token]"), "{shown}");
+    assert!(!shown.contains(GH_CLI_TOKEN), "{shown}");
+    github.assert_requests(&[(LATEST, None), (LATEST, Some(GH_BEARER))]);
+
+    // GH_TOKEN's the same way.
+    let github = GitHub::start(Release {
+        echo_token: true,
+        ..Release::default()
+    })
+    .await;
+    let upgrade = Upgrade {
+        token: Some(TOKEN),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+    let error = upgrade.run(None, unexpected_try).await.unwrap_err();
+    let shown = format!("{error:#} {error:?}");
+    assert!(shown.contains("Bearer [REDACTED:github-token]"), "{shown}");
+    assert!(!shown.contains(TOKEN), "{shown}");
+    github.assert_requests(&[(LATEST, Some(BEARER))]);
+    assert_eq!(github.gh.asked(), 0);
+    assert_only_binary(&exe, OLD);
 }
 
 #[tokio::test]

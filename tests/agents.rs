@@ -1700,14 +1700,17 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
     #[derive(Default)]
     struct Updater(Notify);
 
-    use proofkin::upgrade::{PeerUpdater, Restart, Version};
+    use proofkin::upgrade::{Installed, PeerUpdater, Version};
 
     #[async_trait]
     impl PeerUpdater for Updater {
-        async fn install(&self, version: Version) -> anyhow::Result<Restart> {
+        async fn install(&self, version: Version) -> anyhow::Result<Installed> {
             assert_eq!(version.to_string(), "0.40.0");
             self.0.notify_one();
-            Ok(Box::new(|| Ok(())))
+            Ok(Installed {
+                restart: Box::new(|| Ok(())),
+                note: None,
+            })
         }
     }
 

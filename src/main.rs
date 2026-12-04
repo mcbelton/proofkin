@@ -15,7 +15,7 @@ use proofkin::plan::{
 use proofkin::profile::{DEFAULT_GITHUB_HOST, WorkIqChanges};
 use proofkin::protocol::ControlState;
 use proofkin::trust::DEFAULT_TASKS_PER_HOUR;
-use proofkin::upgrade::{Upgrade, Version, release_token_from_env, try_binary};
+use proofkin::upgrade::{GhOnPath, Upgrade, Version, release_token_from_env, try_binary};
 use proofkin::workiq::catalog::CatalogType;
 use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, ExecutorConfig, LlmTask, Network, Profile,
@@ -2566,6 +2566,7 @@ async fn run_upgrade(version: Option<Version>) -> Result<()> {
         api_base: &api_base,
         token: token.as_deref(),
         token_env,
+        github_cli: &GhOnPath,
         profiles_root: profiles_root.as_deref(),
     };
     println!("{}", upgrade.run(version, try_binary).await?);
