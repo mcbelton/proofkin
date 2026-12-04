@@ -134,12 +134,13 @@ impl SandboxSupport {
 
 /// OS sandbox for shell commands at `full` access: Windows ProcessContainer,
 /// Linux Bubblewrap or macOS Seatbelt. Commands may write only in the workspace
-/// (plus temp and tool caches), have no network, can't ask to run outside it, may
-/// read the Rust toolchain (Cargo's and Rustup's homes), and (where the backend
-/// enforces it) can't read the home folder's credential stores or Cargo's credentials.
-/// The MCP servers a task may use (its folder owner's, and the one that runs the
-/// task's checks) run outside it, with the owner's rights, as at the other access
-/// levels and as the checks after the model do.
+/// (plus temp and tool caches), have no network, can't ask to run outside it, and
+/// (where the backend enforces it) can't read the home folder's credential stores or
+/// Cargo's credential files. Of the Rust toolchain they may read what the CLI grants
+/// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files and
+/// Rustup's home, but not Cargo's home itself. The MCP servers a task may use (its folder
+/// owner's, and the one that runs the task's checks) run outside it, with the owner's
+/// rights, as at the other access levels and as the checks after the model do.
 pub(crate) fn sandbox_config(deny_secrets: bool) -> SandboxConfig {
     sandbox_policy(
         deny_secrets,
@@ -148,9 +149,9 @@ pub(crate) fn sandbox_config(deny_secrets: bool) -> SandboxConfig {
     )
 }
 
-/// [`sandbox_config`] with these credential stores and this toolchain. Where the backend
-/// can't deny paths, a toolchain home that holds one of them (or Cargo's credentials)
-/// isn't made readable.
+/// [`sandbox_config`] with these credential stores and this toolchain. No path it grants
+/// is or holds Cargo's home, or is, holds or lies in a credential store or Cargo's
+/// credential files, whether or not the backend can deny paths.
 fn sandbox_policy(
     deny_secrets: bool,
     secrets: Vec<PathBuf>,
@@ -158,11 +159,7 @@ fn sandbox_policy(
 ) -> SandboxConfig {
     let mut denied = secrets;
     denied.extend(rust.cargo_credentials());
-    let readable: Vec<&Path> = rust
-        .homes()
-        .into_iter()
-        .filter(|home| deny_secrets || !denied.iter().any(|path| path.starts_with(home)))
-        .collect();
+    let readable = rust.readable(&denied);
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
         filesystem.insert("readonlyPaths".to_owned(), json!(readable));
@@ -2181,11 +2178,12 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_may_read_the_rust_toolchain_but_not_cargos_credentials() {
+    fn the_shell_may_read_cargos_config_but_not_its_home_or_credentials() {
         let home = tempfile::tempdir().unwrap();
         let (cargo, rustup) = (home.path().join(".cargo"), home.path().join(".rustup"));
-        std::fs::create_dir(&cargo).unwrap();
-        std::fs::create_dir(&rustup).unwrap();
+        for folder in [&cargo, &rustup] {
+            std::fs::create_dir(folder).unwrap();
+        }
         let ssh = home.path().join(".ssh");
         let policy = |deny_secrets: bool, rust: &RustToolchain| {
             let config = sandbox_policy(deny_secrets, vec![ssh.clone()], rust);
@@ -2196,66 +2194,63 @@ mod tests {
         let config = policy(true, &rust);
         assert_eq!(
             policy_paths(&config, "readonlyPaths"),
-            [cargo.clone(), rustup.clone()]
+            std::slice::from_ref(&rustup),
+            "nothing of Cargo's home without a config file"
         );
         assert_eq!(
             policy_paths(&config, "deniedPaths"),
             std::slice::from_ref(&ssh)
+        );
+
+        let (cargo_config, legacy_config) = (cargo.join("config.toml"), cargo.join("config"));
+        let (token, legacy_token) = (cargo.join("credentials.toml"), cargo.join("credentials"));
+        for file in [&cargo_config, &legacy_config, &token, &legacy_token] {
+            std::fs::write(file, "").unwrap();
+        }
+        let readable = [cargo_config.clone(), legacy_config.clone(), rustup.clone()];
+        let config = policy(true, &rust);
+        assert_eq!(
+            policy_paths(&config, "readonlyPaths"),
+            readable,
+            "Cargo's config files, never its home"
+        );
+        assert_eq!(
+            policy_paths(&config, "deniedPaths"),
+            [ssh.clone(), token, legacy_token]
         );
         assert!(
             policy_paths(&config, "readwritePaths").is_empty(),
             "writes stay in the workspace, temp and tool caches"
         );
 
-        let token = cargo.join("credentials.toml");
-        std::fs::write(&token, "").unwrap();
-        let config = policy(true, &rust);
-        assert_eq!(
-            policy_paths(&config, "readonlyPaths"),
-            [cargo.clone(), rustup.clone()]
-        );
-        assert_eq!(
-            policy_paths(&config, "deniedPaths"),
-            [ssh.clone(), token.clone()]
-        );
-        let legacy = cargo.join("credentials");
-        std::fs::write(&legacy, "").unwrap();
-        let config = policy(true, &rust);
-        assert_eq!(
-            policy_paths(&config, "deniedPaths"),
-            [ssh.clone(), token.clone(), legacy.clone()]
-        );
-
-        // Where the sandbox can't deny paths, a home holding credentials isn't made readable.
+        // Where the sandbox can't deny paths, the same grants hold no credentials.
         let config = policy(false, &rust);
-        assert_eq!(
-            policy_paths(&config, "readonlyPaths"),
-            std::slice::from_ref(&rustup)
-        );
+        assert_eq!(policy_paths(&config, "readonlyPaths"), readable);
         assert!(policy_paths(&config, "deniedPaths").is_empty());
-        std::fs::remove_file(&token).unwrap();
-        std::fs::remove_file(&legacy).unwrap();
-        let config = policy(false, &rust);
-        assert_eq!(
-            policy_paths(&config, "readonlyPaths"),
-            [cargo.clone(), rustup.clone()]
-        );
-        let wide = RustToolchain::locate(Some(home.path().as_os_str()), None, Some(home.path()));
-        let config = policy(false, &wide);
-        assert_eq!(
-            policy_paths(&config, "readonlyPaths"),
-            std::slice::from_ref(&rustup)
-        );
 
-        // Cargo's credentials are denied in its home wherever it is.
+        // A Rustup home that holds Cargo's home and a credential store isn't granted.
+        let wide = RustToolchain::locate(None, Some(home.path().as_os_str()), Some(home.path()));
+        for deny_secrets in [true, false] {
+            let config = policy(deny_secrets, &wide);
+            assert_eq!(
+                policy_paths(&config, "readonlyPaths"),
+                [cargo_config.clone(), legacy_config.clone()],
+                "denying paths: {deny_secrets}"
+            );
+        }
+
+        // Cargo's config is read, and its credentials denied, in its home wherever it is.
         let moved = tempfile::tempdir().unwrap();
+        let moved_config = moved.path().join("config.toml");
         let moved_token = moved.path().join("credentials.toml");
-        std::fs::write(&moved_token, "").unwrap();
+        for file in [&moved_config, &moved_token] {
+            std::fs::write(file, "").unwrap();
+        }
         let rust = RustToolchain::locate(Some(moved.path().as_os_str()), None, Some(home.path()));
         let config = policy(true, &rust);
         assert_eq!(
             policy_paths(&config, "readonlyPaths"),
-            [moved.path().to_path_buf(), rustup]
+            [moved_config, rustup]
         );
         assert_eq!(policy_paths(&config, "deniedPaths"), [ssh, moved_token]);
     }

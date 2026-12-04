@@ -89,8 +89,11 @@ pub fn home_secret_paths() -> Vec<PathBuf> {
 /// Cargo's credential files in its home: the registry tokens `cargo login` saves.
 const CARGO_CREDENTIALS: &[&str] = &["credentials.toml", "credentials"];
 
-/// Where this machine's Rust toolchain lives: Cargo's home (its `config.toml`, `bin` and
-/// registry) and Rustup's (its toolchains), which a sandboxed shell reads to run Cargo.
+/// Cargo's config files in its home: `config.toml`, and `config`, its name before Cargo 1.39.
+const CARGO_CONFIGS: &[&str] = &["config.toml", "config"];
+
+/// Where this machine's Rust toolchain lives: Cargo's home (its config, `bin`, caches and
+/// credentials) and Rustup's (the toolchains the Rustup proxies in Cargo's `bin` run).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RustToolchain {
     /// `CARGO_HOME`, else `~/.cargo`, where it exists.
@@ -122,26 +125,54 @@ impl RustToolchain {
         }
     }
 
-    /// The homes found, Cargo's first.
-    pub fn homes(&self) -> Vec<&Path> {
-        let mut homes: Vec<&Path> = self
-            .cargo_home
-            .iter()
-            .chain(&self.rustup_home)
-            .map(PathBuf::as_path)
-            .collect();
-        homes.dedup();
-        homes
+    /// What a sandboxed shell must read of this toolchain to run Cargo that the Copilot CLI
+    /// doesn't grant by itself (it grants Cargo's `bin`, registry and git store, not the rest
+    /// of Cargo's home): Cargo's config files, and Rustup's home, whose settings and
+    /// toolchains the Rustup proxies in Cargo's `bin` read. Never a path that is or holds
+    /// Cargo's home, so Cargo's credential files are never granted, nor one that is, holds or
+    /// lies in a `denied` path: no grant relies on a sandbox letting a denial inside it win,
+    /// or opens a credential where the sandbox can't deny paths.
+    pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
+        let mut paths = self.cargo_configs();
+        paths.extend(self.rustup_home.clone());
+        paths.retain(|path| {
+            let holds_cargo = self
+                .cargo_home
+                .as_ref()
+                .is_some_and(|home| is_within(home, path));
+            let meets_denied = denied
+                .iter()
+                .any(|secret| is_within(secret, path) || is_within(path, secret));
+            !holds_cargo && !meets_denied
+        });
+        paths
+    }
+
+    /// Cargo's config files that exist in its home.
+    pub fn cargo_configs(&self) -> Vec<PathBuf> {
+        self.in_cargo_home(CARGO_CONFIGS, Path::is_file)
     }
 
     /// Cargo's credential files that exist in its home.
     pub fn cargo_credentials(&self) -> Vec<PathBuf> {
+        self.in_cargo_home(CARGO_CREDENTIALS, Path::exists)
+    }
+
+    /// The paths of these names in Cargo's home that `keep` keeps.
+    fn in_cargo_home(&self, names: &[&str], keep: fn(&Path) -> bool) -> Vec<PathBuf> {
         self.cargo_home
             .iter()
-            .flat_map(|home| CARGO_CREDENTIALS.iter().map(move |name| home.join(name)))
-            .filter(|path| path.exists())
+            .flat_map(|home| names.iter().map(move |name| home.join(name)))
+            .filter(|path| keep(path))
             .collect()
     }
+}
+
+/// Whether `path` is `folder` or lies in it, regardless of case: Windows and macOS compare
+/// names so by default, and elsewhere it only counts more paths as inside.
+fn is_within(path: &Path, folder: &Path) -> bool {
+    let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    fold(path).starts_with(fold(folder))
 }
 
 /// A toolchain home: the variable's value unless it is empty, else `default` in the home
@@ -543,15 +574,6 @@ mod tests {
             RustToolchain::locate(None, None, None),
             RustToolchain::default()
         );
-
-        let both = found(&cargo, &rustup);
-        assert_eq!(both.homes(), [cargo.as_path(), rustup.as_path()]);
-        let shared = found(&cargo, &cargo);
-        assert_eq!(
-            shared.homes(),
-            [cargo.as_path()],
-            "one folder is named once"
-        );
     }
 
     #[test]
@@ -560,7 +582,8 @@ mod tests {
         let home = Some(dir.path());
         let nothing = RustToolchain::default();
         assert_eq!(RustToolchain::locate(None, None, home), nothing);
-        assert!(nothing.homes().is_empty());
+        assert!(nothing.readable(&[]).is_empty());
+        assert!(nothing.cargo_configs().is_empty());
         assert!(nothing.cargo_credentials().is_empty());
 
         let rustup = dir.path().join(".rustup");
@@ -570,7 +593,7 @@ mod tests {
             rustup_home: Some(rustup.clone()),
         };
         assert_eq!(RustToolchain::locate(None, None, home), only_rustup);
-        assert_eq!(only_rustup.homes(), [rustup.as_path()]);
+        assert_eq!(only_rustup.readable(&[]), std::slice::from_ref(&rustup));
 
         // Cargo doesn't fall back to its default home when its variable names another.
         std::fs::create_dir(dir.path().join(".cargo")).unwrap();
@@ -584,6 +607,97 @@ mod tests {
                 "{var:?} isn't a folder at an absolute path"
             );
         }
+    }
+
+    #[test]
+    fn of_cargos_home_only_its_config_files_are_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cargo, rustup) = (dir.path().join(".cargo"), dir.path().join(".rustup"));
+        for folder in [&cargo, &rustup] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        for name in ["bin", "registry", "git"] {
+            std::fs::create_dir(cargo.join(name)).unwrap();
+        }
+        for name in ["credentials.toml", "credentials", "env", ".crates.toml"] {
+            std::fs::write(cargo.join(name), "").unwrap();
+        }
+        let rust = RustToolchain::locate(None, None, Some(dir.path()));
+        assert_eq!(
+            rust.readable(&[]),
+            std::slice::from_ref(&rustup),
+            "nothing of a Cargo home without a config file"
+        );
+
+        let (config, legacy) = (cargo.join("config.toml"), cargo.join("config"));
+        std::fs::create_dir(&legacy).unwrap();
+        assert!(
+            rust.cargo_configs().is_empty(),
+            "a folder isn't a config file"
+        );
+        std::fs::remove_dir(&legacy).unwrap();
+        for file in [&config, &legacy] {
+            std::fs::write(file, "").unwrap();
+        }
+        assert_eq!(rust.cargo_configs(), [config.clone(), legacy.clone()]);
+        assert_eq!(rust.readable(&[]), [config, legacy, rustup]);
+        assert_eq!(
+            rust.cargo_credentials(),
+            [cargo.join("credentials.toml"), cargo.join("credentials")]
+        );
+    }
+
+    #[test]
+    fn no_toolchain_grant_is_or_holds_cargos_home_or_overlaps_a_denied_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let rust = dir.path().join("rust");
+        let cargo = rust.join("cargo");
+        std::fs::create_dir_all(&cargo).unwrap();
+        let config = cargo.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let with_rustup = |rustup_home: &Path| RustToolchain {
+            cargo_home: Some(cargo.clone()),
+            rustup_home: Some(rustup_home.to_path_buf()),
+        };
+
+        // A Rustup home that is Cargo's, or holds it, would grant Cargo's credential files.
+        let uppercase = PathBuf::from(rust.to_string_lossy().to_uppercase());
+        for rustup in [&cargo, &rust, &uppercase] {
+            assert_eq!(
+                with_rustup(rustup).readable(&[]),
+                std::slice::from_ref(&config),
+                "{rustup:?} is or holds Cargo's home, regardless of case"
+            );
+        }
+        let inner = cargo.join("rustup");
+        assert_eq!(
+            with_rustup(&inner).readable(&[]),
+            [config.clone(), inner],
+            "a Rustup home in Cargo's holds neither Cargo's home nor its credential files"
+        );
+
+        let rustup = dir.path().join("rustup");
+        let toolchain = with_rustup(&rustup);
+        assert_eq!(toolchain.readable(&[]), [config.clone(), rustup.clone()]);
+        let ssh = rustup.join(".ssh");
+        assert_eq!(
+            toolchain.readable(std::slice::from_ref(&ssh)),
+            std::slice::from_ref(&config),
+            "a grant that holds a denied path"
+        );
+        let uppercase_config = PathBuf::from(config.to_string_lossy().to_uppercase());
+        for denied in [&config, &uppercase_config] {
+            assert_eq!(
+                toolchain.readable(std::slice::from_ref(denied)),
+                std::slice::from_ref(&rustup),
+                "a grant that is a denied path, regardless of case"
+            );
+        }
+        let everything = [dir.path().to_path_buf()];
+        assert!(
+            toolchain.readable(&everything).is_empty(),
+            "grants that lie in a denied folder"
+        );
     }
 
     #[test]

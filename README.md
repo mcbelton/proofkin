@@ -4520,14 +4520,16 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   `~/.proofkin`, ...): for Copilot wherever the sandbox reports the `denied_paths`
   capability (Linux, macOS, and Windows with Copilot CLI 1.0.112+ on a current Windows
   build), and on every platform for Claude.
-- **The Rust toolchain readable** (Copilot): the model's shell may read Cargo's home
-  (`CARGO_HOME`, else `~/.cargo`: its `config.toml`, `bin` and registry) and Rustup's
-  (`RUSTUP_HOME`, else `~/.rustup`), each where it exists, so Cargo can build and test code
-  whose dependencies are cached, on Windows too. Writes there stay limited to Cargo's
-  caches. Cargo's credential files (`credentials.toml` and `credentials` in its home, which
-  hold registry tokens) stay unreadable: they are denied wherever the sandbox reports
-  `denied_paths`, and where it doesn't, a toolchain home that holds them or a credential
-  folder above isn't made readable.
+- **Only what Cargo needs of the Rust toolchain** (Copilot): of Cargo's home the Copilot CLI
+  itself grants only `bin` (read-only) and the registry, git store and lock files
+  (read-write). Proofkin adds read-only grants for Cargo's config files (`config.toml` and
+  the older `config`, in `CARGO_HOME`, else `~/.cargo`) and for Rustup's home
+  (`RUSTUP_HOME`, else `~/.rustup`), whose toolchains the Rustup proxies in Cargo's `bin`
+  run, each where it exists, so Cargo can build and test code whose dependencies are
+  cached, on Windows too. Cargo's home itself is never granted, so neither are its
+  credential files (`credentials.toml` and `credentials`, which hold registry tokens), and
+  they are also denied wherever the sandbox reports `denied_paths`. Either way, no grant
+  is or holds Cargo's home, or is, holds or lies in a credential folder or file above.
 - **Fails closed**: if a host has no sandbox, Copilot tasks drop the shell tool (printed
   as `copilot: no OS sandbox on this host`) and Claude tasks fail rather than run
   unsandboxed. Run `copilot update` so Proofkin can check sandbox support at startup.
