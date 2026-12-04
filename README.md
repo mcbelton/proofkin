@@ -539,6 +539,13 @@ to start it again. **Delete** removes the worker and its identity.
   (90) are removed. With no options it shows the memory; `--off` clears it. It takes
   effect when the worker next starts.
 
+**Stand-in** (designed, not built yet): a personal AI assistant that answers for you in
+Microsoft Teams while you're away, from knowledge topics you choose, always labeled as an AI
+acting for you, or tells people their question is saved for you. When you're back, a digest
+shows what it answered and what's waiting. It runs on your own agent, with your own Microsoft
+365 sign-in. See [docs/stand-in.md](docs/stand-in.md), tracked in
+[#824](https://github.com/mcbelton/proofkin/issues/824).
+
 ## Internet P2P
 
 Agents connect with [iroh](https://iroh.computer):
@@ -3991,6 +3998,10 @@ results from your mail, meetings, files, Teams and people, and answers from Micr
 Copilot or your organization's agents. This section goes from a tenant without it to a first
 question or plan. The sections it links to have the details.
 
+The [stand-in](docs/stand-in.md) (designed, not built yet; tracked in
+[#824](https://github.com/mcbelton/proofkin/issues/824)) is to use Work IQ to answer for you in
+your Teams chats while you're away, labeled as AI, from the topics you choose.
+
 ### 1. Your admin sets it up (once per tenant)
 
 Choose how agents connect:
@@ -4751,6 +4762,7 @@ Workflow for a change:
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
+- [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))
 - [scripts/p2p.ps1](scripts/p2p.ps1): doctor / build / test / demo / live-test helper
 - [scripts/live_test.py](scripts/live_test.py): live internet test: 4 agents found by key, allowlist, 2 accounts, real Copilot
 - [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit
