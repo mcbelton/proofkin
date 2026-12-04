@@ -92,8 +92,13 @@ const CARGO_CREDENTIALS: &[&str] = &["credentials.toml", "credentials"];
 /// Cargo's config files in its home: `config.toml`, and `config`, its name before Cargo 1.39.
 const CARGO_CONFIGS: &[&str] = &["config.toml", "config"];
 
-/// Where this machine's Rust toolchain lives: Cargo's home (its config, `bin`, caches and
-/// credentials) and Rustup's (the toolchains the Rustup proxies in Cargo's `bin` run).
+/// The folders in Cargo's home that hold the sources of the crates it downloaded, as the names
+/// on the way to each: crates from registries, and checkouts of git dependencies.
+const CARGO_SOURCES: &[&[&str]] = &[&["registry", "src"], &["git", "checkouts"]];
+
+/// Where this machine's Rust toolchain lives: Cargo's home (its config, `bin`, caches,
+/// dependency sources and credentials) and Rustup's (the toolchains the Rustup proxies in
+/// Cargo's `bin` run).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RustToolchain {
     /// `CARGO_HOME`, else `~/.cargo`, where it exists.
@@ -128,13 +133,28 @@ impl RustToolchain {
     /// What a sandboxed shell must read of this toolchain to run Cargo that the Copilot CLI
     /// doesn't grant by itself (it grants Cargo's `bin`, registry and git store, not the rest
     /// of Cargo's home): Cargo's config files, and Rustup's home, whose settings and
-    /// toolchains the Rustup proxies in Cargo's `bin` read. Never a path that is or holds
-    /// Cargo's home, so Cargo's credential files are never granted, nor one that is, holds or
-    /// lies in a `denied` path: no grant relies on a sandbox letting a denial inside it win,
-    /// or opens a credential where the sandbox can't deny paths.
+    /// toolchains the Rustup proxies in Cargo's `bin` read. And, whatever the CLI grants, the
+    /// sources of the crates Cargo downloaded ([`Self::cargo_sources`]), so a model can read
+    /// its project's dependencies. Never a path that is or holds Cargo's home, so Cargo's
+    /// credential files are never granted, nor one that is, holds or lies in a `denied` path:
+    /// no grant relies on a sandbox letting a denial inside it win, or opens a credential
+    /// where the sandbox can't deny paths.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
         let mut paths = self.cargo_configs();
+        paths.extend(self.cargo_sources());
         paths.extend(self.rustup_home.clone());
+        self.granted(paths, denied)
+    }
+
+    /// The sources of the crates Cargo downloaded that [`Self::readable`] grants: what a
+    /// model may read, not write, of its project's dependencies outside its workspace.
+    pub fn dependency_sources(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
+        self.granted(self.cargo_sources(), denied)
+    }
+
+    /// Of `paths`, those that neither are nor hold Cargo's home, and neither are, hold nor
+    /// lie in a `denied` path.
+    fn granted(&self, mut paths: Vec<PathBuf>, denied: &[PathBuf]) -> Vec<PathBuf> {
         paths.retain(|path| {
             let holds_cargo = self
                 .cargo_home
@@ -151,6 +171,26 @@ impl RustToolchain {
     /// Cargo's config files that exist in its home.
     pub fn cargo_configs(&self) -> Vec<PathBuf> {
         self.in_cargo_home(CARGO_CONFIGS, Path::is_file)
+    }
+
+    /// The folders in Cargo's home that hold the sources of the crates it downloaded
+    /// (`registry/src` and `git/checkouts`) where each name on the way from its home is a
+    /// real folder, not a link: a shell that may write Cargo's registry can't make a grant
+    /// of one lead elsewhere, to Cargo's home say.
+    pub fn cargo_sources(&self) -> Vec<PathBuf> {
+        let Some(home) = &self.cargo_home else {
+            return Vec::new();
+        };
+        CARGO_SOURCES
+            .iter()
+            .filter_map(|names| {
+                names.iter().try_fold(home.clone(), |path, name| {
+                    let path = path.join(name);
+                    let folder = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+                    folder.then_some(path)
+                })
+            })
+            .collect()
     }
 
     /// Cargo's credential files that exist in its home.
@@ -190,13 +230,28 @@ fn toolchain_home(var: Option<&OsStr>, home: Option<&Path>, default: &str) -> Op
 #[derive(Debug, Clone)]
 pub struct Workspace {
     root: PathBuf,
+    /// Folders outside it that reads may be in too, canonicalized ([`Self::with_readable`]).
+    readable: Vec<PathBuf>,
 }
 
 impl Workspace {
     pub fn new(dir: &Path) -> std::io::Result<Self> {
         Ok(Self {
             root: std::fs::canonicalize(dir)?,
+            readable: Vec::new(),
         })
+    }
+
+    /// This workspace, whose reads may also be in `folders`: [`Self::check_read`] (and so
+    /// [`Self::check_command`]) allows a path that lies in one, after resolving `..` and
+    /// symlinks, unless it names a credential file. Writes stay in the workspace. A folder
+    /// that can't be resolved is left out.
+    pub fn with_readable(mut self, folders: &[PathBuf]) -> Self {
+        self.readable = folders
+            .iter()
+            .filter_map(|folder| std::fs::canonicalize(folder).ok())
+            .collect();
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -207,9 +262,22 @@ impl Workspace {
     pub fn check_read(&self, path: &str) -> Option<String> {
         let rel = match self.relative(path) {
             Ok(rel) => rel,
-            Err(reason) => return Some(reason),
+            Err(reason) => match self.in_readable(path) {
+                Some(rel) => rel,
+                None => return Some(reason),
+            },
         };
         is_sensitive(&rel).then(|| format!("{path} may contain credentials"))
+    }
+
+    /// `path` relative to the folder outside the workspace that it lies in and reads may be
+    /// in ([`Self::with_readable`]), after resolving `..` and symlinks; `None` if it lies in
+    /// none.
+    fn in_readable(&self, path: &str) -> Option<PathBuf> {
+        let resolved = resolve(&self.root, Path::new(path))?;
+        self.readable
+            .iter()
+            .find_map(|folder| resolved.strip_prefix(folder).ok().map(Path::to_path_buf))
     }
 
     /// Why writing `path` is refused, or `None` if allowed.
@@ -246,8 +314,8 @@ impl Workspace {
     }
 
     /// Why the shell command `text` is refused, or `None`. Best effort only: it
-    /// catches plain URLs, paths outside the workspace and credential files named
-    /// in the command, not obfuscated ones, so it is no sandbox.
+    /// catches plain URLs, paths outside the workspace (and the folders reads may be in)
+    /// and credential files named in the command, not obfuscated ones, so it is no sandbox.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -698,6 +766,139 @@ mod tests {
             toolchain.readable(&everything).is_empty(),
             "grants that lie in a denied folder"
         );
+    }
+
+    /// A Cargo home at `cargo` as Cargo leaves it: its `bin`, its registry (index, downloaded
+    /// crates and their sources) and git store (clones and checkouts), its config and its
+    /// credential files. Returns a source file of a crate from the registry and of one from a
+    /// git checkout.
+    fn cargo_home_at(cargo: &Path) -> (PathBuf, PathBuf) {
+        let registry = cargo.join("registry");
+        let from_registry = registry
+            .join("src")
+            .join("index.crates.io-0123")
+            .join("dep-1.0.0");
+        let from_git = cargo
+            .join("git")
+            .join("checkouts")
+            .join("dep-0123")
+            .join("abc1234");
+        for folder in [
+            &from_registry,
+            &from_git,
+            &cargo.join("bin"),
+            &registry.join("index"),
+            &registry.join("cache"),
+            &cargo.join("git").join("db"),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for name in ["config.toml", "credentials.toml", "credentials", "env"] {
+            std::fs::write(cargo.join(name), "").unwrap();
+        }
+        let files = (from_registry.join("lib.rs"), from_git.join("lib.rs"));
+        for file in [&files.0, &files.1] {
+            std::fs::write(file, "pub fn dep() {}\n").unwrap();
+        }
+        files
+    }
+
+    #[test]
+    fn of_cargos_home_the_sources_of_its_crates_are_readable_not_writable_wherever_it_is() {
+        let (home, moved, ws) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (default_cargo, moved_cargo) = (home.path().join(".cargo"), moved.path().join("cargo"));
+        // CARGO_HOME unset: Cargo's home is ~/.cargo. Set: it is where it says, and the other
+        // one isn't Cargo's.
+        for (var, cargo, other) in [
+            (None, &default_cargo, &moved_cargo),
+            (Some(moved_cargo.as_os_str()), &moved_cargo, &default_cargo),
+        ] {
+            let (from_registry, from_git) = cargo_home_at(cargo);
+            cargo_home_at(other);
+            let rust = RustToolchain::locate(var, None, Some(home.path()));
+            let sources = [
+                cargo.join("registry").join("src"),
+                cargo.join("git").join("checkouts"),
+            ];
+            assert_eq!(rust.cargo_sources(), sources);
+            assert_eq!(
+                rust.readable(&[]),
+                [vec![cargo.join("config.toml")], sources.to_vec()].concat()
+            );
+            let denied = rust.cargo_credentials();
+            assert_eq!(rust.dependency_sources(&denied), sources);
+            assert!(
+                rust.dependency_sources(std::slice::from_ref(cargo))
+                    .is_empty(),
+                "sources that lie in a denied folder"
+            );
+
+            let w = Workspace::new(ws.path())
+                .unwrap()
+                .with_readable(&rust.dependency_sources(&denied));
+            for path in [&from_registry, &from_git, &sources[0], &sources[1]] {
+                let path = path.to_str().unwrap();
+                assert_eq!(w.check_read(path), None, "{path} should be readable");
+                assert_eq!(w.check_command(&format!("cat {path}")), None, "{path}");
+                assert!(w.check_write(path).is_some(), "{path} isn't writable");
+                let patch = format!("*** Update File: {path}\n");
+                assert!(w.check_patch(&patch).is_some(), "{path} isn't patched");
+            }
+            for path in [
+                cargo.clone(),
+                cargo.join("credentials.toml"),
+                cargo.join("credentials"),
+                cargo.join("config.toml"),
+                cargo.join("env"),
+                cargo.join("bin"),
+                cargo.join("registry"),
+                cargo.join("registry").join("index"),
+                cargo.join("registry").join("cache"),
+                cargo.join("git").join("db"),
+                sources[0].join("..").join("..").join("credentials.toml"),
+                from_registry.with_file_name(".env"),
+                other.join("registry").join("src"),
+            ] {
+                let path = path.to_str().unwrap();
+                assert!(
+                    w.check_read(path).is_some(),
+                    "{path} should not be readable"
+                );
+                let command = format!("cat {path}");
+                assert!(w.check_command(&command).is_some(), "{command}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_folder_of_cargos_home_isnt_read_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let (home, ws) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cargo = home.path().join(".cargo");
+        let (from_registry, _) = cargo_home_at(&cargo);
+        let rust = RustToolchain::locate(None, None, Some(home.path()));
+        let w = Workspace::new(ws.path())
+            .unwrap()
+            .with_readable(&rust.dependency_sources(&[]));
+        // A link in a source folder that leads out of it, to Cargo's credentials say.
+        let link = from_registry.with_file_name("token.rs");
+        symlink(cargo.join("credentials.toml"), &link).unwrap();
+        assert!(w.check_read(link.to_str().unwrap()).is_some());
+
+        // Source folders that are links, or lie behind one, to Cargo's home or elsewhere.
+        let (registry_src, git) = (cargo.join("registry").join("src"), cargo.join("git"));
+        std::fs::rename(&registry_src, home.path().join("src")).unwrap();
+        symlink(&cargo, &registry_src).unwrap();
+        std::fs::rename(&git, home.path().join("git")).unwrap();
+        symlink(home.path().join("git"), &git).unwrap();
+        assert!(rust.cargo_sources().is_empty());
+        assert!(rust.dependency_sources(&[]).is_empty());
+        assert_eq!(rust.readable(&[]), [cargo.join("config.toml")]);
     }
 
     #[test]

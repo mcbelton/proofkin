@@ -1,12 +1,70 @@
 //! The parts of Cargo's manifests and lockfile used to report dependency changes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::LazyLock;
 
+use anyhow::{Context, Result, bail};
 use regex::Regex;
+
+use crate::profile::INHERITED_CREDENTIAL_VARS;
 
 pub(crate) const LOCK: &str = "Cargo.lock";
 pub(crate) const MISSING_UPDATE: &str = "Cargo.lock wasn't updated: add `deps` to `verify=`";
+
+/// A digest of the Cargo manifests in `dir`: of the path and contents of each `Cargo.toml`
+/// that git tracks there or would (an untracked one that isn't ignored), so it changes when
+/// one is changed, added or removed. A manifest that isn't a file counts by what it is.
+pub(crate) async fn manifests_digest(dir: &Path) -> Result<String> {
+    let mut git = tokio::process::Command::new("git");
+    git.arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(glob)**/Cargo.toml",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for var in INHERITED_CREDENTIAL_VARS {
+        git.env_remove(var);
+    }
+    let out = git
+        .output()
+        .await
+        .context("running git (is it installed and on PATH?)")?;
+    if !out.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let paths: BTreeSet<&str> = listed.split('\0').filter(|p| !p.is_empty()).collect();
+    let mut manifests = String::new();
+    for path in paths {
+        let path_in = dir.join(path);
+        let contents = match tokio::fs::metadata(&path_in).await {
+            // Only a file is read: never a pipe or a device a link leads to.
+            Ok(found) if found.is_file() => match tokio::fs::read(&path_in).await {
+                Ok(bytes) => crate::evidence::sha256_hex(&bytes),
+                Err(error) => format!("can't be read: {:?}", error.kind()),
+            },
+            Ok(_) => "not a file".to_owned(),
+            Err(error) => format!("can't be read: {:?}", error.kind()),
+        };
+        manifests += &format!("{path}\0{contents}\n");
+    }
+    Ok(crate::evidence::sha256_hex(manifests.as_bytes()))
+}
 
 /// Cargo writes names and versions as plain quoted strings in each package table.
 fn packages(lock: &str) -> BTreeMap<&str, BTreeSet<&str>> {

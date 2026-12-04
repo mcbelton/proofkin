@@ -532,7 +532,7 @@ pub(crate) async fn run_built_in_reporting(
     mut progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
     if name == crate::spec::DEPS {
-        return refresh_cargo_lock(dir, timeout, progress).await;
+        return refresh_cargo_lock(dir, None, timeout, progress).await;
     }
     progress(CheckProgress::Starting);
     let started = Instant::now();
@@ -555,20 +555,47 @@ pub(crate) async fn run_built_in_reporting(
     }
 }
 
-async fn refresh_cargo_lock(
+/// Runs the built-in check `deps` in `dir`. It says what changed in `Cargo.lock` since it was
+/// `since` ([`cargo_lock`]) if that is given, else since just before it ran: in a task, the
+/// model's own checks may have run it first.
+pub(crate) async fn refresh_cargo_lock(
     dir: &Path,
+    since: Option<&str>,
+    timeout: Duration,
+    progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    let slots = CheckSlots::for_user();
+    refresh_cargo_lock_in(slots.as_ref(), dir, since, timeout, progress)
+        .await
+        .0
+}
+
+/// What `dir`'s `Cargo.lock` says, if it is a file that can be read.
+pub(crate) async fn cargo_lock(dir: &Path) -> Option<String> {
+    read_cargo_lock(&dir.join(crate::cargo_deps::LOCK))
+        .await
+        .ok()
+}
+
+/// Runs the built-in check `deps` in `dir` (Cargo updates `Cargo.lock`, which it reports the
+/// changes to, since `since` if given) in a slot of `slots`, with how long it waited for the
+/// slot.
+pub(crate) async fn refresh_cargo_lock_in(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    since: Option<&str>,
     timeout: Duration,
     mut progress: impl FnMut(CheckProgress),
-) -> CheckResult {
+) -> (CheckResult, Option<Duration>) {
     use crate::cargo_deps::{LOCK, lock_changes};
     use crate::spec::DEPS;
 
     const COMMAND: &str = "cargo metadata --format-version 1";
     let path = dir.join(LOCK);
-    let before = match read_cargo_lock(&path).await {
-        Ok(before) => before,
+    let read = match read_cargo_lock(&path).await {
+        Ok(read) => read,
         Err(error) => {
-            return check_result(
+            let result = check_result(
                 DEPS,
                 COMMAND,
                 None,
@@ -576,13 +603,16 @@ async fn refresh_cargo_lock(
                 &format!("could not read {LOCK}: {error}"),
                 output_tail,
             );
+            return (result, None);
         }
     };
-    let (mut result, _) = run_check_reporting(DEPS, COMMAND, dir, timeout, &mut progress).await;
+    let before = since.unwrap_or(&read);
+    let (mut result, waited) =
+        run_check_in(slots, DEPS, COMMAND, dir, timeout, &mut progress).await;
     match read_cargo_lock(&path).await {
         Ok(after) if result.passed || after != before => {
             let changes = tail(
-                &crate::redact::redact(&lock_changes(&before, &after)).0,
+                &crate::redact::redact(&lock_changes(before, &after)).0,
                 OUTPUT_TAIL,
             );
             progress(CheckProgress::CargoLock(changes.clone()));
@@ -604,7 +634,7 @@ async fn refresh_cargo_lock(
         }
         _ => {}
     }
-    result
+    (result, waited)
 }
 
 async fn read_cargo_lock(path: &Path) -> std::io::Result<String> {

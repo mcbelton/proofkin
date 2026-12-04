@@ -77,6 +77,10 @@ enum Command {
         /// A check, as NAME=COMMAND.
         #[arg(long = "check")]
         checks: Vec<String>,
+        /// In a step checked with deps: what the workspace's Cargo manifests were when deps
+        /// last ran in the task, or when it started. A check after one changed runs deps first.
+        #[arg(long)]
+        deps: Option<String>,
     },
     /// Sign agent profiles in/out of Copilot, Claude and Codex (each profile has its own accounts).
     #[command(subcommand)]
@@ -2464,8 +2468,8 @@ async fn main() -> Result<ExitCode> {
             limit,
             json,
         }) => run_audit(&profile.name, limit, json),
-        Some(Command::TaskChecks { dir, checks }) => {
-            proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?).await
+        Some(Command::TaskChecks { dir, checks, deps }) => {
+            proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?, deps).await
         }
         None => return run_agent(cli.run).await,
     }?;

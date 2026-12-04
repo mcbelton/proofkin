@@ -7077,6 +7077,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             (used, attempts),
                             check_timeout,
                             None,
+                            None,
                         )
                         .await;
                     if results[0].passed {
@@ -7107,6 +7108,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         &checks,
                         (used, attempts),
                         check_timeout,
+                        None,
                         baseline,
                     )
                     .await;
@@ -7684,6 +7686,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         memory.recall(task, |labels| self.may_have(id, labels))
     }
 
+    /// Runs `checks` in `workspace`, `deps` first. `lock` is what `Cargo.lock` was when the task
+    /// started or `deps` last passed in it, if known: `deps` says what changed since, including
+    /// what the model's own checks changed by running it first.
     #[allow(clippy::too_many_arguments)]
     async fn run_task_checks(
         &self,
@@ -7693,6 +7698,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         checks: &[(&String, Option<&String>)],
         attempt: (u32, u32),
         timeout: Duration,
+        lock: Option<&str>,
         mut baseline: Option<CheckBaseline<'_>>,
     ) -> (Vec<CheckResult>, Vec<String>) {
         let (used, attempts) = attempt;
@@ -7756,6 +7762,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     run_check_reporting(name, command, workspace, timeout, report)
                         .await
                         .0
+                }
+                None if is_deps(name) => {
+                    crate::evidence::refresh_cargo_lock(workspace, lock, timeout, report).await
                 }
                 None => run_built_in_reporting(name, workspace, timeout, report).await,
             };
@@ -7837,11 +7846,26 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let _workspace = worktree
             .as_ref()
             .map(|wt| self.workspaces.worktree(&wt.path, leftovers));
+        // In a step checked with deps, the model's checks update Cargo.lock first once a
+        // manifest differs from what it is at the start, before any earlier work is applied.
+        let deps = task.checks.iter().any(|name| name == crate::spec::DEPS);
+        let manifests = if deps && self.task_checks.is_some() {
+            Some(crate::checks_mcp::manifests(&ctx.workspace).await)
+        } else {
+            None
+        };
         // Earlier work that no longer applies as it is (the repository moved on since it was
         // made) is merged onto the worktree's commit, its conflicts left for the model.
         let applied = match (&task.patch, &worktree) {
             (Some(patch), Some(wt)) => wt.apply(patch).await?,
             _ => crate::worktree::Applied::default(),
+        };
+        // What the runtime's deps says changed in Cargo.lock is since the work started, or deps
+        // last passed: the model's checks may have updated it already.
+        let mut lock = if deps {
+            crate::evidence::cargo_lock(&ctx.workspace).await
+        } else {
+            None
         };
         // (name, owner command); built-in checks have no command.
         let checks: Vec<(&String, Option<&String>)> = task
@@ -7873,7 +7897,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         {
             ctx.mcp.insert(
                 crate::checks_mcp::SERVER.to_owned(),
-                crate::checks_mcp::server(program, &ctx.workspace, &commands)?,
+                crate::checks_mcp::server(
+                    program,
+                    &ctx.workspace,
+                    &commands,
+                    manifests.as_deref(),
+                )?,
             );
         }
         // A Work IQ server becomes this task's own address on this machine, with a bearer
@@ -8231,9 +8260,15 @@ Your task:
                     let why = with_task_notes(why, &updates);
                     bail!("{why}");
                 }
+                let base = wt.base.clone();
                 if let Some((note, conflicts)) =
                     self.update_task_base(id, task_id, share, wt).await?
                 {
+                    // The repository's newer commits may have changed Cargo.lock too: deps then
+                    // says only what it changes itself.
+                    if wt.base != base {
+                        lock = None;
+                    }
                     updates.push(note);
                     if !conflicts.is_empty() {
                         let named = conflicts_named(&conflicts);
@@ -8298,6 +8333,7 @@ Your task:
                     &checks,
                     (used, attempts),
                     CHECK_TIMEOUT,
+                    lock.as_deref(),
                     Some(baseline),
                 )
                 .await;
@@ -8323,6 +8359,17 @@ Your task:
                         check: result.into(),
                     },
                 );
+            }
+            // The next attempt's deps says what changed since this one passed. The model's next
+            // run updates Cargo.lock first only after a manifest changes from what it is now.
+            if results
+                .iter()
+                .any(|r| r.name == crate::spec::DEPS && r.passed)
+            {
+                lock = crate::evidence::cargo_lock(&ctx.workspace).await;
+                if let Some(server) = ctx.mcp.get_mut(crate::checks_mcp::SERVER) {
+                    crate::checks_mcp::deps_passed(server, &ctx.workspace).await;
+                }
             }
             let passed = results.iter().all(|r| !r.blocks(defer_to_ci));
             failed_before = results

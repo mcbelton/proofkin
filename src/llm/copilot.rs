@@ -141,16 +141,24 @@ impl SandboxSupport {
 /// (plus temp and tool caches), have no network, can't ask to run outside it, and
 /// (where the backend enforces it) can't read the home folder's credential stores or
 /// Cargo's credential files. Of the Rust toolchain they may read what the CLI grants
-/// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files and
-/// Rustup's home, but not Cargo's home itself. The MCP servers a task may use (its folder
-/// owner's, and the one that runs the task's checks) run outside it, with the owner's
-/// rights, as at the other access levels and as the checks after the model do.
+/// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files, the
+/// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself.
+/// The MCP servers a task may use (its folder owner's, and the one that runs the task's
+/// checks) run outside it, with the owner's rights, as at the other access levels and as the
+/// checks after the model do.
 pub(crate) fn sandbox_config(deny_secrets: bool) -> SandboxConfig {
     sandbox_policy(
         deny_secrets,
         home_secret_paths(),
         &RustToolchain::from_env(),
     )
+}
+
+/// What the sandbox denies: the credential stores `secrets` and Cargo's credential files.
+fn denied_paths(secrets: Vec<PathBuf>, rust: &RustToolchain) -> Vec<PathBuf> {
+    let mut denied = secrets;
+    denied.extend(rust.cargo_credentials());
+    denied
 }
 
 /// [`sandbox_config`] with these credential stores and this toolchain. No path it grants
@@ -161,8 +169,7 @@ fn sandbox_policy(
     secrets: Vec<PathBuf>,
     rust: &RustToolchain,
 ) -> SandboxConfig {
-    let mut denied = secrets;
-    denied.extend(rust.cargo_credentials());
+    let denied = denied_paths(secrets, rust);
     let readable = rust.readable(&denied);
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
@@ -185,6 +192,25 @@ fn sandbox_policy(
         "userPolicy": policy,
     }))
     .expect("valid sandbox config")
+}
+
+/// The workspace `dir` of a task at `access`, as its permission checks see it. At `full`,
+/// whose shell runs in the sandbox, the model may also read, not write, the sources of its
+/// project's dependencies that the sandbox lets the shell read
+/// ([`RustToolchain::dependency_sources`], under the same denials): with its read and search
+/// tools, and in the paths its commands name.
+fn task_workspace(
+    dir: &Path,
+    access: Access,
+    secrets: Vec<PathBuf>,
+    rust: &RustToolchain,
+) -> std::io::Result<Workspace> {
+    let workspace = Workspace::new(dir)?;
+    if access < Access::Full {
+        return Ok(workspace);
+    }
+    let sources = rust.dependency_sources(&denied_paths(secrets, rust));
+    Ok(workspace.with_readable(&sources))
 }
 
 /// A private GitHub Copilot CLI instance (official `copilot-sdk` crate) for one
@@ -336,8 +362,13 @@ impl CopilotBackend {
         let policy = Arc::new(AccessPolicy {
             question_only: task.question_only,
             access,
-            workspace: Workspace::new(workspace)
-                .with_context(|| format!("opening workspace {}", workspace.display()))?,
+            workspace: task_workspace(
+                workspace,
+                access,
+                home_secret_paths(),
+                &RustToolchain::from_env(),
+            )
+            .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
@@ -2884,5 +2915,96 @@ mod tests {
             [moved_config, rustup]
         );
         assert_eq!(policy_paths(&config, "deniedPaths"), [ssh, moved_token]);
+    }
+
+    #[test]
+    fn the_model_may_read_the_sources_of_cargos_crates_only_and_not_write_them() {
+        let (home, moved, dir) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (ssh, rustup) = (home.path().join(".ssh"), home.path().join(".rustup"));
+        std::fs::create_dir(&rustup).unwrap();
+        // CARGO_HOME unset (~/.cargo), and set to another folder.
+        let default_cargo = home.path().join(".cargo");
+        for (var, cargo) in [
+            (None, default_cargo.as_path()),
+            (Some(moved.path().as_os_str()), moved.path()),
+        ] {
+            let sources = [
+                cargo.join("registry").join("src"),
+                cargo.join("git").join("checkouts"),
+            ];
+            let crate_folder = sources[0].join("index.crates.io-0123").join("dep-1.0.0");
+            for folder in [
+                &crate_folder,
+                &sources[1],
+                &cargo.join("registry").join("cache"),
+            ] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let source = crate_folder.join("lib.rs");
+            let (cargo_config, token) = (cargo.join("config.toml"), cargo.join("credentials.toml"));
+            for file in [&source, &cargo_config, &token] {
+                std::fs::write(file, "").unwrap();
+            }
+            let rust = RustToolchain::locate(var, None, Some(home.path()));
+            let config = serde_json::to_value(sandbox_policy(true, vec![ssh.clone()], &rust));
+            let config = config.unwrap();
+            let [registry_src, checkouts] = sources.clone();
+            assert_eq!(
+                policy_paths(&config, "readonlyPaths"),
+                [
+                    cargo_config.clone(),
+                    registry_src,
+                    checkouts,
+                    rustup.clone()
+                ],
+                "Cargo's config, the sources of its crates and Rustup, never Cargo's home"
+            );
+            assert_eq!(
+                policy_paths(&config, "deniedPaths"),
+                [ssh.clone(), token.clone()]
+            );
+            assert!(policy_paths(&config, "readwritePaths").is_empty());
+
+            // The model's tools and commands may read the sources too, and only read them.
+            let ws = task_workspace(dir.path(), Access::Full, vec![ssh.clone()], &rust).unwrap();
+            let path = source.to_string_lossy().into_owned();
+            let read = |path: &str| json!({ "kind": "read", "path": path });
+            assert_eq!(refusal(Access::Full, &ws, Some(&Read), &read(&path)), None);
+            let folder = sources[1].to_string_lossy().into_owned();
+            assert_eq!(
+                refusal(Access::Full, &ws, Some(&Read), &read(&folder)),
+                None
+            );
+            let cat = json!({
+                "kind": "shell",
+                "fullCommandText": format!("cat {path}"),
+                "possiblePaths": [&path],
+                "possibleUrls": [],
+            });
+            assert_eq!(refusal(Access::Full, &ws, Some(&Shell), &cat), None);
+            let write = json!({ "kind": "write", "fileName": &path });
+            assert!(refusal(Access::Full, &ws, Some(&Write), &write).is_some());
+            for other in [
+                cargo.to_path_buf(),
+                token.clone(),
+                cargo_config.clone(),
+                cargo.join("registry").join("cache"),
+            ] {
+                let other = other.to_string_lossy().into_owned();
+                assert!(
+                    refusal(Access::Full, &ws, Some(&Read), &read(&other)).is_some(),
+                    "{other} should not be readable"
+                );
+            }
+
+            // Without a shell, and so without the sandbox, reads stay in the workspace.
+            let access = Access::WorkspaceWrite;
+            let ws = task_workspace(dir.path(), access, vec![ssh.clone()], &rust).unwrap();
+            assert!(refusal(access, &ws, Some(&Read), &read(&path)).is_some());
+        }
     }
 }
