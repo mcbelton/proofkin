@@ -465,7 +465,8 @@ impl Topic {
     }
 
     /// Fails unless the topic answers from topics of `profile`'s knowledge base, named one by
-    /// one (`all` would give it every topic, also those added later).
+    /// one (`all` would give it every topic, also those added later). A topic that exists but
+    /// can't be read passes here, so that the label check refuses it, saying why.
     fn check_knowledge(&self, profile: &Profile) -> Result<()> {
         ensure!(
             !self.knowledge.is_empty(),
@@ -473,12 +474,7 @@ impl Topic {
              list --profile {})",
             profile.name
         );
-        let known: Vec<String> = profile
-            .knowledge()
-            .list()
-            .into_iter()
-            .map(|topic| topic.name)
-            .collect();
+        let known = profile.knowledge().names();
         for topic in &self.knowledge {
             ensure!(
                 topic != "all",
@@ -569,13 +565,20 @@ impl Topic {
 
     /// Why the topic's knowledge holds Microsoft 365 content that askers who may only get
     /// content with `labels` may not get, if it does: the first of its knowledge base topics
-    /// in `kb` that holds content without label information, or with other labels. Knowledge
-    /// that isn't Microsoft 365 content, or that `kb` no longer has, holds none.
+    /// in `kb` that holds content without label information, or with other labels, or that
+    /// can't be read, which might hold anything. Knowledge that isn't Microsoft 365 content,
+    /// or that `kb` no longer has, holds none.
     pub fn not_allowed(&self, kb: &KnowledgeBase, labels: &[String]) -> Option<NotAllowed> {
-        self.knowledge.iter().find_map(|knowledge| {
-            let mark = parse_mark(&kb.read(knowledge).ok()?)?;
-            mark_not_allowed(knowledge, &mark, labels)
-        })
+        self.knowledge
+            .iter()
+            .find_map(|knowledge| match kb.read_if_exists(knowledge) {
+                Ok(Some(text)) => mark_not_allowed(knowledge, &parse_mark(&text)?, labels),
+                Ok(None) => None,
+                Err(error) => Some(NotAllowed::Unreadable {
+                    knowledge: knowledge.clone(),
+                    error: format!("{error:#}"),
+                }),
+            })
     }
 
     /// The topic as `proofkin standin topic list` prints it: its name and what it covers,
@@ -668,8 +671,8 @@ fn add_topic_command(profile: &str) -> String {
     )
 }
 
-/// Why a topic's knowledge holds Microsoft 365 content the stand-in's askers may not get (see
-/// [`Topic::not_allowed`]).
+/// Why a topic's knowledge holds, or might hold, Microsoft 365 content the stand-in's askers
+/// may not get (see [`Topic::not_allowed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotAllowed {
     /// A knowledge base topic holds content without label information (`unknown`): its
@@ -685,10 +688,19 @@ pub enum NotAllowed {
         /// Those labels (`unlabeled` for content without a label).
         labels: Vec<String>,
     },
+    /// A knowledge base topic exists but couldn't be read (it isn't a file or isn't UTF-8,
+    /// say): it might hold any content, so no labels allow it.
+    Unreadable {
+        /// The knowledge base topic.
+        knowledge: String,
+        /// Why it couldn't be read.
+        error: String,
+    },
 }
 
 impl NotAllowed {
-    /// What the knowledge holds, in words.
+    /// What the knowledge holds, or why it counts as holding content askers may not get, in
+    /// words.
     pub fn describe(&self) -> String {
         match self {
             Self::NoLabelInformation { knowledge } => format!(
@@ -699,6 +711,10 @@ impl NotAllowed {
                 "the knowledge base topic '{knowledge}' holds Microsoft 365 content (labels: {}) \
                  that the stand-in's askers may not get",
                 labels.join(", ")
+            ),
+            Self::Unreadable { knowledge, error } => format!(
+                "the knowledge base topic '{knowledge}' couldn't be read ({error}), so it counts \
+                 as holding content the stand-in's askers may not get"
             ),
         }
     }
@@ -737,7 +753,7 @@ fn mark_not_allowed(knowledge: &str, mark: &[String], labels: &[String]) -> Opti
 
 /// `topic` as `topic list` and `show` print it (see [`Topic::describe`]), with a warning when
 /// its knowledge in `kb` holds Microsoft 365 content without label information or with labels
-/// other than `labels`: it only takes messages.
+/// other than `labels`, or can't be read: it only takes messages.
 fn describe_topic(topic: &Topic, kb: &KnowledgeBase, labels: &[String]) -> String {
     let mut text = topic.describe();
     if let Some(why) = topic.not_allowed(kb, labels) {
@@ -976,8 +992,9 @@ impl StandIn {
     }
 
     /// The topics whose knowledge in `kb` holds Microsoft 365 content the stand-in's askers
-    /// may not get, each with why (see [`Topic::not_allowed`]). They only take messages until
-    /// the labels allow that content or they get other knowledge.
+    /// may not get, or can't be read, each with why (see [`Topic::not_allowed`]). They only
+    /// take messages until the labels allow that content, their knowledge can be read, or
+    /// they get other knowledge.
     pub fn topics_not_allowed(&self, kb: &KnowledgeBase) -> Vec<(&Topic, NotAllowed)> {
         let labels = self.labels();
         self.topics
@@ -1014,8 +1031,8 @@ impl StandIn {
     /// What `proofkin standin show` prints: the configuration, the sensitivity labels its
     /// askers may get and the never-answer subjects included, with each topic (see
     /// [`Topic::describe`]) and a warning for each whose knowledge holds content they may not
-    /// get, then whether the stand-in would be active now, and if not, why and what changes
-    /// that.
+    /// get, or can't be read, then whether the stand-in would be active now, and if not, why
+    /// and what changes that.
     pub fn describe(&self, profile: &Profile) -> String {
         let name = &profile.name;
         let state = if self.enabled { "on" } else { "off" };
@@ -1071,11 +1088,11 @@ impl StandIn {
         text
     }
 
-    /// Adds `topic` once it passes [`Topic::check`] against `profile` and its knowledge holds
-    /// only Microsoft 365 content the stand-in's askers may get (see [`StandIn::labels`]),
-    /// whatever its mode, or replaces the topic of that name (whatever its case), keeping its
-    /// place and the fields this version doesn't know. Returns whether it replaced one; when
-    /// a check fails, nothing changes.
+    /// Adds `topic` once it passes [`Topic::check`] against `profile` and its knowledge can be
+    /// read and holds only Microsoft 365 content the stand-in's askers may get (see
+    /// [`StandIn::labels`]), whatever its mode, or replaces the topic of that name (whatever
+    /// its case), keeping its place and the fields this version doesn't know. Returns whether
+    /// it replaced one; when a check fails, nothing changes.
     pub fn add_topic(&mut self, profile: &Profile, mut topic: Topic) -> Result<bool> {
         topic.check(profile)?;
         self.check_labels(profile, &topic)?;
@@ -1098,15 +1115,20 @@ impl StandIn {
 
     /// Fails unless `topic`'s knowledge holds only Microsoft 365 content the stand-in's
     /// askers may get (see [`Topic::not_allowed`]), naming the knowledge base topic and the
-    /// labels, or saying it holds content without label information, which no labels allow.
+    /// labels, or saying it holds content without label information, which no labels allow,
+    /// or that it couldn't be read, and why, which counts as holding content they may not get.
     fn check_labels(&self, profile: &Profile, topic: &Topic) -> Result<()> {
         let allowed = self.labels();
         let Some(not_allowed) = topic.not_allowed(&profile.knowledge(), &allowed) else {
             return Ok(());
         };
         let why = not_allowed.describe();
-        let NotAllowed::Labels { labels, .. } = not_allowed else {
-            bail!("{why}. Give the topic other knowledge");
+        let labels = match not_allowed {
+            NotAllowed::Labels { labels, .. } => labels,
+            NotAllowed::NoLabelInformation { .. } => bail!("{why}. Give the topic other knowledge"),
+            NotAllowed::Unreadable { .. } => {
+                bail!("{why}. Try again once it can be read, or give the topic other knowledge")
+            }
         };
         let mut allow = union_labels(&allowed, &labels).join(",");
         if allow.contains(char::is_whitespace) {
@@ -1135,7 +1157,7 @@ impl StandIn {
 
     /// What `proofkin standin topic list` prints: how many topics the stand-in has and each
     /// one (see [`Topic::describe`]) with a warning when its knowledge holds Microsoft 365
-    /// content the stand-in's askers may not get, or how to add one.
+    /// content the stand-in's askers may not get, or can't be read, or how to add one.
     pub fn describe_topics(&self, profile: &Profile) -> String {
         let name = &profile.name;
         let mut text = match self.topics.len() {
@@ -2341,6 +2363,167 @@ mod tests {
             standin.topics_not_allowed(&kb),
             [(&standin.topics[1], unknown)]
         );
+    }
+
+    /// A topic can't answer from, or take messages about, a knowledge base topic that exists
+    /// but can't be read (a directory in its place, or a file that isn't UTF-8), whatever the
+    /// labels allow: it might hold any content. The refusal says that it couldn't be read and
+    /// why, and changes nothing; once it can be read, the topic is added.
+    #[test]
+    fn a_topic_refuses_knowledge_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        std::fs::create_dir(kb.dir().join("launch.md")).unwrap();
+        std::fs::write(kb.dir().join("notes.md"), b"\xff\xfe\x80").unwrap();
+        let mut standin = StandIn::default();
+        let wide = strings(&["General", "Public", "Confidential", "unlabeled"]);
+        standin.set_labels(&wide).unwrap();
+        standin.add_topic(&profile, topic("payments")).unwrap();
+        let from = |name: &str| Topic {
+            knowledge: strings(&["onboarding", name]),
+            ..topic(name)
+        };
+
+        for name in ["launch", "notes"] {
+            let error = format!("{:#}", kb.read_if_exists(name).unwrap_err());
+            assert!(!error.is_empty(), "{name}");
+            let refusal = format!(
+                "the knowledge base topic '{name}' couldn't be read ({error}), so it counts as \
+                 holding content the stand-in's askers may not get. Try again once it can be \
+                 read, or give the topic other knowledge"
+            );
+            let message = Topic {
+                mode: TopicMode::TakeMessage,
+                ..from(name)
+            };
+            for wrong in [from(name), message] {
+                let mut changed = standin.clone();
+                let refused = changed.add_topic(&profile, wrong).unwrap_err();
+                assert_eq!(refused.to_string(), refusal);
+                assert_eq!(changed, standin);
+            }
+        }
+
+        std::fs::remove_dir(kb.dir().join("launch.md")).unwrap();
+        marked(&profile, "launch", &["Confidential"]);
+        kb.write("notes", "Meeting notes.", "").unwrap();
+        for name in ["launch", "notes"] {
+            assert!(!standin.add_topic(&profile, from(name)).unwrap());
+        }
+        let added: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(added, ["payments", "launch", "notes"]);
+    }
+
+    /// A topic whose knowledge base topic can no longer be read (a directory in its place, or
+    /// a file that isn't UTF-8) counts as not allowed whatever the labels allow, since it
+    /// might hold any content: it only takes messages, and `topic list` and `show` say so and
+    /// why, until it can be read again.
+    #[test]
+    fn a_topic_whose_knowledge_cannot_be_read_only_takes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        let mut standin = StandIn::default();
+        standin.add_topic(&profile, topic("payments")).unwrap();
+        let practices = Topic {
+            knowledge: strings(&["onboarding", "team-practices"]),
+            ..topic("practices")
+        };
+        standin.add_topic(&profile, practices).unwrap();
+        let wide = strings(&["General", "Public", "Confidential", "unlabeled"]);
+        standin.set_labels(&wide).unwrap();
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+
+        let release = kb.dir().join("payments-release.md");
+        std::fs::remove_file(&release).unwrap();
+        std::fs::create_dir(&release).unwrap();
+        std::fs::write(kb.dir().join("team-practices.md"), b"\xff\xfe\x80").unwrap();
+        let why_unreadable = |knowledge: &str| {
+            let error = format!("{:#}", kb.read_if_exists(knowledge).unwrap_err());
+            assert!(!error.is_empty(), "{knowledge}");
+            error
+        };
+        let directory = why_unreadable("payments-release");
+        let not_utf8 = why_unreadable("team-practices");
+        let unreadable = |knowledge: &str, error: &str| NotAllowed::Unreadable {
+            knowledge: knowledge.to_owned(),
+            error: error.to_owned(),
+        };
+        let release_knowledge = unreadable("payments-release", &directory);
+        let practices_knowledge = unreadable("team-practices", &not_utf8);
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [
+                (&standin.topics[0], release_knowledge),
+                (&standin.topics[1], practices_knowledge),
+            ]
+        );
+        let warning = |knowledge: &str, error: &str| {
+            format!(
+                "  warning    it only takes messages: the knowledge base topic '{knowledge}' \
+                 couldn't be read ({error}), so it counts as holding content the stand-in's \
+                 askers may not get\n"
+            )
+        };
+        let payments = standin.topics[0].describe();
+        let practices = standin.topics[1].describe();
+        let topics = format!(
+            "{payments}{}{practices}{}",
+            warning("payments-release", &directory),
+            warning("team-practices", &not_utf8)
+        );
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has 2 topics\n{topics}")
+        );
+        let shown = standin.describe(&profile);
+        let indented: String = topics.lines().map(|line| format!("    {line}\n")).collect();
+        assert!(shown.contains(&indented), "{shown}");
+
+        std::fs::remove_dir(&release).unwrap();
+        for name in ["payments-release", "team-practices"] {
+            kb.write(name, "It can be read again.", "").unwrap();
+        }
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+        let listed = standin.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+    }
+
+    /// A topic whose knowledge base topic was removed holds nothing from it: once the
+    /// knowledge base topic with labels the stand-in no longer allows is removed, the topic
+    /// doesn't count as not allowed, and `topic list` and `show` give no warning.
+    #[test]
+    fn a_topic_whose_knowledge_was_removed_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        marked(&profile, "launch", &["Confidential"]);
+        let mut standin = StandIn::default();
+        let wide = strings(&["General", "Public", "Confidential"]);
+        standin.set_labels(&wide).unwrap();
+        let launch = Topic {
+            knowledge: strings(&["onboarding", "launch"]),
+            ..topic("launch")
+        };
+        standin.add_topic(&profile, launch).unwrap();
+        let narrow = strings(&["General", "Public"]);
+        standin.set_labels(&narrow).unwrap();
+        let confidential = NotAllowed::Labels {
+            knowledge: "launch".into(),
+            labels: strings(&["Confidential"]),
+        };
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [(&standin.topics[0], confidential)]
+        );
+
+        assert!(kb.remove("launch").unwrap());
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+        let listed = standin.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+        let shown = standin.describe(&profile);
+        assert!(!shown.contains("warning"), "{shown}");
     }
 
     /// Knowledge imported from Microsoft 365 keeps its sensitivity labels, `unknown` standing

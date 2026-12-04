@@ -4192,7 +4192,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, will follow your Outlook automatic replies; until Proofkin reads them, `auto` counts as not away |
 | `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
@@ -4204,7 +4204,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin labels <labels> --profile P` | Widens or narrows the sensitivity labels of the Microsoft 365 content its askers may get (`General,Public` by default), separated by commas: `unlabeled` allows content Work IQ says has no label. It says which topics only take messages now |
 | `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), and whether it answers (the default) or only takes messages for you. Lists are separated by commas |
 | `proofkin standin topic remove <name> --profile P` | Removes a topic |
-| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow |
+| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
@@ -4238,7 +4238,12 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   can't be turned off. Narrowing the labels keeps your topics. A topic whose knowledge now
   holds labels no longer allowed only takes messages, and `labels`, `topic list` and `show`
   say which topics and why, until you widen the labels again or give the topic other
-  knowledge.
+  knowledge. The limit fails closed: knowledge that exists but can't be read (a directory in
+  its place, a file that isn't UTF-8, or one being rewritten) might hold anything, so it
+  counts as holding content the labels don't allow, whatever they are. `topic add` refuses
+  it, saying that it couldn't be read and why, and a topic whose knowledge can no longer be
+  read only takes messages, which `labels`, `topic list` and `show` say, until it can be read
+  again. Knowledge you removed from the knowledge base holds nothing.
 - **Never-answer subjects.** A new stand-in never answers questions about compensation and
   pay, HR matters, legal matters, health, personal matters, and passwords and secrets: it
   takes a message for you instead. `never add` and `never remove` change the list, the

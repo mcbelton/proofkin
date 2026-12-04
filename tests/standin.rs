@@ -114,6 +114,24 @@ fn marked(home: &Path, name: &str, labels: &[&str]) {
     profile.knowledge().write(name, &text, "").unwrap();
 }
 
+/// Why `text` says, right after `before`, that alice's knowledge base topic `knowledge`
+/// couldn't be read: what comes between "the knowledge base topic '<knowledge>' couldn't be
+/// read (" and "), so it counts as holding content the stand-in's askers may not get", which
+/// must be there, on one line and not empty. The reason comes from the operating system, so
+/// tests don't spell it out.
+fn why_unreadable<'a>(text: &'a str, before: &str, knowledge: &str) -> &'a str {
+    let start = format!("{before}the knowledge base topic '{knowledge}' couldn't be read (");
+    let end = "), so it counts as holding content the stand-in's askers may not get";
+    let (_, rest) = text
+        .split_once(start.as_str())
+        .unwrap_or_else(|| panic!("no {start:?} in {text}"));
+    let (why, _) = rest
+        .split_once(end)
+        .unwrap_or_else(|| panic!("no {end:?} after {start:?} in {text}"));
+    assert!(!why.is_empty() && !why.contains('\n'), "{text}");
+    why
+}
+
 /// Without a standin.json, `show` prints the defaults (off, away auto, the label with the
 /// display name of the profile's Work IQ account, everyone, no escalation contact, 5 replies
 /// a day per asker and a 10-minute chat cooldown, no topics) and why the stand-in would not
@@ -787,6 +805,118 @@ fn narrowing_the_labels_keeps_the_topics_and_says_which_only_take_messages() {
     let listed = standin(home, &["topic", "list"]);
     assert!(!listed.contains("warning"), "{listed}");
     assert_eq!(config(home), before);
+}
+
+/// `topic add` refuses a topic whose knowledge base topic exists but can't be read (a
+/// directory in its place, or a file that isn't UTF-8), whatever its mode and the labels: it
+/// might hold any content. The error says that it couldn't be read and why, and nothing
+/// changes. Once it can be read, the topic is added.
+#[test]
+fn topic_add_refuses_knowledge_it_cannot_read() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    let kb = profile_dir(home).join("knowledge");
+    std::fs::create_dir(kb.join("launch.md")).unwrap();
+    std::fs::write(kb.join("notes.md"), b"\xff\xfe\x80").unwrap();
+    standin(home, &["labels", "General,Public,Confidential,unlabeled"]);
+    let knowledge = ["--knowledge", "team-practices"];
+    standin(home, &topic_add("budget", "Budget questions", &knowledge));
+    let before = config(home);
+
+    for name in ["launch", "notes"] {
+        let knowledge = format!("onboarding,{name}");
+        let add = topic_add(name, "What it holds", &["--knowledge", knowledge.as_str()]);
+        for mode in ["answer", "take-message"] {
+            let mut args = add.clone();
+            args.extend(["--mode", mode]);
+            let error = refused(home, &args);
+            let why = why_unreadable(&error, "", name);
+            let refusal = format!(
+                "the knowledge base topic '{name}' couldn't be read ({why}), so it counts as \
+                 holding content the stand-in's askers may not get. Try again once it can be \
+                 read, or give the topic other knowledge"
+            );
+            assert!(error.contains(&refusal), "{mode}: {error}");
+            assert_eq!(config(home), before, "{name} {mode} changed standin.json");
+        }
+    }
+
+    std::fs::remove_dir(kb.join("launch.md")).unwrap();
+    marked(home, "launch", &["Confidential"]);
+    std::fs::write(kb.join("notes.md"), "Meeting notes.\n").unwrap();
+    for name in ["launch", "notes"] {
+        let knowledge = format!("onboarding,{name}");
+        let add = topic_add(name, "What it holds", &["--knowledge", knowledge.as_str()]);
+        let out = standin(home, &add);
+        let added = format!("profile 'alice': added the stand-in topic '{name}'\n");
+        assert!(out.starts_with(&added), "{out}");
+    }
+    let file = config(home);
+    let names: Vec<&str> = file["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|topic| topic["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["budget", "launch", "notes"]);
+}
+
+/// A topic whose knowledge base topic can no longer be read (a file that isn't UTF-8, or a
+/// directory in its place) only takes messages, whatever the labels allow: `labels`, `topic
+/// list` and `show` say so and why, and the topics are kept. Once the knowledge base topic can
+/// be read again, or is removed (a removed one holds nothing), none of them warns.
+#[test]
+fn a_topic_only_takes_messages_while_its_knowledge_cannot_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    let payments = ["--knowledge", "payments-release"];
+    let about = "The payments release";
+    standin(home, &topic_add("payments", about, &payments));
+    let practices = ["--knowledge", "onboarding,team-practices"];
+    let about = "How the team works";
+    standin(home, &topic_add("practices", about, &practices));
+    let topics = config(home)["topics"].clone();
+    let kb = profile_dir(home).join("knowledge");
+    std::fs::write(kb.join("payments-release.md"), b"\xff\xfe\x80").unwrap();
+    std::fs::remove_file(kb.join("team-practices.md")).unwrap();
+    std::fs::create_dir(kb.join("team-practices.md")).unwrap();
+
+    let out = standin(home, &["labels", "General,Public,Confidential,unlabeled"]);
+    let only = |topic: &str| format!("the topic '{topic}' only takes messages: ");
+    let not_utf8 = why_unreadable(&out, &only("payments"), "payments-release");
+    let directory = why_unreadable(&out, &only("practices"), "team-practices");
+    assert_eq!(out.matches("only takes messages").count(), 2, "{out}");
+    let warning = |knowledge: &str, why: &str| {
+        format!(
+            "  warning    it only takes messages: the knowledge base topic '{knowledge}' \
+             couldn't be read ({why}), so it counts as holding content the stand-in's askers \
+             may not get\n"
+        )
+    };
+    let payments_warning = warning("payments-release", not_utf8);
+    let practices_warning = warning("team-practices", directory);
+    let listed = standin(home, &["topic", "list"]);
+    let flagged = format!("  tools      none\n{payments_warning}practices: How the team works\n");
+    assert!(listed.contains(&flagged), "{listed}");
+    assert!(listed.ends_with(&practices_warning), "{listed}");
+    assert_eq!(listed.matches("warning").count(), 2, "{listed}");
+    let shown = standin(home, &["show"]);
+    for line in [&payments_warning, &practices_warning] {
+        assert!(shown.contains(&format!("\n    {line}")), "{shown}");
+    }
+    assert_eq!(config(home)["topics"], topics);
+
+    std::fs::write(kb.join("payments-release.md"), "The payments release.\n").unwrap();
+    std::fs::remove_dir(kb.join("team-practices.md")).unwrap();
+    let out = standin(home, &["labels", "General,Public"]);
+    assert!(!out.contains("only takes messages"), "{out}");
+    let listed = standin(home, &["topic", "list"]);
+    assert!(!listed.contains("warning"), "{listed}");
+    let shown = standin(home, &["show"]);
+    assert!(!shown.contains("warning"), "{shown}");
+    assert_eq!(config(home)["topics"], topics);
 }
 
 /// A new stand-in never answers the default subjects: `never list` and `show` list them, and
