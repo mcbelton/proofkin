@@ -98,7 +98,9 @@ pub struct McpOrigin {
     pub values: BTreeMap<String, String>,
 }
 
-fn valid_tool(name: &str) -> bool {
+/// Whether `name` can name an MCP tool: letters, digits, '_', '-' and '.', at most 128
+/// characters.
+pub(crate) fn valid_tool(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name
