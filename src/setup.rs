@@ -127,10 +127,10 @@ pub async fn doctor(bridge: &Path) -> Result<bool> {
             let version =
                 tool_version(&cli, "--version").unwrap_or_else(|| cli.display().to_string());
             let version = version.trim_end_matches('.');
-            // It updates itself: a version ahead of this build's protocol can't be used.
+            // It updates itself, and COPILOT_CLI_PATH may pin an old one: its protocol, not
+            // its version, decides whether it (or another one here) can be used.
             match crate::llm::copilot::check_cli().await {
-                Ok((_, None)) => report(true, "copilot CLI", version),
-                Ok((_, Some(note))) => report(true, "copilot CLI", format!("{version}: {note}")),
+                Ok(check) => report(true, "copilot CLI", format!("{version}: {check}")),
                 Err(e) => report(false, "copilot CLI", format!("{version}: {e:#}")),
             }
         }

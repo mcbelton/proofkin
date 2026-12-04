@@ -7,21 +7,21 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use github_copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use github_copilot_sdk::hooks::{
+use copilot_sdk::handler::{PermissionHandler, PermissionResult};
+use copilot_sdk::hooks::{
     HookContext, PostToolUseInput, PostToolUseOutput, PreToolUseInput, PreToolUseOutput,
     SessionHooks,
 };
-use github_copilot_sdk::rpc::SandboxConfig;
-use github_copilot_sdk::session::Session;
-use github_copilot_sdk::session_events::UsageGetMetricsResult;
-use github_copilot_sdk::subscription::RecvErrorKind;
-use github_copilot_sdk::types::{
-    McpHttpServerConfig, McpServerConfig, McpStdioServerConfig, MessageOptions,
-    PermissionRequestData, PermissionRequestKind, RequestId, SessionConfig, SessionId,
+use copilot_sdk::rpc::SandboxConfig;
+use copilot_sdk::session::Session;
+use copilot_sdk::session_events::UsageGetMetricsResult;
+use copilot_sdk::subscription::RecvErrorKind;
+use copilot_sdk::types::{
+    CreateSessionOptions, McpHttpServerConfig, McpServerConfig, McpStdioServerConfig,
+    MessageOptions, PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
     SystemMessageConfig,
 };
-use github_copilot_sdk::{Client, ClientOptions};
+use copilot_sdk::{Client, ClientMode, ClientOptions, RuntimeConnection, SpawnedProcessOptions};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -93,11 +93,15 @@ const WORKIQ_QUESTION_SYSTEM: &str = concat!(
 );
 
 /// A chat question gets its own instructions in place of the CLI's system message.
-fn with_question_rules(config: SessionConfig, question_only: bool, workiq: bool) -> SessionConfig {
+fn with_question_rules(
+    options: CreateSessionOptions,
+    question_only: bool,
+    workiq: bool,
+) -> CreateSessionOptions {
     if !question_only {
-        return config;
+        return options;
     }
-    config.with_system_message(
+    options.with_system_message(
         SystemMessageConfig::new()
             .with_mode("replace")
             .with_content(if workiq {
@@ -183,7 +187,7 @@ fn sandbox_policy(
     .expect("valid sandbox config")
 }
 
-/// A private GitHub Copilot CLI instance (official `github-copilot-sdk` crate) for one
+/// A private GitHub Copilot CLI instance (official `copilot-sdk` crate) for one
 /// agent: its own `COPILOT_HOME`, its own token, and no fallback to the machine's
 /// signed-in user or inherited `GH_TOKEN`-style variables.
 pub struct CopilotBackend {
@@ -207,23 +211,12 @@ impl CopilotBackend {
         {
             env.push(("PATH".to_owned(), path));
         }
-        let remove: Vec<&str> = INHERITED_CREDENTIAL_VARS
-            .iter()
-            .copied()
-            .filter(|var| !env.iter().any(|(set, _)| set == var))
-            .collect();
-        let (client, _, note) = start_client(|program| {
-            ClientOptions::default()
-                .with_program(program.to_path_buf())
-                .with_env_remove(remove.clone())
-                .with_env(env.clone())
-                .with_github_token(creds.token.clone())
-                .with_use_logged_in_user(false)
-        })
-        .await?;
-        if let Some(note) = note {
+        let started =
+            start_client(|program| client_options(program, &env, Some(&creds.token))).await?;
+        if let Some(note) = &started.note {
             eprintln!("  copilot: {note}");
         }
+        let client = started.client;
         let login = github_login(&creds.token, &creds.host);
         let sandbox = match client.rpc().sandbox().get_host_support().await {
             Ok(support) if support.supported => SandboxSupport::Supported {
@@ -340,48 +333,14 @@ impl CopilotBackend {
             }
             _ => access,
         };
-        let policy = AccessPolicy {
+        let policy = Arc::new(AccessPolicy {
             question_only: task.question_only,
             access,
             workspace: Workspace::new(workspace)
                 .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
-        };
+        });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
-        let hooks = TaskHooks {
-            access,
-            workspace: policy.workspace.clone(),
-        };
-        let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
-        let mut tools = Vec::new();
-        if !task.question_only {
-            tools.extend(available_tools(access).into_iter().map(String::from));
-        }
-        tools.extend(mcp_tool_allowlist(mcp));
-        let mut config = SessionConfig::default()
-            .with_working_directory(workspace.to_path_buf())
-            .with_available_tools(tools)
-            .with_permission_handler(Arc::new(policy))
-            // A shared repository's own hooks (.github/hooks/) never run for tasks.
-            .with_enable_file_hooks(false);
-        config = with_question_rules(config, task.question_only, !mcp.is_empty());
-        if !mcp.is_empty() {
-            config = config.with_mcp_servers(mcp_servers(mcp));
-        }
-        // Patches are checked before they run, and MCP tools' results enveloped after.
-        if patches || !mcp.is_empty() {
-            config = config.with_hooks(Arc::new(hooks));
-        }
-        if access == Access::Full {
-            config = config.with_sandbox_config(sandbox_config(self.sandbox.denied_paths()));
-        }
-        if let Some(model) = &task.model {
-            config = config.with_model(model.clone());
-        }
-        // The CLI keeps the session to these (an empty list would be refused: any).
-        if !allowed.is_empty() {
-            config = config.with_allowed_models(allowed.iter().cloned());
-        }
         // Defaults and ordinary tasks still fit effort to the model. An explicit chat
         // choice must be taken unchanged or refused, including by the CLI itself.
         let mut effort = match (&task.effort, &task.model) {
@@ -393,11 +352,11 @@ impl CopilotBackend {
             )?,
             (effort, _) => effort.clone(),
         };
-        let without = config.clone();
-        if let Some(effort) = &effort {
-            config = config.with_reasoning_effort(effort.clone());
-        }
-        let session = match self.client.create_session(config).await {
+        let deny_paths = self.sandbox.denied_paths();
+        let options = |effort: Option<&str>| {
+            session_options(task, workspace, &policy, allowed, deny_paths, effort)
+        };
+        let session = match self.client.create_session(options(effort.as_deref())).await {
             Ok(session) => session,
             Err(e)
                 if !task.exact_effort
@@ -410,7 +369,7 @@ impl CopilotBackend {
                 );
                 effort = None;
                 self.client
-                    .create_session(without)
+                    .create_session(options(None))
                     .await
                     .context("creating Copilot session")?
             }
@@ -532,6 +491,73 @@ impl CopilotBackend {
             .with_effort(used_efforts.pop().or(effort))
             .with_usage(usage))
     }
+}
+
+/// The options of a task's session in `dir`, under `policy` (its access, workspace and MCP
+/// servers), on its model (if it names one) out of `allowed` (empty: any), at `effort` (none:
+/// the model's own). It is offered the built-in tools of its access (none for a chat question)
+/// and the allowed tools of its MCP servers, and the policy decides every permission request.
+/// Shell commands at full access run in the OS sandbox (`deny_paths`: one that denies the
+/// credential stores).
+fn session_options(
+    task: &LlmTask,
+    dir: &Path,
+    policy: &Arc<AccessPolicy>,
+    allowed: &[String],
+    deny_paths: bool,
+    effort: Option<&str>,
+) -> CreateSessionOptions {
+    let (access, mcp) = (policy.access, &policy.mcp);
+    let mut tools = Vec::new();
+    if !task.question_only {
+        tools.extend(available_tools(access).into_iter().map(String::from));
+    }
+    tools.extend(mcp_tool_allowlist(mcp));
+    let sandbox = (access == Access::Full).then(|| sandbox_config(deny_paths));
+    let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
+    let handler: Arc<dyn PermissionHandler> = policy.clone();
+    let hooks: Option<Arc<dyn SessionHooks>> = if patches || !mcp.is_empty() {
+        Some(Arc::new(TaskHooks {
+            access,
+            workspace: policy.workspace.clone(),
+        }))
+    } else {
+        None
+    };
+    let mut options = CreateSessionOptions::default()
+        .with_working_directory(dir.to_path_buf())
+        .with_tools(|offered| offered.with_available_tools(tools))
+        .with_permissions(|permissions| {
+            let permissions = permissions.with_on_request(handler);
+            match sandbox {
+                Some(sandbox) => permissions.with_sandbox(sandbox),
+                None => permissions,
+            }
+        })
+        // A shared repository's own hooks (.github/hooks/) never run for tasks. Patches are
+        // checked before they run, and MCP tools' results enveloped after.
+        .with_hooks(|session_hooks| {
+            let session_hooks = session_hooks.with_enable_repository_hooks(false);
+            match hooks {
+                Some(hooks) => session_hooks.with_handlers(hooks),
+                None => session_hooks,
+            }
+        });
+    options = with_question_rules(options, task.question_only, !mcp.is_empty());
+    if !mcp.is_empty() {
+        options = options.with_mcp(|m| m.with_servers(mcp_servers(mcp)));
+    }
+    if let Some(model) = &task.model {
+        options = options.with_model(model.clone());
+    }
+    // The CLI keeps the session to these (an empty list would be refused: any).
+    if !allowed.is_empty() {
+        options = options.with_policy(|p| p.with_allowed_models(allowed.iter().cloned()));
+    }
+    if let Some(effort) = effort {
+        options = options.with_inference(|i| i.with_reasoning_effort(effort.to_owned()));
+    }
+    options
 }
 
 /// What a session used, from the CLI's metrics: the tokens of every model it called
@@ -780,11 +806,23 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Why there is no Copilot CLI to start.
+const NO_CLI: &str = "Copilot CLI not found; install it or set COPILOT_CLI_PATH";
+
 /// `COPILOT_CLI_PATH`, else `copilot` on `PATH` (the SDK itself does not search `PATH`).
 pub fn find_copilot_cli() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("COPILOT_CLI_PATH") {
-        return Ok(PathBuf::from(path));
-    }
+    pinned_copilot_cli()
+        .or_else(default_copilot_cli)
+        .context(NO_CLI)
+}
+
+/// The Copilot CLI that `COPILOT_CLI_PATH` names, if it is set.
+fn pinned_copilot_cli() -> Option<PathBuf> {
+    std::env::var_os("COPILOT_CLI_PATH").map(PathBuf::from)
+}
+
+/// `copilot` on `PATH`: the Copilot CLI used unless `COPILOT_CLI_PATH` names another.
+fn default_copilot_cli() -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["copilot.exe", "copilot.cmd"]
     } else {
@@ -795,7 +833,6 @@ pub fn find_copilot_cli() -> Result<PathBuf> {
         .flat_map(std::env::split_paths)
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| p.is_file())
-        .ok_or_else(|| anyhow!("Copilot CLI not found; install it or set COPILOT_CLI_PATH"))
 }
 
 /// How Node.js is named on `PATH`.
@@ -836,30 +873,43 @@ async fn path_with_real_node(path: &OsStr) -> Option<OsString> {
     std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()
 }
 
-/// Why the Copilot CLI at `cli` didn't start, and what to do. The CLI updates itself,
-/// so it can get ahead of the protocol this build's SDK speaks; then nothing works
-/// until a matching CLI is used.
-fn start_error(cli: &Path, e: github_copilot_sdk::Error) -> anyhow::Error {
-    match mismatch(&e) {
-        Some((server, min, max)) => anyhow!(
-            "the Copilot CLI at {} speaks protocol v{server}, but this proofkin speaks {}: \
-             set COPILOT_CLI_PATH to a Copilot CLI that speaks it (e.g. one installed with \
-             npm install -g @github/copilot@<version>), or update proofkin",
-            cli.display(),
-            supported(min, max)
-        ),
-        None => anyhow::Error::new(e).context(format!("starting Copilot CLI {}", cli.display())),
-    }
+/// That a Copilot CLI didn't start because it speaks another protocol than this build: the
+/// CLI updates itself, so it can get ahead of this build's SDK, and `COPILOT_CLI_PATH` can
+/// name one that is behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mismatch {
+    /// The CLI's protocol version.
+    server: u32,
+    /// The first protocol version this build speaks.
+    min: u32,
+    /// The last protocol version this build speaks.
+    max: u32,
 }
 
-/// The CLI's protocol version and the range this build speaks, if that's why it failed.
-fn mismatch(e: &github_copilot_sdk::Error) -> Option<(u32, u32, u32)> {
-    use github_copilot_sdk::{ErrorKind, ProtocolErrorKind};
-    match e.kind() {
-        ErrorKind::Protocol(ProtocolErrorKind::VersionMismatch { server, min, max }) => {
-            Some((*server, *min, *max))
+impl Mismatch {
+    /// The mismatch, if that's why the CLI didn't start.
+    fn of(e: &copilot_sdk::Error) -> Option<Self> {
+        use copilot_sdk::{ErrorKind, ProtocolErrorKind};
+        match e.kind() {
+            ErrorKind::Protocol(ProtocolErrorKind::VersionMismatch { server, min, max }) => {
+                Some(Self {
+                    server: *server,
+                    min: *min,
+                    max: *max,
+                })
+            }
+            _ => None,
         }
-        _ => None,
+    }
+
+    /// Whether the CLI is older than this build (else it is newer).
+    fn older(&self) -> bool {
+        self.server < self.min
+    }
+
+    /// The protocol versions this build speaks, e.g. `v4`.
+    fn ours(&self) -> String {
+        supported(self.min, self.max)
     }
 }
 
@@ -871,36 +921,214 @@ fn supported(min: u32, max: u32) -> String {
     }
 }
 
-/// Starts a client of the Copilot CLI, with `options` for the CLI program used. When
-/// the CLI found ([`find_copilot_cli`]) speaks a newer protocol than this build (it
-/// updates itself) and `COPILOT_CLI_PATH` doesn't name one, the newest earlier version
-/// it keeps in its package cache that speaks this build's protocol is used, with a note
-/// saying so.
-async fn start_client(
-    options: impl Fn(&Path) -> ClientOptions,
-) -> Result<(Client, PathBuf, Option<String>)> {
-    let cli = find_copilot_cli()?;
-    let error = match Client::start(options(&cli)).await {
-        Ok(client) => return Ok((client, cli, None)),
-        Err(e) => e,
-    };
-    if let Some((server, min, max)) = mismatch(&error)
-        && std::env::var_os("COPILOT_CLI_PATH").is_none()
-    {
-        for runtime in cached_runtimes() {
-            if let Ok(client) = Client::start(options(&runtime)).await {
-                let note = format!(
-                    "the Copilot CLI at {} speaks protocol v{server} and this proofkin {}, so it uses \
-                     the earlier version the CLI keeps at {} (set COPILOT_CLI_PATH to choose one)",
-                    cli.display(),
-                    supported(min, max),
-                    runtime.display()
-                );
-                return Ok((client, runtime, Some(note)));
-            }
+/// The protocol version of the Copilot CLI that this build's SDK speaks, e.g. `v4` (it
+/// speaks only its own).
+fn sdk_protocol() -> String {
+    format!("v{}", copilot_sdk::SDK_PROTOCOL_VERSION)
+}
+
+/// Why a Copilot CLI didn't start.
+struct StartFailure {
+    /// Its protocol, if that's why.
+    mismatch: Option<Mismatch>,
+    error: anyhow::Error,
+}
+
+impl From<copilot_sdk::Error> for StartFailure {
+    fn from(e: copilot_sdk::Error) -> Self {
+        Self {
+            mismatch: Mismatch::of(&e),
+            error: anyhow::Error::new(e),
         }
     }
-    Err(start_error(&cli, error))
+}
+
+/// The Copilot CLIs here that agents could use.
+struct Candidates {
+    /// The one found ([`find_copilot_cli`]): it is used if it speaks this build's protocol.
+    found: PathBuf,
+    /// Whether `COPILOT_CLI_PATH` names `found`.
+    pinned: bool,
+    /// `copilot` on `PATH`, if there is one.
+    default: Option<PathBuf>,
+    /// The `copilot-runtime` of each version the Copilot CLI keeps, newest first.
+    kept: Vec<PathBuf>,
+}
+
+impl Candidates {
+    fn here() -> Result<Self> {
+        let default = default_copilot_cli();
+        let (found, pinned) = match pinned_copilot_cli() {
+            Some(pin) => (pin, true),
+            None => (default.clone().context(NO_CLI)?, false),
+        };
+        Ok(Self {
+            found,
+            pinned,
+            default,
+            kept: cached_runtimes(),
+        })
+    }
+
+    /// The found one, said so that it names the pin if it is one.
+    fn found(&self) -> String {
+        if self.pinned {
+            format!(
+                "the Copilot CLI that COPILOT_CLI_PATH names ({})",
+                self.found.display()
+            )
+        } else {
+            format!("the Copilot CLI at {}", self.found.display())
+        }
+    }
+}
+
+/// How to update the Copilot CLI.
+const UPDATE_CLI: &str = "update the Copilot CLI (e.g. npm install -g @github/copilot@latest or \
+                          winget upgrade GitHub.Copilot)";
+
+/// A started client of a Copilot CLI.
+#[derive(Debug)]
+struct Started<C> {
+    client: C,
+    /// The CLI program it runs.
+    program: PathBuf,
+    /// Why it isn't the one found, if it isn't.
+    note: Option<String>,
+}
+
+/// Starts a client, with `start`, of the first of `cli` that speaks this build's protocol.
+/// The one found is used if it does. If it speaks a newer protocol (it updates itself) and
+/// `COPILOT_CLI_PATH` doesn't name it, the newest version it keeps that does is used. If it
+/// speaks an older one (e.g. an old version that `COPILOT_CLI_PATH` names), the default
+/// Copilot CLI is tried, then the versions it keeps, newest first. The note says which one
+/// is used and what to do, and the error what to do when none is.
+async fn start_first<C, F>(cli: Candidates, start: impl Fn(&Path) -> F) -> Result<Started<C>>
+where
+    F: Future<Output = Result<C, StartFailure>>,
+{
+    let failure = match start(&cli.found).await {
+        Ok(client) => {
+            return Ok(Started {
+                client,
+                program: cli.found,
+                note: None,
+            });
+        }
+        Err(failure) => failure,
+    };
+    let Some(mismatch) = failure.mismatch else {
+        let starting = format!("starting Copilot CLI {}", cli.found.display());
+        return Err(failure.error.context(starting));
+    };
+    let others: Vec<&PathBuf> = if mismatch.older() {
+        cli.default.iter().chain(&cli.kept).collect()
+    } else if cli.pinned {
+        Vec::new()
+    } else {
+        cli.kept.iter().collect()
+    };
+    for program in others.into_iter().filter(|p| **p != cli.found) {
+        if let Ok(client) = start(program).await {
+            return Ok(Started {
+                client,
+                program: program.clone(),
+                note: Some(switch_note(&cli, mismatch, program)),
+            });
+        }
+    }
+    Err(mismatch_error(&cli, mismatch))
+}
+
+/// Why `used` is used in place of the one found, which speaks another protocol, and what to do.
+fn switch_note(cli: &Candidates, mismatch: Mismatch, used: &Path) -> String {
+    let found = cli.found();
+    let (server, ours) = (mismatch.server, mismatch.ours());
+    let used_at = used.display();
+    if !mismatch.older() {
+        return format!(
+            "{found} speaks protocol v{server} and this proofkin {ours}, so it uses the earlier \
+             version the CLI keeps at {used_at} (set COPILOT_CLI_PATH to choose one)"
+        );
+    }
+    let which = if cli.default.as_deref() == Some(used) {
+        format!("the Copilot CLI at {used_at}")
+    } else {
+        format!("the version the Copilot CLI keeps at {used_at}")
+    };
+    let todo = match (cli.pinned, &cli.default) {
+        (false, _) => UPDATE_CLI,
+        (true, Some(_)) => "the pin is no longer needed: remove COPILOT_CLI_PATH",
+        (true, None) => {
+            "the pin can go once the Copilot CLI is on PATH; until then set COPILOT_CLI_PATH \
+             to that one"
+        }
+    };
+    format!(
+        "{found} speaks protocol v{server}, but this proofkin speaks {ours}, so it uses {which}, \
+         which does; {todo}"
+    )
+}
+
+/// Why no Copilot CLI here starts, when the one found speaks another protocol, and what to do.
+fn mismatch_error(cli: &Candidates, mismatch: Mismatch) -> anyhow::Error {
+    let (found, server, ours) = (cli.found(), mismatch.server, mismatch.ours());
+    if mismatch.older() {
+        let unpin = if cli.pinned {
+            " or remove COPILOT_CLI_PATH"
+        } else {
+            ""
+        };
+        anyhow!(
+            "{found} speaks protocol v{server}, but this proofkin speaks {ours}, and no other \
+             Copilot CLI here does: {UPDATE_CLI}{unpin}"
+        )
+    } else {
+        anyhow!(
+            "{found} speaks protocol v{server}, but this proofkin speaks {ours}: set \
+             COPILOT_CLI_PATH to a Copilot CLI that speaks it (e.g. one installed with \
+             npm install -g @github/copilot@<version>), or update proofkin"
+        )
+    }
+}
+
+/// Starts a client of the Copilot CLI ([`start_first`] of the ones here), with `options` for
+/// the CLI program used.
+async fn start_client(options: impl Fn(&Path) -> ClientOptions) -> Result<Started<Client>> {
+    start_first(Candidates::here()?, |program| {
+        let options = options(program);
+        async move { Client::start(options).await.map_err(StartFailure::from) }
+    })
+    .await
+}
+
+/// The options of a client of the Copilot CLI `program`, with `env` set for it, signed in
+/// with `token` (none: as nobody), and never as the machine's signed-in user or with the
+/// credential variables it would inherit. It has the CLI's own defaults, as the SDK's 1.0
+/// had: each session sets the tools, permissions and hooks of its task.
+fn client_options(
+    program: &Path,
+    env: &[(String, OsString)],
+    token: Option<&str>,
+) -> ClientOptions {
+    let remove: Vec<&str> = INHERITED_CREDENTIAL_VARS
+        .iter()
+        .copied()
+        .filter(|var| !env.iter().any(|(set, _)| set == var))
+        .collect();
+    let process = SpawnedProcessOptions::new()
+        .with_program(program.to_path_buf())
+        .with_env_remove(remove)
+        .with_env(env.to_vec());
+    ClientOptions::new(ClientMode::CodingAgent)
+        .with_runtime(RuntimeConnection::SpawnedStdio(process))
+        .with_github(|github| {
+            let github = match token {
+                Some(token) => github.with_token(token.to_owned()),
+                None => github,
+            };
+            github.with_use_logged_in_user(false)
+        })
 }
 
 /// The `copilot-runtime` of each version the Copilot CLI keeps in its package cache
@@ -977,28 +1205,43 @@ fn version_key(version: &str) -> (Vec<u64>, bool) {
     )
 }
 
-/// Starts the Copilot CLI (signed in as nobody, in a throwaway home) to check that it,
-/// or an earlier version it keeps, speaks this build's protocol: the program agents
-/// use, and why it isn't the one found, if it isn't.
-pub async fn check_cli() -> Result<(PathBuf, Option<String>)> {
+/// The Copilot CLI program agents use ([`check_cli`]).
+pub struct CliCheck {
+    pub program: PathBuf,
+    /// Why it isn't the one found, if it isn't: the found one speaks another protocol.
+    pub note: Option<String>,
+}
+
+impl std::fmt::Display for CliCheck {
+    /// Its protocol and that it matches this build's, or why another is used.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.note {
+            Some(note) => f.write_str(note),
+            None => write!(
+                f,
+                "speaks protocol {}, as this proofkin does",
+                sdk_protocol()
+            ),
+        }
+    }
+}
+
+/// Starts the Copilot CLI (signed in as nobody, in a throwaway home) to check that it, or
+/// another one here ([`start_first`]), speaks this build's protocol: the program agents use,
+/// and why it isn't the one found, if it isn't.
+pub async fn check_cli() -> Result<CliCheck> {
     let home = std::env::temp_dir().join(format!("proofkin-cli-check-{}", std::process::id()));
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let started = start_client(|program| {
-        ClientOptions::default()
-            .with_program(program.to_path_buf())
-            .with_env_remove(INHERITED_CREDENTIAL_VARS.to_vec())
-            .with_env(vec![(
-                "COPILOT_HOME".to_owned(),
-                home.clone().into_os_string(),
-            )])
-            .with_use_logged_in_user(false)
-    })
-    .await;
-    if let Ok((client, ..)) = &started {
-        let _ = client.stop().await;
+    let env = [("COPILOT_HOME".to_owned(), home.clone().into_os_string())];
+    let started = start_client(|program| client_options(program, &env, None)).await;
+    if let Ok(started) = &started {
+        let _ = started.client.stop().await;
     }
     let _ = std::fs::remove_dir_all(&home);
-    started.map(|(_, program, note)| (program, note))
+    started.map(|started| CliCheck {
+        program: started.program,
+        note: started.note,
+    })
 }
 
 /// A task's session hooks. An `apply_patch` call is refused before it runs if a path its
@@ -1126,7 +1369,7 @@ pub(crate) fn mcp_tool_allowlist(mcp: &BTreeMap<String, McpServer>) -> Vec<Strin
 /// The task's MCP servers in the Copilot SDK's form; each exposes only its allowed tools.
 pub(crate) fn mcp_servers(
     mcp: &BTreeMap<String, McpServer>,
-) -> github_copilot_sdk::IndexMap<String, McpServerConfig> {
+) -> copilot_sdk::IndexMap<String, McpServerConfig> {
     mcp.iter()
         .filter_map(|(name, s)| {
             let tools = Some(if s.tools.is_empty() {
@@ -1149,6 +1392,7 @@ pub(crate) fn mcp_servers(
                         url: url.clone(),
                         headers: s.headers.clone().into_iter().collect(),
                         timeout: s.timeout_secs.and_then(millis),
+                        defer_tools: Default::default(),
                     };
                     if s.sse {
                         McpServerConfig::Sse(http)
@@ -1517,6 +1761,231 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    /// The Copilot CLIs here: the one found, whether `COPILOT_CLI_PATH` names it, the default
+    /// one and the kept ones.
+    fn clis(found: &str, pinned: bool, default: Option<&str>, kept: &[&str]) -> Candidates {
+        Candidates {
+            found: PathBuf::from(found),
+            pinned,
+            default: default.map(PathBuf::from),
+            kept: paths(kept),
+        }
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    /// [`start_first`] of `cli` when this build speaks v4 and each program the protocol that
+    /// `speaks` gives it (none: it fails for another reason). Its client is the program
+    /// started; also the programs it tried, in order.
+    async fn start_fake(
+        cli: Candidates,
+        speaks: &[(&str, Option<u32>)],
+    ) -> (Result<Started<PathBuf>>, Vec<PathBuf>) {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let started = start_first(cli, |program| {
+            tried.borrow_mut().push(program.to_path_buf());
+            let protocol = speaks
+                .iter()
+                .find(|(p, _)| Path::new(p) == program)
+                .and_then(|(_, v)| *v);
+            let result = match protocol {
+                Some(4) => Ok(program.to_path_buf()),
+                Some(server) => Err(StartFailure {
+                    mismatch: Some(Mismatch {
+                        server,
+                        min: 4,
+                        max: 4,
+                    }),
+                    error: anyhow!("protocol v{server}"),
+                }),
+                None => Err(StartFailure {
+                    mismatch: None,
+                    error: anyhow!("it crashed"),
+                }),
+            };
+            std::future::ready(result)
+        })
+        .await;
+        (started, tried.into_inner())
+    }
+
+    fn assert_says(text: &str, parts: &[&str]) {
+        for part in parts {
+            assert!(text.contains(part), "{text:?} doesn't say {part:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copilot_cli_that_speaks_this_builds_protocol_is_used_as_it_is() {
+        let speaks = [("bin/copilot", Some(4)), ("pkg/1.0.130", Some(4))];
+        let kept = ["pkg/1.0.130"];
+        for pinned in [false, true] {
+            let cli = clis("bin/copilot", pinned, Some("bin/copilot"), &kept);
+            let (started, tried) = start_fake(cli, &speaks).await;
+            let started = started.unwrap();
+            assert_eq!(started.program, Path::new("bin/copilot"));
+            assert_eq!(started.note, None);
+            assert_eq!(tried, paths(&["bin/copilot"]));
+        }
+        // One that fails for another reason isn't replaced: the error says which one it is.
+        let cli = clis("bin/copilot", false, Some("bin/copilot"), &kept);
+        let (started, tried) = start_fake(cli, &[("bin/copilot", None)]).await;
+        let error = format!("{:#}", started.unwrap_err());
+        assert_says(&error, &["Copilot CLI bin/copilot", "it crashed"]);
+        assert_eq!(tried, paths(&["bin/copilot"]));
+    }
+
+    #[tokio::test]
+    async fn a_newer_copilot_cli_gives_way_to_the_newest_version_it_keeps_that_speaks_v4() {
+        let speaks = [
+            ("bin/copilot", Some(5)),
+            ("pkg/1.0.140", Some(5)),
+            ("pkg/1.0.130", Some(4)),
+            ("pkg/1.0.120", Some(4)),
+        ];
+        let kept = ["pkg/1.0.140", "pkg/1.0.130", "pkg/1.0.120"];
+        let cli = clis("bin/copilot", false, Some("bin/copilot"), &kept);
+        let (started, tried) = start_fake(cli, &speaks).await;
+        let started = started.unwrap();
+        assert_eq!(started.program, Path::new("pkg/1.0.130"));
+        let note = started.note.unwrap();
+        assert_says(
+            &note,
+            &["bin/copilot speaks protocol v5", "keeps at pkg/1.0.130"],
+        );
+        let all = ["bin/copilot", "pkg/1.0.140", "pkg/1.0.130"];
+        assert_eq!(tried, paths(&all));
+        // One that COPILOT_CLI_PATH names is kept to; and with no kept one that speaks v4,
+        // it fails saying so.
+        let pinned = clis("bin/copilot", true, Some("bin/copilot"), &kept);
+        let none_kept = clis("bin/copilot", false, Some("bin/copilot"), &kept[..1]);
+        for (cli, tries) in [(pinned, 1), (none_kept, 2)] {
+            let (started, tried) = start_fake(cli, &speaks).await;
+            let error = started.unwrap_err().to_string();
+            assert_says(
+                &error,
+                &[
+                    "speaks protocol v5, but this proofkin speaks v4",
+                    "update proofkin",
+                ],
+            );
+            assert_eq!(tried.len(), tries);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_copilot_cli_gives_way_to_the_default_or_a_kept_one_that_speaks_v4() {
+        let kept = ["pkg/1.0.140", "pkg/1.0.130"];
+        // COPILOT_CLI_PATH names an old CLI, and the default one speaks v4: that one is used.
+        let speaks = [
+            ("old/copilot", Some(3)),
+            ("bin/copilot", Some(4)),
+            ("pkg/1.0.140", Some(4)),
+        ];
+        let cli = clis("old/copilot", true, Some("bin/copilot"), &kept);
+        let (started, tried) = start_fake(cli, &speaks).await;
+        let started = started.unwrap();
+        assert_eq!(started.program, Path::new("bin/copilot"));
+        assert_says(
+            &started.note.unwrap(),
+            &[
+                "COPILOT_CLI_PATH names (old/copilot) speaks protocol v3",
+                "this proofkin speaks v4",
+                "uses the Copilot CLI at bin/copilot",
+                "the pin is no longer needed: remove COPILOT_CLI_PATH",
+            ],
+        );
+        assert_eq!(tried, paths(&["old/copilot", "bin/copilot"]));
+        // The default one speaks another protocol too: the newest kept one that speaks v4.
+        for default in [3, 5] {
+            let speaks = [
+                ("old/copilot", Some(3)),
+                ("bin/copilot", Some(default)),
+                ("pkg/1.0.140", Some(5)),
+                ("pkg/1.0.130", Some(4)),
+            ];
+            let cli = clis("old/copilot", true, Some("bin/copilot"), &kept);
+            let (started, tried) = start_fake(cli, &speaks).await;
+            let started = started.unwrap();
+            assert_eq!(started.program, Path::new("pkg/1.0.130"));
+            assert_says(
+                &started.note.unwrap(),
+                &["keeps at pkg/1.0.130", "remove COPILOT_CLI_PATH"],
+            );
+            let all = ["old/copilot", "bin/copilot", "pkg/1.0.140", "pkg/1.0.130"];
+            assert_eq!(tried, paths(&all));
+        }
+        // No default one: the pin can go once there is one.
+        let speaks = [("old/copilot", Some(3)), ("pkg/1.0.140", Some(4))];
+        let cli = clis("old/copilot", true, None, &kept);
+        let (started, _) = start_fake(cli, &speaks).await;
+        let started = started.unwrap();
+        assert_eq!(started.program, Path::new("pkg/1.0.140"));
+        assert_says(
+            &started.note.unwrap(),
+            &[
+                "once the Copilot CLI is on PATH",
+                "set COPILOT_CLI_PATH to that one",
+            ],
+        );
+        // An old default one, not pinned, isn't tried twice, and the note says to update it.
+        let speaks = [("bin/copilot", Some(3)), ("pkg/1.0.140", Some(4))];
+        let cli = clis("bin/copilot", false, Some("bin/copilot"), &kept);
+        let (started, tried) = start_fake(cli, &speaks).await;
+        let started = started.unwrap();
+        assert_eq!(started.program, Path::new("pkg/1.0.140"));
+        let note = started.note.unwrap();
+        assert_says(&note, &["speaks protocol v3", "@github/copilot@latest"]);
+        assert!(!note.contains("COPILOT_CLI_PATH"), "{note}");
+        assert_eq!(tried, paths(&["bin/copilot", "pkg/1.0.140"]));
+    }
+
+    #[tokio::test]
+    async fn an_older_copilot_cli_with_no_other_here_that_speaks_v4_fails_saying_how_to_update() {
+        let speaks = [
+            ("old/copilot", Some(3)),
+            ("bin/copilot", Some(3)),
+            ("pkg/1.0.112", Some(3)),
+            ("pkg/1.0.90", None),
+        ];
+        let kept = ["pkg/1.0.112", "pkg/1.0.90"];
+        let pinned = clis("old/copilot", true, Some("bin/copilot"), &kept);
+        let (started, tried) = start_fake(pinned, &speaks).await;
+        assert_says(
+            &started.unwrap_err().to_string(),
+            &[
+                "COPILOT_CLI_PATH names (old/copilot) speaks protocol v3",
+                "this proofkin speaks v4, and no other Copilot CLI here does",
+                "update the Copilot CLI (e.g. npm install -g @github/copilot@latest or \
+                 winget upgrade GitHub.Copilot) or remove COPILOT_CLI_PATH",
+            ],
+        );
+        let all = ["old/copilot", "bin/copilot", "pkg/1.0.112", "pkg/1.0.90"];
+        assert_eq!(tried, paths(&all));
+        // Not pinned: there is no pin to remove.
+        let unpinned = clis("bin/copilot", false, Some("bin/copilot"), &kept);
+        let (started, _) = start_fake(unpinned, &speaks).await;
+        let error = started.unwrap_err().to_string();
+        assert_says(&error, &["speaks protocol v3", "winget upgrade"]);
+        assert!(!error.contains("COPILOT_CLI_PATH"), "{error}");
+    }
+
+    #[test]
+    fn doctor_says_the_copilot_cli_speaks_protocol_v4_as_this_build_does_or_what_it_uses() {
+        let check = |note: Option<&str>| CliCheck {
+            program: PathBuf::from("bin/copilot"),
+            note: note.map(String::from),
+        };
+        assert_eq!(
+            check(None).to_string(),
+            "speaks protocol v4, as this proofkin does"
+        );
+        let note = "the Copilot CLI at bin/copilot speaks protocol v3, so it uses another";
+        assert_eq!(check(Some(note)).to_string(), note);
+    }
+
     #[test]
     fn reads_are_confined_to_the_workspace() {
         let (_dir, ws) = workspace();
@@ -1750,7 +2219,7 @@ mod tests {
 
     #[test]
     fn a_chat_questions_model_is_told_it_has_no_tools_instead_of_the_clis_system_message() {
-        let question = with_question_rules(SessionConfig::default(), true, false);
+        let question = with_question_rules(CreateSessionOptions::default(), true, false);
         let system = question
             .system_message
             .expect("a question's own system message");
@@ -1761,13 +2230,13 @@ mod tests {
             "{text}"
         );
         // An ordinary task keeps the CLI's system message, with its tools.
-        let task = with_question_rules(SessionConfig::default(), false, false);
+        let task = with_question_rules(CreateSessionOptions::default(), false, false);
         assert!(task.system_message.is_none());
     }
 
     #[test]
     fn a_chat_question_with_work_iq_is_told_to_use_only_read_only_work_iq_tools() {
-        let question = with_question_rules(SessionConfig::default(), true, true);
+        let question = with_question_rules(CreateSessionOptions::default(), true, true);
         let system = question
             .system_message
             .expect("a question's own system message");
@@ -1777,6 +2246,107 @@ mod tests {
             text.contains("read-only Work IQ tools") && text.contains("no other tools"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_tasks_session_options_carry_its_tools_policy_sandbox_hooks_servers_and_models() {
+        let (dir, ws) = workspace();
+        let docs = McpServer::remote("http://127.0.0.1:1234/mcp", false);
+        let mcp = BTreeMap::from([("docs".to_owned(), docs)]);
+        let none = BTreeMap::new();
+        let policy = |access, question_only, mcp: &BTreeMap<String, McpServer>| {
+            Arc::new(AccessPolicy {
+                question_only,
+                access,
+                workspace: ws.clone(),
+                mcp: mcp.clone(),
+            })
+        };
+        let strings = |tools: Vec<&str>| tools.into_iter().map(String::from).collect::<Vec<_>>();
+        let mut task = LlmTask::new(crate::llm::Provider::Copilot, "fix it");
+        task.model = Some("gpt-5.5".to_owned());
+        let allowed = ["gpt-5.5".to_owned(), "claude-sonnet-5.5".to_owned()];
+        let full = policy(Access::Full, false, &mcp);
+        let full = session_options(&task, dir.path(), &full, &allowed, true, Some("high"));
+        let mut tools = strings(available_tools(Access::Full));
+        tools.extend(mcp_tool_allowlist(&mcp));
+        assert_eq!(full.working_directory.as_deref(), Some(dir.path()));
+        assert_eq!(full.tools.available_tools, Some(tools));
+        assert!(full.permissions.on_request.is_some());
+        let sandbox = serde_json::to_value(&full.permissions.sandbox).unwrap();
+        let offline = serde_json::to_value(sandbox_config(true)).unwrap();
+        assert_eq!(sandbox, offline);
+        // A shared repository's own hooks (.github/hooks/) never run; the task's own do.
+        assert_eq!(full.hooks.enable_repository_hooks, Some(false));
+        assert!(full.hooks.handlers.is_some());
+        let servers = serde_json::to_value(&full.mcp.servers).unwrap();
+        let task_servers = serde_json::to_value(mcp_servers(&mcp)).unwrap();
+        assert_eq!(servers, task_servers);
+        assert_eq!(full.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(full.policy.allowed_models, Some(allowed.to_vec()));
+        assert_eq!(full.inference.reasoning_effort.as_deref(), Some("high"));
+
+        // Read-only, with no MCP servers, model, model list or effort: no sandbox and no hooks,
+        // and still none of the repository's.
+        task.model = None;
+        let read = policy(Access::ReadOnly, false, &none);
+        let read = session_options(&task, dir.path(), &read, &[], true, None);
+        assert_eq!(
+            read.tools.available_tools,
+            Some(strings(vec!["view", "glob", "grep"]))
+        );
+        assert!(read.permissions.on_request.is_some());
+        assert!(read.permissions.sandbox.is_none());
+        assert_eq!(read.hooks.enable_repository_hooks, Some(false));
+        assert!(read.hooks.handlers.is_none());
+        assert!(read.mcp.servers.is_none());
+        assert!(read.model.is_none());
+        assert!(read.policy.allowed_models.is_none());
+        assert!(read.inference.reasoning_effort.is_none());
+
+        // Workspace write: patches are checked before they run, outside the OS sandbox.
+        let write = policy(Access::WorkspaceWrite, false, &none);
+        let write = session_options(&task, dir.path(), &write, &[], true, None);
+        assert!(write.hooks.handlers.is_some());
+        assert!(write.permissions.sandbox.is_none());
+
+        // A chat question: none of the built-in tools, only its MCP servers' allowed ones, and
+        // their results enveloped.
+        task.question_only = true;
+        let question = policy(Access::ReadOnly, true, &mcp);
+        let question = session_options(&task, dir.path(), &question, &[], true, None);
+        assert_eq!(
+            question.tools.available_tools,
+            Some(mcp_tool_allowlist(&mcp))
+        );
+        assert!(question.hooks.handlers.is_some());
+        assert_eq!(question.hooks.enable_repository_hooks, Some(false));
+        assert!(question.system_message.is_some());
+    }
+
+    #[test]
+    fn a_copilot_client_runs_the_chosen_cli_signed_in_only_as_the_agents_account() {
+        let program = Path::new("copilot");
+        let env = vec![("COPILOT_HOME".to_owned(), OsString::from("home"))];
+        let options = client_options(program, &env, Some("t0ken"));
+        assert_eq!(options.github.token.as_deref(), Some("t0ken"));
+        assert_eq!(options.github.use_logged_in_user, Some(false));
+        let Some(RuntimeConnection::SpawnedStdio(process)) = &options.runtime else {
+            panic!("the CLI runs as a child process");
+        };
+        let copilot_sdk::CliProgram::Path(path) = &process.program else {
+            panic!("the CLI is the one chosen");
+        };
+        assert_eq!(path, program);
+        let set = vec![(OsString::from("COPILOT_HOME"), OsString::from("home"))];
+        assert_eq!(process.env, Some(set));
+        // The credential variables this process has never reach it; the ones set for it do.
+        let removed = |var: &str| process.env_remove.iter().any(|removed| removed == var);
+        assert!(removed("GITHUB_TOKEN") && removed("GH_TOKEN"));
+        assert!(!removed("COPILOT_HOME"));
+        let nobody = client_options(program, &env, None);
+        assert!(nobody.github.token.is_none());
+        assert_eq!(nobody.github.use_logged_in_user, Some(false));
     }
 
     #[test]
@@ -1802,9 +2372,7 @@ mod tests {
 
     #[test]
     fn a_sessions_usage_is_its_models_tokens_and_its_premium_requests() {
-        use github_copilot_sdk::session_events::{
-            UsageMetricsModelMetric, UsageMetricsModelMetricUsage,
-        };
+        use copilot_sdk::session_events::{UsageMetricsModelMetric, UsageMetricsModelMetricUsage};
         let metric = |input, cached, output| UsageMetricsModelMetric {
             usage: UsageMetricsModelMetricUsage {
                 input_tokens: input,

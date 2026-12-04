@@ -10,7 +10,7 @@ Any agent can run a task locally or delegate it to a peer:
 
 | Provider | SDK | How it is used |
 | --- | --- | --- |
-| `copilot` | [GitHub Copilot SDK for Rust](https://github.com/github/copilot-sdk/tree/main/rust) (`github-copilot-sdk` crate, official) | Native Rust, drives the Copilot CLI over JSON-RPC |
+| `copilot` | [GitHub Copilot SDK for Rust](https://github.com/github/copilot-sdk/tree/main/rust) (`copilot-sdk` crate, official) | Native Rust, drives the Copilot CLI over JSON-RPC (protocol v4) |
 | `claude` | [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-typescript) (`@anthropic-ai/claude-agent-sdk`, official) | Via the Node bridge in [bridge/](bridge/) |
 | `codex` | [OpenAI Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript) (`@openai/codex-sdk`, official) | Via the Node bridge in [bridge/](bridge/) |
 
@@ -165,7 +165,7 @@ If PowerShell refuses to run the script, use
 | `clippy`, `rustfmt` rustup components | matches toolchain | Lint and format |
 | Linker toolchain: MinGW-w64 **or** MSVC Build Tools (Windows only) | any recent | Linking; the GNU target also needs `dlltool` |
 | Node.js + npm | 18+; tested on 24 | `claude` and `codex` providers (bridge), bridge tests |
-| GitHub Copilot CLI + a Copilot plan | recent; tested on 1.0.102 | `copilot` provider (each agent runs its own instance) |
+| GitHub Copilot CLI + a Copilot plan | recent: one that speaks protocol v4 (`proofkin doctor` checks) | `copilot` provider (each agent runs its own instance) |
 | GitHub CLI (`gh`) | 2.40+ | Recommended: easiest way to give agents different GitHub accounts |
 | `curl` | any (built into Windows 10+) | Shows which GitHub login a Copilot token belongs to |
 | A Claude account or Anthropic API key per profile | | `claude` provider |
@@ -175,7 +175,7 @@ If PowerShell refuses to run the script, use
 | Internet access: outbound UDP, or at least HTTPS (443) | | Internet mode: direct QUIC when UDP works, otherwise via the iroh relays over HTTPS |
 
 You only need the tools and credentials for the providers you enable. Rust crates
-(`tokio`, `serde`, `clap`, `github-copilot-sdk`, ...) are downloaded by Cargo, and the
+(`tokio`, `serde`, `clap`, `copilot-sdk`, ...) are downloaded by Cargo, and the
 Claude and Codex CLIs are bundled inside their npm packages.
 
 ## Setup on Windows
@@ -247,6 +247,20 @@ gh auth login --hostname mycorp.ghe.com   # e.g. a GitHub Enterprise Cloud accou
 You don't need to sign in to the `copilot` CLI itself; each agent signs in its own instance
 (see [Accounts and profiles](#accounts-and-profiles)). Proofkin finds `copilot` on `PATH`;
 set `COPILOT_CLI_PATH` to use a different binary.
+
+Proofkin's Copilot SDK speaks protocol v4 of the Copilot CLI, and only v4, so the CLI must
+be one that speaks it; `proofkin doctor` shows the protocol of the CLI agents would use and
+whether it matches. The CLI updates itself, and keeps earlier versions a while:
+
+- **An older CLI** (protocol v3, e.g. 1.0.112), such as one that `COPILOT_CLI_PATH` was set
+  to when the CLI got ahead of an earlier proofkin: Proofkin tries the `copilot` on `PATH`,
+  then the versions the CLI keeps, newest first, uses the first that speaks v4 and says
+  which. Once the `copilot` on `PATH` speaks v4, the pin is no longer needed (Proofkin says
+  so): remove `COPILOT_CLI_PATH`. If no CLI here speaks v4, Proofkin says so and what to do:
+  update the Copilot CLI (`winget upgrade GitHub.Copilot` or
+  `npm install -g @github/copilot@latest`) or remove `COPILOT_CLI_PATH`.
+- **A newer CLI** (protocol v5): unless `COPILOT_CLI_PATH` is set, Proofkin uses the newest
+  version it keeps that speaks v4, and says which.
 
 ### 4. Open a new terminal
 
@@ -4729,9 +4743,10 @@ Workflow for a change:
 | `cargo` / `rustc` is not recognized | The terminal was opened before Rust was installed. VS Code terminals keep VS Code's old `PATH`, so **fully quit and reopen VS Code** (a new terminal tab is not enough), or use `.\scripts\p2p.ps1`, which reloads `PATH` itself. |
 | `error calling dlltool 'dlltool.exe': program not found` | GNU toolchain without MinGW-w64: do Option A step 3, then open a new terminal. |
 | `linker 'link.exe' not found` | MSVC toolchain without Build Tools: do Option B step 1, or switch with `rustup default stable-x86_64-pc-windows-gnu` and use Option A. |
-| `github-copilot-sdk` requires rustc 1.94 | `rustup update stable` |
+| `copilot-sdk` requires a newer rustc | `rustup update stable` |
 | `Copilot CLI not found` | Install the Copilot CLI and open a new terminal, or set `COPILOT_CLI_PATH`. |
-| `the Copilot CLI at ... speaks protocol v4, but this proofkin speaks v3` | The Copilot CLI updated itself past the protocol this proofkin's Copilot SDK speaks. If it kept an earlier version that matches, agents use that one by themselves (`proofkin doctor` says which). Otherwise set `COPILOT_CLI_PATH` to a Copilot CLI that matches (e.g. `npm install -g @github/copilot@<version>`), or update proofkin when a release supports the new protocol. |
+| `the Copilot CLI ... speaks protocol v5, but this proofkin speaks v4` | The Copilot CLI updated itself past the protocol this proofkin's Copilot SDK speaks. If it kept an earlier version that matches, agents use that one by themselves (`proofkin doctor` says which). Otherwise set `COPILOT_CLI_PATH` to a Copilot CLI that matches (e.g. `npm install -g @github/copilot@<version>`), or update proofkin when a release supports the new protocol. |
+| `the Copilot CLI ... speaks protocol v3, but this proofkin speaks v4` | The Copilot CLI, or the one `COPILOT_CLI_PATH` names (a pin to an old version), is older than the protocol this proofkin speaks. If another one here speaks v4, agents use it and the message says which; once the `copilot` on `PATH` does, remove `COPILOT_CLI_PATH`. If none does (`and no other Copilot CLI here does`), update the Copilot CLI (`winget upgrade GitHub.Copilot` or `npm install -g @github/copilot@latest`) or remove `COPILOT_CLI_PATH`. |
 | `bridge script ... not found` / `Cannot find package '@anthropic-ai/claude-agent-sdk'` | Run `npm install` in `bridge\`, or pass `--bridge`. |
 | `npm install` fails with `ERR_SSL_..._HANDSHAKE_FAILURE` | Your network blocks the public npm registry. Use your internal feed, e.g. `npm install --registry <feed-url>`. |
 | `Not logged in · Please run /login` (claude) | Sign the agent's profile in: `proofkin auth login claude --profile <profile>`. |
