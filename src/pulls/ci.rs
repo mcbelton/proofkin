@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::reviews::{Page, confirmed};
-use super::{MergedPullRequest, PullRequestCheck, checks_passed};
+use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
 use crate::github::{GithubCredentials, Repo, gh_program};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::tracker::{Api, GhApi};
@@ -155,15 +155,30 @@ pub(super) async fn failed_check(
     }
 }
 
+/// The verdict on the checks GitHub reports for `head`, the ready head of pull request
+/// `number`.
+pub(crate) async fn ready_checks(
+    api: &GhApi,
+    slug: &str,
+    number: u64,
+    head: &str,
+) -> Result<ChecksVerdict> {
+    let (_, checks) = check_results(api, slug, number, CheckedHead::Ready(head)).await?;
+    Ok(checks_verdict(&checks))
+}
+
+/// Fails unless CI ran on `head` and its checks passed (see [`checks_verdict`]).
 pub(crate) async fn require_passed_checks(
     api: &GhApi,
     slug: &str,
     number: u64,
     head: &str,
 ) -> Result<()> {
-    let (_, checks) = check_results(api, slug, number, CheckedHead::Ready(head)).await?;
-    anyhow::ensure!(checks_passed(&checks), "not all GitHub checks passed");
-    Ok(())
+    match ready_checks(api, slug, number, head).await? {
+        ChecksVerdict::Passed => Ok(()),
+        ChecksVerdict::NotStarted => bail!("no GitHub checks started on the pull request's head"),
+        ChecksVerdict::Pending | ChecksVerdict::Failed(_) => bail!("not all GitHub checks passed"),
+    }
 }
 
 pub(crate) async fn merged_evidence(

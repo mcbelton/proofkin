@@ -973,6 +973,25 @@
       ]
     },
     {
+      "id": "PR-GREEN",
+      "area": "plans",
+      "claim": "Green means CI ran: a pull request's head is ready to merge only when GitHub reports at least one check on it other than Proofkin's own `proofkin` status, and the required checks (or all checks when none are required) passed. A head GitHub reports `CLEAN` without such a check, as it does without branch protection, isn't reported ready, gets no Ready to merge comment and isn't merged. Its step says it is waiting for GitHub checks to start, and after 30 minutes without one that a person is needed; if checks start later, it carries on as usual. Given a ready head without checks yet (agents released before this report one as soon as GitHub says `CLEAN`), the boss checks it again every 30 seconds for up to 30 minutes and merges once its checks pass; a failed check, no check in that time, or a head change ends the wait and leaves the merge to the owner, saying why. Watching without a peer, the boss waits for checks to start instead of merging. A head whose checks passed merges as before, and required checks decide when there are any.",
+      "tests": [
+        "lib::pulls::a_clean_head_is_ready_to_merge_only_once_its_ci_started",
+        "lib::pulls::green_means_ci_ran_and_the_checks_that_count_passed",
+        "lib::pulls::ci_started_needs_a_check_other_than_proofkin_on_the_head",
+        "lib::pulls::waits_are_said_in_whole_seconds_or_minutes",
+        "pull_reviews::a_clean_pull_request_without_ci_checks_is_not_ready_and_needs_a_person_after_a_while",
+        "pull_reviews::the_boss_waits_for_checks_on_a_ready_head_and_merges_once_one_passes",
+        "pull_reviews::the_boss_leaves_a_ready_head_to_the_owner_if_its_check_fails_or_none_starts_in_time",
+        "pull_reviews::a_head_change_ends_the_boss_wait_for_checks_on_a_ready_head",
+        "pull_updates::the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over",
+        "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
+        "pull_reviews::the_boss_leaves_a_pull_request_with_a_failed_check_to_the_owner_even_without_required_checks",
+        "pull_updates::the_boss_merges_a_green_pull_request_when_no_peer_can_take_over"
+      ]
+    },
+    {
       "id": "PR-4",
       "area": "plans",
       "claim": "With delegated sign-offs on, the boss reviews the review comments a pull request round declined: its model upholds a decline (the thread is resolved with the reason) or asks for the change (the worker's next round makes it), each decline once and audited, so the pull request can merge without a person; with delegation off, a person decides as before.",

@@ -1953,17 +1953,31 @@ ship after ok pr @alice:shop
   pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
 - The step says what it is waiting for, including GitHub checks that failed rather than
   ones still running. It says it's ready and posts one
-  **Ready to merge** comment per head commit when GitHub reports `CLEAN`, no review
-  thread that counts is unresolved, and the Copilot review it requested for that head
-  is no longer pending. Both say who merges it: **ready to merge: boss merges it once it's
+  **Ready to merge** comment per head commit when GitHub reports `CLEAN`, the head is green,
+  no review thread that counts is unresolved, and the Copilot review it requested for that
+  head is no longer pending. Both say who merges it: **ready to merge: boss merges it once it's
   green** when the boss merges it on its own (`plan_merge auto` without `merge=owner`), else
-  **ready for you to merge**. Use `draft=on` to open a draft. When it is mergeable, its checks
+  **ready for you to merge**. Green means at least one CI check ran and passed: GitHub
+  reports a check on the head other than Proofkin's own `proofkin` status, and the required
+  checks (or all checks when none are required) passed. Without branch protection GitHub
+  reports `CLEAN` for a head without any checks, so until one starts the step says it is
+  waiting for GitHub checks to start. If none has started 30 minutes after the step first
+  saw that head, it says a person is needed, for example **no GitHub checks started on
+  `abc1234` in 30 minutes: merge it yourself if this repository has no CI**, and it still
+  never calls that head ready. If checks start later, it carries on as usual.
+  Use `draft=on` to open a draft. When it is mergeable, its checks
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
   The folder's agent never merges the pull request. By default a person merges it. When
   automatic merges are on, the boss checks that the pull request is still open, clean and
-  mergeable at that head, all required checks (or all checks when none are required) have
-  passed, and no unresolved review thread from someone with write access is open. Older
+  mergeable at that head, the head is green (at least one check other than `proofkin` ran
+  on it, and all required checks, or all checks when none are required, passed), and no
+  unresolved review thread from someone with write access is open. Earlier versions of the
+  folder's agent report a head ready as soon as GitHub reports `CLEAN`, so while the ready
+  head's checks haven't started or finished, the boss checks it again every 30 seconds for
+  up to 30 minutes and merges once they pass. It stops waiting when the step stops, the
+  plan is cancelled or the head changes. If a check fails, or none starts in that time, it
+  leaves the merge to you and says why. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
@@ -1986,8 +2000,10 @@ ship after ok pr @alice:shop
   follows the same pull request.
 - If no peer can take over, the boss watches with its own GitHub account, without pushing
   to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
-  confirms the pull request is clean, checks have passed and there are no open review
-  threads. If there are conflicts, failed checks or open threads, the step says what needs
+  confirms the pull request is clean, the head is green (at least one check other than
+  `proofkin` ran and the checks passed) and there are no open review threads. Until a check
+  starts on a clean head, the step says it is waiting for GitHub checks to start. If there
+  are conflicts, failed checks or open threads, the step says what needs
   attention and waits for a peer or a person. To move it to a peer that comes online later,
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.

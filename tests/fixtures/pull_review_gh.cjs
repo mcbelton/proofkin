@@ -41,6 +41,26 @@ const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
 const replyMarker = "<!-- proofkin-review-reply -->";
 const statusFor = (commit) => prior.findLast((c) =>
   ["CommitStatus", "BossCommitStatus"].includes(c.op) && c.variables.commit === commit)?.variables;
+// A `ci` check run on every head when `state.ci` is its result, and the rollup state it gives.
+const running = ["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"];
+const ciChecks = () => !state.ci ? [] : [running.includes(state.ci)
+  ? { name: "ci", status: state.ci, conclusion: null, isRequired: false }
+  : { name: "ci", status: "COMPLETED", conclusion: state.ci, isRequired: false }];
+const ciState = () => !state.ci ? undefined : running.includes(state.ci) ? "PENDING"
+  : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(state.ci) ? "SUCCESS" : "FAILURE";
+// The checks a test gives for `commit`: the boss's own list, or the list for its check head.
+const givenChecks = (commit) => boss && state.bossChecks ? state.bossChecks
+  : state.checkHead === commit && state.checks ? state.checks : undefined;
+// The checks GitHub reports for `commit`: those the test gives, else the `ci` check; with
+// Proofkin's status when honored.
+const checksFor = (commit) => {
+  const checks = [...(givenChecks(commit) ?? ciChecks())];
+  const status = statusFor(commit);
+  if (state.honorProofkinStatus && status) {
+    checks.push({ context: status.context, state: status.state.toUpperCase(), isRequired: false });
+  }
+  return checks;
+};
 
 if (args[0] === "pr") {
   if (args[1] === "merge") {
@@ -166,22 +186,30 @@ switch (op) {
     assert.ok(query.includes("state mergeable"));
     assert.equal(variables.number, 7);
     assert.ok(query.includes("mergeStateStatus isDraft"));
+    assert.ok(query.includes("contexts(first: 10)"));
+    const current = head();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
-    const conflict = state.conflict && state.conflict.head === head();
-    const status = statusFor(head());
+    const conflict = state.conflict && state.conflict.head === current;
+    const status = statusFor(current);
     const proofkin = status && { state: status.state.toUpperCase(), description: status.description };
-    const rollup = (state.checkHead === head() ? state.ciRollup : state.draftChecks)
-      ?? (state.honorProofkinStatus ? proofkin?.state : undefined);
+    const checks = checksFor(current);
+    const rollup = (state.checkHead === current ? state.ciRollup : state.draftChecks)
+      ?? (state.honorProofkinStatus ? proofkin?.state : undefined)
+      ?? (givenChecks(current) ? undefined : ciState()) ?? (checks.length ? "SUCCESS" : undefined);
+    const contexts = { nodes: checks.map((check) =>
+      check.context === undefined ? { name: check.name } : { context: check.context }) };
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;
+    const oid = (boss && state.bossHead) || current;
     data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
       mergedBy: prior.some((call) => call.op === "Merged") ? user("boss") : null,
       mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
       mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : mergeState,
       isDraft, baseRefName: "main", baseRefOid: state.conflict?.base,
-      commits: { nodes: [{ commit: { statusCheckRollup: rollup ? { state: rollup } : null } }] },
-      headRefName: state.branch, headRefOid: (boss && state.bossHead) || head(),
+      commits: { nodes: [{ commit: { oid,
+        statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
+      headRefName: state.branch, headRefOid: oid,
       isCrossRepository: false } } });
     break;
   }
@@ -206,11 +234,7 @@ switch (op) {
     assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
     const current = head();
     const oid = state.checkCommitOverride ?? current;
-    const checks = (boss && state.bossChecks ? state.bossChecks : state.checkHead === current ? state.checks : []) ?? [];
-    const status = statusFor(current);
-    if (state.honorProofkinStatus && status) {
-      checks.push({ context: status.context, state: status.state.toUpperCase(), isRequired: false });
-    }
+    const checks = checksFor(current);
     data({ repository: { pullRequest: { state: pullState(prior), headRefOid: current,
       headRefName: state.branch, isCrossRepository: false,
       commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },

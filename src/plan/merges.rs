@@ -17,7 +17,7 @@ use crate::profile::{GithubAuth, PlanMerge, Profile};
 use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
-use crate::pulls::{CommitStatus, set_maintenance_status};
+use crate::pulls::{ChecksWait, CommitStatus, set_maintenance_status};
 use crate::resume::ContinuedPull;
 use crate::tracker::GhApi;
 
@@ -168,7 +168,7 @@ impl Merges {
             let agent = agent.clone();
             let (step, ready) = (step.id.clone(), ready.clone());
             let (stopped, cancelled) = (pull.stopped.clone(), ctx.cancellation.clone());
-            let run = ctx.run_id.clone();
+            let (run, wait) = (ctx.run_id.clone(), ctx.merge_checks);
             // Reserve the head before contacting GitHub, including across a boss restart.
             pull.sent.merge_attempts.insert(
                 ready.head.clone(),
@@ -186,6 +186,7 @@ impl Merges {
                     &step,
                     &sent,
                     &ready,
+                    wait,
                     stopped,
                     cancelled,
                 )
@@ -505,6 +506,7 @@ async fn try_merge(
     step: &str,
     sent: &SentStep,
     ready: &ReadyPullRequest,
+    wait: ChecksWait,
     stopped: RunCancellation,
     cancelled: RunCancellation,
 ) -> Result<()> {
@@ -529,11 +531,12 @@ async fn try_merge(
     {
         bail!("the folder's agent no longer shares the repository of the adopted pull request");
     }
+    // Waits while the ready head's checks haven't started or finished.
     let id = tokio::select! {
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the step ended before the boss could merge"),
-        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready) => checked?,
+        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait) => checked?,
     };
     merge_for_owner(
         agent,

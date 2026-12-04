@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,8 +20,8 @@ use proofkin::plan::{Journal, Plan, RunContext, SentStep, SquadStore, StepState,
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge};
 use proofkin::protocol::{ActivityCheck, ActivityCheckStatus, Phase, Progress, Waiting};
 use proofkin::pulls::{
-    Asked, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened, ProfilePulls,
-    PullRequestAsk, PullRequests, Review, ReviewThreads, Status,
+    Asked, ChecksWait, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
+    ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status,
 };
 use proofkin::runs::{self, RunRecord};
 use proofkin::ui::{self, UiInfo};
@@ -271,7 +271,14 @@ struct StatusPause {
     resume: Notify,
 }
 
-struct FastPulls(ProfilePulls, Mode, Mutex<Option<Arc<StatusPause>>>);
+/// The profile's pull requests with fast polls. The fourth field is how long, in
+/// milliseconds, a step waits for GitHub checks to start on a head.
+struct FastPulls(
+    ProfilePulls,
+    Mode,
+    Mutex<Option<Arc<StatusPause>>>,
+    Arc<AtomicU64>,
+);
 
 #[async_trait]
 impl PullRequests for FastPulls {
@@ -382,6 +389,10 @@ impl PullRequests for FastPulls {
 
     fn poll(&self) -> Duration {
         Duration::from_millis(50)
+    }
+
+    fn checks_start_wait(&self) -> Duration {
+        Duration::from_millis(self.3.load(Ordering::SeqCst))
     }
 
     fn maintenance_retry_delays(&self) -> [Duration; 2] {
@@ -528,6 +539,10 @@ struct Fixture {
     signed_work: Evidence,
     mode: Mode,
     state: Value,
+    /// How long, in milliseconds, the step waits for GitHub checks to start on a head.
+    checks_start_wait: Arc<AtomicU64>,
+    /// How the boss waits for checks on a ready head before it merges.
+    merge_checks: ChecksWait,
 }
 
 impl Fixture {
@@ -664,10 +679,12 @@ impl Fixture {
         let mut worker = AgentConfig::new("worker", worker_key);
         worker.network = Network::Local;
         worker.worktrees_dir = root.join("maintenance");
+        let checks_start_wait = Arc::new(AtomicU64::new(30 * 60 * 1000));
         worker.pulls = Some(Arc::new(FastPulls(
             ProfilePulls::new(profile.clone()),
             mode,
             Mutex::new(status_pause),
+            checks_start_wait.clone(),
         )));
         worker.repos_path = Some(profile.repos_path());
         if mode != Mode::NoModel {
@@ -708,9 +725,10 @@ impl Fixture {
         })
         .await;
         fs::write(gh.join("calls.jsonl"), "").unwrap();
+        // GitHub reports a passing `ci` check run on every head, unless a test says otherwise.
         let state = json!({"state": "OPEN", "origin": origin, "branch": BRANCH, "threads": threads,
             "permissions": { "writer": "write", "maintainer": "maintain", "triager": "triage", "worker": "admin" },
-            "headOverride": (mode == Mode::MovedHead).then(|| signed.clone()) });
+            "headOverride": (mode == Mode::MovedHead).then(|| signed.clone()), "ci": "SUCCESS" });
         let fixture = Self {
             dir,
             gh: gh.to_owned(),
@@ -727,6 +745,8 @@ impl Fixture {
             signed_work: evidence,
             mode,
             state,
+            checks_start_wait,
+            merge_checks: ChecksWait::default(),
         };
         fixture.save();
         fixture
@@ -1063,6 +1083,7 @@ impl Fixture {
         let ctx = RunContext {
             owner_profile: Some(profile.clone()),
             run_id: Some("boss-merge-test".into()),
+            merge_checks: self.merge_checks,
             ..RunContext::default()
         };
         (profile, self.run_merge_plan(&lines, ctx))
@@ -1859,6 +1880,194 @@ fn the_boss_does_not_merge_when_github_reports_a_different_head() {
             f.waits_for_owner(
                 run,
                 "the boss left the merge to you: the pull request's head changed",
+            )
+            .await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_clean_pull_request_without_ci_checks_is_not_ready_and_needs_a_person_after_a_while() {
+    with_fake_gh(
+        "a_clean_pull_request_without_ci_checks_is_not_ready_and_needs_a_person_after_a_while",
+        async |gh| {
+            // GitHub calls a head without checks clean when nothing requires any. Proofkin's own
+            // status on it isn't CI either.
+            for own_status in [false, true] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                f.state["ci"] = Value::Null;
+                if own_status {
+                    f.state["checkHead"] = json!(f.signed);
+                    f.state["checks"] =
+                        json!([{"context": "proofkin", "state": "SUCCESS", "isRequired": false}]);
+                }
+                let (_, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+                let short = f.signed[..7].to_owned();
+                let waiting = format!("waiting for GitHub checks to start on `{short}`");
+                run.says(&waiting).await;
+                f.wait_polls(2).await;
+                f.checks_start_wait.store(1, Ordering::SeqCst);
+                let stalled = format!(
+                    "no GitHub checks started on `{short}` in 1 second: merge it yourself if this \
+                     repository has no CI"
+                );
+                run.says(&stalled).await;
+                f.wait_polls(2).await;
+                {
+                    let updates = run.updates.lock().unwrap();
+                    let kind = |text: &str| {
+                        updates
+                            .iter()
+                            .find(|p| p.text.contains(text))
+                            .and_then(|p| p.waiting)
+                    };
+                    assert_eq!(kind(&waiting), Some(Waiting::Github));
+                    assert_eq!(kind(&stalled), Some(Waiting::Person));
+                    assert!(
+                        updates.iter().all(|p| p.ready_pull_request.is_none()
+                            && !p.text.contains("ready for you to merge")),
+                        "{updates:?}"
+                    );
+                }
+                assert!(f.ready_comments().is_empty());
+
+                // Checks that start later carry on as usual.
+                if own_status {
+                    f.state["checks"].as_array_mut().unwrap().push(json!(
+                        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": false}
+                    ));
+                } else {
+                    f.state["ci"] = json!("SUCCESS");
+                }
+                f.save();
+                wait_for("a ready comment once a check passed", || {
+                    f.ready_comments().len() == 1
+                })
+                .await;
+                run.says("ready for you to merge").await;
+                let ready = run
+                    .updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|p| p.ready_pull_request.clone())
+                    .unwrap();
+                assert_eq!(ready.head, f.signed);
+                f.waits_for_owner(run, "ready for you to merge").await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// The checks the boss sees on a ready head: none at first, as when an agent released before
+/// the boss waited for CI reports a head ready as soon as GitHub calls it clean.
+fn boss_sees_no_checks_yet(f: &mut Fixture, wait_up_to: Duration) {
+    f.state["bossChecks"] = json!([]);
+    f.merge_checks = ChecksWait {
+        every: Duration::from_millis(50),
+        up_to: wait_up_to,
+    };
+}
+
+fn ci_check(status: &str, conclusion: Option<&str>) -> Value {
+    json!([{"name": "ci", "status": status, "conclusion": conclusion, "isRequired": false}])
+}
+
+async fn boss_checks_again(f: &Fixture, times: usize) {
+    let polls = || f.calls("BossPullRequestFailedChecks").len();
+    let before = polls();
+    wait_for("the boss to check the ready head again", || {
+        polls() >= before + times
+    })
+    .await;
+}
+
+#[test]
+fn the_boss_waits_for_checks_on_a_ready_head_and_merges_once_one_passes() {
+    with_fake_gh(
+        "the_boss_waits_for_checks_on_a_ready_head_and_merges_once_one_passes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            boss_sees_no_checks_yet(&mut f, TEST_WAIT);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            run.says("merges it once it's green").await;
+            boss_checks_again(&f, 3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "no checks aren't green");
+            f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
+            f.save();
+            boss_checks_again(&f, 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "a running check isn't green"
+            );
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(
+                updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| !p.text.contains("the boss left the merge to you"))
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn the_boss_leaves_a_ready_head_to_the_owner_if_its_check_fails_or_none_starts_in_time() {
+    with_fake_gh(
+        "the_boss_leaves_a_ready_head_to_the_owner_if_its_check_fails_or_none_starts_in_time",
+        async |gh| {
+            for fails in [true, false] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let short = f.signed[..7].to_owned();
+                let reason = if fails {
+                    boss_sees_no_checks_yet(&mut f, TEST_WAIT);
+                    format!("not all GitHub checks passed: `ci` failed on `{short}`")
+                } else {
+                    boss_sees_no_checks_yet(&mut f, Duration::from_millis(500));
+                    format!("no GitHub checks started on `{short}` in 1 second")
+                };
+                let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+                run.says("merges it once it's green").await;
+                if fails {
+                    boss_checks_again(&f, 3).await;
+                    assert!(f.calls("MergeAttempt").is_empty());
+                    f.state["bossChecks"] = ci_check("COMPLETED", Some("FAILURE"));
+                    f.save();
+                }
+                f.waits_for_owner(run, &format!("the boss left the merge to you: {reason}"))
+                    .await;
+                assert!(f.calls("BossPullRequestFailedChecks").len() >= 2);
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_head_change_ends_the_boss_wait_for_checks_on_a_ready_head() {
+    with_fake_gh(
+        "a_head_change_ends_the_boss_wait_for_checks_on_a_ready_head",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            boss_sees_no_checks_yet(&mut f, TEST_WAIT);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            run.says("merges it once it's green").await;
+            boss_checks_again(&f, 3).await;
+            f.state["bossHead"] = json!(f.reviewer.initial);
+            f.save();
+            f.waits_for_owner(
+                run,
+                "the boss left the merge to you: the pull request's head changed on GitHub",
             )
             .await;
             f.shutdown().await;

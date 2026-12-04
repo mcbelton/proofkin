@@ -5380,6 +5380,9 @@ impl Inner {
         // The last head a maintenance round here pushed, and what that round was: the wait
         // for its checks names it.
         let mut pushed_round: Option<(String, String)> = None;
+        // The head GitHub reports and when this step first saw it: GitHub calls a head clean
+        // before its CI starts when nothing requires checks, so it waits for them a while.
+        let mut head_seen: Option<(String, tokio::time::Instant)> = None;
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let mut statuses = PullStatuses {
             pulls,
@@ -5422,6 +5425,12 @@ impl Inner {
                 );
                 continue;
             };
+            if head_seen
+                .as_ref()
+                .is_none_or(|(seen, _)| *seen != tip.commit)
+            {
+                head_seen = Some((tip.commit.clone(), tokio::time::Instant::now()));
+            }
             let watch =
                 round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));
             let Ok(mut rounds) = watch.try_lock() else {
@@ -5786,22 +5795,45 @@ impl Inner {
                 report(&mut last_wait, &note, Waiting::Github);
                 continue;
             }
+            // Without checks for a while, the head needs a person: one who knows whether the
+            // repository has CI. It is never reported ready meanwhile.
+            let mut stalled = None;
             if let Some(why) = merge_wait {
-                let (why, kind) = merge_wait_on(why, &tip.commit, pushed_round.as_ref());
-                waiting.insert(0, (why, kind));
-            }
-            if !waiting.is_empty() {
-                let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
-                let mut note = format!("waiting for {}", reasons.join("; "));
-                if can_retry {
-                    note.push_str("; you can ask for another round");
+                let waited = pulls.checks_start_wait();
+                if why == crate::pulls::CHECKS_TO_START
+                    && head_seen
+                        .as_ref()
+                        .is_some_and(|(_, seen)| seen.elapsed() >= waited)
+                {
+                    let short: String = tip.commit.chars().take(7).collect();
+                    let waited = crate::pulls::duration_words(waited);
+                    stalled = Some(format!(
+                        "no GitHub checks started on `{short}` in {waited}: merge it yourself if \
+                         this repository has no CI"
+                    ));
+                } else {
+                    let (why, kind) = merge_wait_on(why, &tip.commit, pushed_round.as_ref());
+                    waiting.insert(0, (why, kind));
                 }
+            }
+            if stalled.is_some() || !waiting.is_empty() {
                 // A person, if anything it waits for needs one.
-                let kind = if waiting.iter().any(|(_, kind)| *kind == Waiting::Person) {
+                let kind = if stalled.is_some()
+                    || waiting.iter().any(|(_, kind)| *kind == Waiting::Person)
+                {
                     Waiting::Person
                 } else {
                     Waiting::Github
                 };
+                let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
+                let mut notes: Vec<String> = stalled.into_iter().collect();
+                if !reasons.is_empty() {
+                    notes.push(format!("waiting for {}", reasons.join("; ")));
+                }
+                let mut note = notes.join("; ");
+                if can_retry {
+                    note.push_str("; you can ask for another round");
+                }
                 if last_wait != note {
                     let mut progress = pull_request_wait(opened, &note, kind);
                     progress.retry = can_retry;
