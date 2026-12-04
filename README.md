@@ -4163,8 +4163,9 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin escalation "<name>" [--teams-user <id>] --profile P` | Who it points askers to for urgent matters, and maybe their Teams user; `escalation --clear` removes the contact |
 | `proofkin standin limits --per-asker-per-day N --chat-cooldown <duration> --profile P` | Most replies to one asker a day (1 to 50; 5 by default), and least time between two replies in one chat (`1m` to `1d`, like `30m`; 10 minutes by default). Give one or both; neither can be turned off |
 
-- **A label says it is an AI.** One without the word "AI" gets " (AI)" added: with
-  `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says it was added.
+- **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
+  " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
+  it was added.
 - **People** are email addresses or Teams user IDs, separated by commas
   (`--allow megan@contoso.com,sam@contoso.com`) and kept as given; matching them to askers
   comes with the Teams side. Each audience command replaces the lists, and someone denied is

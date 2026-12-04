@@ -3466,11 +3466,11 @@
     {
       "id": "STAND-1",
       "area": "stand-in",
-      "claim": "A profile's stand-in settings are its standin.json, changed with proofkin standin. Without the file, the defaults apply: off, away auto (which counts as not away until Proofkin reads Outlook automatic replies), audience everyone, no escalation contact, 5 replies a day per asker, a 10-minute chat cooldown and the label \"Name's stand-in (AI)\" with the display name of the profile's Work IQ account, or else the profile's name. on, off, away auto|on|off, label, audience everyone|--allow|--deny (email addresses or Teams user IDs, kept as given), escalation NAME [--teams-user ID] and --clear, and limits --per-asker-per-day N (1 to 50) --chat-cooldown DURATION (1m to 1d) each change standin.json as they say, and refuse values that can't work without changing it. show prints the settings and whether the stand-in would be active now, and if not, why: it is off, the owner is not away, or it has no topics yet. A label without the word AI gets \" (AI)\" added, and show says so. The file is written atomically, owner-only, under a lock, and keeps the fields this version doesn't know.",
+      "claim": "A profile's stand-in settings are its standin.json, changed with proofkin standin. Without the file, the defaults apply: off, away auto (which counts as not away until Proofkin reads Outlook automatic replies), audience everyone, no escalation contact, 5 replies a day per asker, a 10-minute chat cooldown and the label \"Name's stand-in (AI)\" with the display name of the profile's Work IQ account, or else the profile's name. on, off, away auto|on|off, label, audience everyone|--allow|--deny (email addresses or Teams user IDs, kept as given), escalation NAME [--teams-user ID] and --clear, and limits --per-asker-per-day N (1 to 50) --chat-cooldown DURATION (1m to 1d) each change standin.json as they say, and refuse values that can't work without changing it. show prints the settings and whether the stand-in would be active now, and if not, why: it is off, the owner is not away, or it has no topics yet. A label that doesn't end with (AI) after trimming gets \" (AI)\" added, and show says so. The file is written atomically, owner-only, under a lock, and keeps the fields this version doesn't know.",
       "tests": [
         "lib::standin::without_a_file_the_defaults_apply",
         "lib::standin::the_default_label_uses_the_display_name_of_the_profile",
-        "lib::standin::a_label_without_the_word_ai_gets_ai_added",
+        "lib::standin::a_label_without_the_ai_marker_gets_it_added",
         "lib::standin::a_round_trip_keeps_fields_it_does_not_know",
         "lib::standin::it_is_active_only_when_on_away_and_with_topics",
         "lib::standin::the_chat_cooldown_is_a_number_and_a_unit_from_a_minute_to_a_day",
@@ -3479,7 +3479,7 @@
         "lib::standin::the_escalation_contact_has_a_name_and_maybe_a_teams_user",
         "standin::show_prints_the_defaults_and_why_the_stand_in_is_not_active",
         "standin::each_command_changes_standin_json_and_show_reflects_it",
-        "standin::a_label_without_ai_gets_ai_added_and_show_says_so",
+        "standin::label_and_show_report_when_the_ai_marker_is_added",
         "standin::commands_keep_the_fields_they_do_not_know",
         "standin::commands_refuse_values_that_cannot_work"
       ]

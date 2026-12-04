@@ -417,14 +417,14 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Set how the stand-in's replies are labeled. A label must say it is an AI: one without
-    /// the word AI gets " (AI)" added. The default is "<your name>'s stand-in (AI)", with the
+    /// Set how the stand-in's replies are labeled. If the trimmed label doesn't end with
+    /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the
     /// display name of your Work IQ account, or else the profile's name.
-    #[command(after_help = "\
-examples:
-  proofkin standin label \"Alice's AI assistant\" --profile alice
-  proofkin standin label \"Alice's helper\" --profile alice     (replies say: Alice's helper (AI))
-  proofkin standin label \"\" --profile alice                   (back to the default)")]
+    #[command(after_help = r#"examples:
+  proofkin standin label "Alice's helper" --profile alice         (replies say: Alice's helper (AI))
+  proofkin standin label "Alice's AI assistant" --profile alice   (replies say: Alice's AI assistant (AI))
+  proofkin standin label "Alice's stand-in (AI)" --profile alice  (kept as given)
+  proofkin standin label "" --profile alice                       (back to the default)"#)]
     Label {
         /// The label; empty for the default.
         text: String,

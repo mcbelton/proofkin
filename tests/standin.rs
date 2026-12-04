@@ -149,12 +149,15 @@ fn each_command_changes_standin_json_and_show_reflects_it() {
     assert_eq!(config(home)["away"], json!("auto"));
     assert!(standin(home, &["show"]).contains(&row("away", "auto: ")));
 
-    let out = standin(home, &["label", "Alice's AI assistant"]);
-    assert!(out.contains("label is \"Alice's AI assistant\"\n"), "{out}");
-    assert_eq!(config(home)["label"], json!("Alice's AI assistant"));
+    let out = standin(home, &["label", "Alice's stand-in (AI)"]);
+    assert!(
+        out.contains("label is \"Alice's stand-in (AI)\"\n"),
+        "{out}"
+    );
+    assert_eq!(config(home)["label"], json!("Alice's stand-in (AI)"));
     let shown = standin(home, &["show"]);
     assert!(
-        shown.contains(&row("label", "\"Alice's AI assistant\"\n")),
+        shown.contains(&row("label", "\"Alice's stand-in (AI)\"\n")),
         "{shown}"
     );
 
@@ -246,19 +249,19 @@ fn each_command_changes_standin_json_and_show_reflects_it() {
     assert!(shown.contains("\n  - it is off;"), "{shown}");
 }
 
-/// A label without the word "AI" gets " (AI)" added, and `label` and `show` say so, while
+/// A label that doesn't end with `(AI)` gets " (AI)" added, and `label` and `show` say so.
 /// standin.json keeps the label as given; an empty label is the default again.
 #[test]
-fn a_label_without_ai_gets_ai_added_and_show_says_so() {
+fn label_and_show_report_when_the_ai_marker_is_added() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     signed_in_as(home, "Alice Smith");
     let added =
-        "\"Alice's helper (AI)\", with \" (AI)\" added because a label must say it is an AI";
+        "\"Alice's AI assistant (AI)\", with \" (AI)\" added because a label must say it is an AI";
 
-    let out = standin(home, &["label", "Alice's helper"]);
+    let out = standin(home, &["label", "Alice's AI assistant"]);
     assert!(out.contains(added), "{out}");
-    assert_eq!(config(home)["label"], json!("Alice's helper"));
+    assert_eq!(config(home)["label"], json!("Alice's AI assistant"));
     let shown = standin(home, &["show"]);
     assert!(shown.contains(&row("label", added)), "{shown}");
 

@@ -29,7 +29,7 @@ pub const DEFAULT_CHAT_COOLDOWN_SECS: u64 = 600;
 pub const MIN_CHAT_COOLDOWN_SECS: u64 = 60;
 /// The longest chat cooldown a profile may set: a day.
 pub const MAX_CHAT_COOLDOWN_SECS: u64 = 86_400;
-/// What a label that doesn't say it is an AI gets.
+/// Suffix added to labels that don't already end with `(AI)`.
 pub const AI_SUFFIX: &str = " (AI)";
 
 /// A profile's stand-in configuration, as in `standin.json`. Without the file, the defaults
@@ -324,9 +324,9 @@ pub fn parse_cooldown(text: &str) -> std::result::Result<u64, String> {
 /// The label the stand-in's replies carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Label {
-    /// The label; it always says it is an AI.
+    /// The label; it always ends with `(AI)`.
     pub text: String,
-    /// Whether [`AI_SUFFIX`] was added to the owner's label, which didn't say it is an AI.
+    /// Whether [`AI_SUFFIX`] was added to the owner's label.
     pub ai_added: bool,
     /// Whether it is the default label (the owner set none).
     pub default: bool,
@@ -347,12 +347,9 @@ impl Label {
     }
 }
 
-/// Whether `label` says it is an AI: it has the word "AI", in capitals and on its own, as in
-/// "(AI)", "AI assistant" or "AI-assistant".
+/// Whether `label` ends with the exact `(AI)` marker after trimming whitespace.
 pub fn says_ai(label: &str) -> bool {
-    label
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word == "AI")
+    label.trim().ends_with(AI_SUFFIX.trim_start())
 }
 
 /// The owner's name for the default label: the display name of the profile's Work IQ
@@ -420,7 +417,7 @@ impl StandIn {
     }
 
     /// Sets the owner's label, trimmed; an empty one goes back to the default. It must be one
-    /// line. One that doesn't say it is an AI is kept as given and gets [`AI_SUFFIX`] when
+    /// line. One that doesn't end with `(AI)` is kept as given and gets [`AI_SUFFIX`] when
     /// used (see [`StandIn::label_for`]).
     pub fn set_label(&mut self, text: &str) -> Result<()> {
         let text = text.trim();
@@ -433,8 +430,7 @@ impl StandIn {
     }
 
     /// The label replies carry, for an owner called `owner`: "*owner*'s stand-in (AI)" by
-    /// default, or the owner's label, with [`AI_SUFFIX`] added when it doesn't say it is an
-    /// AI.
+    /// default, or the owner's label, with [`AI_SUFFIX`] added when it doesn't end with `(AI)`.
     pub fn label_for(&self, owner: &str) -> Label {
         let label = self.label.as_deref().unwrap_or_default().trim();
         if label.is_empty() {
@@ -650,11 +646,11 @@ mod tests {
         assert_eq!(standin.label(&cli).text, "alice's stand-in (AI)");
     }
 
-    /// A label must say it is an AI: one without the word "AI" gets " (AI)" added and says
-    /// so, also when the file was changed by hand; one with it is kept as given; one of more
-    /// than one line is refused; an empty one is the default again.
+    /// A label that doesn't end with `(AI)` gets " (AI)" added, also when the file was
+    /// changed by hand. A label that already ends with the marker is kept as given. A label
+    /// of more than one line is refused; an empty one is the default again.
     #[test]
-    fn a_label_without_the_word_ai_gets_ai_added() {
+    fn a_label_without_the_ai_marker_gets_it_added() {
         let mut standin = StandIn::default();
         standin.set_label("  Alice's helper  ").unwrap();
         assert_eq!(standin.label.as_deref(), Some("Alice's helper"));
@@ -671,18 +667,20 @@ mod tests {
             label.describe(),
             "\"Alice's helper (AI)\", with \" (AI)\" added because a label must say it is an AI"
         );
-        for kept in [
-            "Alice's AI assistant",
-            "AI helper for Alice",
-            "Alice (AI)",
-            "Alice's AI-assistant",
-        ] {
+        assert!(says_ai("  Alice(AI)  "));
+        for kept in ["Alice's stand-in (AI)", "Alice(AI)", "(AI)"] {
             standin.set_label(kept).unwrap();
             let label = standin.label_for("Alice");
             assert_eq!((label.text.as_str(), label.ai_added), (kept, false));
             assert_eq!(label.describe(), format!("{kept:?}"));
         }
-        for added in ["Alice's MAIL bot", "Alice's ai helper", "Alice's AIbot"] {
+        for added in [
+            "Alice's AI assistant",
+            "Alice, not an AI",
+            "AI-free Alice",
+            "Alice (AI) helper",
+            "Alice (ai)",
+        ] {
             standin.set_label(added).unwrap();
             let label = standin.label_for("Alice");
             assert_eq!(label.text, format!("{added} (AI)"));
@@ -694,7 +692,7 @@ mod tests {
         };
         assert_eq!(edited.label_for("Alice").text, "Helper (AI)");
         assert!(standin.set_label("two\nlines").is_err());
-        assert_eq!(standin.label.as_deref(), Some("Alice's AIbot"));
+        assert_eq!(standin.label.as_deref(), Some("Alice (ai)"));
         standin.set_label(" ").unwrap();
         assert_eq!(standin.label, None);
         assert!(standin.label_for("Alice").default);
