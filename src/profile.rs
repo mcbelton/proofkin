@@ -1048,6 +1048,11 @@ impl Profile {
         self.dir.join("squads.json")
     }
 
+    /// The owner's stand-in configuration (see [`crate::standin`]).
+    pub fn standin_path(&self) -> PathBuf {
+        self.dir.join(crate::standin::FILE)
+    }
+
     /// Saved evidence runs (plan runs with their reports).
     pub fn runs_dir(&self) -> PathBuf {
         self.dir.join("runs")

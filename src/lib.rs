@@ -50,6 +50,7 @@ mod signoff_changes;
 pub mod skills;
 pub mod spec;
 pub mod spec_import;
+pub mod standin;
 pub mod store;
 pub mod team;
 pub mod tracker;
