@@ -4143,17 +4143,17 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 ## Stand-in
 
-Preview: settings only. Your stand-in is an AI that will answer for you in Teams while you
-are away, from topics you choose, and always say it is an AI. For now, Proofkin keeps its
-settings and shows whether it would be active; nothing answers yet. The design, and what
-comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
+Preview: settings and topics only. Your stand-in is an AI that will answer for you in Teams
+while you are away, from topics you choose, and always say it is an AI. For now, Proofkin
+keeps its settings and topics and shows whether it would be active; nothing answers yet. The
+design, and what comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
 
 Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, will follow your Outlook automatic replies; until Proofkin reads them, `auto` counts as not away |
 | `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
@@ -4162,6 +4162,13 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin audience --deny <people> --profile P` | Answers everyone but these people |
 | `proofkin standin escalation "<name>" [--teams-user <id>] --profile P` | Who it points askers to for urgent matters, and maybe their Teams user; `escalation --clear` removes the contact |
 | `proofkin standin limits --per-asker-per-day N --chat-cooldown <duration> --profile P` | Most replies to one asker a day (1 to 50; 5 by default), and least time between two replies in one chat (`1m` to `1d`, like `30m`; 10 minutes by default). Give one or both; neither can be turned off |
+| `proofkin standin labels <labels> --profile P` | Widens or narrows the sensitivity labels of the Microsoft 365 content its askers may get (`General,Public` by default), separated by commas: `unlabeled` allows content Work IQ says has no label. It says which topics only take messages now |
+| `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), and whether it answers (the default) or only takes messages for you. Lists are separated by commas |
+| `proofkin standin topic remove <name> --profile P` | Removes a topic |
+| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow |
+| `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
+| `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
+| `proofkin standin never list --profile P` | Lists the subjects it never answers |
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -4170,12 +4177,44 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   (`--allow megan@contoso.com,sam@contoso.com`) and kept as given; matching them to askers
   comes with the Teams side. Each audience command replaces the lists, and someone denied is
   never answered.
+- **Topics** use only what the profile has, and `topic add` refuses anything else, saying
+  what is wrong: knowledge that isn't a topic of the profile's knowledge base (see
+  `proofkin kb list`; name them one by one, as `all` would give it every topic), a skill that
+  doesn't exist (`proofkin skill list`), and an MCP server that isn't one of the profile's
+  (`proofkin mcp list`) or is Work IQ, which reads your Microsoft 365: what you can read isn't
+  what askers may. Name each server's tools one by one, like
+  `--mcp team-wiki=search_pages,get_page`, and pick ones that only read: a topic offers only
+  the tools named, each one the server lets tasks call, and nothing else from that server;
+  `--mcp team-wiki`, `team-wiki=*` and `team-wiki=all` are refused. A server you pause, or
+  whose plugin is off, isn't offered until it is back. A topic can't be called `never` or
+  `none`, which topic routing keeps for itself.
+- **Labels.** Knowledge imported from Microsoft 365 (`proofkin kb import workiq`) keeps its
+  sensitivity labels. As with a peer's `--m365` grant, the stand-in's askers may only get
+  content with the labels in `proofkin standin labels`: `General` and `Public` until you
+  change them. `topic add` refuses a topic, whatever its mode, whose knowledge holds content
+  with other labels: the error names the knowledge base topic and those labels, and gives the
+  `labels` command that would allow them. It also refuses content without label information
+  (`unknown`, like meetings and chats), whose sensitivity isn't known, whatever the labels.
+  `unknown`, `off`, `*` and `all` aren't label names, so `labels` refuses them: the limit
+  can't be turned off. Narrowing the labels keeps your topics. A topic whose knowledge now
+  holds labels no longer allowed only takes messages, and `labels`, `topic list` and `show`
+  say which topics and why, until you widen the labels again or give the topic other
+  knowledge.
+- **Never-answer subjects.** A new stand-in never answers questions about compensation and
+  pay, HR matters, legal matters, health, personal matters, and passwords and secrets: it
+  takes a message for you instead. `never add` and `never remove` change the list, the
+  defaults included. A subject is one line of text, and subjects compare without case. Once
+  you change the list, `standin.json` keeps it as it is, even empty, so a default you removed
+  doesn't come back. When the stand-in answers, a question that matches one of them (a
+  case-insensitive phrase match) will be stopped before the model.
 - **Defaults**: without a `standin.json`, the stand-in is off, away is `auto`, it answers
-  everyone, has no escalation contact, replies 5 times a day to an asker and waits 10 minutes
-  between two replies in a chat. `show` doesn't write the file.
+  everyone, has no escalation contact and no topics, never answers the subjects above,
+  replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, and
+  its askers may only get Microsoft 365 content labeled `General` or `Public`. `show` and
+  `never list` don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
-  the fields this version doesn't know (like the topics), so a later version's settings
-  survive.
+  the fields this version doesn't know (like `channels` and `status_message`), so a later
+  version's settings survive.
 
 ## Security model
 
@@ -4769,7 +4808,7 @@ Workflow for a change:
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
-- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits), whether it would be active now, and what `proofkin standin show` prints; see [docs/stand-in.md](docs/stand-in.md)
+- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, sensitivity labels, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

@@ -2,20 +2,29 @@
 //! `proofkin standin` (see docs/stand-in.md).
 //!
 //! It says whether the stand-in is on, when the owner counts as away, how its replies are
-//! labeled, who it answers, who it points askers to for urgent matters, and its limits.
-//! Nothing answers yet: the topics, the Teams side and the replies come with later items.
-//! Fields this version doesn't know (the topics' details, `never`, `channels`,
-//! `status_message`, and those inside `audience`, `escalation` and `limits`) are kept as they
-//! are when the file changes.
+//! labeled, who it answers, who it points askers to for urgent matters, its limits, the
+//! sensitivity labels of the Microsoft 365 content its askers may get, the topics it answers
+//! from (what each covers, its knowledge, skills and MCP tools, and whether it answers or only
+//! takes messages) and the subjects it never answers, taking a message instead. A topic's
+//! knowledge may only hold Microsoft 365 content with those labels. Nothing answers yet: the
+//! Teams side and the replies come with later items. Fields this version doesn't know
+//! (`channels`, `status_message`, and those inside `topics`, `audience`, `escalation` and
+//! `limits`) are kept as they are when the file changes.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::knowledge::{KnowledgeBase, labels_of_mark, parse_mark, union_labels};
+use crate::mcp::{McpServer, valid_tool};
 use crate::plan::{parse_timeout, timeout_text};
 use crate::profile::Profile;
+use crate::shares::ShareStore;
+use crate::trust::{M365Grant, M365GrantError};
+use crate::workiq::content::UNKNOWN;
 
 /// The configuration's file in the profile's folder.
 pub const FILE: &str = "standin.json";
@@ -31,10 +40,26 @@ pub const MIN_CHAT_COOLDOWN_SECS: u64 = 60;
 pub const MAX_CHAT_COOLDOWN_SECS: u64 = 86_400;
 /// Suffix added to labels that don't already end with `(AI)`.
 pub const AI_SUFFIX: &str = " (AI)";
+/// Names no topic may have: topic routing sends a question to `never` (a never-answer
+/// subject) or `none` (no topic covers it) instead of to a topic.
+pub const RESERVED_TOPIC_NAMES: [&str; 2] = ["never", "none"];
+/// The sensitivity labels of the Microsoft 365 content the stand-in's askers may get, when the
+/// profile sets none.
+pub const DEFAULT_LABELS: [&str; 2] = ["General", "Public"];
+/// The subjects the stand-in never answers, taking a message for the owner instead, when the
+/// owner hasn't changed them.
+pub const DEFAULT_NEVER: [&str; 6] = [
+    "compensation and pay",
+    "HR matters",
+    "legal matters",
+    "health",
+    "personal matters",
+    "passwords and secrets",
+];
 
 /// A profile's stand-in configuration, as in `standin.json`. Without the file, the defaults
-/// apply: off, away `auto`, the default label, everyone, no escalation contact and the
-/// default limits.
+/// apply: off, away `auto`, the default label, no topics, the default never-answer subjects,
+/// everyone, no escalation contact, and the default limits and sensitivity labels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandIn {
     /// Whether the stand-in is on.
@@ -47,10 +72,15 @@ pub struct StandIn {
     /// [`StandIn::label_for`] for the label replies carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// The topics it answers from, kept as they are until topics come; here only whether
-    /// there are any matters.
+    /// The topics it answers from, in the order they were added (see [`Topic`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topics: Vec<Value>,
+    pub topics: Vec<Topic>,
+    /// The subjects it never answers, taking a message for the owner instead, as the owner
+    /// left them; unset: [`DEFAULT_NEVER`]. Once the owner changes them, the file keeps the
+    /// list, even an empty one, so a subject they removed doesn't come back. See
+    /// [`StandIn::never_subjects`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never: Option<Vec<String>>,
     /// Who it answers.
     #[serde(default)]
     pub audience: Audience,
@@ -60,6 +90,10 @@ pub struct StandIn {
     /// Its limits, which can't be turned off.
     #[serde(default, skip_serializing_if = "Limits::is_unset")]
     pub limits: Limits,
+    /// The sensitivity labels of the Microsoft 365 content its askers may get, as the owner
+    /// set them; none: [`DEFAULT_LABELS`]. See [`StandIn::labels`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -321,6 +355,398 @@ pub fn parse_cooldown(text: &str) -> std::result::Result<u64, String> {
         })
 }
 
+/// A topic the stand-in answers from: what it covers, the topics of the profile's knowledge
+/// base it answers from, the skills and the MCP tools it may use, and whether it answers or
+/// only takes messages. [`StandIn::add_topic`] adds one after checking it against the profile
+/// (see [`Topic::check`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Topic {
+    /// Its name.
+    pub name: String,
+    /// What it covers, in the owner's words (`--about`): topic routing reads it.
+    pub description: String,
+    /// The topics of the profile's knowledge base it answers from, named one by one.
+    pub knowledge: Vec<String>,
+    /// The skills it may use.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// The MCP tools it may use: servers the profile configured, each with the tools named
+    /// one by one. It offers nothing else from these servers (see [`Topic::mcp_servers`]).
+    #[serde(default)]
+    pub mcp: BTreeMap<String, Vec<String>>,
+    /// Whether it answers or only takes messages.
+    #[serde(default)]
+    pub mode: TopicMode,
+    /// Fields this version doesn't know, kept as they are.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+/// Whether a topic answers or only takes messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum TopicMode {
+    /// It answers from the topic.
+    #[default]
+    Answer,
+    /// It only takes messages for you.
+    TakeMessage,
+}
+
+impl TopicMode {
+    /// The mode in words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Answer => "answer: it answers from the topic",
+            Self::TakeMessage => "take-message: it only takes messages for you",
+        }
+    }
+}
+
+impl Topic {
+    /// A topic called `name` that covers `about`, answering from the knowledge base topics
+    /// `knowledge`, with the skills `skills`, the MCP tools `mcp` names (each
+    /// `server=tool1,tool2`, see [`parse_mcp`]) and the mode `mode`. Names are trimmed, and
+    /// empty ones left out; nothing is checked against the profile yet (see
+    /// [`Topic::check`]).
+    pub fn new(
+        name: &str,
+        about: &str,
+        knowledge: &[String],
+        skills: &[String],
+        mcp: &[String],
+        mode: TopicMode,
+    ) -> Result<Self> {
+        Ok(Self {
+            name: name.trim().to_owned(),
+            description: about.trim().to_owned(),
+            knowledge: names(knowledge),
+            skills: names(skills),
+            mcp: parse_mcp(mcp)?,
+            mode,
+            other: Map::new(),
+        })
+    }
+
+    /// Fails, saying what is wrong, unless the topic can work with `profile`: its name is one
+    /// a profile could have, but not `never` or `none` (see [`RESERVED_TOPIC_NAMES`]); it
+    /// says what it covers in a line; it answers from topics of the profile's knowledge base,
+    /// named one by one; its skills exist; and each of its MCP servers is one the profile
+    /// configured, but not `workiq` (which reads the owner's Microsoft 365), with the tools
+    /// named one by one, each one the server lets tasks call.
+    pub fn check(&self, profile: &Profile) -> Result<()> {
+        let name = &self.name;
+        ensure!(
+            crate::profile::name_ok(name),
+            "a topic's name is letters, digits, '-', '_' and '.', at most 64 characters and not \
+             starting with '.', not {name:?}"
+        );
+        ensure!(
+            !RESERVED_TOPIC_NAMES
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved)),
+            "a topic can't be called '{name}': topic routing sends the questions no topic takes \
+             to 'never' or 'none'"
+        );
+        ensure!(
+            !self.description.is_empty(),
+            "say what the topic covers with --about: topic routing reads it"
+        );
+        ensure!(
+            !self.description.chars().any(char::is_control),
+            "what a topic covers (--about) is one line of text"
+        );
+        self.check_knowledge(profile)?;
+        let skills = profile.skills();
+        for skill in &self.skills {
+            skills.text(skill)?;
+        }
+        self.check_mcp(profile)
+    }
+
+    /// Fails unless the topic answers from topics of `profile`'s knowledge base, named one by
+    /// one (`all` would give it every topic, also those added later).
+    fn check_knowledge(&self, profile: &Profile) -> Result<()> {
+        ensure!(
+            !self.knowledge.is_empty(),
+            "name the knowledge base topics it answers from with --knowledge (see proofkin kb \
+             list --profile {})",
+            profile.name
+        );
+        let known: Vec<String> = profile
+            .knowledge()
+            .list()
+            .into_iter()
+            .map(|topic| topic.name)
+            .collect();
+        for topic in &self.knowledge {
+            ensure!(
+                topic != "all",
+                "name the knowledge base topics it answers from one by one: 'all' would give it \
+                 every topic"
+            );
+            ensure!(
+                known.contains(topic),
+                "the knowledge base has no topic '{topic}' (see proofkin kb list --profile {})",
+                profile.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless each of the topic's MCP servers is one `profile` configured, but not
+    /// `workiq`, with the tools named one by one, each one the server lets tasks call.
+    fn check_mcp(&self, profile: &Profile) -> Result<()> {
+        if self.mcp.is_empty() {
+            return Ok(());
+        }
+        let shares = profile.shares()?;
+        for (server, tools) in &self.mcp {
+            let definition = configured(&shares, server);
+            ensure!(
+                !is_workiq(server, definition),
+                "a topic can't use the MCP server '{server}': it is Work IQ, which reads your \
+                 Microsoft 365, and what you can read isn't what askers may"
+            );
+            let Some(definition) = definition else {
+                bail!(
+                    "the profile has no MCP server '{server}' (see proofkin mcp list \
+                     --profile {})",
+                    profile.name
+                );
+            };
+            let all = |tool: &String| tool == "*" || tool.eq_ignore_ascii_case("all");
+            ensure!(
+                !tools.is_empty() && !tools.iter().any(all),
+                "name the tools the topic may use from the MCP server '{server}' one by one, like \
+                 --mcp {server}=search_pages,get_page, and pick ones that only read"
+            );
+            for tool in tools {
+                ensure!(
+                    valid_tool(tool),
+                    "{tool:?} can't be a tool of the MCP server '{server}': a tool's name is \
+                     letters, digits, '_', '-' and '.'"
+                );
+                ensure!(
+                    definition.allows_tool(tool),
+                    "the MCP server '{server}' doesn't let tasks call '{tool}' (it allows: {})",
+                    definition.tools.join(", ")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The MCP servers the topic offers, as `shares` configure them: each server it names,
+    /// with only the tools it names that the server lets tasks call, and nothing else from
+    /// that server. Work IQ is never offered, nor a server no longer configured, paused by
+    /// its owner or with its plugin off, or left with no tools.
+    pub fn mcp_servers(&self, shares: &ShareStore) -> BTreeMap<String, McpServer> {
+        let mut servers = BTreeMap::new();
+        for (name, tools) in &self.mcp {
+            let Some(definition) = configured(shares, name) else {
+                continue;
+            };
+            if is_workiq(name, Some(definition)) || definition.paused || definition.plugin_off {
+                continue;
+            }
+            let tools: Vec<String> = tools
+                .iter()
+                .filter(|tool| valid_tool(tool) && definition.allows_tool(tool))
+                .cloned()
+                .collect();
+            if tools.is_empty() {
+                continue;
+            }
+            let server = McpServer {
+                tools,
+                ..definition.clone()
+            };
+            servers.insert(name.clone(), server);
+        }
+        servers
+    }
+
+    /// Why the topic's knowledge holds Microsoft 365 content that askers who may only get
+    /// content with `labels` may not get, if it does: the first of its knowledge base topics
+    /// in `kb` that holds content without label information, or with other labels. Knowledge
+    /// that isn't Microsoft 365 content, or that `kb` no longer has, holds none.
+    pub fn not_allowed(&self, kb: &KnowledgeBase, labels: &[String]) -> Option<NotAllowed> {
+        self.knowledge.iter().find_map(|knowledge| {
+            let mark = parse_mark(&kb.read(knowledge).ok()?)?;
+            mark_not_allowed(knowledge, &mark, labels)
+        })
+    }
+
+    /// The topic as `proofkin standin topic list` prints it: its name and what it covers,
+    /// then its mode, knowledge, skills and MCP tools.
+    pub fn describe(&self) -> String {
+        let tools = if self.mcp.is_empty() {
+            "none".to_owned()
+        } else {
+            let servers: Vec<String> = self
+                .mcp
+                .iter()
+                .map(|(server, tools)| format!("{server}: {}", or_none(tools)))
+                .collect();
+            servers.join("; ")
+        };
+        let mut text = format!("{}: {}\n", self.name, self.description);
+        for (field, value) in [
+            ("mode", self.mode.describe().to_owned()),
+            ("knowledge", or_none(&self.knowledge)),
+            ("skills", or_none(&self.skills)),
+            ("tools", tools),
+        ] {
+            text.push_str(&format!("  {field:<10} {value}\n"));
+        }
+        text
+    }
+}
+
+/// The MCP tools `specs` name, each `server=tool1,tool2`: each server with its tools, trimmed
+/// and each one once. A server given twice gets the tools of both; one given without tools
+/// gets none, which [`Topic::check`] refuses.
+pub fn parse_mcp(specs: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut mcp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for spec in specs {
+        let (server, tools) = spec.split_once('=').unwrap_or((spec.as_str(), ""));
+        let server = server.trim();
+        ensure!(
+            !server.is_empty(),
+            "--mcp takes an MCP server and the tools the topic may use from it, like \
+             team-wiki=search_pages,get_page, not {spec:?}"
+        );
+        let named = mcp.entry(server.to_owned()).or_default();
+        for tool in tools.split(',').map(str::trim) {
+            if !tool.is_empty() && !named.iter().any(|known| known == tool) {
+                named.push(tool.to_owned());
+            }
+        }
+    }
+    Ok(mcp)
+}
+
+/// `list` trimmed, without empty entries, and each entry once, in the order given.
+fn names(list: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in list {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// `names` separated by commas, or "none".
+fn or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The definition of the MCP server called `name` in `shares`: the first shared folder's that
+/// configures one.
+fn configured<'a>(shares: &'a ShareStore, name: &str) -> Option<&'a McpServer> {
+    shares.shares.iter().find_map(|share| share.mcp.get(name))
+}
+
+/// Whether the MCP server called `name`, configured as `definition`, is Work IQ.
+fn is_workiq(name: &str, definition: Option<&McpServer>) -> bool {
+    name.eq_ignore_ascii_case(crate::workiq::gateway::SERVER)
+        || definition.is_some_and(|server| server.workiq)
+}
+
+/// The command that adds a topic to the stand-in of the profile called `profile`.
+fn add_topic_command(profile: &str) -> String {
+    format!(
+        "proofkin standin topic add <name> --about \"<what it covers>\" --knowledge <topics> \
+         --profile {profile}"
+    )
+}
+
+/// Why a topic's knowledge holds Microsoft 365 content the stand-in's askers may not get (see
+/// [`Topic::not_allowed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotAllowed {
+    /// A knowledge base topic holds content without label information (`unknown`): its
+    /// sensitivity isn't known, so no labels allow it.
+    NoLabelInformation {
+        /// The knowledge base topic.
+        knowledge: String,
+    },
+    /// A knowledge base topic holds content with labels the stand-in doesn't allow.
+    Labels {
+        /// The knowledge base topic.
+        knowledge: String,
+        /// Those labels (`unlabeled` for content without a label).
+        labels: Vec<String>,
+    },
+}
+
+impl NotAllowed {
+    /// What the knowledge holds, in words.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::NoLabelInformation { knowledge } => format!(
+                "the knowledge base topic '{knowledge}' holds Microsoft 365 content without label \
+                 information (its sensitivity isn't known) that the stand-in's askers may not get"
+            ),
+            Self::Labels { knowledge, labels } => format!(
+                "the knowledge base topic '{knowledge}' holds Microsoft 365 content (labels: {}) \
+                 that the stand-in's askers may not get",
+                labels.join(", ")
+            ),
+        }
+    }
+}
+
+/// Why the Microsoft 365 content of the knowledge base topic `knowledge`, marked with the
+/// labels `mark`, may not go to askers who may only get content with `labels`, if it may not.
+/// Content without label information (`unknown`) never may; names compare without case.
+fn mark_not_allowed(knowledge: &str, mark: &[String], labels: &[String]) -> Option<NotAllowed> {
+    if mark
+        .iter()
+        .any(|label| label.trim().eq_ignore_ascii_case(UNKNOWN))
+    {
+        return Some(NotAllowed::NoLabelInformation {
+            knowledge: knowledge.to_owned(),
+        });
+    }
+    let allowed = |label: &String| {
+        labels
+            .iter()
+            .any(|name| name.trim().eq_ignore_ascii_case(label))
+    };
+    let outside: Vec<String> = labels_of_mark(mark)
+        .into_iter()
+        .filter(|label| !allowed(label))
+        .collect();
+    if outside.is_empty() {
+        None
+    } else {
+        Some(NotAllowed::Labels {
+            knowledge: knowledge.to_owned(),
+            labels: outside,
+        })
+    }
+}
+
+/// `topic` as `topic list` and `show` print it (see [`Topic::describe`]), with a warning when
+/// its knowledge in `kb` holds Microsoft 365 content without label information or with labels
+/// other than `labels`: it only takes messages.
+fn describe_topic(topic: &Topic, kb: &KnowledgeBase, labels: &[String]) -> String {
+    let mut text = topic.describe();
+    if let Some(why) = topic.not_allowed(kb, labels) {
+        let (field, why) = ("warning", why.describe());
+        text.push_str(&format!("  {field:<10} it only takes messages: {why}\n"));
+    }
+    text
+}
+
 /// The label the stand-in's replies carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Label {
@@ -475,6 +901,91 @@ impl StandIn {
         Ok(())
     }
 
+    /// The sensitivity labels of the Microsoft 365 content the stand-in's askers may get:
+    /// [`DEFAULT_LABELS`] unless the owner set them (see [`StandIn::set_labels`]), each once
+    /// whatever its case. `unlabeled` allows content Work IQ says has no label. Content
+    /// without label information never goes to an asker, so `unknown`, in a file changed by
+    /// hand, allows nothing.
+    pub fn labels(&self) -> Vec<String> {
+        let Some(labels) = &self.labels else {
+            return DEFAULT_LABELS.into_iter().map(str::to_owned).collect();
+        };
+        let known: Vec<String> = labels
+            .iter()
+            .filter(|label| !label.trim().eq_ignore_ascii_case(UNKNOWN))
+            .cloned()
+            .collect();
+        union_labels(&[], &known)
+    }
+
+    /// Sets the sensitivity labels of the Microsoft 365 content the stand-in's askers may get,
+    /// widening or narrowing them: label names, at least one, trimmed and each kept once
+    /// whatever its case (`unlabeled` allows content Work IQ says has no label). It refuses
+    /// `unknown`, which stands for content without label information, and `off`, `*` and
+    /// `all`: the limit can't be turned off. The topics are kept, also those whose knowledge
+    /// holds labels no longer allowed: they only take messages (see
+    /// [`StandIn::topics_not_allowed`]).
+    pub fn set_labels(&mut self, names: &[String]) -> Result<()> {
+        for name in names {
+            let name = name.trim();
+            ensure!(
+                !name.chars().any(char::is_control),
+                "a label name is one line of text, not {name:?}"
+            );
+            ensure!(
+                name != "*" && !name.eq_ignore_ascii_case("all"),
+                "the labels can't include '{name}': name the sensitivity labels askers may get \
+                 one by one, like General,Public"
+            );
+        }
+        let grant = match M365Grant::from_labels(names, false) {
+            Ok(grant) => grant,
+            Err(M365GrantError::Unknown(label)) => bail!(
+                "the labels can't include '{label}': it stands for Microsoft 365 content without \
+                 label information, whose sensitivity isn't known, so no asker gets it"
+            ),
+            Err(M365GrantError::Off(label)) => bail!(
+                "the labels can't include '{label}': it isn't a label name, and the label limit \
+                 can't be turned off"
+            ),
+            Err(M365GrantError::NoLabels) => bail!(
+                "give at least one label name, like General,Public (unlabeled allows content \
+                 Work IQ says has no label)"
+            ),
+        };
+        self.labels = Some(grant.labels);
+        Ok(())
+    }
+
+    /// The sensitivity labels in words: "General, Public, the default: askers get Microsoft
+    /// 365 content only with these sensitivity labels".
+    pub fn describe_labels(&self) -> String {
+        let labels = self.labels();
+        if labels.is_empty() {
+            return "none: askers get no Microsoft 365 content".to_owned();
+        }
+        let default = if self.labels.is_none() {
+            ", the default"
+        } else {
+            ""
+        };
+        format!(
+            "{}{default}: askers get Microsoft 365 content only with these sensitivity labels",
+            labels.join(", ")
+        )
+    }
+
+    /// The topics whose knowledge in `kb` holds Microsoft 365 content the stand-in's askers
+    /// may not get, each with why (see [`Topic::not_allowed`]). They only take messages until
+    /// the labels allow that content or they get other knowledge.
+    pub fn topics_not_allowed(&self, kb: &KnowledgeBase) -> Vec<(&Topic, NotAllowed)> {
+        let labels = self.labels();
+        self.topics
+            .iter()
+            .filter_map(|topic| Some((topic, topic.not_allowed(kb, &labels)?)))
+            .collect()
+    }
+
     /// Why the stand-in would not answer now (empty when it would): it is off, the owner is
     /// not away (`auto` counts as not away until Proofkin reads the Outlook automatic
     /// replies), or it has no topics yet.
@@ -500,8 +1011,11 @@ impl StandIn {
         format!("would not be active now: {}", reasons.join(", "))
     }
 
-    /// What `proofkin standin show` prints: the configuration, then whether the stand-in
-    /// would be active now, and if not, why and what changes that.
+    /// What `proofkin standin show` prints: the configuration, the sensitivity labels its
+    /// askers may get and the never-answer subjects included, with each topic (see
+    /// [`Topic::describe`]) and a warning for each whose knowledge holds content they may not
+    /// get, then whether the stand-in would be active now, and if not, why and what changes
+    /// that.
     pub fn describe(&self, profile: &Profile) -> String {
         let name = &profile.name;
         let state = if self.enabled { "on" } else { "off" };
@@ -513,7 +1027,7 @@ impl StandIn {
         let topics = if self.topics.is_empty() {
             "none yet".to_owned()
         } else {
-            let names: Vec<&str> = self.topics.iter().map(topic_name).collect();
+            let names: Vec<&str> = self.topics.iter().map(|t| t.name.as_str()).collect();
             names.join(", ")
         };
         for (field, value) in [
@@ -522,9 +1036,21 @@ impl StandIn {
             ("audience", self.audience.describe()),
             ("escalation", escalation),
             ("limits", self.limits.describe()),
-            ("topics", topics),
+            ("labels", self.describe_labels()),
+            ("never", self.describe_never()),
         ] {
             text.push_str(&format!("  {field:<11} {value}\n"));
+        }
+        for subject in self.never_subjects() {
+            text.push_str(&format!("    {subject}\n"));
+        }
+        text.push_str(&format!("  topics      {topics}\n"));
+        let kb = profile.knowledge();
+        let labels = self.labels();
+        for topic in &self.topics {
+            for line in describe_topic(topic, &kb, &labels).lines() {
+                text.push_str(&format!("    {line}\n"));
+            }
         }
         let why = self.inactive();
         if why.is_empty() {
@@ -538,21 +1064,207 @@ impl StandIn {
                 Inactive::NotAway => {
                     format!("to say you are: proofkin standin away on --profile {name}")
                 }
-                Inactive::NoTopics => "a later version of Proofkin adds them".to_owned(),
+                Inactive::NoTopics => format!("to add one: {}", add_topic_command(name)),
             };
             text.push_str(&format!("  - {}; {fix}\n", reason.reason()));
         }
         text
     }
+
+    /// Adds `topic` once it passes [`Topic::check`] against `profile` and its knowledge holds
+    /// only Microsoft 365 content the stand-in's askers may get (see [`StandIn::labels`]),
+    /// whatever its mode, or replaces the topic of that name (whatever its case), keeping its
+    /// place and the fields this version doesn't know. Returns whether it replaced one; when
+    /// a check fails, nothing changes.
+    pub fn add_topic(&mut self, profile: &Profile, mut topic: Topic) -> Result<bool> {
+        topic.check(profile)?;
+        self.check_labels(profile, &topic)?;
+        let same = |old: &Topic| old.name.eq_ignore_ascii_case(&topic.name);
+        match self.topics.iter().position(same) {
+            Some(index) => {
+                let old = &mut self.topics[index];
+                let mut other = std::mem::take(&mut old.other);
+                other.append(&mut topic.other);
+                topic.other = other;
+                *old = topic;
+                Ok(true)
+            }
+            None => {
+                self.topics.push(topic);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Fails unless `topic`'s knowledge holds only Microsoft 365 content the stand-in's
+    /// askers may get (see [`Topic::not_allowed`]), naming the knowledge base topic and the
+    /// labels, or saying it holds content without label information, which no labels allow.
+    fn check_labels(&self, profile: &Profile, topic: &Topic) -> Result<()> {
+        let allowed = self.labels();
+        let Some(not_allowed) = topic.not_allowed(&profile.knowledge(), &allowed) else {
+            return Ok(());
+        };
+        let why = not_allowed.describe();
+        let NotAllowed::Labels { labels, .. } = not_allowed else {
+            bail!("{why}. Give the topic other knowledge");
+        };
+        let mut allow = union_labels(&allowed, &labels).join(",");
+        if allow.contains(char::is_whitespace) {
+            allow = format!("\"{allow}\"");
+        }
+        bail!(
+            "{why}: the stand-in allows {}. Give the topic other knowledge, or allow those \
+             labels with: proofkin standin labels {allow} --profile {}",
+            or_none(&allowed),
+            profile.name
+        )
+    }
+
+    /// Removes the topic called `name` (whatever its case) and returns it.
+    pub fn remove_topic(&mut self, name: &str) -> Result<Topic> {
+        let name = name.trim();
+        let index = self
+            .topics
+            .iter()
+            .position(|topic| topic.name.eq_ignore_ascii_case(name))
+            .with_context(|| {
+                format!("the stand-in has no topic '{name}' (see proofkin standin topic list)")
+            })?;
+        Ok(self.topics.remove(index))
+    }
+
+    /// What `proofkin standin topic list` prints: how many topics the stand-in has and each
+    /// one (see [`Topic::describe`]) with a warning when its knowledge holds Microsoft 365
+    /// content the stand-in's askers may not get, or how to add one.
+    pub fn describe_topics(&self, profile: &Profile) -> String {
+        let name = &profile.name;
+        let mut text = match self.topics.len() {
+            0 => {
+                return format!(
+                    "profile '{name}': the stand-in has no topics yet; to add one: {}\n",
+                    add_topic_command(name)
+                );
+            }
+            1 => format!("profile '{name}': the stand-in has 1 topic\n"),
+            count => format!("profile '{name}': the stand-in has {count} topics\n"),
+        };
+        let kb = profile.knowledge();
+        let labels = self.labels();
+        for topic in &self.topics {
+            text.push_str(&describe_topic(topic, &kb, &labels));
+        }
+        text
+    }
+
+    /// The subjects the stand-in never answers, taking a message for the owner instead:
+    /// [`DEFAULT_NEVER`] unless the owner changed them, trimmed and each once whatever its
+    /// case, in order. Matching questions to them comes with the answer rules.
+    pub fn never_subjects(&self) -> Vec<String> {
+        let Some(subjects) = &self.never else {
+            return DEFAULT_NEVER.into_iter().map(str::to_owned).collect();
+        };
+        let mut kept: Vec<String> = Vec::new();
+        for subject in subjects {
+            let subject = subject.trim();
+            if !subject.is_empty() && !kept.iter().any(|old| same_subject(old, subject)) {
+                kept.push(subject.to_owned());
+            }
+        }
+        kept
+    }
+
+    /// Adds `subject`, one line of text, trimmed, to the never-answer subjects (see
+    /// [`StandIn::never_subjects`]). Returns it as the list has it, and whether it was added:
+    /// a subject the list has already, whatever its case, changes nothing.
+    pub fn add_never(&mut self, subject: &str) -> Result<(String, bool)> {
+        let subject = subject.trim();
+        ensure!(
+            !subject.is_empty(),
+            "give the subject the stand-in should never answer, like \"travel plans\""
+        );
+        ensure!(
+            !subject.chars().any(char::is_control),
+            "a never-answer subject is one line of text, not {subject:?}"
+        );
+        let mut subjects = self.never_subjects();
+        if let Some(old) = subjects.iter().find(|old| same_subject(old, subject)) {
+            return Ok((old.clone(), false));
+        }
+        subjects.push(subject.to_owned());
+        self.never = Some(subjects);
+        Ok((subject.to_owned(), true))
+    }
+
+    /// Removes `subject` (whatever its case) from the never-answer subjects and returns it as
+    /// the list had it. The list stays in the file from then on, even empty, so a default
+    /// subject the owner removed doesn't come back.
+    pub fn remove_never(&mut self, subject: &str) -> Result<String> {
+        let subject = subject.trim();
+        ensure!(
+            !subject.is_empty(),
+            "give the subject to remove (see proofkin standin never list)"
+        );
+        let mut subjects = self.never_subjects();
+        let index = subjects
+            .iter()
+            .position(|old| same_subject(old, subject))
+            .with_context(|| {
+                format!(
+                    "the stand-in's never-answer list has no subject \"{subject}\" (see proofkin \
+                     standin never list)"
+                )
+            })?;
+        let removed = subjects.remove(index);
+        self.never = Some(subjects);
+        Ok(removed)
+    }
+
+    /// The never-answer subjects in words: "6 subjects, the default: it takes a message for
+    /// you instead of answering questions about them".
+    pub fn describe_never(&self) -> String {
+        let default = if self.never.is_none() {
+            ", the default"
+        } else {
+            ""
+        };
+        match self.never_subjects().len() {
+            0 => "none".to_owned(),
+            1 => format!(
+                "1 subject{default}: it takes a message for you instead of answering questions \
+                 about it"
+            ),
+            count => format!(
+                "{count} subjects{default}: it takes a message for you instead of answering \
+                 questions about them"
+            ),
+        }
+    }
+
+    /// What `proofkin standin never list` prints: the never-answer subjects (see
+    /// [`StandIn::describe_never`]), each on a line of its own, or how to add one.
+    pub fn describe_never_list(&self, profile: &Profile) -> String {
+        let name = &profile.name;
+        let subjects = self.never_subjects();
+        if subjects.is_empty() {
+            return format!(
+                "profile '{name}': the stand-in's never-answer list is empty; to add a subject: \
+                 proofkin standin never add \"<subject>\" --profile {name}\n"
+            );
+        }
+        let mut text = format!(
+            "profile '{name}': the stand-in's never-answer list has {}\n",
+            self.describe_never()
+        );
+        for subject in subjects {
+            text.push_str(&format!("  {subject}\n"));
+        }
+        text
+    }
 }
 
-/// A topic's name, as `show` lists it.
-fn topic_name(topic: &Value) -> &str {
-    topic
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| topic.as_str())
-        .unwrap_or("(no name)")
+/// Whether two never-answer subjects are the same: trimmed, and compared without case.
+fn same_subject(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 #[cfg(test)]
@@ -580,6 +1292,60 @@ mod tests {
 
     fn people(list: &[&str]) -> Vec<String> {
         list.iter().map(|&text| text.to_owned()).collect()
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&text| text.to_owned()).collect()
+    }
+
+    /// A topic called `name` that answers from the knowledge base topic payments-release.
+    fn topic(name: &str) -> Topic {
+        let knowledge = strings(&["payments-release"]);
+        let about = "The payments release";
+        Topic::new(name, about, &knowledge, &[], &[], TopicMode::Answer).unwrap()
+    }
+
+    /// The MCP tools `specs` name, as `--mcp` takes them.
+    fn mcp(specs: &[&str]) -> BTreeMap<String, Vec<String>> {
+        parse_mcp(&strings(specs)).unwrap()
+    }
+
+    /// Profile alice in `root`'s profiles, with the knowledge base topics payments-release,
+    /// onboarding and team-practices, the skill release-notes, and the shared folder app,
+    /// whose MCP servers are team-wiki (with all of its tools), tickets (with only get_ticket
+    /// and search_tickets) and workiq.
+    fn profile_with_topics(root: &Path) -> Profile {
+        let profile = Profile::open_in(&root.join("profiles"), "alice").unwrap();
+        let kb = profile.knowledge();
+        for name in ["payments-release", "onboarding", "team-practices"] {
+            let text = format!("What the team knows about {name}.");
+            kb.write(name, &text, "").unwrap();
+        }
+        let notes = "---\ndescription: Write release notes\n---\nKeep them short.\n";
+        profile.skills().add("release-notes", notes).unwrap();
+        let folder = root.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        profile
+            .update_shares(|shares| {
+                shares.add("app", &folder, crate::Access::ReadOnly)?;
+                let wiki = McpServer::remote("https://wiki.contoso.com/mcp", false);
+                shares.add_mcp("app", "team-wiki", wiki)?;
+                let mut tickets = McpServer::local("tickets-mcp", Vec::new());
+                tickets.tools = strings(&["get_ticket", "search_tickets"]);
+                shares.add_mcp("app", "tickets", tickets)?;
+                shares.add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
+            })
+            .unwrap();
+        profile
+    }
+
+    /// Writes the knowledge base topic `name` of `profile` as Microsoft 365 content marked
+    /// with `labels`, as an import marks it (`unknown`: content without label information);
+    /// without labels, as content without a label.
+    fn marked(profile: &Profile, name: &str, labels: &[&str]) {
+        let text = format!("What Microsoft 365 says about {name}.");
+        let text = crate::knowledge::with_mark(&text, &strings(labels));
+        profile.knowledge().write(name, &text, "").unwrap();
     }
 
     /// Without a standin.json, the stand-in is off, away is auto (which counts as not away),
@@ -698,10 +1464,11 @@ mod tests {
         assert!(standin.label_for("Alice").default);
     }
 
-    /// Saving and loading keeps the fields this version doesn't know, at the top (never,
-    /// channels, status_message, ...) and inside audience, escalation and limits, and keeps
-    /// the topics as they are; a change through `update` keeps them too. The file is written
-    /// through a temporary file renamed into place, owner-only, with nothing left behind.
+    /// Saving and loading keeps the fields this version doesn't know, at the top (channels,
+    /// status_message, ...) and inside topics, audience, escalation and limits, and keeps the
+    /// topics and the never-answer subjects as they are; a change through `update` keeps them
+    /// too. The file is written through a temporary file renamed into place, owner-only, with
+    /// nothing left behind.
     #[test]
     fn a_round_trip_keeps_fields_it_does_not_know() {
         let dir = tempfile::tempdir().unwrap();
@@ -715,8 +1482,9 @@ mod tests {
                 "description": "The payments release: dates, scope and status",
                 "knowledge": ["payments-release"],
                 "skills": [],
-                "mcp": [],
-                "mode": "answer"
+                "mcp": {},
+                "mode": "answer",
+                "saved_answers": 3
             }],
             "never": ["HR", "legal", "personal matters"],
             "audience": {
@@ -741,9 +1509,11 @@ mod tests {
         };
 
         let standin = StandIn::load(&path).unwrap();
-        let never = json!(["HR", "legal", "personal matters"]);
-        assert_eq!(standin.other["never"], never);
+        let never = ["HR", "legal", "personal matters"];
+        assert_eq!(standin.never, Some(strings(&never)));
+        assert_eq!(standin.other["channels"][0]["team"], json!("Payments"));
         assert_eq!(standin.audience.other["groups"], json!(["payments"]));
+        assert_eq!(standin.topics[0].other["saved_answers"], json!(3));
         standin.save(&path).unwrap();
         assert_eq!(read(&path), file);
 
@@ -791,7 +1561,7 @@ mod tests {
         standin.enabled = true;
         standin.away = Away::On;
         assert_eq!(standin.inactive(), [Inactive::NoTopics]);
-        standin.topics.push(json!({"name": "payments-release"}));
+        standin.topics.push(topic("payments-release"));
         assert!(standin.inactive().is_empty());
         assert_eq!(standin.activity(), "would be active now");
         standin.away = Away::Auto;
@@ -932,5 +1702,871 @@ mod tests {
         let refused = standin.set_escalation("Megan Bowen", Some("Megan Bowen"));
         assert!(refused.is_err());
         assert_eq!(standin.escalation, Some(contact));
+    }
+
+    /// A topic is added with its names trimmed and each kept once, the tools of a server
+    /// given twice merged, and the mode answer unless it says take-message. Adding one with
+    /// the name of a topic the stand-in has, in any case, replaces that topic in its place and
+    /// keeps its fields this version doesn't know. Removing one takes its name in any case;
+    /// removing one it doesn't have is refused.
+    #[test]
+    fn topics_are_added_replaced_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut standin = StandIn::default();
+        let knowledge = strings(&[" payments-release ", "onboarding", "", "onboarding"]);
+        let skills = strings(&["release-notes", " release-notes "]);
+        let tools = strings(&[
+            "team-wiki=search_pages, get_page",
+            "tickets=get_ticket",
+            "team-wiki=get_page,list_spaces",
+        ]);
+        let payments = Topic::new(
+            " payments-release ",
+            " The payments release: dates, scope and status ",
+            &knowledge,
+            &skills,
+            &tools,
+            TopicMode::Answer,
+        )
+        .unwrap();
+        assert!(!standin.add_topic(&profile, payments).unwrap());
+        assert_eq!(
+            serde_json::to_value(&standin.topics).unwrap(),
+            json!([{
+                "name": "payments-release",
+                "description": "The payments release: dates, scope and status",
+                "knowledge": ["payments-release", "onboarding"],
+                "skills": ["release-notes"],
+                "mcp": {
+                    "team-wiki": ["search_pages", "get_page", "list_spaces"],
+                    "tickets": ["get_ticket"]
+                },
+                "mode": "answer"
+            }])
+        );
+        let budget = Topic::new(
+            "budget",
+            "Budget questions",
+            &strings(&["team-practices"]),
+            &[],
+            &[],
+            TopicMode::TakeMessage,
+        )
+        .unwrap();
+        assert!(!standin.add_topic(&profile, budget).unwrap());
+        assert_eq!(
+            serde_json::to_value(&standin.topics[1]).unwrap(),
+            json!({
+                "name": "budget",
+                "description": "Budget questions",
+                "knowledge": ["team-practices"],
+                "skills": [],
+                "mcp": {},
+                "mode": "take-message"
+            })
+        );
+
+        standin.topics[0]
+            .other
+            .insert("saved_answers".into(), json!(3));
+        let replacement = Topic::new(
+            "Payments-Release",
+            "The payments release",
+            &strings(&["payments-release"]),
+            &[],
+            &[],
+            TopicMode::TakeMessage,
+        )
+        .unwrap();
+        assert!(standin.add_topic(&profile, replacement).unwrap());
+        let order: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(order, ["Payments-Release", "budget"]);
+        let replaced = &standin.topics[0];
+        assert_eq!(replaced.description, "The payments release");
+        assert_eq!(replaced.knowledge, ["payments-release"]);
+        assert!(replaced.skills.is_empty() && replaced.mcp.is_empty());
+        assert_eq!(replaced.mode, TopicMode::TakeMessage);
+        assert_eq!(replaced.other["saved_answers"], json!(3));
+
+        let removed = standin.remove_topic(" payments-RELEASE ").unwrap();
+        assert_eq!(removed.name, "Payments-Release");
+        assert_eq!(standin.topics.len(), 1);
+        assert_eq!(standin.topics[0].name, "budget");
+        let error = standin.remove_topic("payments-release").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the stand-in has no topic 'payments-release' (see proofkin standin topic list)"
+        );
+        assert_eq!(standin.topics.len(), 1);
+    }
+
+    /// Adding a topic is refused, saying what is wrong, and changes nothing: knowledge that
+    /// isn't a topic of the profile's knowledge base (named exactly), `all` or none; a skill
+    /// that doesn't exist; an MCP server the profile doesn't have, or Work IQ; an MCP server
+    /// without its tools named one by one (none, `*` or `all`); a tool the server doesn't let
+    /// tasks call, or one that can't be a tool's name; a name a profile couldn't have, or
+    /// `never` or `none`, which topic routing keeps for itself; and no description, or one of
+    /// more than one line.
+    #[test]
+    fn a_topic_refuses_what_the_profile_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut standin = StandIn::default();
+        standin.add_topic(&profile, topic("questions")).unwrap();
+        // Each refused topic would replace that one, and has one field changed.
+        let refused = |field: &str, value: &str| -> String {
+            let mut wrong = topic("Questions");
+            match field {
+                "name" => wrong.name = value.to_owned(),
+                "about" => wrong.description = value.to_owned(),
+                "knowledge" => wrong.knowledge = names(&strings(&[value])),
+                "skills" => wrong.skills = names(&strings(&[value])),
+                _ => wrong.mcp = mcp(&[value]),
+            }
+            let mut changed = standin.clone();
+            let error = changed.add_topic(&profile, wrong).unwrap_err();
+            assert_eq!(changed, standin, "{field} {value:?}");
+            error.to_string()
+        };
+
+        let kb = "(see proofkin kb list --profile alice)";
+        assert_eq!(
+            refused("knowledge", "payroll"),
+            format!("the knowledge base has no topic 'payroll' {kb}")
+        );
+        assert_eq!(
+            refused("knowledge", "Payments-Release"),
+            format!("the knowledge base has no topic 'Payments-Release' {kb}")
+        );
+        assert_eq!(
+            refused("knowledge", "all"),
+            "name the knowledge base topics it answers from one by one: 'all' would give it \
+             every topic"
+        );
+        assert_eq!(
+            refused("knowledge", " "),
+            format!("name the knowledge base topics it answers from with --knowledge {kb}")
+        );
+        assert_eq!(
+            refused("skills", "release-notez"),
+            "there is no skill 'release-notez' (see proofkin skill list)"
+        );
+
+        assert_eq!(
+            refused("mcp", "wiki=search_pages"),
+            "the profile has no MCP server 'wiki' (see proofkin mcp list --profile alice)"
+        );
+        for server in ["workiq", "WorkIQ"] {
+            assert_eq!(
+                refused("mcp", &format!("{server}=search")),
+                format!(
+                    "a topic can't use the MCP server '{server}': it is Work IQ, which reads \
+                     your Microsoft 365, and what you can read isn't what askers may"
+                )
+            );
+        }
+        let one_by_one = "name the tools the topic may use from the MCP server 'team-wiki' one \
+                          by one, like --mcp team-wiki=search_pages,get_page, and pick ones \
+                          that only read";
+        for tools in ["team-wiki", "team-wiki=", "team-wiki=*", "team-wiki=All"] {
+            assert_eq!(refused("mcp", tools), one_by_one, "{tools}");
+        }
+        assert_eq!(
+            refused("mcp", "tickets=get_ticket,close_ticket"),
+            "the MCP server 'tickets' doesn't let tasks call 'close_ticket' (it allows: \
+             get_ticket, search_tickets)"
+        );
+        assert_eq!(
+            refused("mcp", "team-wiki=get page"),
+            "\"get page\" can't be a tool of the MCP server 'team-wiki': a tool's name is \
+             letters, digits, '_', '-' and '.'"
+        );
+
+        for name in ["never", "None"] {
+            assert_eq!(
+                refused("name", name),
+                format!(
+                    "a topic can't be called '{name}': topic routing sends the questions no \
+                     topic takes to 'never' or 'none'"
+                )
+            );
+        }
+        for name in ["pay roll", "", ".hidden"] {
+            assert_eq!(
+                refused("name", name),
+                format!(
+                    "a topic's name is letters, digits, '-', '_' and '.', at most 64 \
+                     characters and not starting with '.', not {name:?}"
+                )
+            );
+        }
+        assert_eq!(
+            refused("about", ""),
+            "say what the topic covers with --about: topic routing reads it"
+        );
+        assert_eq!(
+            refused("about", "two\nlines"),
+            "what a topic covers (--about) is one line of text"
+        );
+        assert_eq!(standin.topics, [topic("questions")]);
+    }
+
+    /// A topic offers each MCP server it names with only the tools it names that the server
+    /// lets tasks call, and nothing else from that server, also when the server lets tasks
+    /// call all of its tools. It never offers Work IQ (by name or by its definition), nor a
+    /// server the profile no longer has, has paused or whose plugin is off, or that is left
+    /// with no tools.
+    #[test]
+    fn a_topic_offers_only_the_tools_named_for_each_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut shares = profile.shares().unwrap();
+        let app = shares
+            .shares
+            .iter_mut()
+            .find(|share| share.name == "app")
+            .unwrap();
+        app.mcp.insert("m365".into(), McpServer::workiq(Vec::new()));
+        let questions = Topic {
+            mcp: mcp(&[
+                "team-wiki=search_pages,get_page",
+                "tickets=get_ticket,close_ticket",
+                "workiq=search",
+                "m365=search",
+                "gone=search",
+            ]),
+            ..topic("questions")
+        };
+        let offered = |shares: &ShareStore| -> Vec<String> {
+            questions.mcp_servers(shares).into_keys().collect()
+        };
+
+        let servers = questions.mcp_servers(&shares);
+        assert_eq!(offered(&shares), ["team-wiki", "tickets"]);
+        let mut wiki = McpServer::remote("https://wiki.contoso.com/mcp", false);
+        wiki.tools = strings(&["search_pages", "get_page"]);
+        assert_eq!(servers["team-wiki"], wiki);
+        let mut tickets = McpServer::local("tickets-mcp", Vec::new());
+        tickets.tools = strings(&["get_ticket"]);
+        assert_eq!(servers["tickets"], tickets);
+
+        shares
+            .edit_mcp("app", "team-wiki", |server| {
+                server.paused = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(offered(&shares), ["tickets"]);
+        shares
+            .edit_mcp("app", "tickets", |server| {
+                server.plugin_off = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(offered(&shares).is_empty());
+        shares
+            .edit_mcp("app", "tickets", |server| {
+                server.plugin_off = false;
+                server.tools = strings(&["search_tickets"]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(offered(&shares).is_empty());
+    }
+
+    /// `--mcp` takes an MCP server and the tools the topic may use from it,
+    /// `server=tool1,tool2`: names are trimmed, each tool is kept once, a server given twice
+    /// gets the tools of both, and one given without tools gets none (which adding the topic
+    /// refuses). One without a server is refused.
+    #[test]
+    fn the_mcp_option_names_a_server_and_its_tools() {
+        let specs = strings(&[
+            " team-wiki = search_pages, get_page ",
+            "tickets=get_ticket",
+            "team-wiki=get_page,list_spaces,",
+            "notes",
+        ]);
+        assert_eq!(
+            serde_json::to_value(parse_mcp(&specs).unwrap()).unwrap(),
+            json!({
+                "team-wiki": ["search_pages", "get_page", "list_spaces"],
+                "tickets": ["get_ticket"],
+                "notes": []
+            })
+        );
+        for wrong in ["=search_pages", " = get_page", ""] {
+            let error = parse_mcp(&strings(&[wrong])).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "--mcp takes an MCP server and the tools the topic may use from it, like \
+                     team-wiki=search_pages,get_page, not {wrong:?}"
+                )
+            );
+        }
+    }
+
+    /// `topic list` prints how many topics the stand-in has, then each with what it covers,
+    /// its mode, knowledge, skills and MCP tools; without topics, how to add one. `show` lists
+    /// the topics' names, then each topic the same way, indented.
+    #[test]
+    fn each_topic_is_shown_with_its_knowledge_skills_tools_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut standin = StandIn::default();
+        let add = "proofkin standin topic add <name> --about \"<what it covers>\" --knowledge \
+                   <topics> --profile alice";
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has no topics yet; to add one: {add}\n")
+        );
+        let shown = standin.describe(&profile);
+        let no_topics = format!("\n  - it has no topics yet; to add one: {add}\n");
+        assert!(shown.ends_with(&no_topics), "{shown}");
+
+        let tools = ["team-wiki=search_pages,get_page", "tickets=get_ticket"];
+        let payments = Topic {
+            description: "The payments release: dates, scope and status".into(),
+            knowledge: strings(&["payments-release", "onboarding"]),
+            skills: strings(&["release-notes"]),
+            mcp: mcp(&tools),
+            ..topic("payments-release")
+        };
+        let budget = Topic {
+            description: "Budget questions".into(),
+            knowledge: strings(&["team-practices"]),
+            mode: TopicMode::TakeMessage,
+            ..topic("budget")
+        };
+        standin.add_topic(&profile, payments).unwrap();
+        standin.add_topic(&profile, budget).unwrap();
+        let payments = [
+            "payments-release: The payments release: dates, scope and status\n",
+            "  mode       answer: it answers from the topic\n",
+            "  knowledge  payments-release, onboarding\n",
+            "  skills     release-notes\n",
+            "  tools      team-wiki: search_pages, get_page; tickets: get_ticket\n",
+        ]
+        .concat();
+        let budget = [
+            "budget: Budget questions\n",
+            "  mode       take-message: it only takes messages for you\n",
+            "  knowledge  team-practices\n",
+            "  skills     none\n",
+            "  tools      none\n",
+        ]
+        .concat();
+        assert_eq!(standin.topics[0].describe(), payments);
+        assert_eq!(standin.topics[1].describe(), budget);
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has 2 topics\n{payments}{budget}")
+        );
+
+        let shown = standin.describe(&profile);
+        let indented: String = format!("{payments}{budget}")
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect();
+        let topics = format!("\n  topics      payments-release, budget\n{indented}");
+        assert!(shown.contains(&topics), "{shown}");
+        assert!(!shown.contains("no topics"), "{shown}");
+
+        standin.remove_topic("budget").unwrap();
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has 1 topic\n{payments}")
+        );
+    }
+
+    /// Until the owner sets them, the stand-in's askers may only get Microsoft 365 content
+    /// labeled General or Public, and `show` says so; the file has no `labels` until then,
+    /// and one without them loads with these.
+    #[test]
+    fn the_labels_start_as_general_and_public() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let standin = StandIn::load(&path).unwrap();
+        assert_eq!(standin.labels, None);
+        assert_eq!(standin.labels(), ["General", "Public"]);
+        let labels = "General, Public, the default: askers get Microsoft 365 content only with \
+                      these sensitivity labels";
+        assert_eq!(standin.describe_labels(), labels);
+        let shown = standin.describe(&profile(dir.path(), None));
+        let row = format!("\n  labels      {labels}\n");
+        assert!(shown.contains(&row), "{shown}");
+        let file = serde_json::to_value(standin).unwrap();
+        assert_eq!(file.get("labels"), None);
+
+        std::fs::write(&path, r#"{"enabled": true, "away": "on"}"#).unwrap();
+        let loaded = StandIn::load(&path).unwrap();
+        assert_eq!(loaded.labels(), DEFAULT_LABELS);
+        assert_eq!(loaded.describe_labels(), labels);
+    }
+
+    /// `labels` widens or narrows the labels, as label names: at least one, trimmed, each
+    /// kept once whatever its case, `unlabeled` included, and saved as given; naming the
+    /// default ones sets them too. It refuses `unknown`, `off`, `*`, `all`, no names and a
+    /// name of more than one line, changing nothing. In a file changed by hand, `unknown`
+    /// allows nothing, and no labels allow no Microsoft 365 content.
+    #[test]
+    fn the_labels_widen_and_narrow_and_take_label_names_only() {
+        let mut standin = StandIn::default();
+        let wide = [" General", "public ", "Secret", "GENERAL", "unlabeled"];
+        standin.set_labels(&strings(&wide)).unwrap();
+        let labels = ["General", "public", "Secret", "unlabeled"];
+        assert_eq!(standin.labels(), labels);
+        assert_eq!(
+            serde_json::to_value(&standin).unwrap()["labels"],
+            json!(labels)
+        );
+        assert_eq!(
+            standin.describe_labels(),
+            "General, public, Secret, unlabeled: askers get Microsoft 365 content only with \
+             these sensitivity labels"
+        );
+        standin.set_labels(&strings(&["Public"])).unwrap();
+        assert_eq!(standin.labels(), ["Public"]);
+        let default = strings(&["General", "Public"]);
+        standin.set_labels(&default).unwrap();
+        assert_eq!(standin.labels, Some(default));
+        assert_eq!(
+            standin.describe_labels(),
+            "General, Public: askers get Microsoft 365 content only with these sensitivity labels"
+        );
+
+        let refused = |names: &[&str]| -> String {
+            let mut changed = standin.clone();
+            let error = changed.set_labels(&strings(names)).unwrap_err();
+            assert_eq!(changed, standin, "{names:?}");
+            error.to_string()
+        };
+        assert_eq!(
+            refused(&["General", " Unknown "]),
+            "the labels can't include 'Unknown': it stands for Microsoft 365 content without \
+             label information, whose sensitivity isn't known, so no asker gets it"
+        );
+        assert_eq!(
+            refused(&["General", "off"]),
+            "the labels can't include 'off': it isn't a label name, and the label limit can't \
+             be turned off"
+        );
+        for all in ["*", "All"] {
+            assert_eq!(
+                refused(&["General", all]),
+                format!(
+                    "the labels can't include '{all}': name the sensitivity labels askers may \
+                     get one by one, like General,Public"
+                )
+            );
+        }
+        let no_names: [&[&str]; 2] = [&[], &[" ", ""]];
+        for names in no_names {
+            assert_eq!(
+                refused(names),
+                "give at least one label name, like General,Public (unlabeled allows content \
+                 Work IQ says has no label)"
+            );
+        }
+        assert_eq!(
+            refused(&["General", "Highly\nConfidential"]),
+            "a label name is one line of text, not \"Highly\\nConfidential\""
+        );
+        assert_eq!(standin.labels(), ["General", "Public"]);
+
+        let edited = StandIn {
+            labels: Some(strings(&["unknown", "General", "general "])),
+            ..StandIn::default()
+        };
+        assert_eq!(edited.labels(), ["General"]);
+        let none = StandIn {
+            labels: Some(Vec::new()),
+            ..StandIn::default()
+        };
+        assert!(none.labels().is_empty());
+        assert_eq!(
+            none.describe_labels(),
+            "none: askers get no Microsoft 365 content"
+        );
+    }
+
+    /// Adding a topic whose knowledge holds Microsoft 365 content with labels the stand-in
+    /// doesn't allow is refused, whatever the topic's mode, naming the knowledge base topic
+    /// and those labels and saying how to allow them; content without a label counts as
+    /// `unlabeled`. Content without label information is refused whatever the labels. Labels
+    /// compare without case, and knowledge that isn't Microsoft 365 content has none. A
+    /// refusal changes nothing.
+    #[test]
+    fn a_topic_refuses_knowledge_with_labels_its_askers_may_not_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let launch = ["Confidential", "General", "Highly Confidential"];
+        marked(&profile, "launch", &launch);
+        marked(&profile, "notes", &[]);
+        marked(&profile, "standup", &["General", "unknown"]);
+        marked(&profile, "handbook", &["general", "PUBLIC"]);
+        let from = |name: &str, knowledge: &[&str]| Topic {
+            knowledge: strings(knowledge),
+            ..topic(name)
+        };
+        let refused = |standin: &StandIn, wrong: Topic| -> String {
+            let mut changed = standin.clone();
+            let error = changed.add_topic(&profile, wrong).unwrap_err();
+            assert_eq!(&changed, standin);
+            error.to_string()
+        };
+        let mut standin = StandIn::default();
+        standin.add_topic(&profile, topic("questions")).unwrap();
+
+        let launch = from("launch", &["onboarding", "launch"]);
+        let message = Topic {
+            mode: TopicMode::TakeMessage,
+            ..launch.clone()
+        };
+        for wrong in [launch, message] {
+            assert_eq!(
+                refused(&standin, wrong),
+                "the knowledge base topic 'launch' holds Microsoft 365 content (labels: \
+                 Confidential, Highly Confidential) that the stand-in's askers may not get: the \
+                 stand-in allows General, Public. Give the topic other knowledge, or allow those \
+                 labels with: proofkin standin labels \"General,Public,Confidential,Highly \
+                 Confidential\" --profile alice"
+            );
+        }
+        assert_eq!(
+            refused(&standin, from("notes", &["notes"])),
+            "the knowledge base topic 'notes' holds Microsoft 365 content (labels: unlabeled) \
+             that the stand-in's askers may not get: the stand-in allows General, Public. Give \
+             the topic other knowledge, or allow those labels with: proofkin standin labels \
+             General,Public,unlabeled --profile alice"
+        );
+        let standup = "the knowledge base topic 'standup' holds Microsoft 365 content without \
+                       label information (its sensitivity isn't known) that the stand-in's \
+                       askers may not get. Give the topic other knowledge";
+        assert_eq!(refused(&standin, from("standup", &["standup"])), standup);
+        let handbook = from("handbook", &["handbook", "onboarding"]);
+        standin.add_topic(&profile, handbook).unwrap();
+
+        let wide = [
+            "General",
+            "Public",
+            "Confidential",
+            "Highly Confidential",
+            "unlabeled",
+        ];
+        standin.set_labels(&strings(&wide)).unwrap();
+        let launch = from("launch", &["launch", "notes"]);
+        assert!(!standin.add_topic(&profile, launch).unwrap());
+        let message = Topic {
+            mode: TopicMode::TakeMessage,
+            ..from("standup", &["standup"])
+        };
+        assert_eq!(refused(&standin, message), standup);
+        let added: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(added, ["questions", "handbook", "launch"]);
+    }
+
+    /// Narrowing the labels keeps the topics, also those whose knowledge holds labels no
+    /// longer allowed: they only take messages, and `topic list` and `show` say so and why.
+    /// So does a topic whose knowledge has come to hold content without label information;
+    /// widening the labels again lets the others answer.
+    #[test]
+    fn a_topic_whose_knowledge_the_labels_no_longer_allow_only_takes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        marked(&profile, "launch", &["Confidential", "General"]);
+        let mut standin = StandIn::default();
+        let wide = strings(&["General", "Public", "Confidential"]);
+        standin.set_labels(&wide).unwrap();
+        let launch = Topic {
+            knowledge: strings(&["launch"]),
+            ..topic("launch")
+        };
+        standin.add_topic(&profile, launch).unwrap();
+        standin.add_topic(&profile, topic("payments")).unwrap();
+        assert!(standin.topics_not_allowed(&kb).is_empty());
+        let listed = standin.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+
+        let narrow = strings(&["General", "Public"]);
+        standin.set_labels(&narrow).unwrap();
+        assert_eq!(standin.topics.len(), 2);
+        let confidential = NotAllowed::Labels {
+            knowledge: "launch".into(),
+            labels: strings(&["Confidential"]),
+        };
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [(&standin.topics[0], confidential.clone())]
+        );
+        let warning = "  warning    it only takes messages: the knowledge base topic 'launch' \
+                       holds Microsoft 365 content (labels: Confidential) that the stand-in's \
+                       askers may not get\n";
+        let launch = standin.topics[0].describe();
+        let payments = standin.topics[1].describe();
+        assert_eq!(
+            standin.describe_topics(&profile),
+            format!("profile 'alice': the stand-in has 2 topics\n{launch}{warning}{payments}")
+        );
+        let shown = standin.describe(&profile);
+        let indented: String = format!("{launch}{warning}{payments}")
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect();
+        assert!(shown.contains(&indented), "{shown}");
+
+        marked(&profile, "payments-release", &["unknown"]);
+        let unknown = NotAllowed::NoLabelInformation {
+            knowledge: "payments-release".into(),
+        };
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [
+                (&standin.topics[0], confidential),
+                (&standin.topics[1], unknown.clone()),
+            ]
+        );
+        let no_information = "  warning    it only takes messages: the knowledge base topic \
+                              'payments-release' holds Microsoft 365 content without label \
+                              information (its sensitivity isn't known) that the stand-in's \
+                              askers may not get\n";
+        let listed = standin.describe_topics(&profile);
+        let tail = format!("{payments}{no_information}");
+        assert!(listed.ends_with(&tail), "{listed}");
+
+        standin.set_labels(&wide).unwrap();
+        assert_eq!(
+            standin.topics_not_allowed(&kb),
+            [(&standin.topics[1], unknown)]
+        );
+    }
+
+    /// Knowledge imported from Microsoft 365 keeps its sensitivity labels, `unknown` standing
+    /// for a result without label information: a topic may answer from it only once the
+    /// stand-in allows all of its labels, and never from content without label information.
+    #[tokio::test]
+    async fn imported_knowledge_keeps_its_labels_for_the_stand_in() {
+        use crate::workiq::ToolResult;
+        use crate::workiq::audit::CallContext;
+        use crate::workiq::context::WorkContext;
+        use crate::workiq::import::import_knowledge;
+
+        /// Work IQ finding a file with each of these labels (none: without label information).
+        #[derive(Debug)]
+        struct FakeWork(Vec<Option<&'static str>>);
+
+        #[async_trait::async_trait]
+        impl WorkContext for FakeWork {
+            async fn retrieve(
+                &self,
+                _: &CallContext,
+                _: &str,
+                _: &str,
+                _: &[&str],
+            ) -> Result<ToolResult> {
+                let mut results = Vec::new();
+                for (index, label) in self.0.iter().enumerate() {
+                    let mut file = json!({
+                        "id": format!("f{index}"),
+                        "markdown": format!("The launch plan, part {index}."),
+                        "webUrl": format!("https://contoso.example/files/f{index}"),
+                        "entityType": "file",
+                        "contentProtection": "allowed",
+                        "resourceMetadata": {"document": {"title": format!("Launch {index}")}},
+                        "relevanceScore": 0.9,
+                    });
+                    if let Some(label) = label {
+                        file["sensitivityLabel"] = json!({"displayName": label});
+                    }
+                    results.push(file);
+                }
+                let count = results.len();
+                let retrieval = json!({
+                    "results": results,
+                    "resultCount": count,
+                    "stoppedReason": "completed",
+                    "conversationId": "conv-1",
+                });
+                Ok(ToolResult {
+                    content: Vec::new(),
+                    structured_content: Some(json!({
+                        "application/vnd.ms-workiq.retrieval": retrieval,
+                    })),
+                    is_error: false,
+                    ids: Default::default(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        let work = FakeWork(vec![Some("General"), Some("Confidential")]);
+        let launch = import_knowledge(&work, &kb, "launch", "launch plan", None, false)
+            .await
+            .unwrap();
+        assert_eq!(launch.labels, ["Confidential", "General"]);
+        let mark = parse_mark(&kb.read("launch").unwrap());
+        assert_eq!(mark, Some(launch.labels));
+        let work = FakeWork(vec![Some("General"), None]);
+        let standup = import_knowledge(&work, &kb, "standup", "standup notes", None, false)
+            .await
+            .unwrap();
+        assert_eq!(standup.labels, ["General", "unknown"]);
+        let mark = parse_mark(&kb.read("standup").unwrap());
+        assert_eq!(mark, Some(standup.labels));
+
+        let from = |name: &str| Topic {
+            knowledge: strings(&[name]),
+            ..topic(name)
+        };
+        let mut standin = StandIn::default();
+        let error = standin.add_topic(&profile, from("launch")).unwrap_err();
+        let labels = "the knowledge base topic 'launch' holds Microsoft 365 content (labels: \
+                      Confidential) that the stand-in's askers may not get";
+        assert!(error.to_string().starts_with(labels), "{error}");
+        let error = standin.add_topic(&profile, from("standup")).unwrap_err();
+        let unknown = "the knowledge base topic 'standup' holds Microsoft 365 content without \
+                       label information";
+        assert!(error.to_string().starts_with(unknown), "{error}");
+
+        let wide = strings(&["General", "Public", "Confidential"]);
+        standin.set_labels(&wide).unwrap();
+        standin.add_topic(&profile, from("launch")).unwrap();
+        let error = standin.add_topic(&profile, from("standup")).unwrap_err();
+        assert!(error.to_string().starts_with(unknown), "{error}");
+        assert_eq!(standin.topics, [from("launch")]);
+    }
+
+    /// Until the owner changes them, the stand-in never answers the default subjects
+    /// (compensation and pay, HR matters, legal matters, health, personal matters, and
+    /// passwords and secrets), and `never list` and `show` list them, `show` between the
+    /// labels and the topics. The file has no `never` until then, and one without it loads
+    /// with them.
+    #[test]
+    fn a_new_stand_in_never_answers_the_default_subjects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let alice = profile(dir.path(), None);
+        let standin = StandIn::load(&path).unwrap();
+        assert_eq!(standin.never, None);
+        let defaults = [
+            "compensation and pay",
+            "HR matters",
+            "legal matters",
+            "health",
+            "personal matters",
+            "passwords and secrets",
+        ];
+        assert_eq!(standin.never_subjects(), defaults);
+        let never = "6 subjects, the default: it takes a message for you instead of answering \
+                     questions about them";
+        assert_eq!(standin.describe_never(), never);
+        let listed: String = defaults.iter().map(|s| format!("  {s}\n")).collect();
+        assert_eq!(
+            standin.describe_never_list(&alice),
+            format!("profile 'alice': the stand-in's never-answer list has {never}\n{listed}")
+        );
+        let shown = standin.describe(&alice);
+        let indented: String = defaults.iter().map(|s| format!("    {s}\n")).collect();
+        let rows = format!("labels\n  never       {never}\n{indented}  topics      none yet\n");
+        assert!(shown.contains(&rows), "{shown}");
+        let file = serde_json::to_value(&standin).unwrap();
+        assert_eq!(file.get("never"), None);
+
+        std::fs::write(&path, r#"{"enabled": true, "away": "on"}"#).unwrap();
+        let loaded = StandIn::load(&path).unwrap();
+        assert_eq!(loaded.never_subjects(), DEFAULT_NEVER);
+        assert_eq!(loaded.describe_never(), never);
+    }
+
+    /// A subject is added trimmed, after the others; adding one the list has already,
+    /// whatever its case, changes nothing, and so leaves the defaults unset. Removing one, a
+    /// default one too, takes it whatever its case. The changed list is saved as it is, so a
+    /// removed subject doesn't come back when the file is loaded again, even when none is
+    /// left. An empty subject, one of more than one line, and removing one the list doesn't
+    /// have are refused and change nothing. In a file changed by hand, subjects are trimmed
+    /// and each kept once whatever its case.
+    #[test]
+    fn never_answer_subjects_are_added_removed_and_stay_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let alice = profile(dir.path(), None);
+        let read = |path: &Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let mut standin = StandIn::default();
+        let there = standin.add_never(" Health ").unwrap();
+        assert_eq!(there, ("health".to_owned(), false));
+        assert_eq!(standin.never, None);
+
+        let added = standin.add_never("  travel plans ").unwrap();
+        assert_eq!(added, ("travel plans".to_owned(), true));
+        let mut subjects = DEFAULT_NEVER.to_vec();
+        subjects.push("travel plans");
+        assert_eq!(standin.never_subjects(), subjects);
+        let again = standin.add_never("Travel Plans").unwrap();
+        assert_eq!(again, ("travel plans".to_owned(), false));
+        assert_eq!(standin.never_subjects(), subjects);
+        assert_eq!(
+            standin.describe_never(),
+            "7 subjects: it takes a message for you instead of answering questions about them"
+        );
+        assert_eq!(standin.remove_never(" HEALTH ").unwrap(), "health");
+        subjects.retain(|&subject| subject != "health");
+        assert_eq!(standin.never_subjects(), subjects);
+
+        let before = standin.clone();
+        let error = standin.add_never(" ").unwrap_err();
+        let no_subject = "give the subject the stand-in should never answer, like \"travel plans\"";
+        assert_eq!(error.to_string(), no_subject);
+        let error = standin.add_never("travel\nplans").unwrap_err();
+        let lines = "a never-answer subject is one line of text, not \"travel\\nplans\"";
+        assert_eq!(error.to_string(), lines);
+        let error = standin.remove_never("Health").unwrap_err();
+        let missing = "the stand-in's never-answer list has no subject \"Health\" (see proofkin \
+                       standin never list)";
+        assert_eq!(error.to_string(), missing);
+        let error = standin.remove_never(" ").unwrap_err();
+        let no_subject = "give the subject to remove (see proofkin standin never list)";
+        assert_eq!(error.to_string(), no_subject);
+        assert_eq!(standin, before);
+
+        standin.save(&path).unwrap();
+        assert_eq!(read(&path)["never"], json!(subjects));
+        let loaded = StandIn::load(&path).unwrap();
+        assert_eq!(loaded.never_subjects(), subjects);
+
+        let emptied = StandIn::update(&path, |standin| {
+            for subject in standin.never_subjects() {
+                standin.remove_never(&subject)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(emptied.never, Some(Vec::new()));
+        assert_eq!(read(&path)["never"], json!([]));
+        let mut loaded = StandIn::load(&path).unwrap();
+        assert!(loaded.never_subjects().is_empty());
+        assert_eq!(loaded.describe_never(), "none");
+        let empty = "profile 'alice': the stand-in's never-answer list is empty; to add a \
+                     subject: proofkin standin never add \"<subject>\" --profile alice\n";
+        assert_eq!(loaded.describe_never_list(&alice), empty);
+        let shown = loaded.describe(&alice);
+        assert!(shown.contains("\n  never       none\n  topics "), "{shown}");
+        let added = loaded.add_never("health").unwrap();
+        assert_eq!(added, ("health".to_owned(), true));
+        assert_eq!(
+            loaded.describe_never(),
+            "1 subject: it takes a message for you instead of answering questions about it"
+        );
+
+        let edited = StandIn {
+            never: Some(strings(&[" health ", "", "HR matters", "Health", "  "])),
+            ..StandIn::default()
+        };
+        assert_eq!(edited.never_subjects(), ["health", "HR matters"]);
     }
 }

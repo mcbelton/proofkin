@@ -126,7 +126,7 @@ enum Command {
     #[command(subcommand)]
     Workiq(WorkiqCommand),
     /// Your stand-in: an AI that answers for you in Teams while you are away, labeled as an
-    /// AI (docs/stand-in.md). For now, its settings; nothing answers yet.
+    /// AI (docs/stand-in.md). For now, its settings and topics; nothing answers yet.
     #[command(subcommand)]
     Standin(StandinCommand),
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
@@ -389,7 +389,9 @@ enum NoticeTarget {
 
 #[derive(Subcommand)]
 enum StandinCommand {
-    /// Print the stand-in's settings, and whether it would be active now and, if not, why.
+    /// Print the stand-in's settings (the sensitivity labels its askers may get and the
+    /// subjects it never answers included) and topics, and whether it would be active now and,
+    /// if not, why.
     Show {
         #[command(flatten)]
         profile: ProfileArg,
@@ -499,6 +501,31 @@ once every 10 minutes.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Set the sensitivity labels of the Microsoft 365 content the stand-in's askers may get,
+    /// widening or narrowing them; General and Public by default. A topic's knowledge may only
+    /// hold Microsoft 365 content with these labels.
+    #[command(after_help = r#"examples:
+  proofkin standin labels General,Public,Confidential --profile alice
+  proofkin standin labels "General,Public,Highly Confidential" --profile alice
+  proofkin standin labels General,Public --profile alice           (the default ones)
+unlabeled allows content Work IQ says has no label. Content without label information is never
+allowed, and the limit can't be turned off. Narrowing the labels keeps the topics: one whose
+knowledge holds content with other labels only takes messages until you widen them again or
+give it other knowledge (proofkin standin topic list says which)."#)]
+    Labels {
+        /// The sensitivity label names, separated by commas.
+        #[arg(value_name = "LABELS", value_delimiter = ',', required = true)]
+        labels: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Add, remove or list the topics the stand-in answers from.
+    #[command(subcommand)]
+    Topic(StandinTopicCommand),
+    /// Add, remove or list the subjects the stand-in never answers: for questions about them,
+    /// it takes a message for you instead.
+    #[command(subcommand)]
+    Never(StandinNeverCommand),
 }
 
 /// The stand-in's audience that is everyone.
@@ -506,6 +533,96 @@ once every 10 minutes.")]
 enum AudienceAll {
     /// Answer everyone (the default).
     Everyone,
+}
+
+#[derive(Subcommand)]
+enum StandinTopicCommand {
+    /// Add a topic the stand-in answers from, or replace the one of that name: what it covers,
+    /// the knowledge base topics it answers from, the skills and MCP tools it may use, and
+    /// whether it answers (the default) or only takes messages for you.
+    #[command(after_help = r#"examples:
+  proofkin standin topic add payments-release --about "The payments release: dates and scope" \
+      --knowledge payments-release --skills release-notes --profile alice
+  proofkin standin topic add onboarding --about "How new people get started" \
+      --knowledge onboarding,team-practices --mcp team-wiki=search_pages,get_page --profile alice
+  proofkin standin topic add budget --about "Budget questions" --knowledge team-practices \
+      --mode take-message --profile alice
+The knowledge base topics (proofkin kb list), skills (proofkin skill list) and MCP servers
+(proofkin mcp list) must be the profile's. Name the tools of each MCP server one by one, and
+pick ones that only read: the topic offers nothing else from that server. Work IQ can't be a
+topic's MCP server. Knowledge imported from Microsoft 365 may only hold content with the
+sensitivity labels the stand-in allows (General and Public unless you change them with
+proofkin standin labels), and no content without label information."#)]
+    Add {
+        /// The topic's name: letters, digits, '-', '_' and '.'.
+        name: String,
+        /// What the topic covers, in a line: the stand-in reads it to pick the topic for a
+        /// question.
+        #[arg(long, value_name = "TEXT")]
+        about: String,
+        /// The knowledge base topics it answers from, separated by commas.
+        #[arg(long, value_name = "TOPICS", value_delimiter = ',', required = true)]
+        knowledge: Vec<String>,
+        /// The skills it may use, separated by commas.
+        #[arg(long, value_name = "SKILLS", value_delimiter = ',')]
+        skills: Vec<String>,
+        /// An MCP server of the profile's and the tools the topic may use from it, named one
+        /// by one: SERVER=TOOL1,TOOL2 (repeatable).
+        #[arg(long, value_name = "SERVER=TOOLS")]
+        mcp: Vec<String>,
+        /// Whether it answers from the topic (the default) or only takes messages for you.
+        #[arg(long, value_enum, default_value_t)]
+        mode: proofkin::standin::TopicMode,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a topic from the stand-in.
+    Remove {
+        /// The topic's name.
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the stand-in's topics, with their knowledge, skills, MCP tools and mode, and which
+    /// only take messages because their knowledge holds labels the stand-in doesn't allow.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum StandinNeverCommand {
+    /// Add a subject the stand-in never answers: for questions about it, it takes a message
+    /// for you instead.
+    #[command(after_help = r#"examples:
+  proofkin standin never add "travel plans" --profile alice
+  proofkin standin never add "performance reviews" --profile alice
+A new stand-in never answers: compensation and pay, HR matters, legal matters, health, personal
+matters, and passwords and secrets. Subjects compare without case: adding one the list has
+already changes nothing."#)]
+    Add {
+        /// The subject, in a few words.
+        subject: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a subject from the stand-in's never-answer list. A default one you remove doesn't
+    /// come back.
+    #[command(after_help = r#"examples:
+  proofkin standin never remove health --profile alice
+  proofkin standin never remove "personal matters" --profile alice"#)]
+    Remove {
+        /// The subject, as proofkin standin never list shows it (its case doesn't matter).
+        subject: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the subjects the stand-in never answers.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2878,6 +2995,115 @@ fn run_standin(command: StandinCommand) -> Result<()> {
                 profile.name,
                 standin.limits.describe()
             );
+        }
+        StandinCommand::Labels { labels, profile } => {
+            let (profile, standin) =
+                change_standin(&profile, |standin| standin.set_labels(&labels))?;
+            println!(
+                "profile '{}': the stand-in's labels are {}",
+                profile.name,
+                standin.describe_labels()
+            );
+            for (topic, why) in standin.topics_not_allowed(&profile.knowledge()) {
+                println!(
+                    "the topic '{}' only takes messages: {}",
+                    topic.name,
+                    why.describe()
+                );
+            }
+        }
+        StandinCommand::Topic(command) => run_standin_topic(command)?,
+        StandinCommand::Never(command) => run_standin_never(command)?,
+    }
+    Ok(())
+}
+
+fn run_standin_never(command: StandinNeverCommand) -> Result<()> {
+    match command {
+        StandinNeverCommand::Add { subject, profile } => {
+            let mut done = (String::new(), false);
+            let (profile, _) = change_standin(&profile, |standin| {
+                done = standin.add_never(&subject)?;
+                Ok(())
+            })?;
+            let (subject, added) = done;
+            if added {
+                println!(
+                    "profile '{}': added \"{subject}\" to the stand-in's never-answer list",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "profile '{}': \"{subject}\" is on the stand-in's never-answer list already",
+                    profile.name
+                );
+            }
+        }
+        StandinNeverCommand::Remove { subject, profile } => {
+            let mut removed = String::new();
+            let (profile, _) = change_standin(&profile, |standin| {
+                removed = standin.remove_never(&subject)?;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': removed \"{removed}\" from the stand-in's never-answer list",
+                profile.name
+            );
+        }
+        StandinNeverCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_never_list(&profile));
+        }
+    }
+    Ok(())
+}
+
+fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
+    use proofkin::standin::{StandIn, Topic};
+    match command {
+        StandinTopicCommand::Add {
+            name,
+            about,
+            knowledge,
+            skills,
+            mcp,
+            mode,
+            profile,
+        } => {
+            let topic = Topic::new(&name, &about, &knowledge, &skills, &mcp, mode)?;
+            let name = topic.name.clone();
+            let shown = topic.describe();
+            let profile = Profile::open(&profile.name)?;
+            let mut replaced = false;
+            let standin = StandIn::update(&profile.standin_path(), |standin| {
+                replaced = standin.add_topic(&profile, topic)?;
+                Ok(())
+            })?;
+            let done = if replaced { "replaced" } else { "added" };
+            println!(
+                "profile '{}': {done} the stand-in topic '{name}'",
+                profile.name
+            );
+            print!("{shown}");
+            println!("the stand-in {}", standin.activity());
+        }
+        StandinTopicCommand::Remove { name, profile } => {
+            let mut removed = String::new();
+            let (profile, standin) = change_standin(&profile, |standin| {
+                removed = standin.remove_topic(&name)?.name;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': removed the stand-in topic '{removed}'",
+                profile.name
+            );
+            println!("the stand-in {}", standin.activity());
+        }
+        StandinTopicCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_topics(&profile));
         }
     }
     Ok(())

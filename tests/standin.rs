@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use proofkin::mcp::McpServer;
 use serde_json::{Value, json};
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
@@ -64,6 +65,53 @@ fn signed_in_as(home: &Path, display_name: &str) {
 /// The start of a line of `show`: a field and the start of its value.
 fn row(field: &str, value: &str) -> String {
     format!("\n  {field:<11} {value}")
+}
+
+/// Gives alice what topics answer from: the knowledge base topics payments-release,
+/// onboarding and team-practices, the skill release-notes, and the shared folder app, whose
+/// MCP servers are team-wiki (with all of its tools), tickets (with only get_ticket and
+/// search_tickets) and workiq.
+fn with_topics_to_offer(home: &Path) {
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "alice").unwrap();
+    let kb = profile.knowledge();
+    for name in ["payments-release", "onboarding", "team-practices"] {
+        let text = format!("What the team knows about {name}.");
+        kb.write(name, &text, "").unwrap();
+    }
+    let notes = "---\ndescription: Write release notes\n---\nKeep them short.\n";
+    profile.skills().add("release-notes", notes).unwrap();
+    let folder = home.join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    profile
+        .update_shares(|shares| {
+            shares.add("app", &folder, proofkin::Access::ReadOnly)?;
+            let wiki = McpServer::remote("https://wiki.contoso.com/mcp", false);
+            shares.add_mcp("app", "team-wiki", wiki)?;
+            let mut tickets = McpServer::local("tickets-mcp", Vec::new());
+            tickets.tools = vec!["get_ticket".into(), "search_tickets".into()];
+            shares.add_mcp("app", "tickets", tickets)?;
+            shares.add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
+        })
+        .unwrap();
+}
+
+/// The arguments of `proofkin standin` that add the topic `name`: `topic add <name> --about
+/// <about>`, then `more`.
+fn topic_add<'a>(name: &'a str, about: &'a str, more: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["topic", "add", name, "--about", about];
+    args.extend_from_slice(more);
+    args
+}
+
+/// Writes alice's knowledge base topic `name` as Microsoft 365 content marked with `labels`,
+/// as an import from Work IQ marks it (`unknown`: content without label information); without
+/// labels, as content without a label.
+fn marked(home: &Path, name: &str, labels: &[&str]) {
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "alice").unwrap();
+    let labels: Vec<String> = labels.iter().map(|&label| label.to_owned()).collect();
+    let text = format!("What Microsoft 365 says about {name}.");
+    let text = proofkin::knowledge::with_mark(&text, &labels);
+    profile.knowledge().write(name, &text, "").unwrap();
 }
 
 /// Without a standin.json, `show` prints the defaults (off, away auto, the label with the
@@ -274,8 +322,9 @@ fn label_and_show_report_when_the_ai_marker_is_added() {
 }
 
 /// Commands keep what they don't change in standin.json, including the fields this version
-/// doesn't know (never, channels, status_message, and ones inside audience, escalation and
-/// limits) and the topics. With topics, on and away on, the stand-in would be active now.
+/// doesn't know (channels, status_message, and ones inside topics, audience, escalation and
+/// limits), the topics and the never-answer subjects. With topics, on and away on, the
+/// stand-in would be active now.
 #[test]
 fn commands_keep_the_fields_they_do_not_know() {
     let home = tempfile::tempdir().unwrap();
@@ -288,8 +337,9 @@ fn commands_keep_the_fields_they_do_not_know() {
             "description": "The payments release: dates, scope and status",
             "knowledge": ["payments-release"],
             "skills": [],
-            "mcp": [],
-            "mode": "answer"
+            "mcp": {},
+            "mode": "answer",
+            "saved_answers": 3
         }],
         "never": ["HR", "legal", "personal matters"],
         "audience": {"everyone": true, "allow": [], "deny": [], "groups": ["payments"]},
@@ -351,6 +401,490 @@ fn commands_refuse_values_that_cannot_work() {
         (&["audience", "--deny", "sam"], "email address"),
         (&["escalation", " "], "contact's name"),
         (&["away", "maybe"], "maybe"),
+    ];
+    for (args, why) in cases {
+        let error = refused(home, args);
+        assert!(error.contains(why), "{args:?}: {error}");
+        assert_eq!(config(home), before, "{args:?} changed standin.json");
+    }
+}
+
+/// `topic add` adds a topic to standin.json and prints it, then whether the stand-in would be
+/// active now; its mode is answer unless it says take-message. Adding one with the name of a
+/// topic the stand-in has, in any case, replaces that topic in its place. `topic list` and
+/// `show` list the topics with their knowledge, skills, MCP tools and mode. `topic remove`
+/// removes one by its name in any case, and refuses one the stand-in doesn't have; once the
+/// last one is gone, standin.json has no topics and `topic list` and `show` say how to add
+/// one.
+#[test]
+fn topic_add_list_and_remove_change_standin_json_and_show_lists_the_topics() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    let add = "proofkin standin topic add <name> --about \"<what it covers>\" --knowledge \
+               <topics> --profile alice";
+    let empty = format!("profile 'alice': the stand-in has no topics yet; to add one: {add}\n");
+    assert_eq!(standin(home, &["topic", "list"]), empty);
+
+    let args = topic_add(
+        "payments-release",
+        "The payments release: dates, scope and status",
+        &[
+            "--knowledge",
+            "payments-release,onboarding",
+            "--skills",
+            "release-notes",
+            "--mcp",
+            "team-wiki=search_pages,get_page",
+            "--mcp",
+            "tickets=get_ticket",
+        ],
+    );
+    let payments = [
+        "payments-release: The payments release: dates, scope and status\n",
+        "  mode       answer: it answers from the topic\n",
+        "  knowledge  payments-release, onboarding\n",
+        "  skills     release-notes\n",
+        "  tools      team-wiki: search_pages, get_page; tickets: get_ticket\n",
+    ]
+    .concat();
+    let inactive = "the stand-in would not be active now: it is off, you are not away\n";
+    assert_eq!(
+        standin(home, &args),
+        [
+            "profile 'alice': added the stand-in topic 'payments-release'\n",
+            &payments,
+            inactive,
+        ]
+        .concat()
+    );
+    assert_eq!(
+        config(home)["topics"],
+        json!([{
+            "name": "payments-release",
+            "description": "The payments release: dates, scope and status",
+            "knowledge": ["payments-release", "onboarding"],
+            "skills": ["release-notes"],
+            "mcp": {"team-wiki": ["search_pages", "get_page"], "tickets": ["get_ticket"]},
+            "mode": "answer"
+        }])
+    );
+
+    let args = topic_add(
+        "budget",
+        "Budget questions",
+        &["--knowledge", "team-practices", "--mode", "take-message"],
+    );
+    let budget = [
+        "budget: Budget questions\n",
+        "  mode       take-message: it only takes messages for you\n",
+        "  knowledge  team-practices\n",
+        "  skills     none\n",
+        "  tools      none\n",
+    ]
+    .concat();
+    assert_eq!(
+        standin(home, &args),
+        [
+            "profile 'alice': added the stand-in topic 'budget'\n",
+            &budget,
+            inactive,
+        ]
+        .concat()
+    );
+    assert_eq!(
+        config(home)["topics"][1],
+        json!({
+            "name": "budget",
+            "description": "Budget questions",
+            "knowledge": ["team-practices"],
+            "skills": [],
+            "mcp": {},
+            "mode": "take-message"
+        })
+    );
+    assert_eq!(
+        standin(home, &["topic", "list"]),
+        format!("profile 'alice': the stand-in has 2 topics\n{payments}{budget}")
+    );
+    let shown = standin(home, &["show"]);
+    let indented: String = format!("{payments}{budget}")
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    let topics = format!("{}{indented}", row("topics", "payments-release, budget\n"));
+    assert!(shown.contains(&topics), "{shown}");
+    assert!(!shown.contains("no topics"), "{shown}");
+
+    standin(home, &["on"]);
+    let out = standin(home, &["away", "on"]);
+    assert!(out.ends_with("the stand-in would be active now\n"), "{out}");
+
+    let args = topic_add(
+        "Budget",
+        "Budget questions and approvals",
+        &["--knowledge", "team-practices,onboarding"],
+    );
+    let budget = [
+        "Budget: Budget questions and approvals\n",
+        "  mode       answer: it answers from the topic\n",
+        "  knowledge  team-practices, onboarding\n",
+        "  skills     none\n",
+        "  tools      none\n",
+    ]
+    .concat();
+    assert_eq!(
+        standin(home, &args),
+        [
+            "profile 'alice': replaced the stand-in topic 'Budget'\n",
+            &budget,
+            "the stand-in would be active now\n",
+        ]
+        .concat()
+    );
+    let file = config(home);
+    assert_eq!(file["topics"].as_array().unwrap().len(), 2);
+    assert_eq!(file["topics"][0]["name"], json!("payments-release"));
+    assert_eq!(
+        file["topics"][1],
+        json!({
+            "name": "Budget",
+            "description": "Budget questions and approvals",
+            "knowledge": ["team-practices", "onboarding"],
+            "skills": [],
+            "mcp": {},
+            "mode": "answer"
+        })
+    );
+
+    let out = standin(home, &["topic", "remove", "PAYMENTS-RELEASE"]);
+    let removed = [
+        "profile 'alice': removed the stand-in topic 'payments-release'\n",
+        "the stand-in would be active now\n",
+    ]
+    .concat();
+    assert_eq!(out, removed);
+    let file = config(home);
+    assert_eq!(file["topics"].as_array().unwrap().len(), 1);
+    assert_eq!(file["topics"][0]["name"], json!("Budget"));
+    let error = refused(home, &["topic", "remove", "payments-release"]);
+    let gone = "the stand-in has no topic 'payments-release' (see proofkin standin topic list)";
+    assert!(error.contains(gone), "{error}");
+    assert_eq!(config(home), file);
+
+    let out = standin(home, &["topic", "remove", "budget"]);
+    let removed = [
+        "profile 'alice': removed the stand-in topic 'Budget'\n",
+        "the stand-in would not be active now: it has no topics yet\n",
+    ]
+    .concat();
+    assert_eq!(out, removed);
+    assert_eq!(config(home).get("topics"), None);
+    assert_eq!(standin(home, &["topic", "list"]), empty);
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("topics", "none yet\n")), "{shown}");
+    let fix = format!("\n  - it has no topics yet; to add one: {add}\n");
+    assert!(shown.ends_with(&fix), "{shown}");
+}
+
+/// `topic add` refuses, saying what is wrong, and changes nothing: knowledge that isn't a
+/// topic of the profile's knowledge base, or `all`; a skill that doesn't exist; an MCP server
+/// the profile doesn't have, or Work IQ; an MCP server without its tools named one by one, or
+/// with a tool it doesn't let tasks call; `--mcp` without a server; a mode that doesn't
+/// exist; the name `never`, which topic routing keeps for itself; no description; and no
+/// knowledge.
+#[test]
+fn topic_add_refuses_what_the_profile_does_not_have() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    let knowledge = ["--knowledge", "team-practices"];
+    let add = topic_add("budget", "Budget questions", &knowledge);
+    standin(home, &add);
+    let before = config(home);
+    // Each would replace the topic budget, with one thing that can't work.
+    let cases: [(&[&str], &str); 10] = [
+        (&["--knowledge", "payroll"], "has no topic 'payroll'"),
+        (&["--knowledge", "all"], "'all' would give it every topic"),
+        (&["--skills", "release-notez"], "no skill 'release-notez'"),
+        (&["--mcp", "wiki=search_pages"], "no MCP server 'wiki'"),
+        (&["--mcp", "workiq=search"], "'workiq': it is Work IQ"),
+        (&["--mcp", "team-wiki"], "'team-wiki' one by one"),
+        (&["--mcp", "team-wiki=*"], "'team-wiki' one by one"),
+        (&["--mcp", "tickets=close_ticket"], "call 'close_ticket'"),
+        (&["--mcp", "=search_pages"], "--mcp takes an MCP server"),
+        (&["--mode", "maybe"], "answer, take-message"),
+    ];
+    for (more, why) in cases {
+        let error = refused(home, &[&add[..], more].concat());
+        assert!(error.contains(why), "{more:?}: {error}");
+        assert_eq!(config(home), before, "{more:?} changed standin.json");
+    }
+
+    let never = topic_add("never", "Subjects it never answers", &knowledge);
+    let error = refused(home, &never);
+    assert!(error.contains("can't be called 'never'"), "{error}");
+    let error = refused(home, &topic_add("budget", "", &knowledge));
+    assert!(error.contains("covers with --about"), "{error}");
+    let blank = ["--knowledge", ""];
+    let error = refused(home, &topic_add("budget", "Budget questions", &blank));
+    assert!(error.contains("answers from with --knowledge"), "{error}");
+    let error = refused(home, &topic_add("budget", "Budget questions", &[]));
+    assert!(error.contains("--knowledge <TOPICS>"), "{error}");
+    assert_eq!(config(home), before);
+}
+
+/// `labels` sets the sensitivity labels of the Microsoft 365 content the stand-in's askers may
+/// get in standin.json, widening or narrowing them, and `show` lists them: General and Public
+/// until then. It refuses `unknown`, `off`, `*`, no label name and no labels at all, and
+/// changes nothing.
+#[test]
+fn labels_change_standin_json_and_show_lists_them() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let only = "askers get Microsoft 365 content only with these sensitivity labels\n";
+    let shown = standin(home, &["show"]);
+    let default = format!("General, Public, the default: {only}");
+    assert!(shown.contains(&row("labels", &default)), "{shown}");
+
+    let said = "profile 'alice': the stand-in's labels are ";
+    let out = standin(home, &["labels", "General,Public,Confidential"]);
+    let wide = format!("General, Public, Confidential: {only}");
+    assert_eq!(out, format!("{said}{wide}"));
+    assert_eq!(
+        config(home)["labels"],
+        json!(["General", "Public", "Confidential"])
+    );
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("labels", &wide)), "{shown}");
+
+    let out = standin(home, &["labels", " Public , public", "unlabeled"]);
+    assert_eq!(out, format!("{said}Public, unlabeled: {only}"));
+    assert_eq!(config(home)["labels"], json!(["Public", "unlabeled"]));
+
+    let before = config(home);
+    let cases: [(&[&str], &str); 5] = [
+        (&["labels", "General,unknown"], "can't include 'unknown'"),
+        (&["labels", "off"], "can't be turned off"),
+        (&["labels", "*"], "one by one"),
+        (&["labels", ""], "give at least one label name"),
+        (&["labels"], "<LABELS>"),
+    ];
+    for (args, why) in cases {
+        let error = refused(home, args);
+        assert!(error.contains(why), "{args:?}: {error}");
+        assert_eq!(config(home), before, "{args:?} changed standin.json");
+    }
+}
+
+/// `topic add` refuses a topic whose knowledge holds Microsoft 365 content with labels the
+/// stand-in doesn't allow, whatever its mode, naming the knowledge base topic, those labels
+/// and how to allow them, or content without label information, and changes nothing. Once
+/// `labels` allows those labels, the topic is added.
+#[test]
+fn topic_add_refuses_knowledge_with_labels_its_askers_may_not_get() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    marked(home, "launch", &["General", "Confidential"]);
+    marked(home, "notes", &[]);
+    marked(home, "standup", &["General", "unknown"]);
+    let knowledge = ["--knowledge", "team-practices"];
+    standin(home, &topic_add("budget", "Budget questions", &knowledge));
+    let before = config(home);
+
+    let launch = ["--knowledge", "onboarding,launch"];
+    let add = topic_add("launch", "The product launch", &launch);
+    let confidential = "the knowledge base topic 'launch' holds Microsoft 365 content (labels: \
+                        Confidential) that the stand-in's askers may not get: the stand-in \
+                        allows General, Public. Give the topic other knowledge, or allow those \
+                        labels with: proofkin standin labels General,Public,Confidential \
+                        --profile alice";
+    for mode in ["answer", "take-message"] {
+        let mut args = add.clone();
+        args.extend(["--mode", mode]);
+        let error = refused(home, &args);
+        assert!(error.contains(confidential), "{mode}: {error}");
+        assert_eq!(config(home), before, "{mode} changed standin.json");
+    }
+    let notes = topic_add("notes", "Meeting notes", &["--knowledge", "notes"]);
+    let error = refused(home, &notes);
+    let unlabeled = "the knowledge base topic 'notes' holds Microsoft 365 content (labels: \
+                     unlabeled) that the stand-in's askers may not get: the stand-in allows \
+                     General, Public. Give the topic other knowledge, or allow those labels \
+                     with: proofkin standin labels General,Public,unlabeled --profile alice";
+    assert!(error.contains(unlabeled), "{error}");
+    let standup = topic_add("standup", "The daily standup", &["--knowledge", "standup"]);
+    let error = refused(home, &standup);
+    let unknown = "the knowledge base topic 'standup' holds Microsoft 365 content without label \
+                   information (its sensitivity isn't known) that the stand-in's askers may not \
+                   get. Give the topic other knowledge";
+    assert!(error.contains(unknown), "{error}");
+    assert_eq!(config(home), before);
+
+    standin(home, &["labels", "General,Public,Confidential,unlabeled"]);
+    let out = standin(home, &add);
+    let added = "profile 'alice': added the stand-in topic 'launch'\n";
+    assert!(out.starts_with(added), "{out}");
+    standin(home, &notes);
+    let error = refused(home, &standup);
+    assert!(error.contains(unknown), "{error}");
+    let file = config(home);
+    let names: Vec<&str> = file["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|topic| topic["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["budget", "launch", "notes"]);
+}
+
+/// Narrowing the labels keeps the topics, also one whose knowledge holds labels no longer
+/// allowed: `labels` says it only takes messages and why, and so do `topic list` and `show`,
+/// until the labels allow them again.
+#[test]
+fn narrowing_the_labels_keeps_the_topics_and_says_which_only_take_messages() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    marked(home, "launch", &["General", "Confidential"]);
+    standin(home, &["labels", "General,Public,Confidential"]);
+    let launch = ["--knowledge", "launch"];
+    standin(home, &topic_add("launch", "The product launch", &launch));
+    let payments = ["--knowledge", "payments-release"];
+    let about = "The payments release";
+    standin(home, &topic_add("payments", about, &payments));
+    let before = config(home);
+
+    let out = standin(home, &["labels", "General,Public"]);
+    let why = "the knowledge base topic 'launch' holds Microsoft 365 content (labels: \
+               Confidential) that the stand-in's askers may not get";
+    assert_eq!(
+        out,
+        format!(
+            "profile 'alice': the stand-in's labels are General, Public: askers get Microsoft \
+             365 content only with these sensitivity labels\nthe topic 'launch' only takes \
+             messages: {why}\n"
+        )
+    );
+    let mut narrowed = before.clone();
+    narrowed["labels"] = json!(["General", "Public"]);
+    assert_eq!(config(home), narrowed);
+
+    let warning = format!("  warning    it only takes messages: {why}\n");
+    let listed = standin(home, &["topic", "list"]);
+    let flagged = format!("  tools      none\n{warning}payments: The payments release\n");
+    assert!(listed.contains(&flagged), "{listed}");
+    assert_eq!(listed.matches("warning").count(), 1, "{listed}");
+    let shown = standin(home, &["show"]);
+    let labels = "General, Public: askers get Microsoft 365 content only with these sensitivity \
+                  labels\n";
+    assert!(shown.contains(&row("labels", labels)), "{shown}");
+    assert!(shown.contains(&format!("\n    {warning}")), "{shown}");
+
+    let out = standin(home, &["labels", "General,Public,Confidential"]);
+    assert!(!out.contains("only takes messages"), "{out}");
+    let listed = standin(home, &["topic", "list"]);
+    assert!(!listed.contains("warning"), "{listed}");
+    assert_eq!(config(home), before);
+}
+
+/// A new stand-in never answers the default subjects: `never list` and `show` list them, and
+/// write nothing. `never remove` removes one, a default one too, whatever its case, and
+/// standin.json keeps the subjects left, so later runs don't bring it back. `never add` adds
+/// one after the others, and adding one the list has already, in any case, changes nothing.
+/// Once the last one is removed, standin.json keeps the empty list, and `never list` and
+/// `show` say so.
+#[test]
+fn never_add_remove_and_list_change_standin_json_and_show_lists_the_subjects() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let lines = |indent: &str, subjects: &[&str]| -> String {
+        subjects.iter().map(|s| format!("{indent}{s}\n")).collect()
+    };
+    let defaults = [
+        "compensation and pay",
+        "HR matters",
+        "legal matters",
+        "health",
+        "personal matters",
+        "passwords and secrets",
+    ];
+    let never = "it takes a message for you instead of answering questions about them";
+    let listed = "profile 'alice': the stand-in's never-answer list has";
+    let out = standin(home, &["never", "list"]);
+    let default = format!("6 subjects, the default: {never}\n");
+    assert_eq!(out, format!("{listed} {default}{}", lines("  ", &defaults)));
+    let shown = standin(home, &["show"]);
+    let rows = format!("{default}{}  topics ", lines("    ", &defaults));
+    assert!(shown.contains(&row("never", &rows)), "{shown}");
+    let file = profile_dir(home).join("standin.json");
+    assert!(!file.exists(), "never list or show wrote standin.json");
+
+    let out = standin(home, &["never", "remove", " Health"]);
+    let removed = "profile 'alice': removed \"health\" from the stand-in's never-answer list\n";
+    assert_eq!(out, removed);
+    let mut subjects = defaults.to_vec();
+    subjects.retain(|&subject| subject != "health");
+    assert_eq!(config(home)["never"], json!(subjects));
+    standin(home, &["on"]);
+    assert_eq!(config(home)["never"], json!(subjects));
+    let out = standin(home, &["never", "list"]);
+    let five = format!("5 subjects: {never}\n");
+    assert_eq!(out, format!("{listed} {five}{}", lines("  ", &subjects)));
+
+    let out = standin(home, &["never", "add", "  travel plans "]);
+    let added = "profile 'alice': added \"travel plans\" to the stand-in's never-answer list\n";
+    assert_eq!(out, added);
+    subjects.push("travel plans");
+    assert_eq!(config(home)["never"], json!(subjects));
+    let out = standin(home, &["never", "add", "TRAVEL PLANS"]);
+    let there = "profile 'alice': \"travel plans\" is on the stand-in's never-answer list \
+                 already\n";
+    assert_eq!(out, there);
+    assert_eq!(config(home)["never"], json!(subjects));
+    let shown = standin(home, &["show"]);
+    let rows = format!("6 subjects: {never}\n{}  topics ", lines("    ", &subjects));
+    assert!(shown.contains(&row("never", &rows)), "{shown}");
+
+    for &subject in &subjects {
+        standin(home, &["never", "remove", subject]);
+    }
+    assert_eq!(config(home)["never"], json!([]));
+    let out = standin(home, &["never", "list"]);
+    let empty = "profile 'alice': the stand-in's never-answer list is empty; to add a subject: \
+                 proofkin standin never add \"<subject>\" --profile alice\n";
+    assert_eq!(out, empty);
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("never", "none\n  topics ")), "{shown}");
+    standin(home, &["never", "add", "health"]);
+    assert_eq!(config(home)["never"], json!(["health"]));
+    assert_eq!(config(home)["enabled"], json!(true));
+}
+
+/// `never add` refuses an empty subject and one of more than one line, and `never remove` an
+/// empty subject and one the list doesn't have, saying why and changing nothing.
+#[test]
+fn never_add_and_remove_refuse_what_cannot_work() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    standin(home, &["never", "remove", "health"]);
+    let before = config(home);
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["never", "add", " "],
+            "should never answer, like \"travel plans\"",
+        ),
+        (
+            &["never", "add", "travel\nplans"],
+            "one line of text, not \"travel\\nplans\"",
+        ),
+        (
+            &["never", "remove", "Health"],
+            "has no subject \"Health\" (see proofkin",
+        ),
+        (&["never", "remove", ""], "give the subject to remove"),
+        (&["never", "add"], "<SUBJECT>"),
     ];
     for (args, why) in cases {
         let error = refused(home, args);
