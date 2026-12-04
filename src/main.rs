@@ -125,6 +125,10 @@ enum Command {
     /// Work IQ (Microsoft 365 work context): its call usage and budgets.
     #[command(subcommand)]
     Workiq(WorkiqCommand),
+    /// Your stand-in: an AI that answers for you in Teams while you are away, labeled as an
+    /// AI (docs/stand-in.md). For now, its settings; nothing answers yet.
+    #[command(subcommand)]
+    Standin(StandinCommand),
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
     #[command(subcommand)]
     Squad(SquadCommand),
@@ -381,6 +385,127 @@ enum NoticeTarget {
     Off,
     Mail,
     Teams,
+}
+
+#[derive(Subcommand)]
+enum StandinCommand {
+    /// Print the stand-in's settings, and whether it would be active now and, if not, why.
+    Show {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Turn the stand-in on: while you are away, it answers from its topics.
+    On {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Turn the stand-in off; it stops at once.
+    Off {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Say whether you are away: on, off, or auto (the default), which follows your Outlook
+    /// automatic replies once Proofkin reads them, and counts as not away until then.
+    #[command(after_help = "\
+examples:
+  proofkin standin away on --profile alice
+  proofkin standin away off --profile alice
+  proofkin standin away auto --profile alice")]
+    Away {
+        #[arg(value_enum)]
+        state: proofkin::standin::Away,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set how the stand-in's replies are labeled. A label must say it is an AI: one without
+    /// the word AI gets " (AI)" added. The default is "<your name>'s stand-in (AI)", with the
+    /// display name of your Work IQ account, or else the profile's name.
+    #[command(after_help = "\
+examples:
+  proofkin standin label \"Alice's AI assistant\" --profile alice
+  proofkin standin label \"Alice's helper\" --profile alice     (replies say: Alice's helper (AI))
+  proofkin standin label \"\" --profile alice                   (back to the default)")]
+    Label {
+        /// The label; empty for the default.
+        text: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Choose who the stand-in answers: everyone (the default), only the people you allow, or
+    /// everyone but the people you deny. People are email addresses or Teams user IDs, kept
+    /// as given; each change replaces the lists.
+    #[command(after_help = "\
+examples:
+  proofkin standin audience everyone --profile alice
+  proofkin standin audience --allow megan@contoso.com,sam@contoso.com --profile alice
+  proofkin standin audience --deny someone@fabrikam.com --profile alice
+Someone on the deny list is never answered.")]
+    Audience {
+        /// Answer everyone.
+        #[arg(
+            value_enum,
+            required_unless_present_any = ["allow", "deny"],
+            conflicts_with_all = ["allow", "deny"]
+        )]
+        everyone: Option<AudienceAll>,
+        /// Answer only these people, separated by commas.
+        #[arg(
+            long,
+            value_name = "PEOPLE",
+            value_delimiter = ',',
+            conflicts_with = "deny"
+        )]
+        allow: Option<Vec<String>>,
+        /// Answer everyone but these people, separated by commas.
+        #[arg(long, value_name = "PEOPLE", value_delimiter = ',')]
+        deny: Option<Vec<String>>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set who the stand-in points askers to for urgent matters: a name, and maybe their
+    /// Teams user (an email address or a Teams user ID). --clear removes the contact.
+    #[command(after_help = "\
+examples:
+  proofkin standin escalation \"Megan Bowen\" --teams-user megan@contoso.com --profile alice
+  proofkin standin escalation --clear --profile alice")]
+    Escalation {
+        /// Their name, as askers see it.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        name: Option<String>,
+        /// Their Teams user: an email address or a Teams user ID.
+        #[arg(long, value_name = "ID", conflicts_with = "clear")]
+        teams_user: Option<String>,
+        /// Remove the escalation contact.
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Change the stand-in's limits (a limit you leave out is kept). They can't be turned off.
+    #[command(after_help = "\
+examples:
+  proofkin standin limits --per-asker-per-day 3 --profile alice
+  proofkin standin limits --chat-cooldown 30m --profile alice
+Without limits set, it replies to one asker at most 5 times a day, and in one chat at most
+once every 10 minutes.")]
+    Limits {
+        /// Most replies to one asker a day: 1 to 50.
+        #[arg(long, value_name = "N")]
+        per_asker_per_day: Option<u32>,
+        /// Least time between two replies in one chat: a number and a unit (s, m, h or d),
+        /// from 1m to 1d.
+        #[arg(long, value_name = "DURATION", value_parser = proofkin::standin::parse_cooldown)]
+        chat_cooldown: Option<u64>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// The stand-in's audience that is everyone.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum AudienceAll {
+    /// Answer everyone (the default).
+    Everyone,
 }
 
 #[derive(Subcommand)]
@@ -2164,6 +2289,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Plugin(command)) => run_plugin(command).await,
         Some(Command::Worker(command)) => run_worker(command),
         Some(Command::Workiq(command)) => run_workiq(command).await,
+        Some(Command::Standin(command)) => run_standin(command),
         Some(Command::Squad(command)) => run_squad(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
@@ -2630,6 +2756,128 @@ async fn run_workiq(command: WorkiqCommand) -> Result<()> {
                     profile.name
                 ),
             }
+        }
+    }
+    Ok(())
+}
+
+/// Changes the stand-in configuration of the profile `profile` names with `change`.
+fn change_standin(
+    profile: &ProfileArg,
+    change: impl FnOnce(&mut proofkin::standin::StandIn) -> Result<()>,
+) -> Result<(Profile, proofkin::standin::StandIn)> {
+    let profile = Profile::open(&profile.name)?;
+    let standin = proofkin::standin::StandIn::update(&profile.standin_path(), change)?;
+    Ok((profile, standin))
+}
+
+fn run_standin(command: StandinCommand) -> Result<()> {
+    match command {
+        StandinCommand::Show { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe(&profile));
+        }
+        StandinCommand::On { profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.enabled = true;
+                Ok(())
+            })?;
+            println!("profile '{}': the stand-in is on", profile.name);
+            println!("the stand-in {}", standin.activity());
+        }
+        StandinCommand::Off { profile } => {
+            let (profile, _) = change_standin(&profile, |standin| {
+                standin.enabled = false;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': the stand-in is off: it answers no one",
+                profile.name
+            );
+        }
+        StandinCommand::Away { state, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.away = state;
+                Ok(())
+            })?;
+            println!("profile '{}': away is {}", profile.name, state.describe());
+            println!("the stand-in {}", standin.activity());
+        }
+        StandinCommand::Label { text, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| standin.set_label(&text))?;
+            println!(
+                "profile '{}': the stand-in's label is {}",
+                profile.name,
+                standin.label(&profile).describe()
+            );
+        }
+        StandinCommand::Audience {
+            everyone,
+            allow,
+            deny,
+            profile,
+        } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                let audience = &mut standin.audience;
+                match (everyone, allow, deny) {
+                    (_, Some(allow), _) => audience.set_allow(&allow),
+                    (_, _, Some(deny)) => audience.set_deny(&deny),
+                    (Some(AudienceAll::Everyone), None, None) => {
+                        audience.set_everyone();
+                        Ok(())
+                    }
+                    (None, None, None) => bail!("give everyone, --allow PEOPLE or --deny PEOPLE"),
+                }
+            })?;
+            println!(
+                "profile '{}': the stand-in answers {}",
+                profile.name,
+                standin.audience.describe()
+            );
+        }
+        StandinCommand::Escalation {
+            name,
+            teams_user,
+            clear,
+            profile,
+        } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                if clear {
+                    standin.escalation = None;
+                    return Ok(());
+                }
+                let name = name.as_deref().unwrap_or_default();
+                standin.set_escalation(name, teams_user.as_deref())
+            })?;
+            match &standin.escalation {
+                Some(contact) => println!(
+                    "profile '{}': the stand-in's escalation contact is {}",
+                    profile.name,
+                    contact.describe()
+                ),
+                None => println!(
+                    "profile '{}': the stand-in has no escalation contact",
+                    profile.name
+                ),
+            }
+        }
+        StandinCommand::Limits {
+            per_asker_per_day,
+            chat_cooldown,
+            profile,
+        } => {
+            if per_asker_per_day.is_none() && chat_cooldown.is_none() {
+                bail!("give --per-asker-per-day N, --chat-cooldown DURATION or both");
+            }
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.limits.set(per_asker_per_day, chat_cooldown)
+            })?;
+            println!(
+                "profile '{}': the stand-in's limits are {}",
+                profile.name,
+                standin.limits.describe()
+            );
         }
     }
     Ok(())

@@ -4141,6 +4141,41 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 | `kb import workiq` writes nothing | Every result was withheld because Work IQ didn't mark it `allowed`; try another query. |
 | `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |
 
+## Stand-in
+
+Preview: settings only. Your stand-in is an AI that will answer for you in Teams while you
+are away, from topics you choose, and always say it is an AI. For now, Proofkin keeps its
+settings and shows whether it would be active; nothing answers yet. The design, and what
+comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
+[#824](https://github.com/mcbelton/proofkin/issues/824)).
+
+Its settings are the profile's `standin.json`, changed with `proofkin standin`:
+
+| Command | What it does |
+| --- | --- |
+| `proofkin standin show --profile P` | Prints the settings, and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
+| `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
+| `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, will follow your Outlook automatic replies; until Proofkin reads them, `auto` counts as not away |
+| `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
+| `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
+| `proofkin standin audience --allow <people> --profile P` | Answers only these people |
+| `proofkin standin audience --deny <people> --profile P` | Answers everyone but these people |
+| `proofkin standin escalation "<name>" [--teams-user <id>] --profile P` | Who it points askers to for urgent matters, and maybe their Teams user; `escalation --clear` removes the contact |
+| `proofkin standin limits --per-asker-per-day N --chat-cooldown <duration> --profile P` | Most replies to one asker a day (1 to 50; 5 by default), and least time between two replies in one chat (`1m` to `1d`, like `30m`; 10 minutes by default). Give one or both; neither can be turned off |
+
+- **A label says it is an AI.** One without the word "AI" gets " (AI)" added: with
+  `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says it was added.
+- **People** are email addresses or Teams user IDs, separated by commas
+  (`--allow megan@contoso.com,sam@contoso.com`) and kept as given; matching them to askers
+  comes with the Teams side. Each audience command replaces the lists, and someone denied is
+  never answered.
+- **Defaults**: without a `standin.json`, the stand-in is off, away is `auto`, it answers
+  everyone, has no escalation contact, replies 5 times a day to an asker and waits 10 minutes
+  between two replies in a chat. `show` doesn't write the file.
+- **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
+  the fields this version doesn't know (like the topics), so a later version's settings
+  survive.
+
 ## Security model
 
 - The web UI link token expires when the agent stops. A tab exchanges it for its own
@@ -4733,6 +4768,7 @@ Workflow for a change:
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
+- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits), whether it would be active now, and what `proofkin standin show` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
