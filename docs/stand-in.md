@@ -544,11 +544,11 @@ The first rule that stops a question decides it, and the model never sees that q
 | Order | It stops the question when | Decision |
 | --- | --- | --- |
 | 1 | The stand-in is off, or the owner isn't away. The owner is away when `away` is `on`, or `auto` while the Outlook automatic replies are on (always, or within their schedule). | `skip` |
-| 2 | The asker is the owner, a bot or another stand-in (recognized by a reply label that ends with `(AI)` after trimming). | `skip` |
+| 2 | The asker is the owner, a bot or another stand-in (recognized by a reply label that ends with `(AI)` after trimming: a line of its message, or the start of a line up to a colon, as replies begin). | `skip` |
 | 3 | The asker is on the deny list (`audience.deny[]`). | `skip` |
-| 4 | A limit is reached: the question already has a reply (one reply per question), the chat is in its cooldown (10 minutes by default), or the asker, a peer included, has had the daily limit of replies (5 by default). | `skip`, because a take-a-message reply is a reply too |
-| 5 | The question matches a never-answer subject (`never[]`): a case-insensitive phrase match, before the model. | `take-message` |
-| 6 | An allow list is set (`audience.allow[]`) and the asker isn't on it, or the asker is outside the owner's organization (in Teams, a sender from another tenant, or with an identity type other than `aadUser`). | `take-message` |
+| 4 | A limit is reached: the question already has a reply (one reply per question), the chat is in its cooldown (10 minutes by default), or the asker, a peer included, has had the daily limit of replies (5 by default) in the 24 hours before the question. | `skip`, because a take-a-message reply is a reply too |
+| 5 | The question matches a never-answer subject (`never[]`): a case-insensitive phrase match, before the model. The subject's words, in order, are whole words of the question, so `health` matches "Is *Name*'s health okay?" but not "Is the healthcheck green?". | `take-message` |
+| 6 | An allow list is set (`audience.allow[]`) and the asker isn't on it, or the asker is outside the owner's organization (in Teams, a sender from another tenant, or with an identity type other than `aadUser`; in `standin ask`, an address in another domain than the owner's Work IQ account). While the owner's organization isn't known, every asker counts as outside it. | `take-message` |
 | 7 | No topic is in `answer` mode (a topic whose knowledge holds labels the stand-in doesn't allow, or can't be read, counts as `take-message`). | `take-message` |
 | 8 | Otherwise: no rule above stopped it. | None yet: the question goes to the model ([topic routing](#2-topic-routing)) |
 
@@ -750,7 +750,13 @@ What the unit tests prove:
   outside the organization and the allow list, and that `standin ask` keeps nothing and counts
   toward no limit ([#826](https://github.com/mcbelton/proofkin/issues/826),
   [#827](https://github.com/mcbelton/proofkin/issues/827),
-  [#828](https://github.com/mcbelton/proofkin/issues/828));
+  [#828](https://github.com/mcbelton/proofkin/issues/828)). The claim STAND-3 in
+  `evidence/claims.json` names the tests of the fixed rules, the label and the take-a-message
+  reply: `the_first_rule_that_stops_a_question_decides_it`, a test for each rule
+  (`rule_1_…` to `rule_8_…`), `every_reply_starts_with_the_label` and
+  `the_take_a_message_reply_has_the_date_and_the_contact_only_when_known` in `src/standin.rs`,
+  and the `ask_…` tests in `tests/standin.rs`: what `standin ask` prints, its JSON, that it
+  keeps nothing and counts toward no limit, and what it refuses;
 - that the label limit fails closed: `topic add` refuses knowledge that can't be read (a
   directory in its place, or a file that isn't UTF-8) and such knowledge counts as not allowed,
   while knowledge that was removed holds nothing. The claim STAND-2 in `evidence/claims.json`
