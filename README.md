@@ -3768,7 +3768,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   makes for its steps get the label, and that the issue keeps its own. The Builder and the
   Text view keep the `kind:` and `about:` lines as written; edit the description in the
   Text view. "What is a
-  plan?" stays folded until you open it.
+  plan?" stays folded until you open it. Open, it is up to 280 px tall (scroll inside it
+  for the rest), even in a short window: there the composer scrolls to reach the plan and
+  **Run plan**, rather than squeezing the explanation.
 - **Knowledge**: the knowledge base's topics and TSGs. **Import from Microsoft 365** does
   what `proofkin kb import workiq` does: you name the topic, say what to look for and where
   (all of your Microsoft 365, or your mail, meetings, files, Teams messages, people or
