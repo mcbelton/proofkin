@@ -17,8 +17,9 @@ use tokio::io::{
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
-use crate::evidence::CheckProgress;
+use crate::evidence::{CheckProgress, CheckResult};
 use crate::mcp::McpServer;
+use crate::spec::DEPS;
 
 /// The server's name in the task's MCP servers.
 pub const SERVER: &str = "proofkin-checks";
@@ -38,8 +39,15 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The MCP server a worker gives a task's model: `program` (this program) serving
-/// `checks` (name, command) in the task's workspace `dir`.
-pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> Result<McpServer> {
+/// `checks` (name, command) in the task's workspace `dir`. In a step checked with `deps`,
+/// `deps` is what the workspace's Cargo manifests were ([`manifests`]) when `deps` last ran
+/// in the task, or when it started: a check after one changed runs `deps` first.
+pub fn server(
+    program: &Path,
+    dir: &Path,
+    checks: &[(String, String)],
+    deps: Option<&str>,
+) -> Result<McpServer> {
     let mut args = vec![
         "task-checks".to_owned(),
         "--dir".to_owned(),
@@ -48,6 +56,10 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> Result
     for (name, command) in checks {
         args.push("--check".to_owned());
         args.push(format!("{name}={command}"));
+    }
+    if let Some(manifests) = deps {
+        args.push(DEPS_ARG.to_owned());
+        args.push(manifests.to_owned());
     }
     // The provider may start the server in a different directory or with a different
     // environment. Give it the same queue and limits as the worker's own checks.
@@ -71,10 +83,35 @@ pub fn server(program: &Path, dir: &Path, checks: &[(String, String)]) -> Result
     })
 }
 
+/// The argument of [`server`] that says what the manifests were when `deps` last ran.
+const DEPS_ARG: &str = "--deps";
+
+/// What the Cargo manifests in `dir` are, for [`server`] and [`deps_passed`]: a digest of
+/// them, or a value no digest is if it can't be made, so the model's next check runs `deps`
+/// first.
+pub async fn manifests(dir: &Path) -> String {
+    crate::cargo_deps::manifests_digest(dir)
+        .await
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// Tells the server [`server`] made for the workspace `dir` that `deps` passed there: the
+/// next time the model runs it, its checks run `deps` first only after a manifest changes from
+/// what it is now. A server for a step without `deps` stays as it is.
+pub async fn deps_passed(server: &mut McpServer, dir: &Path) {
+    if let Some(at) = server.args.iter().rposition(|arg| arg == DEPS_ARG)
+        && let Some(arg) = server.args.get_mut(at + 1)
+    {
+        *arg = manifests(dir).await;
+    }
+}
+
 /// The server: the checks (name → command), where they run, and how many runs were made.
 pub struct Checks {
     dir: PathBuf,
     checks: BTreeMap<String, String>,
+    /// In a step checked with `deps`: what the manifests were when it last ran.
+    deps: Option<String>,
     runs: u32,
     slots: Result<CheckSlots>,
 }
@@ -84,9 +121,18 @@ impl Checks {
         Self {
             dir,
             checks,
+            deps: None,
             runs: 0,
             slots: CheckSlots::for_user(),
         }
+    }
+
+    /// These checks in a step checked with `deps` too, which last ran (or the task started)
+    /// when the workspace's manifests were `manifests` ([`manifests`]): a check after one
+    /// changes runs `deps` first, as the runtime does after the model.
+    pub fn with_deps(mut self, manifests: String) -> Self {
+        self.deps = Some(manifests);
+        self
     }
 
     /// The reply to JSON-RPC message `message`, if it takes one (notifications don't).
@@ -124,11 +170,16 @@ impl Checks {
 
     fn tools(&self) -> Value {
         let names: Vec<&String> = self.checks.keys().collect();
+        let deps = if self.deps.is_some() {
+            " This step is checked with deps too: after you change a Cargo.toml, a run first runs deps (cargo metadata), which updates Cargo.lock, and says what changed in it; if deps fails, the check doesn't run."
+        } else {
+            ""
+        };
         json!({ "tools": [{
             "name": TOOL,
             "title": "Run one of the step's checks",
             "description": format!(
-                "Runs one of the checks this step is checked with ({}) in your workspace, as the runtime will after you finish, and says whether it passed, with the end of its output. Use it to find mistakes while you work. At most {MAX_RUNS} runs, each up to {} minutes; only the runs after you finish count.",
+                "Runs one of the checks this step is checked with ({}) in your workspace, as the runtime will after you finish, and says whether it passed, with the end of its output. Use it to find mistakes while you work. At most {MAX_RUNS} runs, each up to {} minutes; only the runs after you finish count.{deps}",
                 names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "),
                 RUN_TIMEOUT.as_secs() / 60
             ),
@@ -166,56 +217,115 @@ impl Checks {
                 true,
             );
         }
+        // In a step checked with deps, Cargo.lock is updated first after a manifest changed, as
+        // the runtime does after the model: the folder's checks may use it as it is (--locked).
+        let deps = match &self.deps {
+            Some(last) => match crate::cargo_deps::manifests_digest(&self.dir).await {
+                Ok(now) if now == *last => None,
+                Ok(now) => Some(("a Cargo.toml changed".to_owned(), Some(now))),
+                Err(error) => Some((
+                    format!("it couldn't tell whether a Cargo.toml changed ({error:#})"),
+                    None,
+                )),
+            },
+            None => None,
+        };
+        // A call is one run, deps and all.
+        let mut started = false;
+        let mut count = |state: CheckProgress| {
+            if matches!(state, CheckProgress::Starting) && !std::mem::replace(&mut started, true) {
+                self.runs += 1;
+            }
+        };
+        let mut first = String::new();
+        if let Some((why, now)) = deps {
+            let (r, waited) = crate::evidence::refresh_cargo_lock_in(
+                self.slots.as_ref(),
+                &self.dir,
+                None,
+                RUN_TIMEOUT,
+                &mut count,
+            )
+            .await;
+            let how = how_it_went(DEPS, &r, waited);
+            if !r.passed {
+                return said(
+                    format!(
+                        "{how}; it ran first, as {why}, and check {name} didn't run; {} of {MAX_RUNS} runs left\n\n{}",
+                        MAX_RUNS - self.runs,
+                        output_of(&r)
+                    ),
+                    true,
+                );
+            }
+            if now.is_some() {
+                self.deps = now;
+            }
+            first = format!("{}\n{how}; it ran first, as {why}\n\n", output_of(&r));
+        }
         let (r, waited) = crate::evidence::run_check_in(
             self.slots.as_ref(),
             name,
             command,
             &self.dir,
             RUN_TIMEOUT,
-            |state| {
-                if matches!(state, CheckProgress::Starting) {
-                    self.runs += 1;
-                }
-            },
+            &mut count,
         )
         .await;
-        let how = match r.exit_code {
-            Some(code) => format!("exit code {code}"),
-            None => "it timed out or couldn't start".to_owned(),
-        };
-        let output = crate::redact::redact(&r.output).0;
-        let waited = waited.map_or_else(String::new, |d| {
-            format!(
-                "; waited {:.1} s for a check slot on this machine",
-                d.as_secs_f64()
-            )
-        });
         said(
             format!(
-                "check {name} {} ({how}, {:.1} s){waited}; {} of {MAX_RUNS} runs left\n\n{}",
-                if r.passed { "passed" } else { "failed" },
-                r.millis as f64 / 1000.0,
+                "{first}{}; {} of {MAX_RUNS} runs left\n\n{}",
+                how_it_went(name, &r, waited),
                 MAX_RUNS - self.runs,
-                if output.trim().is_empty() {
-                    "(no output)"
-                } else {
-                    output.trim_end()
-                }
+                output_of(&r)
             ),
             !r.passed,
         )
     }
 }
 
-/// Serves `checks` over stdin and stdout, a JSON-RPC message per line, until stdin closes
-/// (`proofkin task-checks`).
-pub async fn serve(dir: PathBuf, checks: BTreeMap<String, String>) -> Result<()> {
-    serve_on(
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        Checks::new(dir, checks),
+/// How a run of check `name` went: whether it passed, its exit code and time, and how long
+/// it waited for a check slot on this machine if it did.
+fn how_it_went(name: &str, r: &CheckResult, waited: Option<Duration>) -> String {
+    let how = match r.exit_code {
+        Some(code) => format!("exit code {code}"),
+        None => "it timed out or couldn't start".to_owned(),
+    };
+    let waited = waited.map_or_else(String::new, |d| {
+        format!(
+            "; waited {:.1} s for a check slot on this machine",
+            d.as_secs_f64()
+        )
+    });
+    format!(
+        "check {name} {} ({how}, {:.1} s){waited}",
+        if r.passed { "passed" } else { "failed" },
+        r.millis as f64 / 1000.0
     )
-    .await
+}
+
+/// The end of what a run of a check printed, secrets redacted.
+fn output_of(r: &CheckResult) -> String {
+    let output = crate::redact::redact(&r.output).0;
+    match output.trim_end() {
+        "" => "(no output)".to_owned(),
+        output => output.to_owned(),
+    }
+}
+
+/// Serves `checks` over stdin and stdout, a JSON-RPC message per line, until stdin closes
+/// (`proofkin task-checks`). In a step checked with `deps`, `deps` is what the workspace's
+/// manifests were when it last ran ([`Checks::with_deps`]).
+pub async fn serve(
+    dir: PathBuf,
+    checks: BTreeMap<String, String>,
+    deps: Option<String>,
+) -> Result<()> {
+    let mut server = Checks::new(dir, checks);
+    if let Some(manifests) = deps {
+        server = server.with_deps(manifests);
+    }
+    serve_on(tokio::io::stdin(), tokio::io::stdout(), server).await
 }
 
 /// Serves one message at a time, reading ahead for cancellation or EOF during a check.
@@ -574,6 +684,7 @@ mod tests {
             Path::new("/opt/proofkin"),
             Path::new("/work/tree"),
             &[("test".into(), "cargo test".into())],
+            None,
         )
         .unwrap();
         assert_eq!(server.command.as_deref(), Some("/opt/proofkin"));
@@ -595,5 +706,198 @@ mod tests {
         assert_eq!(Path::new(home), slots.home.as_path());
         assert_eq!(config["env"][SLOTS_ENV], slots.limit.to_string());
         assert_eq!(config["env"][QUICK_SECS_ENV], slots.quick_secs.to_string());
+    }
+
+    const CRATE_MANIFEST: &str = concat!(
+        "[package]\nname = \"deps-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n",
+        "[lib]\npath = \"lib.rs\"\n",
+    );
+    const CRATE_LOCK: &str = concat!(
+        "# This file is automatically @generated by Cargo.\n",
+        "# It is not intended for manual editing.\n",
+        "version = 4\n\n[[package]]\nname = \"deps-fixture\"\nversion = \"0.1.0\"\n",
+    );
+
+    /// A crate in a Git repository, with Cargo offline and a crate beside it (`added`) it may
+    /// depend on, and two checks: `locked` uses Cargo.lock as it is, and `mark` leaves a file.
+    fn rust_workspace() -> (tempfile::TempDir, BTreeMap<String, String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(
+            git.status.success(),
+            "{}",
+            String::from_utf8_lossy(&git.stderr)
+        );
+        let added = CRATE_MANIFEST.replace("deps-fixture", "added-crate");
+        for (path, text) in [
+            (".cargo/config.toml", "[net]\noffline = true\n"),
+            ("Cargo.toml", CRATE_MANIFEST),
+            ("Cargo.lock", CRATE_LOCK),
+            ("lib.rs", ""),
+            ("added/Cargo.toml", added.as_str()),
+            ("added/lib.rs", ""),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+        let checks = BTreeMap::from([
+            (
+                "locked".to_owned(),
+                format!("cargo metadata --locked --format-version 1 >{null}"),
+            ),
+            ("mark".to_owned(), "echo marked>marked.txt".to_owned()),
+        ]);
+        (dir, checks)
+    }
+
+    /// Makes the crate in `root` depend on the one at `path`.
+    fn depend_on(root: &Path, path: &str) {
+        let manifest =
+            format!("{CRATE_MANIFEST}\n[dependencies]\nadded-crate = {{ path = '{path}' }}\n");
+        std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    fn text_of(result: &Value) -> &str {
+        result["content"][0]["text"].as_str().unwrap()
+    }
+
+    async fn description(server: &mut Checks) -> String {
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        let reply = server.handle(&list).await.unwrap();
+        reply["result"]["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn in_a_step_with_deps_a_check_after_a_manifest_changed_updates_cargo_lock_first() {
+        let (dir, checks) = rust_workspace();
+        let root = dir.path();
+        let mut server = Checks::new(root.to_path_buf(), checks).with_deps(manifests(root).await);
+        let told = description(&mut server).await;
+        assert!(
+            told.contains("a run first runs deps (cargo metadata)"),
+            "{told}"
+        );
+        // No manifest changed since the task started: the check runs alone.
+        let unchanged = call(&mut server, "locked").await;
+        assert!(
+            text_of(&unchanged).starts_with("check locked passed (exit code 0, "),
+            "{unchanged}"
+        );
+
+        depend_on(root, "added");
+        let updated = call(&mut server, "locked").await;
+        let text = text_of(&updated);
+        assert_eq!(updated["isError"], false, "{text}");
+        let (deps, check) = text.split_once("\n\n").unwrap();
+        let first = "Cargo.lock: added added-crate 0.1.0\ncheck deps passed (exit code 0, ";
+        assert!(
+            deps.starts_with(first) && deps.ends_with("; it ran first, as a Cargo.toml changed"),
+            "{text}"
+        );
+        assert!(
+            check.starts_with("check locked passed (exit code 0, ")
+                && check.contains("; 8 of 10 runs left\n\n"),
+            "{text}"
+        );
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        assert!(lock.contains("name = \"added-crate\""), "{lock}");
+
+        // No manifest changed since deps ran: the check runs alone again.
+        let again = call(&mut server, "locked").await;
+        let text = text_of(&again);
+        assert!(
+            text.starts_with("check locked passed (exit code 0, ")
+                && text.contains("; 7 of 10 runs left"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_a_step_with_deps_a_failing_deps_is_the_result_and_the_check_doesnt_run() {
+        let (dir, checks) = rust_workspace();
+        let root = dir.path();
+        let mut server = Checks::new(root.to_path_buf(), checks).with_deps(manifests(root).await);
+        depend_on(root, "missing");
+        let failed = call(&mut server, "mark").await;
+        let text = text_of(&failed);
+        assert_eq!(failed["isError"], true, "{text}");
+        let (deps, output) = text.split_once("\n\n").unwrap();
+        let didnt_run = "as a Cargo.toml changed, and check mark didn't run; 9 of 10 runs left";
+        assert!(
+            deps.starts_with("check deps failed (exit code ") && deps.ends_with(didnt_run),
+            "{text}"
+        );
+        assert!(output.contains("added-crate"), "{text}");
+        assert!(!root.join("marked.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+            CRATE_LOCK
+        );
+
+        // Until deps passes, a check runs it first.
+        depend_on(root, "added");
+        let fixed = call(&mut server, "mark").await;
+        let text = text_of(&fixed);
+        assert!(
+            text.starts_with("Cargo.lock: added added-crate 0.1.0\n")
+                && text.contains("; 8 of 10 runs left"),
+            "{text}"
+        );
+        assert!(root.join("marked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn in_a_step_without_deps_a_check_after_a_manifest_changed_runs_alone_as_before() {
+        let (dir, checks) = rust_workspace();
+        let root = dir.path();
+        let mut server = Checks::new(root.to_path_buf(), checks);
+        let told = description(&mut server).await;
+        assert!(!told.contains("deps"), "{told}");
+        depend_on(root, "added");
+        let failed = call(&mut server, "locked").await;
+        let text = text_of(&failed);
+        assert_eq!(failed["isError"], true, "{text}");
+        assert!(
+            text.starts_with("check locked failed (exit code ")
+                && text.contains("; 9 of 10 runs left\n\n")
+                && text.contains("--locked"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+            CRATE_LOCK
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_tells_the_server_of_a_step_with_deps_when_deps_passed() {
+        let (dir, _) = rust_workspace();
+        let root = dir.path();
+        let program = Path::new("/opt/proofkin");
+        let started = manifests(root).await;
+        let mut with_deps = server(program, root, &[], Some(started.as_str())).unwrap();
+        let told = |server: &McpServer| server.args[server.args.len() - 2..].to_vec();
+        assert_eq!(told(&with_deps), [DEPS_ARG, started.as_str()]);
+        depend_on(root, "added");
+        deps_passed(&mut with_deps, root).await;
+        let now = manifests(root).await;
+        assert_ne!(now, started);
+        assert_eq!(told(&with_deps), [DEPS_ARG, now.as_str()]);
+        // A server for a step without deps stays as it is.
+        let mut without = server(program, root, &[], None).unwrap();
+        let args = without.args.clone();
+        deps_passed(&mut without, root).await;
+        assert_eq!(without.args, args);
     }
 }

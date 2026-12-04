@@ -491,10 +491,21 @@ the manifest, the worker's runtime runs `cargo metadata --format-version 1` in t
 worktree, without `--locked` and with the same network access as the folder's other
 checks. Cargo updates `Cargo.lock` without building anything and keeps unrelated locked
 versions. The runtime runs `deps` before any other check, even if it is listed later, and
-commits the updated lockfile with the step's work. Progress and signed evidence name the
-packages and versions added, changed or removed. If a patch changes dependencies but
-doesn't update `Cargo.lock` and omits `deps`, the result says `Cargo.lock wasn't updated:`
-and tells you to add `deps` to `verify=`.
+commits the updated lockfile with the step's work. The model can build its change before
+it finishes: in a step checked with `deps`, its `run_check` tool (**Checks while it
+works**, below) runs `deps` first when a `Cargo.toml` in the workspace changed since `deps`
+last passed in the task (or since the task started), so checks that use `--locked` see the
+updated lockfile. The tool's answer then starts with what changed, for example
+`Cargo.lock: added copilot-sdk 2.0.7; removed github-copilot-sdk 1.0.35`. If `deps` fails,
+say because a version doesn't exist, its failure is the answer and the asked check doesn't
+run; the next call runs `deps` again. Either way the call counts as one run. A step without
+`deps` gets no such update. Progress and signed evidence name the packages and versions
+added, changed or removed since the task started, or since the runtime's `deps` passed in
+an earlier attempt, including those the model's own checks locked first. Only after a
+linked task is brought up to date with newer commits do they name just what the runtime's
+`deps` changed. If a patch changes dependencies but doesn't update `Cargo.lock` and omits
+`deps`, the result says `Cargo.lock wasn't updated:` and tells you to add `deps` to
+`verify=`.
 
 Workers and the model's `run_check` tool automatically keep the last five run times per
 check name and command hash in `check-slots/durations.json`. A check skips the slot queue
@@ -2330,7 +2341,9 @@ review @alice:app verify=test Check the change:
   limit. The time the model waits for checks doesn't count toward a Copilot run's hour.
   A call the client cancels stops its check and still counts toward the limit;
   a cancelled call that hasn't started never runs or counts. Closing the server's input also
-  stops a running check. These runs help the model find mistakes before it finishes; they
+  stops a running check. In a step checked with `deps`, the tool runs `deps` first after
+  a `Cargo.toml` changed, and a failing `deps` is the answer (see **Updating Rust
+  dependencies**). These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
   this machine (3 checks running)**. A step's own `timeout=` still covers the whole step.
@@ -4405,7 +4418,9 @@ A worker decides exactly what each peer can see:
 Always enforced, at every level and for local tasks too:
 
 - **No file access outside the workspace.** Paths are resolved (`..`, symlinks, junctions)
-  before checking, so `../`, absolute paths and links pointing outside are refused.
+  before checking, so `../`, absolute paths and links pointing outside are refused. The one
+  exception is read-only: at `full`, a Copilot model may read the sources of its project's
+  dependencies in Cargo's home (see [the shell sandbox](#the-shell-sandbox-full)).
 - **No credential files**, even inside the workspace: `.env`/`.env.*` (templates such as
   `.env.example` are fine), `*.pem`, `*.key`, `*.pfx`, `*.p12`, SSH keys (`id_rsa`,
   `id_ed25519`, ...), `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials*`,
@@ -4683,6 +4698,13 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   credential files (`credentials.toml` and `credentials`, which hold registry tokens), and
   they are also denied wherever the sandbox reports `denied_paths`. Either way, no grant
   is or holds Cargo's home, or is, holds or lies in a credential folder or file above.
+- **The sources of the project's dependencies, read-only** (Copilot): Proofkin also grants
+  read-only the two folders of Cargo's home that hold the sources of the crates Cargo
+  downloaded, `registry/src` and `git/checkouts` (in `CARGO_HOME`, else `~/.cargo`), each
+  where it is a real folder and not a link. The model can read a dependency's code with its
+  shell and its read and search tools, which also accept paths in these folders and still
+  refuse to write there. Nothing else in Cargo's home becomes readable through this grant,
+  credential files above all.
 - **Fails closed**: if a host has no sandbox, Copilot tasks drop the shell tool (printed
   as `copilot: no OS sandbox on this host`) and Claude tasks fail rather than run
   unsandboxed. Run `copilot update` so Proofkin can check sandbox support at startup.
@@ -4694,9 +4716,9 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   own `node` runs, put first on its `PATH`, even when `node` is a version manager's shim
   (nvm for Windows, Volta) that can't find which version to run inside the sandbox.
 
-On top of the sandbox, commands that name a URL, a path outside the workspace, the home
-folder (`~`, `$HOME`, `$env:USERPROFILE`, `%APPDATA%`, ...) or a credential file are refused
-before they run.
+On top of the sandbox, commands that name a URL, a path outside the workspace (other than
+the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
+`%APPDATA%`, ...) or a credential file are refused before they run.
 
 When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
 the agent ends leftover processes that started during the task and are still working in

@@ -1496,13 +1496,23 @@
     {
       "id": "SEC-8",
       "area": "security",
-      "claim": "A Copilot model's sandboxed shell may read, of the Rust toolchain, what the Copilot CLI grants the toolchains it finds by default (Cargo's bin read-only; its registry, git store and lock files read-write) and, read-only where they exist, what Proofkin adds: Cargo's config files (config.toml and the older config, in CARGO_HOME, else ~/.cargo) and Rustup's home (RUSTUP_HOME, else ~/.rustup), whose toolchains the Rustup proxies in Cargo's bin run. Proofkin adds no write grants and never grants Cargo's home: no grant is or holds it. Cargo's credential files in its home (credentials.toml, credentials), wherever it is, are denied with the home folder's credential stores where the sandbox can deny paths, and either way no grant is, holds or lies in any of them.",
+      "claim": "A Copilot model's sandboxed shell may read, of the Rust toolchain, what the Copilot CLI grants the toolchains it finds by default (Cargo's bin read-only; its registry, git store and lock files read-write) and, read-only where they exist, what Proofkin adds: Cargo's config files (config.toml and the older config, in CARGO_HOME, else ~/.cargo) and Rustup's home (RUSTUP_HOME, else ~/.rustup), whose toolchains the Rustup proxies in Cargo's bin run, and the sources of the crates Cargo downloaded (SEC-9). Proofkin adds no write grants and never grants Cargo's home: no grant is or holds it. Cargo's credential files in its home (credentials.toml, credentials), wherever it is, are denied with the home folder's credential stores where the sandbox can deny paths, and either way no grant is, holds or lies in any of them.",
       "tests": [
         "lib::llm::policy::toolchain_homes_come_from_their_variables_else_from_the_home_folder",
         "lib::llm::policy::a_toolchain_home_that_doesnt_exist_is_left_out",
         "lib::llm::policy::of_cargos_home_only_its_config_files_are_readable",
         "lib::llm::policy::no_toolchain_grant_is_or_holds_cargos_home_or_overlaps_a_denied_path",
         "lib::llm::copilot::the_shell_may_read_cargos_config_but_not_its_home_or_credentials"
+      ]
+    },
+    {
+      "id": "SEC-9",
+      "area": "security",
+      "claim": "A Copilot model at full access may read, not write, the sources of its project's dependencies (issue #856): Proofkin adds read-only sandbox grants for the two folders of Cargo's home (CARGO_HOME, else ~/.cargo) that hold the sources of the crates Cargo downloaded, registry/src and git/checkouts, each only where every name on the way to it is a real folder and not a link, and under the same denials as SEC-8. The model's read and search tools, and the paths its shell commands name, may be in them too; writes and patches there are refused, and so is a read through a link in them that leads out. Nothing else in Cargo's home becomes readable through this grant: not Cargo's home itself, its credential files, config files, bin, registry index and cache or git database. Without a shell (below full), reads stay in the workspace. The grants of SEC-8 stay as they are.",
+      "tests": [
+        "lib::llm::policy::of_cargos_home_the_sources_of_its_crates_are_readable_not_writable_wherever_it_is",
+        {"test": "lib::llm::policy::a_source_folder_of_cargos_home_isnt_read_through_a_link", "os": "unix"},
+        "lib::llm::copilot::the_model_may_read_the_sources_of_cargos_crates_only_and_not_write_them"
       ]
     },
     {
@@ -2827,6 +2837,18 @@
         "ui::an_unreadable_delegated_review_shows_a_safe_excerpt_on_the_card_and_in_audit",
         "ui::a_retry_that_approves_signs_as_the_delegate_at_the_owners_effort",
         "lib::signoff::a_delegated_retry_has_only_the_time_left_in_the_ten_minute_review_budget"
+      ]
+    },
+    {
+      "id": "EDD-19",
+      "area": "evidence",
+      "claim": "In a step checked with deps, the model's run_check (EDD-11) runs deps (cargo metadata, which updates Cargo.lock) before the asked check when a Cargo.toml in the workspace changed since deps last passed in the task, by the model's run_check or by the runtime after an attempt, or since the task started, so its --locked checks build after it changes a dependency (issue #856). The answer starts with what changed in Cargo.lock (Cargo.lock: added …) and says deps ran first and why. A failing deps is the answer, the asked check doesn't run and Cargo.lock stays as it was; either way the call is one run. With no manifest change since, the check runs alone; in a step without deps, the check runs alone as before, and its description doesn't mention deps. The runtime's deps still names in progress and signed evidence the packages the work changed since the task started, or since its deps passed in an earlier attempt, including those the model's run_check locked first.",
+      "tests": [
+        "lib::checks_mcp::in_a_step_with_deps_a_check_after_a_manifest_changed_updates_cargo_lock_first",
+        "lib::checks_mcp::in_a_step_with_deps_a_failing_deps_is_the_result_and_the_check_doesnt_run",
+        "lib::checks_mcp::in_a_step_without_deps_a_check_after_a_manifest_changed_runs_alone_as_before",
+        "lib::checks_mcp::a_worker_tells_the_server_of_a_step_with_deps_when_deps_passed",
+        "agents::in_a_step_with_deps_the_models_check_updates_cargo_lock_first_after_cargo_toml_changed"
       ]
     },
     {

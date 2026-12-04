@@ -264,40 +264,7 @@ impl FakeExecutor {
         // Runs the step's check "test" through the tool its worker gave it, as a model
         // would: it starts the MCP server it was given and calls the tool.
         if own == "use the checks tool" {
-            let Some(server) = ctx.mcp.get(proofkin::checks_mcp::SERVER) else {
-                return Ok("no checks tool".into());
-            };
-            let mut child = tokio::process::Command::new(server.command.as_deref().unwrap())
-                .args(&server.args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": proofkin::checks_mcp::TOOL, "arguments": { "name": "test" } } });
-            let reply_line = {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-                let mut stdin = child.stdin.take().unwrap();
-                stdin.write_all(format!("{call}\n").as_bytes()).await?;
-                let mut line = String::new();
-                BufReader::new(child.stdout.take().unwrap())
-                    .read_line(&mut line)
-                    .await?;
-                line
-            };
-            let out = child.wait_with_output().await?;
-            anyhow::ensure!(
-                out.status.success(),
-                "the task-checks process exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let reply: serde_json::Value = serde_json::from_str(&reply_line)?;
-            return Ok(reply["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap_or("no answer")
-                .to_owned());
+            return run_check_tool(ctx, "test").await;
         }
         // Fails its checks the first time; the retry (which gets the failures) fixes it.
         if task.prompt.ends_with("fix-on-retry") {
@@ -327,6 +294,45 @@ impl FakeExecutor {
             prompt => Ok(format!("{} did: {prompt}", task.provider)),
         }
     }
+}
+
+/// Runs the step's check `name` through the tool its worker gave the task, as a model would:
+/// it starts the MCP server it was given and calls the tool. What the tool said.
+async fn run_check_tool(ctx: &TaskContext, name: &str) -> anyhow::Result<String> {
+    let Some(server) = ctx.mcp.get(proofkin::checks_mcp::SERVER) else {
+        return Ok("no checks tool".into());
+    };
+    let mut child = tokio::process::Command::new(server.command.as_deref().unwrap())
+        .args(&server.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": proofkin::checks_mcp::TOOL, "arguments": { "name": name } } });
+    let reply_line = {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(format!("{call}\n").as_bytes()).await?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await?;
+        line
+    };
+    let out = child.wait_with_output().await?;
+    anyhow::ensure!(
+        out.status.success(),
+        "the task-checks process exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_str(&reply_line)?;
+    Ok(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("no answer")
+        .to_owned())
 }
 
 struct Node {
@@ -4281,6 +4287,26 @@ impl Executor for AddPathDependency {
     }
 }
 
+/// Adds the path dependency as [`AddPathDependency`] does, then runs the folder's `locked` check
+/// through its checks tool, and says what the tool said. A retry also writes `fixed.txt`.
+struct AddPathDependencyAndCheck;
+
+#[async_trait]
+impl Executor for AddPathDependencyAndCheck {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        AddPathDependency.execute(task, ctx).await?;
+        let said = run_check_tool(ctx, "locked").await?;
+        if task.prompt.contains("did not pass the checks") {
+            std::fs::write(ctx.workspace.join("fixed.txt"), "fixed\n")?;
+        }
+        Ok(Ran::new(said, None))
+    }
+}
+
 fn dependency_repo() -> tempfile::TempDir {
     let repo = git_repo();
     let dir = repo.path();
@@ -4301,8 +4327,19 @@ fn dependency_repo() -> tempfile::TempDir {
 }
 
 async fn dependency_worker(repo: &Path) -> (Started, Started) {
+    let locked = "locked=cargo metadata --locked --format-version 1".to_owned();
+    dependency_worker_with(repo, Arc::new(AddPathDependency), &[locked]).await
+}
+
+/// A worker whose model is `executor`, with `checks` (NAME=COMMAND) on folder `app` (`repo`),
+/// and its boss.
+async fn dependency_worker_with(
+    repo: &Path,
+    executor: Arc<dyn Executor>,
+    checks: &[String],
+) -> (Started, Started) {
     let mut worker = Node::new("worker");
-    worker.executor = Some(Arc::new(AddPathDependency));
+    worker.executor = Some(executor);
     let mut boss = Node::new("boss");
     mutual(&mut worker, &mut boss);
     worker
@@ -4311,7 +4348,7 @@ async fn dependency_worker(repo: &Path) -> (Started, Started) {
             "app",
             repo,
             Access::Full,
-            parse_checks(&["locked=cargo metadata --locked --format-version 1".into()]).unwrap(),
+            parse_checks(checks).unwrap(),
             true,
         )
         .unwrap();
@@ -4395,6 +4432,50 @@ async fn deps_reports_the_added_package_in_live_progress() {
             .any(|p| p == "Cargo.lock: added added-crate 0.1.0"),
         "{progress:?}"
     );
+}
+
+#[tokio::test]
+async fn in_a_step_with_deps_the_models_check_updates_cargo_lock_first_after_cargo_toml_changed() {
+    let repo = dependency_repo();
+    commit_file(repo.path(), "Cargo.lock", DEPENDENCY_LOCK);
+    let checks = [
+        "locked=cargo metadata --locked --format-version 1".to_owned(),
+        format!("fixed={}", exists_check("fixed.txt")),
+    ];
+    let model = Arc::new(AddPathDependencyAndCheck);
+    let ((worker, _we), (boss, _be)) = dependency_worker_with(repo.path(), model, &checks).await;
+    let task = LlmTask::new(Provider::Copilot, "Add a path dependency")
+        .in_share("app")
+        .with_checks(
+            vec!["deps".into(), "locked".into(), "fixed".into()],
+            Some(2),
+        );
+    let done = timeout(wait(), boss.delegate_verified(worker.id(), task))
+        .await
+        .unwrap()
+        .unwrap();
+    let output = &done.output;
+    assert!(done.ok && done.verified, "{output}");
+    // The model's locked check ran deps first, which updated Cargo.lock and said how.
+    let first = "Cargo.lock: added added-crate 0.1.0\ncheck deps passed (exit code 0, ";
+    assert!(output.starts_with(first), "{output}");
+    // The runtime's deps passed after that attempt, and no manifest changed since: the
+    // retry's check ran alone.
+    let retry = "Attempt 2 of 2, after these checks failed: fixed\n\ncheck locked passed (exit ";
+    assert!(output.contains(&format!("\n\n{retry}")), "{output}");
+    // The runtime's deps says what the work changed in Cargo.lock, though the model's check
+    // changed it.
+    let changed = "\n\nAttempt 1, check deps: Cargo.lock: added added-crate 0.1.0";
+    assert!(output.contains(changed), "{output}");
+    let evidence = done.evidence.as_ref().unwrap();
+    assert!(evidence.checks_passed());
+    assert_eq!(evidence.checks[0].name, "deps");
+    assert_eq!(
+        evidence.checks[0].output,
+        "Cargo.lock: no package versions changed"
+    );
+    let commit = evidence.git.as_ref().unwrap().commit.as_deref().unwrap();
+    assert!(shown(repo.path(), commit, "Cargo.lock").contains("name = \"added-crate\""));
 }
 
 #[tokio::test]
