@@ -234,6 +234,16 @@ impl KnowledgeBase {
         std::fs::read_to_string(&path).with_context(|| format!("there is no topic '{topic}'"))
     }
 
+    /// The text of `topic`, or `None` when there is no such topic. Any other error reading it
+    /// (it isn't a file or isn't UTF-8, say) is an error that says why.
+    pub fn read_if_exists(&self, topic: &str) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.path(topic)?) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Writes `topic`, with a note of where the knowledge came from. Secrets are
     /// redacted: knowledge goes into prompts that other peers' models read.
     pub fn write(&self, topic: &str, text: &str, source: &str) -> Result<()> {
@@ -293,16 +303,9 @@ impl KnowledgeBase {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|_| path.extension().is_some_and(|e| e == "md"))
-            else {
+            let Some(name) = topic_name(&path) else {
                 continue;
             };
-            if validate_name(name).is_err() {
-                continue;
-            }
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -322,6 +325,20 @@ impl KnowledgeBase {
         }
         topics.sort_by(|a, b| a.name.cmp(&b.name));
         topics
+    }
+
+    /// The names of the topics, sorted, also those that can't be read, which [`Self::list`]
+    /// leaves out.
+    pub fn names(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| topic_name(&entry.path()).map(str::to_owned))
+            .collect();
+        names.sort();
+        names
     }
 
     pub fn tsgs(&self) -> Vec<Tsg> {
@@ -381,6 +398,14 @@ impl KnowledgeBase {
         }
         Ok(text)
     }
+}
+
+/// The name of the topic kept in the file at `path`: the file name without `.md`, if it has
+/// that extension and the name is a valid one.
+fn topic_name(path: &Path) -> Option<&str> {
+    let name = path.file_stem()?.to_str()?;
+    let markdown = path.extension().is_some_and(|e| e == "md");
+    (markdown && validate_name(name).is_ok()).then_some(name)
 }
 
 /// Fails unless every topic in `topics` exists (or is `all`).
