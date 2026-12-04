@@ -106,9 +106,9 @@ describes:
    exception: they judge a question as if the stand-in were on and the owner away, and say so.
    They keep nothing and count toward no limit.
 2. Every reply it posts carries the label ("*Name*'s stand-in (AI)" by default, with *Name* the
-   profile's display name), added by the runtime. A label without "AI" gets " (AI)" added, so
-   neither the configuration nor the model's output can remove it, and no reply claims to be
-   the owner.
+   profile's display name), added by the runtime. It trims the label and appends ` (AI)` unless
+   the label already ends with `(AI)`, so neither the configuration nor the model's output can
+   remove the marker, and no reply claims to be the owner.
 3. Every answer comes only from the chosen topic and lists its sources. When the topic doesn't
    cover the question, or the answer has no sources, the asker gets the take-a-message reply
    instead.
@@ -300,7 +300,7 @@ placeholders until those commands' work items settle them.
 | --- | --- | --- |
 | `enabled` | Whether the stand-in is on. | Off |
 | `away` | When it is active: `auto` (while the owner's Outlook automatic replies are on, always or within their schedule), `on` or `off`. Until [#835](https://github.com/mcbelton/proofkin/issues/835) is built, `auto` counts as not away. | `auto` |
-| `label` | How replies are signed. A label without "AI" gets " (AI)" added, so the AI part can't be removed. | "*Name*'s stand-in (AI)", with *Name* the profile's display name |
+| `label` | How replies are signed. The label is trimmed, then ` (AI)` is appended unless it already ends with `(AI)`. For example, `Alice, not an AI` becomes `Alice, not an AI (AI)`. | "*Name*'s stand-in (AI)", with *Name* the profile's display name |
 | `topics[]` | The topics it answers from, each with the fields below. | None |
 | `topics[].name` | The topic's name. | Required |
 | `topics[].description` | What the topic covers (`--about`). | Required |
@@ -411,7 +411,7 @@ Each command below follows `proofkin standin`:
 | `show` | Shows the configuration and whether the stand-in is on and the owner away. It also says when the Work IQ budget is spent, and what the admin must allow after a refused post. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `on`, `off` | Turns the stand-in on, or stops it at once. Turning it off deletes its checkpoints. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `away auto\|on\|off` | `auto` follows the Outlook automatic replies; `on` and `off` say the owner is away or back. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
-| `label "<text>"` | Sets the label. A label without "AI" gets " (AI)" added. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
+| `label "<text>"` | Sets the label. After trimming, a label that doesn't end with `(AI)` gets ` (AI)` appended. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `audience everyone` | Sets the audience to `everyone`, the default. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `audience --allow <people>` | Sets the allow list: people not on it get the take-a-message reply. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `audience --deny <people>` | Sets the deny list: people on it get no reply. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
@@ -538,7 +538,7 @@ The first rule that stops a question decides it, and the model never sees that q
 | Order | It stops the question when | Decision |
 | --- | --- | --- |
 | 1 | The stand-in is off, or the owner isn't away. The owner is away when `away` is `on`, or `auto` while the Outlook automatic replies are on (always, or within their schedule). | `skip` |
-| 2 | The asker is the owner, a bot or another stand-in (recognized by its label). | `skip` |
+| 2 | The asker is the owner, a bot or another stand-in (recognized by a reply label that ends with `(AI)` after trimming). | `skip` |
 | 3 | The asker is on the deny list (`audience.deny[]`). | `skip` |
 | 4 | A limit is reached: the question already has a reply (one reply per question), the chat is in its cooldown (10 minutes by default), or the asker, a peer included, has had the daily limit of replies (5 by default). | `skip`, because a take-a-message reply is a reply too |
 | 5 | The question matches a never-answer subject (`never[]`): a case-insensitive phrase match, before the model. | `take-message` |
@@ -651,7 +651,7 @@ the profile's plans and tasks make the changes the owner signs off.
 No setting, command or web UI control turns these off:
 
 - It always says it is an AI acting for the owner, in every reply, and never claims to be the
-  owner. A label without "AI" gets " (AI)" added.
+  owner. If the trimmed label doesn't end with `(AI)`, it gets ` (AI)` appended.
 - It answers only from the topics the owner chose, and only to people in the owner's
   organization. It never quotes or summarizes the owner's mail, chats, meetings or files unless
   they are in a chosen topic.
