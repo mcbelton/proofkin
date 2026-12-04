@@ -4,7 +4,7 @@
     {
       "id": "UPG-1",
       "area": "install",
-      "claim": "The command line can replace a release-built Proofkin with the latest or a named release. It verifies the platform archive against SHA256SUMS, tries the new binary before replacing the old one, asks running sign-in service agents to restart when idle, and tells the owner which other agents need a manual restart. Source builds are not replaced. The release lookup for command-line and peer upgrades uses GH_TOKEN or GITHUB_TOKEN when set, without sending it to asset downloads. It explains exhausted limits (with the local reset time when available) and rejected tokens without replacing the binary, and the peer's reason reaches the boss's feed.",
+      "claim": "The command line can replace a release-built Proofkin with the latest or a named release. It verifies the platform archive against SHA256SUMS, tries the new binary before replacing the old one, asks running sign-in service agents to restart when idle, and tells the owner which other agents need a manual restart. Source builds are not replaced. The release lookup for command-line and peer upgrades uses GH_TOKEN or GITHUB_TOKEN when set, without sending it to asset downloads. When GitHub's limit without a token is used up, it asks the GitHub CLI on PATH for its sign-in (gh auth token, without input, for at most 10 seconds), looks the release up once more with that token alone and says so in the result; it never asks with GH_TOKEN or GITHUB_TOKEN set or when the lookup without a token works. No release token shows in an error. It explains exhausted limits (with the local reset time when available) and rejected tokens, including the GitHub CLI's, without replacing the binary, suggests gh auth login or GH_TOKEN when there is no GitHub CLI sign-in, and the peer's reason reaches the boss's feed.",
       "tests": [
         "bin::upgrade_accepts_an_optional_version_and_update_alias",
         "bin::upgrade_rejects_subcommands_and_agent_flags",
@@ -20,6 +20,13 @@
         "upgrade::rate_limited_tokens_name_the_variable_and_handle_unusable_resets",
         "upgrade::unauthorized_lookups_name_the_token_variable_and_leave_the_binary",
         "upgrade::peer_rate_limit_is_reported_in_the_boss_feed",
+        "lib::upgrade::only_a_gh_program_on_path_is_the_github_cli",
+        "lib::upgrade::the_github_cli_gives_its_trimmed_token_and_anything_else_means_none",
+        "upgrade::a_used_up_limit_without_a_token_retries_once_with_the_github_cli_sign_in",
+        "upgrade::the_github_cli_is_never_asked_with_a_token_or_a_lookup_that_works",
+        "upgrade::a_rate_limited_or_refused_github_cli_token_explains_why_without_downloading",
+        "upgrade::a_release_token_never_shows_in_an_error_even_when_github_echoes_it",
+        "upgrade::a_peer_reports_a_limited_or_refused_github_cli_token_in_the_boss_feed",
         "upgrade::checksum_download_stops_at_64_kib_even_without_a_length_header",
         "upgrade::an_archive_with_only_a_nested_binary_is_refused",
         "upgrade::a_failed_try_or_wrong_version_removes_the_candidate",
@@ -36,7 +43,7 @@
     {
       "id": "UPG-2",
       "area": "network",
-      "claim": "The owner can allow an authenticated allowlisted peer to request upgrades (off by default and explicit in join). The allowlist's Change… saves or withdraws the same permission as peers upgrades and the connected boss's open card updates without a restart. The state API reports the peer's advertised permission and whether its release takes upgrade requests (v0.39.0 or newer). The boss's one-shot command and peer card request its exact newer release only from older peers that support and allow the request; otherwise the card and command say why without sending a request. For an older peer that takes requests but hasn't allowed the boss, the card names both the setting in that peer's web UI and the command. When automatic peer upgrades are on, the boss asks older peers as they grant permission, once per announced version. An unanswered request gets one notice in the boss's feed after ten seconds. The worker keeps serving while it waits for idle, for up to six hours. It refuses unauthorized, older or equal, source-build and failed downloads without replacing the executable. It verifies and tries the release before replacing the binary, then restarts with the same arguments, either by starting the new binary before it stops or by letting its sign-in service restart it. Both feeds show upgrade activity, the card shows when it is waiting, and the restarted agent reconnects on the new version.",
+      "claim": "The owner can allow an authenticated allowlisted peer to request upgrades (off by default and explicit in join). The allowlist's Change… saves or withdraws the same permission as peers upgrades and the connected boss's open card updates without a restart. The state API reports the peer's advertised permission and whether its release takes upgrade requests (v0.39.0 or newer). The boss's one-shot command and peer card request its exact newer release only from older peers that support and allow the request; otherwise the card and command say why without sending a request. For an older peer that takes requests but hasn't allowed the boss, the card names both the setting in that peer's web UI and the command. When automatic peer upgrades are on, the boss asks older peers as they grant permission, once per announced version. An unanswered request gets one notice in the boss's feed after ten seconds. The worker keeps serving while it waits for idle, for up to six hours. It refuses unauthorized, older or equal, source-build and failed downloads without replacing the executable. It verifies and tries the release before replacing the binary, then restarts with the same arguments, either by starting the new binary before it stops or by letting its sign-in service restart it. Both feeds show upgrade activity, including when the peer used the GitHub CLI's sign-in to find the release (older peers ignore that note), the card shows when it is waiting, and the restarted agent reconnects on the new version.",
       "tests": [
         "ui::peers_state_reports_upgrade_version_support_and_advertised_permission",
         "ui::peer_cards_offer_upgrades_only_to_older_peers_that_support_and_allow_them",
@@ -49,6 +56,8 @@
         "lib::agent::peer_upgrade::a_busy_agent_waits_six_hours_then_refuses_the_upgrade",
         "upgrade::peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal",
         "upgrade::peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap",
+        "upgrade::a_peer_upgrade_uses_the_github_cli_sign_in_and_both_feeds_say_so",
+        "lib::protocol::an_upgrade_note_keeps_older_peers_working",
         "ui::plans_ask_allowed_older_peers_once_per_version",
         "agents::join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check",
         "agents::join_resumes_after_a_later_repository_cannot_be_cloned",
@@ -58,14 +67,15 @@
     {
       "id": "UPG-3",
       "area": "install",
-      "claim": "The owner can opt a profile in to installing new releases when idle from the Plans card or the command line. Only when enabled, a release build looks up the latest release at startup and every four hours without blocking work. It announces newer releases in the feed and uses the same idle installer and restart as a peer upgrade. It never downloads the running version or an older one. Source builds explain why they cannot replace themselves, and failed lookups, downloads or checks leave the current binary running with the reason in the feed.",
+      "claim": "The owner can opt a profile in to installing new releases when idle from the Plans card or the command line. Only when enabled, a release build looks up the latest release at startup and every four hours without blocking work. It announces newer releases in the feed and uses the same idle installer and restart as a peer upgrade. It never downloads the running version or an older one. Source builds explain why they cannot replace themselves, and failed lookups, downloads or checks leave the current binary running with the reason in the feed. When GitHub's limit without a token is used up, it finds the release with the GitHub CLI's sign-in like the command line, and the feed says so.",
       "tests": [
         "ui::plans_idle_release_setting_is_opt_in_and_source_builds_explain_why_they_cannot_update",
         "upgrade::cli_lists_and_changes_upgrade_consent_and_can_ask_a_headless_boss",
         "lib::agent::peer_upgrade::idle_release_checks_wait_for_opt_in_and_repeat_every_four_hours",
         "upgrade::latest_release_check_admits_work_and_installs_and_restarts_only_when_idle",
         "upgrade::idle_release_upgrades_never_download_an_older_or_equal_version",
-        "upgrade::idle_release_upgrade_failures_leave_the_binary_and_explain_why_in_the_feed"
+        "upgrade::idle_release_upgrade_failures_leave_the_binary_and_explain_why_in_the_feed",
+        "upgrade::an_idle_release_install_uses_the_github_cli_sign_in_and_says_so"
       ]
     },
     {

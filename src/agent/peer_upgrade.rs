@@ -19,7 +19,7 @@ use super::{Agent, Event, Inner, PeerHandle, PeerInfo};
 use crate::Profile;
 use crate::protocol::{Message, UpgradeStatus};
 use crate::trust::TrustStore;
-use crate::upgrade::{PeerUpdater, Version};
+use crate::upgrade::{Installed, PeerUpdater, Version};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 pub(super) const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
@@ -297,7 +297,7 @@ impl Agent {
             .filter(|a| attempts.pending(peer, a) && Some(a.observed) == version(&observed))?;
         match asked.phase.as_ref()? {
             UpgradeStatus::Waiting => Some("waiting"),
-            UpgradeStatus::Installing | UpgradeStatus::Installed => Some("installing"),
+            UpgradeStatus::Installing | UpgradeStatus::Installed { .. } => Some("installing"),
             _ => None,
         }
     }
@@ -568,7 +568,9 @@ impl Inner {
         }
         let (warn, text) = describe_status(&name, &format!("v{}", asked.requested), &status);
         match status {
-            UpgradeStatus::Waiting | UpgradeStatus::Installing | UpgradeStatus::Installed => {
+            UpgradeStatus::Waiting
+            | UpgradeStatus::Installing
+            | UpgradeStatus::Installed { .. } => {
                 asked.phase = Some(status);
             }
             _ => {
@@ -781,8 +783,8 @@ impl Inner {
             }
         };
         report(UpgradeStatus::Installing);
-        let restart = updater.install(version).await?;
-        report(UpgradeStatus::Installed);
+        let Installed { restart, note } = updater.install(version).await?;
+        report(UpgradeStatus::Installed { note });
         if let Err(error) = restart() {
             let reason = crate::redact::redact(&format!("{error:#}")).0;
             report(UpgradeStatus::RestartFailed { reason });
@@ -927,7 +929,7 @@ fn order(status: &UpgradeStatus) -> u8 {
     match status {
         UpgradeStatus::Waiting => 1,
         UpgradeStatus::Installing => 2,
-        UpgradeStatus::Installed => 3,
+        UpgradeStatus::Installed { .. } => 3,
         _ => 4,
     }
 }
@@ -946,7 +948,10 @@ fn describe_status(name: &str, version: &str, status: &UpgradeStatus) -> (bool, 
             true,
             format!("refused the upgrade to {version}: {}", clean(reason)),
         ),
-        UpgradeStatus::Installed => (false, format!("upgraded to {version}")),
+        UpgradeStatus::Installed { note: Some(note) } if !note.trim().is_empty() => {
+            (false, format!("upgraded to {version}; {}", clean(note)))
+        }
+        UpgradeStatus::Installed { .. } => (false, format!("upgraded to {version}")),
         UpgradeStatus::Restarting => (false, format!("is restarting on {version}")),
         UpgradeStatus::RestartFailed { reason } => (
             true,
@@ -968,7 +973,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PeerUpdater for NoInstall {
-        async fn install(&self, _: Version) -> Result<crate::upgrade::Restart> {
+        async fn install(&self, _: Version) -> Result<Installed> {
             panic!("the agent never became idle")
         }
     }
@@ -982,7 +987,7 @@ mod tests {
             Ok(env!("CARGO_PKG_VERSION").parse().unwrap())
         }
 
-        async fn install(&self, _: Version) -> Result<crate::upgrade::Restart> {
+        async fn install(&self, _: Version) -> Result<Installed> {
             panic!("the latest release is already installed")
         }
     }

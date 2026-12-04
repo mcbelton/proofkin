@@ -1,6 +1,6 @@
 //! The updater used by the command line and by agents running a release build.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read};
@@ -63,6 +63,13 @@ impl Display for Version {
 
 pub type Restart = Box<dyn FnOnce() -> Result<()> + Send>;
 
+/// A release an agent installed.
+pub struct Installed {
+    pub restart: Restart,
+    /// What the agent's feed adds, such as that the GitHub CLI's sign-in found the release.
+    pub note: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait PeerUpdater: Send + Sync {
     /// Look up the latest release without touching the installed binary.
@@ -72,7 +79,7 @@ pub trait PeerUpdater: Send + Sync {
 
     /// Install the named release and prepare its restart. The sign-in service, when
     /// present, starts the replacement after this agent exits instead.
-    async fn install(&self, version: Version) -> Result<Restart>;
+    async fn install(&self, version: Version) -> Result<Installed>;
 }
 
 const RESTART_PROFILE: &str = "PROOFKIN_RESTART_PROFILE";
@@ -124,6 +131,66 @@ pub fn release_token_from_env() -> (Option<String>, &'static str) {
     (None, "GH_TOKEN")
 }
 
+/// Said when GitHub's limit without a token was used up and the GitHub CLI's sign-in found
+/// the release.
+const GITHUB_CLI_NOTE: &str = "GitHub's limit on requests without a token from this network was used up, so this used the GitHub CLI's sign-in";
+const GH: &str = if cfg!(windows) { "gh.exe" } else { "gh" };
+const GH_WAIT: Duration = Duration::from_secs(10);
+
+/// The GitHub CLI's sign-in, asked only when GitHub's limit without a token is used up.
+#[async_trait::async_trait]
+pub trait GitHubCli: Send + Sync {
+    /// Its token for github.com, or None without one.
+    async fn token(&self) -> Option<String>;
+}
+
+/// The GitHub CLI on `PATH` (`gh.exe` on Windows).
+pub struct GhOnPath;
+
+#[async_trait::async_trait]
+impl GitHubCli for GhOnPath {
+    async fn token(&self) -> Option<String> {
+        let gh = find_gh(&std::env::var_os("PATH")?)?;
+        run_gh(&gh, GH_WAIT).await
+    }
+}
+
+fn find_gh(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        // Never a `gh` in whatever folder this process runs in.
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(GH))
+        .find(|gh| gh.is_file())
+}
+
+/// Runs `gh auth token` without input for at most `wait`: any failure means no token. The
+/// token is never printed or logged.
+async fn run_gh(gh: &Path, wait: Duration) -> Option<String> {
+    let mut command = tokio::process::Command::new(gh);
+    command
+        .args(["auth", "token", "--hostname", "github.com"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Its own sign-in, not a token from this environment.
+    for var in crate::profile::INHERITED_CREDENTIAL_VARS {
+        command.env_remove(var);
+    }
+    let output = tokio::time::timeout(wait, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let token = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if output.status.success()
+        && !token.is_empty()
+        && token.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        Some(token.to_owned())
+    } else {
+        None
+    }
+}
+
 pub struct ReleaseUpdater {
     repo: &'static str,
     api_base: Url,
@@ -160,6 +227,7 @@ impl ReleaseUpdater {
             api_base: &self.api_base,
             token: self.token.as_deref(),
             token_env: self.token_env,
+            github_cli: &GhOnPath,
             profiles_root: None,
         }
     }
@@ -171,14 +239,11 @@ impl PeerUpdater for ReleaseUpdater {
         self.upgrade().latest_release().await
     }
 
-    async fn install(&self, version: Version) -> Result<Restart> {
-        let (_, lock) = self
-            .upgrade()
-            .run_with_lock(Some(version), try_binary)
-            .await?;
+    async fn install(&self, version: Version) -> Result<Installed> {
+        let (note, lock) = self.upgrade().install(version, try_binary).await?;
         let command = self.command.clone();
         let service = crate::service::running_under_service();
-        Ok(Box::new(move || {
+        let restart: Restart = Box::new(move || {
             // No other profile can replace this release between the swap and the spawn.
             let _lock = lock;
             if service {
@@ -186,7 +251,8 @@ impl PeerUpdater for ReleaseUpdater {
                 return Ok(());
             }
             command.spawn_with(|command| command.spawn().map(drop))
-        }))
+        });
+        Ok(Installed { restart, note })
     }
 }
 
@@ -198,6 +264,8 @@ pub struct Upgrade<'a> {
     pub api_base: &'a Url,
     pub token: Option<&'a str>,
     pub token_env: &'static str,
+    /// Asked for its sign-in only when GitHub's limit without a token is used up.
+    pub github_cli: &'a dyn GitHubCli,
     pub profiles_root: Option<&'a Path>,
 }
 
@@ -213,10 +281,34 @@ struct Asset {
     browser_download_url: String,
 }
 
+/// What `run_with_lock` did.
+struct Outcome {
+    /// The result to print.
+    result: String,
+    /// The installation lock, held until the new release runs.
+    lock: Option<File>,
+    /// Whether the GitHub CLI's sign-in found the release.
+    github_cli: bool,
+}
+
+/// GitHub's answer to one release lookup, apart from the errors that read the same
+/// whichever token it carried.
+enum Lookup {
+    Found(Release),
+    /// GitHub's limit for the lookup's token, or without one, is used up `until` the given
+    /// time ("until HH:MM" or "for now").
+    Limited {
+        until: String,
+    },
+    /// GitHub refused the lookup's token.
+    Refused(StatusCode),
+}
+
 impl Upgrade<'_> {
     pub async fn latest_release(&self) -> Result<Version> {
         let http = self.http(Duration::from_secs(15))?;
-        self.find_release(&http, None).await?.tag_name.parse()
+        let (release, _) = self.find_release(&http, None).await?;
+        release.tag_name.parse()
     }
 
     /// Returns the result to print, after reporting download progress as it happens.
@@ -225,15 +317,29 @@ impl Upgrade<'_> {
         requested: Option<Version>,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
     ) -> Result<String> {
-        let (result, _lock) = self.run_with_lock(requested, try_new).await?;
-        Ok(result)
+        Ok(self.run_with_lock(requested, try_new).await?.result)
+    }
+
+    /// Installs the named release for an agent. Returns the note for its feed and the
+    /// installation lock to hold until it restarts.
+    pub async fn install(
+        self,
+        version: Version,
+        try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+    ) -> Result<(Option<String>, Option<File>)> {
+        let outcome = self.run_with_lock(Some(version), try_new).await?;
+        let note = outcome
+            .github_cli
+            .then_some(GITHUB_CLI_NOTE)
+            .map(str::to_owned);
+        Ok((note, outcome.lock))
     }
 
     async fn run_with_lock(
         self,
         requested: Option<Version>,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
-    ) -> Result<(String, Option<File>)> {
+    ) -> Result<Outcome> {
         let current: Version = self.current_version.parse()?;
         let exe = self
             .exe
@@ -241,10 +347,16 @@ impl Upgrade<'_> {
             .map_err(|error| replace_error(self.exe, error))?;
 
         let http = self.http(Duration::from_secs(300))?;
+        let (release, github_cli) = self.find_release(&http, requested).await?;
         let Release {
             tag_name: tag,
             assets,
-        } = self.find_release(&http, requested).await?;
+        } = release;
+        let note = if github_cli {
+            format!("\n{GITHUB_CLI_NOTE}")
+        } else {
+            String::new()
+        };
         let version: Version = tag.parse()?;
         if let Some(wanted) = requested {
             ensure!(
@@ -262,15 +374,20 @@ impl Upgrade<'_> {
             } else {
                 "the latest release"
             };
-            return Ok((format!("proofkin {current} is {status}"), None));
+            return Ok(Outcome {
+                result: format!("proofkin {current} is {status}{note}"),
+                lock: None,
+                github_cli,
+            });
         }
         if requested.is_none() && version < current {
-            return Ok((
-                format!(
-                    "this proofkin ({current}) is newer than the latest release ({version}); nothing changed"
+            return Ok(Outcome {
+                result: format!(
+                    "this proofkin ({current}) is newer than the latest release ({version}); nothing changed{note}"
                 ),
-                None,
-            ));
+                lock: None,
+                github_cli,
+            });
         }
 
         let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
@@ -310,7 +427,7 @@ impl Upgrade<'_> {
             "Upgraded"
         };
         let mut result = format!(
-            "{action} proofkin {current} -> {version} ({}).",
+            "{action} proofkin {current} -> {version} ({}).{note}",
             shown(&exe)
         );
         if let Some(root) = self.profiles_root {
@@ -353,7 +470,11 @@ impl Upgrade<'_> {
                 )?;
             }
         }
-        Ok((result, Some(lock)))
+        Ok(Outcome {
+            result,
+            lock: Some(lock),
+            github_cli,
+        })
     }
 
     fn http(&self, timeout: Duration) -> Result<Client> {
@@ -364,20 +485,70 @@ impl Upgrade<'_> {
             .context("could not build the HTTP client; nothing was changed")
     }
 
-    async fn find_release(&self, http: &Client, requested: Option<Version>) -> Result<Release> {
+    /// Looks the release up with `self.token`. When GitHub's limit without a token is used
+    /// up, asks the GitHub CLI for its sign-in and looks it up once more; says whether it did.
+    async fn find_release(
+        &self,
+        http: &Client,
+        requested: Option<Version>,
+    ) -> Result<(Release, bool)> {
         let tag = requested.map_or_else(|| "latest".to_owned(), |version| format!("v{version}"));
         let lookup = if requested.is_some() {
             format!("tags/{tag}")
         } else {
             tag.clone()
         };
-        let repo = self.repo;
         let url = self
             .api_base
-            .join(&format!("repos/{repo}/releases/{lookup}"))?;
-        let mut request = http.get(url);
-        // Only the release API lookup is authenticated, not the asset downloads.
-        if let Some(token) = self.token {
+            .join(&format!("repos/{}/releases/{lookup}", self.repo))?;
+        let token_env = self.token_env;
+        let until = match self
+            .look_up(http, &url, &tag, self.token)
+            .await
+            .map_err(|error| hide_token(error, self.token))?
+        {
+            Lookup::Found(release) => return Ok((release, false)),
+            Lookup::Limited { until } if self.token.is_none() => until,
+            Lookup::Limited { until } => bail!(
+                "GitHub's limit for the token in {token_env} is used up {until}; try again then; nothing was changed"
+            ),
+            Lookup::Refused(status) => bail!(
+                "GitHub refused the token in {token_env} (HTTP {status}): check it or unset it; nothing was changed"
+            ),
+        };
+        let Some(signed_in) = self.github_cli.token().await else {
+            bail!(
+                "GitHub's limit on requests without a token from this network is used up {until}; sign in the GitHub CLI (gh auth login) or set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
+            );
+        };
+        let token = Some(signed_in.as_str());
+        match self
+            .look_up(http, &url, &tag, token)
+            .await
+            .map_err(|error| hide_token(error, token))?
+        {
+            Lookup::Found(release) => Ok((release, true)),
+            Lookup::Limited { until } => bail!(
+                "GitHub's limit for the GitHub CLI's sign-in is used up {until}; try again then; nothing was changed"
+            ),
+            Lookup::Refused(status) => bail!(
+                "GitHub refused the GitHub CLI's token (HTTP {}): run gh auth login again, or set GH_TOKEN; nothing was changed",
+                status.as_u16()
+            ),
+        }
+    }
+
+    /// One release lookup. Only this lookup carries a token, never the asset downloads.
+    async fn look_up(
+        &self,
+        http: &Client,
+        url: &Url,
+        tag: &str,
+        token: Option<&str>,
+    ) -> Result<Lookup> {
+        let repo = self.repo;
+        let mut request = http.get(url.clone());
+        if let Some(token) = token {
             request = request.bearer_auth(token);
         }
         let response = request
@@ -385,7 +556,6 @@ impl Upgrade<'_> {
             .await
             .with_context(|| format!("could not look up {tag} in {repo}; nothing was changed"))?;
         let status = response.status();
-        let token_env = self.token_env;
         if matches!(
             status,
             StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
@@ -404,19 +574,10 @@ impl Upgrade<'_> {
                 || "for now".to_owned(),
                 |time| format!("until {}", time.format("%H:%M")),
             );
-            if self.token.is_some() {
-                bail!(
-                    "GitHub's limit for the token in {token_env} is used up {until}; try again then; nothing was changed"
-                );
-            }
-            bail!(
-                "GitHub's limit on requests without a token from this network is used up {until}; set GH_TOKEN to use your account's limit, or try again then; nothing was changed"
-            );
+            return Ok(Lookup::Limited { until });
         }
-        if status == StatusCode::UNAUTHORIZED && self.token.is_some() {
-            bail!(
-                "GitHub refused the token in {token_env} (HTTP {status}): check it or unset it; nothing was changed"
-            );
+        if status == StatusCode::UNAUTHORIZED && token.is_some() {
+            return Ok(Lookup::Refused(status));
         }
         if status == StatusCode::NOT_FOUND {
             bail!("no release {tag} in {repo}");
@@ -430,7 +591,22 @@ impl Upgrade<'_> {
         let body = read_bounded(response, MAX_RELEASE)
             .await
             .with_context(invalid)?;
-        serde_json::from_slice(&body).with_context(invalid)
+        serde_json::from_slice(&body)
+            .map(Lookup::Found)
+            .with_context(invalid)
+    }
+}
+
+/// Keeps a release lookup's token out of its error, whatever GitHub answered.
+fn hide_token(error: anyhow::Error, token: Option<&str>) -> anyhow::Error {
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return error;
+    };
+    let text = format!("{error:#}");
+    if text.contains(token) {
+        anyhow!(text.replace(token, "[REDACTED:github-token]"))
+    } else {
+        error
     }
 }
 
@@ -729,5 +905,99 @@ fn remove_old(path: &Path) {
         .open(path)
     {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program in gh's place in `dir`, named `name`, that runs `windows` (a batch file) or
+    /// `unix` (a shell script).
+    fn fake_gh(dir: &Path, name: &str, windows: &str, unix: &str) -> PathBuf {
+        if cfg!(windows) {
+            let script = dir.join(format!("{name}.cmd"));
+            fs::write(&script, format!("@echo off\r\n{windows}\r\n")).unwrap();
+            script
+        } else {
+            let script = dir.join(name);
+            fs::write(&script, format!("#!/bin/sh\n{unix}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            script
+        }
+    }
+
+    #[test]
+    fn only_a_gh_program_on_path_is_the_github_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, script, program) = (
+            dir.path().join("folder"),
+            dir.path().join("script"),
+            dir.path().join("program"),
+        );
+        fs::create_dir_all(folder.join(GH)).unwrap();
+        fs::create_dir_all(&script).unwrap();
+        fs::write(script.join("gh.cmd"), "").unwrap();
+        fs::create_dir_all(&program).unwrap();
+        fs::write(program.join(GH), "").unwrap();
+
+        let path = std::env::join_paths([&folder, &script, &program]).unwrap();
+        assert_eq!(find_gh(&path), Some(program.join(GH)));
+        let path = std::env::join_paths([&folder, &script]).unwrap();
+        assert_eq!(find_gh(&path), None);
+        assert_eq!(find_gh(OsStr::new("")), None);
+    }
+
+    #[tokio::test]
+    async fn the_github_cli_gives_its_trimmed_token_and_anything_else_means_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed_in = fake_gh(
+            dir.path(),
+            "signed-in",
+            "if not \"%*\"==\"auth token --hostname github.com\" exit /b 3\r\necho   gho_fake  ",
+            "[ \"$*\" = \"auth token --hostname github.com\" ] || exit 3\necho '  gho_fake  '",
+        );
+        assert_eq!(
+            run_gh(&signed_in, GH_WAIT).await.as_deref(),
+            Some("gho_fake")
+        );
+
+        let not_signed_in = fake_gh(
+            dir.path(),
+            "not-signed-in",
+            "echo no oauth token found for github.com 1>&2\r\nexit /b 1",
+            "echo 'no oauth token found for github.com' >&2\nexit 1",
+        );
+        let failing = fake_gh(
+            dir.path(),
+            "failing",
+            "echo gho_fake\r\nexit /b 1",
+            "echo gho_fake\nexit 1",
+        );
+        let silent = fake_gh(dir.path(), "silent", "exit /b 0", "exit 0");
+        let two_words = fake_gh(
+            dir.path(),
+            "two-words",
+            "echo gho_fake and more",
+            "echo 'gho_fake and more'",
+        );
+        let missing = dir.path().join("missing");
+        for gh in [&not_signed_in, &failing, &silent, &two_words, &missing] {
+            assert_eq!(run_gh(gh, GH_WAIT).await, None, "{}", gh.display());
+        }
+
+        let slow = fake_gh(
+            dir.path(),
+            "slow",
+            "ping -n 6 127.0.0.1 >nul\r\necho gho_fake",
+            "sleep 5\necho gho_fake",
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(run_gh(&slow, Duration::from_millis(300)).await, None);
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }
