@@ -1465,11 +1465,13 @@
     {
       "id": "SEC-8",
       "area": "security",
-      "claim": "A Copilot model's sandboxed shell may read the Rust toolchain: Cargo's home (CARGO_HOME, else ~/.cargo) and Rustup's (RUSTUP_HOME, else ~/.rustup), each only where it exists, with no new write grants. Cargo's credential files in its home (credentials.toml, credentials), wherever it is, are denied with the home folder's credential stores; where the sandbox can't deny paths, a toolchain home that holds any of them isn't made readable.",
+      "claim": "A Copilot model's sandboxed shell may read, of the Rust toolchain, what the Copilot CLI grants the toolchains it finds by default (Cargo's bin read-only; its registry, git store and lock files read-write) and, read-only where they exist, what Proofkin adds: Cargo's config files (config.toml and the older config, in CARGO_HOME, else ~/.cargo) and Rustup's home (RUSTUP_HOME, else ~/.rustup), whose toolchains the Rustup proxies in Cargo's bin run. Proofkin adds no write grants and never grants Cargo's home: no grant is or holds it. Cargo's credential files in its home (credentials.toml, credentials), wherever it is, are denied with the home folder's credential stores where the sandbox can deny paths, and either way no grant is, holds or lies in any of them.",
       "tests": [
         "lib::llm::policy::toolchain_homes_come_from_their_variables_else_from_the_home_folder",
         "lib::llm::policy::a_toolchain_home_that_doesnt_exist_is_left_out",
-        "lib::llm::copilot::the_shell_may_read_the_rust_toolchain_but_not_cargos_credentials"
+        "lib::llm::policy::of_cargos_home_only_its_config_files_are_readable",
+        "lib::llm::policy::no_toolchain_grant_is_or_holds_cargos_home_or_overlaps_a_denied_path",
+        "lib::llm::copilot::the_shell_may_read_cargos_config_but_not_its_home_or_credentials"
       ]
     },
     {
