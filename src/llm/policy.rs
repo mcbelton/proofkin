@@ -86,6 +86,75 @@ pub fn home_secret_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Cargo's credential files in its home: the registry tokens `cargo login` saves.
+const CARGO_CREDENTIALS: &[&str] = &["credentials.toml", "credentials"];
+
+/// Where this machine's Rust toolchain lives: Cargo's home (its `config.toml`, `bin` and
+/// registry) and Rustup's (its toolchains), which a sandboxed shell reads to run Cargo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RustToolchain {
+    /// `CARGO_HOME`, else `~/.cargo`, where it exists.
+    pub cargo_home: Option<PathBuf>,
+    /// `RUSTUP_HOME`, else `~/.rustup`, where it exists.
+    pub rustup_home: Option<PathBuf>,
+}
+
+impl RustToolchain {
+    /// The toolchain the Cargo of this process (and of the commands it starts) uses.
+    pub fn from_env() -> Self {
+        Self::locate(
+            std::env::var_os("CARGO_HOME").as_deref(),
+            std::env::var_os("RUSTUP_HOME").as_deref(),
+            std::env::home_dir().as_deref(),
+        )
+    }
+
+    /// The toolchain for these values of `CARGO_HOME` and `RUSTUP_HOME` and this home
+    /// folder, resolved as Cargo and Rustup do (an empty value counts as unset).
+    pub fn locate(
+        cargo_home: Option<&OsStr>,
+        rustup_home: Option<&OsStr>,
+        home: Option<&Path>,
+    ) -> Self {
+        Self {
+            cargo_home: toolchain_home(cargo_home, home, ".cargo"),
+            rustup_home: toolchain_home(rustup_home, home, ".rustup"),
+        }
+    }
+
+    /// The homes found, Cargo's first.
+    pub fn homes(&self) -> Vec<&Path> {
+        let mut homes: Vec<&Path> = self
+            .cargo_home
+            .iter()
+            .chain(&self.rustup_home)
+            .map(PathBuf::as_path)
+            .collect();
+        homes.dedup();
+        homes
+    }
+
+    /// Cargo's credential files that exist in its home.
+    pub fn cargo_credentials(&self) -> Vec<PathBuf> {
+        self.cargo_home
+            .iter()
+            .flat_map(|home| CARGO_CREDENTIALS.iter().map(move |name| home.join(name)))
+            .filter(|path| path.exists())
+            .collect()
+    }
+}
+
+/// A toolchain home: the variable's value unless it is empty, else `default` in the home
+/// folder. Kept only if it is an existing folder at an absolute path in Unicode, which a
+/// sandbox policy can name: Cargo resolves a relative one against each command's folder.
+fn toolchain_home(var: Option<&OsStr>, home: Option<&Path>, default: &str) -> Option<PathBuf> {
+    let path = match var.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home?.join(default),
+    };
+    (path.is_absolute() && path.to_str().is_some() && path.is_dir()).then_some(path)
+}
+
 /// A task's workspace, canonicalized once so symlinks and `..` can't escape it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -422,6 +491,98 @@ mod tests {
         assert_eq!(w.check_read(".git/config"), None);
         for path in ["src/lib.rs", ".github/workflows/ci.yml", ".gitignore"] {
             assert_eq!(w.check_write(path), None, "{path} should be writable");
+        }
+    }
+
+    #[test]
+    fn toolchain_homes_come_from_their_variables_else_from_the_home_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (cargo, rustup) = (dir.path().join(".cargo"), dir.path().join(".rustup"));
+        let moved_cargo = elsewhere.path().join("cargo");
+        let moved_rustup = elsewhere.path().join("rustup");
+        for folder in [&cargo, &rustup, &moved_cargo, &moved_rustup] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let found = |cargo_home: &Path, rustup_home: &Path| RustToolchain {
+            cargo_home: Some(cargo_home.to_path_buf()),
+            rustup_home: Some(rustup_home.to_path_buf()),
+        };
+        let home = Some(dir.path());
+        let cargo_var = Some(moved_cargo.as_os_str());
+        let rustup_var = Some(moved_rustup.as_os_str());
+        let empty = Some(OsStr::new(""));
+
+        assert_eq!(
+            RustToolchain::locate(None, None, home),
+            found(&cargo, &rustup)
+        );
+        assert_eq!(
+            RustToolchain::locate(empty, empty, home),
+            found(&cargo, &rustup),
+            "an empty variable counts as unset"
+        );
+        assert_eq!(
+            RustToolchain::locate(cargo_var, rustup_var, home),
+            found(&moved_cargo, &moved_rustup)
+        );
+        assert_eq!(
+            RustToolchain::locate(cargo_var, None, home),
+            found(&moved_cargo, &rustup)
+        );
+        assert_eq!(
+            RustToolchain::locate(None, rustup_var, home),
+            found(&cargo, &moved_rustup)
+        );
+        assert_eq!(
+            RustToolchain::locate(cargo_var, rustup_var, None),
+            found(&moved_cargo, &moved_rustup),
+            "the variables need no home folder"
+        );
+        assert_eq!(
+            RustToolchain::locate(None, None, None),
+            RustToolchain::default()
+        );
+
+        let both = found(&cargo, &rustup);
+        assert_eq!(both.homes(), [cargo.as_path(), rustup.as_path()]);
+        let shared = found(&cargo, &cargo);
+        assert_eq!(
+            shared.homes(),
+            [cargo.as_path()],
+            "one folder is named once"
+        );
+    }
+
+    #[test]
+    fn a_toolchain_home_that_doesnt_exist_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Some(dir.path());
+        let nothing = RustToolchain::default();
+        assert_eq!(RustToolchain::locate(None, None, home), nothing);
+        assert!(nothing.homes().is_empty());
+        assert!(nothing.cargo_credentials().is_empty());
+
+        let rustup = dir.path().join(".rustup");
+        std::fs::create_dir(&rustup).unwrap();
+        let only_rustup = RustToolchain {
+            cargo_home: None,
+            rustup_home: Some(rustup.clone()),
+        };
+        assert_eq!(RustToolchain::locate(None, None, home), only_rustup);
+        assert_eq!(only_rustup.homes(), [rustup.as_path()]);
+
+        // Cargo doesn't fall back to its default home when its variable names another.
+        std::fs::create_dir(dir.path().join(".cargo")).unwrap();
+        let missing = dir.path().join("missing");
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for var in [missing.as_os_str(), file.as_os_str(), OsStr::new("src")] {
+            assert_eq!(
+                RustToolchain::locate(Some(var), None, home),
+                only_rustup,
+                "{var:?} isn't a folder at an absolute path"
+            );
         }
     }
 

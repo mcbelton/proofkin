@@ -4520,6 +4520,14 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   `~/.proofkin`, ...): for Copilot wherever the sandbox reports the `denied_paths`
   capability (Linux, macOS, and Windows with Copilot CLI 1.0.112+ on a current Windows
   build), and on every platform for Claude.
+- **The Rust toolchain readable** (Copilot): the model's shell may read Cargo's home
+  (`CARGO_HOME`, else `~/.cargo`: its `config.toml`, `bin` and registry) and Rustup's
+  (`RUSTUP_HOME`, else `~/.rustup`), each where it exists, so Cargo can build and test code
+  whose dependencies are cached, on Windows too. Writes there stay limited to Cargo's
+  caches. Cargo's credential files (`credentials.toml` and `credentials` in its home, which
+  hold registry tokens) stay unreadable: they are denied wherever the sandbox reports
+  `denied_paths`, and where it doesn't, a toolchain home that holds them or a credential
+  folder above isn't made readable.
 - **Fails closed**: if a host has no sandbox, Copilot tasks drop the shell tool (printed
   as `copilot: no OS sandbox on this host`) and Claude tasks fail rather than run
   unsandboxed. Run `copilot update` so Proofkin can check sandbox support at startup.
@@ -4552,11 +4560,11 @@ leftovers it found and their program names. Checks still stop their own process 
 Limits to know:
 
 - **Sandboxed commands can still read other files your account can read** outside the
-  workspace (only the credential folders above are denied). They have no network to send
-  them anywhere, and only the task result goes back to the peer. On older Windows builds
-  or Copilot CLIs without `denied_paths`, the credential folders are readable too. For
-  untrusted peers keep them at `workspace-write`, or run the serving agent under a
-  separate OS account or in a VM/container.
+  workspace (only the credential folders and files above are denied). They have no network
+  to send them anywhere, and only the task result goes back to the peer. On older Windows
+  builds or Copilot CLIs without `denied_paths`, the credential folders and files are
+  readable too. For untrusted peers keep them at `workspace-write`, or run the serving
+  agent under a separate OS account or in a VM/container.
 - **Searches see the whole workspace.** A `grep` over the workspace folder is approved as one
   request, so it can return lines from a `.env` inside it. Keep secrets out of the workspace
   you serve (or out of Git-ignored files in it).
