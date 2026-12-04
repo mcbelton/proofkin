@@ -1102,10 +1102,37 @@ async fn start_client(options: impl Fn(&Path) -> ClientOptions) -> Result<Starte
     .await
 }
 
-/// The options of a client of the Copilot CLI `program`, with `env` set for it, signed in
-/// with `token` (none: as nobody), and never as the machine's signed-in user or with the
-/// credential variables it would inherit. It has the CLI's own defaults, as the SDK's 1.0
-/// had: each session sets the tools, permissions and hooks of its task.
+fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn env_with_overrides(
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    overrides: &[(String, OsString)],
+) -> Vec<(OsString, OsString)> {
+    inherited
+        .into_iter()
+        .filter(|(name, _)| {
+            !overrides
+                .iter()
+                .any(|(key, _)| same_env_name(name, OsStr::new(key)))
+        })
+        .chain(
+            overrides
+                .iter()
+                .map(|(key, value)| (key.into(), value.clone())),
+        )
+        .collect()
+}
+
+/// The options of a client of the Copilot CLI `program`, with `env` overriding its inherited
+/// environment, signed in with `token` (none: as nobody), and never as the machine's signed-in
+/// user or with the credential variables it would inherit. It has the CLI's own defaults, as
+/// the SDK's 1.0 had: each session sets the tools, permissions and hooks of its task.
 fn client_options(
     program: &Path,
     env: &[(String, OsString)],
@@ -1116,10 +1143,11 @@ fn client_options(
         .copied()
         .filter(|var| !env.iter().any(|(set, _)| set == var))
         .collect();
+    // SDK 2 replaces the whole environment and applies the removals afterward.
     let process = SpawnedProcessOptions::new()
         .with_program(program.to_path_buf())
         .with_env_remove(remove)
-        .with_env(env.to_vec());
+        .with_env(env_with_overrides(std::env::vars_os(), env));
     ClientOptions::new(ClientMode::CodingAgent)
         .with_runtime(RuntimeConnection::SpawnedStdio(process))
         .with_github(|github| {
@@ -2338,15 +2366,50 @@ mod tests {
             panic!("the CLI is the one chosen");
         };
         assert_eq!(path, program);
-        let set = vec![(OsString::from("COPILOT_HOME"), OsString::from("home"))];
-        assert_eq!(process.env, Some(set));
+        let child_env = process.env.as_ref().expect("the CLI gets an environment");
+        let values = |name: &'static str| {
+            child_env
+                .iter()
+                .filter(move |(key, _)| same_env_name(key, OsStr::new(name)))
+                .map(|(_, value)| value.as_os_str())
+        };
+        let path = std::env::var_os("PATH").expect("the test process has PATH");
+        assert!(
+            values("PATH").eq([path.as_os_str()]),
+            "the CLI inherits PATH when it isn't overridden"
+        );
+        assert!(
+            values("COPILOT_HOME").eq([OsStr::new("home")]),
+            "the CLI gets only the agent's COPILOT_HOME"
+        );
         // The credential variables this process has never reach it; the ones set for it do.
         let removed = |var: &str| process.env_remove.iter().any(|removed| removed == var);
-        assert!(removed("GITHUB_TOKEN") && removed("GH_TOKEN"));
-        assert!(!removed("COPILOT_HOME"));
+        for &var in INHERITED_CREDENTIAL_VARS {
+            assert_eq!(removed(var), var != "COPILOT_HOME", "{var}");
+        }
         let nobody = client_options(program, &env, None);
         assert!(nobody.github.token.is_none());
         assert_eq!(nobody.github.use_logged_in_user, Some(false));
+    }
+
+    #[test]
+    fn copilot_cli_env_overrides_use_platform_case_rules() {
+        let var = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
+        let inherited = [
+            var("SystemRoot", "system"),
+            var("Path", "parent path"),
+            var("COPILOT_HOME", "parent home"),
+        ];
+        let overrides = [
+            ("PATH".to_owned(), OsString::from("child path")),
+            ("COPILOT_HOME".to_owned(), OsString::from("child home")),
+        ];
+        let mut expected = vec![var("SystemRoot", "system")];
+        if !cfg!(windows) {
+            expected.push(var("Path", "parent path"));
+        }
+        expected.extend([var("PATH", "child path"), var("COPILOT_HOME", "child home")]);
+        assert_eq!(env_with_overrides(inherited, &overrides), expected);
     }
 
     #[test]
