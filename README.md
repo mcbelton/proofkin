@@ -1976,8 +1976,10 @@ ship after ok pr @alice:shop
   folder's agent report a head ready as soon as GitHub reports `CLEAN`, so while the ready
   head's checks haven't started or finished, the boss checks it again every 30 seconds for
   up to 30 minutes and merges once they pass. It stops waiting when the step stops, the
-  plan is cancelled or the head changes. If a check fails, or none starts in that time, it
-  leaves the merge to you and says why. Older
+  plan is cancelled or the head changes. If a check fails, it leaves the merge to you and
+  says why. It does the same if after 30 minutes no check has started, the checks are
+  still running or GitHub still doesn't call the pull request clean and mergeable, for
+  example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review

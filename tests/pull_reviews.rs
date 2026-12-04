@@ -2054,6 +2054,30 @@ fn the_boss_leaves_a_ready_head_to_the_owner_if_its_check_fails_or_none_starts_i
 }
 
 #[test]
+fn the_boss_leaves_a_ready_head_to_the_owner_if_its_check_does_not_finish_in_time() {
+    with_fake_gh(
+        "the_boss_leaves_a_ready_head_to_the_owner_if_its_check_does_not_finish_in_time",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            // The ready head's check started, but it is still running when the wait ends.
+            f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: Duration::from_secs(1),
+            };
+            let short = f.signed[..7].to_owned();
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            run.says("merges it once it's green").await;
+            let reason = format!("GitHub checks on `{short}` didn't finish in 1 second");
+            f.waits_for_owner(run, &format!("the boss left the merge to you: {reason}"))
+                .await;
+            assert!(f.calls("BossPullRequestFailedChecks").len() >= 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_head_change_ends_the_boss_wait_for_checks_on_a_ready_head() {
     with_fake_gh(
         "a_head_change_ends_the_boss_wait_for_checks_on_a_ready_head",
