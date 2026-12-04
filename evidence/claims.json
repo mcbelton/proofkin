@@ -1477,6 +1477,7 @@
       "tests": [
         "lib::llm::copilot::mcp_results_reach_the_model_in_an_envelope",
         "lib::llm::copilot::mcp_calls_only_reach_the_tasks_servers_and_allowed_tools",
+        "lib::llm::copilot::a_tasks_session_options_carry_its_tools_policy_sandbox_hooks_servers_and_models",
         "lib::mcp::servers_are_validated_and_secrets_never_listed",
         "bridge::claude_tool_policy_confines_paths_and_tools"
       ],
@@ -1528,8 +1529,32 @@
     {
       "id": "COP-1",
       "area": "providers",
-      "claim": "A Copilot CLI that updated itself past the protocol this build's Copilot SDK speaks doesn't take Copilot down: agents use the newest earlier version the CLI keeps in its package cache that speaks it, and say so; with none (or when COPILOT_CLI_PATH names the CLI), the error says which protocols differ and how to fix it, and doctor checks the protocol rather than trusting the version.",
-      "tests": ["lib::llm::copilot::earlier_cli_versions_kept_after_an_update_are_found_newest_first"]
+      "claim": "A Copilot CLI that speaks the protocol this build's Copilot SDK speaks (v4) is used as it is. One that updated itself past it doesn't take Copilot down: agents use the newest earlier version the CLI keeps in its package cache that speaks it, and say so; with none (or when COPILOT_CLI_PATH names the CLI), the error says which protocols differ and how to fix it. A CLI that fails for another reason isn't replaced, and the error names it. Doctor checks the protocol rather than trusting the version: it says the CLI agents would use speaks v4 as this build does, or which one they use instead and why.",
+      "tests": [
+        "lib::llm::copilot::earlier_cli_versions_kept_after_an_update_are_found_newest_first",
+        "lib::llm::copilot::a_copilot_cli_that_speaks_this_builds_protocol_is_used_as_it_is",
+        "lib::llm::copilot::a_newer_copilot_cli_gives_way_to_the_newest_version_it_keeps_that_speaks_v4",
+        "lib::llm::copilot::doctor_says_the_copilot_cli_speaks_protocol_v4_as_this_build_does_or_what_it_uses"
+      ]
+    },
+    {
+      "id": "COP-3",
+      "area": "providers",
+      "claim": "A Copilot CLI older than the protocol this build speaks (v3, such as one COPILOT_CLI_PATH pins to 1.0.112) doesn't take Copilot down: agents try the default Copilot CLI (copilot on PATH), then the versions the CLI keeps, newest first, and use the first that speaks v4, saying which one and that the pin can go (remove COPILOT_CLI_PATH, or once the CLI is on PATH); with none, the error says which protocols differ and what to do: update the Copilot CLI (npm install -g @github/copilot@latest or winget upgrade GitHub.Copilot), or remove COPILOT_CLI_PATH when it pins one.",
+      "tests": [
+        "lib::llm::copilot::an_older_copilot_cli_gives_way_to_the_default_or_a_kept_one_that_speaks_v4",
+        "lib::llm::copilot::an_older_copilot_cli_with_no_other_here_that_speaks_v4_fails_saying_how_to_update"
+      ]
+    },
+    {
+      "id": "COP-4",
+      "area": "providers",
+      "claim": "Copilot runs on the copilot-sdk 2.0 crate (protocol v4) with the settings it had before: a task's session is offered only the built-in tools of its access (none for a chat question) and its MCP servers' allowed tools, its access policy decides every permission request, shell commands at full access run in the offline OS sandbox with its denied paths, the repository's own hooks (.github/hooks/) never run while Proofkin's patch checks and MCP result envelope do, and it gets the task's MCP servers, model, allowed models and effort. The CLI runs as a child process signed in only with the agent's token, never as the machine's signed-in user and without the credential variables it would inherit.",
+      "tests": [
+        "lib::llm::copilot::a_tasks_session_options_carry_its_tools_policy_sandbox_hooks_servers_and_models",
+        "lib::llm::copilot::a_copilot_client_runs_the_chosen_cli_signed_in_only_as_the_agents_account",
+        "lib::llm::copilot::copilot_cli_env_overrides_use_platform_case_rules"
+      ]
     },
     {
       "id": "COP-2",

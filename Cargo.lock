@@ -707,6 +707,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "copilot-sdk"
+version = "2.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8382c5815f3d956faf6e8c9c636f13953cf9d34c410c7eccefe2bef775ec683"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "indexmap",
+ "libc",
+ "openssl",
+ "parking_lot",
+ "regex",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "ureq",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
 name = "cordyceps"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1336,38 +1369,6 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
-]
-
-[[package]]
-name = "github-copilot-sdk"
-version = "1.0.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19fa7ec6eaa151fed103549955d4d09bdb42dc687621b1b0a8cb66971307f015"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "flate2",
- "futures-util",
- "getrandom 0.4.3",
- "http",
- "indexmap",
- "openssl",
- "parking_lot",
- "regex",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "ureq",
- "uuid",
- "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]
@@ -3084,10 +3085,10 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "copilot-sdk",
  "data-encoding",
  "flate2",
  "futures-util",
- "github-copilot-sdk",
  "iroh",
  "keyring",
  "libc",
