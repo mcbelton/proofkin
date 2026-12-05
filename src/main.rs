@@ -727,6 +727,21 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Set your Teams status message while you are away, or stop (off by default). While you
+    /// are away, the agent sets it to "Out until <date>. My AI stand-in answers what it can."
+    /// ("Out." when the end isn't known), expiring at the end of your absence when that is
+    /// known, but only when you have no status message of your own. When you are back, it
+    /// clears the message if it is still its own; a message you set is never touched.
+    #[command(after_help = "\
+examples:
+  proofkin standin status-message on --profile alice
+  proofkin standin status-message off --profile alice")]
+    StatusMessage {
+        #[arg(value_enum)]
+        state: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Set how the stand-in's replies are labeled. If the trimmed label doesn't end with
     /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the
     /// display name of your Work IQ account, or else the profile's name.
@@ -3485,6 +3500,23 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
             })?;
             println!("profile '{}': away is {}", profile.name, state.describe());
             println!("the stand-in {}", standin.activity_in(&profile));
+        }
+        StandinCommand::StatusMessage { state, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.status_message = state == Switch::On;
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': status-message is {}",
+                profile.name,
+                standin.describe_status_message(&profile)
+            );
+            if state == Switch::Off {
+                println!(
+                    "while it runs, the agent clears the status message it set within a minute, \
+                     if it is still its own"
+                );
+            }
         }
         StandinCommand::Label { text, profile } => {
             let (profile, standin) = change_standin(&profile, |standin| standin.set_label(&text))?;

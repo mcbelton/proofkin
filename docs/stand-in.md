@@ -700,6 +700,7 @@ Kept, on the owner's machine only:
 | --- | --- | --- | --- | --- |
 | The owner's configuration (`standin.json`) | What to answer, for whom, and how | The owner's profile | Until the owner changes it | The owner |
 | What was last read of the Outlook automatic replies (`standin-away.json`): their status, the schedule's start and end, when they were read, and since when and why reads fail | Whether the owner is away, and until when | Owner-only file in the owner's profile | Until the next read replaces it | The owner |
+| The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model and the time | Accountability for every decision, and the digest | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner | The owner answers them when back | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
 | A checkpoint per chat and channel: IDs and times only | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
@@ -832,7 +833,8 @@ What the unit tests prove:
   file ([#835](https://github.com/mcbelton/proofkin/issues/835); the claim STAND-5 in
   `evidence/claims.json` names these tests, in `src/standin/away.rs`), and the status message:
   set only when the owner has none, and cleared only while it is still the stand-in's own
-  ([#836](https://github.com/mcbelton/proofkin/issues/836));
+  ([#836](https://github.com/mcbelton/proofkin/issues/836); the claim STAND-STATUS names these
+  tests);
 - that the watcher finds exactly the questions to the owner (only @mentions in group and
   meeting chats), skips messages the owner has read, keeps its checkpoints and keeps nothing
   else, polls at the rate for working hours and outside them, reads at most 5 pages a poll,

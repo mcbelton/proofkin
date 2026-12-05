@@ -76,8 +76,8 @@ pub enum Purpose {
         run: Option<String>,
         step: Option<String>,
     },
-    /// The stand-in's reads (docs/stand-in.md): its own daily budget counts them, not the
-    /// profile's.
+    /// The stand-in's calls (docs/stand-in.md): its reads, and its Teams status message. Its
+    /// own daily budget counts them, not the profile's.
     StandIn,
 }
 

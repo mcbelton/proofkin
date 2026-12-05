@@ -4579,9 +4579,10 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
+| `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
 | `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
 | `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
 | `proofkin standin audience --allow <people> --profile P` | Answers only these people |
@@ -4683,6 +4684,21 @@ your page: nothing of the log goes to peers.
   and `show` says whether you count as away, why and until when. These reads count toward the
   stand-in's own daily Work IQ budget (600 calls), not the profile's. `away on` and
   `away off` override the automatic replies, and nothing is read then.
+- **Status message.** With `status-message on` (off by default), while the stand-in is on and
+  you count as away (by your automatic replies or `away on`), the agent sets your Teams status
+  message to "Out until Dec 16. My AI stand-in answers what it can.", or "Out. My AI stand-in
+  answers what it can." when the absence has no end date, expiring at the end of the absence
+  when that is known (`do_action /me/presence/setStatusMessage`). It reads your presence first
+  (`fetch /me/presence`) and sets its message only when you have none: a message of your own
+  is never replaced, and it looks again 15 minutes later. When you are back, or the stand-in
+  or `status-message` is turned off, it reads your presence again and clears the message only
+  if it is still the one it set; if you changed it, it leaves yours as it is. A failed call is
+  tried again 15 minutes later. The agent logs every change ("stand-in: set your Teams status
+  message to ...", "stand-in: cleared your Teams status message, as you are back"), and these
+  calls count toward the stand-in's own daily Work IQ budget. Proofkin keeps only its own
+  message and when it set it, in the profile's owner-only `standin-status.json`: never your
+  presence or your own message, which are neither kept nor logged. Tests with a fake Work IQ
+  prove it (claim STAND-STATUS in `evidence/claims.json`).
 - **When a read fails** (Work IQ can't be reached, refuses the call, or answers something
   Proofkin can't read), what was last read still holds, for up to an hour after that read:
   `show` says since when reads fail, why, and until when it holds, and the agent logs it. After
@@ -4854,12 +4870,12 @@ your page: nothing of the log goes to peers.
   everyone, has no escalation contact and no topics, never answers the subjects above,
   replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, its
   askers may only get Microsoft 365 content labeled `General` or `Public`, it uses the
-  profile's default model and the built-in instructions (no stand-in agent), and its log
-  keeps a question 30 days. `show` and `never list`
-  don't write the file.
+  profile's default model and the built-in instructions (no stand-in agent), its log
+  keeps a question 30 days, and it leaves your Teams status message alone. `show` and
+  `never list` don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
-  the fields this version doesn't know (like `channels` and `status_message`), so a later
-  version's settings survive.
+  the fields this version doesn't know (like `channels`), so a later version's settings
+  survive.
 
 ## Security model
 
