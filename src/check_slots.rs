@@ -389,14 +389,15 @@ impl CheckSlots {
         }
     }
 
-    /// Dropping this future leaves at most an unlocked ticket for the next waiter to reap.
+    #[cfg(test)]
     pub async fn acquire(&self, on_wait: impl FnMut(SlotWait)) -> Result<Slot> {
         self.acquire_for(None, on_wait).await
     }
 
-    /// Like [`Self::acquire`], for a check running in `check_dir`: when first in line, it also
-    /// waits while the machine is short of memory, of free space on the volume of the Proofkin
-    /// home or of `check_dir`, or of processor time. `on_wait` hears each new reason to wait.
+    /// Dropping this future leaves at most an unlocked ticket for the next waiter to reap.
+    /// When first in line, it waits while the machine is short of memory, of free space on
+    /// the volume of the Proofkin home or of `check_dir`, or of processor time. `on_wait`
+    /// hears each new reason to wait.
     pub async fn acquire_for(
         &self,
         check_dir: Option<&Path>,
@@ -854,7 +855,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let worktrees = root.path().join("worktrees");
         let cache = worktrees.join("app").join("boss").join(".cache");
-        let minutes_ago = |minutes| SystemTime::now() - Duration::from_secs(minutes * 60);
+        let minutes_ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
         let mut busy = None;
         for (number, used) in [(1, 30), (2, 10), (3, 20), (4, 40)] {
             fs::create_dir_all(cache.join(number.to_string())).unwrap();
