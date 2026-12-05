@@ -416,6 +416,18 @@ pub struct ProfileConfig {
     /// Microsoft Dev Tunnel's (`proofkin ui hosts`, see [`crate::ui::hosts`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_hosts: Vec<String>,
+    /// The allowed hosts that take the web UI's link alone, without a GitHub sign-in
+    /// (`proofkin ui hosts add --no-github-sign-in`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_hosts_link_only: Vec<String>,
+    /// The client ID of the GitHub OAuth app (with Device Flow on) that tabs at an allowed
+    /// host sign in with (`proofkin ui github-app`, see [`crate::ui::hosts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_github_client_id: Option<String>,
+    /// GitHub accounts that may sign in to the web UI at an allowed host besides the
+    /// profile's own (`proofkin ui github-users add`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_github_accounts: Vec<String>,
 }
 
 /// Held while an agent runs with a profile, so a profile runs in one agent at a
@@ -760,18 +772,44 @@ impl Profile {
         profile.write_config()
     }
 
-    /// Lets the web UI answer requests for `host` too (see [`crate::ui::hosts`]): the host as
-    /// saved, and whether it is new.
-    pub fn add_ui_host(&self, host: &str) -> Result<(String, bool)> {
+    /// Lets the web UI answer requests for `host` too (see [`crate::ui::hosts`]), where tabs
+    /// sign in with GitHub, or with the link alone if `link_only`: the host as saved, and
+    /// what changed.
+    pub fn add_ui_host(
+        &self,
+        host: &str,
+        link_only: bool,
+    ) -> Result<(String, crate::ui::hosts::HostChange)> {
+        use crate::ui::hosts::HostChange;
+
         let host = crate::ui::hosts::parse(host)?;
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
-        if profile.config.ui_hosts.contains(&host) {
-            return Ok((host, false));
+        let config = &mut profile.config;
+        let known = config.ui_hosts.contains(&host);
+        let was_link_only = config
+            .ui_hosts_link_only
+            .iter()
+            .any(|kept| kept.eq_ignore_ascii_case(&host));
+        if known && was_link_only == link_only {
+            return Ok((host, HostChange::Unchanged));
         }
-        profile.config.ui_hosts.push(host.clone());
+        if !known {
+            config.ui_hosts.push(host.clone());
+        }
+        config
+            .ui_hosts_link_only
+            .retain(|kept| !kept.eq_ignore_ascii_case(&host));
+        if link_only {
+            config.ui_hosts_link_only.push(host.clone());
+        }
         profile.write_config()?;
-        Ok((host, true))
+        let change = if known {
+            HostChange::Changed
+        } else {
+            HostChange::Added
+        };
+        Ok((host, change))
     }
 
     /// The web UI stops answering requests for `host`; false if it didn't.
@@ -787,8 +825,73 @@ impl Profile {
         if profile.config.ui_hosts.len() == before {
             return Ok(false);
         }
+        profile
+            .config
+            .ui_hosts_link_only
+            .retain(|kept| !kept.eq_ignore_ascii_case(host));
         profile.write_config()?;
         Ok(true)
+    }
+
+    /// Sets (or with `None` clears) the client ID of the GitHub OAuth app that tabs at an
+    /// allowed host sign in with; the ID as saved.
+    pub fn set_ui_github_client_id(&self, client_id: Option<&str>) -> Result<Option<String>> {
+        let client_id = client_id
+            .map(crate::ui::hosts::parse_client_id)
+            .transpose()?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.ui_github_client_id = client_id.clone();
+        profile.write_config()?;
+        Ok(client_id)
+    }
+
+    /// Lets GitHub account `login` sign in to the web UI at an allowed host: the login as
+    /// saved, and whether it is new.
+    pub fn allow_ui_github_account(&self, login: &str) -> Result<(String, bool)> {
+        let login = crate::ui::hosts::parse_login(login)?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let accounts = &mut profile.config.ui_github_accounts;
+        if accounts
+            .iter()
+            .any(|kept| kept.eq_ignore_ascii_case(&login))
+        {
+            return Ok((login, false));
+        }
+        accounts.push(login.clone());
+        profile.write_config()?;
+        Ok((login, true))
+    }
+
+    /// GitHub account `login` may no longer sign in to the web UI (unless it is the profile's
+    /// own); false if it wasn't one the owner added.
+    pub fn remove_ui_github_account(&self, login: &str) -> Result<bool> {
+        let login = login.trim().trim_start_matches('@');
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let accounts = &mut profile.config.ui_github_accounts;
+        let before = accounts.len();
+        accounts.retain(|kept| !kept.eq_ignore_ascii_case(login));
+        if accounts.len() == before {
+            return Ok(false);
+        }
+        profile.write_config()?;
+        Ok(true)
+    }
+
+    /// The login of the profile's GitHub account on github.com, the one Proofkin uses (a
+    /// digital worker's owner's), if it has one.
+    pub fn github_com_user(&self) -> Option<String> {
+        if self.config.owner.is_some() {
+            return self.account_profile().ok()?.github_com_user();
+        }
+        match self.config.github.as_ref()? {
+            GithubAuth::Gh { user, host } if host.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) => {
+                Some(user.clone())
+            }
+            GithubAuth::Gh { .. } => None,
+        }
     }
 
     fn write_config(&self) -> Result<()> {

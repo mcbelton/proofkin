@@ -3677,9 +3677,11 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--ui-port <PORT>` | reuse the profile port | Port for the web UI on 127.0.0.1 (needs `--ui`); `0` picks a free port |
 | `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
 | `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its current link |
-| `proofkin open --print --host <HOST> --profile <NAME>` | | Print the link through a host the web UI also answers at (`https://<HOST>/#t=…`); refuses a host that isn't allowed |
+| `proofkin open --print --host <HOST> --profile <NAME>` | | Print the web UI's address through a host it also answers at: `https://<HOST>/`, where tabs sign in with GitHub, or the link `https://<HOST>/#t=…` for a host added with `--no-github-sign-in`; refuses a host that isn't allowed |
 | `proofkin open --sign-out --profile <NAME>` | | Sign out every tab for the profile and report how many sign-ins were forgotten |
-| `proofkin ui hosts add\|remove\|list <HOST> --profile <NAME>` | none | Exact host names the web UI also answers at, such as a private Dev Tunnel's ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
+| `proofkin ui hosts add\|remove\|list <HOST> [--no-github-sign-in] --profile <NAME>` | none | Exact host names the web UI also answers at, such as a private Dev Tunnel's ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
+| `proofkin ui github-app [<CLIENT_ID>\|--clear] --profile <NAME>` | none | The GitHub OAuth app tabs at those hosts sign in with (device flow, no secret); without an ID it prints the current one |
+| `proofkin ui github-users add\|remove\|list [<LOGIN>] --profile <NAME>` | the profile's own github.com account | GitHub accounts that may sign in there besides the profile's own |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
@@ -3688,7 +3690,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -4227,7 +4229,8 @@ on Unix). It is not logged or printed to redirected startup output. The agent re
 `ui-link` on normal shutdown; if a crash leaves it behind, `proofkin open` checks the
 link with the agent before opening or printing it. Requests whose `Host` isn't
 `127.0.0.1`/`localhost`, or a host you allowed with `proofkin ui hosts add`, are refused
-with `403 forbidden host` (DNS-rebinding defense). Pages use a strict
+with `403 forbidden host` (DNS-rebinding defense). At an allowed host a tab signs in with
+GitHub instead of the link (see below). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
 
@@ -4235,25 +4238,74 @@ Press Ctrl+C in the terminal to stop the agent.
 
 To open the web UI from another device over the internet, forward its port with a
 private [Microsoft Dev Tunnel](https://learn.microsoft.com/azure/developer/dev-tunnels/)
-and allow the tunnel's host name:
+and allow the tunnel's host name. Two layers then stand between the internet and your
+agent: the tunnel, which only your own Microsoft or GitHub account can open, and a GitHub
+sign-in at the page, which only the GitHub accounts you allow pass. A leaked address or a
+tunnel made public by mistake still meets the sign-in.
+
+First register a GitHub OAuth app for the sign-in, once per profile (or share one):
+
+1. Open [github.com/settings/applications/new](https://github.com/settings/applications/new)
+   (or **Settings** › **Developer settings** › **OAuth Apps** › **New OAuth App**).
+2. Give it any name and homepage, and any callback URL, such as `http://127.0.0.1/`: the
+   sign-in never redirects, so the tunnel's host name may change.
+3. Check **Enable Device Flow** and register it.
+4. Copy its **Client ID**. Don't generate a client secret: the sign-in needs none, and asks
+   for no scopes.
 
 ```powershell
+proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   # the app's Client ID
 proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel's host stays the same
+devtunnel user login -g                      # sign in to Dev Tunnels with your GitHub account
 devtunnel host -p 7420                       # private: never add --allow-anonymous
 proofkin ui hosts add abc123-7420.usw2.devtunnels.ms --profile boss
-proofkin open --print --host abc123-7420.usw2.devtunnels.ms --profile boss
-# https://abc123-7420.usw2.devtunnels.ms/#t=3f9c…   open this on the other device
+# open https://abc123-7420.usw2.devtunnels.ms/ on the other device and sign in with GitHub
 ```
+
+The page explains why it asks, shows a code and a link to `github.com/login/device`: enter
+the code there, approve as the GitHub account the profile uses, and the tab opens by
+itself. The agent asks GitHub for the code, polls GitHub until it is entered (at the pace
+GitHub asks for), reads which account signed in (`GET /user`, which needs no scope) and
+drops GitHub's token: it is never saved, logged or sent to the page. Only these accounts
+get in:
+
+- the profile's own github.com account, the one Proofkin uses (a digital worker's owner's);
+- accounts you add with `proofkin ui github-users add <LOGIN> --profile boss`.
+  `proofkin ui github-users remove <LOGIN>` takes one away again, signing out its tabs
+  within seconds, and `proofkin ui github-users list` shows the accounts.
+
+`proofkin ui github-app --profile boss` prints the client ID, and `--clear` removes it. A
+running agent picks up each change within seconds.
+
+Any other account is refused, and the feed names it with the command that would allow it.
+After a refusal new sign-ins wait 30 seconds, twice as long after each one more, up to 15
+minutes. A GitHub sign-in lasts until its tab closes, 12 hours at most, and opens only the
+host it was made at. There the agent's link opens nothing, and without a client ID nothing
+does: the page says how to set one up. To have a host take the link alone instead, as on
+this computer, add it with `--no-github-sign-in` (for example a private tunnel whose edge
+already checks who you are) and open the link that
+`proofkin open --print --host <HOST> --profile boss` prints (`https://<HOST>/#t=…`).
+`proofkin ui hosts list` and **This agent** › **Web UI** say which hosts need the GitHub
+sign-in and which take the link alone; adding a host again with or without
+`--no-github-sign-in` switches it.
 
 Use it safely:
 
-- **Keep the tunnel private**, so only your Microsoft or GitHub account can open it. Never
-  host it with `--allow-anonymous`: then anyone with the address reaches the page, and only
-  the link token stands in their way.
-- **The link token rotates** each time the agent restarts: print the link again with
-  `proofkin open --print --host …`. Tabs already signed in stay signed in.
+- **Keep the tunnel private**: sign in with `devtunnel user login -g` (or `devtunnel user
+  login` for a Microsoft account) and host it without access options, so only your account
+  can open it. Never host it with `--allow-anonymous`: then anyone with the address reaches
+  the page, and only the GitHub sign-in (or, with `--no-github-sign-in`, the link token)
+  stands in their way.
+- **Enter this code only for a sign-in you started yourself, on this device.** Anyone
+  who gets you to enter their code at GitHub signs in to this agent as you. If you see
+  `@login signed in to the web UI with GitHub at <host>` in the feed for a sign-in you
+  didn't make, use `proofkin ui hosts remove <HOST> --profile boss` to block access
+  at that host.
+- **The link token rotates** each time the agent restarts: at a host added with
+  `--no-github-sign-in`, print the link again with `proofkin open --print --host …`. Tabs
+  already signed in stay signed in.
 - **Sign out every tab** with `proofkin open --sign-out --profile boss`, for example after
-  using a device you don't own.
+  using a device you don't own. GitHub sign-ins end too.
 - **Remove the host when you're done**: `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
   --profile boss`, or **Remove** next to it under **This agent** › **Web UI**.
   `proofkin ui hosts list --profile boss` shows the hosts allowed.
@@ -4261,8 +4313,8 @@ Use it safely:
 Each host is one exact name, saved with the profile: no wildcards, IP addresses or ranges,
 and a port only if you give one (then only requests naming that port match). Case doesn't
 matter. A running agent picks up a change within seconds. Every other host is still
-refused. The UI still listens on `127.0.0.1` only, and every tab still needs the link or its
-own sign-in. MCP, A2A and the agent card (see below) never answer at these hosts. While a
+refused. The UI still listens on `127.0.0.1` only, and every tab still needs its own
+sign-in. MCP, A2A and the agent card (see below) never answer at these hosts. While a
 host is allowed, **This agent** › **Web UI** shows it, and the feed says so when the agent
 starts.
 
@@ -4820,6 +4872,14 @@ your page: nothing of the log goes to peers.
 - The web UI answers only requests whose `Host` is `127.0.0.1`/`localhost` with its port, or
   an exact host the owner allowed with `proofkin ui hosts add` (for a private Dev Tunnel);
   everything else gets `403`. MCP, A2A and the agent card answer only at loopback.
+- At an allowed host a tab needs a GitHub sign-in (OAuth device flow with the profile's own
+  client ID, no scopes) by the profile's own github.com account or one the owner added; the
+  link and its sessions open nothing there, unless the host was added with
+  `--no-github-sign-in`. GitHub's token is used once to read the login and dropped, never
+  saved, logged or sent to the page. The session it makes is kept like the link's (hash
+  only), opens only that host, and ends after 12 hours, when its account is removed, or
+  with `proofkin open --sign-out`. Refused accounts are named in the feed, and each refusal
+  makes new sign-ins wait longer (30 seconds, doubling up to 15 minutes).
 
 - `proofkin --upgrade` trusts the public GitHub releases of the repository that built
   the binary. It downloads over HTTPS and checks the archive against the release's

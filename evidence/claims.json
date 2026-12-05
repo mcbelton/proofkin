@@ -2680,12 +2680,33 @@
     {
       "id": "UI-11",
       "area": "web ui",
-      "claim": "The owner can let the web UI answer at exact host names too, such as a private Microsoft Dev Tunnel's (issue #942): proofkin ui hosts add|remove|list --profile P saves them with the profile, refusing wildcards, IP addresses and ranges, URLs, a trailing dot and anything else that isn't a host name with an optional port, and a running agent picks a change up within seconds. A request whose Host is an allowed host, compared exactly ignoring case and with a port only when one was given, reaches the web UI, still only with the link's token or a session; every other non-loopback host (another devtunnels.ms host, the host with another port or a trailing dot) is still refused with 403 forbidden host, loopback still works, and MCP, A2A and the agent card answer only at loopback. proofkin open --print --host H prints https://H/#t=... for an allowed host and refuses any other. While a host is allowed, This agent's Web UI fact shows it with Remove (confirmed; its button says Removing... while the request runs), and the feed says so once when the agent starts.",
+      "claim": "The owner can let the web UI answer at exact host names too, such as a private Microsoft Dev Tunnel's (issue #942): proofkin ui hosts add|remove|list --profile P saves them with the profile, refusing wildcards, IP addresses and ranges, URLs, a trailing dot and anything else that isn't a host name with an optional port, and a running agent picks a change up within seconds. A request whose Host is an allowed host, compared exactly ignoring case and with a port only when one was given, reaches the web UI; at a host added with --no-github-sign-in, still only with the link's token or a session (see UI-12 for the others); every other non-loopback host (another devtunnels.ms host, the host with another port or a trailing dot) is still refused with 403 forbidden host, loopback still works, and MCP, A2A and the agent card answer only at loopback. proofkin open --print --host H prints https://H/#t=... for an allowed host added with --no-github-sign-in and refuses any host not allowed. While a host is allowed, This agent's Web UI fact shows it with Remove (confirmed; its button says Removing... while the request runs), marking one that takes the link instead of a GitHub sign-in, and the feed says so once when the agent starts.",
       "tests": [
         "ui::ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_host",
         "ui::this_agent_shows_the_allowed_web_ui_hosts_each_with_remove",
         "lib::ui::hosts::a_ui_host_is_one_exact_host_name_with_an_optional_port",
         "lib::ui::hosts::an_allowed_host_matches_exactly_ignoring_case_and_only_with_its_own_port"
+      ]
+    },
+    {
+      "id": "UI-12",
+      "area": "web ui",
+      "claim": "At an allowed host that isn't loopback, a tab signs in with GitHub (issue #944, part 1): GitHub's OAuth device flow with the profile's client ID (proofkin ui github-app CLIENT_ID), where the page shows the code and GitHub's address and the agent polls GitHub at its interval, slower after slow_down. With the token the agent reads only the account's login (GET /user), then drops it: no file, answer, feed item or output holds it, and the page never sees GitHub's device code. Only the profile's own github.com account and those the owner adds (proofkin ui github-users add|remove LOGIN) get a session, which opens only that host, for 12 hours at most, ends at once when its account is removed or every tab is signed out, and never opens loopback; any other account is refused with 403, named in the feed with how to allow it, and the next sign-in must wait (429), longer after each refusal up to 15 minutes. There, the link and the sessions it makes open nothing (401); without a client ID nothing does, and the answer says how to set one up or to add the host with --no-github-sign-in. Loopback still takes the link alone. A sign-in can be followed only at the host it began at, and its session is answered once with Cache-Control no-store.",
+      "tests": [
+        "ui::a_tab_at_an_allowed_host_signs_in_with_github_only_as_an_allowed_account_and_no_token_is_kept",
+        "lib::ui::sessions::a_github_session_opens_only_its_host_for_an_allowed_account_and_for_twelve_hours",
+        "lib::ui::hosts::a_host_needs_a_github_sign_in_by_an_allowed_account_unless_added_to_take_the_link",
+        "lib::ui::github_sign_in::each_refused_account_makes_new_sign_ins_wait_longer_up_to_fifteen_minutes",
+        "lib::ui::github_sign_in::github_errors_say_what_to_do"
+      ]
+    },
+    {
+      "id": "UI-13",
+      "area": "web ui",
+      "claim": "The owner sets up the web UI's GitHub sign-in from the CLI (issue #944, part 2): proofkin ui github-app [CLIENT_ID|--clear] --profile P shows, saves or clears the OAuth app's client ID, refusing a client secret and anything else that isn't a client ID; proofkin ui github-users add|remove|list --profile P adds and removes the accounts that may sign in besides the profile's own (once each whatever their case; the profile's own stays; one never added is refused) and lists them, saying when no client ID is set; proofkin ui hosts add H --no-github-sign-in makes a host take the link alone, adding it again without the flag brings the sign-in back, removing it forgets how, and proofkin ui hosts list says which each host takes. The page a tab sees at a host that needs the sign-in says why (only the owner's GitHub accounts may use this agent from another device), what happens next, and on Sign in with GitHub shows the code with a link to github.com/login/device that opens in a new tab, moving focus to it. A warning before the code says to enter it only for a sign-in you started yourself on this device and why; the warning also describes the link. The page polls the agent every 2 seconds, through an unreachable answer too, shows the agent's refusals and setup errors in its words, Cancel ends the sign-in and returns focus, and a signed-in tab keeps its session for the tab only and reloads. Its ids are unique on the page.",
+      "tests": [
+        "ui::the_github_sign_in_settings_are_changed_and_listed_from_the_cli",
+        "ui::the_github_sign_in_page_shows_the_code_where_to_enter_it_and_why"
       ]
     },
     {

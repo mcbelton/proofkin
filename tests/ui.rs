@@ -8582,6 +8582,17 @@ impl TrackerFixture {
     }
 
     async fn start_ui(&self, settle_secs: &str) -> (tokio::process::Child, u16, String) {
+        let (child, port, token, _) = self
+            .start_ui_with(&[("PROOFKIN_TRACKER_SETTLE_SECS", settle_secs)])
+            .await;
+        (child, port, token)
+    }
+
+    /// The agent with its web UI, started with `env`, and all it prints as it prints it.
+    async fn start_ui_with(
+        &self,
+        env: &[(&str, &str)],
+    ) -> (tokio::process::Child, u16, String, Arc<Mutex<String>>) {
         use std::process::Stdio;
 
         let mut child = self
@@ -8595,23 +8606,35 @@ impl TrackerFixture {
                 "--ui",
                 "--no-open",
             ])
-            .env("PROOFKIN_TRACKER_SETTLE_SECS", settle_secs)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        web_ui_ready(&mut lines).await;
+        let printed = Arc::new(Mutex::new(web_ui_ready(&mut lines).await));
         let link = std::fs::read_to_string(self.profile.ui_link_path()).unwrap();
         let (port, token) = link
             .strip_prefix("http://127.0.0.1:")
             .unwrap()
             .split_once("/#t=")
             .unwrap();
-        tokio::spawn(
-            async move { while lines.next_line().await.is_ok_and(|line| line.is_some()) {} },
-        );
-        (child, port.parse().unwrap(), token.to_owned())
+        let errors = BufReader::new(child.stderr.take().unwrap()).lines();
+        let out = printed.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                out.lock().unwrap().push_str(&format!("{line}\n"));
+            }
+        });
+        let out = printed.clone();
+        tokio::spawn(async move {
+            let mut errors = errors;
+            while let Ok(Some(line)) = errors.next_line().await {
+                out.lock().unwrap().push_str(&format!("{line}\n"));
+            }
+        });
+        (child, port.parse().unwrap(), token.to_owned(), printed)
     }
 }
 
@@ -8799,18 +8822,25 @@ async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_hos
     assert!(error.contains("doesn't answer at"), "{error}");
     assert!(error.contains("proofkin ui hosts add"), "{error}");
 
-    let (ok, added, error) = cli(&["ui", "hosts", "add", "ABC123-7420.usw2.DevTunnels.ms"]).await;
+    let (ok, added, error) = cli(&[
+        "ui",
+        "hosts",
+        "add",
+        "ABC123-7420.usw2.DevTunnels.ms",
+        "--no-github-sign-in",
+    ])
+    .await;
     assert!(ok, "{error}");
     assert!(
         added.contains(&format!("also answers at {tunnel}")),
         "{added}"
     );
     assert!(added.contains("never --allow-anonymous"), "{added}");
-    let (ok, again, _) = cli(&["ui", "hosts", "add", tunnel]).await;
+    let (ok, again, _) = cli(&["ui", "hosts", "add", tunnel, "--no-github-sign-in"]).await;
     assert!(ok);
     assert!(again.contains("already answers"), "{again}");
     let (_, listed, _) = cli(&["ui", "hosts", "list"]).await;
-    assert_eq!(listed.trim(), tunnel);
+    assert_eq!(listed.trim(), format!("{tunnel} (the link alone)"));
 
     // Enable integrations so the agent card is available on loopback.
     let (ok, _, error) = cli(&["connect"]).await;
@@ -8834,7 +8864,7 @@ async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_hos
     assert_eq!(notices[0]["level"], "warn");
     assert!(notices[0]["text"].as_str().unwrap().contains(tunnel));
 
-    // The allowed host works, in any case, still only with the link's token.
+    // The allowed host added to take the link works, in any case, only with the link's token.
     let upper = tunnel.to_ascii_uppercase();
     for host in [tunnel, upper.as_str()] {
         let page = request(port, "GET", "/", host, None, None).await;
@@ -8918,7 +8948,7 @@ async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_hos
         .unwrap_or_else(|_| panic!("{host} never answered {status}"));
     };
     let other = "box-7420.euw.devtunnels.ms";
-    let (ok, _, error) = cli(&["ui", "hosts", "add", other]).await;
+    let (ok, _, error) = cli(&["ui", "hosts", "add", other, "--no-github-sign-in"]).await;
     assert!(ok, "{error}");
     becomes(other, 200).await;
     let (ok, removed, error) = cli(&["ui", "hosts", "remove", other]).await;
@@ -8946,6 +8976,536 @@ async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_hos
         "{listed}"
     );
     child.kill().await.unwrap();
+}
+
+/// A fake GitHub: its OAuth device flow and its API's `/user`. Each code signs in as the
+/// account `next_login` named when it was asked for. Its first poll is pending, its second
+/// slows the polls down to 2 seconds, and its third gets a token.
+#[derive(Default)]
+struct FakeGithub {
+    next_login: Mutex<String>,
+    client_ids: Mutex<Vec<String>>,
+    /// By device code: the login it signs in as, and when each poll came.
+    codes: Mutex<std::collections::HashMap<String, (String, Vec<std::time::Instant>)>>,
+    /// The tokens it gave, and the login of each.
+    tokens: Mutex<Vec<(String, String)>>,
+    /// The `Authorization` of each request for `/user`.
+    user_auth: Mutex<Vec<String>>,
+}
+
+impl FakeGithub {
+    async fn start() -> (Arc<Self>, String) {
+        use axum::routing::{get, post};
+
+        let fake = Arc::new(Self::default());
+        let app = axum::Router::new()
+            .route("/login/device/code", post(Self::device_code))
+            .route("/login/oauth/access_token", post(Self::access_token))
+            .route("/user", get(Self::user))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (fake, url)
+    }
+
+    fn form(body: &str) -> std::collections::HashMap<String, String> {
+        body.split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.replace("%3A", ":")))
+            .collect()
+    }
+
+    async fn device_code(
+        axum::extract::State(fake): axum::extract::State<Arc<Self>>,
+        body: String,
+    ) -> axum::Json<Value> {
+        let form = Self::form(&body);
+        fake.client_ids
+            .lock()
+            .unwrap()
+            .push(form["client_id"].clone());
+        let mut codes = fake.codes.lock().unwrap();
+        let n = codes.len() + 1;
+        let login = fake.next_login.lock().unwrap().clone();
+        codes.insert(format!("device-{n}"), (login, Vec::new()));
+        axum::Json(json!({
+            "device_code": format!("device-{n}"),
+            "user_code": format!("ABCD-000{n}"),
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1,
+        }))
+    }
+
+    async fn access_token(
+        axum::extract::State(fake): axum::extract::State<Arc<Self>>,
+        body: String,
+    ) -> axum::Json<Value> {
+        let form = Self::form(&body);
+        assert_eq!(
+            form["grant_type"],
+            "urn:ietf:params:oauth:grant-type:device_code"
+        );
+        let mut codes = fake.codes.lock().unwrap();
+        let Some((login, polls)) = codes.get_mut(&form["device_code"]) else {
+            return axum::Json(json!({ "error": "incorrect_device_code" }));
+        };
+        polls.push(std::time::Instant::now());
+        axum::Json(match polls.len() {
+            1 => json!({ "error": "authorization_pending" }),
+            2 => json!({ "error": "slow_down", "interval": 2 }),
+            _ => {
+                let mut tokens = fake.tokens.lock().unwrap();
+                let token = format!("gho_FakeToken{}Never2Keep", tokens.len() + 1);
+                tokens.push((token.clone(), login.clone()));
+                json!({ "access_token": token, "token_type": "bearer", "scope": "" })
+            }
+        })
+    }
+
+    async fn user(
+        axum::extract::State(fake): axum::extract::State<Arc<Self>>,
+        headers: axum::http::HeaderMap,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        fake.user_auth.lock().unwrap().push(auth.clone());
+        let tokens = fake.tokens.lock().unwrap();
+        match tokens
+            .iter()
+            .find(|(token, _)| auth == format!("Bearer {token}"))
+        {
+            Some((_, login)) => (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({ "login": login, "id": 1 })),
+            ),
+            None => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({ "message": "Bad credentials" })),
+            ),
+        }
+    }
+}
+
+/// A GitHub sign-in at `host` as `login`, which a tab at another host can't follow: how it
+/// started, and how it ended.
+async fn sign_in_with_github(
+    port: u16,
+    host: &str,
+    github: &FakeGithub,
+    login: &str,
+) -> (Value, Response) {
+    login.clone_into(&mut github.next_login.lock().unwrap());
+    let started = request(port, "POST", "/api/sign-in/github", host, None, None).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    let path = format!("/api/sign-in/github/{}", started["flow"].as_str().unwrap());
+    let local = format!("127.0.0.1:{port}");
+    let elsewhere = request(port, "GET", &path, &local, None, None).await;
+    assert_eq!(elsewhere.status, 404, "{}", elsewhere.body);
+    let ended = tokio::time::timeout(wait(), async {
+        loop {
+            let res = request(port, "GET", &path, host, None, None).await;
+            if res.status != 200 || res.json()["state"] != "waiting" {
+                return res;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the sign-in ended");
+    (started, ended)
+}
+
+#[tokio::test]
+async fn a_tab_at_an_allowed_host_signs_in_with_github_only_as_an_allowed_account_and_no_token_is_kept()
+ {
+    let fixture = TrackerFixture::new(); // The profile's own GitHub account is alice.
+    let (github, github_url) = FakeGithub::start().await;
+    let cli = |args: &[&str]| {
+        let args = [args, &["--profile", "boss"]].concat();
+        let mut command = fixture.command(&args);
+        async move {
+            let out = tokio::time::timeout(wait(), command.output())
+                .await
+                .expect("the command finished")
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            (out.status.success(), stdout, stderr)
+        }
+    };
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+    let (ok, added, error) = cli(&["ui", "hosts", "add", tunnel]).await;
+    assert!(ok, "{error}");
+    assert!(added.contains("signs in with GitHub"), "{added}");
+    assert!(added.contains("no GitHub client ID yet"), "{added}");
+    let (mut child, port, token, printed) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "60"),
+            ("PROOFKIN_TEST_GITHUB_URL", &github_url),
+            ("PROOFKIN_TEST_GITHUB_API_URL", &github_url),
+        ])
+        .await;
+    let local = format!("127.0.0.1:{port}");
+    let mut answers = Vec::new();
+
+    // Without a client ID nothing opens the web UI at the tunnel, and it says how to set one up.
+    let method = request(port, "GET", "/api/sign-in", tunnel, None, None).await;
+    assert_eq!(method.json()["github"], true);
+    let setup = method.json()["error"].as_str().unwrap().to_owned();
+    for part in [
+        "no GitHub client ID",
+        "Enable Device Flow",
+        "proofkin ui github-app <CLIENT_ID> --profile boss",
+        "--no-github-sign-in",
+    ] {
+        assert!(setup.contains(part), "{part}: {setup}");
+    }
+    for bearer in [None, Some(token.as_str())] {
+        let refused = request(port, "GET", "/api/state", tunnel, bearer, None).await;
+        assert_eq!(refused.status, 403, "{}", refused.body);
+        assert_eq!(refused.json()["error"], setup.as_str());
+    }
+    let refused = request(port, "POST", "/api/sign-in/github", tunnel, None, None).await;
+    assert_eq!(refused.status, 403);
+    assert!(github.client_ids.lock().unwrap().is_empty());
+
+    // On this computer nothing changes: the link alone, or a session made with it.
+    let method = request(port, "GET", "/api/sign-in", &local, None, None).await;
+    assert_eq!(method.json(), json!({ "github": false }));
+    let link_session = new_ui_session(port, &token).await;
+    for bearer in [&token, &link_session] {
+        let state = request(port, "GET", "/api/state", &local, Some(bearer), None).await;
+        assert_eq!(state.status, 200);
+    }
+    let refused = request(port, "POST", "/api/sign-in/github", &local, None, None).await;
+    assert_eq!(refused.status, 400);
+
+    // With a client ID, the tunnel takes a GitHub sign-in only: not the link, nor its sessions.
+    let (ok, _, error) = cli(&["ui", "github-app", "Ov23liFakeClient1234"]).await;
+    assert!(ok, "{error}");
+    tokio::time::timeout(wait(), async {
+        while request(port, "GET", "/api/sign-in", tunnel, None, None)
+            .await
+            .json()
+            .get("error")
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the agent took the client ID");
+    for bearer in [&token, &link_session] {
+        let refused = request(port, "GET", "/api/state", tunnel, Some(bearer), None).await;
+        assert_eq!(refused.status, 401);
+        assert!(
+            refused.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains("sign in with GitHub"),
+            "{}",
+            refused.body
+        );
+    }
+    let refused = request(port, "POST", "/api/session", tunnel, Some(&token), None).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(
+        request(port, "GET", "/", tunnel, None, None).await.status,
+        200
+    );
+
+    // The profile's own account gets in, after the agent polled GitHub at its interval, then
+    // slower when GitHub said slow_down. The page never sees GitHub's device code.
+    let (started, ended) = sign_in_with_github(port, tunnel, &github, "alice").await;
+    assert_eq!(started["user_code"], "ABCD-0001");
+    assert_eq!(
+        started["verification_uri"],
+        "https://github.com/login/device"
+    );
+    assert!(started.get("device_code").is_none(), "{started}");
+    assert!(!started.to_string().contains("device-1"), "{started}");
+    assert_eq!(ended.status, 200, "{}", ended.body);
+    assert!(ended.headers.contains("cache-control: no-store"));
+    assert_eq!(ended.json()["login"], "alice");
+    let alice = ended.json()["session"].as_str().unwrap().to_owned();
+    answers.extend([started.to_string(), ended.body.clone()]);
+    let polls = github.codes.lock().unwrap()["device-1"].1.clone();
+    assert_eq!(polls.len(), 3);
+    assert!(
+        polls[1] - polls[0] >= Duration::from_millis(950),
+        "{polls:?}"
+    );
+    assert!(
+        polls[2] - polls[1] >= Duration::from_millis(1950),
+        "{polls:?}"
+    );
+    assert_eq!(
+        *github.client_ids.lock().unwrap(),
+        vec!["Ov23liFakeClient1234".to_owned()]
+    );
+    let state = request(port, "GET", "/api/state", tunnel, Some(&alice), None).await;
+    assert_eq!(state.status, 200);
+    answers.push(state.body);
+    // Its session opens only the tunnel, and makes no other.
+    let refused = request(port, "GET", "/api/state", &local, Some(&alice), None).await;
+    assert_eq!(refused.status, 401);
+    let refused = request(port, "POST", "/api/session", &local, Some(&alice), None).await;
+    assert_eq!(refused.status, 401);
+
+    // An account the owner adds gets in too; once removed, its tab is signed out.
+    let (ok, _, error) = cli(&["ui", "github-users", "add", "@bob"]).await;
+    assert!(ok, "{error}");
+    let (ok, listed, _) = cli(&["ui", "github-users", "list"]).await;
+    assert!(ok);
+    assert_eq!(listed, "@alice (the profile's own)\n@bob\n");
+    let (_, hosts, _) = cli(&["ui", "hosts", "list"]).await;
+    assert_eq!(hosts.trim_end(), format!("{tunnel} (GitHub sign-in)"));
+    let (_, ended) = sign_in_with_github(port, tunnel, &github, "bob").await;
+    assert_eq!(ended.status, 200, "{}", ended.body);
+    let bob = ended.json()["session"].as_str().unwrap().to_owned();
+    answers.push(ended.body);
+    let at_tunnel = |session: String| async move {
+        request(port, "GET", "/api/state", tunnel, Some(&session), None)
+            .await
+            .status
+    };
+    assert_eq!(at_tunnel(bob.clone()).await, 200);
+    let (ok, removed, error) = cli(&["ui", "github-users", "remove", "bob"]).await;
+    assert!(ok, "{error}");
+    assert!(removed.contains("may no longer sign in"), "{removed}");
+    tokio::time::timeout(wait(), async {
+        while at_tunnel(bob.clone()).await != 401 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("bob's tab was signed out");
+    assert_eq!(at_tunnel(alice.clone()).await, 200);
+
+    // Any other account is refused and named in the feed, and the next sign-in must wait.
+    let (_, ended) = sign_in_with_github(port, tunnel, &github, "mallory").await;
+    assert_eq!(ended.status, 403, "{}", ended.body);
+    assert!(
+        ended.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("@mallory may not use this agent's web UI"),
+        "{}",
+        ended.body
+    );
+    answers.push(ended.body);
+    let again = request(port, "POST", "/api/sign-in/github", tunnel, None, None).await;
+    assert_eq!(again.status, 429, "{}", again.body);
+    assert!(
+        again.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("try again in")
+    );
+    assert_eq!(github.client_ids.lock().unwrap().len(), 3);
+    let state = request(port, "GET", "/api/state", &local, Some(&token), None).await;
+    let feed = state.json()["feed"].as_array().unwrap().clone();
+    let said = |part: &str| {
+        feed.iter()
+            .find(|item| {
+                item["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(part))
+            })
+            .cloned()
+    };
+    let signed_in = format!("@alice signed in to the web UI with GitHub at {tunnel}");
+    assert!(said(&signed_in).is_some(), "{feed:?}");
+    let refusal = said("@mallory").expect("the feed names the refused account");
+    assert_eq!(refusal["level"], "warn");
+    let refusal = refusal["text"].as_str().unwrap();
+    assert!(refusal.contains("was refused"), "{refusal}");
+    assert!(
+        refusal.contains("proofkin ui github-users add mallory --profile boss"),
+        "{refusal}"
+    );
+    answers.push(state.body);
+
+    // GitHub's tokens went to /user once each and nowhere else: no file, answer or output
+    // has one.
+    let tokens: Vec<String> = github
+        .tokens
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(token, _)| token.clone())
+        .collect();
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(
+        *github.user_auth.lock().unwrap(),
+        tokens
+            .iter()
+            .map(|token| format!("Bearer {token}"))
+            .collect::<Vec<_>>()
+    );
+    let mut files = Vec::new();
+    let mut folders = vec![fixture.home.path().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    let sessions = fixture.profile.dir.join("ui-sessions.json");
+    assert!(files.contains(&sessions));
+    let saved = std::fs::read_to_string(&sessions).unwrap();
+    assert!(saved.contains(r#""login": "alice""#), "{saved}");
+    assert!(
+        !saved.contains(&alice),
+        "a session is saved only as its hash"
+    );
+    for token in &tokens {
+        for file in &files {
+            let text = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
+            assert!(!text.contains(token), "{} has a token", file.display());
+        }
+        for answer in &answers {
+            assert!(!answer.contains(token), "{answer}");
+        }
+        assert!(!printed.lock().unwrap().contains(token));
+    }
+
+    // At the tunnel, `proofkin open` gives its address, without the link; signing out every
+    // tab ends GitHub sign-ins too.
+    let (ok, address, error) = cli(&["open", "--print", "--host", tunnel]).await;
+    assert!(ok, "{error}");
+    assert_eq!(address.trim_end(), format!("https://{tunnel}/"));
+    let (ok, _, error) = cli(&["open", "--sign-out"]).await;
+    assert!(ok, "{error}");
+    assert_eq!(at_tunnel(alice).await, 401);
+    child.kill().await.unwrap();
+}
+
+/// `proofkin ui github-app`, `proofkin ui github-users add|remove|list` and `proofkin ui hosts
+/// add --no-github-sign-in` save and show the GitHub sign-in's settings with the profile,
+/// refusing what isn't a client ID or a login.
+#[tokio::test]
+async fn the_github_sign_in_settings_are_changed_and_listed_from_the_cli() {
+    let fixture = TrackerFixture::new(); // The profile's own GitHub account is alice.
+    let cli = |args: &[&str]| {
+        let args = [args, &["--profile", "boss"]].concat();
+        let mut command = fixture.command(&args);
+        async move {
+            let out = tokio::time::timeout(wait(), command.output())
+                .await
+                .expect("the command finished")
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            (out.status.success(), stdout, stderr)
+        }
+    };
+    let saved = || fixture.profile.reload().unwrap().config;
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+
+    // The client ID: none at first, then the app's, never a secret or anything else.
+    let (ok, shown, _) = cli(&["ui", "github-app"]).await;
+    assert!(ok);
+    assert!(shown.contains("no GitHub client ID"), "{shown}");
+    assert!(shown.contains("proofkin ui github-app <CLIENT_ID> --profile boss"));
+    let secret = "0123456789abcdef0123456789abcdef01234567";
+    let (ok, _, error) = cli(&["ui", "github-app", secret]).await;
+    assert!(!ok);
+    assert!(error.contains("looks like a client secret"), "{error}");
+    let (ok, _, error) = cli(&["ui", "github-app", "https://github.com/x"]).await;
+    assert!(!ok);
+    assert!(error.contains("isn't a GitHub client ID"), "{error}");
+    assert_eq!(saved().ui_github_client_id, None);
+    let (ok, set, error) = cli(&["ui", "github-app", " Ov23liAbCdEf12345678 "]).await;
+    assert!(ok, "{error}");
+    assert!(
+        set.contains("sign in with GitHub app Ov23liAbCdEf12345678"),
+        "{set}"
+    );
+    assert_eq!(
+        saved().ui_github_client_id.as_deref(),
+        Some("Ov23liAbCdEf12345678")
+    );
+    let (_, shown, _) = cli(&["ui", "github-app"]).await;
+    assert_eq!(shown, "Ov23liAbCdEf12345678\n");
+
+    // The accounts: the profile's own, then those added, once each whatever their case.
+    let (ok, listed, _) = cli(&["ui", "github-users", "list"]).await;
+    assert!(ok);
+    assert_eq!(listed, "@alice (the profile's own)\n");
+    let (ok, _, error) = cli(&["ui", "github-users", "add", "not a login"]).await;
+    assert!(!ok);
+    assert!(error.contains("isn't a GitHub login"), "{error}");
+    let (ok, added, error) = cli(&["ui", "github-users", "add", "@Bob"]).await;
+    assert!(ok, "{error}");
+    assert!(added.contains("@Bob may sign in"), "{added}");
+    let (ok, again, _) = cli(&["ui", "github-users", "add", "bob"]).await;
+    assert!(ok);
+    assert!(again.contains("may already sign in"), "{again}");
+    let (_, listed, _) = cli(&["ui", "github-users", "list"]).await;
+    assert_eq!(listed, "@alice (the profile's own)\n@Bob\n");
+    assert_eq!(saved().ui_github_accounts, ["Bob"]);
+    // The profile's own account can't be removed; an account never added says so.
+    let (ok, kept, error) = cli(&["ui", "github-users", "remove", "alice"]).await;
+    assert!(ok, "{error}");
+    assert!(kept.contains("the profile's own GitHub account"), "{kept}");
+    let (ok, _, error) = cli(&["ui", "github-users", "remove", "carol"]).await;
+    assert!(!ok);
+    assert!(error.contains("isn't one added"), "{error}");
+    let (ok, removed, error) = cli(&["ui", "github-users", "remove", "@BOB"]).await;
+    assert!(ok, "{error}");
+    assert!(removed.contains("may no longer sign in"), "{removed}");
+    let (_, listed, _) = cli(&["ui", "github-users", "list"]).await;
+    assert_eq!(listed, "@alice (the profile's own)\n");
+
+    // A host signs in with GitHub unless added with --no-github-sign-in; adding it again
+    // switches, and removing it forgets how.
+    let (ok, added, error) = cli(&["ui", "hosts", "add", tunnel]).await;
+    assert!(ok, "{error}");
+    assert!(added.contains("signs in with GitHub"), "{added}");
+    assert!(!added.contains("no GitHub client ID"), "{added}");
+    let (_, hosts, _) = cli(&["ui", "hosts", "list"]).await;
+    assert_eq!(hosts, format!("{tunnel} (GitHub sign-in)\n"));
+    let (ok, changed, error) = cli(&["ui", "hosts", "add", tunnel, "--no-github-sign-in"]).await;
+    assert!(ok, "{error}");
+    assert!(changed.contains("from now on each tab there needs this agent's link"));
+    let (_, hosts, _) = cli(&["ui", "hosts", "list"]).await;
+    assert_eq!(hosts, format!("{tunnel} (the link alone)\n"));
+    assert_eq!(saved().ui_hosts_link_only, [tunnel]);
+    let (ok, changed, _) = cli(&["ui", "hosts", "add", tunnel]).await;
+    assert!(ok);
+    assert!(
+        changed.contains("from now on a tab at https://"),
+        "{changed}"
+    );
+    assert!(saved().ui_hosts_link_only.is_empty());
+    let (ok, _, error) = cli(&["ui", "hosts", "add", tunnel, "--no-github-sign-in"]).await;
+    assert!(ok, "{error}");
+    let (ok, _, error) = cli(&["ui", "hosts", "remove", tunnel]).await;
+    assert!(ok, "{error}");
+    assert!(saved().ui_hosts_link_only.is_empty());
+
+    // Clearing the client ID leaves no way to sign in with GitHub, and the commands say so.
+    let (ok, cleared, error) = cli(&["ui", "github-app", "--clear"]).await;
+    assert!(ok, "{error}");
+    assert!(cleared.contains("no GitHub client ID"), "{cleared}");
+    assert_eq!(saved().ui_github_client_id, None);
+    let (_, listed, _) = cli(&["ui", "github-users", "list"]).await;
+    assert!(listed.contains("No GitHub client ID yet"), "{listed}");
+    let (_, added, _) = cli(&["ui", "hosts", "add", tunnel]).await;
+    assert!(added.contains("no GitHub client ID yet"), "{added}");
 }
 
 #[tokio::test]
@@ -11475,6 +12035,23 @@ fn this_agent_shows_the_allowed_web_ui_hosts_each_with_remove() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the web UI host tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
+/// github.com/login/device, what happens next, Cancel, the agent's refusals in its words, and
+/// focus where the next step is (tests/github_sign_in.test.cjs, run in node).
+#[test]
+fn the_github_sign_in_page_shows_the_code_where_to_enter_it_and_why() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("github_sign_in.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the GitHub sign-in page tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

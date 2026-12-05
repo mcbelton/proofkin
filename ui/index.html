@@ -49,6 +49,25 @@
       </form>
     </div>
   </section>
+  <section class="session-banner" id="github-signin-banner" aria-labelledby="github-signin-h" hidden>
+    <div class="session-banner-body">
+      <h2 id="github-signin-h">Sign in with GitHub</h2>
+      <p>Only its owner's GitHub accounts may use this agent from another device, so here it asks which GitHub account you are. GitHub tells the agent the account's name and nothing more, and the agent keeps no GitHub token.</p>
+      <p class="muted small" id="github-signin-next">Sign in with GitHub shows a code to enter at github.com/login/device. Once you approve it there, this page opens by itself and stays signed in until this tab closes, 12 hours at most.</p>
+      <div class="github-code" id="github-signin-code" hidden>
+        <p id="github-signin-warning"><strong>Enter this code only for a sign-in you started yourself, on this device.</strong> Anyone who gets you to enter their code at GitHub signs in to this agent as you.</p>
+        <p>1. Open <a id="github-signin-verify" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer" aria-label="github.com/login/device (opens GitHub in a new tab)" aria-describedby="github-signin-warning">github.com/login/device</a> and enter this code:</p>
+        <p class="github-user-code mono" id="github-signin-user-code"></p>
+        <p>2. Approve the sign-in at GitHub. This page opens by itself once you have.</p>
+        <p class="muted small" id="github-signin-status" role="status"></p>
+      </div>
+      <p class="form-error" id="github-signin-error" role="alert"></p>
+      <div class="github-actions">
+        <button type="button" class="btn" id="github-signin-cancel" hidden>Cancel</button>
+        <button type="button" class="btn primary" id="github-signin-start">Sign in with GitHub</button>
+      </div>
+    </div>
+  </section>
   <a class="skip-link" href="#composer-input">Skip to message box</a>
 
   <div class="update-banner" id="update-banner" hidden>

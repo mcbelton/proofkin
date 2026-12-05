@@ -208,15 +208,18 @@ enum Command {
         /// Print the private link instead of opening a browser.
         #[arg(long)]
         print: bool,
-        /// Forget every tab's sign-in without opening a browser.
+        /// Forget every tab's sign-in, with the link or with GitHub at an allowed host, without
+        /// opening a browser.
         #[arg(long, conflicts_with = "print")]
         sign_out: bool,
-        /// The link through a host the web UI also answers (proofkin ui hosts), as
-        /// https://HOST/#t=…, e.g. a private Dev Tunnel's.
+        /// The address through a host the web UI also answers (proofkin ui hosts), e.g. a
+        /// private Dev Tunnel's: https://HOST/ where tabs sign in with GitHub, or the link
+        /// https://HOST/#t=… at a host added with --no-github-sign-in.
         #[arg(long, conflicts_with = "sign_out")]
         host: Option<String>,
     },
-    /// The web UI: the host names it also answers, e.g. a private Microsoft Dev Tunnel's.
+    /// The web UI: the host names it also answers, e.g. a private Microsoft Dev Tunnel's,
+    /// and the GitHub sign-in tabs need there.
     #[command(subcommand)]
     Ui(UiCommand),
     /// Let other agents (VS Code, Claude Code, any MCP or A2A client on this computer)
@@ -285,23 +288,57 @@ enum UiCommand {
     /// (no wildcards, IP addresses or ranges), saved with the profile.
     #[command(subcommand)]
     Hosts(UiHostsCommand),
+    /// Set or show the client ID of the GitHub OAuth app (Device Flow enabled, no secret) that
+    /// tabs at those hosts sign in with.
+    #[command(after_help = "\
+Register the app once at https://github.com/settings/applications/new: any name, homepage
+and callback URL (such as http://127.0.0.1/), check Enable Device Flow, and copy its
+Client ID. It needs no client secret, and the sign-in asks for no scopes: it only reads
+which account signed in.
+examples:
+  proofkin ui github-app Ov23liAbCdEf12345678 --profile boss
+  proofkin ui github-app --profile boss            (shows it)
+  proofkin ui github-app --clear --profile boss")]
+    GithubApp {
+        /// The app's Client ID, such as Ov23liAbCdEf12345678.
+        client_id: Option<String>,
+        /// Forget the client ID: then nothing opens the web UI at hosts that need a GitHub
+        /// sign-in.
+        #[arg(long, conflicts_with = "client_id")]
+        clear: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// The GitHub accounts that may sign in at those hosts: the profile's own github.com
+    /// account (the one Proofkin uses), and those added here.
+    #[command(subcommand)]
+    GithubUsers(UiGithubUsersCommand),
 }
 
 #[derive(Subcommand)]
 enum UiHostsCommand {
     /// Let the web UI answer requests for HOST too (a running agent within seconds). It
-    /// still listens on 127.0.0.1 only, and every tab still needs its link to sign in.
+    /// still listens on 127.0.0.1 only. A tab there signs in with GitHub as an account the
+    /// profile allows (proofkin ui github-users), or with the link alone if added with
+    /// --no-github-sign-in.
     #[command(after_help = "\
 examples (a private Microsoft Dev Tunnel to an agent started with --ui --ui-port 7420):
+  devtunnel user login -g
   devtunnel host -p 7420
+  proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   (once)
   proofkin ui hosts add abc123-7420.usw2.devtunnels.ms --profile boss
-  proofkin open --print --host abc123-7420.usw2.devtunnels.ms --profile boss
+  open https://abc123-7420.usw2.devtunnels.ms/ and sign in with GitHub
 Keep the tunnel private, so only your Microsoft or GitHub account can open it: never
---allow-anonymous. The link's token changes when the agent restarts; proofkin open
---sign-out signs out every tab. Remove the host when you're done.")]
+--allow-anonymous. A GitHub sign-in lasts until its tab closes, 12 hours at most;
+proofkin open --sign-out signs out every tab. Remove the host when you're done.")]
     Add {
         /// The host name, with a port only if requests name one (abc123-7420.usw2.devtunnels.ms).
         host: String,
+        /// Tabs at HOST sign in with the agent's link alone (proofkin open --print --host
+        /// HOST), as on this computer, instead of with GitHub: only for a tunnel that already
+        /// checks who connects. Adding the host again without it brings the sign-in back.
+        #[arg(long)]
+        no_github_sign_in: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -311,7 +348,31 @@ Keep the tunnel private, so only your Microsoft or GitHub account can open it: n
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// List the host names the web UI answers besides 127.0.0.1 and localhost.
+    /// List the host names the web UI answers besides 127.0.0.1 and localhost, and how a tab
+    /// signs in at each.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum UiGithubUsersCommand {
+    /// Let GitHub account LOGIN sign in too, besides the profile's own (a running agent
+    /// within seconds).
+    Add {
+        /// The account's user name, such as octocat.
+        login: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// GitHub account LOGIN may no longer sign in; its tabs are signed out within seconds.
+    Remove {
+        login: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the GitHub accounts that may sign in.
     List {
         #[command(flatten)]
         profile: ProfileArg,
@@ -319,23 +380,64 @@ Keep the tunnel private, so only your Microsoft or GitHub account can open it: n
 }
 
 fn run_ui(command: UiCommand) -> Result<()> {
-    let UiCommand::Hosts(command) = command;
     match command {
-        UiHostsCommand::Add { host, profile } => {
+        UiCommand::Hosts(command) => run_ui_hosts(command),
+        UiCommand::GithubApp {
+            client_id,
+            clear,
+            profile,
+        } => run_ui_github_app(client_id, clear, &profile.name),
+        UiCommand::GithubUsers(command) => run_ui_github_users(command),
+    }
+}
+
+fn run_ui_hosts(command: UiHostsCommand) -> Result<()> {
+    use proofkin::ui::hosts::HostChange;
+
+    match command {
+        UiHostsCommand::Add {
+            host,
+            no_github_sign_in,
+            profile,
+        } => {
             let profile = Profile::open(&profile.name)?;
             let name = &profile.name;
-            let (host, added) = profile.add_ui_host(&host)?;
-            if added {
-                println!(
-                    "profile '{name}': the web UI also answers at {host} (a running agent within seconds); \
-                     each tab still needs its link: proofkin open --print --host {host} --profile {name}"
-                );
-                println!(
-                    "Keep a tunnel to it private (never --allow-anonymous), and remove the host when you're done: \
-                     proofkin ui hosts remove {host} --profile {name}"
-                );
+            let (host, change) = profile.add_ui_host(&host, no_github_sign_in)?;
+            let how = if no_github_sign_in {
+                format!(
+                    "each tab there needs this agent's link: proofkin open --print --host {host} \
+                     --profile {name}"
+                )
             } else {
-                println!("profile '{name}': the web UI already answers at {host}.");
+                format!(
+                    "a tab at https://{host}/ signs in with GitHub as an account this profile \
+                     allows (proofkin ui github-users list --profile {name})"
+                )
+            };
+            match change {
+                HostChange::Added => {
+                    println!(
+                        "profile '{name}': the web UI also answers at {host} (a running agent \
+                         within seconds); {how}"
+                    );
+                    println!(
+                        "Keep a tunnel to it private (never --allow-anonymous), and remove the \
+                         host when you're done: proofkin ui hosts remove {host} --profile {name}"
+                    );
+                }
+                HostChange::Changed => println!(
+                    "profile '{name}': the web UI already answers at {host}; from now on {how}"
+                ),
+                HostChange::Unchanged => {
+                    println!("profile '{name}': the web UI already answers at {host}.");
+                }
+            }
+            if !no_github_sign_in && profile.reload()?.config.ui_github_client_id.is_none() {
+                println!(
+                    "It has no GitHub client ID yet, so nothing opens it there: set one with \
+                     proofkin ui github-app <CLIENT_ID> --profile {name} (see proofkin ui \
+                     github-app --help)"
+                );
             }
         }
         UiHostsCommand::Remove { host, profile } => {
@@ -361,7 +463,110 @@ fn run_ui(command: UiCommand) -> Result<()> {
                 );
             }
             for host in hosts {
-                println!("{host}");
+                if proofkin::ui::hosts::link_only(&profile.config, &host) {
+                    println!("{host} (the link alone)");
+                } else {
+                    println!("{host} (GitHub sign-in)");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_ui_github_app(client_id: Option<String>, clear: bool, name: &str) -> Result<()> {
+    let profile = Profile::open(name)?;
+    let name = &profile.name;
+    if client_id.is_none() && !clear {
+        match &profile.config.ui_github_client_id {
+            Some(id) => println!("{id}"),
+            None => println!(
+                "profile '{name}': no GitHub client ID; set one with proofkin ui github-app \
+                 <CLIENT_ID> --profile {name} (see proofkin ui github-app --help)"
+            ),
+        }
+        return Ok(());
+    }
+    match profile.set_ui_github_client_id(client_id.as_deref())? {
+        Some(id) => println!(
+            "profile '{name}': tabs at its web UI's hosts sign in with GitHub app {id} (a \
+             running agent within seconds)."
+        ),
+        None => println!(
+            "profile '{name}': no GitHub client ID; nothing opens the web UI at hosts that \
+             need a GitHub sign-in."
+        ),
+    }
+    Ok(())
+}
+
+fn run_ui_github_users(command: UiGithubUsersCommand) -> Result<()> {
+    match command {
+        UiGithubUsersCommand::Add { login, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let name = &profile.name;
+            let (login, added) = profile.allow_ui_github_account(&login)?;
+            if added {
+                println!(
+                    "profile '{name}': GitHub account @{login} may sign in to the web UI (a \
+                     running agent within seconds)."
+                );
+            } else {
+                println!("profile '{name}': GitHub account @{login} may already sign in.");
+            }
+        }
+        UiGithubUsersCommand::Remove { login, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let name = &profile.name;
+            let bare = login.trim().trim_start_matches('@');
+            let own = profile
+                .github_com_user()
+                .is_some_and(|own| own.eq_ignore_ascii_case(bare));
+            let removed = profile.remove_ui_github_account(&login)?;
+            if own {
+                println!(
+                    "profile '{name}': @{bare} is the profile's own GitHub account, so it may \
+                     still sign in."
+                );
+            } else if removed {
+                println!(
+                    "profile '{name}': GitHub account @{bare} may no longer sign in; its tabs \
+                     are signed out (a running agent within seconds)."
+                );
+            } else {
+                bail!(
+                    "GitHub account {bare} isn't one added to profile '{name}'; list them with: \
+                     proofkin ui github-users list --profile {name}"
+                );
+            }
+        }
+        UiGithubUsersCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let name = &profile.name;
+            let own = profile.github_com_user();
+            let accounts = proofkin::ui::hosts::accounts(&profile);
+            if accounts.is_empty() {
+                println!(
+                    "profile '{name}': no GitHub account may sign in (the profile has no \
+                     github.com account); add one with proofkin ui github-users add <LOGIN> \
+                     --profile {name}"
+                );
+            }
+            for login in accounts {
+                let is_own = own
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(&login));
+                if is_own {
+                    println!("@{login} (the profile's own)");
+                } else {
+                    println!("@{login}");
+                }
+            }
+            if profile.config.ui_github_client_id.is_none() {
+                println!(
+                    "No GitHub client ID yet, so no one can sign in: set one with proofkin ui \
+                     github-app <CLIENT_ID> --profile {name}"
+                );
             }
         }
     }
@@ -2693,7 +2898,12 @@ async fn run_open(name: &str, print: bool, sign_out: bool, host: Option<String>)
         bail!("no agent for profile '{name}' is running with --ui; start one with: {start}");
     };
     if let Some(host) = &host {
-        link = proofkin::ui::hosts::link_through(&link, host).context("invalid web UI link")?;
+        link = if proofkin::ui::hosts::link_only(&profile.config, host) {
+            proofkin::ui::hosts::link_through(&link, host).context("invalid web UI link")?
+        } else {
+            // A tab there signs in with GitHub: the link would open nothing.
+            format!("https://{host}/")
+        };
     }
     if print {
         println!("{link}");

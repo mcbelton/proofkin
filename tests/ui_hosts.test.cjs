@@ -57,13 +57,24 @@ renderMe();
 assert.match(text($("#facts")), /Web UI Only on this computer \(127\.0\.0\.1\); each tab needs this agent's link/);
 assert.equal(removeButton(), undefined);
 
-// An allowed host shows where the card says how the UI is protected, with Remove.
+// An allowed host shows where the card says how the UI is protected, with Remove, and how a tab
+// signs in there: with GitHub, unless the host was added to take the link alone.
 state.me.ui_hosts = [tunnel];
+state.me.ui_github_app = true;
 renderMe();
 const facts = text($("#facts"));
-assert.match(facts, /also at these host names; each tab still needs this agent's link/);
-assert(facts.includes(tunnel), facts);
+assert.match(facts, /also at these host names, where a tab signs in with GitHub as an account this profile allows/);
+assert(facts.includes(`${tunnel} needs a GitHub sign-in Remove`), facts);
 assert.match(facts, /Keep a tunnel to it private, and remove its host when you're done/);
+state.me.ui_github_app = false;
+renderMe();
+assert(text($("#facts")).includes(`${tunnel} needs a GitHub sign-in, but no GitHub app is set, so nothing opens it yet (proofkin ui github-app)`));
+state.me.ui_hosts_link_only = [tunnel];
+renderMe();
+assert(text($("#facts")).includes(`${tunnel} the agent's link alone, no GitHub sign-in`));
+state.me.ui_hosts_link_only = [];
+state.me.ui_github_app = true;
+renderMe();
 let button = removeButton();
 assert.equal(button.attrs.type, "button");
 assert.match(button.attrs.class, /\bdanger\b/);
@@ -98,7 +109,7 @@ assert.deepEqual(button.children, ["Remove"]);
   button = removeButton();
   assert.equal(button.attrs.disabled, true);
   assert.deepEqual(button.children, ["Removing…"]);
-  answer({ ui_hosts: [] });
+  answer({ ui_hosts: [], ui_hosts_link_only: [] });
   await removing;
   assert.deepEqual(state.me.ui_hosts, []);
   assert.equal(calls.toasts.at(-1).text, `The web UI no longer answers at ${tunnel}`);
