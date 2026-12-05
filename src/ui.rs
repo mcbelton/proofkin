@@ -71,6 +71,7 @@ const MODELS_JS: &str = include_str!("../ui/models.js");
 const BRANCHES_JS: &str = include_str!("../ui/branches.js");
 const RESUME_JS: &str = include_str!("../ui/resume.js");
 const TASK_CLEAR_JS: &str = include_str!("../ui/task-clear.js");
+const PLAN_FAMILY_JS: &str = include_str!("../ui/plan-family.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const MENU_JS: &str = include_str!("../ui/menu.js");
@@ -1853,6 +1854,10 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
         )
         .route(
+            "/plan-family.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
+        )
+        .route(
             "/m365.js",
             get(|| async { asset("text/javascript; charset=utf-8", M365_JS) }),
         )
@@ -2230,6 +2235,10 @@ async fn state(State(s): State<AppState>) -> Json<Value> {
     };
     v["tasks"] = json!(s.tasks.lock().unwrap().clone());
     v["approvals"] = approvals_json(&s);
+    let profile = s.profile_now();
+    let links = run_links(&profile);
+    v["auto_resumes"] = json!(crate::resume::automatic::waiting(&profile, &links));
+    v["run_links"] = json!(links);
     v["builtin_checks"] = crate::spec::BUILT_IN_CHECKS
         .iter()
         .map(|name| json!({ "name": name, "about": crate::spec::about(name) }))
@@ -2892,13 +2901,30 @@ async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Valu
     Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
 }
 
-/// The IDs of every finished task but the steps of a plan that goes on.
+/// The IDs of every finished task but the steps of a plan that goes on, or that a plan going
+/// on resumes, directly or through other resumes: a plan and its resumes go together.
 fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
-    let going: HashSet<u64> = tasks
+    let mut going: HashSet<u64> = tasks
         .iter()
         .filter(|t| !t.finished())
         .filter_map(|t| t.plan)
         .collect();
+    let plan_of_run: HashMap<&str, u64> = tasks
+        .iter()
+        .filter_map(|t| Some((t.run.as_deref()?, t.plan?)))
+        .collect();
+    loop {
+        let earlier: Vec<u64> = tasks
+            .iter()
+            .filter(|t| t.plan.is_some_and(|p| going.contains(&p)))
+            .filter_map(|t| plan_of_run.get(t.resumes.as_deref()?).copied())
+            .filter(|p| !going.contains(p))
+            .collect();
+        if earlier.is_empty() {
+            break;
+        }
+        going.extend(earlier);
+    }
     tasks
         .iter()
         .filter(|t| t.finished() && !t.plan.is_some_and(|p| going.contains(&p)))
@@ -3578,6 +3604,8 @@ fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
         move |line| {
             if let Some(s) = warn.upgrade() {
                 s.system("warn", line);
+                // A pending resume the boss gave up on leaves the plan cards.
+                s.send(json!({ "type": "runs" }));
             }
         },
     )
@@ -3649,8 +3677,13 @@ async fn resume_run(
     }
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();
-    let ready = crate::resume::start_with(&s.agent, &profile, squads, &id, &ask)
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let ready = crate::resume::start_with(&s.agent, &profile, squads, &id, &ask).map_err(|e| {
+        // Another request may have started resuming it meanwhile.
+        match crate::resume::still_going(&profile.runs_in_progress_dir(), &id) {
+            Some(why) => going(why),
+            None => bad_request(format!("{e:#}")),
+        }
+    })?;
     let started = start_resumed(&s, ready).map_err(going)?;
     Ok(Json(json!({
         "plan": started.plan,
@@ -6089,7 +6122,45 @@ async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         .collect();
     let runs = saved()?;
     resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
-    Ok(Json(json!({ "runs": runs, "resuming": resuming })))
+    // With the links and the pending automatic resumes `GET /api/state` has, so the page
+    // keeps them as runs change.
+    let links = run_links(profile);
+    let auto_resumes = crate::resume::automatic::waiting(&s.profile_now(), &links);
+    Ok(Json(json!({
+        "runs": runs,
+        "resuming": resuming,
+        "run_links": links,
+        "auto_resumes": auto_resumes,
+    })))
+}
+
+/// Each run, saved or still going, that resumes another or is resumed (see
+/// [`crate::runs::RunLinks`]).
+fn run_links(profile: &Profile) -> Vec<crate::runs::RunLinks> {
+    // If a checkpoint disappears during the read, its saved run follows.
+    let going: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            let kept: PlanProgress = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            let resumes = kept.resumes;
+            Some(crate::runs::RunResume {
+                id: kept.run_id,
+                automatic_try: resumes
+                    .as_ref()
+                    .and_then(|r| r.automatic.as_ref())
+                    .map(|a| a.try_number),
+                resumes: resumes.map(|resuming| resuming.run),
+            })
+        })
+        .collect();
+    let saved = RunRecord::saved_resumes(&profile.runs_dir());
+    crate::runs::RunLinks::of(saved.into_iter().chain(going))
 }
 
 /// One run: its summary, the Markdown report and a fresh signature check.
@@ -7112,5 +7183,30 @@ mod tests {
         prune_tasks(&mut tasks, 1);
         let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 5, 6], "running tasks and running plans stay");
+    }
+
+    #[test]
+    fn clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on() {
+        let step = |id, status, plan, run: Option<&str>, resumes: Option<&str>| TaskView {
+            run: run.map(str::to_owned),
+            resumes: resumes.map(str::to_owned),
+            ..task(id, status, Some(plan))
+        };
+        let tasks = vec![
+            // Plan 10 stopped; plan 20 resumed it and stopped; plan 30 resumes that and goes on.
+            step(1, "done", 10, Some("r1"), None),
+            step(2, "failed", 10, Some("r1"), None),
+            step(3, "done", 20, Some("r2"), Some("r1")),
+            step(4, "failed", 20, Some("r2"), Some("r1")),
+            step(5, "done", 30, None, Some("r2")),
+            step(6, "running", 30, None, Some("r2")),
+            // Plan 40 stopped and plan 50, which resumed it, has ended: they go.
+            step(7, "failed", 40, Some("r4"), None),
+            step(8, "done", 50, Some("r5"), Some("r4")),
+            task(9, "done", None),
+        ];
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [7, 8, 9]);
     }
 }

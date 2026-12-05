@@ -96,6 +96,30 @@ function standinAwayNow(away) {
   return "No: your automatic replies are off";
 }
 
+/// When the agent last polled your Teams chats, and by what kind of agent.
+function standinLastPoll(polls) {
+  if (!polls.last_ms) return "None yet: the agent polls your Teams chats only while it runs";
+  const by = polls.service ? "by the agent's sign-in service" : "by an agent you started yourself";
+  return `${stamp(polls.last_ms)}, ${by}`;
+}
+
+/// Notes on the polls: one overdue, the times the agent wasn't running when polls were due,
+/// newest first, and the warning when it should poll but doesn't run as a sign-in service.
+function standinPollNotes(polls) {
+  const notes = [];
+  if (polls.problem) notes.push(el("p", { class: "small warn-text", text: polls.problem }));
+  if (polls.overdue_ms) {
+    notes.push(el("p", { class: "small warn-text", text: `No poll since one was due ${stamp(polls.overdue_ms)}: the agent isn't running, or its machine is asleep or off.` }));
+  }
+  if (polls.hosting) notes.push(el("p", { class: "small warn-text", text: `${polls.hosting}.` }));
+  if (polls.gaps.length) {
+    const shown = polls.gaps.slice(0, 3).map((gap) => `${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}`);
+    const more = polls.gaps.length > 3 ? ` and ${polls.gaps.length - 3} earlier` : "";
+    notes.push(el("p", { class: "muted small", text: `Not running when polls were due: ${shown.join("; ")}${more}.` }));
+  }
+  return notes;
+}
+
 function renderStandin() {
   const info = standinState.info;
   if (!info) return;
@@ -112,6 +136,8 @@ function renderStandin() {
     el("dd", { text: STANDIN_AWAY[away.setting] ?? away.setting_shown }),
     el("dt", { text: "Away now" }),
     el("dd", { text: standinAwayNow(away) }),
+    el("dt", { text: "Last poll" }),
+    el("dd", { text: standinLastPoll(info.polls) }),
     el("dt", { text: "Label" }),
     el("dd", { text: info.label.text }),
     el("dt", { text: "Topics" }),
@@ -121,6 +147,7 @@ function renderStandin() {
     notes.push(el("p", { class: "small warn-text", text: `Reading your automatic replies fails since ${stamp(away.failing.since_ms)}: ${away.failing.why}` }));
   }
   if (away.read) notes.push(el("p", { class: "muted small", text: `Automatic replies last read ${stamp(away.read.at_ms)}.` }));
+  notes.push(...standinPollNotes(info.polls));
   $("#standin").replaceChildren(facts, ...notes);
   if ($("#standin-dialog").open) {
     renderStandinTopics();

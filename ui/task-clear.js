@@ -1,9 +1,10 @@
 // Proofkin web UI: picking finished plans and tasks in Tasks and clearing only those
 // (DELETE /api/tasks with their IDs), next to Clear finished, which clears them all. Each
 // finished card has a checkbox; once one is ticked, a bar offers Clear selected (N), Select
-// failed and Select all finished. The pure helpers at the top are tested in node
-// (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el, api, toast,
-// confirmDialog, stamp, state, renderTasks) when it runs.
+// failed and Select all finished. A plan and the runs that resume it are one card, with one
+// checkbox on its outer card, and clear together (ui/plan-family.js). The pure helpers at the
+// top are tested in node (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el,
+// api, toast, confirmDialog, stamp, state, renderTasks) when it runs.
 "use strict";
 
 /** The plans and tasks ticked to clear, by key: "plan:ID" or "task:ID". */
@@ -23,26 +24,30 @@ function taskClearStatus(tasks) {
 
 /** What Tasks can clear of `tasks`: each task on its own that has ended and each plan (or
  * team run this agent leads) whose steps all have, in list order, as { key, kind, id,
- * status, started_ms, lead }. Running and waiting ones, and a plan that goes on, can't. */
+ * status, started_ms, lead, plans }. A plan and the runs that resume it (see planFamilies)
+ * are one item, keyed by its first plan, with all their plans (`plans`): finished once none
+ * of them goes on, it ended as its newest run did. Running and waiting ones, and a plan
+ * that goes on, can't. */
 function taskClearItems(tasks) {
-  const plans = new Map();
-  for (const t of tasks) if (t.plan != null) (plans.get(t.plan) ?? plans.set(t.plan, []).get(t.plan)).push(t);
+  const families = planFamilies(tasks);
   const items = [];
   const seen = new Set();
   for (const t of tasks) {
     if (t.plan == null) {
       if (!taskClearGoing(t)) {
-        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, status: taskClearStatus([t]), started_ms: t.started_ms, lead: null });
+        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, status: taskClearStatus([t]), started_ms: t.started_ms, lead: null, plans: [] });
       }
       continue;
     }
-    if (seen.has(t.plan)) continue;
-    seen.add(t.plan);
-    const steps = plans.get(t.plan);
-    if (steps.some(taskClearGoing)) continue;
+    const root = families.get(t.plan).root;
+    if (seen.has(root)) continue;
+    seen.add(root);
+    const plans = planFamilyMembers(families, root);
+    if (plans.some((id) => families.get(id).steps.some(taskClearGoing))) continue;
+    const steps = families.get(root).steps;
     items.push({
-      key: `plan:${t.plan}`, kind: "plan", id: t.plan, status: taskClearStatus(steps),
-      started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null,
+      key: `plan:${root}`, kind: "plan", id: root, status: taskClearStatus(planFamilyNewest(families, root).steps),
+      started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans,
     });
   }
   return items;
@@ -63,14 +68,18 @@ function taskClearSelect(picked, tasks, which) {
   return picked.size - before;
 }
 
-/** The body of DELETE /api/tasks for `picked`: its plans and its tasks by ID. */
-function taskClearBody(picked) {
+/** The body of DELETE /api/tasks for `picked`: its plans and its tasks by ID. A plan picked
+ * with the runs that resume it (as `tasks` say, see taskClearItems) takes them along. */
+function taskClearBody(picked, tasks = []) {
+  const families = new Map(taskClearItems(tasks).map((i) => [i.key, i.plans]));
   const ids = (kind) => [...picked].filter((k) => k.startsWith(`${kind}:`))
-    .map((k) => Number(k.slice(kind.length + 1))).sort((a, b) => a - b);
+    .flatMap((k) => families.get(k)?.length ? families.get(k) : [Number(k.slice(kind.length + 1))])
+    .sort((a, b) => a - b);
   return { plans: ids("plan"), tasks: ids("task") };
 }
 
-/** `picked` in words: "1 plan", "2 tasks", "1 plan and 2 tasks". */
+/** `picked` in words: "1 plan", "2 tasks", "1 plan and 2 tasks" (a plan with the runs that
+ * resume it is one plan). */
 function taskClearWords(picked) {
   const { plans, tasks } = taskClearBody(picked);
   const count = (n, word) => (n ? `${n} ${word}${n === 1 ? "" : "s"}` : "");
@@ -82,7 +91,9 @@ function taskClearWords(picked) {
 function taskClearName(item) {
   const what = item.kind === "task" ? `task #${item.id}`
     : item.lead ? `the team run for ${item.lead}'s team step` : `the plan started ${stamp(item.started_ms)}`;
-  return `Select ${what} (${item.status}) to clear`;
+  const resumes = item.plans.length - 1;
+  const along = resumes > 0 ? ` with the ${resumes === 1 ? "run" : `${resumes} runs`} that resume it` : "";
+  return `Select ${what}${along} (${item.status}) to clear`;
 }
 
 /** Puts a checkbox on the title line of each finished card in `list` (the cards
@@ -161,12 +172,12 @@ async function clearPickedTasks() {
   const words = taskClearWords(taskClearPicked);
   const ok = await confirmDialog({
     title: `Clear ${words}?`,
-    body: `The ${words} you selected leave this list, a plan with all its steps. The rest of Tasks stays, and so do evidence runs.`,
+    body: `The ${words} you selected leave this list, a plan with all its steps and the runs that resume it. The rest of Tasks stays, and so do evidence runs.`,
     confirm: "Clear selected",
     danger: true,
   });
   if (!ok) return;
-  const body = taskClearBody(taskClearPicked);
+  const body = taskClearBody(taskClearPicked, state.tasks);
   const sent = [...taskClearPicked];
   taskClearBusy = true;
   $("#task-clear-error").textContent = "";

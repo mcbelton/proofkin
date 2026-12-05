@@ -22,10 +22,11 @@
 //! they are away, and decides on each (see [`chats`]): as a dry run that posts nothing, until
 //! the owner turns Teams replies on (`proofkin standin teams replies on`, which needs a
 //! stand-in agent release that passed its evals); then it posts each reply in the question's
-//! chat, quoting it, and turns replies off if the tenant refuses one. Fields this version
-//! doesn't know (`channels` and those inside `topics`, `audience`, `escalation` and `limits`)
-//! are kept as they are when the file changes. With `away auto`, the owner counts as away
-//! while their Outlook automatic replies are on, as the agent reads them (see [`away`]). With
+//! chat, quoting it, and turns replies off if the tenant refuses one. The agent records when
+//! it polls and when it wasn't running (see [`polls`]). Fields this version doesn't know
+//! (`channels` and those inside `topics`, `audience`, `escalation` and `limits`) are kept as
+//! they are when the file changes. With `away auto`, the owner counts as away while their
+//! Outlook automatic replies are on, as the agent reads them (see [`away`]). With
 //! `status-message on`, the agent sets the owner's Teams status message while they are away,
 //! and clears it when they are back if it is still its own (see [`status`]).
 
@@ -54,6 +55,7 @@ pub mod away;
 pub mod chats;
 pub mod log;
 pub mod peers;
+pub mod polls;
 pub mod status;
 
 /// The configuration's file in the profile's folder.
@@ -836,6 +838,32 @@ fn add_topic_command(profile: &str) -> String {
     )
 }
 
+/// What `show` and the web UI say while the agent should poll (see [`StandIn::should_poll`])
+/// when `profile`'s agent isn't running as its sign-in service, since the stand-in answers
+/// only while an agent runs (see docs/stand-in.md, "Hosting an always-on stand-in"): how to
+/// install it, or to check it once it is installed. Nothing when it runs.
+pub fn hosting_warning(profile: &Profile) -> Option<String> {
+    let name = &profile.name;
+    let fix = match crate::service::supervised(profile) {
+        Ok(true) => return None,
+        Ok(false) if crate::service::configured(profile) => format!(
+            "its sign-in service is installed but isn't running; to check it: proofkin service \
+             status --profile {name}"
+        ),
+        Ok(false) => format!(
+            "to run it as a sign-in service, on a machine that stays on: proofkin service \
+             install --profile {name} -- --ui"
+        ),
+        Err(e) => format!("whether it runs as a sign-in service couldn't be checked: {e:#}"),
+    };
+    Some(format!(
+        "the stand-in is on and you are away, but the agent isn't running as a sign-in service, \
+         so it answers only while an agent you started yourself runs, and stops when you sign \
+         out or the machine sleeps, restarts or turns off; {fix} (see Hosting an always-on \
+         stand-in in docs/stand-in.md)"
+    ))
+}
+
 /// Why a topic's knowledge holds, or might hold, Microsoft 365 content the stand-in's askers
 /// may not get (see [`Topic::not_allowed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1458,11 +1486,28 @@ impl StandIn {
         format!("would not be active now: {}", reasons.join(", "))
     }
 
-    /// What `proofkin standin show` prints: the configuration, the sensitivity labels its
+    /// Whether the agent should be polling the owner's Teams chats at `now` (see [`chats`]):
+    /// the stand-in is on and the owner away as `absence` says, or, with `away auto`, as the
+    /// last read of their automatic replies says, however old it is, since an hour after it
+    /// the owner counts as not away, as when the agent isn't running.
+    pub fn should_poll(&self, profile: &Profile, absence: &away::Absence, now: i64) -> bool {
+        let by_last_read = || {
+            self.away == Away::Auto
+                && away::State::load(&away::path(profile))
+                    .ok()
+                    .and_then(|state| state.read)
+                    .is_some_and(|read| read.replies.on_at(now))
+        };
+        self.enabled && (absence.away || by_last_read())
+    }
+
+    /// What `proofkin standin show` prints: the configuration, when the agent last polled the
+    /// owner's Teams chats and when it wasn't running (see [`polls`]), the sensitivity labels its
     /// askers may get and the never-answer subjects included, with each topic (see
     /// [`Topic::describe`]) and a warning for each whose knowledge holds content they may not
-    /// get, or can't be read, then whether the stand-in would be active now, and if not, why
-    /// and what changes that.
+    /// get, or can't be read, then, while the agent should poll, a warning unless it runs as a
+    /// sign-in service (see [`hosting_warning`]), and whether the stand-in would be active now,
+    /// and if not, why and what changes that.
     pub fn describe(&self, profile: &Profile) -> String {
         let name = &profile.name;
         let state = if self.enabled { "on" } else { "off" };
@@ -1478,12 +1523,19 @@ impl StandIn {
             names.join(", ")
         };
         let absence = away::Absence::now(self.away, profile);
+        let now = chrono::Local::now().timestamp();
+        let polling = self.should_poll(profile, &absence, now);
+        let polls = match polls::Polls::load(&polls::path(profile)) {
+            Ok(polls) => polls.describe_at(now, polling, &chrono::Local),
+            Err(e) => format!("{e:#}"),
+        };
         let model = match &self.agent {
             Some(_) => "the stand-in agent release's (see agent)".to_owned(),
             None => self.describe_model(),
         };
         for (field, value) in [
             ("away", absence.shown.clone()),
+            ("polls", polls),
             ("status", self.describe_status_message(profile)),
             ("teams", self.describe_teams_replies(profile)),
             ("label", self.label(profile).describe()),
@@ -1510,6 +1562,9 @@ impl StandIn {
             }
         }
         let why = self.inactive_when(&absence);
+        if let Some(hosting) = polling.then(|| hosting_warning(profile)).flatten() {
+            text.push_str(&format!("{hosting}\n"));
+        }
         if why.is_empty() {
             text.push_str("it would be active now\n");
         } else {
@@ -4461,6 +4516,126 @@ mod tests {
         assert!(!listed.contains("warning"), "{listed}");
         let shown = standin.describe(&profile);
         assert!(!shown.contains("warning"), "{shown}");
+    }
+
+    /// `show` says when the Teams chat watcher last polled, by what kind of agent, that a poll
+    /// is overdue while the stand-in is on and the owner away, and when the agent wasn't
+    /// running. While the stand-in is on and the owner away (with `away auto`, by the last read
+    /// of the automatic replies, even an hour old, as when the agent isn't running), it says
+    /// unless the agent runs as a sign-in service: how to install it, or to check it once it
+    /// is installed but isn't running.
+    #[test]
+    fn show_gives_the_last_poll_and_warns_unless_the_agent_runs_as_a_service() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = profile(root.path(), Some("Alice Smith"));
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        let on = StandIn {
+            enabled: true,
+            away: Away::On,
+            ..StandIn::default()
+        };
+        let row = |text: &str| {
+            let mut lines = text.lines();
+            lines
+                .find(|line| line.starts_with("  polls "))
+                .unwrap()
+                .to_owned()
+        };
+        let not_a_service = "the stand-in is on and you are away, but the agent isn't running \
+                             as a sign-in service, so it answers only while an agent you \
+                             started yourself runs";
+        let install = "to run it as a sign-in service, on a machine that stays on: proofkin \
+                       service install --profile alice -- --ui (see Hosting an always-on \
+                       stand-in in docs/stand-in.md)\n";
+
+        let shown = on.describe(&profile);
+        let none = "  polls       none yet: the agent polls your Teams chats only while it runs";
+        assert!(row(&shown).starts_with(none), "{shown}");
+        assert!(shown.contains(not_a_service), "{shown}");
+        assert!(shown.contains(install), "{shown}");
+        assert!(!shown.contains("service status"), "{shown}");
+        let hosting = shown.find(not_a_service).unwrap();
+        assert!(hosting < shown.find("it would not be active now").unwrap());
+
+        let now = chrono::Local::now().timestamp();
+        let times = polls::Polls {
+            last: Some(now - 3_600),
+            service: false,
+            due: Some(now - 3_480),
+            gaps: vec![polls::Gap {
+                from: now - 86_400,
+                to: now - 7_200,
+            }],
+        };
+        times.save(&polls::path(&profile)).unwrap();
+        let time = |unix: i64| away::time_in(unix, &chrono::Local);
+        let last = format!(
+            "  polls       last {}, by an agent you started yourself, not as a sign-in service",
+            time(now - 3_600)
+        );
+        let overdue = format!("; none since, though one was due {}: ", time(now - 3_480));
+        let asleep = "the agent isn't running, or its machine is asleep or off";
+        let gap = format!(
+            "\n    not running when polls were due, newest first:\n      {} to {} (22 h 0 min)\n",
+            time(now - 86_400),
+            time(now - 7_200)
+        );
+        let shown = on.describe(&profile);
+        assert_eq!(row(&shown), format!("{last}{overdue}{asleep}"));
+        assert!(shown.contains(&gap), "{shown}");
+
+        // Off, or not away: the times, but nothing overdue and no warning.
+        let off = StandIn {
+            enabled: false,
+            ..on.clone()
+        };
+        let not_away = StandIn {
+            away: Away::Off,
+            ..on.clone()
+        };
+        for standin in [&off, &not_away] {
+            let shown = standin.describe(&profile);
+            assert_eq!(row(&shown), last, "{shown}");
+            assert!(shown.contains(&gap), "{shown}");
+            assert!(!shown.contains(not_a_service), "{shown}");
+        }
+
+        // With `away auto`, away by the last read, two hours old: the warning, but not when
+        // the replies it read are off.
+        let auto = StandIn {
+            away: Away::Auto,
+            ..on.clone()
+        };
+        let read = |replies| away::State {
+            read: Some(away::LastRead {
+                at: now - 7_200,
+                replies,
+            }),
+            failing: None,
+        };
+        let state = away::path(&profile);
+        read(away::Replies::AlwaysEnabled).save(&state).unwrap();
+        let shown = auto.describe(&profile);
+        assert!(shown.contains("so you count as not away"), "{shown}");
+        assert!(shown.contains(&overdue), "{shown}");
+        assert!(shown.contains(not_a_service), "{shown}");
+        read(away::Replies::Disabled).save(&state).unwrap();
+        assert!(!auto.describe(&profile).contains(not_a_service));
+
+        // Installed but not running, then running.
+        std::fs::write(profile.dir.join("service.json"), "{}").unwrap();
+        let shown = on.describe(&profile);
+        let check = "its sign-in service is installed but isn't running; to check it: proofkin \
+                     service status --profile alice (see ";
+        assert!(shown.contains(not_a_service), "{shown}");
+        assert!(shown.contains(check), "{shown}");
+        let lock = std::fs::File::create(profile.dir.join("service-run.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let shown = on.describe(&profile);
+        assert!(!shown.contains(not_a_service), "{shown}");
+        assert!(shown.contains(&last), "{shown}");
+        drop(lock);
+        assert!(on.describe(&profile).contains(check));
     }
 
     /// Knowledge imported from Microsoft 365 keeps its sensitivity labels, `unknown` standing

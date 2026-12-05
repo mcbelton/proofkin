@@ -45,10 +45,12 @@ const sandbox = {
   promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
   statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
   resumeOffer: () => ({}), resumeCardLine: () => null, icon: () => null, ICONS: {},
+  resumeAnd: (words) => words.join(" and "), autoResumeEnabled: true,
   renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
 };
 vm.createContext(sandbox);
 vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+vm.runInContext(fs.readFileSync(path.join(ui, "plan-family.js"), "utf8"), sandbox, { filename: "plan-family.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "task-clear.js"), "utf8"), sandbox, { filename: "task-clear.js" });
 const C = vm.runInContext(`({ taskClearPicked, taskClearItems, taskClearSelect, taskClearPrune, taskClearBody,
   taskClearWords, initTaskClear })`, sandbox);
@@ -271,10 +273,59 @@ async function cardCases() {
   assert.equal(toasts.at(-1), "3 tasks cleared");
 }
 
+// ---------- a plan and the runs that resume it ----------
+// Plan 50 stopped, 60 resumed it and stopped too, and 70 resumed 60 and finished: one family.
+// Plan 80 stopped and 90, which resumes it, still runs.
+const family = () => [
+  step(50, 50, "a", "done", { run: "r50" }), step(51, 50, "b", "failed", { run: "r50" }),
+  step(60, 60, "a", "done", { run: "r60", resumes: "r50" }), step(61, 60, "b", "failed", { run: "r60", resumes: "r50" }),
+  step(70, 70, "a", "done", { run: "r70", resumes: "r60" }), step(71, 70, "b", "done", { run: "r70", resumes: "r60" }),
+  step(80, 80, "a", "failed", { run: "r80" }),
+  step(90, 90, "a", "running", { resumes: "r80" }),
+];
+
+async function familyCases() {
+  // One item for the family, done as its newest run is, with all its plans; none for a
+  // family whose newest run goes on, though its first run ended.
+  const items = C.taskClearItems(family());
+  assert.deepEqual(JSON.parse(JSON.stringify(items.map((i) => [i.key, i.status, i.plans]))),
+    [["plan:50", "done", [50, 60, 70]]]);
+  const picked = new Set();
+  assert.equal(C.taskClearSelect(picked, family(), "failed"), 0, "the family ended done: plan 50's failure was taken up");
+  assert.equal(C.taskClearSelect(picked, family(), "finished"), 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(C.taskClearBody(picked, family()))), { plans: [50, 60, 70], tasks: [] });
+  assert.equal(C.taskClearWords(picked), "1 plan");
+
+  // One card a family, its resumes inside it; one checkbox, on the outer card.
+  sandbox.state.tasks = family();
+  sandbox.renderTasks();
+  assert.deepEqual(list.children.map((c) => c.getAttribute("data-plan")), ["80", "50"]);
+  assert.ok(list.querySelector('[data-plan="50"] .plan-children [data-plan="60"] .plan-children [data-plan="70"]'));
+  assert.ok(list.querySelector('[data-plan="80"] .plan-children [data-plan="90"]'));
+  assert.deepEqual(keys(), ["plan:50"]);
+  assert.equal(box("plan:50").getAttribute("aria-label"),
+    "Select the plan started T1050 with the 2 runs that resume it (done) to clear");
+  assert.equal(list.querySelector('[data-plan="60"]').querySelector(".task-pick"), null);
+  assert.ok(!$("#clear-tasks-btn").hidden);
+
+  // Clear selected takes the family together.
+  await tick("plan:50");
+  assert.equal(statusText(), "1 plan selected");
+  answer = (r) => {
+    assert.deepEqual(JSON.parse(r.body), { plans: [50, 60, 70], tasks: [] });
+    return { body: { cleared: 6, tasks: family().filter((t) => t.id >= 80) } };
+  };
+  await confirming($("#clear-selected-btn"), true, "Clear 1 plan?", /the runs that resume it/);
+  assert.deepEqual(keys(), []);
+  // Nothing left is finished: a stopped run whose resume goes on isn't.
+  assert.ok($("#clear-tasks-btn").hidden);
+}
+
 (async () => {
   helperCases();
   await cardCases();
-  console.log("ok: finished plans and tasks are picked and cleared, the others stay, and Clear finished clears them all");
+  await familyCases();
+  console.log("ok: finished plans and tasks are picked and cleared, the others stay, Clear finished clears them all, and a plan clears with its resumes");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

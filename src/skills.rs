@@ -137,6 +137,7 @@ const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../skills/feedback-synthesis.md"),
     ),
     ("release-notes", include_str!("../skills/release-notes.md")),
+    ("diagnose", include_str!("../skills/diagnose.md")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -870,6 +871,30 @@ mod tests {
                 .contains("Security review"),
             "built-in again"
         );
+    }
+
+    #[test]
+    fn the_diagnose_skill_is_built_in_and_says_to_read_first_and_never_weaken_a_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let listed = skills.list();
+        let diagnose = listed.iter().find(|s| s.name == "diagnose").unwrap();
+        assert_eq!(diagnose.source, "built-in");
+        assert!(diagnose.description.starts_with("Diagnosing"));
+        let text = skills.instructions(&["diagnose".into()]).unwrap();
+        assert!(text.starts_with("\n### Skill: diagnose\n# Diagnose"));
+        for rule in [
+            "## 1. Read before you act",
+            "`<peer> stopped before it finished the task`",
+            "take it over with a resume by hand",
+            "cancels the boss's retry",
+            "another connected peer that shares the",
+            "Review every commit the boss adds",
+            "`git diff <merge>^2 <merge>`",
+            "## 5. Never weaken a test",
+        ] {
+            assert!(text.contains(rule), "{rule}");
+        }
     }
 
     #[test]

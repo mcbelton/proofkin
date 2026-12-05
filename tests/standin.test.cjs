@@ -178,6 +178,9 @@ async function cardCases() {
   assert.ok(shown().includes("Topics None yet"), shown());
   assert.ok(shown().includes(`Reading your automatic replies fails since ${stamp(info.away.failing.since_ms)}: ${info.away.failing.why}`), shown());
   assert.ok(shown().includes(`Automatic replies last read ${stamp(info.away.read.at_ms)}.`), shown());
+  assert.ok(shown().includes("Last poll None yet: the agent polls your Teams chats only while it runs"), shown());
+  assert.equal(info.polls.hosting, null, "no hosting warning while the stand-in is off");
+  assert.ok(!shown().includes("sign-in service"), shown());
   const toggle = $("#standin-toggle");
   assert.ok(!toggle.hidden);
   assert.equal(toggle.textContent, "Turn on");
@@ -191,6 +194,10 @@ async function cardCases() {
   assert.equal((await saved()).enabled, true);
   assert.ok(shown().startsWith("Status On"), shown());
   assert.equal(lastToast(), "Stand-in on: it answers while you are away");
+  // On and away, without the agent running as a sign-in service: the card warns.
+  const hosting = (await saved()).polls.hosting;
+  assert.ok(hosting.includes("isn't running as a sign-in service"), hosting);
+  assert.ok(shown().includes(`${hosting}.`), shown());
 
   // General: refused, then saved.
   await fire($("#standin-open"), "click");

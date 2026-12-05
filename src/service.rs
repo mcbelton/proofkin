@@ -43,6 +43,12 @@ pub(crate) fn configured(profile: &Profile) -> bool {
     settings_path(profile).is_file()
 }
 
+/// Whether `profile`'s agent runs as its sign-in service: the service is installed and its
+/// supervisor is running, without asking the system's scheduler.
+pub fn supervised(profile: &Profile) -> Result<bool> {
+    Ok(configured(profile) && is_supervising(profile)?)
+}
+
 fn read_settings(path: &Path) -> Result<Option<Settings>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(

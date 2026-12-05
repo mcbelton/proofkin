@@ -6291,6 +6291,200 @@ async fn a_named_peer_still_away_after_an_hour_needs_the_owner() {
     server.stopped().await.unwrap();
 }
 
+/// GET /api/state lists each pending automatic resume (its run, when it is due, which try of
+/// how many, and why the run stopped) and, for each run resumed or resuming, what it resumes
+/// and what resumed it. A manual resume taking over an automatic one that waits for its named
+/// peer makes the only resume: the state lists no pending resume, and once the hour has
+/// passed the boss has neither resumed the run again nor asked for its owner.
+#[tokio::test]
+async fn a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), StoppingProvider).await;
+    let (other, _) = auto_resume_worker(&profile, "other", SecretKey::generate(), Echo).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    connect_resume_worker(&page, "other", &other).await;
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    let runs = saved_resume_run(&page, 1).await;
+    let id = runs[0]["id"].as_str().unwrap().to_owned();
+    let run = RunRecord::load(&profile.runs_dir(), &id).unwrap();
+    let state = page.call("GET", "/api/state", None).await.json();
+    let pending = state["auto_resumes"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{state}");
+    assert_eq!(pending[0]["run"], id.as_str());
+    assert_eq!(pending[0]["due_unix"], run.finished_unix + 5 * 60);
+    assert_eq!(pending[0]["try_number"], 1);
+    assert_eq!(pending[0]["tries"], 2);
+    let reason = pending[0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("work stopped on worker: "), "{reason}");
+    assert_eq!(state["run_links"], json!([]), "{state}");
+
+    worker.shutdown().await;
+    wait_until("the worker went away", || {
+        !page.agent.peers().iter().any(|peer| peer.id == worker.id())
+    })
+    .await;
+    advance_resume_wait(301).await;
+    let ticket = profile.runs_dir().join(&id).join("auto-resume.pending");
+    assert!(ticket.is_file(), "the automatic resume waits for worker");
+    let resumed = page
+        .call(
+            "POST",
+            &format!("/api/runs/{id}/resume"),
+            Some(json!({ "steps": { "work": { "how": "again", "on": "@other:app" } } })),
+        )
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let next = resumed.json()["run"].as_str().unwrap().to_owned();
+    assert!(!ticket.exists());
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["auto_resumes"], json!([]), "{state}");
+    let links = json!([
+        { "id": next, "resumes": id },
+        { "id": id, "resumed_by": [next] },
+    ]);
+    assert_eq!(state["run_links"], links, "{state}");
+    let runs = saved_resume_run(&page, 2).await;
+    let moved = runs.iter().find(|r| r["resumes"] == id.as_str()).unwrap();
+    assert_eq!(moved["id"], next.as_str());
+    assert_eq!(moved["steps_done"], 1);
+
+    advance_resume_wait(60 * 60).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(saved_resume_run(&page, 2).await.len(), 2);
+    let feed = resume_feed(&page).await;
+    assert!(
+        !feed.iter().any(|line| line.starts_with("resumed run ")
+            || line.starts_with(&format!("run {id} needs the owner"))),
+        "{feed:?}"
+    );
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["auto_resumes"], json!([]), "{state}");
+    assert_eq!(state["run_links"], links, "{state}");
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    other.shutdown().await;
+}
+
+/// Resume requests for one stopped run that arrive at once start one run: each other request
+/// is refused with 409, naming the run, and the state links the stopped run to that one only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_requests_arriving_at_once_start_one_run() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text = "retro: off\nfirst approve @me First\nsecond after first approve @me Second";
+    let plan = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let first = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &first, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_ne!(open_signoff(&page).await, first);
+    let task = format!("/api/tasks/{}", plan["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    let id = cancelled.json()["run"].as_str().unwrap().to_owned();
+
+    let path = format!("/api/runs/{id}/resume");
+    let ask = || page.call("POST", &path, Some(json!({})));
+    let (a, b, c, d) = tokio::join!(ask(), ask(), ask(), ask());
+    let answers = [a, b, c, d];
+    let bodies: Vec<_> = answers.iter().map(|a| a.body.as_str()).collect();
+    let started: Vec<_> = answers.iter().filter(|a| a.status == 200).collect();
+    assert_eq!(started.len(), 1, "{bodies:?}");
+    let next = started[0].json()["run"].as_str().unwrap().to_owned();
+    for refused in answers.iter().filter(|a| a.status != 200) {
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        let why = refused.json()["error"].as_str().unwrap().to_owned();
+        assert!(why.contains(&format!("run {id} ")), "{why}");
+    }
+    let state = page.call("GET", "/api/state", None).await.json();
+    let resuming = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["resumes"] == id.as_str())
+        .count();
+    assert_eq!(resuming, 2, "one run's two steps: {state}");
+    let links = json!([
+        { "id": next, "resumes": id },
+        { "id": id, "resumed_by": [next] },
+    ]);
+    assert_eq!(state["run_links"], links, "{state}");
+
+    let open = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &open, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    let runs = runs_listed(page.port, &page.token, 2).await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let state = page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["run_links"], links, "{state}");
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// A run the boss resumed by itself is linked with its try (`automatic`: try 1 of 2), in
+/// GET /api/state and in GET /api/runs, which the page reads again as runs change; and once
+/// that run stops too, the next try is listed pending in both, due 20 minutes after it.
+#[tokio::test]
+async fn the_state_and_the_runs_list_name_each_automatic_try_and_the_next_one() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (worker, _) =
+        auto_resume_worker(&profile, "worker", SecretKey::generate(), StoppingProvider).await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    auto_resume_plan(&page, "work @worker:app Do it").await;
+    let first = saved_resume_run(&page, 1).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    advance_resume_wait(301).await;
+    let runs = saved_resume_run(&page, 2).await;
+    let second = runs
+        .iter()
+        .find(|r| r["resumes"] == first.as_str())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ticket = profile.runs_dir().join(&second).join("auto-resume.pending");
+    wait_until("the second try is pending", || ticket.is_file()).await;
+    let run = RunRecord::load(&profile.runs_dir(), &second).unwrap();
+    let links = json!([
+        { "id": second, "resumes": first, "automatic": { "try_number": 1, "tries": 2 } },
+        { "id": first, "resumed_by": [second] },
+    ]);
+    for path in ["/api/state", "/api/runs"] {
+        let answer = page.call("GET", path, None).await.json();
+        assert_eq!(answer["run_links"], links, "{path}: {answer}");
+        let pending = answer["auto_resumes"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "{path}: {answer}");
+        assert_eq!(pending[0]["run"], second.as_str());
+        assert_eq!(pending[0]["due_unix"], run.finished_unix + 20 * 60);
+        assert_eq!(pending[0]["try_number"], 2);
+        assert_eq!(pending[0]["tries"], 2);
+        let reason = pending[0]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("work stopped on worker: "), "{reason}");
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
 #[tokio::test]
 async fn web_pause_controls_refuse_new_work_and_let_a_waiting_step_move() {
     let home = tempfile::tempdir().unwrap();
@@ -10888,6 +11082,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/branches.js",
         "/resume.js",
         "/task-clear.js",
+        "/plan-family.js",
         "/m365.js",
         "/link.js",
         "/menu.js",
@@ -10993,7 +11188,8 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// ones don't); once one is ticked a bar offers Clear selected (N), Select failed and Select
 /// all finished. Clearing asks once, sends only their IDs and keeps the rest, focus and
 /// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
-/// still clears them all (tests/task_clear.test.cjs, run in node).
+/// still clears them all; a plan and the runs that resume it clear together, from one
+/// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
 fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/task_clear.test.cjs");
@@ -11001,6 +11197,25 @@ fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the task clearing tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A plan's resumes show inside its card (a second resume inside the first), titled with how
+/// they started; the outer card sums up the newest run; an earlier run's failed step shows
+/// resumed, linking to the run that took it up; Resume… is disabled with why on an earlier
+/// run and offered only by the newest once it stopped; a pending automatic resume says when,
+/// which try and why, with Resume now, which two quick clicks start once
+/// (tests/plan_family.test.cjs, run in node).
+#[test]
+fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_family.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan family tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -11796,7 +12011,7 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
     // The card offers it and links the runs, the evidence run says it, and the page sets
     // the dialog up.
     for wired in [
-        "resume.offer ? resumeButton(runId) : null",
+        "planResumeParts(",
         "resumeCardLine(resume)",
         "renderRunResume(id, run);",
         "initResumeDialog();",
@@ -15930,6 +16145,12 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
     assert_eq!(inactive_ids(&state), ["no-topics"]);
     assert_eq!(state["away"]["from"], "setting");
     assert_eq!(state["away"]["away"], true);
+    let hosting = state["polls"]["hosting"].as_str().unwrap_or_default();
+    assert!(
+        hosting.contains("isn't running as a sign-in service"),
+        "{state}"
+    );
+    assert!(hosting.contains("proofkin service install"), "{state}");
     assert_eq!(state["label"]["text"], "Alice's helper (AI)");
     assert_eq!(state["label"]["set"], "Alice's helper");
     assert_eq!(state["label"]["ai_added"], true);
@@ -15969,6 +16190,8 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
     assert_eq!(state["agent"]["shown"], expected.describe_agent(&profile));
     assert_eq!(inactive_ids(&state), ["off", "not-away", "no-topics"]);
     assert_eq!(state["away"]["setting"], "off");
+    assert_eq!(state["polls"]["hosting"], Value::Null, "off: no warning");
+    assert_eq!(state["polls"]["overdue_ms"], Value::Null);
     assert_eq!(state["audience"]["shown"], "everyone but sam@fabrikam.com");
     assert_eq!(state["escalation"], Value::Null);
     assert_eq!(state["label"]["text"], "Alice's helper (AI)", "kept");
@@ -16850,7 +17073,9 @@ fn standin_away_read(profile: &Profile) {
 
 /// The web UI's Stand-in card shows whether the stand-in is on and would answer now, its away
 /// mode, whether the owner counts as away and until when (with when the automatic replies
-/// were last read and why reading them fails), the label and the topics, and turns it on and
+/// were last read and why reading them fails), when the agent last polled the Teams chats,
+/// the warning while the stand-in is on and the owner away but the agent isn't running as a
+/// sign-in service, the label and the topics, and turns it on and
 /// off. Its dialog changes every setting the `proofkin standin` commands change: away mode,
 /// the label (with a preview), the model and retention; topics, with the knowledge, skills and
 /// MCP tools picked from what the profile offers (not Work IQ) and their mode, added, changed
