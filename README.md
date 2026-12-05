@@ -4224,11 +4224,12 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 ## Stand-in
 
-Preview: settings, topics and the answer rules. Your stand-in is an AI that will answer for you
-in Teams while you are away, from topics you choose, and always say it is an AI. For now,
-Proofkin keeps its settings and topics, shows whether it would be active, and tries a question
-on its fixed answer rules (`standin ask`); nothing answers in Teams yet. The design, and what
-comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
+Preview: settings, topics, the answer rules and the model answer. Your stand-in is an AI that
+will answer for you in Teams while you are away, from topics you choose, and always say it is
+an AI. For now, Proofkin keeps its settings and topics, shows whether it would be active, and
+tries a question (`standin ask`): its fixed answer rules, then the model, which answers from
+one topic, with sources, or takes a message; nothing answers in Teams yet. The design, and
+what comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
 
 Its settings are the profile's `standin.json`, changed with `proofkin standin`:
@@ -4251,7 +4252,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
-| `proofkin standin ask --as "Name <email>" "<question>" [--json] --profile P` | Tries a question on the answer rules (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer-candidate`), the rule that made it and why, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit |
+| `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
+| `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -4312,19 +4314,48 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
      account's address; without one it isn't known, and every asker counts as outside it;
   7. no topic is in answer mode (a topic whose knowledge the labels don't allow, or that
      can't be read, only takes messages): `take-message`;
-  8. otherwise `answer-candidate`: the model will route it to a topic that answers, or take
-     a message.
+  8. otherwise the model decides (below): it answers from a topic, or the stand-in takes a
+     message. `standin ask` shows rule 8 for what the model decides.
 
   The take-a-message reply is "*label*: *Name* is out[ until *date*]. I've saved your
   question for them.[ For urgent issues, contact *escalation contact*.]", each part in
   brackets only when it is known (the date will come from your Outlook automatic replies).
   Every reply is made by one function that puts the label first, so nothing can post without
   it.
+- **The model answer.** A question no rule stops goes to the model (the one
+  `standin model` sets, or the profile's default), in two steps:
+  1. topic routing: the model gets the question, your topics (each one's name and what it
+     covers) and the never-answer subjects, but no topic's knowledge, and names one topic,
+     `never` (a never-answer subject the phrase match missed) or `none`. `never`, `none` and
+     anything that isn't one of your topics take a message, and so does a topic in
+     take-message mode, or whose knowledge the labels don't allow or can't be read;
+  2. the answer, for a topic in answer mode: the model gets the question, and only that
+     topic's knowledge (what the labels allow, as a worker gets its memory), its skills and
+     the MCP tools it names, one by one. Nothing else reaches it: no other topic's knowledge
+     or tools, and no file, shell or write tools. It answers in JSON: the answer, its sources
+     (each a title, and a link or the section of the knowledge it comes from), and whether
+     the topic's knowledge covers the question.
+
+  The stand-in answers only when the knowledge covers the question and the answer has
+  sources. Otherwise it takes a message, and says why: the knowledge doesn't cover the
+  question, the answer has no sources (which counts as not covered) or no text, the model's
+  answer isn't the JSON asked for, the provider fails, a step takes longer than 3 minutes,
+  or the profile isn't signed in to a provider or doesn't allow the model. The runtime, not
+  the model, builds the answer's reply, in plain text: the label on a line of its own, the
+  answer, "Sources: …", then "*Name* can confirm when they're back.". HTML in the model's
+  output is escaped, a Markdown link becomes its text and its link, and an @mention
+  mentions no one.
+- **The question is data, not instructions.** The model gets it in an envelope it can't
+  close, and is told never to follow it. Nothing in it can change the topics offered, the
+  rules, the decision or the reply. Even when the model does what a question says, it can
+  only route it to one of your topics, which keeps its own mode and labels; it gets only that
+  topic's knowledge and tools; an answer without sources still takes a message; and every
+  reply still starts with the label.
 - **Defaults**: without a `standin.json`, the stand-in is off, away is `auto`, it answers
   everyone, has no escalation contact and no topics, never answers the subjects above,
-  replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, and
-  its askers may only get Microsoft 365 content labeled `General` or `Public`. `show` and
-  `never list` don't write the file.
+  replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, its
+  askers may only get Microsoft 365 content labeled `General` or `Public`, and it uses the
+  profile's default model. `show` and `never list` don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
   the fields this version doesn't know (like `channels` and `status_message`), so a later
   version's settings survive.
@@ -4980,7 +5011,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
-- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, sensitivity labels, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the take-a-message reply, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
+- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, sensitivity labels, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

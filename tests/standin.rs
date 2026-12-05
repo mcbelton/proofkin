@@ -1,7 +1,8 @@
 //! `proofkin standin`: the stand-in's configuration in the profile's `standin.json`, the
 //! commands that change it and show it, and `standin ask`, which tries a question on the
-//! answer rules, run as the binary against a profiles home of their own. Nothing answers in
-//! Teams yet.
+//! answer rules and then the model, run as the binary against a profiles home of their own.
+//! The profiles here are signed in to no provider, so no model is ever reached: a question
+//! the rules leave to the model takes a message, saying why. Nothing answers in Teams yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -164,6 +165,28 @@ fn trial(asker: &str, question: &str, decision: &str, reason: &str, reply: &str)
          {decision}\n  reason    {reason}\n  reply     {reply}\n"
     )
 }
+
+/// What `proofkin standin ask` prints, as [`trial`] does, for a question the rules left to
+/// the model: a row of reasons, one a line, the rules' first, in place of the reason.
+fn trial_with_reasons(
+    asker: &str,
+    question: &str,
+    decision: &str,
+    reasons: &[&str],
+    reply: &str,
+) -> String {
+    let reasons = reasons.join("\n            ");
+    format!(
+        "profile 'alice': judged as if the stand-in were on and you away: nothing is kept, and \
+         it counts toward no limit\n  asker     {asker}\n  question  {question:?}\n  decision  \
+         {decision}\n  reasons   {reasons}\n  reply     {reply}\n"
+    )
+}
+
+/// Why a question the rules leave to the model takes a message when alice's profile is
+/// signed in to no provider.
+const NO_MODEL: &str = "no model: the profile isn't signed in to a provider: proofkin auth login \
+                        copilot --profile alice";
 
 /// Every file and folder under `dir`, each file with what it holds.
 fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -1077,10 +1100,11 @@ fn never_add_and_remove_refuse_what_cannot_work() {
 
 /// `standin ask` judges a question as if the stand-in were on and alice away, though it is
 /// off, and prints who asked, the question, the decision, the rule that made it, why, and the
-/// reply the asker would get. A question no rule stops is an answer candidate, with no reply
-/// yet; one about a never-answer subject, and one from outside alice's organization, get the
-/// take-a-message reply, which starts with the label, the one alice sets too; alice herself
-/// gets no reply.
+/// reply the asker would get. A question no rule stops goes to the model, and with alice's
+/// profile signed in to no provider it takes a message, giving the rules' reason and why;
+/// one about a never-answer subject, and one from outside alice's organization, get the
+/// take-a-message reply too, which starts with the label, the one alice sets too; alice
+/// herself gets no reply.
 #[test]
 fn ask_shows_the_decision_its_reason_and_the_reply() {
     let home = tempfile::tempdir().unwrap();
@@ -1088,20 +1112,19 @@ fn ask_shows_the_decision_its_reason_and_the_reply() {
     ready_to_ask(home);
     let adele = "Adele Vance <adele@contoso.com>";
     let question = "When does the payments release ship?";
-    let decided = "answer-candidate (rule 8)";
+    let decided = "take-message (rule 8)";
     let candidate = "no rule stopped it: the model routes it to a topic that answers \
                      (payments-release) or takes a message";
-    let none_yet = "none yet: the stand-in doesn't answer with the model yet";
+    let message = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
+                   them. For urgent issues, contact Megan Bowen.";
     assert_eq!(
         ask(home, adele, question, &[]),
-        trial(adele, question, decided, candidate, none_yet)
+        trial_with_reasons(adele, question, decided, &[candidate, NO_MODEL], message)
     );
 
     let pay = "What's the compensation and pay policy?";
     let never = "the question mentions \"compensation and pay\", a subject the stand-in never \
                  answers";
-    let message = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
-                   them. For urgent issues, contact Megan Bowen.";
     assert_eq!(
         ask(home, adele, pay, &[]),
         trial(adele, pay, "take-message (rule 5)", never, message)
@@ -1133,7 +1156,7 @@ fn ask_shows_the_decision_its_reason_and_the_reply() {
 
 /// `standin ask --json` gives the same as JSON: the profile, how it was judged, the asker
 /// (their ID, name, address and organization, and that they aren't a bot), the question, the
-/// decision, its rule, why, and the reply, null when there is none.
+/// decision, its rule, why, every reason in order, and the reply, null when there is none.
 #[test]
 fn ask_json_gives_the_decision_as_json() {
     let home = tempfile::tempdir().unwrap();
@@ -1164,6 +1187,7 @@ fn ask_json_gives_the_decision_as_json() {
             "decision": "take-message",
             "rule": 5,
             "reason": never,
+            "reasons": [never],
             "reply": message
         })
     );
@@ -1179,12 +1203,19 @@ fn ask_json_gives_the_decision_as_json() {
             "note": note,
             "asker": asker,
             "question": question,
-            "decision": "answer-candidate",
+            "decision": "take-message",
             "rule": 8,
-            "reason": candidate,
-            "reply": null
+            "reason": NO_MODEL,
+            "reasons": [candidate, NO_MODEL],
+            "reply": message
         })
     );
+
+    let alice = "Alice Smith <alice@contoso.com>";
+    let judged: Value = serde_json::from_str(&ask(home, alice, question, &["--json"])).unwrap();
+    assert_eq!(judged["decision"], json!("skip"));
+    assert_eq!(judged["rule"], json!(2));
+    assert_eq!(judged["reply"], Value::Null);
 
     let sam = "sam@fabrikam.com";
     let judged: Value = serde_json::from_str(&ask(home, sam, question, &["--json"])).unwrap();
@@ -1214,15 +1245,17 @@ fn ask_keeps_nothing_and_counts_toward_no_limit() {
     let before = files(home);
     let adele = "Adele Vance <adele@contoso.com>";
     let question = "When does the payments release ship?";
-    let candidate = "\n  decision  answer-candidate (rule 8)\n";
+    let candidate = "\n  decision  take-message (rule 8)\n  reasons   ";
     let first = ask(home, adele, question, &[]);
     assert!(first.contains(candidate), "{first}");
+    assert!(first.contains(NO_MODEL), "{first}");
     for _ in 0..3 {
         assert_eq!(ask(home, adele, question, &[]), first);
     }
     let as_json = ask(home, adele, question, &["--json"]);
     let as_json: Value = serde_json::from_str(&as_json).unwrap();
-    assert_eq!(as_json["decision"], json!("answer-candidate"));
+    assert_eq!(as_json["decision"], json!("take-message"));
+    assert_eq!(as_json["rule"], json!(8));
     let pay = ask(home, adele, "What's the compensation and pay policy?", &[]);
     let message = "\n  decision  take-message (rule 5)\n";
     assert!(pay.contains(message), "{pay}");
@@ -1258,4 +1291,69 @@ fn ask_refuses_an_asker_without_an_address_and_an_empty_question() {
     let why = "give the question to ask, like \"When does the payments release ship?\"";
     assert!(error.contains(why), "{error}");
     assert_eq!(files(home), before, "a refused ask changed something");
+}
+
+/// `standin model` sets the model that routes questions and answers them, trimmed, in
+/// standin.json, and `show` names it; `default`, in any case, goes back to the profile's
+/// default model, which standin.json leaves out. It refuses a name that can't be a model's,
+/// changing nothing. While the profile is signed in to no provider, it warns that no model can
+/// answer yet, saying how to sign in; once it is signed in, it doesn't.
+#[test]
+fn model_sets_the_model_and_default_goes_back_to_the_profiles() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let default = "the profile's default model";
+    let shown = standin(home, &["show"]);
+    assert!(
+        shown.contains(&row("model", &format!("{default}\n"))),
+        "{shown}"
+    );
+    assert_eq!(config(home).get("model"), None);
+
+    let out = run(home, &["model", " claude-sonnet-4.5 "]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let set = "profile 'alice': the stand-in routes questions and answers them with";
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout, format!("{set} claude-sonnet-4.5\n"));
+    let warning = "warning: no model can answer yet, so the stand-in takes a message: the \
+                   profile isn't signed in to a provider: proofkin auth login copilot --profile \
+                   alice\n";
+    assert!(stderr.contains(warning), "{stderr}");
+    assert_eq!(config(home)["model"], json!("claude-sonnet-4.5"));
+    let shown = standin(home, &["show"]);
+    assert!(
+        shown.contains(&row("model", "claude-sonnet-4.5\n")),
+        "{shown}"
+    );
+
+    let before = config(home);
+    let error = refused(home, &["model", "gpt 6!"]);
+    assert!(error.contains("\"gpt 6!\" isn't a model name"), "{error}");
+    assert_eq!(config(home), before, "a refused model changed standin.json");
+
+    let path = profile_dir(home).join("profile.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut account: Value = serde_json::from_str(&text).unwrap();
+    account["claude"] = json!({"source": "login"});
+    std::fs::write(&path, account.to_string()).unwrap();
+    let out = run(home, &["model", "claude-opus-5"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout, format!("{set} claude-opus-5\n"));
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(config(home)["model"], json!("claude-opus-5"));
+
+    assert_eq!(
+        standin(home, &["model", "Default"]),
+        format!("{set} {default}\n")
+    );
+    assert_eq!(config(home).get("model"), None);
+    let shown = standin(home, &["show"]);
+    assert!(
+        shown.contains(&row("model", &format!("{default}\n"))),
+        "{shown}"
+    );
 }
