@@ -3654,6 +3654,43 @@ async function submitPlaybook(e) {
   }
 }
 
+/// The colors behind a plan's text box (ui/plan-colors.js), if its script loaded: without
+/// it the box is the plain text box.
+function planLayer() {
+  return typeof planColors === "undefined" ? null : planColors;
+}
+
+/// The suggestions as a plan is typed (ui/plan-suggest.js), if its script loaded: without
+/// it the box is the plain text box.
+function planSuggestions() {
+  return typeof planSuggest === "undefined" ? null : planSuggest;
+}
+
+/// What the plan's text boxes suggest, by what is typed at the caret, from what the page
+/// knows when asked: who runs a step, after @ or #, from the peers, their folders and the
+/// squads; an issue, after # in issue= or track:, from the plans in Tasks (titled as GitHub
+/// said when Track on GitHub looked one up); an option's values, from the folder the step
+/// runs in (as the plan builder finds it), your skills and its peers' models; the plan's
+/// steps in after and apply=.
+const PLAN_SUGGEST_SOURCES = {
+  target: () => planSuggestions()?.targetChoices(state, {
+    squadTargets, notice: availabilityNotice, folderLabel: (s) => folderChoiceLabel(s, { lowerAccess: true }),
+  }) ?? [],
+  issue: (typing, text) => planSuggestions()?.issueChoices(state, {
+    repo: planText.trackerForPlan(text, tracker)?.repo ?? null, titles: lookedUpIssues(),
+  }) ?? [],
+  value: (typing, text) => planSuggestions()?.valueChoices(typing, text, state, {
+    folder: (target) => planBuilder.folderOf(target), agents: stepAgents,
+  }) ?? [],
+  step: (typing, text) => planSuggestions()?.stepChoices(typing, text) ?? [],
+};
+
+/// The issues Track on GitHub looked up, as GitHub said them, by URL.
+function lookedUpIssues() {
+  const issues = [...trackLookups.values()].map((l) => l.data?.issue).filter((i) => i?.url);
+  return new Map(issues.map((i) => [i.url, i]));
+}
+
 /// A button that makes one of the plan check's fixes in the plan `input` (the composer
 /// or the plan editor), then checks the plan again into `box`.
 function fixButton(f, input, box) {
@@ -3677,10 +3714,13 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
   const building = input.id === "plan-editor-text" && planBuilder.active();
   if (!text.trim()) {
     box.hidden = true;
+    planLayer()?.checked(input, text, []);
     if (building) planBuilder.checked(null);
     return false;
   }
   const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
+  // Each problem is underlined on its line of the plan's text, too.
+  planLayer()?.checked(input, text, res.problems);
   if (building) {
     planBuilder.checked(res);
     return res.ok;
@@ -3977,6 +4017,9 @@ function openPlanEditor() {
   planBuilder.reset();
   $("#plan-editor").showModal();
   planBuilder.setView(planBuilder.view());
+  // Colored in the Text view (the layer hides with the text box in the other views).
+  planLayer()?.on(editor, true);
+  planSuggestions()?.on(editor, true, PLAN_SUGGEST_SOURCES);
   editorTrack.sync();
   syncEditorModels();
   syncEditorKind();
@@ -5920,6 +5963,10 @@ function updateComposer() {
   if (!plan) $("#plan-problems").hidden = true;
   renderPlanExplain();
   input.rows = plan ? 6 : 2;
+  // A plan is colored as it is typed; a task prompt is plain text.
+  planLayer()?.on(input, plan);
+  // So are suggestions after @ and # (who runs a step).
+  planSuggestions()?.on(input, plan, PLAN_SUGGEST_SOURCES);
   input.placeholder = plan
     ? `Start from a playbook, or write a plan: claim lines, then one step per line, e.g.\nclaim: C-1 The parser handles empty input\n${PLAN_EXAMPLE}`
     : noProviders

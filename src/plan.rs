@@ -11488,43 +11488,68 @@ p after a pr @bob:app {option}"
         );
     }
 
-    #[test]
-    fn the_format_reference_names_every_step_kind_and_option_the_parser_takes() {
-        // Every word the parser could take is a string in its source: each is tried in
-        // each place a plan takes a word, and what the parser takes there must be named.
-        let words: std::collections::BTreeSet<&str> =
+    /// The words the parser takes, by where a plan takes them: words of a step line
+    /// (`keywords`), option keys, header lines (`key:`) and targets that are neither a
+    /// peer nor a squad.
+    struct ParserWords {
+        keywords: Vec<&'static str>,
+        options: Vec<&'static str>,
+        lines: Vec<&'static str>,
+        targets: Vec<&'static str>,
+    }
+
+    /// Every word the parser could take is a string in its source: each is tried in each
+    /// place a plan takes a word, and found where the parser takes it.
+    fn parser_words() -> ParserWords {
+        let words: std::collections::BTreeSet<&'static str> =
             regex::Regex::new(r#""([a-z][a-z0-9_-]*):?""#)
                 .unwrap()
                 .captures_iter(include_str!("plan.rs"))
                 .map(|c| c.get(1).unwrap().as_str())
                 .collect();
-        let (mut keywords, mut options, mut lines, mut targets) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut found = ParserWords {
+            keywords: Vec::new(),
+            options: Vec::new(),
+            lines: Vec::new(),
+            targets: Vec::new(),
+        };
         for &w in &words {
             match Plan::parse(&format!("s {w} @a:f do it")) {
                 Err(e) if e.to_string().contains(&format!("got {w:?}")) => {}
-                _ => keywords.push(w),
+                _ => found.keywords.push(w),
             }
             match Plan::parse(&format!("s @a:f {w} x do it")) {
                 Ok(p) if p.steps[0].prompt.starts_with(&format!("{w} x")) => {}
-                _ => keywords.push(w),
+                _ => found.keywords.push(w),
             }
             match Plan::parse(&format!("s @a:f {w}=1 do it")) {
                 Ok(p) if p.steps[0].prompt.starts_with(&format!("{w}=1")) => {}
-                _ => options.push(w),
+                _ => found.options.push(w),
             }
             match Plan::parse(&format!("{w}: x")) {
                 Err(e)
                     if e.to_string()
                         .contains(&format!("invalid step name \"{w}:\"")) => {}
-                _ => lines.push(w),
+                _ => found.lines.push(w),
             }
             if let Ok(p) = Plan::parse(&format!("s @{w} do it"))
                 && !matches!(p.steps[0].target, Target::Peer(_) | Target::Squad(_))
             {
-                targets.push(w);
+                found.targets.push(w);
             }
         }
+        found
+    }
+
+    #[test]
+    fn the_format_reference_names_every_step_kind_and_option_the_parser_takes() {
+        // Each word the parser takes, wherever it takes it, must be named.
+        let ParserWords {
+            keywords,
+            options,
+            lines,
+            targets,
+        } = parser_words();
         // The probes find what the parser is known to take.
         for (found, known) in [
             (&keywords, &["after", "approve", "team", "pr", "using"][..]),
@@ -11589,6 +11614,56 @@ p after a pr @bob:app {option}"
         for part in parts {
             assert!(FORMAT.contains(&part), "the reference names {part}");
         }
+    }
+
+    #[test]
+    fn the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes() {
+        // ui/plan-text.js colors plan lines and suggests what to type from its own lists of
+        // the parser's words: they must be the words the parser takes, no more and no fewer.
+        let read = r"const code = require('node:fs').readFileSync(process.argv[1], 'utf8');
+process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\n;planText.GRAMMAR', {})));";
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/ui/plan-text.js");
+        let out = std::process::Command::new("node")
+            .args(["-e", read, script])
+            .output()
+            .expect("node must be installed to read the plan editor's lists");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let grammar: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let editor = |key: &str| -> std::collections::BTreeSet<String> {
+            grammar[key]
+                .as_array()
+                .unwrap_or_else(|| panic!("ui/plan-text.js has no {key} list"))
+                .iter()
+                .map(|w| w.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let parser = |words: &[&str]| -> std::collections::BTreeSet<String> {
+            words.iter().copied().map(String::from).collect()
+        };
+        let found = parser_words();
+        assert_eq!(
+            editor("headers"),
+            parser(found.lines.as_slice()),
+            "header lines"
+        );
+        assert_eq!(
+            editor("options"),
+            parser(found.options.as_slice()),
+            "option keys"
+        );
+        // The step line's other words: after names the steps it waits for, using a provider.
+        let mut kinds = editor("kinds");
+        kinds.extend(["after".to_owned(), "using".to_owned()]);
+        assert_eq!(kinds, parser(found.keywords.as_slice()), "step kinds");
+        assert_eq!(
+            editor("reserved"),
+            parser(RESERVED_STEP_NAMES),
+            "reserved step names"
+        );
     }
 
     #[test]

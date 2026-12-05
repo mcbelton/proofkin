@@ -811,6 +811,62 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-problems li { overflow-wrap: anywhere; }
 .plan-problems .fixes { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
 .plan-problems .fixes .btn { color: var(--text); }
+/* A plan's colors (ui/plan-colors.js): the text box stays the browser's own, its text turned
+   transparent only once the layer behind it shows the same text, colored part by part, in
+   the same place, font, padding and wrapping. Colors are the theme's (WCAG AA on --surface in
+   both themes), and never say anything alone: what is wrong is underlined too (wavy for an
+   error, dotted for a warning or an unknown option) and said under the box at the caret and
+   in its tooltip. Fonts keep their weight and style, so every letter keeps its width. */
+.pc-host { position: relative; }
+.pc-layer {
+  position: absolute; margin: 0; box-sizing: border-box; overflow: hidden; pointer-events: none;
+  border-style: solid; border-color: transparent; background: var(--surface); color: var(--text);
+  white-space: pre-wrap; overflow-wrap: break-word;
+}
+textarea.pc-input { position: relative; background: transparent; color: transparent; caret-color: var(--text); }
+textarea.pc-input::placeholder { color: var(--muted); opacity: 1; }
+textarea.pc-input::selection { color: transparent; background: color-mix(in srgb, var(--accent) 30%, transparent); }
+.pc-layer .pc-comment, .pc-layer .pc-keyword, .pc-layer .pc-option { color: var(--muted); }
+.pc-layer .pc-header, .pc-layer .pc-step, .pc-layer .pc-step-ref { color: var(--accent); }
+.pc-layer .pc-claim, .pc-layer .pc-claim-ref { color: var(--success); }
+.pc-layer .pc-kind { color: var(--warn); }
+.pc-layer .pc-target, .pc-layer .pc-issue { color: var(--info); }
+.pc-layer .pc-invalid, .pc-layer .pc-error {
+  text-decoration-line: underline; text-decoration-style: wavy; text-decoration-color: var(--danger);
+  text-decoration-thickness: 1.5px; text-decoration-skip-ink: none; text-underline-offset: 3px;
+}
+.pc-layer .pc-unknown, .pc-layer .pc-warning {
+  text-decoration-line: underline; text-decoration-style: dotted; text-decoration-color: var(--warn);
+  text-decoration-thickness: 2px; text-decoration-skip-ink: none; text-underline-offset: 3px;
+}
+.pc-note { flex: none; margin: 0; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
+.pc-note:empty { display: none; }
+.pc-note span { display: block; }
+/* Suggestions as a plan is typed (ui/plan-suggest.js): a list under the line being typed,
+   over the text box, in the theme's colors (WCAG AA in both themes). The active choice is
+   marked by a bar on its left as well as its background, never by color alone. The hidden
+   copy of the text box finds where that line is. */
+.ps-host { position: relative; }
+.ps-mirror {
+  position: absolute; top: 0; left: 0; height: 0; margin: 0; overflow: hidden; visibility: hidden;
+  pointer-events: none; border-style: solid; white-space: pre-wrap; overflow-wrap: break-word;
+}
+.ps-list {
+  position: absolute; z-index: 30; margin: 0; padding: 4px 0; list-style: none;
+  min-width: 260px; max-width: min(560px, 100%); max-height: 240px; overflow-y: auto;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); font-size: 13px;
+}
+.ps-option { padding: 5px 10px 5px 12px; cursor: pointer; overflow-wrap: anywhere; color: var(--text); }
+.ps-option .ps-value { font-family: var(--mono); color: var(--text); }
+.ps-option .ps-detail { color: var(--muted); font-size: 12px; }
+.ps-option.active { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+/* Forced colors repaint every text: the box shows its own, plainly. */
+@media (forced-colors: active) {
+  .pc-layer { display: none; }
+  textarea.pc-input { color: CanvasText; background: Canvas; }
+  .ps-option.active { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 /* What a plan (or its playbook) is keeps its height in the composer's column: open, up to
    280 px (beyond that it scrolls in itself), closed, its summary line. A box that scrolls in
    itself would be the first to shrink, to a sliver, in a short window; the composer scrolls

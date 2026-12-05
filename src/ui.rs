@@ -57,6 +57,8 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
+const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
+const PLAN_SUGGEST_JS: &str = include_str!("../ui/plan-suggest.js");
 const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MODELS_JS: &str = include_str!("../ui/models.js");
@@ -1750,6 +1752,14 @@ async fn start_inner(
         .route(
             "/plan-text.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
+        )
+        .route(
+            "/plan-colors.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_COLORS_JS) }),
+        )
+        .route(
+            "/plan-suggest.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUGGEST_JS) }),
         )
         .route(
             "/chat-audience.js",

@@ -9811,6 +9811,8 @@ async fn the_page_follows_the_ux_guidelines() {
         "/avatars.js",
         "/tools.js",
         "/plan-text.js",
+        "/plan-colors.js",
+        "/plan-suggest.js",
         "/chat-audience.js",
         "/plan-builder.js",
         "/workers.js",
@@ -9957,6 +9959,161 @@ fn the_plan_editor_keeps_plans_valid() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The plan editor's tokenizer (ui/plan-text.js tokenize) splits each plan line into the
+/// parts the plan parser reads, with where each starts and ends, for the plan's colors:
+/// headers and their values, claims and their ids, step names, after and the steps it
+/// names, step kinds, targets, options (an unknown key marked, and what to do from it on),
+/// issue references and comments; lines indented under a step or about: are its text.
+/// typingAt says what is typed at the caret, for the suggestions: a target after @ or #,
+/// an issue in issue= or track:, a known option's value, a step name in after or apply=.
+/// The cases (tests/plan_tokens.test.cjs) run in node, which loads the script as the page
+/// does.
+#[test]
+fn the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_the_caret() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_tokens.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan tokenizer's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the plan colors' cases (tests/plan_colors.test.cjs) in node, which
+/// loads ui/plan-text.js and ui/plan-colors.js as the page does, on a small fake page.
+fn plan_colors_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_colors.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan colors' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A plan is colored as it is typed, in the composer's Plan mode and the plan editor's Text
+/// view: a layer behind the browser's own text box shows its text with each part the
+/// tokenizer finds in its color, in the box's place, size, font, padding and wrapping,
+/// scrolled and resized with it and redrawn however its text changes. An unknown option
+/// key, a refused step name or claim id and each problem the plan check reports (on the
+/// line of its step, claim, parse error or header) are underlined, and say what is wrong
+/// at the caret, under the box, and in its tooltip on hover. Off, the box is as it was.
+#[test]
+fn plan_text_boxes_color_each_part_behind_the_text_box_and_underline_the_checks_problems() {
+    plan_colors_cases("layer");
+}
+
+/// The plan's colors are the theme's variables, and each part's color, the caret, the
+/// placeholder and what is said at the caret meet WCAG AA contrast on the text box in the
+/// light theme, the dark theme and the system's dark theme; what is wrong is underlined
+/// (meeting the 3:1 of a UI part), an error unlike a warning, so color never says it alone,
+/// and the colors leave every letter's width as it is.
+#[test]
+fn plan_colors_come_from_the_theme_and_meet_wcag_aa_contrast_in_light_and_dark() {
+    plan_colors_cases("contrast");
+}
+
+/// Without ui/plan-colors.js, without the tokenizer, or when the layer fails to draw or to
+/// be placed, the plan's text box shows its own text and takes typing as before: only the
+/// script's class makes its text transparent, the page's boxes are plain, app.js reaches
+/// the colors only once their script loaded, and forced colors get the plain box.
+#[test]
+fn a_plan_text_box_stays_plain_and_works_without_the_plan_colors() {
+    plan_colors_cases("fallback");
+}
+
+/// Runs one section of the plan suggestions' cases (tests/plan_suggest.test.cjs) in node,
+/// which loads ui/plan-text.js, ui/models.js and ui/plan-suggest.js as the page does, on a
+/// small fake page.
+fn plan_suggest_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_suggest.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan suggestions' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// After @ where a step's who-runs-it goes, the suggestions are the peers (online ones
+/// first), the folders the connected ones share with you, @workiq and @me, after # the
+/// squads (#any also in each folder), each saying whether it is online; only those the
+/// step's kind takes (a sign-off a person, a pull request a folder, online, pause and
+/// offline a peer), narrowed by what is typed. Other kinds of suggestions (issues, option
+/// values, step names) plug into the same list by what the tokenizer says is typed.
+#[test]
+fn typing_a_target_in_a_plan_suggests_the_peers_their_folders_and_the_squads() {
+    plan_suggest_cases("choices");
+}
+
+/// The suggestions follow the ARIA combobox pattern: the text box is the combobox, the list
+/// its listbox, the active choice its aria-activedescendant, their number said to screen
+/// readers. Up and Down move, Enter or Tab inserts (and neither runs the plan, starts a
+/// line or moves the focus), Esc closes the list but not the dialog, a click picks; the
+/// choice is typed with the browser's editing, so undo takes it back; keys are left alone
+/// while an IME composes; the list sits under the line being typed and closes when the
+/// caret or the focus leaves; in the composer it is on only in Plan mode.
+#[test]
+fn plan_suggestions_take_up_down_enter_tab_and_esc_as_a_combobox_and_keep_undo() {
+    plan_suggest_cases("keys");
+}
+
+/// The page loads the suggestions after the tokenizer and reaches them only once they
+/// loaded, in the composer and the plan editor's Text view, from the peers, folders,
+/// squads, issues of plans in Tasks, skills and models it knows (a step's folder as the plan
+/// builder finds it); without the script or the tokenizer, or when the list fails, the text
+/// box takes its keys as before; the list's colors meet WCAG AA in the light and dark
+/// themes and the active choice is marked by more than its color.
+#[test]
+fn plan_suggestions_come_from_the_page_and_leave_a_plain_text_box_without_them() {
+    plan_suggest_cases("page");
+}
+
+/// After # in issue= or track:, the suggestions are the issues of the plans in Tasks, the
+/// newest plan first (its issue, then its steps'), each with its title as GitHub said it
+/// or as the tracker titles it (the run's title, the step's text, "Sign-off: …", "Pull
+/// request"), #N in the plan's repository and owner/repo#N in another, narrowed by the
+/// number, the repository or words of the title; Enter or Tab inserts one, undo takes it
+/// back.
+#[test]
+fn typing_an_issue_in_a_plan_suggests_the_issues_of_the_plans_in_tasks_with_their_titles() {
+    plan_suggest_cases("issues");
+}
+
+/// After a known option key's =, the suggestions are its values for the step's target:
+/// verify= the checks and mcp= the MCP servers of the folder it runs in, skill= and skills=
+/// your skills, model= the models its peers let it pick for its provider, effort= the
+/// levels they allow for the step's (or the plan's) model; not those the list has already.
+/// A list's value is inserted without a space, so a comma may follow.
+#[test]
+fn typing_an_option_value_in_a_plan_suggests_the_folders_checks_skills_models_and_efforts() {
+    plan_suggest_cases("values");
+}
+
+/// In after (and after each comma) the suggestions are the plan's other steps not listed
+/// yet, each with who runs it and what it does; after apply= the steps with work to start
+/// from that the step runs after, or for a @workiq step the earlier ones that can propose
+/// changes, as the plan check takes them.
+#[test]
+fn typing_after_or_apply_in_a_plan_suggests_the_plans_step_names() {
+    plan_suggest_cases("steps");
 }
 
 #[test]

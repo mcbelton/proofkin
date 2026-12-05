@@ -8,6 +8,12 @@ const planText = (() => {
   // Words that start a part of a step line, so never its name.
   const KEYWORDS = new Set(["after", "approve", "team", "pr", "using", ...AVAILABILITY, "now"]);
   const MODEL_HEADERS = ["model", "effort"];
+  // What the plan parser (src/plan.rs) takes: its header lines (`key: value`), the kinds a
+  // step can be, and the step names it refuses. Its test the_plan_editor_knows_every_header_
+  // option_and_step_kind_the_parser_takes checks these and OPTION_KEYS against the parser.
+  const HEADERS = ["claim", "tracker", "track", "retro", "resume", "delegate", "model", "effort", "kind", "about"];
+  const STEP_KINDS = ["approve", "team", "pr", ...AVAILABILITY];
+  const RESERVED = [...AVAILABILITY, "now"];
   // What kind of work a plan is (kind:, src/plan.rs Kind): the label and the issue type
   // its tracked run's issues get (src/tracker.rs).
   const KINDS = [
@@ -23,6 +29,7 @@ const planText = (() => {
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"]]);
   const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge"]);
+  const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
   // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort or search.
   const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base"]);
   // A team step is done and proven by the lead's team plan.
@@ -127,11 +134,7 @@ const planText = (() => {
   /// How the parser reads a line on its own, before matching step continuations.
   function kindOf(line) {
     const t = line.trim();
-    return !t ? "empty" : t.startsWith("//") ? "comment" : t.startsWith("claim:") ? "claim"
-      : t.startsWith("tracker:") ? "tracker" : t.startsWith("track:") ? "track" : t.startsWith("retro:") ? "retro" : t.startsWith("kind:") ? "kind" : t.startsWith("about:") ? "about"
-        : t.startsWith("resume:") ? "resume"
-        : t.startsWith("delegate:") ? "delegate"
-        : MODEL_HEADERS.find((key) => t.startsWith(`${key}:`)) ?? "step";
+    return !t ? "empty" : t.startsWith("//") ? "comment" : HEADERS.find((key) => t.startsWith(`${key}:`)) ?? "step";
   }
 
   /// Sets an option on `step`: a list option adds its values (skill=a, then skill=b,
@@ -814,6 +817,208 @@ const planText = (() => {
       : note([link, " is closed in ", repo, `: running it reopens it, and ${steps}`, ...after], true);
   }
 
+  // ---------- the plan's parts, for its colors and the suggestions as you type ----------
+  // An issue a text names: #N or owner/repo#N, as a word of its own.
+  const ISSUE_IN_TEXT = /(?<![\w/#.-])(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+)?#\d+(?!\w)/g;
+  // An issue being typed: # and its number so far, after an owner/repo or not.
+  const ISSUE_TYPED = /^(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+)?#\d*$/;
+
+  /// The words of `line`, with where each starts and ends in it.
+  const wordsOf = (line) => [...line.matchAll(/\S+/g)].map((m) => ({ text: m[0], from: m.index, to: m.index + m[0].length }));
+
+  /// The words of a step line, each with what the parser (src/plan.rs parse_step) reads it
+  /// as, its role: name, after, refs (the steps after waits for), kind (approve, team, pr,
+  /// online, pause, offline, and now after offline @peer), target, using, provider, option
+  /// (with its key), unknown (a key=value the parser doesn't take as an option, so where
+  /// what to do starts; with its key) or text. Without a target the rest is text.
+  function stepWords(line) {
+    const words = wordsOf(line);
+    let i = 0;
+    const take = (role, more = {}) => Object.assign(words[i++], { role }, more);
+    if (words.length) take("name");
+    if (words[i]?.text === "after") {
+      take("after");
+      if (words[i]) take("refs");
+    }
+    const kind = STEP_KINDS.includes(words[i]?.text) ? take("kind").text : null;
+    const target = /^[@#]/.test(words[i]?.text ?? "") && take("target");
+    if (target && kind === "offline" && words[i]?.text === "now") take("kind");
+    if (target && !AVAILABILITY.includes(kind)) {
+      while (words[i]) {
+        const { text } = words[i];
+        const key = text.slice(0, text.indexOf("="));
+        if (text === "using") {
+          take("using");
+          if (words[i]) take("provider");
+        } else if (text.includes("=") && OPTION_KEYS.has(key)) {
+          take("option", { key });
+        } else {
+          break;
+        }
+      }
+      const unknown = words[i]?.text.match(/^([A-Za-z][\w.-]*)=/);
+      if (unknown) take("unknown", { key: unknown[1] });
+    }
+    while (words[i]) take("text");
+    return words;
+  }
+
+  /// The text and issue parts of `line` from `from` to `to`, at `at` in the plan.
+  function textTokens(line, from, to, at) {
+    const out = [];
+    const span = line.slice(from, to);
+    const text = (a, b) => {
+      const piece = span.slice(a, b);
+      const lead = piece.length - piece.trimStart().length;
+      const trimmed = piece.trim();
+      if (trimmed) out.push({ type: "text", from: at + from + a + lead, to: at + from + a + lead + trimmed.length });
+    };
+    let last = 0;
+    for (const m of span.matchAll(ISSUE_IN_TEXT)) {
+      text(last, m.index);
+      out.push({ type: "issue", from: at + from + m.index, to: at + from + m.index + m[0].length });
+      last = m.index + m[0].length;
+    }
+    text(last, span.length);
+    return out;
+  }
+
+  /// The parts of a step line at `at` in the plan.
+  function stepTokens(line, at) {
+    const out = [];
+    const add = (type, from, to, more = {}) => {
+      if (to > from) out.push({ type, from: at + from, to: at + to, ...more });
+    };
+    // Each of a word's comma-separated values from `from` on.
+    const each = (type, word, from) => {
+      let start = from;
+      for (const value of word.text.slice(from - word.from).split(",")) {
+        add(type, start, start + value.length);
+        start += value.length + 1;
+      }
+    };
+    const words = stepWords(line);
+    for (const w of words) {
+      if (w.role === "name") add("step", w.from, w.to, NAME.test(w.text) && !RESERVED.includes(w.text) ? {} : { invalid: true });
+      else if (w.role === "after" || w.role === "using") add("keyword", w.from, w.to);
+      else if (w.role === "refs") each("step-ref", w, w.from);
+      else if (w.role === "kind") add("kind", w.from, w.to);
+      else if (w.role === "target") add("target", w.from, w.to);
+      else if (w.role === "provider") add("value", w.from, w.to);
+      else if (w.role === "option" || w.role === "unknown") {
+        const eq = w.from + w.key.length + 1;
+        add("option", w.from, eq, { key: w.key, unknown: w.role === "unknown" });
+        if (w.role === "unknown") add("value", eq, w.to);
+        else if (w.key === "issue") add("issue", eq, w.to);
+        else if (w.key === "apply") add("step-ref", eq, w.to);
+        else if (LISTS.get(w.key) === "claims") each("claim-ref", w, eq);
+        else add("value", eq, w.to);
+      }
+    }
+    const text = words.find((w) => w.role === "text");
+    if (text) out.push(...textTokens(line, text.from, words.at(-1).to, at));
+    return out;
+  }
+
+  /// The parts of a header line (`key: value`), a line of linesOf with its indentation
+  /// (`lead`) and where its text ends (`end`).
+  function headerTokens({ line, start, kind }, lead, end) {
+    const colon = lead + kind.length + 1;
+    const out = [{ type: "header", key: kind, from: start + lead, to: start + colon }];
+    const from = end - line.slice(colon, end).trimStart().length;
+    const value = line.slice(from, end);
+    if (!value) return out;
+    if (kind === "claim") {
+      const id = value.match(/^\S+/)[0];
+      out.push({ type: "claim", from: start + from, to: start + from + id.length, ...(NAME.test(id) ? {} : { invalid: true }) });
+      out.push(...textTokens(line, from + id.length, end, start));
+    } else if (kind === "about" || (kind === "track" && !namedIssue(value) && value.toLowerCase() !== "off")) {
+      // A description, or the title of the issue a run opens.
+      out.push(...textTokens(line, from, end, start));
+    } else {
+      out.push({ type: kind === "track" && namedIssue(value) ? "issue" : "value", from: start + from, to: start + end });
+    }
+    return out;
+  }
+
+  /// The parts of `text`, as the plan parser reads them, for the plan's colors: in order,
+  /// none overlapping, each {type, from, to} with where it starts and ends in `text`. Types:
+  /// comment (a // line), header (`key:` of a header line, with its key), value (a header's
+  /// or option's value, a provider), claim (a claim line's id), step (a step's name),
+  /// keyword (after, using), step-ref (a step after or apply= names), claim-ref (one
+  /// claims= names), kind (approve, team, pr, online, pause, offline, now), target (@peer,
+  /// @peer:folder, @me, @workiq, #squad, #squad:folder), option (`key=` of an option, with
+  /// its key; unknown: true for a key the parser doesn't take, so it reads it as what to
+  /// do), issue (#N, owner/repo#N, issue=#N, track: #N) and text. A step name or claim id
+  /// the parser refuses has invalid: true. Lines indented under a step or about: continue
+  /// its text: they are text and issues, not steps or headers.
+  function tokenize(text) {
+    const out = [];
+    for (const l of linesOf(text)) {
+      const lead = l.line.length - l.line.trimStart().length;
+      const end = l.line.trimEnd().length;
+      if (l.kind === "comment") out.push({ type: "comment", from: l.start + lead, to: l.start + end });
+      else if (l.kind === "text") out.push(...textTokens(l.line, lead, end, l.start));
+      else if (l.kind === "step") out.push(...stepTokens(l.line, l.start));
+      else if (l.kind !== "empty") out.push(...headerTokens(l, lead, end));
+    }
+    return out;
+  }
+
+  /// What is being typed at the caret `pos`, so the suggestions know what to offer: null,
+  /// or {what, from, to, typed}, the part [from, to) a suggestion replaces and what is
+  /// typed of it (from `from` to the caret). `what` is:
+  /// - target: who runs a step, after @ or #, with the step's `kind` (approve, pr, ...;
+  ///   null for a task) and its name, `step`;
+  /// - issue: after # in issue= or track: (or anything in issue=), with which, `key`
+  ///   (issue or track);
+  /// - value: the value of a known option, with its `key`, the `option` it sets ("skill"
+  ///   for skills=) and, for a list option, the one at the caret and the others `listed`;
+  /// - step: a step name in after or apply= (`key`: after or apply), with the line's own
+  ///   name, `step`, and the others `listed`.
+  function typingAt(text, pos) {
+    const at = linesOf(text).find((l) => l.start <= pos && pos <= l.end);
+    if (at?.kind !== "step" && at?.kind !== "track") return null;
+    const { line } = at;
+    const col = pos - at.start;
+    const found = (what, from, to, more = {}) => ({ what, from: at.start + from, to: at.start + to, typed: line.slice(from, col), ...more });
+    if (at.kind === "track") {
+      const colon = line.indexOf("track:") + "track:".length;
+      const end = line.trimEnd().length;
+      const from = end - line.slice(colon, end).trimStart().length;
+      const typing = from < end && col >= from && col <= end && ISSUE_TYPED.test(line.slice(from, end));
+      return typing ? found("issue", from, end, { key: "track" }) : null;
+    }
+    // The comma-separated value at the caret in [from, to), and the others.
+    const listed = (what, from, to, more) => {
+      const a = from + line.slice(from, col).lastIndexOf(",") + 1;
+      const comma = line.slice(col, to).indexOf(",");
+      const b = comma < 0 ? to : col + comma;
+      const others = [...line.slice(from, Math.max(a - 1, from)).split(","), ...line.slice(b + 1, to).split(",")];
+      return found(what, a, b, { ...more, listed: others.filter(Boolean) });
+    };
+    const words = stepWords(line);
+    const step = words[0]?.text ?? null;
+    const kind = words.find((w) => w.role === "kind")?.text ?? null;
+    const word = words.find((w) => w.from <= col && col <= w.to);
+    if (!word) {
+      // Right after `after `, before anything else: the first step it waits for.
+      const before = words.filter((w) => w.to < col).at(-1);
+      const last = !words.some((w) => w.from > col);
+      return before?.role === "after" && last ? found("step", col, col, { step, key: "after", listed: [] }) : null;
+    }
+    if (word.role === "target") return col > word.from ? found("target", word.from, word.to, { kind, step }) : null;
+    if (word.role === "refs") return listed("step", word.from, word.to, { step, key: "after" });
+    if (word.role !== "option") return null;
+    const eq = word.from + word.key.length + 1;
+    if (col < eq) return null;
+    if (word.key === "issue") return found("issue", eq, word.to, { key: "issue" });
+    if (word.key === "apply") return found("step", eq, word.to, { step, key: "apply", listed: [] });
+    const option = LISTS.get(word.key) ?? word.key;
+    return LISTS.has(word.key) ? listed("value", eq, word.to, { key: word.key, option })
+      : found("value", eq, word.to, { key: word.key, option });
+  }
+
   return {
     addPart, addLine, applyFix, stepIds, claimIds, parseStep, formatStep, ERRORS,
     KEYWORDS, AVAILABILITY, isAvailabilityTarget,
@@ -823,5 +1028,7 @@ const planText = (() => {
     trackOf, setTrack, namedIssue, issueRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
     defaultTrackerForPlan, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
     modelsOf, setModels, modelSteps, KINDS, planKind, setKind, kindNote,
+    tokenize, typingAt,
+    GRAMMAR: { headers: HEADERS, options: [...OPTION_KEYS], kinds: STEP_KINDS, reserved: RESERVED },
   };
 })();
