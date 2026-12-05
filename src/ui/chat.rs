@@ -309,8 +309,7 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
         sources: answer.sources,
         withheld: answer.withheld.total(),
     });
-    app.add_task(task.clone());
-    app.send(json!({ "type": "task", "task": task }));
+    app.add_task(&task);
     let mut reply = json!(task);
     reply["conversation"] = json!(id);
     Ok(Json(reply))

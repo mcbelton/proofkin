@@ -55,10 +55,12 @@ async function check() {
   const texts = () => feed.children.map((row) => row.children[0].children[0].textContent);
   const buttons = (peer) => actions().filter(({ dataset }) => dataset.peer === peer)
     .flatMap(({ children }) => children.filter(({ tag }) => tag === "button"));
-  const update = (msg) => events.onmessage({ data: JSON.stringify(msg) });
+  let seq = 0;
+  const update = (msg) => events.onmessage({ data: JSON.stringify({ ...msg, seq: ++seq }) });
   const peers = (ignored, trusted) => update({ type: "peers", peers: [], squads: [], ignored, trusted });
   page.renderFeed();
   page.connectEvents();
+  page.releaseHeldEvents(seq);
 
   const teammate = [{ id: "teammate" }];
   assert.deepEqual(buttons("teammate").map(({ textContent }) => textContent), ["Allowlist…", "Ignore"]);

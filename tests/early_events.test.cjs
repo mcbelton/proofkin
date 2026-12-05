@@ -15,6 +15,7 @@ const section = (start, end) => {
   return app.slice(from, to);
 };
 const peerCards = section("const peerUpgradePending =", "function resolvedRefusal(");
+const taskUpdates = section("function upsertTask(", "async function cancelTask(");
 const liveUpdates = section("// ---------- live updates ----------", "// ---------- wiring ----------");
 const version = "0.51.0";
 
@@ -35,13 +36,13 @@ const olderPeer = {
   older_than_boss: true, upgrade_to: version, upgrade_requests: true, can_upgrade: false,
 };
 
-async function earlyPeers() {
+function earlyPage() {
   const nodes = {
     "#peer-list": list(), "#peer-count": list(), "#trust-list": list(),
     "#update-banner": { hidden: true }, 'meta[name="proofkin-version"]': { content: version },
   };
   const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [] };
-  const seen = { peerRenders: [], answer: null };
+  const seen = { peerRenders: [], taskRenders: [], answer: null };
   let source;
   const noop = () => {};
   const context = {
@@ -63,14 +64,15 @@ async function earlyPeers() {
     avatar: () => null, loadBadge: () => null, machineLine: () => null,
     peerReportsPause: () => false, hideResolvedRefusals: noop, renderTaskOptions: noop,
     syncEditorModels: noop, renderMe: noop, renderPlanDraftModels: noop, renderFeed: noop,
-    renderTasks: noop, renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
+    renderTasks: () => seen.taskRenders.push(Array.from(state.tasks, (t) => `${t.id}:${t.status}`)),
+    renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop,
     loadUpgradeSettings: noop, loadKeepAwake: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop,
   };
   // Count each draw of the peer cards, with the boss's name the page had then.
-  vm.runInNewContext(`${menu};${peerCards};${liveUpdates};
+  vm.runInNewContext(`${menu};${peerCards};${taskUpdates};${liveUpdates};
     const drawPeers = renderPeers;
     renderPeers = () => { seenRender(); drawPeers(); };
     connectEvents();`, context);
@@ -78,17 +80,26 @@ async function earlyPeers() {
   // The tunnel opens the stream with its first events: GET /api/state is still on its way.
   source.onopen();
   assert.equal(typeof seen.answer, "function", "the page asks for its state when the stream opens");
-  const peersEvent = { type: "peers", peers: [olderPeer], trusted: [], ignored: [], squads: [] };
-  assert.doesNotThrow(() => source.onmessage({ data: JSON.stringify(peersEvent) }));
+  const send = (event) => source.onmessage({ data: JSON.stringify(event) });
+  const answer = async (seq, tasks = []) => {
+    seen.answer({
+      seq, me: { name: "release-boss", version }, peers: [], trusted: [], squads: [],
+      feed: [], tasks, ignored: [], approvals: [],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  return { nodes, state, seen, send, answer };
+}
+
+async function earlyPeers() {
+  const { nodes, state, seen, send, answer } = earlyPage();
+  const peersEvent = { type: "peers", seq: 2, peers: [olderPeer], trusted: [], ignored: [], squads: [] };
+  assert.doesNotThrow(() => send(peersEvent));
   assert.deepEqual(seen.peerRenders, [], "the peers wait for the page's state");
   assert.deepEqual(state.peers, []);
 
   // The state was read before the peer connected: the peers event that came first is newer.
-  seen.answer({
-    me: { name: "release-boss", version }, peers: [], trusted: [], squads: [], feed: [], tasks: [],
-    ignored: [], approvals: [],
-  });
-  await new Promise((resolve) => setImmediate(resolve));
+  await answer(1);
   assert.deepEqual(seen.peerRenders, ["release-boss", "release-boss"],
     "the state draws the cards, then the held peers event draws them again");
   assert.deepEqual(Array.from(state.peers, (p) => p.id), ["worker"]);
@@ -99,9 +110,24 @@ async function earlyPeers() {
     text(cards[0]));
 
   // Once the state has loaded, the stream's events apply at once.
-  source.onmessage({ data: JSON.stringify({ ...peersEvent, peers: [] }) });
+  send({ ...peersEvent, seq: 3, peers: [] });
   assert.equal(seen.peerRenders.length, 3);
   assert.equal(state.peers.length, 0);
+}
+
+async function earlyTasks() {
+  const { seen, send, answer } = earlyPage();
+  const task = (seq, id, status) => send({ type: "task", seq, task: { id, status } });
+  task(4, 1, "running");
+  task(5, 3, "running");
+  task(6, 2, "running");
+  task(7, 2, "waiting");
+  assert.deepEqual(seen.taskRenders, [], "the events wait for the snapshot");
+
+  await answer(5, [{ id: 1, status: "done" }, { id: 3, status: "running" }]);
+  assert.deepEqual(seen.taskRenders, [
+    ["1:done", "3:running"], ["1:done", "3:running", "2:running"], ["1:done", "3:running", "2:waiting"],
+  ], "only tasks newer than the snapshot are replayed, in order");
 }
 
 function cardsWithoutMe() {
@@ -128,7 +154,9 @@ function cardsWithoutMe() {
   }
 }
 
-const run = { "early-peers": earlyPeers, "cards-without-me": cardsWithoutMe }[process.argv[3]];
+const run = {
+  "early-peers": earlyPeers, "early-tasks": earlyTasks, "cards-without-me": cardsWithoutMe,
+}[process.argv[3]];
 assert(run, `unknown case ${process.argv[3]}`);
 Promise.resolve().then(run).then(
   () => console.log(`ok: ${process.argv[3]}`),

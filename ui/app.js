@@ -7124,9 +7124,15 @@ function checkUiUpdate(version) {
   return false;
 }
 
+let stateRequest = 0;
 async function loadState() {
-  const s = await api("/api/state", { cache: "no-store" });
-  if (authLost || checkUiUpdate(s.me?.version)) return;
+  const request = ++stateRequest;
+  heldEvents ??= [];
+  const s = await api("/api/state", { cache: "no-store" }).catch((err) => {
+    if (!authLost && request === stateRequest && state.me) releaseHeldEvents(snapshotSeq);
+    throw err;
+  });
+  if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
     ignored: s.ignored,
@@ -7139,7 +7145,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
-  releaseHeldEvents();
+  releaseHeldEvents(s.seq);
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null]);
@@ -7147,25 +7153,36 @@ async function loadState() {
 
 let events = null;
 let eventsRetry = null;
-// Through a Dev Tunnel the stream can deliver events before the first GET /api/state answers.
-// Those that render from the page's state wait for it (state.me is null until then), then
-// apply in the order they came: the last of each kind is the newest.
+// State-backed events wait while a snapshot is loading. Apply those not already covered
+// by it in stream order, including any that arrive through a Dev Tunnel before the state.
 const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed"]);
 let heldEvents = [];
+let snapshotSeq;
 function receiveEvent(msg) {
-  if (!state.me && STATE_EVENTS.has(msg.type)) heldEvents.push(msg);
-  else applyEvent(msg);
+  if (STATE_EVENTS.has(msg.type)) {
+    if (heldEvents) {
+      heldEvents.push(msg);
+      return;
+    }
+    // An older agent may not send sequence numbers.
+    if (msg.seq <= snapshotSeq) return;
+  }
+  applyEvent(msg);
 }
-function releaseHeldEvents() {
+function releaseHeldEvents(seq) {
   const held = heldEvents;
-  heldEvents = [];
-  for (const msg of held) applyEvent(msg);
+  heldEvents = null;
+  snapshotSeq = seq;
+  for (const msg of held) receiveEvent(msg);
 }
 function connectEvents() {
   if (authLost) return;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
   source.onopen = () => {
+    // A reconnect can be to a restarted agent whose sequence starts over.
+    heldEvents = [];
+    snapshotSeq = undefined;
     if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
     loadState().catch((err) => toast(err.message, "error"));
   };

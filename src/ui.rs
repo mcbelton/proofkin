@@ -489,6 +489,7 @@ struct Shared {
     next_task_id: AtomicU64,
     squads: Mutex<SquadStore>,
     tx: broadcast::Sender<String>,
+    event_seq: Mutex<u64>,
     previews: crate::preview::Previews,
     scheduler: std::sync::OnceLock<crate::schedule::Scheduler>,
     staging: tools::Staging,
@@ -584,7 +585,11 @@ fn bad_request(msg: impl ToString) -> ApiError {
 }
 
 impl Shared {
-    fn send(&self, msg: Value) {
+    fn send(&self, mut msg: Value) {
+        // Sequence assignment and publication must happen in the same order.
+        let mut seq = self.event_seq.lock().unwrap();
+        *seq += 1;
+        msg["seq"] = json!(*seq);
         let _ = self.tx.send(msg.to_string());
     }
 
@@ -876,25 +881,25 @@ impl Shared {
         json!(shares)
     }
 
-    /// Adds a task to the list, letting the oldest finished ones go.
-    fn add_task(&self, view: TaskView) {
+    /// Adds and publishes a task, letting the oldest finished ones go.
+    fn add_task(&self, view: &TaskView) {
         let mut tasks = self.tasks.lock().unwrap();
-        tasks.push(view);
+        tasks.push(view.clone());
         prune_tasks(&mut tasks, TASK_LIMIT);
+        self.send(json!({ "type": "task", "task": view }));
         self.unsaved.notify_one();
     }
 
     fn update_task(&self, id: u64, f: impl FnOnce(&mut TaskView)) {
-        let task = {
+        {
             let mut tasks = self.tasks.lock().unwrap();
             let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
                 return;
             };
             f(task);
-            task.clone()
-        };
+            self.send(json!({ "type": "task", "task": task }));
+        }
         self.unsaved.notify_one();
-        self.send(json!({ "type": "task", "task": task }));
         self.changed.notify_waiters();
     }
 
@@ -909,8 +914,7 @@ impl Shared {
             ids.insert(step.id.clone(), id);
             let mut view = step_view(id, plan_id, step, None);
             view.for_peer = Some(from.to_owned());
-            self.add_task(view.clone());
-            self.send(json!({ "type": "task", "task": view }));
+            self.add_task(&view);
         }
         self.team_runs
             .lock()
@@ -1218,6 +1222,7 @@ async fn start_inner(
         running: Mutex::new(HashMap::new()),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
+        event_seq: Mutex::new(0),
         previews: crate::preview::Previews::default(),
         scheduler: std::sync::OnceLock::new(),
         staging: tools::Staging::default(),
@@ -2239,15 +2244,25 @@ async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) ->
 }
 
 async fn state(State(s): State<AppState>) -> Json<Value> {
+    // Serialize the task and peer snapshots with their publishers. Read the watermark
+    // before the other fields so it cannot cover an update the snapshot missed.
+    let listed = s.listed_peers.lock().unwrap();
+    let (seq, tasks) = {
+        let tasks = s.tasks.lock().unwrap();
+        let seq = *s.event_seq.lock().unwrap();
+        (seq, tasks.clone())
+    };
     let listing = s.peer_listing();
     let mut v = s.peers_json(&listing);
+    drop(listed);
+    v["seq"] = json!(seq);
     v["me"] = s.me_json();
     v["feed"] = {
         let mut feed = s.feed.lock().unwrap();
         listing.prune_ignored_refusals(&mut feed);
         json!(*feed)
     };
-    v["tasks"] = json!(s.tasks.lock().unwrap().clone());
+    v["tasks"] = json!(tasks);
     v["approvals"] = approvals_json(&s);
     let profile = s.profile_now();
     let links = run_links(&profile);
@@ -2500,8 +2515,7 @@ fn start_task_with(
             .clone()
             .map(|text| crate::protocol::Progress::new(crate::protocol::Phase::Running, text));
     }
-    s.add_task(view.clone());
-    s.send(json!({ "type": "task", "task": view }));
+    s.add_task(&view);
 
     let shared = s.clone();
     let handle = tokio::spawn(async move {
@@ -2908,10 +2922,10 @@ async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Valu
             Some(chosen) => chosen_tasks(&tasks, chosen)?,
         };
         tasks.retain(|t| !gone.contains(&t.id));
+        s.send(json!({ "type": "tasks", "tasks": tasks.as_slice() }));
         (gone.len(), tasks.clone())
     };
     s.unsaved.notify_one();
-    s.send(json!({ "type": "tasks", "tasks": tasks }));
     Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
 }
 
@@ -3357,8 +3371,7 @@ fn start_plan(
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
         let view = step_view(id, plan_id, step, via);
-        s.add_task(view.clone());
-        s.send(json!({ "type": "task", "task": view }));
+        s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
     let progress = PlanProgress {
@@ -3797,8 +3810,7 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
         }
-        s.add_task(view.clone());
-        s.send(json!({ "type": "task", "task": view }));
+        s.add_task(&view);
     }
     s.runs_changed();
     let (reused, runs) = (resumed.reused.len(), resumed.runs.len());
@@ -6459,8 +6471,7 @@ async fn open_run_pull_request(
         note: None,
         resumes: None,
     };
-    s.add_task(view.clone());
-    s.send(json!({ "type": "task", "task": view }));
+    s.add_task(&view);
     s.system(
         "info",
         format!(

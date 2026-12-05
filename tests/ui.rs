@@ -12623,6 +12623,53 @@ fn a_peers_event_before_the_page_state_waits_and_renders_once_it_loads() {
     early_events_case("early-peers");
 }
 
+#[test]
+fn held_task_events_only_apply_if_newer_than_the_page_state() {
+    early_events_case("early-tasks");
+}
+
+#[tokio::test]
+async fn the_state_watermark_separates_earlier_and_later_task_events() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page_with_executor(profile, None, Some(Arc::new(Echo))).await;
+    let mut events = page.events("/api/events").await;
+    let id = run_echo_task(&page, "snapshot").await;
+    let mut previous = 0;
+    let mut next = async || {
+        let event = next_chat_event(&mut events, false).await;
+        let seq = event["seq"].as_u64().expect("sequence on a live event");
+        assert!(seq > previous, "{event}");
+        previous = seq;
+        (seq, event)
+    };
+    let done_seq = loop {
+        let (seq, event) = next().await;
+        if event["type"] == "task" && event["task"]["id"] == id && event["task"]["status"] == "done"
+        {
+            break seq;
+        }
+    };
+    let snapshot = page.call("GET", "/api/state", None).await.json();
+    let snapshot_seq = snapshot["seq"].as_u64().expect("sequence on the state");
+    assert_eq!(snapshot["tasks"][0]["id"], id);
+    assert_eq!(snapshot["tasks"][0]["status"], "done");
+    assert!(done_seq <= snapshot_seq);
+
+    assert_eq!(page.call("DELETE", "/api/tasks", None).await.status, 200);
+    loop {
+        let (seq, event) = next().await;
+        if event["type"] == "tasks" {
+            assert_eq!(event["tasks"], json!([]));
+            assert!(seq > snapshot_seq);
+            break;
+        }
+    }
+    drop(events);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// The connected peer cards render while the page has no state for this agent (state.me unset):
 /// the upgrade hint names the setting and the command without the boss's name.
 #[test]
