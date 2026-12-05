@@ -9,7 +9,8 @@
 //! never kept or logged, and neither is Work IQ's answer or the text of an error, which could
 //! quote them. After a failed read, the last state read holds for up to an hour after that
 //! read ([`HOLD_SECS`]); then the owner counts as not away. `away on` and `away off` override
-//! the automatic replies.
+//! the automatic replies. With `status-message on`, the watcher also sets the owner's Teams
+//! status message while they are away (see [`super::status`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::status::{self, Status, Wanted};
 use super::{Away, Decision, Inactive, Judgment, Owner, Posted, Question, StandIn};
 use crate::knowledge::KnowledgeBase;
 use crate::profile::Profile;
@@ -121,13 +123,15 @@ pub enum Failure {
     Status(u16),
     /// The answer has no status and schedule Proofkin can read.
     Unreadable,
+    /// The answer has no presence Proofkin can read.
+    UnreadablePresence,
     /// The call failed some other way.
     Failed,
 }
 
 impl Failure {
     /// The failure of `error`, from its class and kind only.
-    fn of(error: &anyhow::Error) -> Self {
+    pub(super) fn of(error: &anyhow::Error) -> Self {
         let Some(failure) = error.downcast_ref::<WorkIqError>() else {
             return Self::Failed;
         };
@@ -163,6 +167,7 @@ impl Failure {
             Self::Unreadable => {
                 "Proofkin couldn't read the status and schedule in Work IQ's answer"
             }
+            Self::UnreadablePresence => "Proofkin couldn't read your presence in Work IQ's answer",
             Self::Failed => "the Work IQ call failed",
         };
         text.to_owned()
@@ -202,7 +207,7 @@ fn parse(result: &ToolResult) -> Result<Replies, Failure> {
 
 /// A Microsoft Graph `dateTimeTimeZone` in seconds since the Unix epoch: a time with its
 /// offset, or one in UTC.
-fn utc_seconds(value: &Value) -> Option<i64> {
+pub(super) fn utc_seconds(value: &Value) -> Option<i64> {
     let text = value.get("dateTime")?.as_str()?.trim();
     if let Ok(time) = DateTime::parse_from_rfc3339(text) {
         return Some(time.timestamp());
@@ -290,6 +295,22 @@ impl State {
         match self.read {
             Some(read) if now - read.at < HOLD_SECS => Known::Holds(read, self.failing),
             read => Known::Lapsed(read, self.failing),
+        }
+    }
+
+    /// When the absence `setting` gives at `now` ends, in seconds since the Unix epoch, when
+    /// that is known: only with `auto`, while what was read holds and the automatic replies
+    /// are on within their schedule.
+    pub fn end_at(&self, setting: Away, now: i64) -> Option<i64> {
+        if setting != Away::Auto {
+            return None;
+        }
+        match self.known(now) {
+            Known::Holds(read, _) => match read.replies {
+                Replies::Scheduled { end, .. } if read.replies.on_at(now) => Some(end),
+                _ => None,
+            },
+            Known::Lapsed(..) => None,
         }
     }
 }
@@ -397,7 +418,7 @@ fn local<Tz: TimeZone>(unix: i64, tz: &Tz) -> Option<NaiveDateTime> {
 }
 
 /// `unix` as a day and time in `tz`: "Wed 2026-12-16 18:00".
-fn time_in<Tz: TimeZone>(unix: i64, tz: &Tz) -> String {
+pub(super) fn time_in<Tz: TimeZone>(unix: i64, tz: &Tz) -> String {
     match local(unix, tz) {
         Some(time) => time.format(TIME).to_string(),
         None => unix.to_string(),
@@ -476,6 +497,8 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// (when the agent starts, the stand-in is turned on, or `away` is set to `auto`), then every
 /// [`READ_EVERY_SECS`], keeping what it read in [`FILE`] and logging each change of state. It
 /// keeps its Work IQ client while reads succeed; after a failure, the next read connects again.
+/// With `status-message on`, it also sets the owner's Teams status message while they are away,
+/// and clears it when they are back if it is still its own (see [`super::status`]).
 pub struct Watcher<Tz: TimeZone> {
     standin_path: PathBuf,
     state_path: PathBuf,
@@ -489,6 +512,8 @@ pub struct Watcher<Tz: TimeZone> {
     last_read: Option<i64>,
     /// The last line it logged about the automatic replies.
     last_line: Option<String>,
+    /// The owner's Teams status message, as far as the stand-in sets it.
+    status: Status,
 }
 
 impl<Tz: TimeZone> Watcher<Tz> {
@@ -508,6 +533,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             ));
             State::default()
         });
+        let status = Status::new(profile, &log);
         Self {
             standin_path: profile.standin_path(),
             state_path,
@@ -519,11 +545,13 @@ impl<Tz: TimeZone> Watcher<Tz> {
             client: None,
             last_read: None,
             last_line: None,
+            status,
         }
     }
 
     /// Reads the automatic replies if a read is due, and logs what they mean when that
-    /// changed. Nothing is read while the stand-in is off or `away` isn't `auto`.
+    /// changed. Nothing is read while the stand-in is off or `away` isn't `auto`. Then it sets
+    /// or clears the owner's Teams status message, if that is due (see [`super::status`]).
     pub async fn tick(&mut self) {
         let now = self.clock.now().timestamp();
         let standin = match StandIn::load(&self.standin_path) {
@@ -535,11 +563,18 @@ impl<Tz: TimeZone> Watcher<Tz> {
                 return;
             }
         };
-        if !standin.enabled || standin.away != Away::Auto {
+        if standin.enabled && standin.away == Away::Auto {
+            self.read_if_due(now).await;
+        } else {
             self.last_read = None;
             self.last_line = None;
-            return;
         }
+        self.update_status(&standin, now).await;
+    }
+
+    /// Reads the automatic replies if a read is due, and logs what they mean when that
+    /// changed.
+    async fn read_if_due(&mut self, now: i64) {
         let due = self
             .last_read
             .is_none_or(|at| now < at || now - at >= READ_EVERY_SECS);
@@ -553,6 +588,45 @@ impl<Tz: TimeZone> Watcher<Tz> {
         }
         let line = self.line(now);
         self.say(line);
+    }
+
+    /// Sets or clears the owner's Teams status message, when that is due: it is wanted while
+    /// the stand-in and `status-message` are on and the owner counts as away.
+    async fn update_status(&mut self, standin: &StandIn, now: i64) {
+        let absence = Absence::at(standin.away, &self.state, now, &self.tz);
+        let wanted = standin.enabled && standin.status_message && absence.away;
+        let wanted = wanted.then(|| Wanted {
+            text: status::text(absence.until.as_deref()),
+            expires: self.state.end_at(standin.away, now),
+        });
+        if !self.status.due(wanted.as_ref(), now) {
+            return;
+        }
+        let client = match self.client.take() {
+            Some(client) => client,
+            None => match (self.connect)() {
+                Ok(client) => client,
+                Err(_) => {
+                    self.status.failed(Failure::Connect, wanted, now, &self.log);
+                    return;
+                }
+            },
+        };
+        let why = if !standin.enabled {
+            "the stand-in is off"
+        } else if !standin.status_message {
+            "status-message is off"
+        } else {
+            "you are back"
+        };
+        let log = &self.log;
+        if self
+            .status
+            .update(&client, wanted, why, now, &self.tz, log)
+            .await
+        {
+            self.client = Some(client);
+        }
     }
 
     /// Reads the automatic replies once: what they are, or why that failed.
@@ -744,10 +818,61 @@ mod tests {
         }
     }
 
-    /// Work IQ that answers each `fetch` of the mailbox settings with `answer`, counting them.
+    /// Work IQ that answers each `fetch` of the mailbox settings with `answer`, counting them,
+    /// and keeps the owner's presence: each `fetch` of it gives the status message there, and
+    /// each `do_action` on [`status::SET_STATUS_MESSAGE`] changes it, unless it fails before.
     struct FakeWorkIq {
         answer: Mutex<Result<Value, WorkIqError>>,
         fetches: AtomicUsize,
+        /// The owner's status message: its content, and its expiry as Microsoft Graph gives
+        /// it, in UTC.
+        message: Mutex<Option<(String, Option<String>)>>,
+        presence_reads: AtomicUsize,
+        /// The `statusMessage` of each `do_action` call.
+        actions: Mutex<Vec<Value>>,
+        /// How the next `do_action` call fails, and whether it changed the message before.
+        action_fails: Mutex<Option<(WorkIqError, bool)>>,
+    }
+
+    impl FakeWorkIq {
+        /// Microsoft Graph's presence, with the owner's availability and the status message.
+        fn presence(&self) -> Value {
+            let message = match &*self.message.lock().unwrap() {
+                Some((content, expiry)) => json!({
+                    "message": { "content": content, "contentType": "text" },
+                    "expiryDateTime": expiry
+                        .as_ref()
+                        .map(|at| json!({ "dateTime": at, "timeZone": "UTC" })),
+                    "publishedDateTime": "2026-12-14T07:00:00Z",
+                }),
+                None => Value::Null,
+            };
+            json!({ "results": [{
+                "statusCode": 200,
+                "data": {
+                    "id": "alice-id",
+                    "availability": "Away",
+                    "activity": "OutOfOffice",
+                    "statusMessage": message,
+                },
+            }]})
+        }
+
+        /// Does the `do_action` call with `arguments`: how it failed, if it did.
+        fn act(&self, arguments: &Value) -> Option<WorkIqError> {
+            assert_eq!(arguments["actionUrl"], status::SET_STATUS_MESSAGE);
+            let message = arguments["jsonBody"]["statusMessage"].clone();
+            self.actions.lock().unwrap().push(message.clone());
+            let fails = self.action_fails.lock().unwrap().take();
+            if fails.as_ref().is_none_or(|(_, changed)| *changed) {
+                let content = message["message"]["content"].as_str().unwrap().to_owned();
+                let expiry = message["expiryDateTime"]["dateTime"]
+                    .as_str()
+                    .map(str::to_owned);
+                *self.message.lock().unwrap() = (!content.is_empty()).then_some((content, expiry));
+            }
+            fails.map(|(error, _)| error)
+        }
     }
 
     #[async_trait::async_trait]
@@ -758,12 +883,24 @@ mod tests {
                 "initialize" | "notifications/initialized" => json!({}),
                 "tools/list" => json!({ "tools": [{ "name": "fetch" }] }),
                 "tools/call" => {
-                    assert_eq!(message["params"]["name"], "fetch");
-                    let urls = &message["params"]["arguments"]["entityUrls"];
-                    assert_eq!(*urls, json!([MAILBOX_SETTINGS]));
-                    self.fetches.fetch_add(1, Ordering::SeqCst);
-                    let answer = self.answer.lock().unwrap().clone();
-                    answer?
+                    let arguments = &message["params"]["arguments"];
+                    match message["params"]["name"].as_str().unwrap() {
+                        "do_action" => match self.act(arguments) {
+                            Some(error) => return Err(error),
+                            None => answer_of(json!({ "statusCode": 200 })),
+                        },
+                        "fetch" if arguments["entityUrls"] == json!([status::PRESENCE]) => {
+                            self.presence_reads.fetch_add(1, Ordering::SeqCst);
+                            answer_of(self.presence())
+                        }
+                        "fetch" => {
+                            assert_eq!(arguments["entityUrls"], json!([MAILBOX_SETTINGS]));
+                            self.fetches.fetch_add(1, Ordering::SeqCst);
+                            let answer = self.answer.lock().unwrap().clone();
+                            answer?
+                        }
+                        tool => panic!("unexpected tool: {tool}"),
+                    }
                 }
                 method => panic!("unexpected method: {method}"),
             };
@@ -814,6 +951,10 @@ mod tests {
             let work_iq = Arc::new(FakeWorkIq {
                 answer: Mutex::new(answer),
                 fetches: AtomicUsize::new(0),
+                message: Mutex::new(None),
+                presence_reads: AtomicUsize::new(0),
+                actions: Mutex::new(Vec::new()),
+                action_fails: Mutex::new(None),
             });
             let clock = Arc::new(FakeClock(AtomicI64::new(0)));
             let lines = Arc::new(Mutex::new(Vec::new()));
@@ -848,12 +989,43 @@ mod tests {
         }
 
         fn set(&self, enabled: bool, away: Away) {
+            let file = self.profile.standin_path();
             let standin = StandIn {
                 enabled,
                 away,
+                status_message: StandIn::load(&file).unwrap().status_message,
                 ..StandIn::default()
             };
-            standin.save(&self.profile.standin_path()).unwrap();
+            standin.save(&file).unwrap();
+        }
+
+        /// Turns `status-message` on or off.
+        fn status_message(&self, on: bool) {
+            let file = self.profile.standin_path();
+            StandIn::update(&file, |standin| {
+                standin.status_message = on;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        /// Sets her own Teams status message, without the stand-in.
+        fn own_message(&self, content: &str) {
+            *self.work_iq.message.lock().unwrap() = Some((content.to_owned(), None));
+        }
+
+        /// Her Teams status message: its content and expiry.
+        fn message(&self) -> Option<(String, Option<String>)> {
+            self.work_iq.message.lock().unwrap().clone()
+        }
+
+        fn presence_reads(&self) -> usize {
+            self.work_iq.presence_reads.load(Ordering::SeqCst)
+        }
+
+        /// The `statusMessage` of each `do_action` call since the last call.
+        fn actions(&self) -> Vec<Value> {
+            std::mem::take(&mut *self.work_iq.actions.lock().unwrap())
         }
 
         fn answers(&self, answer: Result<Value, WorkIqError>) {
@@ -1485,5 +1657,223 @@ mod tests {
         }
         let audit = Audit::for_profile(&alice.profile).with_clock(alice.clock.clone());
         assert_eq!(audit.usage(None).today, 0);
+    }
+
+    /// The status message while she is away until Dec 16.
+    const OUT_UNTIL: &str = "Out until Dec 16. My AI stand-in answers what it can.";
+    /// The status message while she is away with no end date.
+    const OUT: &str = "Out. My AI stand-in answers what it can.";
+    /// Her own status message: nothing may replace, clear, keep or log it.
+    const OWN: &str = "OWN-MESSAGE At my sister's wedding, back Monday";
+
+    /// The `statusMessage` that sets `content`, expiring at `expiry` (UTC) if given.
+    fn set_to(content: &str, expiry: Option<&str>) -> Value {
+        let mut message = json!({ "message": { "content": content, "contentType": "text" } });
+        if let Some(at) = expiry {
+            message["expiryDateTime"] = json!({ "dateTime": at, "timeZone": "UTC" });
+        }
+        message
+    }
+
+    #[tokio::test]
+    async fn the_status_message_is_set_while_away_and_cleared_when_back() {
+        let mut alice = Alice::new(Away::Auto, Ok(mailbox("scheduled", START, END)));
+        alice.status_message(true);
+        assert!(!alice.at("2026-12-14 07:00").await.away);
+        assert_eq!((alice.presence_reads(), alice.actions()), (0, Vec::new()));
+
+        // Away: it reads her presence, which has no message, and sets its own, expiring at the
+        // end of the absence.
+        alice.logged();
+        assert!(alice.at("2026-12-14 08:00").await.away);
+        assert_eq!(alice.presence_reads(), 1);
+        assert_eq!(alice.actions(), [set_to(OUT_UNTIL, Some(END))]);
+        let message = (OUT_UNTIL.to_owned(), Some(END.to_owned()));
+        assert_eq!(alice.message(), Some(message));
+        let set = format!(
+            "stand-in: set your Teams status message to \"{OUT_UNTIL}\"; it expires Wed \
+             2026-12-16 18:00"
+        );
+        assert!(alice.logged().contains(&set));
+        let kept = status::Kept::load(&status::path(&alice.profile)).unwrap();
+        let expected = status::Message {
+            text: OUT_UNTIL.to_owned(),
+            at: utc("2026-12-14 08:00"),
+            expires: Some(utc("2026-12-16 17:00")),
+        };
+        assert_eq!(kept.set, Some(expected));
+
+        // While it is set, nothing more is called, even after a restart.
+        alice.at("2026-12-14 08:15").await;
+        let log: Log = Arc::new(|_: &str| {});
+        let restarted = Status::new(&alice.profile, &log);
+        let wanted = Wanted {
+            text: OUT_UNTIL.to_owned(),
+            expires: Some(utc("2026-12-16 17:00")),
+        };
+        assert!(!restarted.due(Some(&wanted), utc("2026-12-14 08:30")));
+        assert_eq!((alice.presence_reads(), alice.actions()), (1, Vec::new()));
+
+        // Teams may give it back as HTML: it is still its own, so it is cleared when she is
+        // back.
+        let html = format!(
+            "<p>{}</p><pinnednote></pinnednote>",
+            OUT_UNTIL.replace(' ', "&nbsp;")
+        );
+        *alice.work_iq.message.lock().unwrap() = Some((html, Some(END.to_owned())));
+        alice.answers(Ok(mailbox("disabled", START, END)));
+        assert!(!alice.at("2026-12-15 10:00").await.away);
+        assert_eq!(alice.presence_reads(), 2);
+        assert_eq!(alice.actions(), [set_to("", None)]);
+        assert_eq!(alice.message(), None);
+        let cleared = "stand-in: cleared your Teams status message, as you are back";
+        assert!(alice.logged().contains(&cleared.to_owned()));
+        let kept = std::fs::read_to_string(status::path(&alice.profile)).unwrap();
+        assert_eq!(kept, "{}\n");
+        alice.at("2026-12-15 10:15").await;
+        assert_eq!((alice.presence_reads(), alice.actions()), (2, Vec::new()));
+
+        // Every call is on the stand-in's own budget.
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let entries = crate::workiq::audit::read(&audit).unwrap();
+        let actions = entries.iter().filter(|e| e.tool == "do_action").count();
+        assert_eq!(actions, 2);
+        for entry in &entries {
+            assert_eq!(entry.purpose, "stand-in", "{}", entry.tool);
+        }
+        let audit = Audit::for_profile(&alice.profile).with_clock(alice.clock.clone());
+        assert_eq!(audit.usage(None).today, 0);
+    }
+
+    #[tokio::test]
+    async fn the_owners_own_status_message_is_never_set_over_or_cleared() {
+        let mut alice = Alice::new(Away::Auto, Ok(mailbox("alwaysEnabled", START, END)));
+        alice.status_message(true);
+        let expiry = "2026-12-15T09:10:00.0000000";
+        *alice.work_iq.message.lock().unwrap() = Some((OWN.to_owned(), Some(expiry.to_owned())));
+
+        // She has her own message: it is left as it is, and looked at again 15 minutes later.
+        assert!(alice.at("2026-12-15 09:00").await.away);
+        assert_eq!((alice.presence_reads(), alice.actions()), (1, Vec::new()));
+        let own = "stand-in: you have your own Teams status message, so the stand-in doesn't \
+                   set its own";
+        let mut logged = alice.logged();
+        assert!(logged.contains(&own.to_owned()));
+        alice.at("2026-12-15 09:14").await;
+        assert_eq!(alice.presence_reads(), 1);
+
+        // Hers expired: the stand-in sets its own, without an end, as the replies have none.
+        alice.at("2026-12-15 09:15").await;
+        assert_eq!(alice.presence_reads(), 2);
+        assert_eq!(alice.actions(), [set_to(OUT, None)]);
+
+        // She changes it while away: when she is back, hers is left as it is.
+        alice.own_message(OWN);
+        alice.answers(Ok(mailbox("disabled", START, END)));
+        assert!(!alice.at("2026-12-15 09:30").await.away);
+        assert_eq!((alice.presence_reads(), alice.actions()), (3, Vec::new()));
+        assert_eq!(alice.message(), Some((OWN.to_owned(), None)));
+        let left = "stand-in: your Teams status message is no longer the stand-in's, so it \
+                    leaves it as it is";
+        let since = alice.logged();
+        assert!(since.contains(&left.to_owned()));
+        logged.extend(since);
+        alice.at("2026-12-15 09:45").await;
+        assert_eq!(alice.presence_reads(), 3);
+
+        // Away again with hers: nothing is set over it.
+        alice.answers(Ok(mailbox("alwaysEnabled", START, END)));
+        assert!(alice.at("2026-12-15 10:00").await.away);
+        assert_eq!((alice.presence_reads(), alice.actions()), (4, Vec::new()));
+        assert_eq!(alice.message(), Some((OWN.to_owned(), None)));
+
+        // Her message is never kept, logged or audited.
+        let kept = std::fs::read_to_string(status::path(&alice.profile)).unwrap();
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let audit = std::fs::read_to_string(audit).unwrap();
+        logged.extend(alice.logged());
+        let logged = logged.join("\n");
+        assert!(logged.contains(own), "{logged}");
+        for text in [&kept, &audit, &logged] {
+            for marker in ["OWN-MESSAGE", "wedding"] {
+                assert!(!text.contains(marker), "{marker:?} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn away_on_sets_a_status_message_without_an_end_and_each_way_back_clears_it() {
+        let mut alice = Alice::new(Away::On, Ok(mailbox("disabled", START, END)));
+        // Off by default: nothing is read or set.
+        alice.at("2026-12-15 09:00").await;
+        assert_eq!((alice.presence_reads(), alice.actions()), (0, Vec::new()));
+        assert!(alice.logged().is_empty());
+
+        alice.status_message(true);
+        alice.at("2026-12-15 09:01").await;
+        assert_eq!(alice.actions(), [set_to(OUT, None)]);
+        assert_eq!(alice.message(), Some((OUT.to_owned(), None)));
+        let set = format!(
+            "stand-in: set your Teams status message to \"{OUT}\"; it has no end, so the \
+             stand-in clears it when you are back"
+        );
+        assert_eq!(alice.logged(), std::slice::from_ref(&set));
+
+        let cleared = |why: &str| format!("stand-in: cleared your Teams status message, as {why}");
+        alice.set(true, Away::Off);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.actions(), [set_to("", None)]);
+        assert_eq!(alice.logged(), [cleared("you are back")]);
+
+        alice.set(true, Away::On);
+        alice.at("2026-12-15 09:03").await;
+        alice.status_message(false);
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.actions(), [set_to(OUT, None), set_to("", None)]);
+        let off = cleared("status-message is off");
+        assert_eq!(alice.logged(), [set.clone(), off]);
+
+        alice.status_message(true);
+        alice.at("2026-12-15 09:05").await;
+        alice.set(false, Away::On);
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(alice.actions(), [set_to(OUT, None), set_to("", None)]);
+        assert_eq!(alice.logged(), [set, cleared("the stand-in is off")]);
+        assert_eq!(alice.message(), None);
+        assert_eq!(alice.fetches(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_status_message_call_is_tried_again_in_15_minutes() {
+        let mut alice = Alice::new(Away::On, Ok(mailbox("disabled", START, END)));
+        alice.status_message(true);
+        let failed = "stand-in: couldn't set your Teams status message (a policy denies the \
+                      call); it tries again in 15 minutes";
+
+        // Refused before it was set: tried again 15 minutes later.
+        *alice.work_iq.action_fails.lock().unwrap() = Some((policy_error("no"), false));
+        alice.at("2026-12-15 09:00").await;
+        assert_eq!(alice.actions(), [set_to(OUT, None)]);
+        assert_eq!(alice.logged(), [failed]);
+        alice.at("2026-12-15 09:14").await;
+        assert_eq!((alice.presence_reads(), alice.actions()), (1, Vec::new()));
+        alice.at("2026-12-15 09:15").await;
+        assert_eq!(alice.actions(), [set_to(OUT, None)]);
+        assert_eq!(alice.message(), Some((OUT.to_owned(), None)));
+
+        // A call that failed but went through: the message counts as its own, so it is
+        // cleared when she is back.
+        alice.set(true, Away::Off);
+        alice.at("2026-12-15 09:16").await;
+        alice.set(true, Away::On);
+        *alice.work_iq.action_fails.lock().unwrap() = Some((policy_error("no"), true));
+        alice.at("2026-12-15 09:17").await;
+        assert_eq!(alice.message(), Some((OUT.to_owned(), None)));
+        alice.logged();
+        alice.set(true, Away::Off);
+        alice.at("2026-12-15 09:18").await;
+        assert_eq!(alice.message(), None);
+        let cleared = "stand-in: cleared your Teams status message, as you are back";
+        assert_eq!(alice.logged(), [cleared]);
     }
 }
