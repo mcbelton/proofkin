@@ -1793,6 +1793,13 @@ pub struct Asker {
 }
 
 impl Asker {
+    /// Whether the asker's known organization matches `organization`.
+    fn in_organization(&self, organization: &str) -> bool {
+        self.organization
+            .as_deref()
+            .is_some_and(|theirs| theirs.trim().eq_ignore_ascii_case(organization))
+    }
+
     /// Whether the asker is `person`, an email address, a Teams user ID or a peer's name:
     /// whether their ID or address is, trimmed and in any case.
     pub fn is(&self, person: &str) -> bool {
@@ -2265,8 +2272,7 @@ impl StandIn {
                     .to_owned(),
             );
         }
-        let theirs = asker.organization.as_deref().unwrap_or_default().trim();
-        (!theirs.eq_ignore_ascii_case(ours))
+        (!asker.in_organization(ours))
             .then(|| format!("the asker is outside your organization ({ours})"))
     }
 

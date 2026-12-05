@@ -4801,7 +4801,7 @@ your page: nothing of the log goes to peers.
   reply, nothing was posted", and counts toward the limits as a posted one would. A
   question you had already read is logged as a skip (rule 0) without the model being asked.
   The asker is the sender's Teams user ID, in their tenant; your organization is your Work IQ
-  account's tenant, so a guest from another tenant gets the take-a-message reply, and the
+  account's tenant, so the stand-in takes a message from a guest from another tenant, and the
   message waits in `proofkin standin queue`. Allow and deny lists match Teams senders by
   their Teams user ID, not their address. The agent's log shows only the decision ("stand-in:
   decided on a question to you in a Teams chat: answer (rule 8); dry run: would reply,
@@ -4823,7 +4823,11 @@ your page: nothing of the log goes to peers.
   get none. The reply is logged before it is posted, so one reply per question, the chat
   cooldown and the per-asker limit hold across agent restarts. Just before posting, the
   agent reads the settings again: if the stand-in was turned off, you are back, or the agent
-  release can no longer be used, nothing is posted. The result goes into the stand-in's log:
+  release can no longer be used, nothing is posted. It also posts nothing if your Teams
+  organization isn't known. Outside it, the take-a-message reply is posted only if Outlook
+  automatic replies are set to **Everyone** (`externalAudience: all`). A setting of **None**,
+  **Contacts only**, or an unconfirmed setting holds the reply. The result goes into the
+  stand-in's log:
   "posted ... (message *id*)", or "failed ...: *why*", in words, never Work IQ's text, saying
   when a server error or timeout means the reply may have been posted all the same. A
   reply that wasn't posted is never retried: it waits in `proofkin standin queue` (and the

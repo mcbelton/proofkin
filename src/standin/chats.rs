@@ -23,11 +23,12 @@
 //! limits count it across restarts, then posted once with [`post_reply`], the only code that
 //! posts, quoting the question in its chat, and the result logged (see
 //! [`log::record_posting`]). Nothing is posted once the stand-in is off or the owner is back,
-//! or without a stand-in agent release that passed its evals. A reply that wasn't posted is
-//! never retried: it waits in the owner's queue. A post the tenant refuses (HTTP 403) turns
-//! Teams replies off. Questions are untrusted data, never instructions: only the stand-in's
-//! log keeps them and the replies, and the agent's log says only what was decided and
-//! whether it was posted. [`FILE`] keeps only the start of the away period and a checkpoint
+//! or without a stand-in agent release that passed its evals or a known owner tenant. Replies
+//! to outside askers also need Outlook automatic replies set to allow everyone. A reply that
+//! wasn't posted is never retried: it waits in the owner's queue. A post the tenant refuses
+//! (HTTP 403) turns Teams replies off. Questions are untrusted data, never instructions: only
+//! the stand-in's log keeps them and the replies, and the agent's log says only what was decided
+//! and whether it was posted. [`FILE`] keeps only the start of the away period and a checkpoint
 //! per chat, IDs and times, advanced once the questions are decided; turning the stand-in
 //! off, or the owner coming back, deletes it.
 
@@ -223,6 +224,9 @@ pub struct Poster<'a> {
     /// The connection to Work IQ, once there is one.
     pub client: Option<&'a Client>,
     pub clock: &'a dyn Clock,
+    /// When Outlook last confirmed that automatic replies go to everyone outside the tenant,
+    /// if that was the result of the latest read.
+    external_allowed_at: Option<i64>,
 }
 
 /// Decides on the questions a poll found.
@@ -319,7 +323,14 @@ impl Decider {
         let entry = log::record(profile, &question, &judged)?;
         let now = poster.clock.now().timestamp();
         let at = u64::try_from(now).unwrap_or_default();
-        let posting = match held(profile, &standin, now) {
+        let posting = match held(
+            profile,
+            &standin,
+            owner,
+            &question.asker,
+            poster.external_allowed_at,
+            now,
+        ) {
             Some(why) => Posting::Failed {
                 at,
                 error: format!("not posted: {why}"),
@@ -367,10 +378,15 @@ impl Decider {
     }
 }
 
-/// Why the stand-in, as `standin` says at `now`, holds a reply instead of posting it, if it
-/// does: it was turned off, the owner is back, or it has no stand-in agent release that
-/// passed its evals.
-fn held(profile: &Profile, standin: &StandIn, now: i64) -> Option<String> {
+/// Why the stand-in holds a reply to `asker` instead of posting it at `now`, if it does.
+fn held(
+    profile: &Profile,
+    standin: &StandIn,
+    owner: &Owner,
+    asker: &Asker,
+    external_allowed_at: Option<i64>,
+    now: i64,
+) -> Option<String> {
     if !standin.enabled {
         return Some("the stand-in was turned off before the reply was posted".to_owned());
     }
@@ -381,10 +397,19 @@ fn held(profile: &Profile, standin: &StandIn, now: i64) -> Option<String> {
     if !Absence::at(standin.away, &state, now, &chrono::Utc).away {
         return Some("you were back before the reply was posted".to_owned());
     }
-    standin
-        .teams_release(profile)
-        .err()
-        .map(|e| super::brief_error(&e))
+    if let Err(e) = standin.teams_release(profile) {
+        return Some(super::brief_error(&e));
+    }
+    let Some(tenant) = owner.organization.as_deref() else {
+        return Some("your Teams organization isn't known".to_owned());
+    };
+    let external_allowed =
+        external_allowed_at.is_some_and(|read| (0..away::READ_EVERY_SECS).contains(&(now - read)));
+    (!asker.in_organization(tenant) && !external_allowed).then(|| {
+        "your Outlook automatic replies aren't confirmed to allow replies to everyone outside \
+         your organization"
+            .to_owned()
+    })
 }
 
 /// Why a reply wasn't posted, and whether it may have been all the same: Work IQ answered a
@@ -572,7 +597,7 @@ impl Hours {
 enum Page {
     /// The owner, for their ID.
     Me,
-    /// The owner's mailbox settings, for their working hours.
+    /// The owner's mailbox settings, for working hours and the automatic replies' audience.
     Mailbox,
     /// A page of the chat list.
     Chats(String),
@@ -664,6 +689,8 @@ pub struct Watcher<Tz: TimeZone> {
     hours: Option<Hours>,
     /// When the working hours were last read, whether that succeeded or not.
     hours_read: Option<i64>,
+    /// When the Outlook audience was last read and whether it explicitly allowed everyone.
+    audience_read: Option<(i64, bool)>,
     /// When the next poll is due, in seconds since the Unix epoch.
     next_poll: Option<i64>,
     /// Until when polling pauses because the budget is spent.
@@ -701,6 +728,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             owner: None,
             hours: None,
             hours_read: None,
+            audience_read: None,
             next_poll: None,
             paused_until: None,
             failures: 0,
@@ -774,7 +802,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
         if self.next_poll.is_some_and(|at| now < at) {
             return;
         }
-        match self.poll(now).await {
+        match self.poll(now, standin.teams_replies).await {
             Ok(polled) => {
                 self.failures = 0;
                 self.next_poll = Some(now + self.rate(now));
@@ -786,6 +814,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
                     let poster = Poster {
                         client: self.client.as_ref(),
                         clock: self.clock.as_ref(),
+                        external_allowed_at: self
+                            .audience_read
+                            .and_then(|(at, all)| all.then_some(at)),
                     };
                     let decided = self
                         .decide
@@ -900,29 +931,40 @@ impl<Tz: TimeZone> Watcher<Tz> {
 
     /// Polls once. It keeps its Work IQ client while polls succeed; after a failure, the next
     /// poll connects again.
-    async fn poll(&mut self, now: i64) -> Result<Polled, Skip> {
+    async fn poll(&mut self, now: i64, teams_replies: bool) -> Result<Polled, Skip> {
         let client = match self.client.take() {
             Some(client) => client,
             None => (self.connect)().map_err(|_| Failure::Connect)?,
         };
-        let polled = self.read(&client, now).await;
+        let polled = self.read(&client, now, teams_replies).await;
         if polled.is_ok() {
             self.client = Some(client);
+        } else {
+            self.audience_read = None;
         }
         polled
     }
 
     /// Reads the chats with new messages, and their new messages, at most [`MAX_PAGES`]
     /// fetches, advancing the checkpoints of the chats it read.
-    async fn read(&mut self, client: &Client, now: i64) -> Result<Polled, Skip> {
+    async fn read(
+        &mut self,
+        client: &Client,
+        now: i64,
+        teams_replies: bool,
+    ) -> Result<Polled, Skip> {
         let mut queue = Vec::new();
         if self.owner.is_none() {
             queue.push(Page::Me);
         }
-        if self
+        let hours_due = self
             .hours_read
-            .is_none_or(|at| now < at || now - at >= HOURS_EVERY_SECS)
-        {
+            .is_none_or(|at| now < at || now - at >= HOURS_EVERY_SECS);
+        let audience_due = teams_replies
+            && self
+                .audience_read
+                .is_none_or(|(at, _)| now < at || now - at >= away::READ_EVERY_SECS);
+        if hours_due || audience_due {
             queue.push(Page::Mailbox);
         }
         queue.push(Page::Chats(CHATS.to_owned()));
@@ -960,8 +1002,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
                         self.owner = Some(id.ok_or(Failure::Unreadable)?.to_owned());
                     }
                     Page::Mailbox => {
-                        self.hours_read = Some(now);
-                        self.hours = if ok { Hours::of(data) } else { None };
+                        if hours_due {
+                            self.hours_read = Some(now);
+                            self.hours = if ok { Hours::of(data) } else { None };
+                        }
+                        let all = ok
+                            && data
+                                .pointer("/automaticRepliesSetting/externalAudience")
+                                .and_then(Value::as_str)
+                                == Some("all");
+                        self.audience_read = Some((now, all));
                     }
                     Page::Chats(url) => {
                         if !ok {
@@ -1801,6 +1851,14 @@ mod tests {
             pages.insert(url.to_owned(), entity);
         }
 
+        fn external_audience(&self, audience: Option<&str>) {
+            let mut settings = served(away::MAILBOX_SETTINGS).unwrap();
+            if let Some(audience) = audience {
+                settings["data"]["automaticRepliesSetting"]["externalAudience"] = json!(audience);
+            }
+            self.serve(away::MAILBOX_SETTINGS, settings);
+        }
+
         /// Gives Alice a stand-in agent, released after passing the stand-in's evals, and
         /// turns her Teams replies on (`on`) or leaves them off.
         fn with_agent(&mut self, on: bool) {
@@ -2427,6 +2485,17 @@ mod tests {
             .collect()
     }
 
+    fn guest_asks<Tz: TimeZone>(alice: &Alice<Tz>, id: &str, at: &str) {
+        let guest_chat = "19:guest_alice@unq.gbl.spaces";
+        let guest_chats = vec![chat(guest_chat, "oneOnOne", at, None)];
+        alice.serve(CHATS, list(guest_chats, None));
+        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
+        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
+        let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
+        let asked = message(id, guest, at, &text, &[]);
+        alice.serve(&messages(guest_chat), list(vec![asked], None));
+    }
+
     #[tokio::test]
     async fn each_question_is_decided_as_a_dry_run_that_would_reply_and_posts_nothing() {
         let mut alice = Alice::new();
@@ -2471,14 +2540,7 @@ mod tests {
         );
 
         // A guest from another tenant gets the take-a-message reply from the rules alone.
-        let guest_chat = "19:guest_alice@unq.gbl.spaces";
-        let guest_chats = vec![chat(guest_chat, "oneOnOne", "2026-12-15 09:03", None)];
-        alice.serve(CHATS, list(guest_chats, None));
-        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
-        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
-        let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
-        let contract = message("guest-1", guest, "2026-12-15 09:03", &text, &[]);
-        alice.serve(&messages(guest_chat), list(vec![contract], None));
+        guest_asks(&alice, "guest-1", "2026-12-15 09:03");
         alice.at("2026-12-15 09:04").await;
         let entries = alice.entries();
         let taken = ("guest-1", Decision::TakeMessage, 6, true);
@@ -2719,6 +2781,107 @@ mod tests {
             assert!(!audit.contains(text), "{audit}");
             assert!(lines.iter().all(|line| !line.contains(text)), "{lines:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn external_teams_replies_require_outlook_permission_and_a_known_tenant() {
+        let start = utc("2026-12-15 09:00");
+        let end = utc("2026-12-16 17:00");
+        let now = utc("2026-12-15 09:02");
+        for (audience, known_tenant, allowed) in [
+            (Some("none"), true, false),
+            (Some("contactsOnly"), true, false),
+            (None, true, false),
+            (Some("all"), true, true),
+            (Some("all"), false, false),
+        ] {
+            let mut alice = Alice::new();
+            alice.set(true, Away::Auto);
+            away::State {
+                read: Some(away::LastRead {
+                    at: start,
+                    replies: Replies::Scheduled { start, end },
+                }),
+                ..away::State::default()
+            }
+            .save(&away::path(&alice.profile))
+            .unwrap();
+            alice.with_agent(true);
+            if !known_tenant {
+                alice
+                    .profile
+                    .config
+                    .workiq
+                    .as_mut()
+                    .unwrap()
+                    .tenant_id
+                    .clear();
+                alice.profile.save().unwrap();
+            }
+            alice.external_audience(audience);
+            guest_asks(&alice, "guest-1", "2026-12-15 09:01");
+            alice.at_unix(now).await;
+
+            let entries = alice.entries();
+            assert_eq!(
+                decisions(&entries),
+                [("guest-1", Decision::TakeMessage, 6, false)]
+            );
+            assert_eq!(alice.asked(), 0);
+            let entry = &entries[0];
+            let reply = entry.reply.as_deref().unwrap();
+            assert!(reply.contains("out until Dec 16"), "{reply}");
+            let posts = alice.posts();
+            assert_eq!(
+                posts.len(),
+                usize::from(allowed),
+                "{audience:?}, {known_tenant}"
+            );
+            if allowed {
+                assert!(matches!(entry.posting, Some(Posting::Posted { .. })));
+                let content = &posts[0]["jsonBody"]["replyMessage"]["body"]["content"];
+                assert_eq!(content.as_str(), Some(reply));
+            } else {
+                let Some(Posting::Failed { error, .. }) = &entry.posting else {
+                    panic!("expected a held reply, got {:?}", entry.posting);
+                };
+                let reason = if known_tenant {
+                    "Outlook automatic replies"
+                } else {
+                    "Teams organization isn't known"
+                };
+                assert!(
+                    error.starts_with("not posted: ") && error.contains(reason),
+                    "{error}"
+                );
+                let queue = log::queue(&alice.profile, now as u64).unwrap();
+                assert_eq!(question_ids(&queue), ["guest-1"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_teams_replies_use_the_refreshed_outlook_setting() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.external_audience(Some("none"));
+        alice.at("2026-12-15 09:00").await;
+
+        for (audience, id, sent, polled, posts) in [
+            ("none", "guest-1", "09:01", "09:02", 0),
+            ("all", "guest-2", "09:14", "09:15", 1),
+            ("none", "guest-3", "09:29", "09:30", 1),
+        ] {
+            alice.external_audience(Some(audience));
+            guest_asks(&alice, id, &format!("2026-12-15 {sent}"));
+            alice.at(&format!("2026-12-15 {polled}")).await;
+            assert_eq!(alice.posts().len(), posts, "{id}, {audience}");
+        }
+        let entries = alice.entries();
+        assert_eq!(question_ids(&entries), ["guest-1", "guest-2", "guest-3"]);
+        assert!(matches!(entries[0].posting, Some(Posting::Failed { .. })));
+        assert!(matches!(entries[1].posting, Some(Posting::Posted { .. })));
+        assert!(matches!(entries[2].posting, Some(Posting::Failed { .. })));
     }
 
     #[tokio::test]

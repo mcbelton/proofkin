@@ -673,6 +673,13 @@ allow.
 `proofkin standin teams replies on` governs posting, not `proofkin workiq changes`, which lets
 the profile's plans and tasks make the changes the owner signs off.
 
+Teams chat replies require a known owner tenant. For an asker outside it, the stand-in posts
+the take-a-message reply only if Outlook automatic replies allow everyone outside the
+organization (`externalAudience: all`). With `none`, `contactsOnly` (Teams senders can't be
+matched to Outlook contacts), or no confirmed setting, the reply is held and the question
+waits in the owner's queue. While Teams replies are on, the chat poll refreshes the setting
+from `/me/mailboxSettings` when the last read is at least 15 minutes old. Dry runs are unchanged.
+
 ## Rules that can't be turned off
 
 No setting, command or web UI control turns these off:
