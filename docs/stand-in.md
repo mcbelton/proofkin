@@ -417,7 +417,8 @@ here; Proofkin leaves it out of the file until the owner changes the list
 ([#827](https://github.com/mcbelton/proofkin/issues/827)). Each of `channels[]` is a team and
 one of its channels, by the names Teams showed when `channel add` looked them up and by their
 IDs, which the watcher uses ([#839](https://github.com/mcbelton/proofkin/issues/839)); one
-written by hand with names only is kept, and `channel list` says how to look it up. The key
+written by hand with names only is kept, and `channel list` says how to look it up. Adding or
+removing a channel leaves other settings in the file as written, even if omitted. The key
 names inside `audience`, `escalation` and `limits`, and how people are written (here
 addresses and display names) are placeholders until
 [#826](https://github.com/mcbelton/proofkin/issues/826) settles them (see

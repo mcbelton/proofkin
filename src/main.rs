@@ -3930,10 +3930,8 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             let client = channels::connect(&profile)?;
             let found = channels::resolve(&client, &team, &channel).await?;
             let shown = found.describe(&profile.name);
-            let mut replaced = false;
-            StandIn::update(&profile.standin_path(), |standin| {
-                replaced = standin.add_channel(found);
-                Ok(())
+            let replaced = StandIn::update_channels(&profile.standin_path(), |standin| {
+                Ok(standin.add_channel(found))
             })?;
             let done = if replaced {
                 "still watches"
@@ -3952,18 +3950,15 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             channel,
             profile,
         } => {
-            let mut removed = None;
-            let (profile, _) = change_standin(&profile, |standin| {
-                removed = Some(standin.remove_channel(&team, &channel)?);
-                Ok(())
+            let profile = Profile::open(&profile.name)?;
+            let removed = StandIn::update_channels(&profile.standin_path(), |standin| {
+                standin.remove_channel(&team, &channel)
             })?;
-            if let Some(removed) = removed {
-                println!(
-                    "profile '{}': the stand-in no longer watches {}",
-                    profile.name,
-                    removed.name()
-                );
-            }
+            println!(
+                "profile '{}': the stand-in no longer watches {}",
+                profile.name,
+                removed.name()
+            );
         }
         StandinChannelCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;

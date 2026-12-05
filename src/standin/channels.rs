@@ -21,9 +21,10 @@
 //! reply goes in its thread ([`reply_in_thread`]).
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -489,6 +490,31 @@ impl Channel {
 }
 
 impl StandIn {
+    /// Edits the watched channels under the configuration lock, leaving other settings as
+    /// written in an existing file, including omitted defaults.
+    pub fn update_channels<T>(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        Self::update_with(path, change, |standin, text| {
+            let Some(text) = text else {
+                return standin.save(path);
+            };
+            let mut file: Map<String, Value> = serde_json::from_str(text)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            if standin.channels.is_empty() {
+                file.remove("channels");
+            } else {
+                file.insert(
+                    "channels".to_owned(),
+                    serde_json::to_value(&standin.channels)?,
+                );
+            }
+            Self::write_json(path, &file)
+        })
+        .map(|(_, result)| result)
+    }
+
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their
     /// case), keeping its place and the fields this version doesn't know. Returns whether it
     /// replaced one.
@@ -974,7 +1000,7 @@ mod tests {
         let by_ids = resolve(&alice.client, PAYMENTS, RELEASES).await.unwrap();
         assert_eq!(by_ids, expected);
 
-        StandIn::update(&alice.profile.standin_path(), |standin| {
+        StandIn::update_channels(&alice.profile.standin_path(), |standin| {
             standin.add_channel(found);
             standin.add_channel(platform);
             Ok(())

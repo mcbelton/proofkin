@@ -1035,17 +1035,29 @@ impl Inactive {
 impl StandIn {
     /// The configuration at `path`, or the defaults when there is none.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_text(path).map(|(standin, _)| standin)
+    }
+
+    fn load_with_text(path: &Path) -> Result<(Self, Option<String>)> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let standin =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        Ok((standin, Some(text)))
     }
 
     /// Writes the configuration to `path` atomically, readable by the owner only.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let mut text = serde_json::to_string_pretty(self)?;
+        Self::write_json(path, self)
+    }
+
+    fn write_json(path: &Path, config: &impl Serialize) -> Result<()> {
+        let mut text = serde_json::to_string_pretty(config)?;
         text.push('\n');
         crate::store::write_atomic_private(path, text.as_bytes())
     }
@@ -1055,14 +1067,23 @@ impl StandIn {
     /// saved; when `change` fails, nothing is saved. A change that leaves the stand-in off
     /// deletes the Teams chat watcher's checkpoints (see [`chats`]).
     pub fn update(path: &Path, change: impl FnOnce(&mut StandIn) -> Result<()>) -> Result<Self> {
+        Self::update_with(path, change, |standin, _| standin.save(path))
+            .map(|(standin, ())| standin)
+    }
+
+    fn update_with<T>(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+        save: impl FnOnce(&Self, Option<&str>) -> Result<()>,
+    ) -> Result<(Self, T)> {
         let _lock = crate::store::FileLock::acquire(path)?;
-        let mut standin = Self::load(path)?;
-        change(&mut standin)?;
-        standin.save(path)?;
+        let (mut standin, text) = Self::load_with_text(path)?;
+        let result = change(&mut standin)?;
+        save(&standin, text.as_deref())?;
         if !standin.enabled {
             chats::forget(&path.with_file_name(chats::FILE))?;
         }
-        Ok(standin)
+        Ok((standin, result))
     }
 
     /// Sets the owner's label, trimmed; an empty one goes back to the default. It must be one
