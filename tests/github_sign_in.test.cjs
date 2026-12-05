@@ -147,10 +147,19 @@ const started = {
   requests.length = 0;
   assert.ok(!code.hidden && !cancel.hidden);
   assert.ok($("#github-signin-next").hidden);
-  assert.equal($("#github-signin-user-code").textContent, "WDJB-MJHT");
+  const userCode = $("#github-signin-user-code").textContent;
+  assert.equal(userCode, "WDJB-MJHT");
+  const warning = code.querySelector("#github-signin-warning");
+  assert.ok(warning && !warning.closest("[hidden]"), "the safety warning shows with the code");
+  assert.equal(warning.textContent,
+    "Enter this code only for a sign-in you started yourself, on this device. "
+    + "Anyone who gets you to enter their code at GitHub signs in to this agent as you.");
+  assert.ok(code.textContent.indexOf(warning.textContent) < code.textContent.indexOf(userCode),
+    "the safety warning comes before the code");
   assert.equal(link.getAttribute("href"), "https://github.com/login/device");
   assert.equal(link.textContent, "github.com/login/device");
   assert.equal(link.getAttribute("aria-label"), "github.com/login/device (opens GitHub in a new tab)");
+  assert.equal(link.getAttribute("aria-describedby"), warning.id);
   assert.match(code.textContent, /Approve the sign-in at GitHub\. This page opens by itself/);
   assert.equal($("#github-signin-status").textContent, "Waiting for the code to be entered at GitHub (it works for 15 minutes)…");
   assert.ok(start.disabled);

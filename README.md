@@ -4253,6 +4253,11 @@ Use it safely:
   can open it. Never host it with `--allow-anonymous`: then anyone with the address reaches
   the page, and only the GitHub sign-in (or, with `--no-github-sign-in`, the link token)
   stands in their way.
+- **Enter this code only for a sign-in you started yourself, on this device.** Anyone
+  who gets you to enter their code at GitHub signs in to this agent as you. If you see
+  `@login signed in to the web UI with GitHub at <host>` in the feed for a sign-in you
+  didn't make, use `proofkin ui hosts remove <HOST> --profile boss` to block access
+  at that host.
 - **The link token rotates** each time the agent restarts: at a host added with
   `--no-github-sign-in`, print the link again with `proofkin open --print --host …`. Tabs
   already signed in stay signed in.
