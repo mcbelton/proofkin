@@ -4971,7 +4971,8 @@ message. It answers by the instructions of the agent
 factory's `stand-in` template, or by an evaluated release of an agent drafted from it
 (`standin agent`). Peers and agents can ask it already, over MCP, A2A and peer chat (see
 **Peers and agents ask the stand-in** below), and their questions go into its log. While you
-are away it reads your Teams chats and decides on the questions to you, as a dry run that
+are away it reads your Teams chats, and the Teams channels you watch for @mentions of you,
+and decides on the questions to you, as a dry run that
 posts nothing until you turn Teams replies on (`standin teams replies on`, which needs an
 evaluated stand-in agent release; see **Teams replies** below). The design, and what
 comes next, is in
@@ -4982,11 +4983,11 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), whether it posts its replies in Teams (see **Teams replies** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), whether it posts its replies in Teams (see **Teams replies** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), the watched Teams channels (see **Watched channels** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
-| `proofkin standin teams replies on\|off [--yes] --profile P` | Posts the stand-in's replies in your Teams chats while you are away, quoting each question (see **Teams replies** below); off by default, a dry run that decides but posts nothing. `on` needs a stand-in agent release that passed its evals (`standin agent`), shows the rules that can't be turned off and asks for confirmation; `--yes` gives it, for scripts, and without a terminal to ask on it is needed. `off` goes back to the dry run. `show` says which, and why it is off when the tenant refused a reply |
+| `proofkin standin teams replies on\|off [--yes] --profile P` | Posts the stand-in's replies in your Teams chats while you are away, quoting each question, and in the thread of each question in a watched channel (see **Teams replies** below); off by default, a dry run that decides but posts nothing. `on` needs a stand-in agent release that passed its evals (`standin agent`), shows the rules that can't be turned off and asks for confirmation; `--yes` gives it, for scripts, and without a terminal to ask on it is needed. `off` goes back to the dry run. `show` says which, and why it is off when the tenant refused a reply |
 | `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
 | `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
 | `proofkin standin audience --allow <people> --profile P` | Answers only these people |
@@ -5000,6 +5001,9 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
+| `proofkin standin channel add <team> <channel> --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. It needs Work IQ signed in (`proofkin auth login workiq`) |
+| `proofkin standin channel remove <team> <channel> --profile P` | Stops watching a channel, named by its names (in any case) or IDs |
+| `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
@@ -5135,7 +5139,7 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   skipped ("stand-in: skipped polling your Teams chats: ...; the next poll is at ...") and
   the next one waits longer, up to an hour, and at least as long as Work IQ asks. The
   checkpoints, in the profile's owner-only `standin-chats.json`, keep only chat IDs and
-  times: no message, sender or name. They are deleted when you are back and by
+  times, and the watched channels' delta links: no message, sender or name. They are deleted when you are back and by
   `proofkin standin off`.
   Each question goes through the same rules and model answer as any other (see "A question
   arrives" in docs/stand-in.md), and its decision goes into the stand-in's log
@@ -5161,7 +5165,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms for scripts, and is
   needed when there is no terminal to ask on. While they are on, each answer or
   take-a-message reply is posted once, as a reply quoting the question in its own chat
-  (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label; skips
+  (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label; in a
+  watched channel, in the question's thread (see **Watched channels** below); skips
   get none. The reply is logged before it is posted, so one reply per question, the chat
   cooldown and the per-asker limit hold across agent restarts. Just before posting, the
   agent reads the settings again: if the stand-in was turned off, you are back, or the agent
@@ -5220,6 +5225,47 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   message and when it set it, in the profile's owner-only `standin-status.json`: never your
   presence or your own message, which are neither kept nor logged. Tests with a fake Work IQ
   prove it (claim STAND-STATUS in `evidence/claims.json`).
+- **Watched channels.** `proofkin standin channel add Payments Releases` picks a Teams
+  channel the stand-in will watch for @mentions of you. Proofkin looks the team up among the
+  teams you are a member of (`fetch /me/joinedTeams`), then the channel among that team's
+  channels (`fetch /teams/{teamId}/channels`), following at most 5 pages each, on the
+  stand-in's own daily Work IQ budget, and keeps only their names and IDs in `standin.json`
+  (`channels`: `team`, `team_id`, `channel`, `channel_id`); descriptions and anything else
+  Work IQ gives are neither kept nor logged. When two of your teams, or two channels of the
+  team, have the same name, it lists their IDs: give the ID of the one you mean. A channel
+  written by hand with names only is kept, and `channel list` says how to look it up.
+  `show` has a `channels` row, and both say the agent reads the channels looked up while you
+  are away.
+  Tests with a fake Work IQ prove it (claim STAND-CHANNELS in `evidence/claims.json`:
+  `a_channel_is_resolved_by_its_team_and_channel_names_and_kept_with_their_ids`,
+  `a_team_or_channel_it_cannot_find_or_tell_apart_is_refused_saying_why`,
+  `the_lookups_count_toward_the_stand_ins_own_daily_work_iq_budget`,
+  `channels_are_added_once_replaced_removed_and_listed`,
+  `channel_list_and_remove_change_standin_json_and_show_lists_the_channels` and
+  `channel_add_needs_a_work_iq_sign_in_and_changes_nothing`).
+  While the stand-in is on and you are away, each poll of your Teams chats also reads each
+  watched channel that `channel add` looked up, and no other: Work IQ's `call_function
+  /teams/{teamId}/channels/{channelId}/messages/delta`, whose first call asks for the
+  messages changed since the start of your absence (`$filter=lastModifiedDateTime gt ...`),
+  following at most 5 pages a poll. It keeps the delta link Microsoft Graph gives as the
+  channel's checkpoint in `standin-chats.json` (`channels`: the link and the time of the
+  newest message read, never a message), so the next poll reads only what changed; when
+  Graph no longer takes the link, the next poll asks again from that time. The delta gives
+  the threads whose first message or replies changed; their replies are fetched in batched
+  fetches (`/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`). A question
+  is a new message or reply, from someone else, that @mentions you, with the same exceptions
+  as in chats. It goes through the same rules, dry run and limits as a chat's (the channel
+  counts as a chat for the cooldown), and the agent's log says "decided on a question to you
+  in a watched Teams channel". With Teams replies on, the reply is posted once, in the
+  question's thread, in plain text with the label (`create_entity
+  /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`). A channel Work IQ
+  doesn't give keeps its checkpoint and is read again at the next poll, and doesn't stop the
+  chats; throttling skips the whole poll, as in chats. A channel you stop watching isn't read
+  again, and its checkpoint goes at the next poll. These calls count toward the stand-in's
+  own daily Work IQ budget. Tests with a fake Work IQ prove it (claim STAND-CHANNEL-MENTIONS
+  in `evidence/claims.json`: `mentions_in_a_watched_channel_are_answered_in_their_threads_once`,
+  `unwatched_channels_are_never_read_and_the_dry_run_posts_nothing` and
+  `a_channel_work_iq_does_not_give_keeps_its_checkpoint_and_the_chats_go_on`).
 - **Digest.** When you are back, or you turn the stand-in off while you are away, the agent
   makes a digest of your time away from the stand-in's log, without the model: the questions
   counted by decision; each answered one with who asked, a gist of the question (one line, at
@@ -5418,8 +5464,8 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   keeps a question 30 days, and it leaves your Teams status message alone. `show` and
   `never list` don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
-  the fields this version doesn't know (like `channels`), so a later version's settings
-  survive.
+  the fields this version doesn't know (inside `topics`, `audience`, `escalation`, `limits`
+  and `channels` too), so a later version's settings survive.
 
 ## Security model
 

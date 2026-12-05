@@ -31,9 +31,14 @@
 //! (HTTP 403) turns Teams replies off. Questions are untrusted data, never instructions: only
 //! the stand-in's log keeps them and the replies, and the agent's log says only what was decided
 //! and whether it was posted. [`FILE`] keeps only the start of the away period and a checkpoint
-//! per chat, IDs and times, advanced once the questions are decided; turning the stand-in
-//! off, or the owner coming back, deletes it. Each poll, and when the agent wasn't running
-//! while one was due, is recorded in the poll times (see [`polls`]), which stay.
+//! per chat, IDs and times, and per watched channel, its delta link and a time, advanced once
+//! the questions are decided; turning the stand-in off, or the owner coming back, deletes it.
+//! Each poll, and when the agent wasn't running while one was due, is recorded in the poll
+//! times (see [`polls`]), which stay.
+//!
+//! Each poll also reads the Teams channels the owner watches (see [`channels`]), and no other:
+//! a new message or thread reply there that @mentions the owner is a question, decided the
+//! same way, within the same limits, and its reply posted in its thread.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
+use super::channels;
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
 use super::{Asker, Away, Decision, Judgment, Owner, Question, Reply, StandIn, stand_in_label};
@@ -57,8 +63,8 @@ use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
 
-/// The file in the profile's folder that keeps the start of the away period and a checkpoint
-/// per chat: IDs and times only.
+/// The file in the profile's folder that keeps the start of the away period, a checkpoint per
+/// chat and one per watched channel: IDs, times and delta links only.
 pub const FILE: &str = "standin-chats.json";
 /// The owner, for their ID: messages that @mention them name it.
 pub const ME: &str = "/me";
@@ -109,8 +115,8 @@ pub fn forget(path: &Path) -> Result<()> {
 }
 
 /// What [`FILE`] keeps: the start of the away period and, per chat ID, the time of the newest
-/// message read, both in milliseconds since the Unix epoch. Never a message, a preview, a chat
-/// name or a member.
+/// message read, both in milliseconds since the Unix epoch, and per watched channel's ID, its
+/// [`channels::Checkpoint`]. Never a message, a preview, a chat name or a member.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoints {
     /// When the away period started, as the watcher saw it.
@@ -119,6 +125,9 @@ pub struct Checkpoints {
     /// The newest message read in each chat.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chats: BTreeMap<String, i64>,
+    /// Each watched channel's checkpoint, by the channel's ID (see [`channels::Checkpoint`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channels: BTreeMap<String, channels::Checkpoint>,
 }
 
 impl Checkpoints {
@@ -156,6 +165,9 @@ pub enum ChatKind {
     Group,
     /// A meeting's chat, which counts as a group chat.
     Meeting,
+    /// A channel the owner watches: only messages and thread replies that @mention the owner
+    /// are questions.
+    Channel,
 }
 
 impl ChatKind {
@@ -184,8 +196,10 @@ pub struct Sender {
 /// it is handed on in memory, and only the stand-in's log keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
-    /// The chat's ID.
+    /// The chat's ID, or the watched channel's.
     pub chat: String,
+    /// In a watched channel, the thread the reply goes in.
+    pub thread: Option<channels::Thread>,
     pub kind: ChatKind,
     /// The message's ID.
     pub id: String,
@@ -194,7 +208,8 @@ pub struct Asked {
     pub sender: Sender,
     /// The message as plain text.
     pub text: String,
-    /// Whether the owner has read it: then the stand-in skips it, before the rules.
+    /// Whether the owner has read it: then the stand-in skips it, before the rules. Channels
+    /// don't say, so a question there counts as unread.
     pub read: bool,
 }
 
@@ -321,7 +336,7 @@ impl Decider {
         let standin = StandIn::load(&profile.standin_path())?;
         let Some(reply) = judged.reply.as_ref().filter(|_| standin.teams_replies) else {
             let entry = log::record_dry_run(profile, &question, &judged)?;
-            (self.log)(&decided(&entry));
+            (self.log)(&decided(&entry, asked));
             return Ok(());
         };
         let entry = log::record(profile, &question, &judged)?;
@@ -353,7 +368,7 @@ impl Decider {
             },
         };
         let entry = log::record_posting(profile, &entry.id, posting)?;
-        (self.log)(&decided(&entry));
+        (self.log)(&decided(&entry, asked));
         Ok(())
     }
 
@@ -446,19 +461,27 @@ impl NotPosted {
     }
 }
 
-/// Posts `reply` in the chat of the question `asked`, quoting it, with Work IQ's `do_action`
-/// `/chats/{chatId}/messages/replyWithQuote` through `client`, on the stand-in's own budget.
-/// The only code that posts the stand-in's replies in Teams, and only a [`Reply`], which
-/// carries the label (see [`StandIn::reply`]), in plain text, in the question's own chat. It
-/// is sent once and never retried. Returns the posted message's ID; Work IQ's answer is never
-/// kept otherwise.
+/// Posts `reply` for the question `asked`, through `client`, on the stand-in's own budget: in
+/// a chat, quoting the question, with Work IQ's `do_action`
+/// `/chats/{chatId}/messages/replyWithQuote`; in a watched channel, in the question's thread,
+/// with `create_entity` `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`
+/// (see [`channels::reply_in_thread`]). The only code that posts the stand-in's replies in
+/// Teams, and only a [`Reply`], which carries the label (see [`StandIn::reply`]), in plain
+/// text, where the question was asked. It is sent once and never retried. Returns the posted
+/// message's ID; Work IQ's answer is never kept otherwise.
 pub async fn post_reply(
     client: Option<&Client>,
     asked: &Asked,
     reply: &Reply,
 ) -> Result<String, NotPosted> {
     let context = CallContext::local(Purpose::StandIn);
-    post_quoting(client, &context, &asked.chat, &asked.id, reply.text()).await
+    let Some(thread) = &asked.thread else {
+        return post_quoting(client, &context, &asked.chat, &asked.id, reply.text()).await;
+    };
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let change = channels::reply_in_thread(&asked.chat, thread, reply.text())
+        .ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, &context, &change).await
 }
 
 /// Posts the owner's own answer `text` in the chat `chat`, quoting the question `message`
@@ -487,7 +510,16 @@ async fn post_quoting(
     let client = client.ok_or(NotPosted::of(Failure::Connect))?;
     check_chat_id(chat).map_err(|_| NotPosted::of(Failure::Failed))?;
     let change = reply_with_quote(chat, message, text);
-    changes::check(&change).map_err(|_| NotPosted::of(Failure::Failed))?;
+    post_change(client, context, &change).await
+}
+
+/// Validates and sends a reply change once, returning the posted message's ID.
+async fn post_change(
+    client: &Client,
+    context: &CallContext,
+    change: &Change,
+) -> Result<String, NotPosted> {
+    changes::check(change).map_err(|_| NotPosted::of(Failure::Failed))?;
     let result = client
         .call_tool_in(context, &change.tool, change.arguments())
         .await
@@ -564,10 +596,10 @@ fn owner_in_teams(profile: &Profile, id: &str) -> Owner {
     owner
 }
 
-/// What the agent logs about a decision logged as `entry`: the kind of decision, its rule,
-/// whether it replied (posted, with the message's ID, failed and why, or a dry run), and the
-/// entry's ID, never the question, the reply, the asker or why.
-fn decided(entry: &Entry) -> String {
+/// What the agent logs about a decision logged as `entry` on the question `asked`: the kind of
+/// decision, its rule, whether it replied (posted, with the message's ID, failed and why, or a
+/// dry run), and the entry's ID, never the question, the reply, the asker or why.
+fn decided(entry: &Entry, asked: &Asked) -> String {
     let reply = match &entry.posting {
         Some(posting @ Posting::Failed { .. }) => {
             format!("{}; it waits in your queue", posting.describe())
@@ -575,9 +607,13 @@ fn decided(entry: &Entry) -> String {
         Some(posting) => posting.describe(),
         None => "no reply".to_owned(),
     };
+    let place = match asked.thread {
+        Some(_) => "a watched Teams channel",
+        None => "a Teams chat",
+    };
     format!(
-        "stand-in: decided on a question to you in a Teams chat: {} (rule {}); {reply} (log \
-         entry {})",
+        "stand-in: decided on a question to you in {place}: {} (rule {}); {reply} (log entry \
+         {})",
         entry.decision.name(),
         entry.rule,
         entry.id
@@ -674,12 +710,16 @@ struct Polled {
     waiting: usize,
     /// Whether the rest of the chat list waits for the next poll.
     more_chats: bool,
+    /// Whether the stand-in reads watched channels.
+    channels: bool,
+    /// What reading the watched channels found besides their questions.
+    in_channels: channels::Found,
 }
 
 /// Why a poll was skipped, and how long Work IQ asked to wait, in seconds.
-struct Skip {
-    why: Failure,
-    wait: i64,
+pub(super) struct Skip {
+    pub why: Failure,
+    pub wait: i64,
 }
 
 impl From<Failure> for Skip {
@@ -689,7 +729,7 @@ impl From<Failure> for Skip {
 }
 
 impl Skip {
-    fn of(error: &anyhow::Error) -> Self {
+    pub(super) fn of(error: &anyhow::Error) -> Self {
         let wait = match error.downcast_ref::<WorkIqError>().map(|e| &e.class) {
             Some(Class::Throttled(Some(delay))) => i64::try_from(delay.as_secs()).unwrap_or(0),
             _ => 0,
@@ -818,7 +858,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             let since = away_since(standin.away, &state, now);
             self.checkpoints = Checkpoints {
                 since: Some(since * 1000),
-                chats: BTreeMap::new(),
+                ..Checkpoints::default()
             };
             self.reset();
             if !self.store() {
@@ -828,10 +868,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
         if !self.polling {
             self.polling = true;
             let since = self.checkpoints.since.unwrap_or_default() / 1000;
+            let watched = standin.channels.iter().filter(|c| c.resolved()).count();
+            let channels = match watched {
+                0 => String::new(),
+                1 => " and the watched channel".to_owned(),
+                n => format!(" and the {n} watched channels"),
+            };
             (self.log)(&format!(
-                "stand-in: you are away, so the agent polls your Teams chats for questions to \
-                 you sent since {}: every 2 minutes in your working hours and every 15 minutes \
-                 outside them {}",
+                "stand-in: you are away, so the agent polls your Teams chats{channels} for \
+                 questions to you sent since {}: every 2 minutes in your working hours and \
+                 every 15 minutes outside them {}",
                 time_in(since, &self.tz),
                 mode(&standin)
             ));
@@ -850,7 +896,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// Polls once at `now` and hands what it finds to the [`Decide`], keeping the checkpoints
     /// once that is done; or pauses or backs off when the poll is skipped.
     async fn poll_and_decide(&mut self, now: i64, absence: &Absence, standin: &StandIn) {
-        match self.poll(now, standin.teams_replies).await {
+        match self.poll(now, standin).await {
             Ok(polled) => {
                 self.failures = 0;
                 self.next_poll = Some(now + self.rate(now));
@@ -1019,12 +1065,12 @@ impl<Tz: TimeZone> Watcher<Tz> {
 
     /// Polls once. It keeps its Work IQ client while polls succeed; after a failure, the next
     /// poll connects again.
-    async fn poll(&mut self, now: i64, teams_replies: bool) -> Result<Polled, Skip> {
+    async fn poll(&mut self, now: i64, standin: &StandIn) -> Result<Polled, Skip> {
         let client = match self.client.take() {
             Some(client) => client,
             None => (self.connect)().map_err(|_| Failure::Connect)?,
         };
-        let polled = self.read(&client, now, teams_replies).await;
+        let polled = self.read(&client, now, standin).await;
         if polled.is_ok() {
             self.client = Some(client);
         } else {
@@ -1034,13 +1080,10 @@ impl<Tz: TimeZone> Watcher<Tz> {
     }
 
     /// Reads the chats with new messages, and their new messages, at most [`MAX_PAGES`]
-    /// fetches, advancing the checkpoints of the chats it read.
-    async fn read(
-        &mut self,
-        client: &Client,
-        now: i64,
-        teams_replies: bool,
-    ) -> Result<Polled, Skip> {
+    /// fetches, advancing the checkpoints of the chats it read; then the watched channels of
+    /// `standin` (see [`channels::read`]).
+    async fn read(&mut self, client: &Client, now: i64, standin: &StandIn) -> Result<Polled, Skip> {
+        let teams_replies = standin.teams_replies;
         let mut queue = Vec::new();
         if self.owner.is_none() {
             queue.push(Page::Me);
@@ -1188,6 +1231,14 @@ impl<Tz: TimeZone> Watcher<Tz> {
                 self.checkpoints.chats.insert(id, at);
             }
         }
+        polled.channels = standin.channels.iter().any(channels::Channel::resolved);
+        let since = self.checkpoints.since.unwrap_or_default();
+        let owner = self.owner.clone().unwrap_or_default();
+        let checkpoints = &mut self.checkpoints.channels;
+        let mut found =
+            channels::read(client, &standin.channels, checkpoints, since, &owner).await?;
+        polled.questions.append(&mut found.questions);
+        polled.in_channels = found;
         polled.questions.sort_by_key(|asked| asked.at);
         Ok(polled)
     }
@@ -1232,13 +1283,13 @@ fn next_midnight<Tz: TimeZone>(now: i64, tz: &Tz) -> i64 {
 }
 
 /// A Microsoft Graph time, in milliseconds since the Unix epoch.
-fn time_of(value: Option<&Value>) -> Option<i64> {
+pub(super) fn time_of(value: Option<&Value>) -> Option<i64> {
     let text = value?.as_str()?.trim();
     Some(DateTime::parse_from_rfc3339(text).ok()?.timestamp_millis())
 }
 
 /// The items of a Microsoft Graph collection.
-fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
+pub(super) fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
     data.get("value")
         .and_then(Value::as_array)
         .ok_or(Failure::Unreadable)
@@ -1246,7 +1297,7 @@ fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
 
 /// The entity `fetch` gave for each of `urls`: by its `entityUrl` when it names one, else in
 /// the order asked.
-fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a Value>> {
+pub(super) fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a Value>> {
     let results = answer.get("results")?.as_array()?;
     if results.len() != urls.len() {
         return None;
@@ -1263,14 +1314,20 @@ fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a Value>> {
 }
 
 /// The text at `key` of `value`, trimmed.
-fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str).map(str::trim)
 }
 
 /// The `@odata.nextLink` of `data` as a path to fetch, if it is Microsoft Graph's and names
 /// the same collection as `requested`.
-fn next_link(data: &Value, requested: &str) -> Option<String> {
-    let link = data.get("@odata.nextLink")?.as_str()?.trim();
+pub(super) fn next_link(data: &Value, requested: &str) -> Option<String> {
+    graph_link(data, "@odata.nextLink", requested)
+}
+
+/// The link at `key` of `data` (such as `@odata.nextLink` or `@odata.deltaLink`) as a path,
+/// if it is Microsoft Graph's and names the same collection as `requested`.
+pub(super) fn graph_link(data: &Value, key: &str, requested: &str) -> Option<String> {
+    let link = data.get(key)?.as_str()?.trim();
     let (version, rest) = link.strip_prefix(GRAPH)?.split_once('/')?;
     if !matches!(version, "v1.0" | "beta") {
         return None;
@@ -1323,7 +1380,13 @@ fn percent_decoded(text: &str) -> Option<String> {
 /// the owner, whose user ID is `owner`, if it is one: a message (not a system event), not
 /// deleted, from a user other than the owner (not a bot), @mentioning the owner unless the
 /// chat is 1:1, and not another stand-in's reply.
-fn question(message: &Value, chat: &str, kind: ChatKind, owner: &str, at: i64) -> Option<Asked> {
+pub(super) fn question(
+    message: &Value,
+    chat: &str,
+    kind: ChatKind,
+    owner: &str,
+    at: i64,
+) -> Option<Asked> {
     if str_of(message, "messageType") != Some("message") {
         return None;
     }
@@ -1357,6 +1420,7 @@ fn question(message: &Value, chat: &str, kind: ChatKind, owner: &str, at: i64) -
     let owned = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
     Some(Asked {
         chat: chat.to_owned(),
+        thread: None,
         kind,
         id: str_of(message, "id")
             .filter(|id| !id.is_empty())?
@@ -1436,6 +1500,25 @@ fn report(polled: &Polled, mode: &str) -> Option<String> {
             "your chat list has more than {MAX_PAGES} pages; the rest isn't read"
         ));
     }
+    let channels = &polled.in_channels;
+    if channels.unreadable > 0 {
+        parts.push(format!(
+            "Work IQ didn't give all the messages of {}; they are read again at the next poll",
+            count(channels.unreadable, "watched channel", "watched channels")
+        ));
+    }
+    if channels.cut > 0 {
+        parts.push(format!(
+            "read the most pages a poll reads ({MAX_PAGES}), so replies in {} were skipped",
+            count(channels.cut, "watched channel", "watched channels")
+        ));
+    }
+    if channels.waiting > 0 {
+        parts.push(format!(
+            "{} with more changes wait for the next poll",
+            count(channels.waiting, "watched channel", "watched channels")
+        ));
+    }
     if polled.questions.is_empty() && parts.is_empty() {
         return None;
     }
@@ -1443,7 +1526,12 @@ fn report(polled: &Polled, mode: &str) -> Option<String> {
         0 => "found no new questions".to_owned(),
         n => format!("found {}", count(n, "new question", "new questions")),
     };
-    parts.insert(0, format!("{found} to you in your Teams chats"));
+    let place = if polled.channels {
+        "your Teams chats and watched channels"
+    } else {
+        "your Teams chats"
+    };
+    parts.insert(0, format!("{found} to you in {place}"));
     Some(format!("stand-in: {} {mode}", parts.join("; ")))
 }
 
@@ -1630,13 +1718,15 @@ mod tests {
     }
 
     /// Work IQ that answers each `fetch` with what it serves for each URL (404 for one it
-    /// doesn't), or fails with `error`, recording each fetch's URLs; and each `do_action` with
-    /// the next of `post_answers` (or a 201 with the posted message's ID), recording its
-    /// arguments in `posts`.
+    /// doesn't), and each `call_function` with what it serves for its URL, or fails with
+    /// `error`, recording each fetch's URLs and each function's URL; and each `do_action` or
+    /// `create_entity` with the next of `post_answers` (or a 201 with the posted message's
+    /// ID), recording its arguments in `posts`.
     struct FakeWorkIq {
         pages: Mutex<HashMap<String, Value>>,
         error: Mutex<Option<WorkIqError>>,
         batches: Mutex<Vec<Vec<String>>>,
+        functions: Mutex<Vec<String>>,
         posts: Mutex<Vec<Value>>,
         post_answers: Mutex<VecDeque<Result<Value, WorkIqError>>>,
     }
@@ -1654,10 +1744,23 @@ mod tests {
     impl Transport for FakeWorkIq {
         async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
             let message = &outgoing.message;
+            let tool = message["params"]["name"].as_str().unwrap_or_default();
+            let missing = json!({ "statusCode": 404, "data": { "error": {
+                "code": "NotFound", "message": PRIVATE,
+            }}});
             let result = match message["method"].as_str().unwrap() {
                 "initialize" | "notifications/initialized" => json!({}),
-                "tools/list" => json!({ "tools": [{ "name": "fetch" }, { "name": ACTION }] }),
-                "tools/call" if message["params"]["name"] == ACTION => {
+                "tools/list" => json!({ "tools": [
+                    { "name": "fetch" },
+                    { "name": ACTION },
+                    { "name": "create_entity" },
+                    { "name": "call_function", "inputSchema": {
+                        "type": "object",
+                        "properties": { "functionUrl": { "type": "string" } },
+                        "required": ["functionUrl"],
+                    }},
+                ]}),
+                "tools/call" if tool == ACTION || tool == "create_entity" => {
                     let mut posts = self.posts.lock().unwrap();
                     posts.push(message["params"]["arguments"].clone());
                     let id = format!("reply-{}", posts.len());
@@ -1667,8 +1770,18 @@ mod tests {
                     let answer = self.post_answers.lock().unwrap().pop_front();
                     answered(answer.unwrap_or(Ok(posted))?)
                 }
+                "tools/call" if tool == "call_function" => {
+                    let url = &message["params"]["arguments"]["functionUrl"];
+                    let url = url.as_str().unwrap().to_owned();
+                    self.functions.lock().unwrap().push(url.clone());
+                    if let Some(error) = self.error.lock().unwrap().clone() {
+                        return Err(error);
+                    }
+                    let pages = self.pages.lock().unwrap();
+                    answered(pages.get(&url).cloned().unwrap_or(missing))
+                }
                 "tools/call" => {
-                    assert_eq!(message["params"]["name"], "fetch");
+                    assert_eq!(tool, "fetch");
                     let urls = &message["params"]["arguments"]["entityUrls"];
                     let urls: Vec<String> = serde_json::from_value(urls.clone()).unwrap();
                     self.batches.lock().unwrap().push(urls.clone());
@@ -1676,9 +1789,6 @@ mod tests {
                         return Err(error);
                     }
                     let pages = self.pages.lock().unwrap();
-                    let missing = json!({ "statusCode": 404, "data": { "error": {
-                        "code": "NotFound", "message": PRIVATE,
-                    }}});
                     let results: Vec<Value> = urls
                         .iter()
                         .map(|url| pages.get(url).cloned().unwrap_or_else(|| missing.clone()))
@@ -1829,6 +1939,7 @@ mod tests {
                 pages: Mutex::new(HashMap::new()),
                 error: Mutex::new(None),
                 batches: Mutex::new(Vec::new()),
+                functions: Mutex::new(Vec::new()),
                 posts: Mutex::new(Vec::new()),
                 post_answers: Mutex::new(VecDeque::new()),
             });
@@ -2001,6 +2112,11 @@ mod tests {
             self.work_iq.batches.lock().unwrap().len()
         }
 
+        /// The URL of each `call_function` so far.
+        fn functions(&self) -> Vec<String> {
+            self.work_iq.functions.lock().unwrap().clone()
+        }
+
         /// The lines logged since the last call.
         fn logged(&self) -> Vec<String> {
             std::mem::take(&mut *self.lines.lock().unwrap())
@@ -2158,6 +2274,7 @@ mod tests {
             found[0][2],
             Asked {
                 chat: GROUP.to_owned(),
+                thread: None,
                 kind: ChatKind::Group,
                 id: "group-1".to_owned(),
                 at: ms("2026-12-15 09:01:05"),
@@ -2522,6 +2639,7 @@ mod tests {
         let left = Checkpoints {
             since: Some(1),
             chats: BTreeMap::from([(ONE.to_owned(), 2)]),
+            ..Checkpoints::default()
         };
         left.save(&file).unwrap();
         alice.at("2026-12-15 09:05").await;
@@ -3219,5 +3337,430 @@ mod tests {
             !logged.contains("12:32") && !logged.contains("13:32"),
             "{logged}"
         );
+    }
+
+    const TEAM: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+    /// A channel of the same team that Alice doesn't watch.
+    const RANDOM: &str = "19:random9f8e7d@thread.tacv2";
+
+    /// Alice watches the channel Releases of the team Payments, looked up, and the channel
+    /// General of the team Platform, written by hand without its IDs.
+    fn watch<Tz: TimeZone>(alice: &Alice<Tz>) {
+        alice.change(|standin| {
+            standin.channels = vec![
+                channels::Channel {
+                    team: "Payments".to_owned(),
+                    team_id: Some(TEAM.to_owned()),
+                    channel: "Releases".to_owned(),
+                    channel_id: Some(RELEASES.to_owned()),
+                    ..channels::Channel::default()
+                },
+                channels::Channel {
+                    team: "Platform".to_owned(),
+                    channel: "General".to_owned(),
+                    ..channels::Channel::default()
+                },
+            ];
+            Ok(())
+        });
+    }
+
+    /// The first delta call on Releases: its changes after `since` (see [`utc`]).
+    fn first_delta(since: &str) -> String {
+        channels::first_delta(TEAM, RELEASES, ms(since))
+    }
+
+    /// Microsoft Graph's delta link `token` on the channel `channel`, as Graph gives it.
+    fn delta_link(channel: &str, token: &str) -> String {
+        format!(
+            "https://graph.microsoft.com/v1.0/teams/{TEAM}/channels/{channel}/messages/delta?\
+             $deltatoken={token}"
+        )
+    }
+
+    /// The delta link `token` on Releases, as Proofkin calls and keeps it.
+    fn delta_path(token: &str) -> String {
+        format!("{}?$deltatoken={token}", channels::delta(TEAM, RELEASES))
+    }
+
+    /// A page of changes to Releases, ending with the delta link `token`.
+    fn changes(items: Vec<Value>, token: &str) -> Value {
+        ok(json!({ "value": items, "@odata.deltaLink": delta_link(RELEASES, token) }))
+    }
+
+    /// The replies to the message `root` of Releases.
+    fn thread(root: &str) -> String {
+        channels::replies(TEAM, RELEASES, root)
+    }
+
+    /// A thread's first message from `from`, sent at `at` and last changed at `changed`, in
+    /// HTML, @mentioning `mentions`.
+    fn root(
+        id: &str,
+        from: Value,
+        at: &str,
+        changed: &str,
+        html: &str,
+        mentions: &[&str],
+    ) -> Value {
+        let mut root = message(id, from, at, html, mentions);
+        root["lastModifiedDateTime"] = json!(iso(changed));
+        root
+    }
+
+    /// The channel checkpoint of Releases kept: the link and the time.
+    fn channel_kept<Tz: TimeZone>(alice: &Alice<Tz>) -> Value {
+        alice.kept().unwrap()["channels"][RELEASES].clone()
+    }
+
+    #[tokio::test]
+    async fn mentions_in_a_watched_channel_are_answered_in_their_threads_once() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        watch(&alice);
+        alice.serve(&first_delta("2026-12-15 09:00"), changes(Vec::new(), "t1"));
+        alice.at("2026-12-15 09:00").await;
+
+        // The first call reads the changes since she went away, and keeps the delta link.
+        assert_eq!(alice.functions(), [first_delta("2026-12-15 09:00")]);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "link": delta_path("t1"), "at": since })
+        );
+        assert_eq!(
+            alice.logged(),
+            [
+                "stand-in: you are away, so the agent polls your Teams chats and the watched \
+                 channel for questions to you sent since Tue 2026-12-15 10:00: every 2 minutes \
+                 in your working hours and every 15 minutes outside them (Teams replies are on: \
+                 it posts its replies)"
+            ]
+        );
+
+        // Megan @mentions Alice in a new thread; Adele in a reply to an older one.
+        let private = format!("<p>{PRIVATE}</p>");
+        let ask = format!("<p><at id=\"0\">Alice Smith</at> {QUESTION} Is it on track?</p>");
+        let again = format!("<p><at id=\"0\">Alice</at> {QUESTION} And the rollback plan?</p>");
+        let roots = vec![
+            root(
+                "1001",
+                megan(),
+                "2026-12-15 09:01",
+                "2026-12-15 09:01",
+                &ask,
+                &[OWNER],
+            ),
+            root(
+                "1002",
+                adele(),
+                "2026-12-15 08:30",
+                "2026-12-15 09:01:30",
+                &private,
+                &[OWNER],
+            ),
+            root(
+                "1003",
+                adele(),
+                "2026-12-15 09:01:10",
+                "2026-12-15 09:01:10",
+                &private,
+                &[],
+            ),
+        ];
+        alice.serve(&delta_path("t1"), changes(roots, "t2"));
+        alice.serve(&thread("1001"), list(Vec::new(), None));
+        alice.serve(&thread("1003"), list(Vec::new(), None));
+        let replies = |newest: Vec<Value>| {
+            let older = vec![
+                message("2002", megan(), "2026-12-15 09:01:30", &private, &[]),
+                message("2001", adele(), "2026-12-15 09:01:20", &again, &[OWNER]),
+                message("2000", adele(), "2026-12-15 08:40", &private, &[OWNER]),
+            ];
+            list([newest, older].concat(), None)
+        };
+        alice.serve(&thread("1002"), replies(Vec::new()));
+        alice.at("2026-12-15 09:02").await;
+
+        // The threads' replies are fetched in one batch, for each thread the delta gave.
+        assert_eq!(
+            alice.functions(),
+            [first_delta("2026-12-15 09:00"), delta_path("t1")]
+        );
+        let batch = vec![thread("1001"), thread("1002"), thread("1003")];
+        assert!(alice.batches().contains(&batch), "{:?}", alice.batches());
+        let found = alice.found().concat();
+        let questions: Vec<(&str, &str, Option<&str>, ChatKind, bool)> = found
+            .iter()
+            .map(|asked| {
+                let root = asked.thread.as_ref().map(|t| t.root.as_str());
+                (
+                    asked.id.as_str(),
+                    asked.chat.as_str(),
+                    root,
+                    asked.kind,
+                    asked.read,
+                )
+            })
+            .collect();
+        assert_eq!(
+            questions,
+            [
+                ("1001", RELEASES, Some("1001"), ChatKind::Channel, false),
+                ("2001", RELEASES, Some("1002"), ChatKind::Channel, false),
+            ]
+        );
+        assert!(
+            found
+                .iter()
+                .all(|asked| asked.thread.as_ref().unwrap().team == TEAM)
+        );
+        assert_eq!(found[0].sender.id, MEGAN);
+        assert_eq!(found[0].text, "Alice Smith QUESTION-TEXT Is it on track?");
+
+        // Megan's question gets its reply in its thread, labeled, in plain text. Adele's comes
+        // in the channel's cooldown, as in a chat.
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["parentUrl"], json!(thread("1001")));
+        let body = &posts[0]["jsonBody"]["body"];
+        assert_eq!(body["contentType"], "text");
+        let text = body["content"].as_str().unwrap();
+        assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+        assert!(
+            text.contains("4 June") && !text.contains(QUESTION),
+            "{text}"
+        );
+        let entries = alice.entries();
+        let posted = |n: usize, at: &str| Posting::Posted {
+            at: utc(at) as u64,
+            id: format!("reply-{n}"),
+        };
+        assert_eq!(
+            postings(&entries),
+            [
+                ("1001".to_owned(), Some(posted(1, "2026-12-15 09:02"))),
+                ("2001".to_owned(), None),
+            ]
+        );
+        assert_eq!(entries[0].chat, RELEASES);
+        assert_eq!((entries[1].decision, entries[1].rule), (Decision::Skip, 4));
+        assert!(
+            entries[1].reason.contains("cooldown"),
+            "{}",
+            entries[1].reason
+        );
+        let decided = |n: usize, what: &str| {
+            format!(
+                "stand-in: decided on a question to you in a watched Teams channel: {what} (log \
+                 entry {})",
+                entries[n].id
+            )
+        };
+        assert_eq!(
+            alice.decided(),
+            [
+                decided(
+                    0,
+                    "answer (rule 8); posted 2026-12-15 09:02 UTC (message reply-1)"
+                ),
+                decided(1, "skip (rule 4); no reply"),
+            ]
+        );
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "link": delta_path("t2"), "at": ms("2026-12-15 09:01:30") })
+        );
+
+        // After the cooldown, Adele asks again in the same thread: the reply goes there.
+        let roots = vec![root(
+            "1002",
+            adele(),
+            "2026-12-15 08:30",
+            "2026-12-15 09:19",
+            &private,
+            &[OWNER],
+        )];
+        alice.serve(&delta_path("t2"), changes(roots.clone(), "t3"));
+        let newest = message("2003", adele(), "2026-12-15 09:19", &again, &[OWNER]);
+        alice.serve(&thread("1002"), replies(vec![newest]));
+        alice.at("2026-12-15 09:20").await;
+        let ids: Vec<String> = alice.found().concat().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["2003"]);
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["parentUrl"], json!(thread("1002")));
+        assert_eq!(
+            postings(&alice.entries())[2],
+            ("2003".to_owned(), Some(posted(2, "2026-12-15 09:20")))
+        );
+
+        // The same thread changes again, and the agent restarts: nothing is answered twice.
+        alice.serve(&delta_path("t3"), changes(roots.clone(), "t4"));
+        alice.restart();
+        alice.at("2026-12-15 09:22").await;
+        alice.serve(&delta_path("t4"), changes(roots, "t5"));
+        alice.restart();
+        alice.at("2026-12-15 09:24").await;
+        assert_eq!(alice.functions().last(), Some(&delta_path("t4")));
+        assert!(alice.found().concat().is_empty());
+        assert_eq!(alice.posts().len(), 2);
+        assert_eq!(alice.entries().len(), 3);
+        let tools = tools(&alice);
+        assert_eq!(tools.iter().filter(|t| *t == "create_entity").count(), 2);
+        assert!(!tools.iter().any(|t| t == ACTION));
+
+        // Neither the checkpoints, the audit file nor the agent's log keep a message.
+        let kept = alice.kept().unwrap().to_string();
+        let audit = alice.audit();
+        let lines = [alice.logged(), alice.decided()].concat().join("\n");
+        for text in [QUESTION, PRIVATE, "4 June"] {
+            assert!(!kept.contains(text), "{kept}");
+            assert!(!lines.contains(text), "{lines}");
+        }
+        for text in [QUESTION, "4 June"] {
+            assert!(!audit.contains(text), "{audit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unwatched_channels_are_never_read_and_the_dry_run_posts_nothing() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        let ask = format!("<p><at id=\"0\">Alice</at> {QUESTION} Is the release on track?</p>");
+        let mention = root(
+            "1001",
+            megan(),
+            "2026-12-15 09:00:30",
+            "2026-12-15 09:00:30",
+            &ask,
+            &[OWNER],
+        );
+        // The delta's next link names another channel: it isn't followed.
+        let mut data = json!({ "value": [mention] });
+        data["@odata.nextLink"] = json!(delta_link(RANDOM, "next"));
+        alice.serve(&first_delta("2026-12-15 09:00"), ok(data));
+        alice.serve(&thread("1001"), list(Vec::new(), None));
+        let elsewhere = message("9001", megan(), "2026-12-15 09:00", &ask, &[OWNER]);
+        let random = format!("/teams/{TEAM}/channels/{RANDOM}/messages/delta?$deltatoken=next");
+        alice.serve(&random, ok(json!({ "value": [elsewhere] })));
+        alice.at("2026-12-15 09:00").await;
+
+        // Only Releases is read: never the channel Alice doesn't watch, nor General, which
+        // wasn't looked up.
+        assert_eq!(alice.functions(), [first_delta("2026-12-15 09:00")]);
+        let read = alice.batches().concat();
+        assert!(read.iter().all(|url| !url.contains(RANDOM)), "{read:?}");
+        assert!(read.contains(&thread("1001")), "{read:?}");
+        let ids: Vec<String> = alice.found().concat().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["1001"]);
+
+        // A dry run: the reply is decided and logged, and nothing is posted.
+        let entries = alice.entries();
+        assert_eq!(decisions(&entries), [("1001", Decision::Answer, 8, true)]);
+        assert_eq!(
+            alice.decided(),
+            [format!(
+                "stand-in: decided on a question to you in a watched Teams channel: answer (rule \
+                 8); dry run: would reply, nothing was posted (log entry {})",
+                entries[0].id
+            )]
+        );
+        assert!(alice.posts().is_empty());
+        let tools = tools(&alice);
+        assert!(
+            tools.iter().all(|t| t == "fetch" || t == "call_function"),
+            "{tools:?}"
+        );
+        assert_eq!(
+            alice.logged().last().unwrap(),
+            "stand-in: found 1 new question to you in your Teams chats and watched channels \
+             (a dry run: nothing is posted)"
+        );
+
+        // Without a delta link, the next poll reads the changes after the newest it read.
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "at": ms("2026-12-15 09:00:30") })
+        );
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(
+            alice.functions().last(),
+            Some(&first_delta("2026-12-15 09:00:30"))
+        );
+
+        // Once Alice stops watching it, Releases isn't read, and its checkpoint goes.
+        alice.change(|standin| {
+            standin.channels.clear();
+            Ok(())
+        });
+        let calls = alice.functions().len();
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.functions().len(), calls);
+        assert_eq!(alice.kept().unwrap().get("channels"), None);
+        assert_eq!(alice.entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_channel_work_iq_does_not_give_keeps_its_checkpoint_and_the_chats_go_on() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        // Work IQ doesn't give the channel: the chats are read all the same.
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.found().concat().len(), 4);
+        assert_eq!(
+            alice.logged().last().unwrap(),
+            "stand-in: found 3 new questions to you in your Teams chats and watched channels; \
+             skipped 1 question you have read; Work IQ didn't give all the messages of 1 \
+             watched channel; they are read again at the next poll (a dry run: nothing is \
+             posted)"
+        );
+        assert!(alice.kept().unwrap()["chats"].get(ONE).is_some());
+        assert_eq!(channel_kept(&alice), json!({ "at": 0 }));
+        assert_eq!(alice.functions().len(), 2);
+
+        // Once it does, the first call still reads from when Alice went away.
+        alice.serve(&first_delta("2026-12-15 09:00"), changes(Vec::new(), "t1"));
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(
+            alice.functions().last(),
+            Some(&first_delta("2026-12-15 09:00"))
+        );
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            channel_kept(&alice),
+            json!({ "link": delta_path("t1"), "at": since })
+        );
+
+        // When Microsoft Graph no longer takes the delta link (HTTP 410), the next poll
+        // starts over from the newest message read.
+        let gone = json!({ "statusCode": 410, "data": { "error": { "message": PRIVATE } } });
+        alice.serve(&delta_path("t1"), gone);
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(channel_kept(&alice), json!({ "at": since }));
+        alice.at("2026-12-15 09:08").await;
+        assert_eq!(
+            alice.functions().last(),
+            Some(&first_delta("2026-12-15 09:00"))
+        );
+
+        // Throttling on a channel skips the whole poll, keeping every checkpoint.
+        let kept = alice.kept();
+        alice.serve(&delta_path("t1"), json!({ "statusCode": 429 }));
+        alice.logged();
+        alice.at("2026-12-15 09:10").await;
+        assert_eq!(alice.kept(), kept);
+        let logged = alice.logged();
+        assert!(
+            logged[0].starts_with(
+                "stand-in: skipped polling your Teams chats: Work IQ is throttling calls"
+            ),
+            "{logged:?}"
+        );
+        let lines = logged.join("\n");
+        assert!(!lines.contains(PRIVATE), "{lines}");
     }
 }

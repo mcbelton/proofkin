@@ -389,7 +389,7 @@ placeholders until those commands' work items settle them.
 | `never[]` | Subjects it never answers, always taking a message instead. A question matches a subject by a case-insensitive phrase match, before the model. Each subject is one line of text, kept once whatever its case. The list is left out of the file for the default. Once the owner changes it, the file keeps it as it is, even empty, so a default subject the owner removed doesn't come back ([#827](https://github.com/mcbelton/proofkin/issues/827)). | Compensation and pay, HR matters, legal matters, health, personal matters, passwords and secrets |
 | `audience` | Who gets answers: `everyone`, plus optional `allow[]` and `deny[]`. People on the deny list get no reply. When an allow list is set, people not on it get the take-a-message reply. The lists may name peers. Only people in the owner's organization get answers. | `everyone`, with empty `allow[]` and `deny[]` |
 | `escalation` | Who to contact for urgent issues: a name, and optionally a Teams user ID. | None |
-| `channels[]` | Teams channels to watch for @mentions: a team and a channel each. | None |
+| `channels[]` | Teams channels to watch for @mentions: a team and a channel each, as `team` and `channel` (the names Teams showed) and `team_id` and `channel_id` (their IDs) ([#839](https://github.com/mcbelton/proofkin/issues/839)). | None |
 | `status_message` | Whether to set the Teams status message while away. | Off |
 | `limits` | Replies per asker per day (peers included), one reply per question, and a cooldown per chat. | 5 replies per asker per day; one reply per question; a 10-minute cooldown per chat |
 | `labels` | The sensitivity labels of the Microsoft 365 content askers may get, and so that a topic's knowledge may hold: label names, as in a peer's `--m365` grant (`unlabeled` allows content Work IQ says has no label), left out of the file for the default. Content without label information is refused whatever the labels. Narrowing them keeps the topics: a topic whose knowledge holds labels no longer allowed only takes messages until they are widened again or it gets other knowledge ([#827](https://github.com/mcbelton/proofkin/issues/827)). The limit fails closed: a knowledge base topic that exists but can't be read (a directory in its place, a file that isn't UTF-8, one being rewritten or one Proofkin may not open) might hold anything, so it counts as holding content askers may not get, whatever the labels. `topic add` refuses it, saying that it couldn't be read and why, and a topic whose knowledge can no longer be read only takes messages, with a warning in `show` and `topic list`, until it can be read again. A knowledge base topic that was removed holds nothing ([#860](https://github.com/mcbelton/proofkin/issues/860); the claim STAND-2 names the tests, see [Unit tests](#unit-tests-with-a-fake-model-and-a-fake-work-iq)). | `General`, `Public` |
@@ -451,7 +451,12 @@ placeholders until those commands' work items settle them.
     "teams_user": "<Megan's Teams user ID>"
   },
   "channels": [
-    { "team": "Payments", "channel": "Releases" }
+    {
+      "team": "Payments",
+      "team_id": "<the team's ID>",
+      "channel": "Releases",
+      "channel_id": "<the channel's ID>"
+    }
   ],
   "status_message": true,
   "limits": {
@@ -467,11 +472,14 @@ means none ([#827](https://github.com/mcbelton/proofkin/issues/827)). `labels`, 
 for the default, is a list of label names, like `["General", "Public", "unlabeled"]`
 ([#827](https://github.com/mcbelton/proofkin/issues/827)). `never` holds the default subjects
 here; Proofkin leaves it out of the file until the owner changes the list
-([#827](https://github.com/mcbelton/proofkin/issues/827)). The key names inside
-`audience`, `escalation`, `channels[]` and `limits`, and how people and channels are written
-(here addresses and display names) are placeholders until
-[#826](https://github.com/mcbelton/proofkin/issues/826) and
-[#839](https://github.com/mcbelton/proofkin/issues/839) settle them (see
+([#827](https://github.com/mcbelton/proofkin/issues/827)). Each of `channels[]` is a team and
+one of its channels, by the names Teams showed when `channel add` looked them up and by their
+IDs, which the watcher uses ([#839](https://github.com/mcbelton/proofkin/issues/839)); one
+written by hand with names only is kept, and `channel list` says how to look it up. Adding or
+removing a channel leaves other settings in the file as written, even if omitted. The key
+names inside `audience`, `escalation` and `limits`, and how people are written (here
+addresses and display names) are placeholders until
+[#826](https://github.com/mcbelton/proofkin/issues/826) settles them (see
 [Open questions](#open-questions)). One reply per question is a rule that can't be turned off,
 so it has no setting.
 
@@ -515,9 +523,9 @@ Each command below follows `proofkin standin`:
 | `agent <name>` | Sets the stand-in agent, whose active release must have passed the stand-in template's evals; `default` goes back to the built-in instructions. `show` names the agent and its release. Teams replies need one. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
 | `status-message on\|off` | Sets the Teams status message while away, or stops setting it (off by default). | [#836](https://github.com/mcbelton/proofkin/issues/836) |
 | `teams replies on\|off [--yes]` | Turns replies in Teams on, after asking for confirmation (`--yes` gives it), or back off to the dry run. | [#838](https://github.com/mcbelton/proofkin/issues/838) |
-| `channel add <team> <channel>` | Watches a channel for @mentions of the owner. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
-| `channel remove` | Stops watching a channel. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
-| `channel list` | Lists the watched channels. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
+| `channel add <team> <channel>` | Watches a channel for @mentions of the owner. It looks the team up among the owner's teams and the channel among its channels through Work IQ (see [the Work IQ table](#microsoft-365-through-work-iq)), by their names in any case or their IDs, on the stand-in's own budget, and keeps their names and IDs. It refuses a team or channel it can't find, and a name two of them have, listing their IDs. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
+| `channel remove <team> <channel>` | Stops watching a channel, named by its names or IDs. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
+| `channel list` | Lists the watched channels with their IDs. `show` lists them too. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
 | `digest [--since <duration>]` | Shows the digest: of the away period so far, else of the last one; `--since` of that time. | [#840](https://github.com/mcbelton/proofkin/issues/840) |
 | `digest daily on\|off` | Also sends the digest each morning at the start of working hours while away, or stops (off by default). | [#840](https://github.com/mcbelton/proofkin/issues/840) |
 | `budget <calls>` | Sets the stand-in's daily Work IQ budget (600 calls by default). | [#837](https://github.com/mcbelton/proofkin/issues/837), decided in [#847](https://github.com/mcbelton/proofkin/issues/847) |
@@ -698,6 +706,8 @@ the stand-in uses from each reply and what it must not keep.
 | Chats with new messages | `fetch /me/chats?$expand=lastMessagePreview`, comparing each preview with the stand-in's checkpoint for that chat (and `viewpoint.lastMessageReadDateTime`) | Each chat's ID and type (`chatType`; a `meeting` chat counts as a group chat), its last message preview's ID and time, and `viewpoint.lastMessageReadDateTime`, to skip the messages the owner has read (sent at or before it) | The preview texts, chat names and members. For a chat that didn't ask the owner anything, nothing but its checkpoint |
 | New messages in those chats | batch `fetch /chats/{chatId}/messages` (no `$top`, no date filter: filter locally). Count only `messageType` `message` from someone else. | For each message after the checkpoint with `messageType` `message` from someone else: its ID, time, sender (`from`: a user, with their tenant and identity type `userIdentityType`, or an application for a bot) and body | The rest of the chat's history, the owner's own messages, system messages, and new messages that aren't a question to the owner |
 | Mentions of the owner | read messages without `$select` so `mentions` is returned; match `mentions[].mentioned.user.id` to the owner's ID | Whether a `mentions[].mentioned.user.id` matches the owner's ID | The other mentions |
+| The owner's teams, for `channel add` | `fetch /me/joinedTeams`, following `@odata.nextLink` (at most 5 pages) | Each team's `id` and `displayName`, to find the team the owner named; only the one picked is kept | Descriptions, settings and everything else that comes back, and the other teams |
+| A team's channels, for `channel add` | `fetch /teams/{teamId}/channels`, following `@odata.nextLink` (at most 5 pages) | Each channel's `id` and `displayName`, to find the channel the owner named; only the one picked is kept | Descriptions, addresses, links and everything else that comes back, and the other channels |
 | Watched channels | `call_function /teams/{teamId}/channels/{channelId}/messages/delta`, keeping the delta link as the checkpoint; the first call filters `lastModifiedDateTime gt` the start of the away period | The delta link, as the channel's checkpoint, and each new message that @mentions the owner: its ID, time, sender and body | The channel's other messages |
 | Mentions in channel thread replies | `fetch /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`, for each root message the channel delta returns | Each reply after the checkpoint that @mentions the owner: its ID, time, sender and body | The thread's other replies |
 | Reply in a chat | `do_action /chats/{chatId}/messages/replyWithQuote` (quotes the question) | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
@@ -745,6 +755,14 @@ matched to Outlook contacts), or no confirmed setting, the reply is held and the
 waits in the owner's queue. While Teams replies are on, the chat poll refreshes the setting
 from `/me/mailboxSettings` when the last read is at least 15 minutes old. Dry runs are unchanged.
 
+In a watched channel, the reply goes in the question's thread, as a reply to the thread's first
+message, with the same rules, dry run and limits as in a chat: the channel counts as a chat for
+the cooldown ([#839](https://github.com/mcbelton/proofkin/issues/839)). Only the channels
+`channel add` looked up are read. The delta gives the threads whose first message changed;
+Microsoft Graph counts a new reply as such a change, so a reply is found in its thread, read
+only for the threads the delta gives. A channel Work IQ doesn't give keeps its checkpoint and
+is read again at the next poll; throttling and server errors skip the whole poll, as in chats.
+
 ## Rules that can't be turned off
 
 No setting, command or web UI control turns these off:
@@ -771,12 +789,12 @@ Kept, on the owner's machine only:
 
 | Data | Purpose | Where | How long | Who can read it |
 | --- | --- | --- | --- | --- |
-| The owner's configuration (`standin.json`) | What to answer, for whom, and how | The owner's profile | Until the owner changes it | The owner |
+| The owner's configuration (`standin.json`), with the watched channels' team and channel names and IDs | What to answer, for whom, where, and how | The owner's profile | Until the owner changes it | The owner |
 | What was last read of the Outlook automatic replies (`standin-away.json`): their status, the schedule's start and end, when they were read, and since when and why reads fail | Whether the owner is away, and until when | Owner-only file in the owner's profile | Until the next read replaces it | The owner |
 | The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model and the time | Accountability for every decision, and the digest | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner | The owner answers them when back | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
-| A checkpoint per chat and channel: IDs and times only | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
+| A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
 | The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, and when the agent wasn't running when polls were due; times only | Saying in `show`, the web UI and the digest when the stand-in last ran and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the times it wasn't running for the log's retention period (at most 100), also after the stand-in is turned off | The owner |
 | The digest's times (`standin-digest.json`): when the away period in progress started, the last one's start and end, when the last daily digest went, and the last digest's period and where it went (or the kind of failure); never a digest's text, which is built again from the log | Sending the digest once, and showing the last one | Owner-only file in the owner's profile | Until the next digest replaces it | The owner |
 
@@ -1070,8 +1088,15 @@ What the unit tests prove:
   question's own chat or thread, once, logs a failed post without retrying it blindly, and
   turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838);
   the claim STAND-15 names these tests, in `src/standin/chats.rs`, `src/standin.rs` and
-  `tests/standin.rs`), and that mentions in channel thread replies are found
-  ([#839](https://github.com/mcbelton/proofkin/issues/839));
+  `tests/standin.rs`), that `channel add` looks a channel up by its names or IDs on the
+  stand-in's own budget, keeping only names and IDs, and refuses what it can't find or tell
+  apart ([#839](https://github.com/mcbelton/proofkin/issues/839); the claim STAND-CHANNELS
+  names these tests, in `src/standin/channels.rs` and `tests/standin.rs`), and that, in the
+  watched channels only, mentions in new messages and in thread replies are found and
+  answered in their thread once, while the dry run posts nothing, and that a channel Work IQ
+  doesn't give keeps its checkpoint and doesn't stop the chats
+  ([#839](https://github.com/mcbelton/proofkin/issues/839); the claim STAND-CHANNEL-MENTIONS
+  names these tests, in `src/standin/chats.rs`);
 - the digest built from the log without the model, with only the counts in a Teams chat
   ([#840](https://github.com/mcbelton/proofkin/issues/840); the claim STAND-DIGEST in
   `evidence/claims.json` names these tests:
@@ -1544,15 +1569,16 @@ The work items and [#847](https://github.com/mcbelton/proofkin/issues/847) settl
 These are still open; each names the work items that settle it.
 
 - How people in the audience lists are written (Teams user IDs, addresses or names) and matched
-  to a Teams sender, and how watched channels are written (IDs or names). Peers go by their peer
-  name, and the escalation contact by a Teams user ID
+  to a Teams sender. Peers go by their peer name, the escalation contact by a Teams user ID, and
+  watched channels by their team's and channel's names and IDs, as `channel add` looks them up
+  ([#839](https://github.com/mcbelton/proofkin/issues/839) settled those)
   ([#826](https://github.com/mcbelton/proofkin/issues/826),
-  [#837](https://github.com/mcbelton/proofkin/issues/837),
-  [#839](https://github.com/mcbelton/proofkin/issues/839)).
-- The key names in `standin.json`: inside `audience`, `escalation` and `limits`
-  ([#826](https://github.com/mcbelton/proofkin/issues/826)) and inside `channels[]`
-  ([#839](https://github.com/mcbelton/proofkin/issues/839)), and the names of the fields after
-  `labels` in [Fields](#fields), each settled by its command's work item.
+  [#837](https://github.com/mcbelton/proofkin/issues/837)).
+- The key names in `standin.json` inside `audience`, `escalation` and `limits`
+  ([#826](https://github.com/mcbelton/proofkin/issues/826)), and the names of the fields after
+  `labels` in [Fields](#fields), each settled by its command's work item. `channels[]` has
+  `team`, `team_id`, `channel` and `channel_id`
+  ([#839](https://github.com/mcbelton/proofkin/issues/839)).
 - The range each limit allows, given that the limits can't be turned off
   ([#826](https://github.com/mcbelton/proofkin/issues/826)).
 - Only the mailbox read was checked live. The other calls in
