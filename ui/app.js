@@ -209,11 +209,15 @@ function showAuthError() {
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   document.body.classList.add("session-ended");
   if (githubHere) {
-    $("#github-signin-banner").hidden = false;
-    $("#github-signin-start").focus();
+    showGithubSignInBanner();
   } else {
     $("#session-banner").hidden = false;
   }
+}
+
+function showGithubSignInBanner() {
+  $("#github-signin-banner").hidden = false;
+  $("#github-signin-start").focus();
 }
 
 /** At an allowed host where tabs sign in with GitHub (not this computer), a tab without a

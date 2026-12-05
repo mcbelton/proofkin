@@ -51,8 +51,7 @@ const sandbox = {
   // The real one ends a session's page; here, that it was asked to and what it shows.
   showAuthError: () => {
     authShown += 1;
-    $("#github-signin-banner").hidden = false;
-    $("#github-signin-start").focus();
+    sandbox.showGithubSignInBanner();
   },
   console,
 };
@@ -60,14 +59,15 @@ vm.createContext(sandbox);
 vm.runInContext([
   line(/^const \$ = /), line(/^const UI_SESSION_KEY = /, linkJs), line(/^const UNREACHABLE = /),
   line(/^let githubHere = /), line(/^let githubFlow = /),
+  take("showGithubSignInBanner"),
   ...["showGithubSignIn", "startGithubSignIn", "pollGithubSignIn", "cancelGithubSignIn", "endGithubSignIn"].map(take),
 ].join("\n"), sandbox, { filename: "app.js" });
 mount(index, "section", 'class="session-banner" id="github-signin-banner"');
 vm.runInContext(line(/\$\("#github-signin-start"\)\.addEventListener/), sandbox);
 vm.runInContext(line(/\$\("#github-signin-cancel"\)\.addEventListener/), sandbox);
-// The real showAuthError keeps this banner out of what it makes inert.
+// The real showAuthError keeps the banner usable and only shows it at GitHub sign-in hosts.
 assert.match(take("showAuthError"), /:not\(#github-signin-banner\)/);
-assert.match(take("showAuthError"), /\$\("#github-signin-start"\)\.focus\(\)/);
+assert.match(take("showAuthError"), /if \(githubHere\) \{\s+showGithubSignInBanner\(\);/);
 
 const banner = $("#github-signin-banner");
 const start = $("#github-signin-start");
