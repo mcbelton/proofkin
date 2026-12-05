@@ -4330,10 +4330,15 @@ impl Inner {
                 .map(|(pull, _)| pull.clone());
         }
         if progress.retro.is_none() {
+            // A round is reported once: a reconnect mustn't count it again.
+            let kept = Progress {
+                pull_round: None,
+                ..progress.clone()
+            };
             self.last_progress
                 .lock()
                 .unwrap()
-                .insert((*peer, task_id), progress.clone());
+                .insert((*peer, task_id), kept);
         }
         if let Some(handle) = self.peers.lock().unwrap().get(peer) {
             let _ = handle.tx.send(Message::TaskProgress { task_id, progress });
@@ -5995,7 +6000,8 @@ impl Inner {
     }
 
     /// A maintenance round ended with `report`, as posted on the pull request. The step
-    /// waits again, for `waiting`, saying `note`; the report goes with it as its last round.
+    /// waits again, for `waiting`, saying `note`; the report goes with it as its last round,
+    /// and `round` says what kind of round it was.
     #[allow(clippy::too_many_arguments)]
     fn pull_round_ended(
         &self,
@@ -6005,12 +6011,14 @@ impl Inner {
         note: &str,
         waiting: Waiting,
         report: &str,
+        round: crate::retro::PullRound,
     ) {
         self.send_progress(
             id,
             task_id,
             Progress {
                 last_round: Some(report.to_owned()),
+                pull_round: Some(round),
                 ..pull_request_wait(opened, note, waiting)
             },
         );
@@ -6195,7 +6203,8 @@ impl Inner {
             ),
         };
         let note = format!("{note}{ignored}");
-        self.pull_round_ended(id, task_id, opened, &note, kind, &posted);
+        let round = crate::retro::PullRound::review(head.is_some());
+        self.pull_round_ended(id, task_id, opened, &note, kind, &posted, round);
         *last_note = note;
         Ok(match head {
             Some(commit) => ReviewPoll::Pushed(commit),
@@ -6523,7 +6532,8 @@ impl Inner {
             ),
             None => (format!("CI needs a person: `{job}`"), Waiting::Person),
         };
-        self.pull_round_ended(id, task_id, opened, &note, waiting, &posted);
+        let round = crate::retro::PullRound::ci(job, head.is_some());
+        self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round);
         head
     }
 
@@ -6887,7 +6897,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Waiting::Person,
             ),
         };
-        self.pull_round_ended(id, task_id, opened, &wait, kind, &posted);
+        let round = crate::retro::PullRound::conflict(head.is_some());
+        self.pull_round_ended(id, task_id, opened, &wait, kind, &posted, round);
         head
     }
 

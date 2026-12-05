@@ -261,6 +261,8 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
+/* A toggle that is on: a tinted fill and a thicker accent border, not color alone. */
+.btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 select, input[type="text"], input[type="number"], textarea {
   font: inherit; color: var(--text); background: var(--surface);
   border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 7px 10px;
@@ -776,6 +778,14 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .run-verdict[data-pass="true"] { color: var(--success); }
 .run-verdict[data-pass="false"] { color: var(--danger); }
 #run-delete-error:empty { display: none; }
+/* plan-lessons in the run dialog: Add lesson, then each lesson with its counts and the owner's say. */
+.lesson-add { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.lesson-add .form-error:empty, .lesson-error:empty { display: none; }
+.lesson-list { list-style: none; margin: 0; padding: 0; }
+.lesson-list li { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.lesson-list li:last-child { border-bottom: 0; }
+.lesson-list p { margin: 0 0 4px; }
+.lesson-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .signature-list { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
 .signature-list .ok strong { color: var(--success); }
 .signature-list .bad strong { color: var(--danger); }

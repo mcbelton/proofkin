@@ -293,3 +293,104 @@ fn plans_retro_toggles_the_profile_and_kb_remove_can_delete_one_lesson() {
         ["Use quick checks."]
     );
 }
+
+/// `proofkin kb lesson` gives the owner's say on plan-lessons in the terminal: list shows each
+/// lesson's id, counts, the owner's marks and whether the drafter reads it; add takes a
+/// lesson in the owner's words (creating the topic) and refuses an empty or repeated one;
+/// useful, not-useful, unmark, pin and unpin change one lesson, and an unknown id fails.
+#[test]
+fn kb_lesson_lists_counts_and_adds_marks_and_pins_lessons() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "planner").unwrap();
+    profile.save().unwrap();
+    let command = |args: &[&str]| {
+        let output = Command::new(EXE)
+            .envs([("PROOFKIN_HOME", home.path())])
+            .arg("kb")
+            .arg("lesson")
+            .args(args)
+            .args(["--profile", "planner"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), stdout, stderr)
+    };
+    let ok = |args: &[&str]| {
+        let (ok, stdout, stderr) = command(args);
+        assert!(ok, "kb lesson {args:?}: {stderr}");
+        stdout
+    };
+    assert!(ok(&["list"]).contains("no planning lessons yet"));
+    let added = ok(&["add", "Give", "UI", "steps", "an", "hour."]);
+    let id = added
+        .trim()
+        .strip_prefix("profile 'planner': added lesson ")
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_owned();
+    let (done, _, stderr) = command(&["add", "give ui steps an hour"]);
+    assert!(
+        !done && stderr.contains("That lesson is already in plan-lessons."),
+        "{stderr}"
+    );
+    let (done, _, stderr) = command(&["add", " "]);
+    assert!(
+        !done && stderr.contains("Write the lesson in a few words first."),
+        "{stderr}"
+    );
+
+    let kb = profile.knowledge();
+    let lines = kb.read(proofkin::retro::TOPIC).unwrap()
+        + "- Use one big step. (run `r2`, 2026-11-28 01:00:00 UTC) \
+           <!-- lesson:id confirmed:1 contradicted:3 -->\n";
+    kb.write(proofkin::retro::TOPIC, &lines, "").unwrap();
+    let big = proofkin::retro::lessons(&lines)
+        .find(|row| row.text == "Use one big step.")
+        .unwrap()
+        .id;
+    let listed = ok(&["list"]);
+    let mine = format!("{id}  Give UI steps an hour.\n    confirmed 0, contradicted 0; ");
+    assert!(listed.contains(&mine), "{listed}");
+    assert!(
+        listed.contains("the drafter reads it (added by you, "),
+        "{listed}"
+    );
+    let said = format!(
+        "{big}  Use one big step.\n    confirmed 1, contradicted 3; the drafter doesn't read \
+         it: contradicted more often than confirmed (run r2, 2026-11-28 01:00:00 UTC)"
+    );
+    assert!(listed.contains(&said), "{listed}");
+
+    let marked = ok(&["useful", &big]);
+    assert_eq!(
+        marked.trim(),
+        format!("profile 'planner': lesson {big} is marked useful")
+    );
+    assert!(ok(&["list"]).contains("contradicted 3, useful; the drafter reads it (run r2"));
+    ok(&["not-useful", &id]);
+    let listed = ok(&["list"]);
+    assert!(
+        listed.contains("not useful; the drafter doesn't read it: not useful (added by you"),
+        "{listed}"
+    );
+    ok(&["pin", &id]);
+    assert!(ok(&["list"]).contains("contradicted 0, pinned; the drafter reads it first"));
+    ok(&["unpin", &id]);
+    ok(&["unmark", &big]);
+    let listed = ok(&["list"]);
+    assert!(
+        listed.contains("contradicted 0; the drafter reads it (added"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("contradicted 3; the drafter doesn't read it"),
+        "{listed}"
+    );
+    let (done, _, stderr) = command(&["pin", "0000000000000000"]);
+    assert!(!done, "an unknown id fails");
+    assert!(
+        stderr.contains("there is no lesson '0000000000000000' in plan-lessons"),
+        "{stderr}"
+    );
+}
