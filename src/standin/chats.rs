@@ -2064,6 +2064,8 @@ mod tests {
         alice.at("2026-12-15 09:00").await;
         busy(&alice);
         alice.at("2026-12-15 09:02").await;
+        // One initial fetch, then separate fetches for the chat list and new messages.
+        assert_eq!(alice.fetches(), 3);
         assert_eq!(alice.found().concat().len(), 4);
         let file = path(&alice.profile);
         assert!(file.exists());
@@ -2079,7 +2081,7 @@ mod tests {
         turn(false);
         assert!(!file.exists());
         alice.at("2026-12-15 09:04").await;
-        assert_eq!(alice.fetches(), 2);
+        assert_eq!(alice.fetches(), 3);
         // Checkpoints left behind while it is off are deleted too.
         let left = Checkpoints {
             since: Some(1),
@@ -2088,12 +2090,12 @@ mod tests {
         left.save(&file).unwrap();
         alice.at("2026-12-15 09:05").await;
         assert!(!file.exists());
-        assert_eq!(alice.fetches(), 2);
+        assert_eq!(alice.fetches(), 3);
 
         // On again, it starts over from then, so nothing before is found again.
         turn(true);
         alice.at("2026-12-15 09:06").await;
-        assert_eq!(alice.fetches(), 3);
+        assert_eq!(alice.fetches(), 4);
         assert!(alice.found().is_empty());
         let since = ms("2026-12-15 09:06");
         assert_eq!(alice.kept(), Some(json!({ "since": since })));
@@ -2106,7 +2108,7 @@ mod tests {
         .unwrap();
         alice.at("2026-12-15 09:08").await;
         assert_eq!(alice.kept(), None);
-        assert_eq!(alice.fetches(), 3);
+        assert_eq!(alice.fetches(), 4);
         let deleted = "so your Teams chats aren't polled; their checkpoints are deleted";
         assert_eq!(
             alice.logged(),
