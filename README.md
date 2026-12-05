@@ -4195,10 +4195,11 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 ## Stand-in
 
-Preview: settings and topics only. Your stand-in is an AI that will answer for you in Teams
-while you are away, from topics you choose, and always say it is an AI. For now, Proofkin
-keeps its settings and topics and shows whether it would be active; nothing answers yet. The
-design, and what comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
+Preview: settings, topics and the answer rules. Your stand-in is an AI that will answer for you
+in Teams while you are away, from topics you choose, and always say it is an AI. For now,
+Proofkin keeps its settings and topics, shows whether it would be active, and tries a question
+on its fixed answer rules (`standin ask`); nothing answers in Teams yet. The design, and what
+comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
 
 Its settings are the profile's `standin.json`, changed with `proofkin standin`:
@@ -4221,14 +4222,15 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
+| `proofkin standin ask --as "Name <email>" "<question>" [--json] --profile P` | Tries a question on the answer rules (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer-candidate`), the rule that made it and why, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit |
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
   it was added.
 - **People** are email addresses or Teams user IDs, separated by commas
-  (`--allow megan@contoso.com,sam@contoso.com`) and kept as given; matching them to askers
-  comes with the Teams side. Each audience command replaces the lists, and someone denied is
-  never answered.
+  (`--allow megan@contoso.com,sam@contoso.com`) and kept as given. An asker is one of them
+  when their address or Teams user ID is, in any case. Each audience command replaces the
+  lists, and someone denied is never answered.
 - **Topics** use only what the profile has, and `topic add` refuses anything else, saying
   what is wrong: knowledge that isn't a topic of the profile's knowledge base (see
   `proofkin kb list`; name them one by one, as `all` would give it every topic), a skill that
@@ -4262,8 +4264,33 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   takes a message for you instead. `never add` and `never remove` change the list, the
   defaults included. A subject is one line of text, and subjects compare without case. Once
   you change the list, `standin.json` keeps it as it is, even empty, so a default you removed
-  doesn't come back. When the stand-in answers, a question that matches one of them (a
-  case-insensitive phrase match) will be stopped before the model.
+  doesn't come back. A question that mentions one of them gets the take-a-message reply
+  before any model sees it (rule 5 below): a case-insensitive phrase match, where the
+  subject's words, in order, are whole words of the question, so `health` matches "Is Alice's
+  health okay?" but not "Is the healthcheck green?".
+- **Answer rules.** Before any model sees a question, fixed rules decide it, in this order,
+  and the first that stops it wins:
+  1. the stand-in is off, or you aren't away: `skip` (the asker sees nothing);
+  2. the asker is you, a bot, or another stand-in (its message carries a label that ends with
+     `(AI)`, on a line of its own or before a colon): `skip`;
+  3. the asker is on the deny list: `skip`;
+  4. a limit is reached: the question has a reply already, the chat is in its cooldown, or
+     the asker, a peer included, has had the daily limit of replies in the last 24 hours:
+     `skip`, as a take-a-message reply is a reply too;
+  5. the question mentions a never-answer subject: `take-message`;
+  6. an allow list is set and the asker isn't on it, or the asker is outside your
+     organization: `take-message`. For now your organization is the domain of your Work IQ
+     account's address; without one it isn't known, and every asker counts as outside it;
+  7. no topic is in answer mode (a topic whose knowledge the labels don't allow, or that
+     can't be read, only takes messages): `take-message`;
+  8. otherwise `answer-candidate`: the model will route it to a topic that answers, or take
+     a message.
+
+  The take-a-message reply is "*label*: *Name* is out[ until *date*]. I've saved your
+  question for them.[ For urgent issues, contact *escalation contact*.]", each part in
+  brackets only when it is known (the date will come from your Outlook automatic replies).
+  Every reply is made by one function that puts the label first, so nothing can post without
+  it.
 - **Defaults**: without a `standin.json`, the stand-in is off, away is `auto`, it answers
   everyone, has no escalation contact and no topics, never answers the subjects above,
   replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, and
@@ -4880,7 +4907,7 @@ Workflow for a change:
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
-- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, sensitivity labels, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; see [docs/stand-in.md](docs/stand-in.md)
+- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, sensitivity labels, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the take-a-message reply, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

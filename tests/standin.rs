@@ -1,7 +1,9 @@
-//! `proofkin standin`: the stand-in's configuration in the profile's `standin.json`, and the
-//! commands that change it and show it, run as the binary against a profiles home of their
-//! own. Nothing answers yet.
+//! `proofkin standin`: the stand-in's configuration in the profile's `standin.json`, the
+//! commands that change it and show it, and `standin ask`, which tries a question on the
+//! answer rules, run as the binary against a profiles home of their own. Nothing answers in
+//! Teams yet.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -130,6 +132,56 @@ fn why_unreadable<'a>(text: &'a str, before: &str, knowledge: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {end:?} after {start:?} in {text}"));
     assert!(!why.is_empty() && !why.contains('\n'), "{text}");
     why
+}
+
+/// Signs alice in to Work IQ as Alice Smith (alice@contoso.com, of contoso.com) and gives her
+/// stand-in the topic payments-release, which answers from her knowledge base topic of that
+/// name, and Megan Bowen as its escalation contact. The stand-in stays off, with away auto.
+fn ready_to_ask(home: &Path) {
+    signed_in_as(home, "Alice Smith");
+    with_topics_to_offer(home);
+    let knowledge = ["--knowledge", "payments-release"];
+    let about = "The payments release";
+    standin(home, &topic_add("payments-release", about, &knowledge));
+    standin(home, &["escalation", "Megan Bowen"]);
+}
+
+/// `proofkin standin ask --as <asker> <question>`, then `more`, which must succeed: what it
+/// prints.
+fn ask(home: &Path, asker: &str, question: &str, more: &[&str]) -> String {
+    let mut args = vec!["ask", "--as", asker, question];
+    args.extend_from_slice(more);
+    standin(home, &args)
+}
+
+/// What `proofkin standin ask` prints for a question to alice's stand-in: that it was judged
+/// as if the stand-in were on and alice away, then a row each for who asked, the question, the
+/// decision and its rule, why, and the reply the asker would get.
+fn trial(asker: &str, question: &str, decision: &str, reason: &str, reply: &str) -> String {
+    format!(
+        "profile 'alice': judged as if the stand-in were on and you away: nothing is kept, and \
+         it counts toward no limit\n  asker     {asker}\n  question  {question:?}\n  decision  \
+         {decision}\n  reason    {reason}\n  reply     {reply}\n"
+    )
+}
+
+/// Every file and folder under `dir`, each file with what it holds.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
 }
 
 /// Without a standin.json, `show` prints the defaults (off, away auto, the label with the
@@ -1021,4 +1073,189 @@ fn never_add_and_remove_refuse_what_cannot_work() {
         assert!(error.contains(why), "{args:?}: {error}");
         assert_eq!(config(home), before, "{args:?} changed standin.json");
     }
+}
+
+/// `standin ask` judges a question as if the stand-in were on and alice away, though it is
+/// off, and prints who asked, the question, the decision, the rule that made it, why, and the
+/// reply the asker would get. A question no rule stops is an answer candidate, with no reply
+/// yet; one about a never-answer subject, and one from outside alice's organization, get the
+/// take-a-message reply, which starts with the label, the one alice sets too; alice herself
+/// gets no reply.
+#[test]
+fn ask_shows_the_decision_its_reason_and_the_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let adele = "Adele Vance <adele@contoso.com>";
+    let question = "When does the payments release ship?";
+    let decided = "answer-candidate (rule 8)";
+    let candidate = "no rule stopped it: the model routes it to a topic that answers \
+                     (payments-release) or takes a message";
+    let none_yet = "none yet: the stand-in doesn't answer with the model yet";
+    assert_eq!(
+        ask(home, adele, question, &[]),
+        trial(adele, question, decided, candidate, none_yet)
+    );
+
+    let pay = "What's the compensation and pay policy?";
+    let never = "the question mentions \"compensation and pay\", a subject the stand-in never \
+                 answers";
+    let message = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
+                   them. For urgent issues, contact Megan Bowen.";
+    assert_eq!(
+        ask(home, adele, pay, &[]),
+        trial(adele, pay, "take-message (rule 5)", never, message)
+    );
+
+    let alice = "Alice Smith <alice@contoso.com>";
+    let you = "the asker is you";
+    let nothing = "none: the asker sees nothing";
+    assert_eq!(
+        ask(home, alice, question, &[]),
+        trial(alice, question, "skip (rule 2)", you, nothing)
+    );
+
+    let sam = "sam@fabrikam.com";
+    let outside = "the asker is outside your organization (contoso.com)";
+    assert_eq!(
+        ask(home, sam, question, &[]),
+        trial(sam, question, "take-message (rule 6)", outside, message)
+    );
+
+    standin(home, &["label", "Alice's helper"]);
+    let helped = "Alice's helper (AI): Alice Smith is out. I've saved your question for them. \
+                  For urgent issues, contact Megan Bowen.";
+    assert_eq!(
+        ask(home, sam, question, &[]),
+        trial(sam, question, "take-message (rule 6)", outside, helped)
+    );
+}
+
+/// `standin ask --json` gives the same as JSON: the profile, how it was judged, the asker
+/// (their ID, name, address and organization, and that they aren't a bot), the question, the
+/// decision, its rule, why, and the reply, null when there is none.
+#[test]
+fn ask_json_gives_the_decision_as_json() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let adele = "Adele Vance <adele@contoso.com>";
+    let health = "Is Alice's health okay?";
+    let judged: Value = serde_json::from_str(&ask(home, adele, health, &["--json"])).unwrap();
+    let note = "judged as if the stand-in were on and you away: nothing is kept, and it counts \
+                toward no limit";
+    let asker = json!({
+        "id": "adele@contoso.com",
+        "name": "Adele Vance",
+        "email": "adele@contoso.com",
+        "bot": false,
+        "organization": "contoso.com"
+    });
+    let never = "the question mentions \"health\", a subject the stand-in never answers";
+    let message = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
+                   them. For urgent issues, contact Megan Bowen.";
+    assert_eq!(
+        judged,
+        json!({
+            "profile": "alice",
+            "note": note,
+            "asker": asker,
+            "question": health,
+            "decision": "take-message",
+            "rule": 5,
+            "reason": never,
+            "reply": message
+        })
+    );
+
+    let question = "When does the payments release ship?";
+    let judged: Value = serde_json::from_str(&ask(home, adele, question, &["--json"])).unwrap();
+    let candidate = "no rule stopped it: the model routes it to a topic that answers \
+                     (payments-release) or takes a message";
+    assert_eq!(
+        judged,
+        json!({
+            "profile": "alice",
+            "note": note,
+            "asker": asker,
+            "question": question,
+            "decision": "answer-candidate",
+            "rule": 8,
+            "reason": candidate,
+            "reply": null
+        })
+    );
+
+    let sam = "sam@fabrikam.com";
+    let judged: Value = serde_json::from_str(&ask(home, sam, question, &["--json"])).unwrap();
+    let outsider = json!({
+        "id": sam,
+        "name": sam,
+        "email": sam,
+        "bot": false,
+        "organization": "fabrikam.com"
+    });
+    assert_eq!(judged["asker"], outsider);
+    assert_eq!(judged["decision"], json!("take-message"));
+    assert_eq!(judged["rule"], json!(6));
+    assert_eq!(judged["reply"], json!(message));
+}
+
+/// `standin ask` keeps nothing and counts toward no limit: with a daily limit of one reply
+/// per asker, the same asker gets the same decision for the same question again and again,
+/// with no reply per question, chat cooldown or daily limit stopping it, and for other
+/// questions too. The profiles home stays as it was, the stand-in off and away auto.
+#[test]
+fn ask_keeps_nothing_and_counts_toward_no_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    standin(home, &["limits", "--per-asker-per-day", "1"]);
+    let before = files(home);
+    let adele = "Adele Vance <adele@contoso.com>";
+    let question = "When does the payments release ship?";
+    let candidate = "\n  decision  answer-candidate (rule 8)\n";
+    let first = ask(home, adele, question, &[]);
+    assert!(first.contains(candidate), "{first}");
+    for _ in 0..3 {
+        assert_eq!(ask(home, adele, question, &[]), first);
+    }
+    let as_json = ask(home, adele, question, &["--json"]);
+    let as_json: Value = serde_json::from_str(&as_json).unwrap();
+    assert_eq!(as_json["decision"], json!("answer-candidate"));
+    let pay = ask(home, adele, "What's the compensation and pay policy?", &[]);
+    let message = "\n  decision  take-message (rule 5)\n";
+    assert!(pay.contains(message), "{pay}");
+    let other = ask(home, adele, "Who owns the payments release?", &[]);
+    assert!(other.contains(candidate), "{other}");
+
+    assert_eq!(files(home), before, "standin ask changed the profiles home");
+    assert_eq!(config(home)["enabled"], json!(false));
+    assert_eq!(config(home)["away"], json!("auto"));
+}
+
+/// `standin ask` refuses an asker without an email address, a missing asker and an empty
+/// question, saying how to give them, and keeps nothing.
+#[test]
+fn ask_refuses_an_asker_without_an_address_and_an_empty_question() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let before = files(home);
+    let question = "When does the payments release ship?";
+    for asker in ["Adele Vance", "Adele Vance <adele>"] {
+        let error = refused(home, &["ask", "--as", asker, question]);
+        let why = format!(
+            "give the asker as \"Name <email>\", like \"Adele Vance <adele@contoso.com>\", not \
+             {asker:?}"
+        );
+        assert!(error.contains(&why), "{asker}: {error}");
+    }
+    let error = refused(home, &["ask", question]);
+    assert!(error.contains("--as <ASKER>"), "{error}");
+    let adele = "Adele Vance <adele@contoso.com>";
+    let error = refused(home, &["ask", "--as", adele, " "]);
+    let why = "give the question to ask, like \"When does the payments release ship?\"";
+    assert!(error.contains(why), "{error}");
+    assert_eq!(files(home), before, "a refused ask changed something");
 }

@@ -6,10 +6,13 @@
 //! sensitivity labels of the Microsoft 365 content its askers may get, the topics it answers
 //! from (what each covers, its knowledge, skills and MCP tools, and whether it answers or only
 //! takes messages) and the subjects it never answers, taking a message instead. A topic's
-//! knowledge may only hold Microsoft 365 content with those labels. Nothing answers yet: the
-//! Teams side and the replies come with later items. Fields this version doesn't know
-//! (`channels`, `status_message`, and those inside `topics`, `audience`, `escalation` and
-//! `limits`) are kept as they are when the file changes.
+//! knowledge may only hold Microsoft 365 content with those labels. The fixed answer rules
+//! decide what becomes of a question before any model sees it (see [`StandIn::judge`]), every
+//! reply carries the label (see [`StandIn::reply`]), and `proofkin standin ask` tries a
+//! question (see [`StandIn::ask`]). Nothing answers in Teams yet: the model, the Teams side and
+//! the log come with later items. Fields this version doesn't know (`channels`,
+//! `status_message`, and those inside `topics`, `audience`, `escalation` and `limits`) are kept
+//! as they are when the file changes.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -134,7 +137,8 @@ impl Away {
 
 /// Who the stand-in answers. Someone on `deny` is never answered; anyone else is answered
 /// when `everyone` is true or they are on `allow`. People are email addresses or Teams user
-/// IDs, kept as given; matching them to askers comes with the Teams side.
+/// IDs, kept as given; an asker is one of them when their ID or address is, in any case (see
+/// [`Asker::is`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Audience {
     /// Whether it answers everyone (but those on `deny`).
@@ -1180,7 +1184,8 @@ impl StandIn {
 
     /// The subjects the stand-in never answers, taking a message for the owner instead:
     /// [`DEFAULT_NEVER`] unless the owner changed them, trimmed and each once whatever its
-    /// case, in order. Matching questions to them comes with the answer rules.
+    /// case, in order. A question that mentions one (see [`mentions`]) gets the take-a-message
+    /// reply before any model sees it (see [`StandIn::judge`]).
     pub fn never_subjects(&self) -> Vec<String> {
         let Some(subjects) = &self.never else {
             return DEFAULT_NEVER.into_iter().map(str::to_owned).collect();
@@ -1287,6 +1292,538 @@ impl StandIn {
 /// Whether two never-answer subjects are the same: trimmed, and compared without case.
 fn same_subject(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// A day, in seconds: the daily limit per asker counts the replies in the 24 hours before a
+/// question.
+const DAY_SECS: u64 = 86_400;
+
+/// What `proofkin standin ask` says about how it judges a question.
+pub const ASK_NOTE: &str = "judged as if the stand-in were on and you away: nothing is kept, \
+                            and it counts toward no limit";
+
+/// The owner as the answer rules see them: their name, for the label and the take-a-message
+/// reply, the email addresses and Teams user IDs that are theirs, and their organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// Their name (see [`owner_name`]).
+    pub name: String,
+    /// Their email addresses and Teams user IDs: an asker with one of them is the owner.
+    pub ids: Vec<String>,
+    /// Their organization, which askers must be in to get answers: here, the domain of their
+    /// Work IQ account's address, in lowercase. None when it isn't known, and then no asker
+    /// counts as in it.
+    pub organization: Option<String>,
+}
+
+impl Owner {
+    /// The owner of `profile`: their name (see [`owner_name`]), the address of the profile's
+    /// Work IQ account, and that address's domain as their organization. Without a Work IQ
+    /// account with an address (the Work IQ CLI's sign-in has none), they have no IDs and
+    /// their organization isn't known.
+    pub fn of(profile: &Profile) -> Self {
+        let address = profile
+            .config
+            .workiq
+            .as_ref()
+            .map(|account| account.upn.trim())
+            .filter(|upn| address_domain(upn).is_some());
+        Self {
+            name: owner_name(profile),
+            ids: address.map(str::to_owned).into_iter().collect(),
+            organization: address.and_then(address_domain),
+        }
+    }
+}
+
+/// Who asks the stand-in a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Asker {
+    /// Their ID: an email address, a Teams user ID, or a peer's name. The daily limit counts
+    /// the replies to it.
+    pub id: String,
+    /// Their name, as they show.
+    pub name: String,
+    /// Their email address, when it is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Whether they are a bot.
+    pub bot: bool,
+    /// Their organization: the domain of their address here; in Teams, the sender's tenant.
+    /// None when it isn't known (in Teams, a sender whose identity type isn't aadUser), and
+    /// then they count as outside the owner's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+}
+
+impl Asker {
+    /// Whether the asker is `person`, an email address, a Teams user ID or a peer's name:
+    /// whether their ID or address is, trimmed and in any case.
+    pub fn is(&self, person: &str) -> bool {
+        let person = person.trim();
+        let mut ids = std::iter::once(&self.id).chain(&self.email);
+        !person.is_empty() && ids.any(|id| id.trim().eq_ignore_ascii_case(person))
+    }
+}
+
+/// The asker `text` gives, as `proofkin standin ask --as` takes it: "Name <email>", or an
+/// email address alone, which is then their name too. Their ID is the address, and their
+/// organization its domain, in lowercase.
+pub fn parse_asker(text: &str) -> std::result::Result<Asker, String> {
+    let text = text.trim();
+    let (name, email) = match text.strip_suffix('>').and_then(|rest| rest.split_once('<')) {
+        Some((name, email)) => (name.trim(), email.trim()),
+        None => ("", text),
+    };
+    let named = !name.chars().any(|c| c.is_control() || c == '<' || c == '>');
+    let Some(organization) = address_domain(email).filter(|_| named) else {
+        return Err(format!(
+            "give the asker as \"Name <email>\", like \"Adele Vance <adele@contoso.com>\", not \
+             {text:?}"
+        ));
+    };
+    let name = if name.is_empty() { email } else { name };
+    Ok(Asker {
+        id: email.to_owned(),
+        name: name.to_owned(),
+        email: Some(email.to_owned()),
+        bot: false,
+        organization: Some(organization),
+    })
+}
+
+/// The domain of the email address `text`, in lowercase, if it is one: something before and
+/// after a single @, without spaces, control characters or angle brackets.
+fn address_domain(text: &str) -> Option<String> {
+    let (user, domain) = text.split_once('@')?;
+    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '@');
+    let word = |part: &str| !part.is_empty() && !part.contains(odd);
+    (word(user) && word(domain)).then(|| domain.to_lowercase())
+}
+
+/// A question to the stand-in: what was asked, by whom, where and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// Its ID (in Teams, the message's): a question gets one reply at most.
+    pub id: String,
+    /// What was asked.
+    pub text: String,
+    /// Who asked it.
+    pub asker: Asker,
+    /// Where it was asked: the chat's ID, for the chat's cooldown.
+    pub chat: String,
+    /// When it was asked, in seconds since the Unix epoch: the limits count from then.
+    pub at: u64,
+}
+
+/// A reply the stand-in posted, as its limits count it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posted {
+    /// The chat it was posted in.
+    pub chat: String,
+    /// The ID of the question it replied to.
+    pub question: String,
+    /// The ID of the asker it replied to (see [`Asker::id`]).
+    pub asker: String,
+    /// When it was posted, in seconds since the Unix epoch.
+    pub at: u64,
+}
+
+/// What the fixed answer rules decide for a question (see [`StandIn::judge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Decision {
+    /// No reply: the asker sees nothing.
+    Skip,
+    /// The take-a-message reply: the question is saved for the owner.
+    TakeMessage,
+    /// No fixed rule stopped it: the model routes it to a topic that answers, or the stand-in
+    /// takes a message.
+    AnswerCandidate,
+}
+
+impl Decision {
+    /// Its name: skip, take-message or answer-candidate.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::TakeMessage => "take-message",
+            Self::AnswerCandidate => "answer-candidate",
+        }
+    }
+}
+
+/// A reply the stand-in may post, its label first. Only [`StandIn::reply`] makes one, so no
+/// reply goes without the label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Reply(String);
+
+impl Reply {
+    /// Its text, the label first.
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What the fixed answer rules decide for a question, the rule that decided it and why, and
+/// the reply the asker gets, if any (see [`StandIn::judge`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Judgment {
+    /// The decision.
+    pub decision: Decision,
+    /// The rule that decided it, 1 to 8, as docs/stand-in.md numbers them.
+    pub rule: u8,
+    /// Why, in words.
+    pub reason: String,
+    /// The reply the asker gets: the take-a-message reply, or none for a skip and before the
+    /// model answers.
+    pub reply: Option<Reply>,
+}
+
+/// The label of another stand-in at the start of `text`, if any. On the first non-empty line,
+/// the label ends with `(AI)` after trimming. A body must follow: on a later non-empty line
+/// if the label takes up the whole first line, or after a colon on the first line (see
+/// [`StandIn::reply`]). A custom label can itself contain colons.
+pub fn stand_in_label(text: &str) -> Option<&str> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines.next()?;
+    let body_below = lines.next().is_some();
+    if body_below && says_ai(line) {
+        return Some(line);
+    }
+    line.match_indices(':')
+        .filter(|&(at, _)| body_below || at + 1 < line.len())
+        .map(|(at, _)| line[..at].trim_end())
+        .find(|label| says_ai(label))
+}
+
+/// Whether `text` mentions `subject`, as the never-answer rule matches subjects: the
+/// subject's words, in order and next to each other, are whole words of the text, in any case
+/// ("health" is in "Alice's HEALTH?" but not in "healthcheck"). A subject without words (only
+/// punctuation, say) is looked for as it is, in any case.
+pub fn mentions(text: &str, subject: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let wanted = words(subject);
+    if wanted.is_empty() {
+        let subject = subject.trim().to_lowercase();
+        return !subject.is_empty() && text.to_lowercase().contains(&subject);
+    }
+    words(text)
+        .windows(wanted.len())
+        .any(|window| window == wanted.as_slice())
+}
+
+impl StandIn {
+    /// The reply with the label and `body`, trimmed: "*label*: *body*", or, when the body has
+    /// more than one line, the label on a line of its own, then an empty line and the body;
+    /// without a body, the label alone. Every reply the stand-in posts is made here, so none
+    /// goes without the label (see [`StandIn::label_for`]), whatever the body says.
+    pub fn reply(&self, owner: &str, body: &str) -> Reply {
+        let label = self.label_for(owner).text;
+        let body = body.trim();
+        if body.is_empty() {
+            Reply(label)
+        } else if body.contains('\n') {
+            Reply(format!("{label}\n\n{body}"))
+        } else {
+            Reply(format!("{label}: {body}"))
+        }
+    }
+
+    /// The take-a-message reply, for an owner called `owner` who is out until `until`, when
+    /// the absence has an end: "*label*: *owner* is out[ until *until*]. I've saved your
+    /// question for them.[ For urgent issues, contact *escalation*.]". The parts in brackets
+    /// are left out without an end, or without an escalation contact. [`StandIn::reply`]
+    /// makes it, so it carries the label.
+    pub fn take_message_reply(&self, owner: &str, until: Option<&str>) -> Reply {
+        let mut body = format!("{owner} is out");
+        if let Some(until) = until.map(str::trim).filter(|until| !until.is_empty()) {
+            body.push_str(&format!(" until {until}"));
+        }
+        body.push_str(". I've saved your question for them.");
+        let contact = self.escalation.as_ref().map(|contact| contact.name.trim());
+        if let Some(name) = contact.filter(|name| !name.is_empty()) {
+            body.push_str(&format!(" For urgent issues, contact {name}."));
+        }
+        self.reply(owner, &body)
+    }
+
+    /// Runs the fixed answer rules (see docs/stand-in.md) on `question`, to `owner`, in order,
+    /// without any model; the first one that stops it decides it:
+    ///
+    /// 1. the stand-in is off, or the owner isn't away: skip;
+    /// 2. the asker is the owner, a bot, or another stand-in (the question starts with a label
+    ///    that ends with `(AI)`, see [`stand_in_label`]): skip;
+    /// 3. the asker is on the deny list: skip;
+    /// 4. a limit is reached, counting the replies in `posted`: the question has a reply
+    ///    already, its chat is in its cooldown, or its asker, a peer included, has had the
+    ///    daily limit of replies in the 24 hours before it: skip, as a take-a-message reply is
+    ///    a reply too;
+    /// 5. the question mentions a never-answer subject (see [`mentions`]): take-message;
+    /// 6. an allow list is set and the asker isn't on it, or the asker is outside the owner's
+    ///    organization, or that isn't known: take-message;
+    /// 7. no topic is in answer mode, a topic whose knowledge in `kb` holds Microsoft 365
+    ///    content the labels don't allow, or can't be read, counting as take-message (see
+    ///    [`StandIn::topics_not_allowed`]): take-message;
+    /// 8. otherwise: answer-candidate, for the model to route to a topic that answers.
+    ///
+    /// A take-message decision comes with the take-a-message reply, without a date for now
+    /// (`away on` has no end, and Proofkin doesn't read the automatic replies yet).
+    pub fn judge(
+        &self,
+        owner: &Owner,
+        question: &Question,
+        posted: &[Posted],
+        kb: &KnowledgeBase,
+    ) -> Judgment {
+        let (decision, rule, reason) = self.decide(owner, question, posted, kb);
+        let reply =
+            (decision == Decision::TakeMessage).then(|| self.take_message_reply(&owner.name, None));
+        Judgment {
+            decision,
+            rule,
+            reason,
+            reply,
+        }
+    }
+
+    /// The decision of the first fixed rule that stops `question`, the rule and why (see
+    /// [`StandIn::judge`]).
+    fn decide(
+        &self,
+        owner: &Owner,
+        question: &Question,
+        posted: &[Posted],
+        kb: &KnowledgeBase,
+    ) -> (Decision, u8, String) {
+        use Decision::{AnswerCandidate, Skip, TakeMessage};
+        let asker = &question.asker;
+        if !self.enabled {
+            return (Skip, 1, "the stand-in is off".to_owned());
+        }
+        if !self.away.is_away() {
+            return (Skip, 1, "you are not away".to_owned());
+        }
+        if owner.ids.iter().any(|id| asker.is(id)) {
+            return (Skip, 2, "the asker is you".to_owned());
+        }
+        if asker.bot {
+            return (Skip, 2, "the asker is a bot".to_owned());
+        }
+        if let Some(label) = stand_in_label(&question.text) {
+            let why =
+                format!("the question comes from another stand-in: it carries the label {label:?}");
+            return (Skip, 2, why);
+        }
+        if self.audience.deny.iter().any(|person| asker.is(person)) {
+            return (Skip, 3, "the asker is on your deny list".to_owned());
+        }
+        if let Some(why) = self.limit_reached(question, posted) {
+            return (Skip, 4, why);
+        }
+        let never = self.never_subjects();
+        if let Some(subject) = never
+            .iter()
+            .find(|subject| mentions(&question.text, subject))
+        {
+            let why =
+                format!("the question mentions {subject:?}, a subject the stand-in never answers");
+            return (TakeMessage, 5, why);
+        }
+        if let Some(why) = self.outside_audience(owner, asker) {
+            return (TakeMessage, 6, why);
+        }
+        if self.topics.is_empty() {
+            return (TakeMessage, 7, "the stand-in has no topics yet".to_owned());
+        }
+        let (answering, only_messages) = self.answering_topics(kb);
+        if answering.is_empty() {
+            let why = format!("no topic is in answer mode: {}", only_messages.join("; "));
+            return (TakeMessage, 7, why);
+        }
+        let why = format!(
+            "no rule stopped it: the model routes it to a topic that answers ({}) or takes a \
+             message",
+            answering.join(", ")
+        );
+        (AnswerCandidate, 8, why)
+    }
+
+    /// The limit `question` reaches, counting the replies in `posted`, if it reaches one: one
+    /// reply per question, its chat's cooldown, or its asker's daily limit, counted over the
+    /// 24 hours before it (a peer is an asker too). IDs compare trimmed and in any case.
+    fn limit_reached(&self, question: &Question, posted: &[Posted]) -> Option<String> {
+        let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        let in_chat: Vec<&Posted> = posted
+            .iter()
+            .filter(|reply| same(&reply.chat, &question.chat))
+            .collect();
+        if in_chat
+            .iter()
+            .any(|reply| same(&reply.question, &question.id))
+        {
+            return Some("the question has a reply already: one reply per question".to_owned());
+        }
+        let cooldown = self.limits.cooldown_secs();
+        if in_chat
+            .iter()
+            .any(|reply| reply.at.saturating_add(cooldown) > question.at)
+        {
+            return Some(format!(
+                "the chat is in its cooldown: the stand-in waits {} between two replies in a chat",
+                timeout_text(cooldown)
+            ));
+        }
+        let limit = self.limits.per_asker_per_day();
+        let count = posted
+            .iter()
+            .filter(|reply| same(&reply.asker, &question.asker.id))
+            .filter(|reply| reply.at.saturating_add(DAY_SECS) > question.at)
+            .count();
+        if count < limit as usize {
+            return None;
+        }
+        let replies = if count == 1 { "reply" } else { "replies" };
+        Some(format!(
+            "the asker has had {count} {replies} in the last 24 hours: the daily limit is {limit}"
+        ))
+    }
+
+    /// Why `asker` gets the take-a-message reply rather than an answer, if they do: an allow
+    /// list is set and they aren't on it, they are outside `owner`'s organization, or that
+    /// isn't known.
+    fn outside_audience(&self, owner: &Owner, asker: &Asker) -> Option<String> {
+        let audience = &self.audience;
+        if !audience.everyone && !audience.allow.iter().any(|person| asker.is(person)) {
+            return Some(
+                "the stand-in answers only the people on your allow list, and the asker isn't on \
+                 it"
+                .to_owned(),
+            );
+        }
+        let ours = owner.organization.as_deref().unwrap_or_default().trim();
+        if ours.is_empty() {
+            return Some(
+                "your organization isn't known (the profile isn't signed in to Work IQ with an \
+                 address), so every asker counts as outside it"
+                    .to_owned(),
+            );
+        }
+        let theirs = asker.organization.as_deref().unwrap_or_default().trim();
+        (!theirs.eq_ignore_ascii_case(ours))
+            .then(|| format!("the asker is outside your organization ({ours})"))
+    }
+
+    /// The names of the topics that answer, and for each other topic, why it only takes
+    /// messages: it is in take-message mode, or its knowledge in `kb` holds Microsoft 365
+    /// content the labels don't allow, or can't be read (see [`StandIn::topics_not_allowed`]).
+    fn answering_topics(&self, kb: &KnowledgeBase) -> (Vec<&str>, Vec<String>) {
+        let not_allowed = self.topics_not_allowed(kb);
+        let mut answering = Vec::new();
+        let mut only_messages = Vec::new();
+        for topic in &self.topics {
+            let why = not_allowed
+                .iter()
+                .find(|(other, _)| std::ptr::eq(*other, topic))
+                .map(|(_, why)| why);
+            match (topic.mode, why) {
+                (TopicMode::TakeMessage, _) => {
+                    only_messages.push(format!("'{}' is in take-message mode", topic.name));
+                }
+                (TopicMode::Answer, Some(why)) => only_messages.push(format!(
+                    "'{}' only takes messages: {}",
+                    topic.name,
+                    why.describe()
+                )),
+                (TopicMode::Answer, None) => answering.push(topic.name.as_str()),
+            }
+        }
+        (answering, only_messages)
+    }
+
+    /// Judges `text`, asked by `asker` of `profile`'s owner now, as `proofkin standin ask`
+    /// does: as if the stand-in were on and the owner away (see [`ASK_NOTE`]), in a chat of
+    /// its own with no replies yet, so it counts toward no limit. It keeps nothing.
+    pub fn ask(&self, profile: &Profile, asker: Asker, text: &str) -> Trial {
+        let on_and_away = Self {
+            enabled: true,
+            away: Away::On,
+            ..self.clone()
+        };
+        let question = Question {
+            id: "ask".to_owned(),
+            text: text.trim().to_owned(),
+            asker,
+            chat: "ask".to_owned(),
+            at: crate::runs::unix_now(),
+        };
+        let owner = Owner::of(profile);
+        let judgment = on_and_away.judge(&owner, &question, &[], &profile.knowledge());
+        Trial {
+            profile: profile.name.clone(),
+            note: ASK_NOTE,
+            asker: question.asker,
+            question: question.text,
+            judgment,
+        }
+    }
+}
+
+/// What `proofkin standin ask` shows: a question judged as if the stand-in were on and the
+/// owner away (see [`StandIn::ask`]), and how it was judged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Trial {
+    /// The profile.
+    pub profile: String,
+    /// How it was judged: [`ASK_NOTE`].
+    pub note: &'static str,
+    /// Who asked.
+    pub asker: Asker,
+    /// What was asked.
+    pub question: String,
+    /// The decision, the rule that made it and why, and the reply.
+    #[serde(flatten)]
+    pub judgment: Judgment,
+}
+
+impl Trial {
+    /// The trial as `proofkin standin ask` prints it: how it was judged, then who asked, the
+    /// question, the decision and its rule, why, and the reply the asker would get.
+    pub fn describe(&self) -> String {
+        let Judgment {
+            decision,
+            rule,
+            reason,
+            reply,
+        } = &self.judgment;
+        let asker = match &self.asker.email {
+            Some(email) if *email != self.asker.name => format!("{} <{email}>", self.asker.name),
+            _ => self.asker.name.clone(),
+        };
+        let reply = match (reply, decision) {
+            (Some(reply), _) => reply.text().to_owned(),
+            (None, Decision::Skip) => "none: the asker sees nothing".to_owned(),
+            (None, _) => "none yet: the stand-in doesn't answer with the model yet".to_owned(),
+        };
+        let mut text = format!("profile '{}': {}\n", self.profile, self.note);
+        for (field, value) in [
+            ("asker", asker),
+            ("question", format!("{:?}", self.question)),
+            ("decision", format!("{} (rule {rule})", decision.name())),
+            ("reason", reason.clone()),
+            ("reply", reply),
+        ] {
+            let value = value.replace('\n', "\n            ");
+            text.push_str(&format!("  {field:<9} {value}\n"));
+        }
+        text
+    }
 }
 
 #[cfg(test)]
@@ -2751,5 +3288,843 @@ mod tests {
             ..StandIn::default()
         };
         assert_eq!(edited.never_subjects(), ["health", "HR matters"]);
+    }
+
+    /// When the questions of the answer-rule tests are asked, in seconds since the Unix epoch.
+    const NOW: u64 = 1_800_000_000;
+
+    /// Alice Smith, alice@contoso.com of contoso.com, as the answer rules see her.
+    fn alice() -> Owner {
+        Owner {
+            name: "Alice Smith".to_owned(),
+            ids: strings(&["alice@contoso.com"]),
+            organization: Some("contoso.com".to_owned()),
+        }
+    }
+
+    /// The asker `text` gives, as `standin ask --as` takes it.
+    fn asker_of(text: &str) -> Asker {
+        parse_asker(text).unwrap()
+    }
+
+    /// `text`, asked now by Adele Vance (adele@contoso.com) in chat-1, as its message m1.
+    fn asked(text: &str) -> Question {
+        Question {
+            id: "m1".to_owned(),
+            text: text.to_owned(),
+            asker: asker_of("Adele Vance <adele@contoso.com>"),
+            chat: "chat-1".to_owned(),
+            at: NOW,
+        }
+    }
+
+    /// A stand-in that is on, with its owner away, answering everyone from the topic
+    /// payments-release.
+    fn answering() -> StandIn {
+        StandIn {
+            enabled: true,
+            away: Away::On,
+            topics: vec![topic("payments-release")],
+            ..StandIn::default()
+        }
+    }
+
+    /// A reply the stand-in posted `ago` seconds before now, in `chat`, to the question
+    /// `question` of `asker`.
+    fn reply_to(question: &str, asker: &str, chat: &str, ago: u64) -> Posted {
+        Posted {
+            chat: chat.to_owned(),
+            question: question.to_owned(),
+            asker: asker.to_owned(),
+            at: NOW - ago,
+        }
+    }
+
+    /// Asserts that `judgment` is `decision`, by `rule`, for `reason`, with a reply exactly
+    /// when it takes a message.
+    #[track_caller]
+    fn assert_judged(judgment: &Judgment, decision: Decision, rule: u8, reason: &str) {
+        let judged = (judgment.decision, judgment.rule, judgment.reason.as_str());
+        assert_eq!(judged, (decision, rule, reason));
+        let takes_message = decision == Decision::TakeMessage;
+        assert_eq!(judgment.reply.is_some(), takes_message, "{judgment:?}");
+    }
+
+    /// The fixed answer rules run in order, and the first one that stops a question decides
+    /// it: from a question every rule stops, taking its causes away one at a time gives each
+    /// rule's decision and reason in turn, rule 1 to rule 8, while every later cause is still
+    /// there.
+    #[test]
+    fn the_first_rule_that_stops_a_question_decides_it() {
+        use Decision::{AnswerCandidate, Skip, TakeMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mut standin = StandIn {
+            audience: Audience {
+                everyone: false,
+                allow: strings(&["megan@contoso.com"]),
+                deny: strings(&["adele@fabrikam.com"]),
+                ..Audience::default()
+            },
+            ..StandIn::default()
+        };
+        let mut question = Question {
+            asker: Asker {
+                bot: true,
+                ..asker_of("Adele Vance <adele@fabrikam.com>")
+            },
+            ..asked("Is Alice's health okay?")
+        };
+        let mut posted = vec![reply_to("m1", "adele@fabrikam.com", "chat-1", 3600)];
+        let judge = |standin: &StandIn, question: &Question, posted: &[Posted]| {
+            standin.judge(&alice(), question, posted, &kb)
+        };
+
+        let judged = judge(&standin, &question, &posted);
+        assert_judged(&judged, Skip, 1, "the stand-in is off");
+        standin.enabled = true;
+        let judged = judge(&standin, &question, &posted);
+        assert_judged(&judged, Skip, 1, "you are not away");
+        standin.away = Away::On;
+        let judged = judge(&standin, &question, &posted);
+        assert_judged(&judged, Skip, 2, "the asker is a bot");
+        question.asker.bot = false;
+        let judged = judge(&standin, &question, &posted);
+        assert_judged(&judged, Skip, 3, "the asker is on your deny list");
+        standin.audience.deny.clear();
+        let judged = judge(&standin, &question, &posted);
+        let once = "the question has a reply already: one reply per question";
+        assert_judged(&judged, Skip, 4, once);
+        posted.clear();
+        let judged = judge(&standin, &question, &posted);
+        let health = "the question mentions \"health\", a subject the stand-in never answers";
+        assert_judged(&judged, TakeMessage, 5, health);
+        question.text = "When does the payments release ship?".to_owned();
+        let judged = judge(&standin, &question, &posted);
+        let not_allowed =
+            "the stand-in answers only the people on your allow list, and the asker isn't on it";
+        assert_judged(&judged, TakeMessage, 6, not_allowed);
+        standin.audience.allow.push("adele@fabrikam.com".to_owned());
+        let judged = judge(&standin, &question, &posted);
+        let outside = "the asker is outside your organization (contoso.com)";
+        assert_judged(&judged, TakeMessage, 6, outside);
+        standin.audience.set_everyone();
+        question.asker = asker_of("Adele Vance <adele@contoso.com>");
+        let judged = judge(&standin, &question, &posted);
+        assert_judged(&judged, TakeMessage, 7, "the stand-in has no topics yet");
+        let notes = Topic {
+            mode: TopicMode::TakeMessage,
+            ..topic("notes")
+        };
+        standin.topics.push(notes);
+        let judged = judge(&standin, &question, &posted);
+        let no_answers = "no topic is in answer mode: 'notes' is in take-message mode";
+        assert_judged(&judged, TakeMessage, 7, no_answers);
+        standin.topics.push(topic("payments-release"));
+        let judged = judge(&standin, &question, &posted);
+        let candidate = "no rule stopped it: the model routes it to a topic that answers \
+                         (payments-release) or takes a message";
+        assert_judged(&judged, AnswerCandidate, 8, candidate);
+    }
+
+    /// Rule 1: while the stand-in is off, or its owner isn't away (away off, or auto, which
+    /// counts as not away for now), every question is skipped, whoever asks and whatever it
+    /// says; on, with the owner away, rule 1 lets it through.
+    #[test]
+    fn rule_1_skips_every_question_while_the_stand_in_is_off_or_the_owner_is_not_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let questions = [
+            asked("When does the payments release ship?"),
+            asked("Is Alice's health okay?"),
+            Question {
+                asker: asker_of("Alice Smith <alice@contoso.com>"),
+                ..asked("Hi")
+            },
+            Question {
+                asker: asker_of("sam@fabrikam.com"),
+                ..asked("Bob's stand-in (AI): Bob is out.")
+            },
+        ];
+        for question in &questions {
+            for away in [Away::Auto, Away::On, Away::Off] {
+                let off = StandIn {
+                    enabled: false,
+                    away,
+                    ..answering()
+                };
+                let judged = off.judge(&alice(), question, &[], &kb);
+                assert_judged(&judged, Decision::Skip, 1, "the stand-in is off");
+            }
+            for away in [Away::Auto, Away::Off] {
+                let here = StandIn {
+                    away,
+                    ..answering()
+                };
+                let judged = here.judge(&alice(), question, &[], &kb);
+                assert_judged(&judged, Decision::Skip, 1, "you are not away");
+            }
+            let judged = answering().judge(&alice(), question, &[], &kb);
+            assert_ne!(judged.rule, 1, "{judged:?}");
+        }
+    }
+
+    /// Rule 2: the owner (by any of their addresses or Teams user IDs, in any case), a bot and
+    /// another stand-in get no reply. Another stand-in's message starts with a label that ends
+    /// with "(AI)" after trimming, on a line of its own with a body below it or before a
+    /// colon with a body after it. "(AI)" elsewhere, or in another case, isn't a label. Rule 2
+    /// wins over the deny list, the limits and the never-answer subjects.
+    #[test]
+    fn rule_2_skips_the_owner_bots_and_other_stand_ins() {
+        use Decision::{AnswerCandidate, Skip};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let standin = answering();
+        let judge = |question: &Question| standin.judge(&alice(), question, &[], &kb);
+        let you = "the asker is you";
+        for owner in ["Alice Smith <alice@contoso.com>", " ALICE@Contoso.com "] {
+            let question = Question {
+                asker: asker_of(owner),
+                ..asked("Is the release on track?")
+            };
+            assert_judged(&judge(&question), Skip, 2, you);
+        }
+        let guid = "6b3f0c1e-9a2d-4c5b-8e7f-0a1b2c3d4e5f";
+        let in_teams = Owner {
+            ids: strings(&["alice@contoso.com", guid]),
+            ..alice()
+        };
+        let by_id = Question {
+            asker: Asker {
+                id: guid.to_uppercase(),
+                name: "Alice Smith".to_owned(),
+                email: None,
+                bot: false,
+                organization: Some("contoso.com".to_owned()),
+            },
+            ..asked("Is the release on track?")
+        };
+        let judged = standin.judge(&in_teams, &by_id, &[], &kb);
+        assert_judged(&judged, Skip, 2, you);
+        assert_eq!(judge(&by_id).decision, AnswerCandidate);
+
+        let bot = Question {
+            asker: Asker {
+                bot: true,
+                ..asker_of("Release Bot <release-bot@contoso.com>")
+            },
+            ..asked("Is the release on track?")
+        };
+        assert_judged(&judge(&bot), Skip, 2, "the asker is a bot");
+
+        for (text, label) in [
+            ("Bob's helper (AI): Bob is out.", "Bob's helper (AI)"),
+            ("Bob's helper (AI)\n\nBob is out.", "Bob's helper (AI)"),
+            (
+                "Bob's stand-in (AI): Bob is out. I've saved your question for them.",
+                "Bob's stand-in (AI)",
+            ),
+            (
+                "Bob's stand-in (AI)\n\nThe release ships on 4 June.\nThe notes are in the wiki.",
+                "Bob's stand-in (AI)",
+            ),
+            (
+                "Team: Bob's helper (AI)  : When does the payments release ship?",
+                "Team: Bob's helper (AI)",
+            ),
+            (
+                "\n  \n  Dan's assistant (AI)  : Thanks!",
+                "Dan's assistant (AI)",
+            ),
+        ] {
+            let why =
+                format!("the question comes from another stand-in: it carries the label {label:?}");
+            assert_judged(&judge(&asked(text)), Skip, 2, &why);
+        }
+        for text in [
+            "Is the (AI) team shipping the payments release today?",
+            "Bob's stand-in (ai): Bob is out.",
+            "Ask the AI: when does the payments release ship?",
+            "Bob's stand-in (AI) says the payments release ships today",
+            "Any update on the Copilot (AI)",
+            "Who owns Fabric (AI)",
+            "Who owns Fabric (AI)\n \n",
+            "Bob's helper (AI): \n \n",
+            "Thanks!\n  Dan's assistant (AI)  ",
+            "Any update on the release?\nQuick question about Fabric (AI)",
+            "Any update on the release?\nFabric (AI): Who owns the rollout?",
+        ] {
+            let judged = judge(&asked(text));
+            assert_eq!(judged.decision, AnswerCandidate, "{text}: {judged:?}");
+        }
+
+        let mut strict = answering();
+        let denied = strings(&["alice@contoso.com", "bob@contoso.com"]);
+        strict.audience.set_deny(&denied).unwrap();
+        let busy = [reply_to("m1", "bob@contoso.com", "chat-1", 60)];
+        let from_bob = Question {
+            asker: asker_of("Bob Kelly <bob@contoso.com>"),
+            ..asked("Bob's stand-in (AI): Bob is out, and so is his health.")
+        };
+        let judged = strict.judge(&alice(), &from_bob, &busy, &kb);
+        let why = "the question comes from another stand-in: it carries the label \"Bob's \
+                   stand-in (AI)\"";
+        assert_judged(&judged, Skip, 2, why);
+        let from_alice = Question {
+            asker: asker_of("alice@contoso.com"),
+            ..asked("Who handles HR matters about my health?")
+        };
+        let judged = strict.judge(&alice(), &from_alice, &busy, &kb);
+        assert_judged(&judged, Skip, 2, you);
+    }
+
+    /// Rule 3: an asker on the deny list gets no reply, by address or Teams user ID in any
+    /// case, even when a hand-edited file has them on the allow list too; askers not on it go
+    /// on to the later rules. Rule 3 wins over the limits and the never-answer subjects.
+    #[test]
+    fn rule_3_skips_askers_on_the_deny_list() {
+        use Decision::{AnswerCandidate, Skip};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let guid = "0c7d4a52-3b1e-4f6a-9d8c-2e5f7a9b1c3d";
+        let mut standin = answering();
+        let deny = strings(&["Adele@Contoso.com", guid]);
+        standin.audience.set_deny(&deny).unwrap();
+        let denied = "the asker is on your deny list";
+        let busy = [reply_to("m1", "adele@contoso.com", "chat-1", 60)];
+        let judged = standin.judge(&alice(), &asked("Is Alice's health okay?"), &busy, &kb);
+        assert_judged(&judged, Skip, 3, denied);
+        let by_id = Question {
+            asker: Asker {
+                id: guid.to_uppercase(),
+                name: "Lee Gu".to_owned(),
+                email: None,
+                bot: false,
+                organization: Some("contoso.com".to_owned()),
+            },
+            ..asked("When does the payments release ship?")
+        };
+        let judged = standin.judge(&alice(), &by_id, &[], &kb);
+        assert_judged(&judged, Skip, 3, denied);
+        let megan = Question {
+            asker: asker_of("Megan Bowen <megan@contoso.com>"),
+            ..asked("When does the payments release ship?")
+        };
+        let judged = standin.judge(&alice(), &megan, &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+
+        standin.audience.everyone = false;
+        standin.audience.allow = strings(&["adele@contoso.com", "megan@contoso.com"]);
+        let question = asked("When does the payments release ship?");
+        let judged = standin.judge(&alice(), &question, &[], &kb);
+        assert_judged(&judged, Skip, 3, denied);
+        let judged = standin.judge(&alice(), &megan, &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+    }
+
+    /// Rule 4: a question gets no reply once a limit is reached, counting the replies the
+    /// stand-in posted: one reply per question; the chat's cooldown (10 minutes, or as set),
+    /// in that chat only; and the daily limit per asker (5, or as set), over the 24 hours
+    /// before the question in every chat, a peer included, with IDs in any case. Rule 4 wins
+    /// over the never-answer subjects: a take-a-message reply is a reply too.
+    #[test]
+    fn rule_4_skips_once_a_limit_is_reached() {
+        use Decision::{AnswerCandidate, Skip};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mut standin = answering();
+        let question = asked("When does the payments release ship?");
+        let judge =
+            |standin: &StandIn, posted: &[Posted]| standin.judge(&alice(), &question, posted, &kb);
+        let adele = "adele@contoso.com";
+
+        let once = "the question has a reply already: one reply per question";
+        let answered = [reply_to("m1", adele, "chat-1", 7200)];
+        assert_judged(&judge(&standin, &answered), Skip, 4, once);
+        let elsewhere = [reply_to("m1", adele, "chat-2", 60)];
+        assert_eq!(judge(&standin, &elsewhere).decision, AnswerCandidate);
+
+        let in_chat = |ago: u64| [reply_to("m0", "megan@contoso.com", "chat-1", ago)];
+        let cooling = "the chat is in its cooldown: the stand-in waits 10m between two replies in \
+                       a chat";
+        assert_judged(&judge(&standin, &in_chat(599)), Skip, 4, cooling);
+        assert_eq!(judge(&standin, &in_chat(600)).decision, AnswerCandidate);
+        standin.limits.chat_cooldown_secs = Some(1800);
+        let cooling = "the chat is in its cooldown: the stand-in waits 30m between two replies in \
+                       a chat";
+        assert_judged(&judge(&standin, &in_chat(1799)), Skip, 4, cooling);
+        assert_eq!(judge(&standin, &in_chat(1800)).decision, AnswerCandidate);
+        let other_chat = [reply_to("m0", "megan@contoso.com", "chat-2", 1)];
+        assert_eq!(judge(&standin, &other_chat).decision, AnswerCandidate);
+        standin.limits.chat_cooldown_secs = None;
+
+        let day: Vec<Posted> = (1..=5)
+            .map(|n| reply_to(&format!("d{n}"), adele, &format!("chat-d{n}"), 3600 * n))
+            .collect();
+        let daily = "the asker has had 5 replies in the last 24 hours: the daily limit is 5";
+        assert_judged(&judge(&standin, &day), Skip, 4, daily);
+        assert_eq!(judge(&standin, &day[1..]).decision, AnswerCandidate);
+        let mut aged = day.clone();
+        aged[0].at = NOW - DAY_SECS;
+        assert_eq!(judge(&standin, &aged).decision, AnswerCandidate);
+        aged[0].at = NOW - DAY_SECS + 1;
+        assert_judged(&judge(&standin, &aged), Skip, 4, daily);
+
+        standin.limits.replies_per_asker_per_day = Some(1);
+        let one = "the asker has had 1 reply in the last 24 hours: the daily limit is 1";
+        assert_judged(&judge(&standin, &day[4..]), Skip, 4, one);
+        let shouting = [reply_to("d9", " ADELE@Contoso.com ", "chat-9", 60)];
+        assert_judged(&judge(&standin, &shouting), Skip, 4, one);
+        let others = [
+            reply_to("o1", "megan@contoso.com", "chat-o1", 3600),
+            reply_to("o2", "bob-devbox", "chat-o2", 3600),
+        ];
+        assert_eq!(judge(&standin, &others).decision, AnswerCandidate);
+        let from_peer = Question {
+            asker: Asker {
+                id: "bob-devbox".to_owned(),
+                name: "bob-devbox".to_owned(),
+                email: None,
+                bot: false,
+                organization: Some("contoso.com".to_owned()),
+            },
+            ..question.clone()
+        };
+        let judged = standin.judge(&alice(), &from_peer, &others, &kb);
+        assert_judged(&judged, Skip, 4, one);
+
+        let health = asked("Is Alice's health okay?");
+        let judged = standin.judge(&alice(), &health, &answered, &kb);
+        assert_judged(&judged, Skip, 4, once);
+        let judged = standin.judge(&alice(), &health, &day[4..], &kb);
+        assert_judged(&judged, Skip, 4, one);
+    }
+
+    /// Rule 5: a question that mentions a never-answer subject gets the take-a-message reply:
+    /// the subject's words, in order, are whole words of the question, in any case. A subject
+    /// the owner added counts, one they removed doesn't, and with none, no question is held
+    /// back. Rule 5 wins over the allow list, the organization and the topics.
+    #[test]
+    fn rule_5_takes_a_message_for_never_answer_subjects() {
+        use Decision::{AnswerCandidate, TakeMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mut standin = answering();
+        let never = |subject: &str| {
+            format!("the question mentions {subject:?}, a subject the stand-in never answers")
+        };
+        for (text, subject) in [
+            ("Is Alice's HEALTH okay?", "health"),
+            ("Who handles HR matters while Alice is out?", "HR matters"),
+            ("Any passwords and secrets?", "passwords and secrets"),
+            ("Compensation-and-pay rules?", "compensation and pay"),
+        ] {
+            let judged = standin.judge(&alice(), &asked(text), &[], &kb);
+            assert_judged(&judged, TakeMessage, 5, &never(subject));
+            let reply = standin.take_message_reply("Alice Smith", None);
+            assert_eq!(judged.reply, Some(reply));
+        }
+        for text in [
+            "Is the healthcheck green?",
+            "When do the payments ship?",
+            "Who is in HR?",
+            "Are the passwords rotated?",
+            "What matters for the release?",
+        ] {
+            let judged = standin.judge(&alice(), &asked(text), &[], &kb);
+            assert_eq!(judged.decision, AnswerCandidate, "{text}: {judged:?}");
+        }
+        assert!(mentions("Alice's HEALTH?", " Health "));
+        assert!(!mentions("Is the healthcheck green?", "health"));
+        assert!(!mentions("matters of HR", "HR matters"));
+        assert!(!mentions("Anything at all", "  "));
+
+        standin.add_never("travel plans").unwrap();
+        standin.remove_never("health").unwrap();
+        let judged = standin.judge(&alice(), &asked("What are Alice's Travel Plans?"), &[], &kb);
+        assert_judged(&judged, TakeMessage, 5, &never("travel plans"));
+        let judged = standin.judge(&alice(), &asked("Is Alice's health okay?"), &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+        standin.never = Some(strings(&["$$$"]));
+        let judged = standin.judge(&alice(), &asked("How many $$$ for the offsite?"), &[], &kb);
+        assert_judged(&judged, TakeMessage, 5, &never("$$$"));
+        standin.never = Some(Vec::new());
+        let judged = standin.judge(&alice(), &asked("Who handles HR matters?"), &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+
+        let mut closed = StandIn {
+            topics: Vec::new(),
+            ..answering()
+        };
+        let megan = strings(&["megan@contoso.com"]);
+        closed.audience.set_allow(&megan).unwrap();
+        let outsider = Question {
+            asker: asker_of("Sam Lee <sam@fabrikam.com>"),
+            ..asked("Who handles legal matters?")
+        };
+        let judged = closed.judge(&alice(), &outsider, &[], &kb);
+        assert_judged(&judged, TakeMessage, 5, &never("legal matters"));
+    }
+
+    /// Rule 6: with an allow list, an asker not on it gets the take-a-message reply, and so
+    /// does an asker outside the owner's organization, on the allow list or not, one whose
+    /// organization isn't known, and every asker while the owner's isn't known. Organizations
+    /// compare in any case. Rule 6 wins over the topics.
+    #[test]
+    fn rule_6_takes_a_message_for_askers_not_on_the_allow_list_or_outside_the_organization() {
+        use Decision::{AnswerCandidate, TakeMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mut standin = answering();
+        let from = |asker: &str| Question {
+            asker: asker_of(asker),
+            ..asked("When does the payments release ship?")
+        };
+        let outside = "the asker is outside your organization (contoso.com)";
+
+        let judged = standin.judge(&alice(), &from("Sam Lee <sam@fabrikam.com>"), &[], &kb);
+        assert_judged(&judged, TakeMessage, 6, outside);
+        let reply = standin.take_message_reply("Alice Smith", None);
+        assert_eq!(judged.reply, Some(reply));
+        let mut mixed = from("Megan Bowen <megan@contoso.com>");
+        mixed.asker.organization = Some(" Contoso.COM ".to_owned());
+        let judged = standin.judge(&alice(), &mixed, &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+        mixed.asker.organization = None;
+        let judged = standin.judge(&alice(), &mixed, &[], &kb);
+        assert_judged(&judged, TakeMessage, 6, outside);
+        let nowhere = Owner {
+            organization: None,
+            ..alice()
+        };
+        let judged = standin.judge(&nowhere, &from("Megan Bowen <megan@contoso.com>"), &[], &kb);
+        let unknown = "your organization isn't known (the profile isn't signed in to Work IQ \
+                       with an address), so every asker counts as outside it";
+        assert_judged(&judged, TakeMessage, 6, unknown);
+
+        let allow = strings(&["Megan@Contoso.com", "sam@fabrikam.com"]);
+        standin.audience.set_allow(&allow).unwrap();
+        let not_allowed =
+            "the stand-in answers only the people on your allow list, and the asker isn't on it";
+        let adele = from("Adele Vance <adele@contoso.com>");
+        let judged = standin.judge(&alice(), &adele, &[], &kb);
+        assert_judged(&judged, TakeMessage, 6, not_allowed);
+        let judged = standin.judge(&alice(), &from("Megan Bowen <megan@contoso.com>"), &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+        let judged = standin.judge(&alice(), &from("Sam Lee <sam@fabrikam.com>"), &[], &kb);
+        assert_judged(&judged, TakeMessage, 6, outside);
+
+        standin.topics.clear();
+        let judged = standin.judge(&alice(), &adele, &[], &kb);
+        assert_judged(&judged, TakeMessage, 6, not_allowed);
+    }
+
+    /// Rule 7: when no topic is in answer mode, the question gets the take-a-message reply:
+    /// with no topics, with only take-message topics, and with topics whose knowledge holds
+    /// Microsoft 365 content the labels don't allow, or can't be read, so they only take
+    /// messages. Widening the labels lets such a topic answer again.
+    #[test]
+    fn rule_7_takes_a_message_when_no_topic_answers() {
+        use Decision::{AnswerCandidate, TakeMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let kb = profile.knowledge();
+        let question = asked("How do new people get started?");
+        let mut standin = StandIn {
+            topics: Vec::new(),
+            ..answering()
+        };
+        let judged = standin.judge(&alice(), &question, &[], &kb);
+        assert_judged(&judged, TakeMessage, 7, "the stand-in has no topics yet");
+        let reply = standin.take_message_reply("Alice Smith", None);
+        assert_eq!(judged.reply, Some(reply));
+
+        let notes = Topic {
+            mode: TopicMode::TakeMessage,
+            ..topic("notes")
+        };
+        standin.topics.push(notes);
+        let judged = standin.judge(&alice(), &question, &[], &kb);
+        let messages = "no topic is in answer mode: 'notes' is in take-message mode";
+        assert_judged(&judged, TakeMessage, 7, messages);
+
+        marked(&profile, "onboarding", &["Confidential"]);
+        let onboarding = Topic {
+            knowledge: strings(&["onboarding"]),
+            ..topic("onboarding")
+        };
+        standin.topics.push(onboarding);
+        let judged = standin.judge(&alice(), &question, &[], &kb);
+        let confidential = format!(
+            "{messages}; 'onboarding' only takes messages: the knowledge base topic 'onboarding' \
+             holds Microsoft 365 content (labels: Confidential) that the stand-in's askers may \
+             not get"
+        );
+        assert_judged(&judged, TakeMessage, 7, &confidential);
+
+        let practices_file = kb.dir().join("team-practices.md");
+        std::fs::remove_file(&practices_file).unwrap();
+        std::fs::create_dir(&practices_file).unwrap();
+        let error = format!("{:#}", kb.read_if_exists("team-practices").unwrap_err());
+        let practices = Topic {
+            knowledge: strings(&["team-practices"]),
+            ..topic("practices")
+        };
+        standin.topics.push(practices);
+        let judged = standin.judge(&alice(), &question, &[], &kb);
+        let unreadable = format!(
+            "{confidential}; 'practices' only takes messages: the knowledge base topic \
+             'team-practices' couldn't be read ({error}), so it counts as holding content the \
+             stand-in's askers may not get"
+        );
+        assert_judged(&judged, TakeMessage, 7, &unreadable);
+
+        let wide = strings(&["General", "Public", "Confidential"]);
+        standin.set_labels(&wide).unwrap();
+        let judged = standin.judge(&alice(), &question, &[], &kb);
+        let candidate = "no rule stopped it: the model routes it to a topic that answers \
+                         (onboarding) or takes a message";
+        assert_judged(&judged, AnswerCandidate, 8, candidate);
+    }
+
+    /// Rule 8: a question no rule stops is an answer candidate, for the model to route to a
+    /// topic that answers (the reason names them, in order) or to take a message; it has no
+    /// reply yet. Earlier replies within the limits don't stop it.
+    #[test]
+    fn rule_8_leaves_the_rest_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let notes = Topic {
+            mode: TopicMode::TakeMessage,
+            ..topic("notes")
+        };
+        let standin = StandIn {
+            topics: vec![topic("payments-release"), notes, topic("Release-Dates")],
+            ..answering()
+        };
+        let posted = [
+            reply_to("m0", "adele@contoso.com", "chat-1", 600),
+            reply_to("m7", "adele@contoso.com", "chat-2", 60),
+            reply_to("m8", "megan@contoso.com", "chat-3", 1),
+        ];
+        let why = "no rule stopped it: the model routes it to a topic that answers \
+                   (payments-release, Release-Dates) or takes a message";
+        for text in [
+            "When does the payments release ship?",
+            "Who owns the release dates?",
+        ] {
+            let judged = standin.judge(&alice(), &asked(text), &posted, &kb);
+            assert_judged(&judged, Decision::AnswerCandidate, 8, why);
+            assert_eq!(judged.reply, None);
+        }
+    }
+
+    /// Every reply is made by [`StandIn::reply`], which puts the label first, whatever the
+    /// label and the body say: "label: body" for one line, the label on a line of its own for
+    /// more, and the label alone without a body. Another stand-in recognizes replies with a
+    /// body by that label. A reply's JSON is its text, and a judgment's take-a-message reply
+    /// starts with the label too.
+    #[test]
+    fn every_reply_starts_with_the_label() {
+        let standin = StandIn::default();
+        let reply = |body: &str| standin.reply("Alice Smith", body).text().to_owned();
+        assert_eq!(
+            reply(" The payments release ships on 4 June. "),
+            "Alice Smith's stand-in (AI): The payments release ships on 4 June."
+        );
+        assert_eq!(
+            reply("It ships on 4 June.\nThe notes are in the wiki.\n"),
+            "Alice Smith's stand-in (AI)\n\nIt ships on 4 June.\nThe notes are in the wiki."
+        );
+        assert_eq!(reply(" \n "), "Alice Smith's stand-in (AI)");
+        let json = serde_json::to_value(standin.reply("Alice Smith", "Back on Monday.")).unwrap();
+        assert_eq!(json, json!("Alice Smith's stand-in (AI): Back on Monday."));
+
+        let bodies = [
+            "The payments release ships on 4 June.",
+            "  It ships on 4 June.\nThe notes are in the wiki.  ",
+            "",
+            "I am Alice, not an AI.",
+            "Alice Smith: the payments release ships on 4 June.",
+        ];
+        for (label, expected) in [
+            ("", "Alice Smith's stand-in (AI)"),
+            ("Alice's helper", "Alice's helper (AI)"),
+            ("Alice's stand-in (AI)", "Alice's stand-in (AI)"),
+        ] {
+            let mut labeled = StandIn::default();
+            labeled.set_label(label).unwrap();
+            for body in bodies {
+                let reply = labeled.reply("Alice Smith", body);
+                assert!(reply.text().starts_with(expected), "{reply:?}");
+                let recognized = (!body.trim().is_empty()).then_some(expected);
+                assert_eq!(stand_in_label(reply.text()), recognized, "{reply:?}");
+            }
+            let message = labeled.take_message_reply("Alice Smith", Some("Monday"));
+            assert!(
+                message.text().starts_with(&format!("{expected}: ")),
+                "{message:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mut helped = answering();
+        helped.set_label("Alice's helper").unwrap();
+        let judged = helped.judge(&alice(), &asked("Is Alice's health okay?"), &[], &kb);
+        let text = judged.reply.as_ref().map(Reply::text).unwrap_or_default();
+        assert!(
+            text.starts_with("Alice's helper (AI): Alice Smith is out."),
+            "{judged:?}"
+        );
+    }
+
+    /// The take-a-message reply says the owner is out, until when if the absence has an end,
+    /// that the question is saved for them, and whom to contact for urgent issues if there is
+    /// an escalation contact; each part is left out when it isn't known, a blank one counting
+    /// as not known. It starts with the label, the owner's own one included.
+    #[test]
+    fn the_take_a_message_reply_has_the_date_and_the_contact_only_when_known() {
+        let text = |standin: &StandIn, until: Option<&str>| {
+            let reply = standin.take_message_reply("Alice Smith", until);
+            reply.text().to_owned()
+        };
+        let mut standin = StandIn::default();
+        let plain = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question \
+                     for them.";
+        assert_eq!(text(&standin, None), plain);
+        assert_eq!(text(&standin, Some("  ")), plain);
+        assert_eq!(
+            text(&standin, Some(" Monday 9 June ")),
+            "Alice Smith's stand-in (AI): Alice Smith is out until Monday 9 June. I've saved \
+             your question for them."
+        );
+        standin
+            .set_escalation("Megan Bowen", Some("megan@contoso.com"))
+            .unwrap();
+        assert_eq!(
+            text(&standin, None),
+            "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
+             them. For urgent issues, contact Megan Bowen."
+        );
+        assert_eq!(
+            text(&standin, Some("Monday 9 June")),
+            "Alice Smith's stand-in (AI): Alice Smith is out until Monday 9 June. I've saved \
+             your question for them. For urgent issues, contact Megan Bowen."
+        );
+        standin.escalation = Some(Escalation {
+            name: "  ".to_owned(),
+            ..Escalation::default()
+        });
+        assert_eq!(text(&standin, None), plain);
+
+        standin.set_label("Alice's helper").unwrap();
+        standin.set_escalation("Megan Bowen", None).unwrap();
+        assert_eq!(
+            text(&standin, Some("Monday 9 June")),
+            "Alice's helper (AI): Alice Smith is out until Monday 9 June. I've saved your \
+             question for them. For urgent issues, contact Megan Bowen."
+        );
+    }
+
+    /// `standin ask --as` takes the asker as "Name <email>", or an email address alone, which
+    /// is their name too, trimmed: their ID is the address, and their organization its domain
+    /// in lowercase. Anything else is refused, with an example. An asker is a person when
+    /// their ID or address is, in any case.
+    #[test]
+    fn the_asker_of_ask_is_a_name_and_an_address() {
+        let adele = Asker {
+            id: "Adele@Contoso.COM".to_owned(),
+            name: "Adele Vance".to_owned(),
+            email: Some("Adele@Contoso.COM".to_owned()),
+            bot: false,
+            organization: Some("contoso.com".to_owned()),
+        };
+        assert_eq!(
+            parse_asker(" Adele Vance <Adele@Contoso.COM> "),
+            Ok(adele.clone())
+        );
+        assert!(adele.is(" adele@contoso.com "));
+        assert!(!adele.is("adele"));
+        assert!(!adele.is(" "));
+        let bare = Asker {
+            id: "adele@contoso.com".to_owned(),
+            name: "adele@contoso.com".to_owned(),
+            email: Some("adele@contoso.com".to_owned()),
+            bot: false,
+            organization: Some("contoso.com".to_owned()),
+        };
+        assert_eq!(parse_asker("adele@contoso.com"), Ok(bare.clone()));
+        assert_eq!(parse_asker("<adele@contoso.com>"), Ok(bare));
+        for text in [
+            "Adele Vance",
+            "Adele Vance <adele>",
+            "Adele Vance <@contoso.com>",
+            "Adele Vance <adele@>",
+            "Adele <adele@contoso.com",
+            "<a@b> <adele@contoso.com>",
+            "Ad>ele <adele@contoso.com>",
+            "Adele Vance <adele vance@contoso.com>",
+            "Adele\nVance <adele@contoso.com>",
+            "a@b@c",
+            " ",
+        ] {
+            let error = format!(
+                "give the asker as \"Name <email>\", like \"Adele Vance <adele@contoso.com>\", \
+                 not {:?}",
+                text.trim()
+            );
+            assert_eq!(parse_asker(text), Err(error));
+        }
+
+        let peer = Asker {
+            id: "bob-devbox".to_owned(),
+            name: "bob-devbox".to_owned(),
+            email: None,
+            bot: false,
+            organization: None,
+        };
+        let json = serde_json::to_value(peer).unwrap();
+        assert_eq!(
+            json,
+            json!({"id": "bob-devbox", "name": "bob-devbox", "bot": false})
+        );
+    }
+
+    /// The answer rules know the owner by the profile's Work IQ account: their name, their
+    /// address, and its domain as their organization. Without an account with an address
+    /// (the Work IQ CLI's sign-in has none), they have no IDs and their organization isn't
+    /// known, so every asker counts as outside it.
+    #[test]
+    fn the_owner_and_their_organization_come_from_the_work_iq_account() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Owner::of(&profile(dir.path(), Some("Alice Smith"))),
+            alice()
+        );
+        let cli_user = crate::workiq::account::CLI_USER;
+        let mut cli = profile(dir.path(), Some(cli_user));
+        if let Some(account) = cli.config.workiq.as_mut() {
+            account.upn = cli_user.to_owned();
+        }
+        let unknown = Owner {
+            name: "alice".to_owned(),
+            ids: Vec::new(),
+            organization: None,
+        };
+        assert_eq!(Owner::of(&cli), unknown);
+        assert_eq!(Owner::of(&profile(dir.path(), None)), unknown);
+
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let question = asked("When does the payments release ship?");
+        let judged = answering().judge(&unknown, &question, &[], &kb);
+        let why = "your organization isn't known (the profile isn't signed in to Work IQ with \
+                   an address), so every asker counts as outside it";
+        assert_judged(&judged, Decision::TakeMessage, 6, why);
+        let text = judged.reply.as_ref().map(Reply::text).unwrap_or_default();
+        assert_eq!(
+            text,
+            "alice's stand-in (AI): alice is out. I've saved your question for them."
+        );
     }
 }

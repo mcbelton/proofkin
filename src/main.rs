@@ -130,7 +130,8 @@ enum Command {
     #[command(subcommand)]
     Workiq(WorkiqCommand),
     /// Your stand-in: an AI that answers for you in Teams while you are away, labeled as an
-    /// AI (docs/stand-in.md). For now, its settings and topics; nothing answers yet.
+    /// AI (docs/stand-in.md). For now, its settings and topics, and trying a question on its
+    /// answer rules; nothing answers in Teams yet.
     #[command(subcommand)]
     Standin(StandinCommand),
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
@@ -520,6 +521,29 @@ give it other knowledge (proofkin standin topic list says which)."#)]
         /// The sensitivity label names, separated by commas.
         #[arg(value_name = "LABELS", value_delimiter = ',', required = true)]
         labels: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Try a question on the stand-in's answer rules, as if the stand-in were on and you away:
+    /// print the decision (skip, take-message or answer-candidate), the rule that made it and
+    /// why, and the reply the asker would get. It keeps nothing and counts toward no limit.
+    #[command(after_help = r#"examples:
+  proofkin standin ask --as "Adele Vance <adele@contoso.com>" \
+      "When does the payments release ship?" --profile alice
+  proofkin standin ask --as adele@contoso.com "Who handles HR matters?" --json --profile alice
+The asker is "Name <email>", or an email address alone. An asker outside your organization (the
+domain of your Work IQ account's address) gets the take-a-message reply, and so does every
+asker while that isn't known. Nothing answers with the model yet: a question no rule stops is
+an answer candidate, with no reply."#)]
+    Ask {
+        /// Who asks: "Name <email>", or an email address alone.
+        #[arg(long = "as", value_name = "ASKER", value_parser = proofkin::standin::parse_asker)]
+        asker: proofkin::standin::Asker,
+        /// The question.
+        question: String,
+        /// Print the decision as JSON.
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3015,6 +3039,24 @@ fn run_standin(command: StandinCommand) -> Result<()> {
                     topic.name,
                     why.describe()
                 );
+            }
+        }
+        StandinCommand::Ask {
+            asker,
+            question,
+            json,
+            profile,
+        } => {
+            if question.trim().is_empty() {
+                bail!("give the question to ask, like \"When does the payments release ship?\"");
+            }
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            let trial = standin.ask(&profile, asker, &question);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&trial)?);
+            } else {
+                print!("{}", trial.describe());
             }
         }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
