@@ -429,8 +429,8 @@ Each command below follows `proofkin standin`:
 | `topic list` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds labels the stand-in doesn't allow or can't be read: it only takes messages. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `labels <list>` | Sets the sensitivity labels of the Microsoft 365 content askers may get, which a topic's knowledge may hold (`General,Public` by default), widening or narrowing them. It refuses `unknown`, `off`, `*` and `all`. Narrowing keeps the topics, and says which only take messages now, also those whose knowledge can't be read. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
-| `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`). It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828) |
-| `model <model>` | Sets the model that routes questions and answers them. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
+| `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`): with the model, the topic, the answer, its sources and the reasons. It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829) |
+| `model <model>\|default` | Sets the model that routes questions and answers them, which the profile must allow, or goes back to the profile's default model. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
 | `queue` | Lists the questions waiting for the owner. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `queue done <id>` | Marks a waiting question done. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `log [--since <duration>]` | Shows the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
@@ -770,7 +770,21 @@ What the unit tests prove:
   answer has its sources (an answer without them gets the take-a-message reply), that it
   abstains, that every reply carries the label whatever the model returns, and that replies
   are plain text with HTML and @mentions escaped
-  ([#829](https://github.com/mcbelton/proofkin/issues/829));
+  ([#829](https://github.com/mcbelton/proofkin/issues/829)). The claim STAND-4 in
+  `evidence/claims.json` names these tests, which use a fake model that records what it gets:
+  `a_covered_question_gets_an_answer_with_its_sources`,
+  `an_uncovered_question_takes_a_message_saying_why`,
+  `routing_to_never_or_none_takes_a_message_saying_why`,
+  `an_answer_without_sources_takes_a_message`,
+  `bad_json_a_provider_failure_or_a_time_out_takes_a_message_saying_why`,
+  `instructions_in_a_question_change_nothing`,
+  `only_the_chosen_topics_knowledge_and_named_tools_reach_the_model`,
+  `a_take_message_topic_or_one_not_allowed_takes_a_message_after_routing`,
+  `answers_are_plain_text_with_html_and_mentions_escaped`,
+  `the_model_is_the_profiles_default_unless_set` and
+  `ask_shows_the_topic_the_answer_the_sources_and_the_reasons` in `src/standin.rs`, and
+  `model_sets_the_model_and_default_goes_back_to_the_profiles` and the `ask_…` tests in
+  `tests/standin.rs`;
 - what is logged and queued (skipped questions aren't queued), the owner-only permissions, that
   log entries go after the retention period, and that a taken message stays queued until done,
   for at most 90 days ([#830](https://github.com/mcbelton/proofkin/issues/830));

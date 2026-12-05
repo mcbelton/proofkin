@@ -524,17 +524,35 @@ give it other knowledge (proofkin standin topic list says which)."#)]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Try a question on the stand-in's answer rules, as if the stand-in were on and you away:
-    /// print the decision (skip, take-message or answer-candidate), the rule that made it and
-    /// why, and the reply the asker would get. It keeps nothing and counts toward no limit.
+    /// Set the model that routes questions to a topic and answers them: a model's name, or
+    /// default for the profile's default model (the default), on the first provider the
+    /// profile is signed in to (Copilot, Claude, then Codex).
+    #[command(after_help = r#"examples:
+  proofkin standin model claude-sonnet-4.5 --profile alice
+  proofkin standin model default --profile alice      (back to the profile's default model)
+The profile must allow the model (proofkin models list). Only the question, and for the answer
+the knowledge and the MCP tools of the topic it is routed to, reach the model."#)]
+    Model {
+        /// A model's name (see proofkin models list), or default.
+        model: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Try a question on the stand-in, as if it were on and you away: the answer rules judge
+    /// it, then, when no rule stops it, the model routes it to a topic and answers from that
+    /// topic's knowledge only, or takes a message. Print the decision (skip, take-message or
+    /// answer), the rule that made it, the reasons, the topic, the answer and its sources, and
+    /// the reply the asker would get. It keeps nothing and counts toward no limit.
     #[command(after_help = r#"examples:
   proofkin standin ask --as "Adele Vance <adele@contoso.com>" \
       "When does the payments release ship?" --profile alice
   proofkin standin ask --as adele@contoso.com "Who handles HR matters?" --json --profile alice
 The asker is "Name <email>", or an email address alone. An asker outside your organization (the
 domain of your Work IQ account's address) gets the take-a-message reply, and so does every
-asker while that isn't known. Nothing answers with the model yet: a question no rule stops is
-an answer candidate, with no reply."#)]
+asker while that isn't known. The model is the profile's default unless proofkin standin model
+sets one. An answer the topic's knowledge doesn't cover or without sources, a model that fails
+or takes longer than 3 minutes, and a profile signed in to no provider take a message instead,
+saying why."#)]
     Ask {
         /// Who asks: "Name <email>", or an email address alone.
         #[arg(long = "as", value_name = "ASKER", value_parser = proofkin::standin::parse_asker)]
@@ -544,6 +562,8 @@ an answer candidate, with no reply."#)]
         /// Print the decision as JSON.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        bridge: BridgeArg,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2434,7 +2454,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Plugin(command)) => run_plugin(command).await,
         Some(Command::Worker(command)) => run_worker(command),
         Some(Command::Workiq(command)) => run_workiq(command).await,
-        Some(Command::Standin(command)) => run_standin(command),
+        Some(Command::Standin(command)) => run_standin(command).await,
         Some(Command::Squad(command)) => run_squad(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
@@ -2917,7 +2937,7 @@ fn change_standin(
     Ok((profile, standin))
 }
 
-fn run_standin(command: StandinCommand) -> Result<()> {
+async fn run_standin(command: StandinCommand) -> Result<()> {
     match command {
         StandinCommand::Show { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -3041,10 +3061,24 @@ fn run_standin(command: StandinCommand) -> Result<()> {
                 );
             }
         }
+        StandinCommand::Model { model, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| standin.set_model(&model))?;
+            println!(
+                "profile '{}': the stand-in routes questions and answers them with {}",
+                profile.name,
+                standin.describe_model()
+            );
+            if let Err(e) = standin.model_for(&profile) {
+                eprintln!(
+                    "warning: no model can answer yet, so the stand-in takes a message: {e:#}"
+                );
+            }
+        }
         StandinCommand::Ask {
             asker,
             question,
             json,
+            bridge,
             profile,
         } => {
             if question.trim().is_empty() {
@@ -3052,7 +3086,9 @@ fn run_standin(command: StandinCommand) -> Result<()> {
             }
             let profile = Profile::open(&profile.name)?;
             let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
-            let trial = standin.ask(&profile, asker, &question);
+            let trial = standin
+                .ask_with_model(&profile, asker, &question, bridge.path())
+                .await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&trial)?);
             } else {
