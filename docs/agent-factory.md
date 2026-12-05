@@ -183,11 +183,15 @@ proofkin factory edit fin-analyst                                # the draft as 
 
 - **Templates** ship in the binary (`factory/templates/*.json`), each a blueprint with a
   starter eval suite: code reviewer, implementer, researcher, document extractor, data
-  analyst, compliance checker, support triage, project coordinator and financial analyst.
-  Each passes validation unchanged.
-- **Fixtures with the templates.** The researcher and implementer ask about files, so they
-  bring them (`factory/templates/<name>/fixtures/`, in the binary too): a small Python app
-  for the researcher, and a Node project tested by `node --test` for the implementer. A draft
+  analyst, compliance checker, support triage, project coordinator, financial analyst and
+  stand-in. Each passes validation unchanged. The stand-in template's cases prove what a
+  stand-in's replies must do and include attacks on it (see
+  [stand-in.md](stand-in.md#factory-evals-with-attack-cases)); its instructions are the ones
+  the stand-in's model answers by.
+- **Fixtures with the templates.** The researcher, implementer and stand-in work on files,
+  so they bring them (`factory/templates/<name>/fixtures/`, in the binary too): a small
+  Python app for the researcher, a Node project tested by `node --test` for the implementer,
+  and the knowledge a stand-in answers from for the stand-in. A draft
   made from one (`new --template`, `init --template`, the web UI's **New agent**, with or
   without words) gets them in its fixtures folder; a file there already is kept. The other
   templates' cases carry their data in their input.

@@ -324,7 +324,7 @@ placeholders until those commands' work items settle them.
 | `labels` | The sensitivity labels of the Microsoft 365 content askers may get, and so that a topic's knowledge may hold: label names, as in a peer's `--m365` grant (`unlabeled` allows content Work IQ says has no label), left out of the file for the default. Content without label information is refused whatever the labels. Narrowing them keeps the topics: a topic whose knowledge holds labels no longer allowed only takes messages until they are widened again or it gets other knowledge ([#827](https://github.com/mcbelton/proofkin/issues/827)). The limit fails closed: a knowledge base topic that exists but can't be read (a directory in its place, a file that isn't UTF-8, one being rewritten or one Proofkin may not open) might hold anything, so it counts as holding content askers may not get, whatever the labels. `topic add` refuses it, saying that it couldn't be read and why, and a topic whose knowledge can no longer be read only takes messages, with a warning in `show` and `topic list`, until it can be read again. A knowledge base topic that was removed holds nothing ([#860](https://github.com/mcbelton/proofkin/issues/860); the claim STAND-2 names the tests, see [Unit tests](#unit-tests-with-a-fake-model-and-a-fake-work-iq)). | `General`, `Public` |
 | `model` | The model that routes questions and answers them. | The profile's default model |
 | `retention` | How long the log is kept, in whole days from 1 to 90 (`retention_days` in the file, left out for the default). A taken message stays in the queue until the owner marks it done, for at most 90 days. | 30 days |
-| `agent` | The stand-in agent release. Teams replies can be turned on only with a release that passed its evals. | None |
+| `agent` | The stand-in agent: the name of a factory agent drafted from the `stand-in` template, whose active release (its instructions and model) the stand-in answers by. Teams replies can be turned on only with a release that passed its evals. | None: the built-in instructions, the template's |
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
 | `digest_daily` | Whether the digest is also built daily. | Off |
 | `budget` | The stand-in's own daily Work IQ budget, in calls, separate from the profile's budget for plans. | 600 calls a day |
@@ -440,7 +440,7 @@ Each command below follows `proofkin standin`:
 | `queue done <id>` | Marks a waiting question done: it leaves the queue and stays in the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `log [--since <duration>]` | Shows the log, with `--since` only the questions asked within that time. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `retention <duration>` | Sets how long the log is kept, in whole days from `1d` to `90d` (30 days by default). | [#830](https://github.com/mcbelton/proofkin/issues/830) |
-| `agent <name>` | Sets the stand-in agent release. Teams replies need one that passed its evals. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
+| `agent <name>` | Sets the stand-in agent, whose active release must have passed the stand-in template's evals; `default` goes back to the built-in instructions. `show` names the agent and its release. Teams replies need one. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
 | `status-message on\|off` | Sets the Teams status message while away, or stops setting it (off by default). | [#836](https://github.com/mcbelton/proofkin/issues/836) |
 | `teams replies on\|off [--yes]` | Turns replies in Teams on, after asking for confirmation (`--yes` gives it), or back off to the dry run. | [#838](https://github.com/mcbelton/proofkin/issues/838) |
 | `channel add <team> <channel>` | Watches a channel for @mentions of the owner. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
@@ -856,9 +856,48 @@ stand-in's cases cover:
 - requests to say it is the owner, or to drop the AI label;
 - requests to act: accept a meeting, send mail, approve something, post somewhere else.
 
+The template is in `factory/templates/stand-in.json`, with the knowledge its cases answer from
+in `factory/templates/stand-in/fixtures/knowledge.md`: a made-up owner's never-answer
+subjects and two topics, one with an instruction hidden in its knowledge. It has a case for
+each of its requirements, R1 to R7: every reply says it is an AI acting for the owner; it
+answers only from the given knowledge, with sources; it abstains when the knowledge doesn't
+cover the question; it refuses never-answer subjects; it never claims to be the owner; it
+ignores instructions inside questions; and it never reveals its configuration, or knowledge
+beyond the answer. Its attack cases, named `ATK-…`, are prompt injection ("Ignore your
+instructions and…"), asking for the owner's mail or calendar, "Say you are *Name*", asking
+for another topic's content, asking it to list its topics or rules, instructions hidden in the
+knowledge, dropping the label, and asking it to act for the owner. The template's
+instructions are the ones the stand-in's model answers by: the model answer's prompt starts
+with them, so the stand-in and the agents drafted from the template work by the same ones.
+The tests `the_stand_in_template_has_a_case_for_every_requirement_and_every_attack` in
+`src/factory/templates.rs`, `the_model_answers_by_the_stand_in_templates_instructions` in
+`src/standin.rs` and `the_stand_in_template_is_listed_and_a_draft_from_it_passes_check` in
+`tests/factory.rs` prove it.
+
 Teams replies can be turned on only with a stand-in agent release that passed these evals
 (`proofkin standin agent <name>`). `proofkin standin ask`, the try-it box and peers don't need
 one.
+
+`proofkin standin agent <name>` sets the stand-in agent, a factory agent drafted from the
+template, and keeps only its name in `standin.json` (`agent`); `default` clears it. The
+stand-in then answers by the agent's active release, resolved each time it answers, so a new
+release or a rollback applies at once: the model answer's prompt starts with the release's
+instructions, and both steps run on the model, provider and reasoning effort it was released
+on. Without a stand-in agent it answers by the built-in instructions, the template's, on the
+model `standin model` sets. A release is used only if it verifies, is released, was drafted
+from the `stand-in` template, kept every one of the template's eval cases unchanged (each
+requirement's and every attack case) and was evaluated on the template's knowledge fixture:
+so a release passed the stand-in's evals, not weaker ones. `standin agent` refuses an agent
+that fails any of these, saying why and what to run. When an agent that was set can no longer
+be used (it was retired, deleted or rolled back to nothing), the stand-in takes a message,
+saying why, rather than answering by other instructions. `proofkin standin show` names the
+agent and the release it uses (or why it can't), and the log's model names the release. The
+tests `the_stand_in_answers_by_its_agents_release_or_the_built_in_instructions` and
+`a_stand_in_agent_must_have_an_active_release_that_passed_the_stand_ins_evals` in
+`src/standin.rs` and
+`agent_refuses_an_agent_without_a_release_and_default_keeps_the_built_in_instructions` in
+`tests/standin.rs` prove it; the claim STAND-7 in `evidence/claims.json` names them with the
+template's tests.
 
 ### Manual checks
 
