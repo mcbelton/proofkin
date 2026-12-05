@@ -576,6 +576,279 @@ fn share_commands_save_list_and_clear_folder_task_limits() {
 }
 
 #[test]
+fn mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    let add = |extra: &[&str]| {
+        let mut args = vec!["mcp", "add", "app", "devbox"];
+        args.extend(["--tool", "devbox_resource", "--tool", "devbox_action"]);
+        args.extend(["--tool", "kusto_query"]);
+        args.extend(extra);
+        args.extend(["--profile", "alice", "--", "npx", "@microsoft/devbox-mcp"]);
+        home.proofkin(&args)
+    };
+    let ran = add(&[
+        "--allow-arg",
+        "devbox_resource:operation=read",
+        "--allow-arg",
+        "devbox_action:action= start , stop",
+        "--deny-arg-prefix",
+        "kusto_query:query=.drop",
+    ]);
+    assert!(ran.ok, "{}", ran.out);
+    let rules = [
+        "rule: --allow-arg devbox_resource:operation=read",
+        "rule: --allow-arg devbox_action:action=start,stop",
+        "rule: --deny-arg-prefix kusto_query:query=.drop",
+    ];
+    for rule in rules {
+        assert!(ran.out.contains(rule), "{}", ran.out);
+    }
+    let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    for rule in rules {
+        assert!(list.contains(rule), "{list}");
+    }
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(profile.shares_path()).unwrap()).unwrap();
+    assert_eq!(
+        saved["shares"][0]["mcp"]["devbox"]["arg_rules"][1],
+        json!({"rule": "allow", "tool": "devbox_action", "arg": "action",
+               "values": ["start", "stop"]})
+    );
+
+    // A rule on a tool the server doesn't offer, or one that can't be read, isn't saved.
+    for (rule, error) in [
+        (
+            ["--allow-arg", "task_resource:operation=listTasks"],
+            "add --tool task_resource",
+        ),
+        (["--allow-arg", "devbox_resource:operation"], "--allow-arg"),
+        (
+            ["--deny-arg-prefix", "kusto_query:query="],
+            "--deny-arg-prefix",
+        ),
+    ] {
+        let ran = add(&rule);
+        assert!(!ran.ok && ran.out.contains(error), "{rule:?}: {}", ran.out);
+    }
+    assert_eq!(
+        home.proofkin_ok(&["mcp", "list", "--profile", "alice"]),
+        list
+    );
+
+    // Importing keeps the rules proofkin can express and says which it left out.
+    let file = home.path().join("mcp.json");
+    let config = json!({ "mcpServers": { "kusto": {
+        "command": "node",
+        "args": ["kusto-server.js"],
+        "tools": ["kusto_query"],
+        "argRules": [
+            {"rule": "deny_prefix", "tool": "kusto_query", "arg": "query", "prefix": ".set"},
+            {"rule": "allow_regex", "tool": "kusto_query", "arg": "query", "pattern": "^T"},
+        ],
+    }}});
+    std::fs::write(&file, config.to_string()).unwrap();
+    let file = file.to_str().unwrap();
+    let import = [
+        "mcp",
+        "import",
+        file,
+        "--share",
+        "app",
+        "--profile",
+        "alice",
+    ];
+    let out = home.proofkin_ok(&import);
+    assert!(out.contains("note: kusto: its argument rule"), "{out}");
+    assert!(out.contains("allow_regex"), "{out}");
+    assert!(
+        out.contains("rule: --deny-arg-prefix kusto_query:query=.set"),
+        "{out}"
+    );
+}
+
+#[test]
+fn mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    let saved = |name: &str| -> Value {
+        let shares: Value =
+            serde_json::from_slice(&std::fs::read(profile.shares_path()).unwrap()).unwrap();
+        shares["shares"][0]["mcp"][name].clone()
+    };
+    let command = |version: &str| {
+        json!([
+            "-y",
+            format!("@azure/mcp@{version}"),
+            "server",
+            "start",
+            "--namespace",
+            "kusto",
+            "--mode",
+            "all",
+            "--read-only"
+        ])
+    };
+    let all_tools = json!([
+        "kusto_cluster_list",
+        "kusto_cluster_get",
+        "kusto_database_list",
+        "kusto_table_list",
+        "kusto_table_schema",
+        "kusto_sample",
+        "kusto_query"
+    ]);
+
+    // The defaults: the tested version, every Kusto tool, no management commands.
+    let out = home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "adx",
+        "--azure-data-explorer",
+        "--profile",
+        "alice",
+    ]);
+    assert!(
+        out.contains("rule: --deny-arg-prefix kusto_query:query=."),
+        "{out}"
+    );
+    assert!(
+        out.contains("@azure/mcp 4.0.0-beta.11, any cluster"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Azure sign-in") && out.contains("proofkin doctor"),
+        "{out}"
+    );
+    let adx = saved("adx");
+    assert_eq!(adx["command"], "npx");
+    assert_eq!(adx["args"], command("4.0.0-beta.11"));
+    assert_eq!(adx["tools"], all_tools);
+    assert!(
+        adx["access"].is_null(),
+        "full access, like other local servers"
+    );
+    assert_eq!(
+        adx["preset"],
+        json!({"name": "azure-data-explorer", "version": "4.0.0-beta.11"})
+    );
+    assert_eq!(
+        adx["arg_rules"],
+        json!([{"rule": "deny_prefix", "tool": "kusto_query", "arg": "query", "prefix": "."}])
+    );
+
+    // --version and --cluster-uri change the command and add the cluster's rules.
+    let out = home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "help",
+        "--azure-data-explorer",
+        "--cluster-uri",
+        "https://help.kusto.windows.net/",
+        "--version",
+        "4.1.0",
+        "--tool",
+        "kusto_query",
+        "--tool",
+        "kusto_table_list",
+        "--profile",
+        "alice",
+    ]);
+    let cluster = "cluster-uri=https://help.kusto.windows.net,https://help.kusto.windows.net/";
+    for rule in [
+        "rule: --deny-arg-prefix kusto_query:query=.".to_owned(),
+        format!("rule: --allow-arg kusto_table_list:{cluster}"),
+        format!("rule: --allow-arg kusto_query:{cluster}"),
+    ] {
+        assert!(out.contains(&rule), "{rule}: {out}");
+    }
+    let help = saved("help");
+    assert_eq!(help["args"], command("4.1.0"));
+    assert_eq!(help["tools"], json!(["kusto_query", "kusto_table_list"]));
+    assert_eq!(
+        help["preset"],
+        json!({"name": "azure-data-explorer", "version": "4.1.0",
+               "cluster_uri": "https://help.kusto.windows.net"})
+    );
+    assert_eq!(help["arg_rules"].as_array().unwrap().len(), 3);
+
+    let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    for line in [
+        "preset: Azure Data Explorer (--azure-data-explorer), @azure/mcp 4.0.0-beta.11, any cluster",
+        "preset: Azure Data Explorer (--azure-data-explorer), @azure/mcp 4.1.0, only the cluster https://help.kusto.windows.net",
+        "rule: --deny-arg-prefix kusto_query:query=.",
+    ] {
+        assert!(list.contains(line), "{line}: {list}");
+    }
+    assert!(
+        list.contains(&format!("rule: --allow-arg kusto_query:{cluster}")),
+        "{list}"
+    );
+
+    // Options that don't fit the preset are refused, and nothing is saved.
+    for (args, error) in [
+        (
+            vec!["--cluster-uri", "https://help.kusto.windows.net"],
+            "--azure-data-explorer",
+        ),
+        (
+            vec![
+                "--azure-data-explorer",
+                "--cluster-uri",
+                "http://help.kusto.windows.net",
+            ],
+            "--cluster-uri must be a cluster's https:// address",
+        ),
+        (
+            vec!["--azure-data-explorer", "--version", "latest --mode all"],
+            "isn't a version of @azure/mcp",
+        ),
+        (
+            vec!["--azure-data-explorer", "--tool", "kusto_table_drop"],
+            "not 'kusto_table_drop'",
+        ),
+        (
+            vec!["--azure-data-explorer", "--workiq"],
+            "cannot be used with",
+        ),
+    ] {
+        let mut all = vec!["mcp", "add", "app", "other"];
+        all.extend(args.iter().copied());
+        all.extend(["--profile", "alice"]);
+        let ran = home.proofkin(&all);
+        assert!(!ran.ok && ran.out.contains(error), "{args:?}: {}", ran.out);
+    }
+    let ran = home.proofkin(&[
+        "mcp",
+        "add",
+        "app",
+        "other",
+        "--azure-data-explorer",
+        "--profile",
+        "alice",
+        "--",
+        "npx",
+        "something-else",
+    ]);
+    assert!(
+        !ran.ok && ran.out.contains("cannot be used with"),
+        "{}",
+        ran.out
+    );
+    assert!(saved("other").is_null());
+    assert_eq!(
+        home.proofkin_ok(&["mcp", "list", "--profile", "alice"]),
+        list
+    );
+}
+
+#[test]
 fn check_resolves_what_an_agent_asks_for_in_each_folder_and_grants_nothing() {
     let home = Home::new();
     // Signed in to Claude: its tasks may use MCP servers (Codex's can't).

@@ -1869,69 +1869,29 @@ examples:
   proofkin mcp add app tickets --plugin team-tools --set TICKETS_TOKEN=<token> --description \"Our ticket system\"
   proofkin mcp add app workiq --workiq --profile my-worker
   proofkin mcp add app workiq --workiq --changes --profile my-worker
+  proofkin mcp add app adx --azure-data-explorer --cluster-uri https://mycluster.westeurope.kusto.windows.net --profile alice
+  proofkin mcp add app devbox --tool devbox_resource --allow-arg devbox_resource:operation=read -- npx @microsoft/devbox-mcp
+  proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop --deny-arg-prefix kusto_query:query=.set -- node kusto-server.js
   plan step:  check @alice:app mcp=browser Open http://localhost:3000 and report what the home page shows
 The server runs on this machine with your rights; commands, variables, headers and
 URLs stay here (peers learn only the names they may use, and descriptions you give).
 Tasks call only the tools you list (default: all), and tool results reach the model
-marked as untrusted content. A plugin server's values not given with --set are
+marked as untrusted content. --allow-arg and --deny-arg-prefix check a call's arguments
+before it reaches the server: a call that breaks a rule is refused, naming the rule.
+Copilot and Claude tasks enforce them; a task that can't (Codex, or an outdated bridge:
+run `proofkin setup`) doesn't get the server. A plugin server's values not given with --set are
 taken from environment variables of the same name. A `workiq` server (--workiq) is
 Work IQ through this agent, for its owner's tasks and peers granted --m365-tools: each
 task gets an address of its own on this machine, never the account's token, and only
 tools that read. With --changes, and `proofkin workiq changes on` for the profile whose
 account it uses, a digital worker's task for its owner also gets the change tools: each
 change waits for the owner's sign-off of exactly that change, and is made once. Plan
-steps' tasks and peers' tasks still get only tools that read.")]
-    Add {
-        /// The shared folder whose tasks may use the server.
-        share: String,
-        /// Name tasks use for the server.
-        name: String,
-        /// A remote server's URL (https://, or http:// on this machine).
-        #[arg(long)]
-        url: Option<String>,
-        /// A header for the remote server: NAME=VALUE (repeatable).
-        #[arg(long = "header", value_name = "NAME=VALUE", requires = "url")]
-        headers: Vec<String>,
-        /// The remote server uses Server-Sent Events.
-        #[arg(long, requires = "url")]
-        sse: bool,
-        /// An environment variable for a local server: NAME=VALUE (repeatable).
-        #[arg(long = "env", value_name = "NAME=VALUE")]
-        env: Vec<String>,
-        /// Make the server from an imported plugin (see `plugin show`).
-        #[arg(long, conflicts_with_all = ["url", "command", "env"])]
-        plugin: Option<String>,
-        /// The plugin's server (default: the one called NAME, or its only one).
-        #[arg(long, requires = "plugin")]
-        server: Option<String>,
-        /// A value the plugin's server needs: NAME=VALUE (repeatable).
-        #[arg(long = "set", value_name = "NAME=VALUE", requires = "plugin")]
-        set: Vec<String>,
-        /// Work IQ through this agent's gateway (the server must be called `workiq`).
-        #[arg(long, conflicts_with_all = ["url", "command", "env", "plugin"])]
-        workiq: bool,
-        /// With --workiq: a digital worker's tasks for its owner may also change Microsoft 365
-        /// (create_entity, update_entity, delete_entity, do_action), each change waiting for
-        /// the owner's sign-off. Needs `proofkin workiq changes on` too.
-        #[arg(long, requires = "workiq")]
-        changes: bool,
-        /// A tool tasks may call (repeatable; default: all of the server's tools; with
-        /// --changes it may name the change tools).
-        #[arg(long = "tool", value_name = "TOOL")]
-        tools: Vec<String>,
-        /// The least access a peer's task needs to use the server (default: full, or
-        /// read-only for --workiq, which runs nothing here).
-        #[arg(long, value_enum)]
-        access: Option<Access>,
-        /// What the server is for, in a line (peers see it next to its name).
-        #[arg(long)]
-        description: Option<String>,
-        #[command(flatten)]
-        profile: ProfileArg,
-        /// A local server: its command and arguments, after `--`.
-        #[arg(last = true, value_name = "COMMAND")]
-        command: Vec<String>,
-    },
+steps' tasks and peers' tasks still get only tools that read. An `--azure-data-explorer`
+server runs `npx -y @azure/mcp@<V> server start --namespace kusto --mode all --read-only`
+with your Azure sign-in here (Azure CLI, VS Code, Azure PowerShell or Windows SSO), so
+calls get your access to the clusters; it needs Node.js 18+, and `proofkin doctor` checks
+both.")]
+    Add(Box<McpAddArgs>),
     /// Offer the servers of an MCP configuration file (mcp.json, .mcp.json,
     /// .vscode/mcp.json) in a shared folder.
     #[command(after_help = "\
@@ -1987,6 +1947,80 @@ servers and WebSocket servers are left out.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+}
+
+#[derive(ClapArgs)]
+struct McpAddArgs {
+    /// The shared folder whose tasks may use the server.
+    share: String,
+    /// Name tasks use for the server.
+    name: String,
+    /// A remote server's URL (https://, or http:// on this machine).
+    #[arg(long)]
+    url: Option<String>,
+    /// A header for the remote server: NAME=VALUE (repeatable).
+    #[arg(long = "header", value_name = "NAME=VALUE", requires = "url")]
+    headers: Vec<String>,
+    /// The remote server uses Server-Sent Events.
+    #[arg(long, requires = "url")]
+    sse: bool,
+    /// An environment variable for a local server: NAME=VALUE (repeatable).
+    #[arg(long = "env", value_name = "NAME=VALUE")]
+    env: Vec<String>,
+    /// Make the server from an imported plugin (see `plugin show`).
+    #[arg(long, conflicts_with_all = ["url", "command", "env"])]
+    plugin: Option<String>,
+    /// The plugin's server (default: the one called NAME, or its only one).
+    #[arg(long, requires = "plugin")]
+    server: Option<String>,
+    /// A value the plugin's server needs: NAME=VALUE (repeatable).
+    #[arg(long = "set", value_name = "NAME=VALUE", requires = "plugin")]
+    set: Vec<String>,
+    /// Work IQ through this agent's gateway (the server must be called `workiq`).
+    #[arg(long, conflicts_with_all = ["url", "command", "env", "plugin"])]
+    workiq: bool,
+    /// With --workiq: a digital worker's tasks for its owner may also change Microsoft 365
+    /// (create_entity, update_entity, delete_entity, do_action), each change waiting for
+    /// the owner's sign-off. Needs `proofkin workiq changes on` too.
+    #[arg(long, requires = "workiq")]
+    changes: bool,
+    /// The built-in Azure Data Explorer server: Microsoft's Azure MCP server (@azure/mcp)
+    /// with only its Kusto tools, read-only, started with npx under your Azure sign-in on
+    /// this machine. kusto_query refuses KQL management commands (a query starting with .).
+    #[arg(long, conflicts_with_all = ["url", "command", "env", "plugin", "workiq"])]
+    azure_data_explorer: bool,
+    /// With --azure-data-explorer: the only cluster tasks may use (every tool that takes
+    /// cluster-uri must be given this URI).
+    #[arg(long, value_name = "URI", requires = "azure_data_explorer")]
+    cluster_uri: Option<String>,
+    /// With --azure-data-explorer: the @azure/mcp version to run (default: 4.0.0-beta.11,
+    /// the tested one).
+    #[arg(long = "version", value_name = "V", requires = "azure_data_explorer")]
+    preset_version: Option<String>,
+    /// A tool tasks may call (repeatable; default: all of the server's tools; with
+    /// --changes it may name the change tools).
+    #[arg(long = "tool", value_name = "TOOL")]
+    tools: Vec<String>,
+    /// Allow a call of TOOL only when its argument ARG is one of the values (compared
+    /// after trimming; repeatable: all of a tool's rules must hold).
+    #[arg(long = "allow-arg", value_name = "TOOL:ARG=VALUE[,VALUE…]")]
+    allow_args: Vec<String>,
+    /// Refuse a call of TOOL when its argument ARG starts with PREFIX (regardless of
+    /// case), after blanks and lines that start with // (repeatable).
+    #[arg(long = "deny-arg-prefix", value_name = "TOOL:ARG=PREFIX")]
+    deny_arg_prefixes: Vec<String>,
+    /// The least access a peer's task needs to use the server (default: full, or
+    /// read-only for --workiq, which runs nothing here).
+    #[arg(long, value_enum)]
+    access: Option<Access>,
+    /// What the server is for, in a line (peers see it next to its name).
+    #[arg(long)]
+    description: Option<String>,
+    #[command(flatten)]
+    profile: ProfileArg,
+    /// A local server: its command and arguments, after `--`.
+    #[arg(last = true, value_name = "COMMAND")]
+    command: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -5930,7 +5964,10 @@ fn run_share(command: ShareCommand) -> Result<()> {
 }
 
 fn run_mcp(command: McpCommand) -> Result<()> {
-    use proofkin::mcp::{Fill, McpServer, McpTemplate, parse_config, parse_pairs, server_name};
+    use proofkin::mcp::{
+        ArgRule, Fill, McpServer, McpTemplate, parse_config, parse_pairs, server_name,
+    };
+    use proofkin::mcp_preset::McpPreset;
     use proofkin::shares::McpOffer;
     let tools_text = |tools: &[String]| {
         if tools.is_empty() {
@@ -5940,36 +5977,52 @@ fn run_mcp(command: McpCommand) -> Result<()> {
         }
     };
     match command {
-        McpCommand::Add {
-            share,
-            name,
-            url,
-            headers,
-            sse,
-            env,
-            plugin,
-            server,
-            set,
-            workiq,
-            changes,
-            tools,
-            access,
-            description,
-            profile,
-            command,
-        } => {
+        McpCommand::Add(args) => {
+            let McpAddArgs {
+                share,
+                name,
+                url,
+                headers,
+                sse,
+                env,
+                plugin,
+                server,
+                set,
+                workiq,
+                changes,
+                azure_data_explorer,
+                cluster_uri,
+                preset_version,
+                tools,
+                allow_args,
+                deny_arg_prefixes,
+                access,
+                description,
+                profile,
+                command,
+            } = *args;
             let profile = Profile::open(&profile.name)?;
             let access = access.unwrap_or(if workiq {
                 Access::ReadOnly
             } else {
                 Access::Full
             });
+            let arg_rules = allow_args
+                .iter()
+                .map(|def| ArgRule::parse_allow(def))
+                .chain(
+                    deny_arg_prefixes
+                        .iter()
+                        .map(|def| ArgRule::parse_deny_prefix(def)),
+                )
+                .collect::<Result<Vec<_>>>()?;
             let offer = McpOffer {
                 share: share.clone(),
                 name: name.clone(),
                 access,
                 tools,
                 description: description.unwrap_or_default(),
+                arg_rules,
                 replace: true,
             };
             let (server, _) = if workiq {
@@ -5980,6 +6033,13 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                         Ok(server)
                     })
                 })?
+            } else if azure_data_explorer {
+                let preset = McpPreset::azure_data_explorer(
+                    preset_version.as_deref(),
+                    cluster_uri.as_deref(),
+                )?;
+                let server = preset.server(&offer.tools)?;
+                profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))?
             } else if let Some(plugin) = plugin {
                 let store = profile.plugins();
                 let p = store.get(&plugin)?;
@@ -6019,6 +6079,13 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                     format!("Peers ask for it with mcp={name} in a plan step.")
                 }
             );
+            print_rules(&format!("{share}/{name}"), &server);
+            if let Some(preset) = &server.preset {
+                println!("  {:<20} preset: {preset}", format!("{share}/{name}"));
+                println!(
+                    "It runs here with your Azure sign-in (Azure CLI, VS Code, Azure PowerShell or Windows SSO), so tasks' calls get your access to the clusters (Viewer or more on a database to read it), and needs Node.js 18+ for npx: `proofkin doctor` checks both. Claude and Copilot tasks can use it; Codex tasks can't (it has argument rules)."
+                );
+            }
         }
         McpCommand::Import {
             file,
@@ -6067,6 +6134,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                         access,
                         tools: Vec::new(),
                         description: String::new(),
+                        arg_rules: Vec::new(),
                         replace,
                     };
                     let server = shares
@@ -6090,6 +6158,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                     server.describe(),
                     tools_text(&server.tools)
                 );
+                print_rules(&format!("{share}/{name}"), &server);
             }
         }
         McpCommand::List { profile } => {
@@ -6116,6 +6185,10 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                     if !server.description.is_empty() {
                         println!("  {:<20} {}", "", server.description);
                     }
+                    if let Some(preset) = &server.preset {
+                        println!("  {:<20} preset: {preset}", "");
+                    }
+                    print_rules("", server);
                 }
             }
         }
@@ -6148,6 +6221,13 @@ fn run_mcp(command: McpCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prints a server's argument rules, one a line, as its owner gives them.
+fn print_rules(label: &str, server: &proofkin::mcp::McpServer) {
+    for rule in &server.arg_rules {
+        println!("  {label:<20} rule: {rule}");
+    }
 }
 
 /// Fills values a server template needs, not given with --set, from environment

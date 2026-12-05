@@ -13,9 +13,23 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     cancelled.push(message.cancel);
     return;
   }
+  // FAKE_BRIDGE_FEATURES: what it says it can do; unset, it answers like a bridge from
+  // before the question.
+  if (message.features !== undefined) {
+    const features = process.env.FAKE_BRIDGE_FEATURES;
+    const answer = features === undefined
+      ? { id: message.id, ok: false, error: "unknown provider: undefined" }
+      : { id: message.id, ok: true, text: features };
+    process.stdout.write(JSON.stringify(answer) + "\n");
+    return;
+  }
   const { id, provider, prompt, access, cwd, model, effort } = message;
   if (prompt === "exit") process.exit(0);
   if (prompt === "hang") return;
+  if (prompt === "mcp") {
+    process.stdout.write(JSON.stringify({ id, ok: true, text: JSON.stringify(message.mcp ?? {}) }) + "\n");
+    return;
+  }
   if (prompt === "spawn background sleep") {
     const reply = (result) => process.stdout.write(JSON.stringify({ id, ...result }) + String.fromCharCode(10));
     const child = process.platform === "win32"

@@ -26,6 +26,7 @@ pub mod keep_awake;
 pub mod knowledge;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_preset;
 pub mod models;
 pub mod ops;
 pub mod plan;

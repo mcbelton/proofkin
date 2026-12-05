@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::github::{Repo, default_host, valid_repo_slug};
 use crate::llm::Access;
-use crate::mcp::McpServer;
+use crate::mcp::{ArgRule, McpServer};
 use crate::profile::validate_name;
 
 /// Name of the built-in share (the profile's `.proofkin-data` folder).
@@ -168,6 +168,8 @@ pub struct McpOffer {
     pub tools: Vec<String>,
     /// What it is for (peers see it).
     pub description: String,
+    /// Rules on its tools' arguments, besides those the server comes with.
+    pub arg_rules: Vec<ArgRule>,
     /// Replace a server the share offers under that name.
     pub replace: bool,
 }
@@ -428,8 +430,9 @@ impl ShareStore {
     }
 
     /// Offers the server `make` returns for the share's folder as `offer.name`, with
-    /// the offer's access, tools (none: the server's own list) and description.
-    /// Fails if the share offers that name already, unless `offer.replace`.
+    /// the offer's access, tools (none: the server's own list), description and argument
+    /// rules (added to the server's own). Fails if the share offers that name already,
+    /// unless `offer.replace`, or if a rule is on a tool the server doesn't offer.
     pub fn offer_mcp(
         &mut self,
         offer: &McpOffer,
@@ -451,6 +454,9 @@ impl ShareStore {
             server.tools = offer.tools.clone();
         }
         server.description = offer.description.trim().to_owned();
+        server.add_rules(&offer.arg_rules);
+        server.validate(&offer.name)?;
+        server.check_rules_on_allowed_tools(&offer.name)?;
         self.add_mcp(&offer.share, &offer.name, server.clone())?;
         Ok(server)
     }
@@ -473,6 +479,10 @@ impl ShareStore {
             .with_context(|| format!("'{share}' offers no MCP server named '{name}'"))?;
         let mut changed = server.clone();
         change(&mut changed)?;
+        // A built-in server's tools keep the rules they need.
+        if let Some(preset) = changed.preset.clone() {
+            changed.add_rules(&preset.rules(&changed.tools));
+        }
         changed.validate(name)?;
         *server = changed;
         Ok(())

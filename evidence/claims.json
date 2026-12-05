@@ -1404,6 +1404,35 @@
       "live": ["the MCP server ran only the tool its owner allowed"]
     },
     {
+      "id": "MCP-4",
+      "area": "security",
+      "claim": "An owner can allow an MCP server's tool only for given argument values (--allow-arg TOOL:ARG=VALUE[,VALUE…]) or refuse values that start with a prefix past blank lines and // comments (--deny-arg-prefix TOOL:ARG=PREFIX). The rules are saved with the server, shown by mcp add and mcp list, kept by mcp import when it can express them (it notes the rest), and checked before a call reaches the server: Copilot's pre-tool hook and permission handler and the Claude bridge's tool policy deny a call that breaks a rule, naming the rule, while calls that meet them reach the server unchanged. A provider or bridge that can't check them never gets a server that has them: Codex tasks and Claude bridges from before the rules are refused, saying why.",
+      "tests": [
+        "lib::mcp::argument_rules_are_parsed_validated_saved_and_given_to_the_providers",
+        "lib::mcp::argument_rules_refuse_calls_that_break_them_and_pass_the_rest",
+        "lib::mcp::importing_keeps_the_argument_rules_proofkin_can_express_and_notes_the_rest",
+        "lib::llm::copilot::copilot_calls_that_break_argument_rules_never_reach_the_mcp_server",
+        "bridge::claude_calls_that_break_argument_rules_never_reach_the_mcp_server",
+        "bridge::a_bridge_that_cant_enforce_argument_rules_never_gets_a_server_with_them",
+        "bridge::the_bridge_says_it_checks_argument_rules",
+        "factory::mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them"
+      ]
+    },
+    {
+      "id": "MCP-5",
+      "area": "security",
+      "claim": "mcp add --azure-data-explorer offers Azure Data Explorer to a folder's tasks in one command: it runs npx -y @azure/mcp@V server start --namespace kusto --mode all --read-only (V defaults to the tested 4.0.0-beta.11; --version changes it), allows kusto_cluster_list, kusto_cluster_get, kusto_database_list, kusto_table_list, kusto_table_schema, kusto_sample and kusto_query, and adds argument rules: kusto_query refuses KQL management commands (a query starting with .), and with --cluster-uri every tool that takes cluster-uri must be given that cluster. Such a call never reaches the server. The server stays what the preset makes (its command, version, listed tools and rules can't be edited away), mcp list and the web UI's MCP server form name the preset, its version and its rules, and doctor says whether Node.js 18+/npx and an Azure sign-in (az account show) are ready without printing tokens.",
+      "tests": [
+        "lib::mcp_preset::the_azure_data_explorer_preset_runs_the_pinned_read_only_kusto_server_with_its_rules",
+        "lib::mcp_preset::a_preset_server_changed_away_from_what_it_makes_is_refused",
+        "lib::mcp_preset::the_azure_data_explorer_rules_refuse_management_commands_and_other_clusters",
+        "lib::mcp_preset::doctor_says_whether_npx_and_an_azure_sign_in_are_ready_and_never_prints_tokens",
+        "lib::llm::copilot::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
+        "factory::mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it",
+        "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules"
+      ]
+    },
+    {
       "id": "SCH-1",
       "area": "squads",
       "claim": "Plans and playbooks run on their own at set times (every N minutes, hours or days, daily, on weekdays or given days, in local time) while the agent runs: due schedules start without overlapping themselves, a run missed while the agent was off runs once when it starts (when its peers are back), and each run is a saved evidence run whose verdict is recorded; schedules are managed from the CLI and the web UI (add, pause, resume, run now, delete).",

@@ -1722,6 +1722,8 @@ pub fn refresh_offers(
             fresh.description = def.description.clone();
             fresh.paused = def.paused;
             fresh.plugin_off = def.plugin_off;
+            // The owner's rules stay, with any the updated plugin adds.
+            fresh.add_rules(&def.arg_rules);
             if !fresh.same_connection(def) {
                 fresh.paused = true;
                 changes.lines.push(format!(

@@ -1,7 +1,12 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::Path;
 
 use proofkin::llm::Bridge;
+use proofkin::llm::bridge::ARG_RULES_FEATURE;
+use proofkin::mcp::{ArgRule, McpServer};
 use proofkin::{Access, LlmTask, Provider};
+use serde_json::{Value, json};
 
 fn fake_bridge() -> Bridge {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_bridge.mjs");
@@ -166,5 +171,236 @@ fn codex_questions_ignore_user_config_without_changing_tasks() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The fake Dev Box and Data Explorer MCP server of tests/fixtures/args_mcp.mjs, recording
+/// each call it receives in `log`, with argument rules on its tools.
+fn ruled_server(log: &Path) -> McpServer {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("tests/fixtures/args_mcp.mjs");
+    let mut server = McpServer::local("node", vec![script.display().to_string()]);
+    server
+        .env
+        .insert("ARGS_MCP_LOG".into(), log.display().to_string());
+    server.tools = [
+        "devbox_resource",
+        "devbox_action",
+        "task_resource",
+        "kusto_query",
+    ]
+    .map(String::from)
+    .to_vec();
+    let allow = [
+        "devbox_resource:operation=read",
+        "devbox_action:action=start,stop",
+        "task_resource:operation=listTasks,getTaskLog,listTaskDefinitions,validateTasks",
+    ];
+    let deny = ["kusto_query:query=.drop", "kusto_query:query=.set"];
+    let rules: Vec<ArgRule> = allow
+        .iter()
+        .map(|def| ArgRule::parse_allow(def).unwrap())
+        .chain(
+            deny.iter()
+                .map(|def| ArgRule::parse_deny_prefix(def).unwrap()),
+        )
+        .collect();
+    server.add_rules(&rules);
+    server.validate("devbox").unwrap();
+    server.check_rules_on_allowed_tools("devbox").unwrap();
+    server
+}
+
+/// The calls the fake server received: `(tool, arguments)`.
+fn received(log: &Path) -> Vec<(String, Value)> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let call: Value = serde_json::from_str(line).unwrap();
+            (
+                call["name"].as_str().unwrap().to_owned(),
+                call["arguments"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn claude_calls_that_break_argument_rules_never_reach_the_mcp_server() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.jsonl");
+    let server = ruled_server(&log);
+    let allowed = [
+        (
+            "devbox_resource",
+            json!({"operation": "read", "name": "box-1"}),
+        ),
+        (
+            "devbox_action",
+            json!({"action": " start ", "name": "box-1"}),
+        ),
+        ("devbox_action", json!({"action": "stop", "name": "box-1"})),
+        (
+            "task_resource",
+            json!({"operation": "listTasks", "name": "box-1"}),
+        ),
+        (
+            "kusto_query",
+            json!({"query": "// .drop isn't run\nStormEvents | take 1"}),
+        ),
+        ("kusto_query", json!({"database": "Samples"})),
+    ];
+    let refused = [
+        (
+            "devbox_resource",
+            json!({"operation": "delete", "name": "box-1"}),
+            "--allow-arg devbox_resource:operation=read: operation is \"delete\"",
+        ),
+        (
+            "devbox_resource",
+            json!({"name": "box-1"}),
+            "--allow-arg devbox_resource:operation=read: the call has no argument \"operation\"",
+        ),
+        (
+            "devbox_action",
+            json!({"action": "repair", "name": "box-1"}),
+            "--allow-arg devbox_action:action=start,stop: action is \"repair\"",
+        ),
+        (
+            "devbox_action",
+            json!({"action": "start", "ACTION": "restart"}),
+            "action is \"restart\"",
+        ),
+        (
+            "task_resource",
+            json!({"operation": "runTasks", "tasks": ["echo hello"]}),
+            "operation is \"runTasks\"",
+        ),
+        (
+            "kusto_query",
+            json!({"query": "\n  .drop table StormEvents"}),
+            "--deny-arg-prefix kusto_query:query=.drop: query starts with \".drop\"",
+        ),
+        (
+            "kusto_query",
+            json!({"query": "// tidy up\r\n.SET-OR-APPEND T <| T"}),
+            "--deny-arg-prefix kusto_query:query=.set: query starts with \".set\"",
+        ),
+    ];
+    let call = |tool: &str, args: &Value| json!([format!("mcp__devbox__{tool}"), args]);
+    let calls: Vec<Value> = allowed
+        .iter()
+        .map(|(tool, args)| call(tool, args))
+        .chain(refused.iter().map(|(tool, args, _)| call(tool, args)))
+        .chain([call("schedule_resource", &json!({"action": "listAll"}))])
+        .collect();
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_mcp_rules.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .env("RULED_MCP", server.to_json().to_string())
+        .env("CALLS", Value::from(calls).to_string())
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outcomes: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outcomes.len(), allowed.len() + refused.len() + 1);
+    for (outcome, (tool, _)) in outcomes.iter().zip(&allowed) {
+        let ran = outcome["ran"].as_str();
+        assert!(
+            ran.is_some_and(|r| r.starts_with(&format!("ran {tool} "))),
+            "{outcome}"
+        );
+    }
+    for (outcome, (_, _, why)) in outcomes[allowed.len()..].iter().zip(&refused) {
+        let denied = outcome["denied"].as_str().unwrap_or_default();
+        assert!(
+            denied.starts_with("denied by proofkin: MCP server devbox: "),
+            "{outcome}"
+        );
+        assert!(denied.contains(why), "{denied} names {why}");
+    }
+    // A tool outside the server's list isn't offered at all.
+    assert_eq!(outcomes.last().unwrap()["denied"], "not pre-approved");
+    // The server received only the calls the rules allow, with their arguments unchanged.
+    let expected: Vec<(String, Value)> = allowed
+        .iter()
+        .map(|(tool, args)| (tool.to_string(), args.clone()))
+        .collect();
+    assert_eq!(received(&log), expected);
+}
+
+fn bridge_with(features: Option<&str>) -> Bridge {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_bridge.mjs");
+    let env = features
+        .map(|f| ("FAKE_BRIDGE_FEATURES".to_owned(), OsString::from(f)))
+        .into_iter()
+        .collect();
+    Bridge::spawn_node(&script, env).expect("node must be installed to run bridge tests")
+}
+
+#[tokio::test]
+async fn a_bridge_that_cant_enforce_argument_rules_never_gets_a_server_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let ruled = BTreeMap::from([("devbox".to_owned(), ruled_server(&dir.path().join("log")))]);
+    let mut plain_server = ruled["devbox"].clone();
+    plain_server.arg_rules.clear();
+    let plain = BTreeMap::from([("devbox".to_owned(), plain_server)]);
+    let ask = |provider| LlmTask::new(provider, "mcp");
+    let cwd = Path::new(".");
+
+    // A bridge from before the rules doesn't say it checks them.
+    let old = bridge_with(None);
+    assert!(old.features().await.unwrap().is_empty());
+    let err = old
+        .run_with(&ask(Provider::Claude), cwd, Access::ReadOnly, &ruled)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("MCP server 'devbox' has argument rules") && err.contains("proofkin setup"),
+        "{err}"
+    );
+    // Servers without rules still go to it.
+    let given = old
+        .run_with(&ask(Provider::Claude), cwd, Access::ReadOnly, &plain)
+        .await
+        .unwrap();
+    assert!(given.output.contains("\"devbox\""), "{}", given.output);
+
+    // Codex tasks can't check them, whatever the bridge.
+    let new = bridge_with(Some(ARG_RULES_FEATURE));
+    let err = new
+        .run_with(&ask(Provider::Codex), cwd, Access::ReadOnly, &ruled)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("codex tasks can't enforce"), "{err}");
+
+    // A bridge that checks them gets the server with its rules.
+    let given = new
+        .run_with(&ask(Provider::Claude), cwd, Access::ReadOnly, &ruled)
+        .await
+        .unwrap();
+    let given: Value = serde_json::from_str(&given.output).unwrap();
+    assert_eq!(
+        given["devbox"]["argRules"].as_array().map(Vec::len),
+        Some(5)
+    );
+}
+
+#[tokio::test]
+async fn the_bridge_says_it_checks_argument_rules() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("bridge/index.mjs");
+    let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+    let features = bridge.features().await.unwrap();
+    assert!(
+        features.iter().any(|f| f == ARG_RULES_FEATURE),
+        "{features:?}"
     );
 }

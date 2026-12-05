@@ -277,6 +277,7 @@ impl Gateway {
         server.tools = tools.clone();
         server.access = def.access;
         server.description = def.description.clone();
+        server.arg_rules = def.arg_rules.clone();
         // The model's MCP client waits for a change's sign-off, and then for the change.
         server.timeout_secs = sign_off
             .as_ref()

@@ -113,6 +113,36 @@ fn report(ok: bool, what: &str, detail: impl AsRef<str>) -> bool {
     ok
 }
 
+/// Reports whether the built-in Azure Data Explorer MCP server can start here: Node.js 18+
+/// with npx, and an Azure sign-in (`az account show`, if the Azure CLI is installed). Only
+/// the account's user and subscription names are printed, never a token. Optional unless a
+/// profile offers the server.
+async fn azure_data_explorer_ready() {
+    use crate::mcp_preset::{AzAccount, any_preset, npx_ready};
+    let offered = Profile::list().unwrap_or_default().iter().any(|name| {
+        Profile::open(name)
+            .and_then(|p| p.shares())
+            .is_ok_and(|store| any_preset(store.shares.iter().flat_map(|s| s.mcp.values())))
+    });
+    let note = |ok: bool, detail: String| {
+        if ok || offered {
+            detail
+        } else {
+            format!("optional; for --azure-data-explorer: {detail}")
+        }
+    };
+    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
+    let npx = on_path("npx").and_then(|npx| tool_version(&npx, "--version"));
+    let (ok, detail) = npx_ready(node.as_deref(), npx.as_deref());
+    report(ok, "npx (Data Explorer)", note(ok, detail));
+    let account = match on_path("az") {
+        Some(az) => AzAccount::check(&az).await,
+        None => AzAccount::NoCli,
+    };
+    let (ok, detail) = account.report();
+    report(ok, "Azure sign-in", note(ok, detail));
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 pub async fn doctor(bridge: &Path) -> Result<bool> {
     println!(
@@ -156,6 +186,7 @@ pub async fn doctor(bridge: &Path) -> Result<bool> {
             "optional; for claude/codex: install Node.js 18+, then proofkin setup",
         ),
     };
+    azure_data_explorer_ready().await;
     let bridge_ok = bridge.is_file()
         && bridge
             .parent()
