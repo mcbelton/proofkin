@@ -942,6 +942,10 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
+| `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
+| `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
+| `proofkin kb lesson useful\|not-useful\|unmark ID --profile P` | Mark a planning lesson useful (read even when contradicted) or not useful (no longer read), or take that back |
+| `proofkin kb lesson pin\|unpin ID --profile P` | Pin a planning lesson (always read, first), or unpin it |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -1438,19 +1442,54 @@ When a plan finishes without being cancelled, the boss's own model writes up to 
 one-line suggestions for future plans. It asks at medium reasoning when the default model
 allows it, and at the usual default effort otherwise. The model sees runtime facts: which
 peers ran the steps, how long they took, why attempts ended, check results and times, sign-off
-rounds and notes, and moves between squad members. It never sees step output, check output or
-Microsoft 365 content. Failure reasons are redacted and limited to 300 characters; notes from
-sign-offs on marked work are left out.
+rounds and notes, and moves between squad members. It also sees each step's kind and what its
+time measures (a `pr` step's time is GitHub CI, review and merge, and it has no checks of its
+own), the model and reasoning effort the step asked for and ran with, its `timeout=`, attempts
+stopped by the model's time limit, time spent waiting for a task or check slot, a pull
+request's CI rounds with the names of the failing checks, its conflict and review rounds, work
+taken up again after the agent restarted, and whether the run resumes an earlier one (and
+which automatic try it is). It never sees step output, check output or Microsoft 365 content.
+Failure reasons are redacted and limited to 300 characters; notes from sign-offs on marked
+work are left out. The model is asked for lessons a plan can act on (step size and order,
+peers, models and effort, checks, attempts and time limits, sign-offs), not about CI's own
+speed.
+
+The model also sees the lessons the drafter reads, with their ids, and says which ones the
+run confirms or contradicts. Each lesson keeps those counts after its id
+(`lesson:ID confirmed:N contradicted:M`); a run counts once for a lesson, even if its
+retrospective runs again after a restart. The drafter, and later retrospectives, leave out a
+lesson contradicted more often than confirmed, unless you marked it useful or pinned it.
 
 New lessons appear at the end of the run's report under **Lessons** and go into the
 **Knowledge** topic `plan-lessons`, with the run's id and date. The run is saved before
 the model is asked, so stopping the agent while it writes them keeps the run's evidence.
 The model has up to five minutes to answer. If the lessons can't be saved, the feed says so.
 A lesson already there
-(ignoring case and punctuation) isn't added twice. The topic keeps the newest 50 and
+(ignoring case and punctuation) isn't added twice. The topic keeps the newest 50 (never pushing out a pinned lesson or one you added) and
 retains Microsoft 365 sensitivity labels from the runs, so a step's `context=` only
 shares it with recipients who may have those labels, as with `save=`. The drafter
-reads the newest 20 as advice; they don't change the plan check.
+reads up to 20 as advice: pinned lessons first, then the most confirmed, then the newest,
+leaving out those you marked not useful and those contradicted more often than confirmed
+(unless you marked them useful). They don't change the plan check.
+
+You have the last word on the lessons. Open `plan-lessons` in **Knowledge**: each lesson
+shows the run that taught it (or that you added it), how often later runs confirmed and
+contradicted it, and whether the drafter reads it. **Useful** keeps it read even when runs
+contradict it; **Not useful** stops the drafter reading it; **Pin** has it always read,
+before the others (pinning takes back Not useful, and Not useful unpins). Press a pressed
+button again to take it back. **Add lesson** takes one in your own words, one line of at most
+300 characters; runs then confirm or contradict it like the others. The dialog follows
+[the UX guidelines](docs/ux-guidelines.md): the buttons are toggles a screen reader hears as
+pressed or not, named for their lesson, keep the focus and say *Saving…* while they save;
+the field has its label above and hint below, errors show inline in the agent's words
+keeping what you typed, and the colors meet WCAG AA in both themes. The page needs the topic
+to open it, so the first lesson of a profile without one comes from a run or from
+`proofkin kb lesson add`. In the terminal, `proofkin kb lesson list --profile P` shows the
+same, and `add`, `useful`, `not-useful`, `unmark`, `pin` and `unpin` do the same changes
+(the page uses `PUT /api/kb/plan-lessons/{id}` with `{"feedback": "useful" | "not_useful" |
+"none"}` or `{"pinned": true | false}`, and `POST /api/kb/plan-lessons` with `{"text": ...}`,
+with its access token). Marks are kept after the lesson's id, as `useful`, `not-useful` and
+`pinned`.
 
 Add `retro: off` to a plan to skip that run's retrospective, or use
 `proofkin plans retro off --profile P` to stop writing lessons for that profile (`on`
@@ -1555,7 +1594,9 @@ makes the next feature wait for that pull request to merge.
   - whether Work IQ is signed in and changes are on;
   - the main tracker and, if linked, the tasks tracker's repository and visibility;
   - the playbooks, including `brief` as an example of work outside a code repository.
-- **Lessons from earlier runs:** the newest 20 planning lessons, as external content.
+- **Lessons from earlier runs:** up to 20 planning lessons, pinned ones first, then the most
+  confirmed, then the newest, leaving out those marked not useful and those contradicted more
+  often than confirmed (unless marked useful), as external content.
   They advise the draft without granting access or changing the plan check.
 - Never file contents, other knowledge text, tokens, Microsoft 365 content or past step results. The
   model works read-only in an empty folder with no tools, as a [factory](#the-agent-factory)
@@ -4059,8 +4100,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   token). The confirmation names the topic and its size, and the
   [stand-in](#stand-in) topics that answer from it: one with no other knowledge and no MCP
   tools then only takes messages until you change it, and the toast says so again. The
-  list redraws without the topic. `plan-lessons` keeps **Delete lesson** for each lesson
-  and also has **Delete topic**, which deletes them all.
+  list redraws without the topic. `plan-lessons` shows each lesson's counts, with
+    **Useful**, **Not useful**, **Pin** and **Delete lesson**, and **Add lesson** for your own
+    (see [Plans learn from their runs](#plans-learn-from-their-runs)); it also has
+    **Delete topic**, which deletes them all.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
   a link to the evidence run), and Run now, Pause/Resume, Edit and Delete.
 - **Plugins & tools**: import [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together)

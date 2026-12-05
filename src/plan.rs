@@ -6194,6 +6194,7 @@ pub(crate) async fn run_plan_reporting(
                     states.insert(step.id.clone(), state);
                     let (id, timeout) = (step.id.clone(), step.timeout);
                     ctx.retro.started(&id, &peer_name);
+                    ctx.retro.resumed(&id);
                     running.spawn(async move { (id, peer_name, within(timeout, work).await) });
                     continue;
                 }

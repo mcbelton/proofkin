@@ -387,9 +387,12 @@ fn read_durations(path: &Path) -> Result<Durations> {
     }
 }
 
+/// How a check's progress starts saying it waits for a check slot (see [`waiting_text`]).
+pub(crate) const WAITING: &str = "waiting for a check slot";
+
 pub(crate) fn waiting_text(running: usize) -> String {
     let checks = if running == 1 { "check" } else { "checks" };
-    format!("waiting for a check slot on this machine ({running} {checks} running)")
+    format!("{WAITING} on this machine ({running} {checks} running)")
 }
 
 fn slot_path(dir: &Path, number: usize) -> PathBuf {

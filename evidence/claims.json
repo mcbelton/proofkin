@@ -1139,7 +1139,7 @@
     {
       "id": "PLAN-7",
       "area": "plans",
-      "claim": "After a plan finishes without being cancelled, whatever its verdict, the boss's own drafting model in an empty read-only folder is given only run facts (steps and their peers and times, attempt outcomes and timed check results, sign-off rounds and notes, squad moves, and verdict). The retrospective asks at medium reasoning effort when the model allows it, otherwise at the usual default effort. Step and check output and Microsoft 365 content stay out; failure reasons are redacted and limited to 300 characters. Up to five one-line lessons are added once to plan-lessons with the run id and date, deduplicated ignoring case and punctuation. The topic keeps the newest 50, keeps the run's Microsoft 365 labels like save=, and the run's report ends with the lines added. The drafter sees the newest 20 as external advice, with no change to the plan check. retro: off disables it for a run; proofkin plans retro off disables it for the profile. A profile without a model skips retrospectives with one notice. The run is saved before its model is asked, and again with the lessons, so stopping the agent meanwhile keeps the run's evidence. The Knowledge panel lists plan-lessons and an owner can delete one lesson from the panel or with kb remove plan-lessons --lesson ID.",
+      "claim": "After a plan finishes without being cancelled, whatever its verdict, the boss's own drafting model in an empty read-only folder is given only run facts (steps and their peers and times, attempt outcomes and timed check results, sign-off rounds and notes, squad moves, and verdict). The retrospective asks at medium reasoning effort when the model allows it, otherwise at the usual default effort. Step and check output and Microsoft 365 content stay out; failure reasons are redacted and limited to 300 characters. Up to five one-line lessons are added once to plan-lessons with the run id and date, deduplicated ignoring case and punctuation. The topic keeps the newest 50, keeps the run's Microsoft 365 labels like save=, and the run's report ends with the lines added. With no counts or marks, the drafter sees the newest 20 as external advice, with no change to the plan check. retro: off disables it for a run; proofkin plans retro off disables it for the profile. A profile without a model skips retrospectives with one notice. The run is saved before its model is asked, and again with the lessons, so stopping the agent meanwhile keeps the run's evidence. The Knowledge panel lists plan-lessons and an owner can delete one lesson from the panel or with kb remove plan-lessons --lesson ID.",
       "tests": [
         "lib::retro::facts_keep_timings_moves_and_sign_off_rounds_but_no_outputs_and_cut_and_redact_errors",
         "lib::retro::microsoft_365_content_is_not_in_the_model_prompt_but_its_labels_mark_the_topic",
@@ -1152,6 +1152,28 @@
         "ui::the_plan_editor_keeps_plans_valid",
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks",
         "plan_draft::plans_retro_toggles_the_profile_and_kb_remove_can_delete_one_lesson"
+      ]
+    },
+    {
+      "id": "PLAN-RETRO-1",
+      "area": "plans",
+      "claim": "A plan retrospective's facts give each step's kind and what its time means (a pull request step's time is GitHub CI, review and merge, and it has no checks of its own), the model and reasoning effort it asked for and ran with, its time limit, attempts stopped by the model's time limit, time waiting for a task or check slot, a pull request step's CI rounds with the failing checks' names, conflict rounds and review rounds, work taken up again after the agent restarted, and whether the run resumes an earlier one and which automatic try it is; still no step, check or round output and no Microsoft 365 content. The prompt shows the lessons the drafter reads with their IDs and asks for new lessons a plan can act on (step size and order, peers, models and effort, checks, attempts and time limits, sign-offs), not about CI's own speed, plus the IDs this run confirms or contradicts. Each lesson keeps those counts in plan-lessons; a run counts once per lesson, even when its retrospective runs again after a restart, and only for lessons it was shown. The drafter, and the next retrospective, leave out a lesson contradicted more often than confirmed.",
+      "tests": [
+        "lib::retro::facts_give_kinds_models_time_limits_pr_rounds_slot_waits_and_resumes_not_outputs",
+        "lib::retro::a_run_counts_once_as_confirming_or_contradicting_each_lesson_it_was_shown",
+        "lib::retro::a_lesson_contradicted_more_often_than_confirmed_is_not_read_by_the_drafter"
+      ]
+    },
+    {
+      "id": "PLAN-RETRO-2",
+      "area": "plans",
+      "claim": "The owner has a say on planning lessons (issue #928). The drafter reads up to 20: pinned ones first, then the most confirmed, then the newest, leaving out those the owner marked not useful and those contradicted more often than confirmed unless marked useful or pinned; the next retrospective is shown the same lessons. In the Knowledge panel's plan-lessons dialog each lesson shows where it came from (a run, or added by you), how often later runs confirmed and contradicted it and whether the drafter reads it, with Useful, Not useful (the drafter stops reading it) and Pin (always read, first) as toggles and Delete lesson; Add lesson takes one in the owner's words, one line of at most 300 characters, refusing an empty or repeated one in plain words. Not useful unpins a lesson and pinning takes back Not useful. PUT /api/kb/plan-lessons/{id} and POST /api/kb/plan-lessons answer 401 without the access token, 400 for a bad body, 404 for a lesson that is gone, and the lessons with their counts and what the drafter does with each. proofkin kb lesson list, add, useful, not-useful, unmark, pin and unpin do the same in the terminal. Retrospectives keep the owner's marks and pins, and the 50 kept lessons never push out pinned ones or the owner's own. The toggles keep the focus and say Saving… while they save, errors show inline in the server's words keeping what was typed, and the dialog's text meets WCAG AA contrast in the light and dark themes.",
+      "tests": [
+        "lib::retro::the_drafter_reads_twenty_pinned_first_then_most_confirmed_then_newest_skipping_not_useful",
+        "lib::retro::owner_lessons_marks_and_pins_survive_retrospectives_and_past_fifty",
+        "ui::plan_lessons_take_useful_not_useful_pins_and_new_lessons_only_with_the_token",
+        "ui::plan_lessons_dialog_shows_counts_and_takes_feedback_pins_and_new_lessons",
+        "plan_draft::kb_lesson_lists_counts_and_adds_marks_and_pins_lessons"
       ]
     },
     {

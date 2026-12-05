@@ -4732,34 +4732,117 @@ async function openSkill(name) {
   }
 }
 
+/** The lessons of plan-lessons in the run dialog's `report`, newest first, as GET
+ * /api/kb/plan-lessons answered them (`lessons`, kept up to date for Delete topic's count):
+ * each with where it came from, how often later runs confirmed and contradicted it and
+ * whether the drafter reads it, and Useful, Not useful, Pin (toggles) and Delete lesson.
+ * Above them, Add lesson takes one in the owner's words. Changes redraw the lessons in
+ * place, keeping the focus where it was. */
 function showPlanLessons(report, lessons) {
+  const reading = {
+    reads: "The drafter reads it.",
+    pinned: "Pinned: the drafter always reads it, before the others.",
+    not_useful: "You marked it not useful: the drafter doesn't read it.",
+    contradicted: "Contradicted more often than confirmed: the drafter doesn't read it until you mark it useful or pin it.",
+    beyond_limit: "The drafter doesn't read it now: it reads 20, pinned ones first, then the most confirmed and the newest.",
+  };
+  const counts = (l) => (l.confirmed || l.contradicted
+    ? `Confirmed by ${nOf(l.confirmed, "later run")}, contradicted by ${nOf(l.contradicted, "later run")}.`
+    : "No later run has confirmed or contradicted it yet.");
   const empty = el("p", { class: "muted small", text: "No planning lessons kept." });
-  empty.hidden = lessons.length > 0;
-  const error = el("p", { class: "form-error", role: "alert" });
-  const list = el("ul", {}, lessons.map((lesson) => {
-    const date = Date.parse(lesson.date.replace(" ", "T") + "Z");
-    const source = `Run ${lesson.run}${Number.isFinite(date) ? ` · ${stamp(date)}` : ""}`;
+  const error = el("p", { class: "form-error lesson-error", role: "alert" });
+  const list = el("ul", { class: "lesson-list", role: "list" });
+  const shown = new Map();
+  const toggle = (text, about) => el("button", {
+    type: "button", class: "btn small", text, "aria-pressed": "false", "aria-label": `${text}: ${about}`,
+  });
+
+  /** The lessons as the agent answered them now: rows update in place, new ones go first. */
+  const sync = (fresh) => {
+    lessons.splice(0, lessons.length, ...fresh);
+    const ids = new Set(fresh.map((l) => l.id));
+    for (const [id, item] of shown) {
+      if (ids.has(id)) continue;
+      item.row.remove();
+      shown.delete(id);
+    }
+    for (const lesson of [...fresh].reverse()) {
+      const item = shown.get(lesson.id);
+      if (item) item.update(lesson);
+      else list.prepend(lessonRow(lesson).row);
+    }
+    empty.hidden = fresh.length > 0;
+  };
+
+  function lessonRow(lesson) {
     const about = lesson.text.length > 60 ? `${lesson.text.slice(0, 60)}…` : lesson.text;
+    const source = el("p", { class: "muted small" });
+    const said = el("p", { class: "muted small" });
+    const useful = toggle("Useful", about);
+    const notUseful = toggle("Not useful", about);
+    const pin = toggle("Pin", about);
     const remove = el("button", {
       type: "button", class: "btn small", text: "Delete lesson", "aria-label": `Delete lesson: ${about}`,
     });
-    const row = el("li", {}, el("p", { text: lesson.text }),
-      el("p", { class: "muted small", text: source }), remove);
+    const row = el("li", {}, el("p", { class: "lesson-text", text: lesson.text }), source, said,
+      el("div", { class: "lesson-actions", role: "group", "aria-label": `Your say on: ${about}` },
+        useful, notUseful, pin, remove));
+    const item = { row, lesson };
+    item.update = (fresh) => {
+      item.lesson = fresh;
+      const date = Date.parse(fresh.date.replace(" ", "T") + "Z");
+      const when = Number.isFinite(date) ? ` · ${stamp(date)}` : "";
+      source.textContent = `${fresh.by_owner ? "Added by you" : `Run ${fresh.run}`}${when}`;
+      said.textContent = [counts(fresh), reading[fresh.drafter]].filter(Boolean).join(" ");
+      useful.setAttribute("aria-pressed", String(fresh.feedback === "useful"));
+      notUseful.setAttribute("aria-pressed", String(fresh.feedback === "not_useful"));
+      pin.setAttribute("aria-pressed", String(Boolean(fresh.pinned)));
+    };
+    item.update(lesson);
+    shown.set(lesson.id, item);
+
+    const send = async (button, body) => {
+      if (button.disabled) return;
+      error.textContent = "";
+      const text = button.textContent;
+      button.disabled = true;
+      button.textContent = "Saving…";
+      try {
+        const res = await api(`/api/kb/plan-lessons/${encodeURIComponent(item.lesson.id)}`, {
+          method: "PUT", body: JSON.stringify(body),
+        });
+        sync(res.lessons);
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        button.disabled = false;
+        button.textContent = text;
+        if (report.contains(button) && focusLost()) button.focus();
+      }
+    };
+    useful.addEventListener("click", () =>
+      send(useful, { feedback: item.lesson.feedback === "useful" ? "none" : "useful" }));
+    notUseful.addEventListener("click", () =>
+      send(notUseful, { feedback: item.lesson.feedback === "not_useful" ? "none" : "not_useful" }));
+    pin.addEventListener("click", () => send(pin, { pinned: !item.lesson.pinned }));
     remove.onclick = async () => {
       if (!(await confirmDialog({
-        title: "Delete this lesson?", body: "The drafter will no longer read it. The original run report stays as it was.",
+        title: "Delete this lesson?",
+        body: `The drafter will no longer read it.${item.lesson.by_owner ? "" : " The original run report stays as it was."}`,
         confirm: "Delete lesson", danger: true,
       }))) return;
       error.textContent = "";
       remove.disabled = true;
       remove.textContent = "Deleting…";
       try {
-        await api(`/api/kb/plan-lessons/${encodeURIComponent(lesson.id)}`, { method: "DELETE" });
+        await api(`/api/kb/plan-lessons/${encodeURIComponent(item.lesson.id)}`, { method: "DELETE" });
         // Delete topic says how many lessons are left.
-        if (lessons.includes(lesson)) lessons.splice(lessons.indexOf(lesson), 1);
+        const at = lessons.findIndex((l) => l.id === item.lesson.id);
+        if (at >= 0) lessons.splice(at, 1);
+        shown.delete(item.lesson.id);
         if (report.contains(row)) {
           row.remove();
-          empty.hidden = list.childElementCount > 0;
+          empty.hidden = list.children.length > 0;
           $("#run-close").focus();
         }
       } catch (err) {
@@ -4771,9 +4854,56 @@ function showPlanLessons(report, lessons) {
         }
       }
     };
-    return row;
-  }));
-  report.replaceChildren(empty, list, error);
+    return item;
+  }
+
+  const input = el("input", {
+    type: "text", id: "lesson-new", maxlength: "300", autocomplete: "off",
+    "aria-describedby": "lesson-new-hint lesson-new-error",
+  });
+  const addError = el("p", { class: "form-error", id: "lesson-new-error", role: "alert" });
+  const add = el("button", { type: "submit", class: "btn small primary", text: "Add lesson" });
+  const submit = async (event) => {
+    event.preventDefault();
+    if (add.disabled) return;
+    addError.textContent = "";
+    input.removeAttribute("aria-invalid");
+    if (!input.value.trim()) {
+      addError.textContent = "Write the lesson first.";
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    add.disabled = true;
+    add.textContent = "Adding…";
+    try {
+      const res = await api("/api/kb/plan-lessons", { method: "POST", body: JSON.stringify({ text: input.value }) });
+      sync(res.lessons);
+      input.value = "";
+      toast("Added the lesson: the drafter reads it with the others");
+    } catch (err) {
+      addError.textContent = err.message;
+      input.setAttribute("aria-invalid", "true");
+    } finally {
+      add.disabled = false;
+      add.textContent = "Add lesson";
+      if (report.contains(input) && focusLost()) input.focus();
+    }
+  };
+  const form = el("form", { class: "lesson-add", novalidate: true, onsubmit: submit },
+    el("div", { class: "field" },
+      el("label", { for: "lesson-new", text: "New lesson" }),
+      input,
+      el("p", {
+        class: "muted small", id: "lesson-new-hint",
+        text: "One line in your own words, up to 300 characters, for the drafter to read with the lessons runs taught. Pin it to have it read first.",
+      }),
+      addError),
+    el("div", { class: "form-actions" }, add));
+
+  for (const lesson of lessons) list.append(lessonRow(lesson).row);
+  empty.hidden = lessons.length > 0;
+  report.replaceChildren(form, error, empty, list);
 }
 
 async function openTopic(topic) {

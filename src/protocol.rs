@@ -512,6 +512,10 @@ pub struct Progress {
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<String>,
+    /// For a pull request step: what kind of maintenance round just ended, for the plan's
+    /// retrospective. Sent with the round's progress only, never kept for a reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_round: Option<crate::retro::PullRound>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

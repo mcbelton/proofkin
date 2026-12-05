@@ -1563,8 +1563,14 @@ async fn start_inner(
         .route("/api/playbooks", get(list_playbooks))
         .route("/api/playbooks/{name}", post(render_playbook))
         .route("/api/kb/import/workiq", post(import_workiq))
-        .route("/api/kb/{topic}", get(kb_topic).delete(delete_topic))
-        .route("/api/kb/plan-lessons/{id}", delete(retro::delete_lesson))
+        .route(
+            "/api/kb/{topic}",
+            get(kb_topic).delete(delete_topic).post(retro::add_lesson),
+        )
+        .route(
+            "/api/kb/plan-lessons/{id}",
+            put(retro::change_lesson).delete(retro::delete_lesson),
+        )
         .route("/api/plans/check", post(check_plan))
         .route(
             "/api/plans/draft",

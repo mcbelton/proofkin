@@ -16029,6 +16029,224 @@ async fn delete_topic_confirms_with_the_stand_in_topics_and_redraws_the_knowledg
     agent.shutdown().await;
 }
 
+/// The lesson in `answer`'s lessons with `text`.
+fn lesson_said<'a>(answer: &'a Value, text: &str) -> &'a Value {
+    let lessons = answer["lessons"].as_array().unwrap();
+    let found = lessons.iter().find(|lesson| lesson["text"] == text);
+    found.unwrap_or_else(|| panic!("no lesson {text}: {answer}"))
+}
+
+/// plan-lessons takes the owner's say through the web UI's API, only with the access token:
+/// `PUT /api/kb/plan-lessons/{id}` marks a lesson Useful or Not useful or pins it, `POST
+/// /api/kb/plan-lessons` adds one in the owner's words; each answers the lessons with their
+/// counts and what the drafter does with each (`drafter`), as GET does. A bad body is refused
+/// with 400 in plain words, a lesson that is gone with 404; other topics take no lessons.
+#[tokio::test]
+async fn plan_lessons_take_useful_not_useful_pins_and_new_lessons_only_with_the_token() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let kb = profile.knowledge();
+    kb.write(
+        proofkin::retro::TOPIC,
+        concat!(
+            "- Keep checks small. (run `r1`, 2026-11-28 00:00:00 UTC) ",
+            "<!-- lesson:id confirmed:2 contradicted:0 -->\n",
+            "- Use one big step. (run `r2`, 2026-11-28 01:00:00 UTC) ",
+            "<!-- lesson:id confirmed:0 contradicted:1 -->\n",
+        ),
+        "",
+    )
+    .unwrap();
+    let topic = "/api/kb/plan-lessons";
+    let shown = standin_call(port, &token, "GET", topic, Value::Null, 200).await;
+    let small = lesson_said(&shown, "Keep checks small.");
+    assert_eq!(
+        (
+            &small["confirmed"],
+            &small["contradicted"],
+            &small["drafter"]
+        ),
+        (&json!(2), &json!(0), &json!("reads")),
+        "{shown}"
+    );
+    assert_eq!(small["run"], "r1");
+    assert_eq!(
+        (&small["by_owner"], &small["pinned"]),
+        (&json!(false), &json!(false))
+    );
+    let big = lesson_said(&shown, "Use one big step.");
+    assert_eq!(big["drafter"], "contradicted");
+    assert!(big["feedback"].is_null());
+    let small = format!("{topic}/{}", small["id"].as_str().unwrap());
+    let big = format!("{topic}/{}", big["id"].as_str().unwrap());
+
+    let before = kb.read(proofkin::retro::TOPIC).unwrap();
+    let useful = json!({ "feedback": "useful" });
+    let anonymous = call_ui(port, None, "PUT", &big, useful.clone()).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let mine = json!({ "text": "Give UI steps an hour." });
+    let anonymous = call_ui(port, None, "POST", topic, mine.clone()).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    assert_eq!(kb.read(proofkin::retro::TOPIC).unwrap(), before);
+
+    // Useful: the drafter reads it although later runs contradicted it.
+    let changed = standin_call(port, &token, "PUT", &big, useful, 200).await;
+    let said = lesson_said(&changed, "Use one big step.");
+    assert_eq!(
+        (&said["feedback"], &said["drafter"]),
+        (&json!("useful"), &json!("reads"))
+    );
+    assert_eq!(said["contradicted"], 1);
+    // Not useful: it isn't read; pinning takes that back, and it is read first.
+    let not_useful = json!({ "feedback": "not_useful" });
+    let changed = standin_call(port, &token, "PUT", &small, not_useful, 200).await;
+    let said = lesson_said(&changed, "Keep checks small.");
+    assert_eq!(
+        (&said["feedback"], &said["drafter"]),
+        (&json!("not_useful"), &json!("not_useful"))
+    );
+    let pin = json!({ "pinned": true });
+    let changed = standin_call(port, &token, "PUT", &small, pin, 200).await;
+    let said = lesson_said(&changed, "Keep checks small.");
+    assert_eq!(
+        (&said["pinned"], &said["drafter"]),
+        (&json!(true), &json!("pinned"))
+    );
+    assert!(said["feedback"].is_null(), "{changed}");
+    let none = json!({ "feedback": "none" });
+    let changed = standin_call(port, &token, "PUT", &big, none, 200).await;
+    assert_eq!(
+        lesson_said(&changed, "Use one big step.")["drafter"],
+        "contradicted"
+    );
+
+    let refused = [
+        (
+            json!({ "feedback": "great" }),
+            "feedback is useful, not_useful or none.",
+        ),
+        (
+            json!({ "feedback": "useful", "pinned": true }),
+            "Give either feedback or pinned.",
+        ),
+        (json!({}), "Give either feedback or pinned."),
+    ];
+    for (body, why) in refused {
+        let answer = standin_call(port, &token, "PUT", &big, body, 400).await;
+        assert_eq!(answer["error"], why);
+    }
+    let unknown = json!({ "colour": "red" });
+    let answer = standin_call(port, &token, "PUT", &big, unknown, 400).await;
+    assert!(
+        answer["error"].as_str().unwrap().contains("colour"),
+        "{answer}"
+    );
+    let gone = format!("{topic}/0000000000000000");
+    let answer = standin_call(port, &token, "PUT", &gone, json!({ "pinned": true }), 404).await;
+    assert_eq!(answer["error"], "That lesson is no longer in plan-lessons.");
+
+    // Add lesson: the owner's words, read by the drafter with the others.
+    let added = standin_call(port, &token, "POST", topic, mine.clone(), 200).await;
+    let said = lesson_said(&added, "Give UI steps an hour.");
+    assert_eq!(said["id"], added["added"], "{added}");
+    assert_eq!(
+        (&said["by_owner"], &said["run"]),
+        (&json!(true), &json!(""))
+    );
+    assert_eq!(
+        (&said["confirmed"], &said["drafter"]),
+        (&json!(0), &json!("reads"))
+    );
+    assert_eq!(added["lessons"].as_array().unwrap().len(), 3);
+    let refused = [
+        (mine, "That lesson is already in plan-lessons."),
+        (
+            json!({ "text": " \n " }),
+            "Write the lesson in a few words first.",
+        ),
+        (
+            json!({ "text": "x".repeat(301) }),
+            "A lesson is one line of at most 300 characters.",
+        ),
+    ];
+    for (body, why) in refused {
+        let answer = standin_call(port, &token, "POST", topic, body, 400).await;
+        assert_eq!(answer["error"], why);
+    }
+    let other = json!({ "text": "Any words." });
+    let answer = standin_call(port, &token, "POST", "/api/kb/onboarding", other, 400).await;
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Only plan-lessons"),
+        "{answer}"
+    );
+    let text = kb.read(proofkin::retro::TOPIC).unwrap();
+    assert_eq!(proofkin::retro::lessons(&text).count(), 3, "{text}");
+    assert!(
+        text.contains("- Give UI steps an hour. (added by the owner, "),
+        "{text}"
+    );
+    let shown = standin_call(port, &token, "GET", topic, Value::Null, 200).await;
+    assert_eq!(shown["lessons"], added["lessons"]);
+    agent.shutdown().await;
+}
+
+/// The plan-lessons dialog (tests/plan_lessons.test.cjs, on the page's own scripts against
+/// alice's web UI): each lesson shows where it came from, its counts and whether the drafter
+/// reads it, with Useful, Not useful and Pin as toggles named for the lesson that keep the
+/// focus and say "Saving…" while they save; Add lesson has its label above, its hint below
+/// and its errors inline in the server's words, keeping what was typed, and puts the new
+/// lesson first; a lesson gone meanwhile is said inline; text meets WCAG AA in both themes.
+#[tokio::test]
+async fn plan_lessons_dialog_shows_counts_and_takes_feedback_pins_and_new_lessons() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    profile
+        .knowledge()
+        .write(
+            proofkin::retro::TOPIC,
+            concat!(
+                "- Keep checks small. (run `r1`, 2026-11-28 00:00:00 UTC) ",
+                "<!-- lesson:id confirmed:2 contradicted:0 -->\n",
+                "- Use one big step. (run `r2`, 2026-11-28 01:00:00 UTC) ",
+                "<!-- lesson:id confirmed:0 contradicted:1 -->\n",
+            ),
+            "",
+        )
+        .unwrap();
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_lessons.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the plan-lessons dialog tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    let text = profile.knowledge().read(proofkin::retro::TOPIC).unwrap();
+    let rows: Vec<_> = proofkin::retro::lessons(&text).collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    let mine = rows
+        .iter()
+        .find(|row| row.by_owner)
+        .expect("the owner's lesson");
+    assert_eq!((mine.text, mine.pinned), ("Give UI steps an hour.", true));
+    let small = rows
+        .iter()
+        .find(|row| row.text == "Keep checks small.")
+        .unwrap();
+    assert!(small.pinned && small.feedback.is_none(), "{text}");
+    agent.shutdown().await;
+}
+
 /// Saves alice's automatic replies as the agent last read them a minute ago: scheduled until
 /// two days from now, and reading them failing since 30 seconds ago for want of a sign-in.
 fn standin_away_read(profile: &Profile) {
