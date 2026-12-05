@@ -15,9 +15,10 @@
 //! owner's own address, in full, or in the chosen Teams chat, which may have other members,
 //! with only the counts and a pointer to the web UI. Without a notice setting, it is in the
 //! web UI and `proofkin standin digest` only. With `digest daily on`, it also sends one each
-//! morning at the start of the owner's working hours while they are away. Each digest is sent
-//! once, through the stand-in's own Work IQ budget, and never again: a failure is recorded
-//! and shown, not retried. [`FILE`] keeps only times and where each digest went.
+//! morning at the start of the owner's working hours while they are away. A digest is only
+//! sent after its attempt is saved, and an interrupted or failed delivery is shown, not
+//! retried. Sends use the stand-in's own Work IQ budget. [`FILE`] keeps only times and
+//! delivery results.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -72,10 +73,10 @@ pub struct State {
     /// When the last away period started and ended, once the owner was back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_away: Option<Span>,
-    /// The last digest the watcher made, and where it went.
+    /// The last digest the watcher recorded, and its delivery result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Sent>,
-    /// When the last daily digest of the period in progress went.
+    /// When the last daily digest of the period in progress was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_at: Option<i64>,
 }
@@ -117,7 +118,7 @@ pub enum Delivery {
     Teams,
     /// Nowhere but the web UI and `proofkin standin digest`: no notices are set.
     WebOnly,
-    /// Sending it failed; why, without what Work IQ said.
+    /// Sending it failed or was interrupted; why, without what Work IQ said.
     Failed { why: String },
 }
 
@@ -759,18 +760,19 @@ impl<Tz: TimeZone> Watcher<Tz> {
                 State::default()
             }
         };
-        match (state.away_since, active) {
+        let due = match (state.away_since, active) {
             (None, false) => return,
             (None, true) => {
                 state.away_since = Some(chats::away_since(standin.away, &away_state, now));
+                None
             }
             (Some(since), true) => {
                 if !standin.digest_daily || !self.daily_due(&state, since, now).await {
                     return;
                 }
                 let from = state.daily_at.filter(|&at| at >= since).unwrap_or(since);
-                state.last = Some(self.deliver(Kind::Daily, from, since, now).await);
                 state.daily_at = Some(now);
+                Some((Kind::Daily, from, since))
             }
             (Some(since), false) => {
                 // Only a return that is certain: not one from a read of the automatic replies
@@ -781,23 +783,44 @@ impl<Tz: TimeZone> Watcher<Tz> {
                 if standin.enabled && standin.away == Away::Auto && !fresh {
                     return;
                 }
-                state.last = Some(self.deliver(Kind::Back, since, since, now).await);
                 state.away_since = None;
                 state.daily_at = None;
                 state.last_away = Some(Span {
                     from: since,
                     to: now,
                 });
+                Some((Kind::Back, since, since))
             }
+        };
+        if let Some((kind, from, _)) = due {
+            // Consume the digest before sending so an interruption can't cause a duplicate.
+            state.last = Some(Sent {
+                kind,
+                from,
+                to: now,
+                at: now,
+                delivery: Delivery::Failed {
+                    why: "interrupted before delivery was confirmed".to_owned(),
+                },
+            });
         }
         if let Err(e) = state.save(&self.state_path) {
-            (self.log)(&format!("stand-in: {e:#}"));
+            (self.log)(&format!("stand-in: couldn't save the digest state: {e:#}"));
+            return;
+        }
+        if let Some((kind, from, waiting_from)) = due {
+            state.last = Some(self.deliver(kind, from, waiting_from, now).await);
+            if let Err(e) = state.save(&self.state_path) {
+                (self.log)(&format!(
+                    "stand-in: couldn't save the digest delivery result: {e:#}"
+                ));
+            }
         }
     }
 
     /// Whether the daily digest is due at `now`, in an away period that started at `since`:
     /// today is a working day, its working hours have started, after the period did, and no
-    /// daily digest went since they started.
+    /// daily digest was recorded since they started.
     async fn daily_due(&mut self, state: &State, since: i64, now: i64) -> bool {
         let (days, start) = self.working_hours(now).await;
         let Some(today) = local(now, &self.tz) else {
@@ -1077,12 +1100,14 @@ mod tests {
     }
 
     /// Work IQ that answers each `fetch` of the mailbox settings with `mailbox`, and takes
-    /// each `do_action` and `create_entity` call, keeping each call's tool and arguments; the
-    /// next call fails as `fails` says, if it does.
+    /// each `do_action` and `create_entity` call, keeping the state at send time and each
+    /// call's tool and arguments; the next call fails as `fails` says, if it does.
     struct FakeWorkIq {
         calls: Mutex<Vec<(String, Value)>>,
         fails: Mutex<Option<WorkIqError>>,
         mailbox: Mutex<Value>,
+        state_path: PathBuf,
+        state_at_send: Mutex<Option<State>>,
     }
 
     #[async_trait::async_trait]
@@ -1099,6 +1124,10 @@ mod tests {
                     let arguments = message["params"]["arguments"].clone();
                     if tool == "fetch" {
                         assert_eq!(arguments["entityUrls"], json!([away::MAILBOX_SETTINGS]));
+                    }
+                    if matches!(tool.as_str(), "do_action" | "create_entity") {
+                        *self.state_at_send.lock().unwrap() =
+                            Some(State::load(&self.state_path).unwrap());
                     }
                     self.calls.lock().unwrap().push((tool.clone(), arguments));
                     if let Some(error) = self.fails.lock().unwrap().take() {
@@ -1174,6 +1203,8 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 fails: Mutex::new(None),
                 mailbox: Mutex::new(mailbox()),
+                state_path: path(&profile),
+                state_at_send: Mutex::new(None),
             });
             let connects = Arc::new(AtomicUsize::new(0));
             let clock = Arc::new(FakeClock(AtomicI64::new(0)));
@@ -1264,6 +1295,10 @@ mod tests {
 
         fn state(&self) -> State {
             State::load(&path(&self.profile)).unwrap()
+        }
+
+        fn state_at_send(&self) -> State {
+            self.work_iq.state_at_send.lock().unwrap().take().unwrap()
         }
 
         /// The lines logged since the last call.
@@ -1464,6 +1499,19 @@ mod tests {
         assert!(!saved.contains("Adele"), "{saved}");
         assert!(!saved.contains("payments"), "{saved}");
 
+        let at_send = alice.state_at_send();
+        assert_eq!(at_send.away_since, None);
+        assert_eq!(at_send.last_away, Some(span));
+        let attempt = at_send.last.as_ref().unwrap();
+        assert_eq!(
+            (attempt.kind, attempt.from, attempt.to),
+            (Kind::Back, span.from, span.to)
+        );
+        assert!(
+            matches!(&attempt.delivery, Delivery::Failed { why } if why.contains("interrupted"))
+        );
+        // Resume with the state that would survive if the result had not been saved.
+        at_send.save(&path(&alice.profile)).unwrap();
         alice.at("2026-12-16 09:01").await;
         alice.at("2026-12-17 09:00").await;
         assert!(alice.calls().is_empty());
@@ -1581,6 +1629,37 @@ mod tests {
         assert!(alice.calls().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_digest_is_not_sent_when_its_state_cannot_be_saved() {
+        for kind in [Kind::Back, Kind::Daily] {
+            let mut alice = Alice::new(Some(WorkIqNotices::Mail), Away::On);
+            alice.at("2026-12-14 10:00").await;
+            match kind {
+                Kind::Back => alice.set(Away::Off, false),
+                Kind::Daily => alice.set(Away::On, true),
+            }
+
+            // The state is readable, but the longer name for an atomic write won't fit.
+            let before = alice.state();
+            let state_path = alice.profile.dir.join("x".repeat(255));
+            std::fs::copy(path(&alice.profile), &state_path).unwrap();
+            alice.watcher.state_path = state_path;
+
+            for time in ["2026-12-15 08:30", "2026-12-15 08:31"] {
+                alice.at(time).await;
+                assert!(mails(&alice.calls()).is_empty(), "{kind:?} at {time}");
+                let lines = alice.logged();
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("couldn't save the digest state")),
+                    "{kind:?} at {time}: {lines:?}"
+                );
+                assert_eq!(State::load(&alice.watcher.state_path).unwrap(), before);
+            }
+        }
+    }
+
     /// With `away auto`, a read of the automatic replies too old to hold, as after the agent
     /// slept or was off, is no return: the digest waits for a read that holds.
     #[tokio::test]
@@ -1650,7 +1729,11 @@ mod tests {
         let period = "from Mon 2026-12-14 11:00 to Tue 2026-12-15 09:30";
         assert!(tuesday[0].contains(period), "{}", tuesday[0]);
         assert!(tuesday[0].contains("Monday's question?"), "{}", tuesday[0]);
-        assert_eq!(alice.state().last.unwrap().kind, Kind::Daily);
+        let last = alice.state().last.unwrap();
+        assert_eq!((last.kind, last.delivery), (Kind::Daily, Delivery::Mail));
+        let at_send = alice.state_at_send();
+        assert_eq!(at_send.daily_at, Some(utc("2026-12-15 08:30")));
+        at_send.save(&path(&alice.profile)).unwrap();
         alice.at("2026-12-15 08:31").await;
         alice.at("2026-12-15 16:00").await;
         let calls = alice.calls();

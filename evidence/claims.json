@@ -4185,6 +4185,7 @@
         "lib::standin::digest::in_a_teams_chat_the_digest_has_only_the_counts",
         "lib::standin::digest::without_a_notice_setting_the_digest_is_in_the_web_ui_only",
         "lib::standin::digest::a_digest_that_fails_to_send_is_recorded_and_not_retried",
+        "lib::standin::digest::a_digest_is_not_sent_when_its_state_cannot_be_saved",
         "lib::standin::digest::a_stale_read_of_the_automatic_replies_is_no_return",
         "lib::standin::digest::the_daily_digest_goes_each_working_morning_while_away",
         "lib::standin::digest::without_working_hours_the_daily_digest_goes_at_eight",

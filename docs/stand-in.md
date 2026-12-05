@@ -321,13 +321,15 @@ the machine slept. The digest of the period holds:
 - the days the stand-in's Work IQ budget was spent (from the audit file's refused stand-in
   calls).
 
-It is sent once through the sign-off notice setting, as the profile is saved then: the mail's
-subject has only the counts. A failed send is recorded and shown, with only its kind (never what
-Work IQ said), and not retried. The agent logs where each digest went, never a question. With
-`digest daily on`, it also sends one each morning, at the start of the owner's working hours on
-a working day (read with `fetch /me/mailboxSettings` once a day; Monday to Friday from 08:00
-while they can't be read), while the owner is away: it covers the time since the last one, and
-lists every taken message of the period that still waits. `proofkin standin digest` and the web
+It is sent at most once through the sign-off notice setting, as the profile is saved then: the
+mail's subject has only the counts. The agent saves the attempt before sending; if that save
+fails, it logs the error and doesn't send. An interrupted or failed delivery is shown and not
+retried; a failed send records only its kind (never what Work IQ said). The agent logs where
+each digest went, never a question. With `digest daily on`, it also sends one each morning, at
+the start of the owner's working hours on a working day (read with `fetch /me/mailboxSettings`
+once a day; Monday to Friday from 08:00 while they can't be read), while the owner is away: it
+covers the time since the last one, and lists every taken message of the period that still
+waits. `proofkin standin digest` and the web
 UI's **Stand-in** card show the period in progress so far, else the last one (`--since` for
 another time), and where the last digest went.
 
@@ -1033,6 +1035,7 @@ What the unit tests prove:
   `in_a_teams_chat_the_digest_has_only_the_counts`,
   `without_a_notice_setting_the_digest_is_in_the_web_ui_only`,
   `a_digest_that_fails_to_send_is_recorded_and_not_retried`,
+  `a_digest_is_not_sent_when_its_state_cannot_be_saved`,
   `a_stale_read_of_the_automatic_replies_is_no_return`,
   `the_daily_digest_goes_each_working_morning_while_away` and
   `without_working_hours_the_daily_digest_goes_at_eight` in `src/standin/digest.rs`, with a
