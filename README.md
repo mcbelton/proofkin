@@ -3938,6 +3938,19 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   without a space, so you can type a comma and the next. **Ctrl+Z** takes an inserted
   choice back. Screen readers announce the list and each choice, and keys typed while an
   input method composes stay with it.
+  The same list helps as an editor's IntelliSense does, each choice with what it means in
+  one line: typing a word after who runs a step suggests the options that step takes
+  (`verify=`, `skill=`, `model=`, `attempts=`, …; a `pr` step only `reviewers=`, `draft=`,
+  `merge=` and the others a pull request takes), and choosing one inserts `verify=` and
+  shows its values; at the start of a line, a new step and the settings the plan may still
+  have (`kind:`, `about:`, `track:`, `model:`, `claim:`, `retro:`, …); after a step's name
+  (or its `after` list), the step kinds (`approve`, `team`, `pr`, …). **Ctrl+Space** opens
+  the suggestions where the cursor is, even with nothing typed yet, and says so when there
+  are none. Pointing at a colored part of a plan shows what it means in a tooltip (with
+  what is wrong there), and with the cursor on it, it is said under the plan: what a
+  setting or an option does, what a step kind is, who runs a step (or signs it off) and in
+  which folder, the steps it waits for, the claim it proves. The meanings live with the
+  plan check's own words, and a test keeps them equal to the words the plan parser takes.
   Beside **Run plan** in Plan mode and the editor, **Model** and **Reasoning** choose
   defaults for the whole plan. The choices write `model:` and `effort:` into the plan
   before its claims and steps; choosing a peer default removes the corresponding line.
@@ -4067,7 +4080,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   takes: Markdown (`**bold**`, `*italic*`, `[link](https://…)`, `` `code` ``) and
   **Ctrl+Shift+P** to preview, and in the chat composer that `@` mentions a peer and `#`
   links an issue. In Plan mode, and in the plan editor's **Text** view, the hint under the
-  plan says that it is colored as you type and that `@`, `#` and `key=` (like `verify=`)
+  plan says that it is colored as you type, that **Ctrl+Space** suggests what goes where
+  the cursor is, with what it means, and that `@`, `#` and `key=` (like `verify=`)
   suggest what to type. The hints are muted text readable in the light and dark themes
   (WCAG AA), and screen readers read them with their box. The same
   boxes have the Markdown shortcuts (Cmd on a Mac): **Ctrl+B** and **Ctrl+I** wrap the

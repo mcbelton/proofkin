@@ -940,6 +940,8 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .pc-note { flex: none; margin: 0; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
 .pc-note:empty { display: none; }
 .pc-note span { display: block; }
+.pc-meaning { flex: none; margin: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.pc-meaning:empty { display: none; }
 /* Suggestions as a plan is typed (ui/plan-suggest.js): a list under the line being typed,
    over the text box, in the theme's colors (WCAG AA in both themes). The active choice is
    marked by a bar on its left as well as its background, never by color alone. The hidden

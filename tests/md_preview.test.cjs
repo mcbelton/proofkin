@@ -639,7 +639,7 @@ function keepCases() {
 }
 
 const MARKDOWN_HINT = "Markdown works: **bold**, *italic*, [link](https://…), `code`";
-const PLAN_HINT = "Plans are colored as you type · @ and # suggest who runs a step, key= (like verify=) suggests its values";
+const PLAN_HINT = "Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · @ and # suggest who runs a step, key= (like verify=) suggests its values";
 
 function hintCases() {
   const p = page({ approvals: [approval(5)] });

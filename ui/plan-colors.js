@@ -6,7 +6,8 @@
 // the plan check reports, on its line. The layer copies the box's font, padding, borders and
 // wrapping and follows its scrolling and size. The box's own text turns transparent only
 // once the layer is drawn, so without this script, or if the layer fails, the plain text box
-// shows. What is wrong at the caret is said under the box; hovering shows it as a tooltip.
+// shows. What is wrong at the caret is said under the box, and what the part at the caret
+// means (issue #926, planText.partMeaning) under that; hovering shows both as a tooltip.
 const planColors = (() => {
   // The parts with a color of their own (app.css .pc-layer .pc-<type>); text and values
   // keep the text's color.
@@ -109,9 +110,9 @@ const planColors = (() => {
     return marks;
   }
 
-  /// The layer's pieces of `text`, in order, together all of it: {from, to, cls, notes},
-  /// with the classes of its part and of the marks over it, and the marks that say what
-  /// is wrong there.
+  /// The layer's pieces of `text`, in order, together all of it: {from, to, cls, notes,
+  /// token}, with the classes of its part and of the marks over it, the marks that say
+  /// what is wrong there, and its part if it has a color (else null).
   function segments(text, tokens, marks) {
     const cuts = new Set([0, text.length]);
     for (const p of [...tokens, ...marks]) cuts.add(p.from).add(p.to);
@@ -122,13 +123,14 @@ const planColors = (() => {
       const [from, to] = [at[i], at[i + 1]];
       while (tokens[t] && tokens[t].to <= from) t++;
       const token = tokens[t]?.from <= from ? tokens[t] : null;
+      const part = token && COLORED.includes(token.type) ? token : null;
       const notes = marks.filter((m) => m.from <= from && to <= m.to);
-      const classes = token && COLORED.includes(token.type) ? [`pc-${token.type}`] : [];
+      const classes = part ? [`pc-${part.type}`] : [];
       for (const m of notes) classes.push(`pc-${m.kind === "problem" ? m.level : m.kind}`);
       const cls = [...new Set(classes)].join(" ");
       const last = out.at(-1);
-      if (last && last.cls === cls && last.notes.length === notes.length && last.notes.every((n, k) => n === notes[k])) last.to = to;
-      else out.push({ from, to, cls, notes });
+      if (last && last.cls === cls && last.token === part && last.notes.length === notes.length && last.notes.every((n, k) => n === notes[k])) last.to = to;
+      else out.push({ from, to, cls, notes, token: part });
     }
     return out;
   }
@@ -147,7 +149,10 @@ const planColors = (() => {
     c.note.hidden = true;
     c.note.replaceChildren();
     c.said = "";
-    const describedBy = (c.input.getAttribute("aria-describedby") ?? "").split(/\s+/).filter((id) => id && id !== c.note.id);
+    c.meaning.hidden = true;
+    c.meaning.textContent = "";
+    const describedBy = (c.input.getAttribute("aria-describedby") ?? "").split(/\s+/)
+      .filter((id) => id && id !== c.note.id && id !== c.meaning.id);
     if (describedBy.length) c.input.setAttribute("aria-describedby", describedBy.join(" "));
     else c.input.removeAttribute("aria-describedby");
     title(c, "");
@@ -178,10 +183,11 @@ const planColors = (() => {
   /// Puts the layer where the text box is, the same size, with its font, padding, borders
   /// and wrapping, scrolled as it is; hidden while the box is.
   function place(c) {
-    const { input, layer, note } = c;
+    const { input, layer, note, meaning } = c;
     const shown = !input.hidden && input.getClientRects().length > 0;
     layer.hidden = !shown;
     note.hidden = !shown;
+    meaning.hidden = !shown;
     if (!shown) return;
     const style = getComputedStyle(input);
     for (const p of COPIED) layer.style[p] = style[p];
@@ -212,6 +218,7 @@ const planColors = (() => {
     const marks = [...partMarks(text, tokens), ...problemMarks(text, c.problems, c.checked, tokens)];
     const nodes = [];
     c.marked = [];
+    c.parts = [];
     for (const s of segments(text, tokens, marks)) {
       const piece = text.slice(s.from, s.to);
       if (!s.cls) {
@@ -221,7 +228,9 @@ const planColors = (() => {
       const span = document.createElement("span");
       span.className = s.cls;
       span.textContent = piece;
-      if (s.notes.length) c.marked.push({ span, from: s.from, to: s.to, notes: s.notes });
+      const part = { span, from: s.from, to: s.to, notes: s.notes, token: s.token };
+      if (s.notes.length) c.marked.push(part);
+      if (s.token) c.parts.push(part);
       nodes.push(span);
     }
     // A last line box, even after a last newline, so the layer is as tall as the text.
@@ -229,20 +238,33 @@ const planColors = (() => {
     c.drawn = text;
     input.parentNode.classList.add("pc-host");
     place(c);
-    if (!(input.getAttribute("aria-describedby") ?? "").split(/\s+/).includes(c.note.id)) {
-      input.setAttribute("aria-describedby", [input.getAttribute("aria-describedby"), c.note.id].filter(Boolean).join(" "));
+    for (const id of [c.note.id, c.meaning.id]) {
+      if (!(input.getAttribute("aria-describedby") ?? "").split(/\s+/).includes(id)) {
+        input.setAttribute("aria-describedby", [input.getAttribute("aria-describedby"), id].filter(Boolean).join(" "));
+      }
     }
     input.classList.add("pc-input");
     caret(c);
   }
 
-  /// Says under the box what is wrong where the caret is, while the box has the focus.
+  /// What colored part `part` (one of draw's) means, in one line, or "".
+  function meaningOf(c, part) {
+    if (!part?.token || typeof planText.partMeaning !== "function") return "";
+    return planText.partMeaning(c.drawn, part.token) || "";
+  }
+
+  /// Says under the box what is wrong where the caret is, and what the part there means,
+  /// while the box has the focus.
   function caret(c) {
     if (!c.on) return;
     const focused = document.activeElement === c.input;
     const pos = c.input.selectionStart;
     const notes = new Set();
     if (focused) for (const m of c.marked) if (m.from <= pos && pos <= m.to) m.notes.forEach((n) => notes.add(n));
+    // The part the caret is in, else the one it ends ("fix|" is about fix).
+    const part = focused ? c.parts.find((p) => p.from <= pos && pos < p.to) ?? c.parts.find((p) => p.to === pos) : null;
+    const meant = meaningOf(c, part);
+    if (c.meaning.textContent !== meant) c.meaning.textContent = meant;
     const said = [...notes].map(say);
     if (said.join("\n") === c.said) return;
     c.said = said.join("\n");
@@ -253,15 +275,20 @@ const planColors = (() => {
     }));
   }
 
-  /// The tooltip says what is wrong under the pointer.
+  /// The tooltip says what the part under the pointer means and what is wrong there.
   function hover(c, e) {
+    const meant = new Set();
     const notes = new Set();
-    for (const m of c.marked) {
-      for (const r of m.span.getClientRects()) {
-        if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) m.notes.forEach((n) => notes.add(n));
+    for (const p of new Set([...c.parts, ...c.marked])) {
+      for (const r of p.span.getClientRects()) {
+        if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+          const m = meaningOf(c, p);
+          if (m) meant.add(m);
+          p.notes.forEach((n) => notes.add(n));
+        }
       }
     }
-    title(c, [...notes].map(say).join("\n"));
+    title(c, [...meant, ...[...notes].map(say)].join("\n"));
   }
 
   /// Calls `after` whenever the script sets the box's text too (input events come only
@@ -294,14 +321,21 @@ const planColors = (() => {
     note.id = `${input.id}-note`;
     note.setAttribute("role", "status");
     note.hidden = true;
+    // What the part at the caret means: read with the box (aria-describedby), not announced
+    // at each move as the note is.
+    const meaning = document.createElement("p");
+    meaning.className = "pc-meaning";
+    meaning.id = `${input.id}-meaning`;
+    meaning.hidden = true;
     const c = {
-      input, layer, note, on: false, failed: false, problems: [], checked: "", drawn: null,
-      marked: [], said: "", title: input.getAttribute("title"),
+      input, layer, note, meaning, on: false, failed: false, problems: [], checked: "",
+      drawn: null, marked: [], parts: [], said: "", title: input.getAttribute("title"),
     };
     boxes.set(input, c);
     guard(c, () => {
       input.before(layer);
       input.after(note);
+      note.after(meaning);
       const redraw = () => guard(c, () => draw(c));
       watchValue(input, redraw);
       input.addEventListener("input", redraw);

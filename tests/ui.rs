@@ -10315,7 +10315,8 @@ fn the_plan_editor_keeps_plans_valid() {
 /// names, step kinds, targets, options (an unknown key marked, and what to do from it on),
 /// issue references and comments; lines indented under a step or about: are its text.
 /// typingAt says what is typed at the caret, for the suggestions: a target after @ or #,
-/// an issue in issue= or track:, a known option's value, a step name in after or apply=.
+/// an issue in issue= or track:, a known option's value, a step name in after or apply=,
+/// an option key in a step's options, a header or step at a line's start, a step's kind.
 /// The cases (tests/plan_tokens.test.cjs) run in node, which loads the script as the page
 /// does.
 #[test]
@@ -10381,6 +10382,16 @@ fn a_plan_text_box_stays_plain_and_works_without_the_plan_colors() {
     plan_colors_cases("fallback");
 }
 
+/// Hovering a colored part of a plan shows what it means in the box's tooltip, with what is
+/// wrong there; with the focus, what the part at the caret means is said under the box (not
+/// announced at each move, but read with the box through aria-describedby): a header, an
+/// option key, a step kind, a step's name and those it waits for, who runs or signs off a
+/// step, a claim and the issues. Off, it goes.
+#[test]
+fn hovering_or_focusing_a_plan_part_shows_what_it_means() {
+    plan_colors_cases("meanings");
+}
+
 /// Runs one section of Write / Preview's cases (tests/md_preview.test.cjs) in node, which
 /// loads ui/markdown.js, ui/md-preview.js and the code of ui/app.js and ui/tools.js that
 /// makes and shows the Markdown text boxes, on a small fake page.
@@ -10443,7 +10454,8 @@ fn switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position()
 /// other descriptions, says Markdown works (bold, italic, a link, code) and Ctrl+Shift+P
 /// previews; only the chat composer's adds that `@` mentions a peer and `#` links an issue.
 /// In Plan mode the composer, and the plan editor's Text view, show instead that plans are
-/// colored as you type and that `@`, `#` and `key=` suggest what to type; the hints meet
+/// colored as you type, that Ctrl+Space suggests at the caret, and that `@`, `#` and `key=`
+/// suggest what to type; the hints meet
 /// WCAG AA on every background they sit on in the light, dark and system dark themes.
 #[test]
 fn markdown_and_plan_boxes_say_what_they_take_in_a_muted_hint() {
@@ -10674,6 +10686,26 @@ fn typing_an_option_value_in_a_plan_suggests_the_folders_checks_skills_models_an
 #[test]
 fn typing_after_or_apply_in_a_plan_suggests_the_plans_step_names() {
     plan_suggest_cases("steps");
+}
+
+/// Typing a word in a step's options suggests the option keys that step takes, filtered by
+/// what is typed and by its kind (a pr step only a pull request's keys, a sign-off no
+/// model's) and leaving out those it has; at the start of a line a new step and the header
+/// lines the plan may still have; after a step's name (and its after list) the step kinds.
+/// Each choice says what it means, in words shared with the plan check's (GRAMMAR's
+/// meanings), and choosing a key inserts key= and opens its values.
+#[test]
+fn typing_in_a_plan_suggests_option_keys_header_lines_and_step_kinds_with_their_meaning() {
+    plan_suggest_cases("grammar");
+}
+
+/// Ctrl+Space opens the suggestions at the caret, even with nothing typed yet (where they
+/// don't open by themselves), and says so when there are none; the box names the key in
+/// aria-keyshortcuts, keeping the others, only while it suggests. With Shift, Alt or Meta,
+/// or during IME composition, the key is left to the browser.
+#[test]
+fn ctrl_space_opens_the_plan_suggestions_at_the_caret() {
+    plan_suggest_cases("ctrlspace");
 }
 
 #[test]

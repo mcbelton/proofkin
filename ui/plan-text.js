@@ -42,6 +42,81 @@ const planText = (() => {
   const NOT_IN_WORKIQ = new Set(["verify", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base"]);
   /// Whether `target` is Microsoft 365 Copilot (@workiq; with a folder, which it can't have).
   const isWorkiq = (target) => target === WORKIQ || Boolean(target?.startsWith(`${WORKIQ}:`));
+  // The options only a pull request step takes.
+  const PR_ONLY = new Set(["reviewers", "update", "comments", "ci", "draft", "merge"]);
+  // What each word of the lists above means, in one line (src/plan.rs FORMAT says it in
+  // full): the suggestions show it beside each choice, and the plan's colors where a part
+  // is pointed at or the caret is. The test that keeps the lists equal to the parser's
+  // words keeps these too: one for each header, option, step kind and other step word.
+  const MEANINGS = {
+    headers: {
+      claim: "a claim the plan proves: its id, then what must be true",
+      tracker: "the repository (owner/repo) the run and its steps' issues are tracked in",
+      track: "the issue the run works on (#N), the title of a new one, or off: not tracked",
+      retro: "retro: off writes no planning lessons after the run",
+      resume: "resume: off leaves a stopped run for you, even if a machine stopped it",
+      delegate: "delegate: off keeps the plan's sign-offs and declined review comments for people",
+      model: "the model the plan's model steps run, unless a step names its own model=",
+      effort: "how hard the plan's model steps reason, unless a step sets its own effort=",
+      kind: "what kind of work the plan is: bug, feature, enhancement, docs or task",
+      about: "the plan's description in Markdown: its first line is its summary",
+    },
+    options: {
+      verify: "checks run after the step as signed proof of its work",
+      mcp: "MCP servers of the folder the step's model may use",
+      skill: "skills the step's model follows",
+      skills: "the same as skill=: skills the step's model follows",
+      context: "knowledge topics put in the step's prompt (all: every topic)",
+      claims: "the claims the step's checks or sign-off prove",
+      claim: "the same as claims=: the claims the step's checks or sign-off prove",
+      workiq: "searches Microsoft 365 with Work IQ first and puts what it finds before the task",
+      reviewers: "who is asked to review the pull request (none: no one)",
+      reviewer: "the same as reviewers=: who is asked to review the pull request",
+      attempts: "how many times the model tries when checks fail; needs verify=",
+      save: "saves the step's verified result as that knowledge topic",
+      apply: "starts from the work of an earlier step it runs after (@workiq: makes its changes)",
+      agent: "acts as that agent: its instructions first, its skills and MCP servers added",
+      levels: "how many levels down the lead's team may hand the work",
+      timeout: "the longest the step may take (30m, 2h, 1d); then it is cancelled",
+      issue: "the issue the step works on (#N or owner/repo#N): it gets the issue's text",
+      model: "the model the step's task runs (the peer must allow it)",
+      effort: "how hard the step's model reasons (the peer must allow it)",
+      changes: "how many times the person signing off may ask for changes",
+      delegate: "delegate=off keeps this sign-off, or the declined review comments, for people",
+      base: "starts from the work of step STEP of an earlier run RUN (base=RUN:STEP)",
+      update: "update=off leaves conflicts with the base branch for people to resolve",
+      comments: "comments=off leaves review comments to people",
+      ci: "ci=off leaves failing checks to people",
+      draft: "draft=on opens a draft, marked ready once checks and reviews allow it",
+      merge: "merge=owner leaves the merge to the owner",
+    },
+    kinds: {
+      approve: "a sign-off: a person approves the work so far before the steps after it go on",
+      team: "hands the task to a lead, whose own team does it",
+      pr: "opens a pull request with the work before it; done once it merges",
+      online: "the boss brings a peer online",
+      pause: "the boss pauses a peer once it is idle",
+      offline: "the boss takes a peer offline once it is idle (now: at once)",
+    },
+    words: {
+      after: "the steps it waits for: it runs once they are done, with their results",
+      using: "the provider the step runs with: copilot, claude or codex",
+      now: "offline at once: the peer stops the steps it is running",
+    },
+  };
+
+  /// Whether `step` (as parseStep reads it) takes option `key`: the parser refuses the others.
+  function takesOption(step, key) {
+    const option = LISTS.get(key) ?? key;
+    if (!OPTION_KEYS.has(key) || step.availability) return false;
+    if (step.pr) return IN_PR.has(option);
+    if (PR_ONLY.has(option)) return false;
+    if ((option === "changes" || option === "delegate") && !step.approve) return false;
+    if (option === "levels" && !step.team) return false;
+    if (step.approve && NOT_IN_SIGNOFF.has(option)) return false;
+    if (step.team && NOT_IN_TEAM.has(option)) return false;
+    return !(isWorkiq(step.target) && NOT_IN_WORKIQ.has(option));
+  }
   // What a step with workiq= searches in Microsoft 365, by source (src/plan.rs WORKIQ_SOURCES).
   const WORKIQ_SOURCES = [
     ["all", "all of your Microsoft 365: mail, meetings, files, Teams messages, people and connectors"],
@@ -975,9 +1050,20 @@ const planText = (() => {
   /// - value: the value of a known option, with its `key`, the `option` it sets ("skill"
   ///   for skills=) and, for a list option, the one at the caret and the others `listed`;
   /// - step: a step name in after or apply= (`key`: after or apply), with the line's own
-  ///   name, `step`, and the others `listed`.
+  ///   name, `step`, and the others `listed`;
+  /// - line: what a line starts with (a header line or a step), at the start of an empty
+  ///   line or in the only word of a line, typed from its start;
+  /// - kind: a step's kind (approve, pr, ...), where it goes: after the step's name or the
+  ///   steps after names, before who runs it, with the step's name, `step`, and whether
+  ///   after can go there too, `after`;
+  /// - key: an option's key, in the first word after who runs a step (or its options), or
+  ///   between them and it, with the step's `kind` and name, `step`; `tail` is what goes
+  ///   after the key when the caret is right before a word (a space).
   function typingAt(text, pos) {
     const at = linesOf(text).find((l) => l.start <= pos && pos <= l.end);
+    if (at?.kind === "empty") {
+      return pos === at.start ? { what: "line", from: at.start, to: at.end, typed: "" } : null;
+    }
     if (at?.kind !== "step" && at?.kind !== "track") return null;
     const { line } = at;
     const col = pos - at.start;
@@ -1001,13 +1087,35 @@ const planText = (() => {
     const step = words[0]?.text ?? null;
     const kind = words.find((w) => w.role === "kind")?.text ?? null;
     const word = words.find((w) => w.from <= col && col <= w.to);
+    // A kind goes after the name, or after `after` and its steps, if the step has none.
+    const kindAfter = (prior) => !kind && prior[0]?.role === "name"
+      && (prior.length === 1 || (prior.length === 3 && prior[1].role === "after"));
+    const kindAt = (from, to, prior) => found("kind", from, to, { step, after: prior.length === 1 });
+    // Options go after who runs a step (not an availability step's), before what to do.
+    const keys = words.some((w) => w.role === "target") && !AVAILABILITY.includes(kind);
+    const firstText = words.find((w) => w.role === "text" || w.role === "unknown");
+    const letters = (w) => /^[A-Za-z]+$/.test(w.text) && col === w.to;
     if (!word) {
-      // Right after `after `, before anything else: the first step it waits for.
-      const before = words.filter((w) => w.to < col).at(-1);
+      const prior = words.filter((w) => w.to < col);
+      const before = prior.at(-1);
       const last = !words.some((w) => w.from > col);
-      return before?.role === "after" && last ? found("step", col, col, { step, key: "after", listed: [] }) : null;
+      // Right after `after `, before anything else: the first step it waits for.
+      if (before?.role === "after") return last ? found("step", col, col, { step, key: "after", listed: [] }) : null;
+      if (kindAfter(prior)) return kindAt(col, col, prior);
+      const optionsEnd = ["target", "option", "provider"].includes(before?.role) && !(firstText?.to < col);
+      return keys && optionsEnd ? found("key", col, col, { step, kind }) : null;
     }
-    if (word.role === "target") return col > word.from ? found("target", word.from, word.to, { kind, step }) : null;
+    const prior = words.slice(0, words.indexOf(word));
+    if (word.role === "name" && words.length === 1 && word.from === 0 && letters(word)) return found("line", 0, word.to);
+    if (word.role === "target") {
+      if (col > word.from) return found("target", word.from, word.to, { kind, step });
+      return kindAfter(prior) ? kindAt(col, col, prior) : null;
+    }
+    if (word.role === "text" && letters(word) && kindAfter(prior)) return kindAt(word.from, word.to, prior);
+    if (keys && word === firstText && word.role === "text") {
+      if (letters(word)) return found("key", word.from, word.to, { step, kind });
+      if (col === word.from) return found("key", col, col, { step, kind, tail: " " });
+    }
     if (word.role === "refs") return listed("step", word.from, word.to, { step, key: "after" });
     if (word.role !== "option") return null;
     const eq = word.from + word.key.length + 1;
@@ -1017,6 +1125,50 @@ const planText = (() => {
     const option = LISTS.get(word.key) ?? word.key;
     return LISTS.has(word.key) ? listed("value", eq, word.to, { key: word.key, option })
       : found("value", eq, word.to, { key: word.key, option });
+  }
+
+  /// Who or what a step's `target` is, in words, for the step (parseStep's) it runs.
+  function targetMeaning(target, step) {
+    if (isWorkiq(target)) return "Microsoft 365 (Work IQ): its answer is context for the steps after it, never proof";
+    const [who, folder] = [target.split(":")[0], target.split(":").slice(1).join(":")];
+    const name = who.slice(1);
+    if (step.approve) return `who signs it off: ${who === "@me" ? "you, in this UI" : name}`;
+    if (step.availability) return `the peer whose availability it changes: ${name}`;
+    const runner = who === "@me" ? "you" : who === "#any" ? "the least busy connected peer on your allowlist"
+      : who.startsWith("#") ? `the least busy online member of squad ${name}` : `peer ${name}'s agent`;
+    const where = folder ? `in its folder ${folder}` : "in its data folder";
+    if (step.pr) return `where the pull request is opened from: ${runner}, ${where}`;
+    if (step.team) return `the lead whose team does it: ${runner}, ${where}`;
+    return `who runs it: ${runner}, ${where}`;
+  }
+
+  /// What part `token` of plan `text` (one of tokenize's) means, in one line, for the plan's
+  /// colors to say where it is pointed at or the caret is: null for text, values and an
+  /// option key the parser doesn't take (what is wrong there says it).
+  function partMeaning(text, token) {
+    const word = text.slice(token.from, token.to);
+    const before = text.slice(text.lastIndexOf("\n", token.from - 1) + 1, token.from);
+    switch (token.type) {
+      case "comment": return "a comment: the plan check and the run skip it";
+      case "header": return MEANINGS.headers[token.key] ?? null;
+      case "claim": return `a claim's id: the steps that prove it name it in claims=${word}`;
+      case "claim-ref": {
+        const claim = linesOf(text).map((l) => l.kind === "claim" && /^claim:\s*(\S+)\s*(.*)$/.exec(l.line.trim()))
+          .find((m) => m && m[1] === word);
+        return claim ? `the claim this step proves: ${word}${claim[2] ? `, ${claim[2]}` : ""}` : `a claim this step proves: the plan has no claim ${word}`;
+      }
+      case "step": return "the step's name: other steps name it in after and apply=";
+      case "step-ref": return before.endsWith("apply=") ? `the step whose work this one starts from: ${word}`
+        : `a step this one waits for: ${word}`;
+      case "keyword": return MEANINGS.words[word] ?? null;
+      case "kind": return MEANINGS.kinds[word] ?? MEANINGS.words[word] ?? null;
+      case "target": return targetMeaning(word, parseStep(lineAt(text, token.from).line));
+      case "option": return token.unknown ? null : MEANINGS.options[token.key] ?? null;
+      case "issue": return before.endsWith("issue=") ? "the issue the step works on: it gets the issue's text"
+        : /^\s*track:\s*$/.test(before) ? "the issue the run works on: its steps become sub-issues of it"
+          : "an issue this text names";
+      default: return null;
+    }
   }
 
   // A name or reference being typed in free text: @ or # where a word starts (not in an
@@ -1050,7 +1202,7 @@ const planText = (() => {
     trackOf, setTrack, namedIssue, issueRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
     defaultTrackerForPlan, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
     modelsOf, setModels, modelSteps, KINDS, planKind, setKind, kindNote,
-    tokenize, typingAt, mentionAt,
-    GRAMMAR: { headers: HEADERS, options: [...OPTION_KEYS], kinds: STEP_KINDS, reserved: RESERVED },
+    tokenize, typingAt, mentionAt, takesOption, partMeaning,
+    GRAMMAR: { headers: HEADERS, options: [...OPTION_KEYS], kinds: STEP_KINDS, reserved: RESERVED, meanings: MEANINGS },
   };
 })();
