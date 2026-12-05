@@ -1124,6 +1124,35 @@ impl Client {
             .await
     }
 
+    /// The Microsoft Graph function at `function_url` (a Work IQ path such as
+    /// `/teams/{id}/channels/{id}/messages/delta`), called with Work IQ's `call_function`, for a
+    /// given purpose and audience. The path goes in the argument its input schema names for a
+    /// URL, `functionUrl` unless it names another.
+    pub async fn call_function_in(
+        &self,
+        context: &CallContext,
+        function_url: &str,
+    ) -> Result<ToolResult> {
+        let tool = self.offered_tool("call_function").await?;
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object);
+        let names: Vec<&str> = properties
+            .into_iter()
+            .flat_map(|properties| properties.keys().map(String::as_str))
+            .collect();
+        let key = if names.contains(&"functionUrl") {
+            "functionUrl"
+        } else {
+            let url = |name: &&str| name.to_ascii_lowercase().ends_with("url");
+            names.into_iter().find(url).unwrap_or("functionUrl")
+        };
+        let mut arguments = json!({});
+        arguments[key] = json!(function_url);
+        self.call_tool_in(context, "call_function", arguments).await
+    }
+
     pub async fn list_agents(&self) -> Result<ToolResult> {
         self.call_offered("list_agents", json!({})).await
     }

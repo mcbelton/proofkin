@@ -23,10 +23,15 @@
 //! the owner turns Teams replies on (`proofkin standin teams replies on`, which needs a
 //! stand-in agent release that passed its evals); then it posts each reply in the question's
 //! chat, quoting it, and turns replies off if the tenant refuses one. The agent records when
-//! it polls and when it wasn't running (see [`polls`]). Fields this version doesn't know
-//! (`channels` and those inside `topics`, `audience`, `escalation` and `limits`) are kept as
-//! they are when the file changes. With `away auto`, the owner counts as away while their
-//! Outlook automatic replies are on, as the agent reads them (see [`away`]). With
+//! it polls and when it wasn't running (see [`polls`]). The owner picks Teams channels to
+//! watch for @mentions, which `proofkin standin channel add` looks up through Work IQ and
+//! keeps with their IDs (see [`channels`]); while they are away, the agent reads those
+//! channels too, for new messages and thread replies that @mention them, and replies in the
+//! thread. Fields this
+//! version doesn't know (at the top, and those inside `topics`, `audience`, `escalation`,
+//! `limits` and `channels`) are kept as they are when the file changes. With `away auto`, the
+//! owner counts as away while their Outlook automatic replies are on, as the agent reads them
+//! (see [`away`]). With
 //! `status-message on`, the agent sets the owner's Teams status message while they are away,
 //! and clears it when they are back if it is still its own (see [`status`]).
 
@@ -52,6 +57,7 @@ use crate::trust::{M365Grant, M365GrantError};
 use crate::workiq::content::UNKNOWN;
 
 pub mod away;
+pub mod channels;
 pub mod chats;
 pub mod log;
 pub mod peers;
@@ -179,6 +185,10 @@ pub struct StandIn {
     /// which turned Teams replies off; cleared when the owner turns them on or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teams_replies_refused: Option<i64>,
+    /// The Teams channels it watches for @mentions of the owner, in the order they were added,
+    /// as `proofkin standin channel add` looked them up (see [`channels`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<channels::Channel>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1301,7 +1311,7 @@ impl StandIn {
         let p = &profile.name;
         if self.teams_replies {
             return "on: while you are away, it posts each reply in your Teams chat, quoting \
-                    the question"
+                    the question, or in its thread in a watched channel"
                 .to_owned();
         }
         match self.teams_replies_refused {
@@ -1505,9 +1515,9 @@ impl StandIn {
     /// owner's Teams chats and when it wasn't running (see [`polls`]), the sensitivity labels its
     /// askers may get and the never-answer subjects included, with each topic (see
     /// [`Topic::describe`]) and a warning for each whose knowledge holds content they may not
-    /// get, or can't be read, then, while the agent should poll, a warning unless it runs as a
-    /// sign-in service (see [`hosting_warning`]), and whether the stand-in would be active now,
-    /// and if not, why and what changes that.
+    /// get, or can't be read, and the watched Teams channels, then, while the agent should
+    /// poll, a warning unless it runs as a sign-in service (see [`hosting_warning`]), and
+    /// whether the stand-in would be active now, and if not, why and what changes that.
     pub fn describe(&self, profile: &Profile) -> String {
         let name = &profile.name;
         let state = if self.enabled { "on" } else { "off" };
@@ -1561,6 +1571,7 @@ impl StandIn {
                 text.push_str(&format!("    {line}\n"));
             }
         }
+        text.push_str(&format!("  channels    {}\n", self.describe_channels()));
         let why = self.inactive_when(&absence);
         if let Some(hosting) = polling.then(|| hosting_warning(profile)).flatten() {
             text.push_str(&format!("{hosting}\n"));
@@ -3478,11 +3489,11 @@ mod tests {
         assert!(standin.label_for("Alice").default);
     }
 
-    /// Saving and loading keeps the fields this version doesn't know, at the top (channels,
-    /// ...) and inside topics, audience, escalation and limits, and keeps the topics, the
-    /// never-answer subjects and the status_message setting as they are; a change through
-    /// `update` keeps them too. The file is written through a temporary file renamed into
-    /// place, owner-only, with nothing left behind.
+    /// Saving and loading keeps the fields this version doesn't know, at the top and inside
+    /// topics, audience, escalation and limits, and keeps the topics, the never-answer
+    /// subjects, a watched channel written by name only and the status_message setting as
+    /// they are; a change through `update` keeps them too. The file is written through a
+    /// temporary file renamed into place, owner-only, with nothing left behind.
     #[test]
     fn a_round_trip_keeps_fields_it_does_not_know() {
         let dir = tempfile::tempdir().unwrap();
@@ -3525,7 +3536,8 @@ mod tests {
         let standin = StandIn::load(&path).unwrap();
         let never = ["HR", "legal", "personal matters"];
         assert_eq!(standin.never, Some(strings(&never)));
-        assert_eq!(standin.other["channels"][0]["team"], json!("Payments"));
+        assert_eq!(standin.channels[0].team, "Payments");
+        assert_eq!(standin.channels[0].team_id, None);
         assert!(standin.status_message);
         assert_eq!(standin.audience.other["groups"], json!(["payments"]));
         assert_eq!(standin.topics[0].other["saved_answers"], json!(3));
@@ -7049,7 +7061,7 @@ mod tests {
         assert_eq!(json["teams_replies"], json!(true));
         let shown = standin.describe(&profile);
         let on = "on: while you are away, it posts each reply in your Teams chat, quoting the \
-                  question";
+                  question, or in its thread in a watched channel";
         assert!(
             shown.contains(&format!("\n  {:<11} {on}\n", "teams")),
             "{shown}"
