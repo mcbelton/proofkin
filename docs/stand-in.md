@@ -295,7 +295,8 @@ is still its own. The owner gets a digest, built from the log alone, without the
 
 The digest shows every question, what it answered and from which sources, and what's waiting,
 and says when the stand-in's Work IQ budget was spent. The owner answers queued questions,
-marks them done (`proofkin standin queue done <id>`), and can save an answer to the topic so
+marks them done (`proofkin standin queue done <id>`, or **Done** in the web UI's **Stand-in**
+card), and can save an answer to the topic so
 the stand-in knows it next time ([#842](https://github.com/mcbelton/proofkin/issues/842), phase
 3). Optionally (`proofkin standin digest daily on`), the digest is also built daily.
 
@@ -463,7 +464,9 @@ Peers and agents ask the stand-in with the MCP tool `ask_standin`, an A2A skill,
 `/ask-standin` in peer chat ([#834](https://github.com/mcbelton/proofkin/issues/834)). They are
 identified by their peer name. The web UI's **Stand-in** card sets the same fields, and its
 try-it box judges a question like `standin ask`
-([#832](https://github.com/mcbelton/proofkin/issues/832)).
+([#832](https://github.com/mcbelton/proofkin/issues/832)); it shows the queue, with **Done**
+for `queue done`, and the log, newest first and filterable by kind
+([#833](https://github.com/mcbelton/proofkin/issues/833)).
 
 ## Components and data flow
 

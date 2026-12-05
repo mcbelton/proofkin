@@ -1,11 +1,19 @@
 // Proofkin web UI: the Stand-in card (docs/stand-in.md). It shows whether the stand-in is on,
-// when you count as away and whether you are now, and the label its replies carry. Its dialog
+// when you count as away and whether you are now, and the label its replies carry; the
+// questions it took a message for, which wait for you until you mark them done, with their
+// count by the card's title; and its log, newest first, by the kind of decision. Its dialog
 // changes every setting `proofkin standin` changes, through /api/standin, with each error
 // next to the field the server names, and tries a question as `proofkin standin ask` does,
-// keeping nothing. Uses app.js helpers: $, el, api, toast, stamp and confirmDialog.
+// keeping nothing. Uses app.js helpers: $, el, api, toast, stamp, confirmDialog and
+// externalLink.
 "use strict";
 
-const standinState = { info: null, tab: "general", editing: null, opener: "standin-open" };
+const standinState = {
+  info: null, tab: "general", editing: null, opener: "standin-open",
+  // The queue and the log as /api/standin/queue and /api/standin/log last answered, and how
+  // many of the log's entries (of the kind picked) show.
+  queue: null, log: null, logShown: 20,
+};
 
 // The control (or group) each field the server names in an error belongs to.
 const STANDIN_FIELDS = {
@@ -53,15 +61,18 @@ const STANDIN_DECISIONS = {
 const STANDIN_MODEL_HINT = "The model that picks the topic and answers. Leave it empty for the profile's default model.";
 
 async function loadStandin() {
+  const log = loadStandinLog();
   try {
     standinState.info = await api("/api/standin");
   } catch (err) {
     $("#standin").replaceChildren();
     $("#standin-card-error").textContent = `Couldn't read the stand-in: ${err.message}`;
+    await log;
     return;
   }
   $("#standin-card-error").textContent = "";
   renderStandin();
+  await log;
 }
 
 /// "a", "a and b", "a, b and c".
@@ -633,6 +644,186 @@ async function standinTry() {
   renderStandinTry(trial);
 }
 
+// ---------- the queue and the log ----------
+
+// How the log names each decision, and its badge.
+const STANDIN_LOGGED = {
+  answer: ["Answered", "badge ok"],
+  "take-message": ["Took a message", "badge"],
+  skip: ["Skipped", "badge neutral"],
+  "answer-candidate": ["Left to the model", "badge neutral"],
+};
+
+// What the log says when it has no decision of the kind picked.
+const STANDIN_LOG_NONE = {
+  "": "No questions yet: what the stand-in decides for each question from Teams and peers shows here.",
+  answer: "The stand-in answered none of the questions in the log.",
+  "take-message": "The stand-in took a message for none of the questions in the log.",
+  skip: "The stand-in skipped none of the questions in the log.",
+};
+
+const STANDIN_LOG_PAGE = 20;
+
+/// Reads the queue and the log, and shows them where they changed. A Done button (or the
+/// filter) that had focus keeps it.
+async function loadStandinLog() {
+  const read = async (path, error) => {
+    try {
+      const answer = await api(path);
+      $(error).textContent = "";
+      return answer;
+    } catch (err) {
+      $(error).textContent = `Couldn't read the stand-in's ${path.endsWith("queue") ? "queue" : "log"}: ${err.message}`;
+      return null;
+    }
+  };
+  const [queue, log] = await Promise.all([
+    read("/api/standin/queue", "#standin-queue-error"),
+    read("/api/standin/log", "#standin-log-error"),
+  ]);
+  if (queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue)) {
+    const focused = document.activeElement?.closest?.("#standin-queue li")?.dataset.id;
+    standinState.queue = queue.queue;
+    renderStandinQueue();
+    if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] button`)?.focus();
+  }
+  if (log && JSON.stringify(log) !== JSON.stringify(standinState.log)) {
+    standinState.log = log;
+    renderStandinLog();
+  }
+}
+
+/// Who asked `entry`: their name, and their ID when it says more.
+function standinAsker(entry) {
+  const { id, name } = entry.asker;
+  return id && id !== name ? `${name} (${id})` : name || id;
+}
+
+/// The queue's count, by the card's title: none when nothing waits.
+function renderStandinCount() {
+  const n = standinState.queue?.length ?? 0;
+  const words = `${n} ${n === 1 ? "question waits" : "questions wait"} for you`;
+  const count = $("#standin-queue-count");
+  count.replaceChildren(...(n ? [
+    el("span", { "aria-hidden": "true", text: String(n) }),
+    el("span", { class: "visually-hidden", text: words }),
+  ] : []));
+  if (n) count.setAttribute("title", words);
+  else count.removeAttribute("title");
+}
+
+function renderStandinQueue() {
+  const queue = standinState.queue ?? [];
+  const items = queue.map((entry) => {
+    const asked = stamp(entry.at_ms);
+    const done = el("button", {
+      type: "button", class: "btn small",
+      "aria-label": `Done: ${entry.asker.name || entry.asker.id}'s question, asked ${asked}`,
+      text: "Done",
+    });
+    done.addEventListener("click", () => standinDone(entry, done));
+    return el("li", { class: "standin-entry", "data-id": entry.id },
+      el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
+      el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
+      el("p", { text: entry.question }),
+      done);
+  });
+  $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
+    class: "empty muted small",
+    text: "Nothing waits for you. When the stand-in takes a message, the question shows here until you mark it done.",
+  })]));
+  renderStandinCount();
+}
+
+/// A source of an answer: its title, a link only to an http or https address (opening with
+/// no referrer), and the section of the topic's knowledge it comes from.
+function standinSource(source) {
+  const title = source.title || source.link || source.section || "";
+  const link = source.link ?? "";
+  const safe = /^https?:[/][/]/i.test(link);
+  return el("li", {},
+    safe ? externalLink(link, title, title, { rel: "noopener noreferrer", referrerpolicy: "no-referrer" }) : title,
+    link && !safe && link !== title ? el("span", { class: "muted", text: ` (${link})` }) : null,
+    source.section && source.section !== title ? el("span", { class: "muted", text: ` · ${source.section}` }) : null);
+}
+
+/// What became of a taken message, or of a reply: whether it waits, when it was marked done,
+/// and whether the reply was posted.
+function standinStatus(entry, data) {
+  const notes = [];
+  if (entry.decision === "take-message") {
+    if (entry.done_ms) notes.push(`Marked done ${stamp(entry.done_ms)}`);
+    else if (entry.waits) notes.push("Waits for you");
+    else notes.push(`Left the queue after ${data.queue_days} days`);
+  }
+  if (entry.posting?.result === "posted") notes.push(`Reply posted ${stamp(entry.posting.at * 1000)}`);
+  if (entry.posting?.result === "failed") notes.push(`Posting the reply failed ${stamp(entry.posting.at * 1000)}: ${entry.posting.error}`);
+  return notes.length ? el("p", { class: "muted small", text: notes.join(". ") }) : null;
+}
+
+function standinLogItem(entry, data) {
+  const [word, cls] = STANDIN_LOGGED[entry.decision] ?? [entry.decision, "badge neutral"];
+  const sources = entry.sources ?? [];
+  const reasons = entry.reasons?.length > 1 ? entry.reasons : [entry.reason];
+  const meta = [`Asked ${stamp(entry.at_ms)} in ${entry.where}`, `rule ${entry.rule}`];
+  if (entry.topic) meta.push(`topic ${entry.topic}`);
+  return el("li", { class: "standin-entry", "data-id": entry.id },
+    el("div", { class: "standin-entry-head" }, el("span", { class: cls, text: word }), standinAsker(entry)),
+    el("p", { class: "muted small", text: meta.join(" · ") }),
+    el("p", {}, el("span", { class: "muted", text: "Question: " }), entry.question),
+    entry.reply
+      ? el("p", { class: "standin-reply" }, el("span", { class: "muted", text: "Reply: " }), entry.reply)
+      : el("p", { class: "muted small", text: "No reply: the asker saw nothing from the stand-in." }),
+    sources.length ? el("p", { class: "muted small", text: "Sources:" }) : null,
+    sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
+    reasons.length > 1
+      ? el("div", { class: "small" }, el("p", { class: "muted", text: "Why:" }),
+        el("ol", { class: "plain-list" }, ...reasons.map((reason) => el("li", { text: reason }))))
+      : el("p", { class: "small" }, el("span", { class: "muted", text: "Why: " }), reasons[0]),
+    standinStatus(entry, data));
+}
+
+function renderStandinLog() {
+  const data = standinState.log;
+  if (!data) return;
+  const kind = $("#standin-log-kind").value;
+  const all = kind ? data.log.filter((entry) => entry.decision === kind) : data.log;
+  const shown = all.slice(0, standinState.logShown);
+  $("#standin-log").replaceChildren(...(shown.length
+    ? shown.map((entry) => standinLogItem(entry, data))
+    : [el("li", { class: "empty muted small", text: STANDIN_LOG_NONE[kind] ?? STANDIN_LOG_NONE[""] })]));
+  const more = $("#standin-log-more");
+  const left = all.length - shown.length;
+  more.hidden = left <= 0;
+  more.textContent = `Show ${Math.min(left, STANDIN_LOG_PAGE)} more`;
+}
+
+/// Marks the taken message `entry` done: it leaves the queue (and the count), and the log
+/// says when. Focus goes to the next question's Done button, or to the queue once it is empty.
+async function standinDone(entry, button) {
+  $("#standin-queue-error").textContent = "";
+  const at = [...document.querySelectorAll("#standin-queue button")].indexOf(button);
+  let answer;
+  try {
+    answer = await standinBusy(button, "Marking done…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/done`, { method: "POST" }));
+  } catch (err) {
+    $("#standin-queue-error").textContent = err.message;
+    button.focus();
+    return;
+  }
+  standinState.queue = answer.queue;
+  if (standinState.log) {
+    const log = standinState.log.log.map((e) => (e.id === answer.done.id ? answer.done : e));
+    standinState.log = { ...standinState.log, log };
+  }
+  renderStandinQueue();
+  renderStandinLog();
+  const left = [...document.querySelectorAll("#standin-queue button")];
+  (left[Math.min(at, left.length - 1)] ?? $("#standin-queue")).focus();
+  toast(`Marked done: ${standinAsker(entry)}'s question`);
+}
+
 // ---------- the card's toggle ----------
 
 async function standinToggle() {
@@ -693,4 +884,13 @@ async function standinToggle() {
   submit("#standin-topic-form", standinSaveTopic);
   submit("#standin-never-form", standinAddNever);
   submit("#standin-try-form", standinTry);
+  $("#standin-log-kind").addEventListener("change", () => {
+    standinState.logShown = STANDIN_LOG_PAGE;
+    renderStandinLog();
+  });
+  $("#standin-log-more").addEventListener("click", () => {
+    standinState.logShown += STANDIN_LOG_PAGE;
+    renderStandinLog();
+    if ($("#standin-log-more").hidden) $("#standin-log").focus();
+  });
 })();

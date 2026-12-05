@@ -167,7 +167,10 @@
 
       <section class="card" aria-labelledby="standin-h">
         <div class="card-head">
-          <h2 id="standin-h">Stand-in</h2>
+          <div class="standin-title">
+            <h2 id="standin-h">Stand-in</h2>
+            <span class="count" id="standin-queue-count"></span>
+          </div>
           <div class="head-actions">
             <button type="button" class="btn small" id="standin-toggle" hidden>Turn on</button>
             <button type="button" class="btn small" id="standin-open">Set up…</button>
@@ -176,6 +179,31 @@
         <div id="standin"><p class="muted small">Loading…</p></div>
         <p class="form-error field-error" id="standin-card-error" role="alert"></p>
         <button type="button" class="btn small" id="standin-try-open">Try a question…</button>
+        <div class="standin-part">
+          <h3 id="standin-queue-h">Waiting for you</h3>
+          <ul class="list standin-entries" id="standin-queue" role="list" aria-labelledby="standin-queue-h" tabindex="-1">
+            <li class="empty muted small">Loading…</li>
+          </ul>
+          <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
+        </div>
+        <div class="standin-part">
+          <h3 id="standin-log-h">Log</h3>
+          <div class="field">
+            <label for="standin-log-kind">Decisions to show</label>
+            <select id="standin-log-kind" aria-describedby="standin-log-hint">
+              <option value="">Every decision</option>
+              <option value="answer">Answered</option>
+              <option value="take-message">Took a message</option>
+              <option value="skip">Skipped</option>
+            </select>
+            <span class="muted small" id="standin-log-hint">What the stand-in decided for each question from Teams and peers, newest first.</span>
+          </div>
+          <ul class="list standin-entries" id="standin-log" role="list" aria-labelledby="standin-log-h" tabindex="-1">
+            <li class="empty muted small">Loading…</li>
+          </ul>
+          <button type="button" class="btn small" id="standin-log-more" hidden>Show more</button>
+          <p class="form-error field-error" id="standin-log-error" role="alert"></p>
+        </div>
       </section>
 
       <section class="card" aria-labelledby="tracker-h">

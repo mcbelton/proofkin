@@ -1368,6 +1368,18 @@ dialog .tool-form .field-inline select { width: auto; }
   border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-sm);
 }
 #standin-dialog input::placeholder, #standin-dialog textarea::placeholder { color: var(--muted); opacity: 1; }
+/* The card's queue and log: a row per question, its decision and asker first, then what was
+   asked, the reply as the asker got it, its sources and why. */
+.standin-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.standin-part { display: flex; flex-direction: column; gap: 6px; }
+.standin-part h3 { margin: 0; font-size: 13px; }
+.standin-part .field { align-self: flex-start; }
+.list li.standin-entry { display: flex; flex-direction: column; align-items: stretch; gap: 4px; border: 1px solid var(--border); }
+.standin-entry p { margin: 0; overflow-wrap: anywhere; }
+.standin-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; overflow-wrap: anywhere; }
+.standin-entry .plain-list { overflow-wrap: anywhere; }
+.standin-entry a { color: var(--accent); }
+.standin-entry .btn.small { align-self: flex-start; }
 
 @media (max-width: 760px) {
   .editor-shell { padding: 12px; }
