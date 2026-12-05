@@ -1408,6 +1408,9 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   `resumes` and the runs it was `resumed_by` (`run_links`). A link of a run the boss resumed
   by itself says which try it was (`automatic`: `try_number` of `tries`); other links have
   no `automatic`. `GET /api/runs` adds both lists (`auto_resumes`, `run_links`) to its answer.
+  The agent keeps both lists and reads the saved runs for them again only once a run starts,
+  is saved or ends, or a pending automatic resume is made, taken over or given up: while
+  nothing changes, `GET /api/state` reads no saved run.
 
 The boss also [resumes machine stops automatically](#what-the-boss-does-by-itself), with
 the same reuse and evidence checks as **Resume…**. The new run shows inside the old run's

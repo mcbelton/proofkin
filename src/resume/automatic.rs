@@ -36,7 +36,15 @@ pub(crate) fn clear(profile: &Profile, id: &str) -> Result<()> {
 
 /// Whether `profile`'s boss resumes `run` by itself, with why the run stopped.
 fn decide(profile: &Profile, run: &RunRecord) -> Result<Option<(Automatic, String)>> {
-    if profile.config.auto_resume_off || Plan::parse(&run.plan_text)?.resume_off {
+    if profile.config.auto_resume_off {
+        return Ok(None);
+    }
+    decide_by_plan(run)
+}
+
+/// [`decide`] with automatic resumes on: whether `run`'s plan leaves it to the boss.
+fn decide_by_plan(run: &RunRecord) -> Result<Option<(Automatic, String)>> {
+    if Plan::parse(&run.plan_text)?.resume_off {
         return Ok(None);
     }
     Automatic::after(run).map_err(anyhow::Error::msg)
@@ -60,6 +68,15 @@ pub struct PendingResume {
 /// pending ticket that the owner and its plan leave to the boss, unless one of `links`
 /// (saved or still going) resumes it already.
 pub fn waiting(profile: &Profile, links: &[RunLinks]) -> Vec<PendingResume> {
+    if profile.config.auto_resume_off {
+        return Vec::new();
+    }
+    waiting_if_on(profile, links)
+}
+
+/// [`waiting`] as it is with automatic resumes on, whatever the owner's setting says: a list
+/// kept across changes of the setting, which its keeper checks each time it answers.
+pub fn waiting_if_on(profile: &Profile, links: &[RunLinks]) -> Vec<PendingResume> {
     let dir = profile.runs_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -72,7 +89,7 @@ pub fn waiting(profile: &Profile, links: &[RunLinks]) -> Vec<PendingResume> {
                 return None;
             }
             let run = RunRecord::load(&dir, &id).ok().filter(|run| run.id == id)?;
-            let (automatic, reason) = decide(profile, &run).ok().flatten()?;
+            let (automatic, reason) = decide_by_plan(&run).ok().flatten()?;
             Some(PendingResume {
                 due_unix: run
                     .finished_unix
@@ -90,6 +107,7 @@ pub fn waiting(profile: &Profile, links: &[RunLinks]) -> Vec<PendingResume> {
 
 type Launch = dyn Fn(Retrier, ReadyResume) -> Result<()> + Send + Sync;
 type Warn = dyn Fn(String) + Send + Sync;
+type Changed = dyn Fn() + Send + Sync;
 
 #[derive(Clone)]
 pub struct Retrier {
@@ -97,6 +115,7 @@ pub struct Retrier {
     profile: Profile,
     launch: Arc<Launch>,
     warn: Arc<Warn>,
+    tickets_changed: Arc<Changed>,
 }
 
 impl Retrier {
@@ -111,7 +130,15 @@ impl Retrier {
             profile,
             launch: Arc::new(launch),
             warn: Arc::new(warn),
+            tickets_changed: Arc::new(|| {}),
         }
+    }
+
+    /// Calls `changed` once a ticket is made, or cleared because the run was resumed, taken
+    /// over or given up: what keeps the pending resumes (see [`waiting`]) reads them again.
+    pub fn on_tickets_changed(mut self, changed: impl Fn() + Send + Sync + 'static) -> Self {
+        self.tickets_changed = Arc::new(changed);
+        self
     }
 
     /// Picks up tickets not yet consumed when the boss last stopped.
@@ -174,9 +201,12 @@ impl Retrier {
             }
         };
         let id = run.id.clone();
-        if !restoring && let Err(err) = std::fs::write(ticket(&self.profile, &id), b"") {
-            self.failed(&id, err);
-            return;
+        if !restoring {
+            if let Err(err) = std::fs::write(ticket(&self.profile, &id), b"") {
+                self.failed(&id, err);
+                return;
+            }
+            (self.tickets_changed)();
         }
         let boss = self.clone();
         let now = Instant::now();
@@ -299,10 +329,11 @@ impl Retrier {
     }
 
     fn clear(&self, id: &str) {
-        if let Err(err) = clear(&self.profile, id) {
-            (self.warn)(format!(
+        match clear(&self.profile, id) {
+            Ok(()) => (self.tickets_changed)(),
+            Err(err) => (self.warn)(format!(
                 "Could not clear the pending automatic resume of run {id}: {err}"
-            ));
+            )),
         }
     }
 
