@@ -3857,7 +3857,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
   but a plan's steps come back running: the plan goes on (see
   [squads and plans](#squads-and-plans)).
-  **Clear finished** lets the finished ones go (running ones stay).
+  **Clear finished** lets the finished ones go (running ones stay). To clear only some, tick
+  the box on each finished plan or task card (done, failed or cancelled; running and waiting
+  ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
+  selected (N)**, which asks once, saying how many plans and tasks go. A plan goes with its
+  steps, and evidence runs stay either way. The boxes are labeled for screen readers, the
+  bar's buttons are reached with Tab, and once nothing is selected focus goes back to the
+  **Tasks** heading. The page clears them with `DELETE /api/tasks` and a body such as
+  `{"plans": [7], "tasks": [3, 5]}`: only those go, and it refuses the whole list, clearing
+  nothing, if one of them hasn't finished (409), isn't in the list (404) or is a plan's step
+  (400: clear its plan). Without a body it clears every finished one, as **Clear finished** does.
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with three views of
   the same plan:
@@ -5389,7 +5398,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

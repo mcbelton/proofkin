@@ -146,6 +146,13 @@ class Element extends Node {
     this.childNodes = [];
     this.append(...items);
   }
+  prepend(...items) {
+    if (items.some((i) => i === null || i === undefined)) throw new Error("prepend(null): the page would show it");
+    const nodes = items.map((i) => (typeof i === "string" ? new Text(i) : i));
+    for (const n of nodes) n.remove();
+    this.childNodes.unshift(...nodes);
+    for (const n of nodes) n.parentNode = this;
+  }
   replaceWith(...items) {
     const parent = this.parentNode;
     if (!parent) return;

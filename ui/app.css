@@ -825,6 +825,16 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-group { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
 .plan-group .task-meta { margin: 0; }
 .plan-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+/* A finished card's checkbox, to pick it for Clear selected (ui/task-clear.js): a 24 px target
+   at the start of its title line. */
+.task-pick { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 24px; height: 24px; margin: -2px 0 -2px -4px; cursor: pointer; }
+.task-pick input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+.plan-head > .task-pick + .task-title { flex: 1 1 12rem; min-width: 0; }
+.task-clear-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.task-clear-bar .btn.small { align-self: center; }
+.task-clear-bar #clear-selected-btn { margin-left: auto; }
+.task-clear-bar .form-error { flex-basis: 100%; }
+.task-clear-bar .form-error:empty { display: none; }
 .plan-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
 .plan-bar .seg { min-width: 6px; }
 .plan-bar .seg.done { background: var(--success); }
