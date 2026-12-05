@@ -1,12 +1,17 @@
-// Cases for Write / Preview on the web UI's Markdown text boxes (ui/md-preview.js), in four
+// Cases for Write / Preview on the web UI's Markdown text boxes (ui/md-preview.js), in five
 // sections that tests/ui.rs runs one by one (or all, with no argument):
 // - boxes: the chat composer, a sign-off's note, the skill editor and the plan editor's
 //   Describe tab each have the switch, and each preview is what the page shows later, run
 //   through the page's own code (auditNote, openSkill, promptNode, the feed's bubble).
-// - toggle: the switch is a toggle button whose aria-pressed says its state, the preview is
-//   a region in the tab order, and both themes meet WCAG AA.
-// - keys: Ctrl+Shift+P switches while the box or its preview has the focus, and nothing else.
+// - toggle: the switch is Write | Preview, a radio group at the box's top left whose
+//   aria-checked says which shows, the preview is a region in the tab order, and both
+//   themes meet WCAG AA.
+// - keys: Ctrl+Shift+P switches while the box, its preview or the switch has the focus, and
+//   nothing else; the arrow keys move between Write and Preview.
 // - keeps: switching keeps the text, the cursor and the scroll position.
+// - hints: under each box a muted hint says what it takes (Markdown, @ and # only where they
+//   suggest, Ctrl+Shift+P), and in Plan mode and the plan editor's Text view, that the plan
+//   is colored as you type and @, # and key= suggest; each describes its box.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -76,6 +81,7 @@ class Element extends Node {
     else this.attrs.set(name, String(value));
   }
   getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+  removeAttribute(name) { this.attrs.delete(name); }
   get children() { return this.childNodes.filter((n) => n instanceof Element); }
   get firstChild() { return this.childNodes[0] ?? null; }
   get lastChild() { return this.childNodes.at(-1) ?? null; }
@@ -183,13 +189,15 @@ function page({ approvals = [] } = {}) {
     h("form", { id: "composer" },
       h("div", { class: "input-row" },
         h("label", { for: "chat-input", class: "visually-hidden", id: "chat-label" }, "Message"),
-        h("textarea", { id: "chat-input", rows: "2" }),
+        h("textarea", { id: "chat-input", rows: "2", "aria-describedby": "chat-audience chat-lookup-preview chat-error" }),
         h("button", { type: "submit", class: "btn primary" }, "Send"))),
     h("form", { id: "plan-describe" },
       h("div", { class: "field", id: "plan-draft-note-field" },
-        h("label", { for: "plan-draft-note" }, "What should change?"), h("textarea", { id: "plan-draft-note" })),
+        h("label", { for: "plan-draft-note" }, "What should change?"),
+        h("textarea", { id: "plan-draft-note", "aria-describedby": "plan-draft-note-hint" })),
       h("div", { class: "field" },
-        h("label", { for: "plan-draft-goal" }, "What should the plan do?"), h("textarea", { id: "plan-draft-goal" }))),
+        h("label", { for: "plan-draft-goal" }, "What should the plan do?"),
+        h("textarea", { id: "plan-draft-goal", "aria-describedby": "plan-draft-goal-hint" }))),
     h("section", { id: "approvals-panel" }, h("span", { id: "approvals-count" }), h("ul", { id: "approvals-list" })),
     h("div", { id: "panel-skills" }),
     h("dialog", { id: "run-dialog" }, h("div", { id: "run-report" }), h("button", { id: "run-close" })));
@@ -211,13 +219,13 @@ function page({ approvals = [] } = {}) {
     fn(app, "el"), "const openAuditNotes = new Set();", "const expandedPrompts = new Set();",
     /const PROMPT_LINES = \d+;/.exec(app)[0], fn(app, "promptNode"), fn(app, "auditNote"),
     fn(app, "openSkill"), fn(app, "openTopic"), fn(app, "delegationErrorText"), fn(app, "renderApprovals"),
-    fn(app, "markdownBoxes"), slice(tools, "let fieldSeq = 0;", "async function loadTools("), fn(tools, "buildSkillsPanel"),
+    fn(app, "markdownBoxes"), fn(app, "showPlanHint"), slice(tools, "let fieldSeq = 0;", "async function loadTools("), fn(tools, "buildSkillsPanel"),
   ].join(eol), context, { filename: "page" });
   const run = (code) => vm.runInContext(code, context);
   return {
     document, $, run, h,
     serve: (body) => { served = body; },
-    ...run("({ mdPreview, markdownShown, renderMarkdown, markdownBoxes, renderApprovals, buildSkillsPanel, auditNote, openSkill, openTopic, promptNode })"),
+    ...run("({ mdPreview, markdownShown, renderMarkdown, markdownBoxes, renderApprovals, buildSkillsPanel, auditNote, openSkill, openTopic, promptNode, showPlanHint })"),
   };
 }
 
@@ -234,6 +242,8 @@ function allBoxes(p) {
   return [
     {
       what: "the chat composer", input: p.$("#chat-input"), sample: SAMPLE,
+      // @ and # suggest here (and only here); what describes the box stays.
+      mentions: true, describedBy: "chat-audience chat-lookup-preview chat-error",
       // A message in its bubble in the feed (feedNode shows it with markdownShown.chat;
       // tests/chat_markdown.test.cjs compares the two with what messages link).
       later: (text) => p.markdownShown.chat(text),
@@ -259,11 +269,12 @@ function allBoxes(p) {
       },
     },
     {
-      what: "the Describe tab's goal", input: p.$("#plan-draft-goal"), sample: SAMPLE,
+      what: "the Describe tab's goal", input: p.$("#plan-draft-goal"), sample: SAMPLE, describedBy: "plan-draft-goal-hint",
       later: (text) => task(1, text),
     },
     {
       what: "the Describe tab's note", input: p.$("#plan-draft-note"), sample: "Add a **review** by `#qa`.",
+      describedBy: "plan-draft-note-hint",
       later: (text) => task(2, text),
     },
   ];
@@ -286,40 +297,50 @@ async function boxCases() {
     assert.ok(input instanceof TextArea, `${what} is a text box`);
     const c = p.mdPreview.attach(input, { name: "again", shown: "chat" });
     assert.equal(p.mdPreview.attach(input, { name: "again", shown: "chat" }), c, `${what}: attached once`);
-    // The box sits in its wrapper, in the box's place, under its switch.
+    // The box sits in its wrapper, in the box's place, under its switch and over its hint.
     assert.equal(c.box.className, "md-box", what);
     assert.equal(input.parentNode, c.box, what);
-    assert.deepEqual(c.box.children.map((n) => n.className), ["md-switch-bar", input.className, "md-preview"], what);
-    assert.equal(c.box.firstChild.firstChild, c.toggle);
+    assert.deepEqual(c.box.children.map((n) => n.className),
+      ["md-switch-bar", input.className, "md-preview", "muted small md-hint"], what);
+    assert.equal(c.box.firstChild.firstChild, c.choice);
     assert.equal(p.mdPreview.boxOf(input), c.box);
-    assert.equal(c.toggle.tagName, "BUTTON", what);
-    assert.equal(c.toggle.getAttribute("type"), "button", `${what}: the switch never submits its form`);
-    assert.equal(c.toggle.textContent, "Preview", what);
-    assert.equal(c.toggle.getAttribute("aria-pressed"), "false", what);
-    assert.equal(c.toggle.getAttribute("aria-controls"), c.preview.id, what);
+    // Write | Preview: two labeled options, in that order, Write checked first.
+    assert.equal(c.choice.getAttribute("role"), "radiogroup", what);
+    assert.ok(c.choice.children.length === 2 && c.choice.children[0] === c.writeOption
+      && c.choice.children[1] === c.previewOption, what);
+    assert.deepEqual(c.choice.children.map((o) => o.textContent), ["Write", "Preview"], what);
+    for (const option of c.choice.children) {
+      assert.equal(option.tagName, "BUTTON", what);
+      assert.equal(option.getAttribute("type"), "button", `${what}: the switch never submits its form`);
+      assert.equal(option.getAttribute("role"), "radio", what);
+    }
+    assert.equal(c.writeOption.getAttribute("aria-checked"), "true", what);
+    assert.equal(c.previewOption.getAttribute("aria-checked"), "false", what);
+    assert.equal(c.writeOption.getAttribute("aria-controls"), input.id, what);
+    assert.equal(c.previewOption.getAttribute("aria-controls"), c.preview.id, what);
     assert.ok(c.preview.hidden, `${what}: writing first`);
     // A label still names the box itself, not the switch.
     const label = find(p.document.body, (n) => n.tagName === "LABEL" && n.getAttribute("for") === input.id);
     assert.ok(label || input.getAttribute("aria-label"), `${what} keeps its name`);
-    if (label) assert.ok(!walk(label, (n) => n === c.toggle).length, `${what}: the label holds no switch`);
+    if (label) assert.ok(!walk(label, (n) => n === c.choice).length, `${what}: the label holds no switch`);
 
     // Nothing written: the preview says so.
     input.value = "  ";
-    c.toggle.fire("click");
+    c.previewOption.fire("click");
     assert.equal(c.preview.textContent, "Nothing to preview yet: write something first.", what);
     assert.equal(c.preview.firstChild.className, "muted small md-preview-empty");
-    c.toggle.fire("click");
+    c.writeOption.fire("click");
 
     // Written: the preview is what the page shows later, as the page's own code shows it.
     input.value = box.sample;
-    c.toggle.fire("click");
+    c.previewOption.fire("click");
     assert.ok(c.previewing(), what);
     const shown = (box.frame ?? ((preview) => preview.firstChild))(c.preview);
     const later = await box.later(box.sample);
     assert.equal(shape(shown), shape(later), `${what}: the preview looks as the text will`);
     assert.ok(walk(shown, (n) => n.tagName === "STRONG").length, `${what}: rendered as Markdown`);
     assert.equal(input.value, box.sample, `${what}: the text is kept`);
-    c.toggle.fire("click");
+    c.writeOption.fire("click");
   }
   // The skill's preview leaves out its front matter, as View skill does.
   const skill = boxes[2];
@@ -368,26 +389,30 @@ function toggleCases() {
   const input = p.$("#chat-input");
   const c = p.mdPreview.attach(input, {});
   p.document.activeElement = null;
-  // A real toggle button: its name stays, aria-pressed says whether the preview shows.
-  assert.equal(c.toggle.getAttribute("aria-label"), "Preview your message");
-  assert.ok(c.toggle.getAttribute("aria-label").startsWith(c.toggle.textContent), "its name starts with what it says");
-  assert.equal(c.toggle.getAttribute("aria-keyshortcuts"), "Control+Shift+P");
-  assert.match(c.toggle.getAttribute("title"), /Ctrl\+Shift\+P/);
+  // One control, a radio group named for what it switches; each option says what it shows,
+  // aria-checked which one shows, and only the checked one is in the tab order.
+  assert.equal(c.choice.getAttribute("aria-label"), "Write or preview your message");
+  for (const option of [c.writeOption, c.previewOption]) {
+    assert.equal(option.getAttribute("aria-keyshortcuts"), "Control+Shift+P");
+    assert.match(option.getAttribute("title"), /Ctrl\+Shift\+P/);
+    assert.equal(option.getAttribute("aria-label"), null, "named by what it says");
+  }
+  const states = () => [c.writeOption, c.previewOption].map((o) => [o.getAttribute("aria-checked"), o.getAttribute("tabindex")]);
   input.value = "Hello **you**";
-  for (const on of [true, false, true, false]) {
-    c.toggle.fire("click");
-    assert.equal(c.toggle.getAttribute("aria-pressed"), String(on));
-    assert.equal(c.previewing(), on);
+  for (const on of [true, true, false, false, true]) {
+    (on ? c.previewOption : c.writeOption).fire("click");
+    assert.deepEqual(states(), on ? [["false", "-1"], ["true", "0"]] : [["true", "0"], ["false", "-1"]]);
+    assert.equal(c.previewing(), on, "a click on the checked option keeps it");
     assert.equal(c.preview.hidden, !on);
     assert.equal(input.hidden, on, "one of the two shows, in the same place");
-    assert.equal(c.toggle.textContent, "Preview", "the state is in aria-pressed, not in a changed name");
+    assert.deepEqual([c.writeOption.textContent, c.previewOption.textContent], ["Write", "Preview"], "the labels stay");
     assert.equal(p.document.activeElement, null, "a click leaves the focus on the switch");
   }
   c.show(true);
-  assert.equal(c.toggle.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(states(), [["false", "-1"], ["true", "0"]]);
   c.show(false);
-  assert.equal(c.toggle.getAttribute("aria-pressed"), "false");
-  // The preview is in the tab order, a named region the switch controls.
+  assert.deepEqual(states(), [["true", "0"], ["false", "-1"]]);
+  // The preview is in the tab order, a named region the Preview option controls.
   assert.equal(c.preview.getAttribute("tabindex"), "0");
   assert.equal(c.preview.getAttribute("role"), "region");
   assert.equal(c.preview.getAttribute("aria-label"), "Preview of your message");
@@ -396,14 +421,54 @@ function toggleCases() {
   const ids = walk(p.document.body, (n) => n.className === "md-preview").map((n) => n.id);
   assert.equal(ids.length, 6);
   assert.equal(new Set(ids).size, ids.length, ids.join());
-  for (const toggle of walk(p.document.body, (n) => n.className === "btn small md-switch")) {
-    assert.ok(ids.includes(toggle.getAttribute("aria-controls")));
-    assert.ok(/^Preview /.test(toggle.getAttribute("aria-label")));
+  const groups = walk(p.document.body, (n) => n.getAttribute?.("role") === "radiogroup");
+  assert.equal(groups.length, 6);
+  for (const group of groups) {
+    assert.equal(group.className, "md-switch");
+    assert.ok(ids.includes(group.children[1].getAttribute("aria-controls")));
+    assert.ok(/^Write or preview /.test(group.getAttribute("aria-label")));
   }
   assert.deepEqual(walk(p.$("#approvals-list"), (n) => n.className === "md-preview").map((n) => n.getAttribute("aria-label")),
     ["Preview of the note for request 1", "Preview of the note for request 2"]);
 
   // WCAG AA in the light and dark themes (chosen and by the system).
+  const { rules, rule, color, meets, themes, count } = themeColors();
+  const group = rule(".md-switch");
+  const off = rule(".md-switch-option");
+  assert.equal(off.background, "transparent", "an option off is on the switch's background");
+  meets("an option, off", off.color, group.background, 4.5);
+  meets("an option, off, hovered", rule(".md-switch-option:hover").color, group.background, 4.5);
+  const on = rule('.md-switch-option[aria-checked="true"]');
+  assert.deepEqual(rule('.md-switch-option[aria-checked="true"]:hover'), on, "checked, hovering changes nothing");
+  meets("an option, on", on.color, on.background, 4.5);
+  for (const bg of [on.background, group.background]) meets("an option's edge, on", on["border-color"], bg, 3);
+  // On differs from off in more than color: bold, and an edge where off has none.
+  assert.equal(on["font-weight"], "600");
+  assert.match(off.border, /transparent/);
+  // The switch at the box's top left.
+  assert.equal(rule(".md-switch-bar")["justify-content"], "flex-start");
+  const preview = rule(".md-preview");
+  assert.equal(preview.background, rule("textarea").background, "the preview is on the text box's background");
+  meets("the preview's text", preview.color, preview.background, 4.5);
+  meets("nothing to preview", rule(".muted").color, preview.background, 4.5);
+  meets("the preview's focus ring", color(rule(".md-preview:focus-visible").outline), preview.background, 3);
+  meets("a message in its bubble", preview.color, rule(".msg .bubble").background, 4.5);
+  meets("code in the preview", preview.color, rule(".md code").background, 4.5);
+  meets("a table's head in the preview", preview.color, rule(".md th").background, 4.5);
+  for (const bg of [preview.background, rule(".msg .bubble").background]) meets("a folded section", rule(".md summary").color, bg, 4.5);
+  // Windows' high contrast: the checked option still shows.
+  const forced = rules.find((r) => r.sel === "@media (forced-colors: active)" && r.body.includes(".md-switch-option"));
+  assert.ok(forced, "the checked option shows in forced colors");
+  assert.match(forced.body, /\.md-switch-option\[aria-checked="true"\]\s*\{[^}]*background: Highlight;[^}]*color: HighlightText;/);
+  // The preview takes the box's place and size, and scrolls on its own.
+  assert.equal(preview["overflow"], "auto");
+  assert.equal(rule(".input-row > .md-box").flex, "1");
+  return `toggle (${count()} color pairs, in ${Object.keys(themes).length} themes)`;
+}
+
+/// The page's CSS rules by selector, and `meets`, which asserts that two of its colors (theme
+/// variables) meet a contrast ratio in the light and dark themes (chosen and by the system).
+function themeColors() {
   const css = read("app.css").replace(/\/\*[\s\S]*?\*\//g, "");
   const declarations = (body) => Object.fromEntries([...body.matchAll(/([a-z-][\w-]*)\s*:\s*([^;{}]+)/gi)].map(([, k, v]) => [k, v.trim()]));
   const rules = [...css.matchAll(/([^{}]+)\{((?:[^{}]|\{[^{}]*\})*)\}/g)].map(([, sel, body]) => ({ sel: sel.trim(), body }));
@@ -436,31 +501,7 @@ function toggleCases() {
     }
     checked++;
   };
-  const btn = rule(".btn");
-  meets("the switch, off", btn.color, btn.background, 4.5);
-  const on = rule('.md-switch[aria-pressed="true"]');
-  assert.deepEqual(rule('.md-switch[aria-pressed="true"]:hover'), on, "pressed, hovering changes nothing");
-  meets("the switch, on", on.color, on.background, 4.5);
-  meets("the switch's edge, on", on["border-color"], "var(--surface)", 3);
-  // On differs from off in more than color: a thicker edge.
-  assert.match(on["box-shadow"] ?? "", /inset 0 0 0 1px var\(--accent\)/);
-  const preview = rule(".md-preview");
-  assert.equal(preview.background, rule("textarea").background, "the preview is on the text box's background");
-  meets("the preview's text", preview.color, preview.background, 4.5);
-  meets("nothing to preview", rule(".muted").color, preview.background, 4.5);
-  meets("the preview's focus ring", color(rule(".md-preview:focus-visible").outline), preview.background, 3);
-  meets("a message in its bubble", preview.color, rule(".msg .bubble").background, 4.5);
-  meets("code in the preview", preview.color, rule(".md code").background, 4.5);
-  meets("a table's head in the preview", preview.color, rule(".md th").background, 4.5);
-  for (const bg of [preview.background, rule(".msg .bubble").background]) meets("a folded section", rule(".md summary").color, bg, 4.5);
-  // Windows' high contrast: pressed still shows.
-  const forced = rules.find((r) => r.sel === "@media (forced-colors: active)" && r.body.includes(".md-switch"));
-  assert.ok(forced, "the pressed switch shows in forced colors");
-  assert.match(forced.body, /\.md-switch\[aria-pressed="true"\]\s*\{[^}]*background: Highlight;[^}]*color: HighlightText;/);
-  // The preview takes the box's place and size, and scrolls on its own.
-  assert.equal(preview["overflow"], "auto");
-  assert.equal(rule(".input-row > .md-box").flex, "1");
-  return `toggle (${checked} color pairs, in ${Object.keys(themes).length} themes)`;
+  return { rules, rule, color, meets, themes, count: () => checked };
 }
 
 function keyCases() {
@@ -476,14 +517,39 @@ function keyCases() {
     let e = press(input);
     assert.ok(e.defaultPrevented, `${what}: the browser's own Ctrl+Shift+P doesn't run`);
     assert.ok(c.previewing(), what);
-    assert.equal(c.toggle.getAttribute("aria-pressed"), "true", what);
+    assert.equal(c.previewOption.getAttribute("aria-checked"), "true", what);
+    assert.equal(c.writeOption.getAttribute("aria-checked"), "false", what);
     assert.equal(p.document.activeElement, c.preview, `${what}: the focus goes to the preview`);
     assert.equal(c.preview.focusedWith?.preventScroll, true, `${what}: the page doesn't jump`);
     // From the preview: back to writing, with the focus.
     e = press(c.preview, { key: "p" });
     assert.ok(e.defaultPrevented && !c.previewing(), what);
-    assert.equal(c.toggle.getAttribute("aria-pressed"), "false", what);
+    assert.equal(c.previewOption.getAttribute("aria-checked"), "false", what);
+    assert.equal(c.writeOption.getAttribute("aria-checked"), "true", what);
     assert.equal(p.document.activeElement, input, `${what}: the focus goes back to the box`);
+    // From the switch itself (either option): the other view, with the focus.
+    for (const option of [c.writeOption, c.previewOption]) {
+      const was = c.previewing();
+      option.focus();
+      e = press(option);
+      assert.ok(e.defaultPrevented && c.previewing() === !was, `${what}: Ctrl+Shift+P on ${option.textContent}`);
+      assert.equal(p.document.activeElement, was ? input : c.preview, what);
+      checked++;
+    }
+    // In the switch, the arrow keys check the other option and move the focus to it.
+    for (const key of ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"]) {
+      const from = c.previewing() ? c.previewOption : c.writeOption;
+      const to = from === c.writeOption ? c.previewOption : c.writeOption;
+      from.focus();
+      e = from.fire("keydown", { key, code: key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false });
+      assert.ok(e.defaultPrevented, `${what}: ${key} is the switch's`);
+      assert.equal(c.previewing(), to === c.previewOption, `${what}: ${key} checks ${to.textContent}`);
+      assert.equal(to.getAttribute("aria-checked"), "true", what);
+      assert.equal(p.document.activeElement, to, `${what}: ${key} moves the focus with it`);
+      checked++;
+    }
+    if (c.previewing()) c.writeOption.fire("click");
+    input.focus();
     // Another keyboard layout: the P key, whatever it types.
     press(input, { key: "з" });
     assert.ok(c.previewing(), `${what}: by the key's place`);
@@ -528,7 +594,7 @@ function keepCases() {
       input.scrollLeft = 6;
       const toggle = (target) => how === "keys"
         ? target.fire("keydown", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true })
-        : c.toggle.fire("click");
+        : (c.previewing() ? c.writeOption : c.previewOption).fire("click");
       toggle(input);
       assert.ok(c.previewing(), what);
       // The preview opens in the box's place and size, as far down as the box was.
@@ -545,7 +611,7 @@ function keepCases() {
     // A box that doesn't scroll opens its preview at the top.
     input.scrollTop = 0;
     Object.assign(input, { scrollHeight: 100, clientHeight: 100 });
-    c.toggle.fire("click");
+    c.previewOption.fire("click");
     assert.equal(c.preview.scrollTop, 0, what);
     // A script that sets the text while the preview shows: the preview follows it.
     input.value = "# Changed\n\nNow **this**";
@@ -559,19 +625,115 @@ function keepCases() {
     c.preview.focus();
     input.value = "";
     assert.ok(!c.previewing(), `${what}: back to writing once emptied`);
-    assert.equal(c.toggle.getAttribute("aria-pressed"), "false", what);
+    assert.equal(c.writeOption.getAttribute("aria-checked"), "true", what);
     assert.equal(p.document.activeElement, input, what);
     // A script focusing the box (an error to fix): back to writing, focused.
     input.value = "Fix me";
-    c.toggle.fire("click");
+    c.previewOption.fire("click");
     input.focus();
     assert.ok(!c.previewing() && !input.hidden, `${what}: focus() goes back to writing`);
+    assert.equal(c.writeOption.getAttribute("aria-checked"), "true", what);
     assert.equal(p.document.activeElement, input, what);
   }
   return `keeps (${boxes.length} boxes)`;
 }
 
-const sections = { boxes: boxCases, toggle: toggleCases, keys: keyCases, keeps: keepCases };
+const MARKDOWN_HINT = "Markdown works: **bold**, *italic*, [link](https://…), `code`";
+const PLAN_HINT = "Plans are colored as you type · @ and # suggest who runs a step, key= (like verify=) suggests its values";
+
+function hintCases() {
+  const p = page({ approvals: [approval(5)] });
+  const boxes = allBoxes(p);
+  for (const { input, what, mentions = false, describedBy } of boxes) {
+    const c = p.mdPreview.attach(input, {});
+    // Under the box, in its wrapper: a muted, small hint.
+    assert.equal(c.hint.tagName, "P", what);
+    assert.equal(c.hint.className, "muted small md-hint", what);
+    assert.equal(c.box.lastChild, c.hint, `${what}: the hint is under the box`);
+    // What it says: Markdown, @ and # only where they suggest, then Ctrl+Shift+P.
+    const said = mentions
+      ? `${MARKDOWN_HINT} · @ mentions a peer · # links an issue · Ctrl+Shift+P previews`
+      : `${MARKDOWN_HINT} · Ctrl+Shift+P previews`;
+    assert.equal(c.hint.textContent, said, what);
+    // Each example of a mark, and @ and #, is code; the rest is text.
+    const codes = walk(c.hint, (n) => n.tagName === "CODE").map((n) => n.textContent);
+    assert.deepEqual(codes, ["**bold**", "*italic*", "[link](https://…)", "`code`", ...(mentions ? ["@", "#"] : [])], what);
+    assert.ok(walk(c.hint, (n) => n instanceof Element && n !== c.hint).every((n) => n.tagName === "CODE"), what);
+    // It describes its box, after what described it already.
+    assert.equal(c.hint.id, `${input.id}-md-hint`, what);
+    assert.equal(input.getAttribute("aria-describedby"), [describedBy, c.hint.id].filter(Boolean).join(" "), what);
+    // It stays while the preview shows, so Ctrl+Shift+P is there to go back.
+    c.previewOption.fire("click");
+    assert.ok(!c.hint.hidden && c.box.lastChild === c.hint, what);
+    c.writeOption.fire("click");
+  }
+  // The chat composer's hint is the one that names @ and #: init has it suggest.
+  assert.match(fn(app, "markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{[^}]*\bmentions: true\b[^}]*\}\);/);
+  for (const other of [/#plan-draft-goal"\), \{[^}]*\}/, /#plan-draft-note"\), \{[^}]*\}/]) {
+    assert.doesNotMatch(other.exec(fn(app, "markdownBoxes"))[0], /mentions/);
+  }
+  assert.doesNotMatch(/mdPreview\.attach\(note, \{[^}]*\}/.exec(app)[0], /mentions/);
+  assert.doesNotMatch(/mdPreview\.attach\(text, \{[^}]*\}/.exec(tools)[0], /mentions/);
+  assert.match(fn(app, "init"), /planSuggestions\(\)\?\.on\(\$\("#chat-input"\), true, CHAT_SUGGEST_SOURCES/);
+
+  // In Plan mode (the composer) and the plan editor's Text view: the plan's own hint, under
+  // the plan's box, with what is typed as code; no Markdown, which a plan isn't.
+  const html = read("index.html");
+  for (const [box, hint] of [["composer-input", "composer-plan-hint"], ["plan-editor-text", "plan-editor-text-hint"]]) {
+    const at = html.indexOf(`<textarea id="${box}"`);
+    const tag = new RegExp(`<p class="muted small plan-hint" id="${hint}" hidden>(.*?)</p>`).exec(html);
+    assert.ok(at >= 0 && tag, hint);
+    assert.match(html.slice(at, html.indexOf(tag[0])), new RegExp(`^<textarea id="${box}"[^>]*></textarea>\\s*$`),
+      `${hint} is right under ${box}`);
+    assert.equal(tag[1].replace(/<\/?code>/g, ""), PLAN_HINT, hint);
+    assert.deepEqual([...tag[1].matchAll(/<code>(.*?)<\/code>/g)].map((m) => m[1]), ["@", "#", "key=", "verify="], hint);
+    assert.doesNotMatch(tag[1], /<(?!\/?code>)/, `${hint}: text and code only`);
+  }
+  // The composer shows it in Plan mode only (a task prompt is plain text, and Chat mode shows
+  // the chat's Markdown hint, in the chat box's wrapper); the plan editor whenever it opens,
+  // its Builder view hiding it with the plan's text box.
+  assert.match(fn(app, "updateComposer"), /const plan = state\.mode === "plan";[\s\S]*const input = \$\("#composer-input"\);[\s\S]*showPlanHint\(input, \$\("#composer-plan-hint"\), plan\);/);
+  assert.ok(fn(app, "updateComposer").includes("mdPreview.boxOf(chatInput).hidden = !chatting;"));
+  assert.match(fn(app, "openPlanEditor"), /const editor = \$\("#plan-editor-text"\);[\s\S]*showPlanHint\(editor, \$\("#plan-editor-text-hint"\), true\);/);
+  const { rules, rule, meets, count } = themeColors();
+  const builder = rules.find((r) => r.sel.split(",").map((s) => s.trim()).includes('.editor-body[data-view="builder"] #plan-editor-text-hint'));
+  assert.ok(builder && /display: none/.test(builder.body) && builder.sel.includes('.editor-body[data-view="builder"] #plan-editor-text,'));
+
+  // Shown and tied to its box while on, keeping the box's other descriptions (plan-colors.js's
+  // note), in either order; hidden and untied while off.
+  const input = p.h("textarea", { id: "composer-input", "aria-describedby": "composer-hint" });
+  const hint = p.h("p", { id: "composer-plan-hint", hidden: "" });
+  for (const mode of ["plan", "task", "plan", "chat", "plan"]) {
+    p.showPlanHint(input, hint, mode === "plan");
+    assert.equal(hint.hidden, mode !== "plan", mode);
+    assert.equal(input.getAttribute("aria-describedby"), mode === "plan" ? "composer-hint composer-plan-hint" : "composer-hint", mode);
+  }
+  input.setAttribute("aria-describedby", "composer-plan-hint composer-input-note");
+  p.showPlanHint(input, hint, true);
+  assert.equal(input.getAttribute("aria-describedby"), "composer-input-note composer-plan-hint", "described once");
+  p.showPlanHint(input, hint, false);
+  assert.equal(input.getAttribute("aria-describedby"), "composer-input-note");
+  const bare = p.h("textarea", { id: "plan-editor-text" });
+  p.showPlanHint(bare, hint, true);
+  assert.equal(bare.getAttribute("aria-describedby"), "composer-plan-hint");
+  p.showPlanHint(bare, hint, false);
+  assert.equal(bare.getAttribute("aria-describedby"), null, "no empty description left");
+
+  // Muted text, AA where the hints sit, in both themes: the page, its panels and dialogs,
+  // a field's background, and the sign-off panel; code in them is the same color.
+  for (const sel of [".md-hint", ".plan-hint"]) {
+    assert.equal(rule(sel).color, "var(--muted)", sel);
+    assert.equal(rule(sel).margin, "0", sel);
+    assert.equal(rule(`${sel} code`).color, undefined, `${sel} code keeps the hint's color`);
+    assert.equal(rule(`${sel} code`).background, undefined, `${sel} code keeps the hint's background`);
+  }
+  for (const bg of ["var(--bg)", "var(--surface)", "var(--surface-2)", rule(".approvals-panel").background]) {
+    meets("a hint", "var(--muted)", bg, 4.5);
+  }
+  return `hints (${boxes.length} boxes and 2 plan boxes, ${count()} color pairs)`;
+}
+
+const sections = { boxes: boxCases, toggle: toggleCases, keys: keyCases, keeps: keepCases, hints: hintCases };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
   const done = [];

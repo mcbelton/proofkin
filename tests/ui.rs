@@ -10170,20 +10170,22 @@ fn markdown_text_boxes_have_a_preview_switch_that_shows_the_text_as_it_is_shown_
     md_preview_cases("boxes");
 }
 
-/// The switch is a toggle button whose aria-pressed says whether the preview shows (by
-/// click or script), named for what it previews and its shortcut; the preview is a named
-/// region in the tab order with its own id; pressed differs from not in more than color,
-/// and the switch, the preview's text, code, tables, bubble and focus ring meet WCAG AA in
-/// the light, dark and system dark themes, and forced colors.
+/// The switch is Write | Preview at the box's top left: one radio group named for what it
+/// previews, its two labeled options' aria-checked saying which shows (by click or
+/// script), one of them in the tab order, each naming Ctrl+Shift+P; the preview is a named
+/// region in the tab order with its own id; the checked option differs from the other in
+/// more than color, and the options, the preview's text, code, tables, bubble and focus
+/// ring meet WCAG AA in the light, dark and system dark themes, and forced colors.
 #[test]
-fn the_preview_switch_is_a_toggle_button_with_its_state_and_meets_wcag_aa_contrast() {
+fn the_write_preview_switch_is_a_radio_group_with_its_state_and_meets_wcag_aa_contrast() {
     md_preview_cases("toggle");
 }
 
-/// Ctrl+Shift+P switches to the preview from the box and back from the preview, moving
-/// the focus and keeping the browser's own shortcut from running, whatever the keyboard
-/// layout; other keys, other modifiers and typing with an input method don't switch, and
-/// only the box with the focus switches.
+/// Ctrl+Shift+P switches to the preview from the box and back from the preview (and from
+/// either option), moving the focus and keeping the browser's own shortcut from running,
+/// whatever the keyboard layout; the arrow keys move between Write and Preview; other keys,
+/// other modifiers and typing with an input method don't switch, and only the box with the
+/// focus switches.
 #[test]
 fn ctrl_shift_p_switches_between_writing_and_preview() {
     md_preview_cases("keys");
@@ -10196,6 +10198,17 @@ fn ctrl_shift_p_switches_between_writing_and_preview() {
 #[test]
 fn switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position() {
     md_preview_cases("keeps");
+}
+
+/// Under each Markdown box a muted hint, tied to the box by aria-describedby next to its
+/// other descriptions, says Markdown works (bold, italic, a link, code) and Ctrl+Shift+P
+/// previews; only the chat composer's adds that `@` mentions a peer and `#` links an issue.
+/// In Plan mode the composer, and the plan editor's Text view, show instead that plans are
+/// colored as you type and that `@`, `#` and `key=` suggest what to type; the hints meet
+/// WCAG AA on every background they sit on in the light, dark and system dark themes.
+#[test]
+fn markdown_and_plan_boxes_say_what_they_take_in_a_muted_hint() {
+    md_preview_cases("hints");
 }
 
 /// Runs one section of the chat Markdown cases (tests/chat_markdown.test.cjs) in node, which

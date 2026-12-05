@@ -3698,6 +3698,14 @@ function planSuggestions() {
   return typeof planSuggest === "undefined" ? null : planSuggest;
 }
 
+/// The hint under a plan's text box (in Plan mode, and the plan editor's Text view) that
+/// says what the box does as you type: shown, and describing the box, while it holds a
+/// plan (`on`); a task prompt is plain text, so it has no such hint.
+function showPlanHint(input, hint, on) {
+  hint.hidden = !on;
+  mdPreview.describe(input, hint.id, on);
+}
+
 /// What the plan's text boxes suggest, by what is typed at the caret, from what the page
 /// knows when asked: who runs a step, after @ or #, from the peers, their folders and the
 /// squads; an issue, after # in issue= or track:, from the plans in Tasks (titled as GitHub
@@ -4071,6 +4079,7 @@ function openPlanEditor() {
   // Colored in the Text view (the layer hides with the text box in the other views).
   planLayer()?.on(editor, true);
   planSuggestions()?.on(editor, true, PLAN_SUGGEST_SOURCES);
+  showPlanHint(editor, $("#plan-editor-text-hint"), true);
   editorTrack.sync();
   syncEditorModels();
   syncEditorKind();
@@ -6021,6 +6030,7 @@ function updateComposer() {
   planLayer()?.on(input, plan);
   // So are suggestions after @ and # (who runs a step).
   planSuggestions()?.on(input, plan, PLAN_SUGGEST_SOURCES);
+  showPlanHint(input, $("#composer-plan-hint"), plan);
   input.placeholder = plan
     ? `Start from a playbook, or write a plan: claim lines, then one step per line, e.g.\nclaim: C-1 The parser handles empty input\n${PLAN_EXAMPLE}`
     : noProviders
@@ -6695,7 +6705,7 @@ function connectEvents() {
 /// Write / Preview (ui/md-preview.js) for the page's text boxes whose text is shown as
 /// Markdown; a sign-off's note gets it in renderApprovals, a skill in buildSkillsPanel.
 function markdownBoxes() {
-  mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs });
+  mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs, mentions: true });
   mdPreview.attach($("#plan-draft-goal"), { name: "what the plan should do", shown: "task" });
   mdPreview.attach($("#plan-draft-note"), { name: "what should change", shown: "task" });
 }
