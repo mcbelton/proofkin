@@ -61,6 +61,7 @@ const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
 const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
 const PLAN_SUGGEST_JS: &str = include_str!("../ui/plan-suggest.js");
+const PLAN_TREE_JS: &str = include_str!("../ui/plan-tree.js");
 const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MD_PREVIEW_JS: &str = include_str!("../ui/md-preview.js");
@@ -1779,6 +1780,10 @@ async fn start_inner(
         .route(
             "/plan-suggest.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUGGEST_JS) }),
+        )
+        .route(
+            "/plan-tree.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
         )
         .route(
             "/chat-audience.js",
@@ -5299,19 +5304,21 @@ async fn unlink_tracker(
     Ok(Json(json!({ "linked": false })))
 }
 
-/// The tracker board's items (or the repository's open issues, without a board).
+/// The tracker board's items (or the repository's open issues, without a board), with
+/// their sub-issues and what they need, and notes on what couldn't be read.
 async fn tracker_items(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
     let tracker = tracker::open(&profile, Slot::Main)
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?
         .ok_or_else(|| bad_request("this agent has no tracker"))?;
-    let items = tracker
+    let found = tracker
         .items()
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!({
-        "items": items,
+        "items": found.items,
+        "notes": found.notes,
         "board": tracker.board.as_ref().map(|b| json!({ "title": b.title, "url": b.url })),
         "repo": tracker.config.repo,
     })))

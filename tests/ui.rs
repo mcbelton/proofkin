@@ -10142,6 +10142,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/plan-text.js",
         "/plan-colors.js",
         "/plan-suggest.js",
+        "/plan-tree.js",
         "/chat-audience.js",
         "/plan-builder.js",
         "/workers.js",
@@ -10325,6 +10326,78 @@ fn the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_
         .arg(&cases)
         .output()
         .expect("node must be installed to run the plan tokenizer's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
+/// ui/plan-tree.js as the page does and gives it board items as GET /api/tracker/items
+/// answers them.
+fn plan_tree_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_tree.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run Plan it's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Plan it on a board item makes a step for each open issue at the bottom of its open
+/// sub-issue tree (an issue with open sub-issues is worked through them; closed ones are
+/// left out), each with `issue=` on `#any:<folder>`, and `after` the steps for the issues
+/// it needs (blocked-by or "Needs #N", its own or an ancestor's), so siblings that need
+/// nothing of each other run in parallel.
+#[test]
+fn plan_it_makes_a_step_per_open_leaf_issue_after_the_steps_for_what_it_needs() {
+    plan_tree_cases("steps");
+}
+
+/// Plan it's plan starts with a comment that says its waves ("3 waves: #836, #837 → #838
+/// → #839, #840") and the needs that point outside the plan and are still open; closed and
+/// merged ones aren't said.
+#[test]
+fn plan_it_says_its_waves_and_the_open_needs_outside_the_plan() {
+    plan_tree_cases("notes");
+}
+
+/// Plan it refuses a cycle of needs, naming its issues and what each needs; it reads at
+/// most three levels of sub-issues and makes at most 20 steps (those that run first),
+/// and says in the plan what it left out.
+#[test]
+fn plan_it_refuses_a_cycle_and_stops_at_three_levels_and_twenty_steps() {
+    plan_tree_cases("limits");
+}
+
+/// Draft with a model… from a board item gets the item's tree and needs as text: each
+/// issue, its state, what it needs, and what Plan it would make of them.
+#[test]
+fn draft_with_a_model_from_a_board_item_gets_its_tree_and_needs() {
+    plan_tree_cases("draft");
+}
+
+/// Board items shows each issue's sub-issue tree on a fake board: nested lists, three
+/// levels down, each sub-issue a link (reached by Tab in tree order) with its board status
+/// (or open or closed) and what it needs, the done needs with their state, and how many
+/// sub-issues aren't shown; the item's facts say what it needs. Plan it and Draft with a
+/// model… stay on the item's line and work on the tree; a cycle shows in its row and an
+/// error in the dialog (tests/board_items.test.cjs, run in node).
+#[test]
+fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_items.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Board items tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

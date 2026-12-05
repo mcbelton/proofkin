@@ -2006,7 +2006,7 @@
     {
       "id": "TRK-4",
       "area": "tracking",
-      "claim": "A profile links its tracker with its GitHub account (proofkin tracker link, or the web UI's Tracker card), which checks the repository and the board (a project given by its address or owner/number) and shows the board's statuses, or why the board isn't used and the command that fixes it. Every request is GitHub GraphQL through the GitHub CLI, on stdin, with the token only in gh's environment.       The board's items (or the open issues) are listed by status with their agent, assignees, sub-issue progress and closing pull requests, and Plan it starts a plan on an item, of the kind its labels say, with a step per open sub-issue tracked on the item, or a single step with issue=#N when there are none, tracked under the item's parent if it has one, using the item's repository even for a task plan, while Draft with a model… opens the plan editor's Describe view on it (Plan › From an issue… lists them too); tracker add (or Add existing issues) puts the repository's issues and pull requests on the board with a status from their state (open issues to do, open pull requests in review, closed and merged ones done), keeping statuses already set. Tracked steps, plans and runs link their issues, and the plan editor knows tracker:, track: and issue=.",
+      "claim": "A profile links its tracker with its GitHub account (proofkin tracker link, or the web UI's Tracker card), which checks the repository and the board (a project given by its address or owner/number) and shows the board's statuses, or why the board isn't used and the command that fixes it. Every request is GitHub GraphQL through the GitHub CLI, on stdin, with the token only in gh's environment.       The board's items (or the open issues) are listed by status with their agent, assignees, sub-issue progress and closing pull requests, and Plan it starts a plan on an item, of the kind its labels say, with a step per open issue at the bottom of its open sub-issue tree ordered by what they need (TRK-13) tracked on the item, or a single step with issue=#N when there are none, tracked under the item's parent if it has one, using the item's repository even for a task plan, while Draft with a model… opens the plan editor's Describe view on it (Plan › From an issue… lists them too); tracker add (or Add existing issues) puts the repository's issues and pull requests on the board with a status from their state (open issues to do, open pull requests in review, closed and merged ones done), keeping statuses already set. Tracked steps, plans and runs link their issues, and the plan editor knows tracker:, track: and issue=.",
       "tests": [
         "github::linked_repositories_clone_share_sync_push_and_open_pull_requests",
         "lib::tracker::projects_refs_and_statuses_are_read_strictly",
@@ -3059,6 +3059,37 @@
         "ui::the_plan_editor_keeps_plans_valid",
         "lib::tracker::taking_up_an_unlinked_run_keeps_its_cross_repository_step_issue",
         "ui::the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link"
+      ]
+    },
+    {
+      "id": "TRK-12",
+      "area": "tracking",
+      "claim": "The tracker's items (tracker items, GET /api/tracker/items) keep their earlier fields and give each issue its sub-issues three levels down, with number, title, state, board status when on the board, and repository when not the tracker's. They are read one query per level, 50 issues to a query. Each issue also lists what it needs: GitHub's blocked-by issues first, then each issue named by Needs #N or Needs owner/repo#N in its text (also needs:, lists, any case; not code, not itself, each once). Needs not on the board are looked up in one query for their title and state; one GitHub doesn't have stays without them. Where GitHub has no blockedBy field, the items are read without it from then on, and the notes say so once. Limits: 50 sub-issues an issue (the rest counted), the sub-issues of 200 issues a level, 20 needs an item and 100 looked up.",
+      "tests": [
+        "lib::tracker::board_items_list_their_sub_issues_three_levels_deep_with_board_statuses",
+        "lib::tracker::an_items_needs_come_from_blocked_by_and_needs_lines_in_its_text",
+        "lib::tracker::without_blocked_by_on_github_needs_come_from_the_text_and_it_says_so_once",
+        "lib::tracker::item_sub_issues_and_needs_stop_at_their_limits"
+      ]
+    },
+    {
+      "id": "TRK-13",
+      "area": "tracking",
+      "claim": "Plan it on a board item plans the item's open sub-issue tree (TRK-12) and what its issues need (ui/plan-tree.js): a step for each open issue at the bottom of the open tree (an issue with open sub-issues is worked through them, closed issues and what is under them are left out), each with issue= on #any:<folder> (the first folder a worker shares, else #any), tracked on the item, or one step on the item when it has no open sub-issues. A step runs after the steps for the issues it or an issue above it needs (blocked-by or Needs #N); needing an issue with open sub-issues waits for all of them, and needs that order nothing (closed issues, the issues above, those under it) are left out, so issues that need nothing of each other run in parallel. The plan starts with a comment saying its waves (\"3 waves: #836, #837 → #838 → #839, #840\") and the needs outside the plan that are still open, with the issues that need them. A cycle of needs is refused, naming its issues and what each needs, said in the item's row (role=alert). At most three levels and 20 steps (those that run first; a step whose need is left out is left out too), and the comment says what was left out: the steps over 20, the sub-issues below the third level and those not read from GitHub. Draft with a model… on a board item sends the same tree and needs as text with what Plan it would make (at most 150 issues, titles cut at 150 characters), and the drafter's prompt carries it as external content, redacted and capped at 12,000 characters, with how to plan it: a step per open leaf with issue=, after for its needs, no cycle, open outside needs in the description.",
+      "tests": [
+        "ui::plan_it_makes_a_step_per_open_leaf_issue_after_the_steps_for_what_it_needs",
+        "ui::plan_it_says_its_waves_and_the_open_needs_outside_the_plan",
+        "ui::plan_it_refuses_a_cycle_and_stops_at_three_levels_and_twenty_steps",
+        "ui::draft_with_a_model_from_a_board_item_gets_its_tree_and_needs",
+        "lib::plan_draft::the_prompt_for_an_issue_gets_its_sub_issues_and_needs_from_the_board"
+      ]
+    },
+    {
+      "id": "TRK-14",
+      "area": "tracking",
+      "claim": "Board items (the web UI's Tracker card) shows each issue's sub-issue tree (TRK-12) under its row, as nested lists three levels down: each sub-issue a link to it on GitHub (a new tab, said in its name), reached by Tab in tree order, with its status on the board (else open, or closed, which looks done) and what it needs (from the board's item for it, e.g. \"needs #836\", done needs with their state, \"#12 (closed)\"), and how many sub-issues aren't shown (below the third level, or not read from GitHub). The item's own facts say what it needs. Plan it and Draft with a model… stay on the item's line, not in the tree, and work on its tree (TRK-13); a cycle is said in the item's row (role=alert), and an error reading the board in the dialog in the agent's words. Text is set with textContent, styles come from app.css classes and its theme tokens.",
+      "tests": [
+        "ui::board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs"
       ]
     },
     {

@@ -1038,6 +1038,12 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .list li.tracker-item { display: block; border: 1px solid var(--border); background: var(--surface); }
 .tracker-item p { margin: 2px 0 0; }
 .tracker-item a.task-title { color: var(--text); }
+.list .tracker-tree { list-style: none; margin: 6px 0 0 4px; padding: 0 0 0 12px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+.list .tracker-tree li { display: block; padding: 2px 0; border-radius: 0; }
+.list .tracker-tree li:hover { background: none; }
+.tracker-node-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 13px; }
+.tracker-node-line a { display: inline-block; padding: 3px 0; color: var(--text); overflow-wrap: anywhere; }
+.tracker-node.closed > .tracker-node-line a, .tracker-node.closed > .tracker-node-line > span:first-child { color: var(--muted); }
 dialog textarea, dialog select, dialog input[type=text] { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
 
 /* Dialog */

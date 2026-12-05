@@ -4148,9 +4148,19 @@ async function showPlanDescribe({ focus = true } = {}) {
   }
   const issue = $("#plan-draft-issue");
   issue.disabled = !options.github_signed_in;
+  showPlanDraftIssueHint();
+}
+
+/** The hint under Describe's issue field: where #N is, and what the model gets of it. */
+function showPlanDraftIssueHint() {
+  const options = draftListState?.options;
+  if (!options) return;
+  const gets = draftTreeFor($("#plan-draft-issue").value.trim())
+    ? "The model gets the issue's text, its sub-issues and what they need."
+    : "The model gets the issue's text.";
   $("#plan-draft-issue-hint").textContent = options.tracker
-    ? `Use #N in ${options.tracker}, or owner/repo#N for another repository. The model gets the issue's text.`
-    : options.github_signed_in ? "Use owner/repo#N. The model gets the issue's text." : "Sign in to GitHub to name an issue.";
+    ? `Use #N in ${options.tracker}, or owner/repo#N for another repository. ${gets}`
+    : options.github_signed_in ? `Use owner/repo#N. ${gets}` : "Sign in to GitHub to name an issue.";
 }
 
 /// What the model says it is doing while it drafts (see `POST /api/plans/draft`).
@@ -4200,6 +4210,8 @@ async function submitPlanDraft(e) {
     effort: effort ?? undefined,
   };
   if (reference) body.issue = planText.issueRef(reference);
+  const tree = draftTreeFor(issue);
+  if (tree) body.tree = tree;
   if (note) Object.assign(body, { plan, note });
   planDrafting = true;
   button.disabled = true;
@@ -5670,9 +5682,14 @@ async function openTrackerItems() {
     const res = await api("/api/tracker/items");
     const open = res.items.filter((i) => i.open);
     $("#tracker-items-h").textContent = res.board ? "Board items" : "Open issues";
+    const plans = "Each issue shows its sub-issues, three levels down, with their status and what they need. Plan it starts a plan that works on the issue: a step per open sub-issue at the bottom of its tree, after the steps for what each needs.";
     $("#tracker-items-desc").textContent = res.board
-      ? `${nOf(open.length, "open item")} on ${res.board.title}. Plan it starts a plan that works on the issue, a step per open sub-issue.`
-      : `${nOf(open.length, "open issue")} of ${res.repo} (no board). Plan it starts a plan that works on the issue, a step per open sub-issue.`;
+      ? `${nOf(open.length, "open item")} on ${res.board.title}. ${plans}`
+      : `${nOf(open.length, "open issue")} of ${res.repo} (no board). ${plans}`;
+    if (res.notes?.length) {
+      const sentences = res.notes.map((n) => (/[.!?]$/.test(n) ? n : `${n}.`));
+      $("#tracker-items-desc").textContent += ` ${sentences.join(" ")}`;
+    }
     const groups = new Map();
     for (const i of open) {
       const key = res.board ? i.status || "No status" : "Open";
@@ -5688,7 +5705,11 @@ async function openTrackerItems() {
   }
 }
 
+/** Board items' row for item `i` (of `all`, on the tracker `repo`): its title line with
+ * Plan it and Draft with a model… for an issue of the tracker's repository, its facts and
+ * what it needs, then its sub-issue tree. */
 function trackerItemNode(i, all, repo) {
+  const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo) : null;
   const facts = [
     i.kind === "pull_request" ? "pull request" : i.kind === "draft" ? "draft" : "",
     i.repo ?? "",
@@ -5697,24 +5718,52 @@ function trackerItemNode(i, all, repo) {
     i.sub_issues ? `${i.sub_issues[0]} of ${i.sub_issues[1]} sub-issues done` : "",
     i.parent ? `part of #${i.parent}` : "",
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
+    tree ? planTree.needsWords(tree.needs) : "",
   ].filter(Boolean).join(" · ");
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const plannable = i.kind === "issue" && !i.repo;
-  return el("li", { class: "tracker-item" },
+  const row = el("li", { class: "tracker-item" });
+  row.append(
     el("div", { class: "task-top" },
       i.url ? externalLink(i.url, name, name, { class: "task-title" }) : el("span", { class: "task-title", text: name }),
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
-          title: "A plan that works on it: a step per open sub-issue, for you to check and run",
-          onclick: () => planFromItem(i, all, repo),
+          title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, for you to check and run",
+          onclick: () => planFromItem(i, all, repo, row),
         }, "Plan it"),
         el("button", {
           type: "button", class: "btn small", "aria-label": `Draft a plan for #${i.number} with a model`,
-          title: "Your profile's model reads the issue and writes a plan for it, for you to review and run",
-          onclick: () => draftFromItem(i),
-        }, "Draft with a model…")) : null),
-    facts ? el("p", { class: "muted small", text: facts }) : null);
+          title: "Your profile's model reads the issue, its sub-issues and what they need, and writes a plan for it, for you to review and run",
+          onclick: () => draftFromItem(i, all, repo),
+        }, "Draft with a model…")) : null));
+  if (facts) row.append(el("p", { class: "muted small", text: facts }));
+  const subs = tree ? trackerTreeNode(tree, `Sub-issues of ${tree.ref}`) : null;
+  if (subs) row.append(subs);
+  return row;
+}
+
+/** The sub-issues of `node` (planTree.shown) as nested lists, so Tab walks them in tree
+ * order and screen readers say each list's level: each a link to the issue on GitHub with
+ * its status and what it needs, then its own; and how many aren't shown. `label` names the
+ * list. Null for none. */
+function trackerTreeNode(node, label = null) {
+  const kids = node.children.map((c) => {
+    const name = `${c.ref} ${c.title}`;
+    const facts = [c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs)].filter(Boolean).join(" · ");
+    return el("li", { class: c.open ? "tracker-node" : "tracker-node closed" },
+      el("span", { class: "tracker-node-line" },
+        c.url ? externalLink(c.url, name) : el("span", { text: name }),
+        el("span", { class: "muted small", text: facts })),
+      trackerTreeNode(c));
+  });
+  if (node.more) {
+    kids.push(el("li", { class: "tracker-node muted small", text: node.below
+      ? `${nOf(node.more, "more sub-issue")} below the third level, not shown`
+      : `${nOf(node.more, "more sub-issue")} not read from GitHub` }));
+  }
+  if (!kids.length) return null;
+  return el("ul", { class: "tracker-tree", "aria-label": label }, ...kids);
 }
 
 /** The plan kind an issue's labels say (bug, feature, enhancement, documentation, task). */
@@ -5723,40 +5772,52 @@ function kindOfLabels(labels = []) {
   return planText.KINDS.find((k) => names.includes(k.label))?.value ?? null;
 }
 
-/** A plan that works on issue `item`: a step per open sub-issue (or one for it), of the
- * kind its labels say. */
-function planFromItem(item, all, repo) {
+/** A plan that works on issue `item` (ui/plan-tree.js): a step per open issue at the bottom
+ * of its open sub-issue tree (or one for it), after the steps for what it needs, on #any in
+ * the first folder a worker shares, of the kind its labels say. A cycle in what its issues
+ * need shows in `row`, the item's line, instead. */
+function planFromItem(item, all, repo, row) {
   const workers = state.peers.filter((p) => p.capabilities.length);
-  const share = workers.flatMap((p) => (p.shares ?? []).map((s) => ({ peer: p.name, ...s }))).find((s) => s.name !== "data");
-  const target = share ? `@${share.peer}:${share.name}` : workers[0] ? `@${workers[0].name}` : "@peer:folder";
-  const subs = all.filter((i) => i.kind === "issue" && !i.repo && i.open && i.parent === item.number);
-  const track = subs.length ? item.number : item.parent;
-  const lines = subs.length
-    ? subs.map((s) => `i${s.number} ${target} issue=#${s.number} ${s.title}`)
-    : [`do ${target} issue=#${item.number} ${item.title}`];
-  if (track) lines.unshift(`track: #${track}`);
+  const share = workers.flatMap((p) => p.shares ?? []).find((s) => s.name !== "data");
   const kind = kindOfLabels(item.labels);
-  // Task plans default to the tasks tracker, but these issue numbers are from the main tracker.
-  if (kind === "task") lines.unshift(`tracker: ${repo}`);
+  const made = planTree.plan(item, all, { repo, target: share ? `#any:${share.name}` : "#any", kind });
+  row?.querySelector(".form-error")?.remove();
+  if (made.error) {
+    row?.append(el("p", { class: "form-error", role: "alert", text: made.error }));
+    return;
+  }
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
   state.playbook = null;
   const composer = $("#composer-input");
-  composer.value = kind ? planText.setKind(lines.join("\n"), kind) : lines.join("\n");
+  composer.value = made.text;
   // Checks the plan and brings Track on GitHub and Kind up to date with it.
   composer.dispatchEvent(new Event("input", { bubbles: true }));
   composer.focus();
   toast(`A plan for #${item.number}: check who does each step and how it is checked, then run it`);
 }
 
-/** Opens Describe with issue `item` named: the profile's model reads it and drafts the plan. */
-function draftFromItem(item) {
+/** The issue Draft with a model… was opened on from Board items, with its tree and needs
+ * as text (planTree.outline): sent with the draft while Describe still names that issue. */
+let draftTree = null;
+
+/** Opens Describe with issue `item` named: the profile's model reads it, with its sub-issues
+ * and what they need, and drafts the plan. */
+function draftFromItem(item, all, repo) {
+  draftTree = { issue: `#${item.number}`, text: planTree.outline(item, all, { repo }) };
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
   openPlanDraft();
   const issue = $("#plan-draft-issue");
   issue.value = `#${item.number}`;
   issue.removeAttribute("aria-invalid");
+  showPlanDraftIssueHint();
+}
+
+/** The tree and needs Draft with a model… sends for issue `issue` (as typed), if any. */
+function draftTreeFor(issue) {
+  const reference = planText.namedIssue(issue);
+  return draftTree && reference && planText.issueRef(reference) === draftTree.issue ? draftTree.text : null;
 }
 
 // ---------- audit log ----------
@@ -6940,7 +7001,10 @@ function init() {
   $("#plan-describe").addEventListener("submit", submitPlanDraft);
   $("#plan-draft-cancel").addEventListener("click", () => planBuilder.setView(planBuilder.view()));
   $("#plan-draft-provider").addEventListener("change", renderPlanDraftModels);
-  $("#plan-draft-issue").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  $("#plan-draft-issue").addEventListener("input", (e) => {
+    e.target.removeAttribute("aria-invalid");
+    showPlanDraftIssueHint();
+  });
   $("#plan-editor-close").addEventListener("click", () => $("#plan-editor").close());
   $("#plan-editor-text").addEventListener("input", onPlanEditorInput);
   $("#plan-editor-text").addEventListener("keydown", (e) => {

@@ -4565,7 +4565,11 @@ async fn run_tracker(command: TrackerCommand) -> Result<()> {
             if let Some(problem) = &tracker.board_problem {
                 println!("(the repository's open issues: the board isn't used: {problem})");
             }
-            for item in tracker.items().await? {
+            let found = tracker.items().await?;
+            for note in &found.notes {
+                println!("({note})");
+            }
+            for item in found.items {
                 let number = item
                     .number
                     .map(|n| format!("{}#{n}", item.repo.as_deref().unwrap_or_default()))
@@ -4576,6 +4580,14 @@ async fn run_tracker(command: TrackerCommand) -> Result<()> {
                 }
                 if let Some(parent) = item.parent {
                     extra.push(format!("part of #{parent}"));
+                }
+                if !item.needs.is_empty() {
+                    let needs: Vec<String> = item
+                        .needs
+                        .iter()
+                        .map(|n| format!("{}#{}", n.repo.as_deref().unwrap_or_default(), n.number))
+                        .collect();
+                    extra.push(format!("needs {}", needs.join(", ")));
                 }
                 if let Some(agent) = &item.agent {
                     extra.push(format!("agent {agent}"));
@@ -4930,6 +4942,7 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 effort,
                 plan,
                 note,
+                tree: None,
             };
             let drafted = proofkin::plan_draft::draft_offline(
                 &profile,
