@@ -396,7 +396,7 @@ fn action(wanted: Option<&Wanted>) -> Change {
 /// "2026-12-16T17:00:00.0000000".
 fn graph_time(unix: i64) -> String {
     DateTime::from_timestamp(unix, 0)
-        .map(|time| time.format("%Y-%m-%dT%H:%M:%S%.7f").to_string())
+        .map(|time| time.format("%Y-%m-%dT%H:%M:%S.0000000").to_string())
         .unwrap_or_default()
 }
 

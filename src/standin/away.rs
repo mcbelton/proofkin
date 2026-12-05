@@ -1817,7 +1817,7 @@ mod tests {
             "stand-in: set your Teams status message to \"{OUT}\"; it has no end, so the \
              stand-in clears it when you are back"
         );
-        assert_eq!(alice.logged(), [set.clone()]);
+        assert_eq!(alice.logged(), std::slice::from_ref(&set));
 
         let cleared = |why: &str| format!("stand-in: cleared your Teams status message, as {why}");
         alice.set(true, Away::Off);
