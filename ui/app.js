@@ -782,8 +782,8 @@ function loadBadge(p) {
     "data-wait": wait, hidden: kind === "idle" && (!p.load || !p.capabilities.length), title, text });
 }
 
-/** The machine a peer runs on, short: who shares it and only the work running there now;
- * every count in its tooltip. */
+/** The machine a peer runs on, short: who shares it, only the work running there now and
+ * what it has left; every count and number in its tooltip. */
 function machineLine(peer) {
   const m = peer.machine;
   if (!m) return null;
@@ -795,13 +795,49 @@ function machineLine(peer) {
     m.checks_running ? `${count(m.checks_running, "check")} running` : null,
     m.checks_waiting ? `${count(m.checks_waiting, "check")} waiting for a slot` : null,
   ];
+  const resources = machineResources(m.resources);
   return el("span", {
     class: "peer-machine",
     title: [`Machine ${m.id}`, shared, `${count(m.tasks_running, "task")} running, ` +
-      `${count(m.checks_running, "check")} running, ${count(m.checks_waiting, "check")} waiting for a slot`]
-      .filter(Boolean).join(" · "),
-    text: [`Machine ${m.id.slice(0, 8)}`, shared, ...busy].filter(Boolean).join(" · "),
+      `${count(m.checks_running, "check")} running, ${count(m.checks_waiting, "check")} waiting for a slot`,
+    resources.full].filter(Boolean).join(" · "),
+    text: [`Machine ${m.id.slice(0, 8)}`, shared, ...busy, resources.short].filter(Boolean).join(" · "),
   });
+}
+
+/** Bytes in GiB to a tenth, rounded down, as the worker says it: "1.4 GiB", "2 GiB". */
+function machineGib(bytes) {
+  const tenths = Math.floor((bytes * 10) / 2 ** 30);
+  return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} GiB`;
+}
+
+/** A machine's processors, memory and disk space: short for its line, in full for its
+ * tooltip, or that its agent (an older one) reported none. */
+function machineResources(r) {
+  const short = [];
+  const full = [];
+  const n = (value) => typeof value === "number";
+  if (n(r?.processors) || n(r?.cpu_percent)) {
+    const processors = n(r.processors)
+      ? `${r.processors} processor${r.processors === 1 ? "" : "s"}` : "processors";
+    const cpu = n(r.cpu_percent) ? `${r.cpu_percent}% busy` : null;
+    short.push([processors, cpu].filter(Boolean).join(", "));
+    full.push([processors, cpu && `${cpu} over the last minute`].filter(Boolean).join(", "));
+  }
+  if (n(r?.memory_total) && n(r?.memory_available)) {
+    const memory = `${machineGib(r.memory_available)} of ${machineGib(r.memory_total)} memory available`;
+    short.push(memory);
+    full.push(memory);
+  }
+  const disks = [r?.home_disk, ...(r?.worktree_disks || [])].filter(Boolean);
+  if (disks.length) {
+    const fullest = disks.reduce((a, b) => (b.free < a.free ? b : a));
+    short.push(`${machineGib(fullest.free)} of ${machineGib(fullest.total)} disk free`);
+    full.push(`disk: ${disks.map((d) => `${machineGib(d.free)} of ${machineGib(d.total)} free`).join(", ")}`);
+  }
+  if (n(r?.worktrees_size)) full.push(`worktrees take ${machineGib(r.worktrees_size)}`);
+  if (!full.length) return { short: "resources not reported", full: "resources not reported" };
+  return { short: short.join(" · "), full: full.join("; ") };
 }
 
 const peerUpgradePending = new Set();
@@ -963,13 +999,20 @@ function renderPeers() {
         ? "Waiting for allowlisted peers to come online…"
         : el("span", {}, "No peers yet. ", el("strong", { text: "Add a peer" }), " to the allowlist and share your ticket.")));
   }
-  for (const p of state.peers) {
+  for (const row of peerRows(state.peers)) {
+    // A machine's heading row, then the peers on it.
+    if (!row.peer) {
+      list.append(machineGroupRow(row));
+      continue;
+    }
+    const p = row.peer;
     const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
     const about = [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null]
       .filter(Boolean).join(" · ");
     const actions = [
       peerAvailabilityMenu(p),
       p.can_control && p.paused ? peerPauseButton(p, true) : null,
+      p.can_control ? peerLimitsButton(p) : null,
       p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
         disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
@@ -1060,6 +1103,211 @@ function renderPeers() {
   hideResolvedRefusals();
   renderTaskOptions();
   syncEditorModels();
+}
+
+/** The rows of the connected peers list: each peer as `{ peer }`, under a row for its machine
+ * (see peerMachineGroups) once any peer reports one. */
+function peerRows(peers) {
+  if (!peers.some((p) => p.machine)) return peers.map((peer) => ({ peer }));
+  return peerMachineGroups(peers).flatMap((group) => [group, ...group.peers.map((peer) => ({ peer }))]);
+}
+
+/** The peers by the machine they run on, in the order they are listed; those whose agents
+ * (older ones) report no machine come last. Each machine says what it has left, its work out
+ * of its budget and slots, and the floors or ceiling its agents' reports cross. */
+function peerMachineGroups(peers) {
+  const groups = new Map();
+  for (const p of peers) {
+    const id = p.machine?.id ?? "";
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(p);
+  }
+  const known = [...groups].filter(([id]) => id).map(([id, members]) => machineGroup(id, members));
+  const unknown = groups.get("");
+  return unknown
+    ? [...known, { id: null, title: "Machine not reported", stats: [], warnings: [], peers: unknown }]
+    : known;
+}
+
+/** One machine's heading: its short id, CPU, memory available out of total, the least disk
+ * free, tasks out of its budget and checks out of its slots, and its warnings. */
+function machineGroup(id, peers) {
+  const reports = peers.map((p) => p.machine);
+  const m = reports.find((r) => r.resources) ?? reports[0];
+  const r = m.resources;
+  const n = (value) => typeof value === "number";
+  const stats = [];
+  if (n(r?.cpu_percent)) stats.push(`CPU ${r.cpu_percent}%`);
+  if (n(r?.memory_total) && n(r?.memory_available)) {
+    stats.push(`${machineGib(r.memory_available)} of ${machineGib(r.memory_total)} memory available`);
+  }
+  const disks = [r?.home_disk, ...(r?.worktree_disks || [])].filter(Boolean);
+  if (disks.length) {
+    const fullest = disks.reduce((a, b) => (b.free < a.free ? b : a));
+    stats.push(`${machineGib(fullest.free)} disk free`);
+  }
+  if (!stats.length) stats.push("resources not reported");
+  // The budget its agents report (the least, if they differ), or else the sum of their slots.
+  const budgets = reports.map((report) => report.task_budget).filter(n);
+  const budget = budgets.length ? Math.min(...budgets)
+    : peers.reduce((sum, p) => sum + (p.load?.slots ?? 2), 0);
+  stats.push(`${m.tasks_running} of ${budget} tasks`);
+  stats.push(n(m.check_slots)
+    ? `${m.checks_running} of ${m.check_slots} checks`
+    : `${m.checks_running} check${m.checks_running === 1 ? "" : "s"}`);
+  if (m.checks_waiting) stats.push(`${m.checks_waiting} waiting for a check slot`);
+  const warnings = [...new Set(reports.flatMap(machineWarnings))];
+  return { id, title: `Machine ${id.slice(0, 8)}`, stats, warnings, peers };
+}
+
+/** The floors or ceiling one agent's machine report crosses, by its own limits or the
+ * defaults (as the agent holds work back): memory and disk under their floors, CPU over its
+ * ceiling. */
+function machineWarnings(m) {
+  const r = m.resources;
+  if (!r) return [];
+  const GIB = 2 ** 30;
+  const limits = m.limits ?? {};
+  const n = (value) => typeof value === "number";
+  const floor = (bytes) => {
+    const tenths = Math.ceil((bytes * 10) / GIB);
+    return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} GiB`;
+  };
+  const warnings = [];
+  if (n(r.memory_total) && n(r.memory_available) && r.memory_total > 0) {
+    const min = limits.memory_floor ?? Math.max(Math.floor(r.memory_total / 10), 2 * GIB);
+    if (r.memory_available < min) {
+      warnings.push(`Memory under its floor: ${machineGib(r.memory_available)} available, the floor is ${floor(min)}`);
+    }
+  }
+  for (const disk of [r.home_disk, ...(r.worktree_disks || [])].filter(Boolean)) {
+    const min = limits.disk_floor ?? Math.max(Math.floor(disk.total / 10), 10 * GIB);
+    if (disk.total > 0 && disk.free < min) {
+      warnings.push(`Disk under its floor: ${machineGib(disk.free)} free, the floor is ${floor(min)}`);
+    }
+  }
+  const ceiling = limits.cpu_ceiling ?? 90;
+  if (n(r.cpu_percent) && r.cpu_percent > ceiling) {
+    warnings.push(`CPU over its ceiling: ${r.cpu_percent}% busy, the ceiling is ${ceiling}%`);
+  }
+  return warnings;
+}
+
+function machineGroupRow(group) {
+  return el("li", { class: "machine-group" },
+    el("h3", { class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null }),
+    group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
+    group.warnings.length ? el("span", { class: "machine-warnings" },
+      group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null);
+}
+
+/** The peer whose machine limits the dialog edits, and the button that opened it. */
+let peerLimitsPeer = null;
+
+function peerLimitsInputs() {
+  return { memory: "#peer-limits-memory", disk: "#peer-limits-disk", cpu: "#peer-limits-cpu", tasks: "#peer-limits-tasks" };
+}
+
+/** A size in bytes as the limits form shows it, exactly: "4 GiB", "512 MiB" or bytes. */
+function limitSize(bytes) {
+  if (typeof bytes !== "number") return "";
+  for (const [unit, size] of [["GiB", 2 ** 30], ["MiB", 2 ** 20]]) {
+    if (bytes % size === 0) return `${bytes / size} ${unit}`;
+  }
+  return String(bytes);
+}
+
+/** The limits form's fields for the limits a peer reports; empty ones keep its defaults. */
+function peerLimitsFields(limits) {
+  const whole = (value) => (typeof value === "number" ? String(value) : "");
+  return {
+    memory: limitSize(limits?.memory_floor),
+    disk: limitSize(limits?.disk_floor),
+    cpu: whole(limits?.cpu_ceiling),
+    tasks: whole(limits?.machine_tasks),
+  };
+}
+
+/** The request for the limits as typed, each empty field back to its default (sizes are
+ * read by the server, as `proofkin agent limits` reads them); or the field that is wrong
+ * and why. */
+function peerLimitsBody(fields) {
+  const body = { reset: true };
+  const text = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, String(value ?? "").trim()]));
+  if (text.memory) body.memory_floor = text.memory;
+  if (text.disk) body.disk_floor = text.disk;
+  const whole = (value, min, max) => /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max;
+  if (text.cpu) {
+    if (!whole(text.cpu, 1, 100)) {
+      return { field: "cpu", problem: "Processor ceiling: enter a whole percentage from 1 to 100." };
+    }
+    body.cpu_ceiling = Number(text.cpu);
+  }
+  if (text.tasks) {
+    if (!whole(text.tasks, 1, 4294967295)) {
+      return { field: "tasks", problem: "Tasks on its machine: enter a whole number, at least 1." };
+    }
+    body.machine_tasks = Number(text.tasks);
+  }
+  return { body };
+}
+
+/** Opens the machine limits of a peer that lets this agent control it, as it reports them. */
+function openPeerLimits(peer, opener) {
+  peerLimitsPeer = { id: peer.id, name: peer.name, opener };
+  $("#peer-limits-h").textContent = `Machine limits for ${peer.name}`;
+  $("#peer-limits-error").textContent = "";
+  const fields = peerLimitsFields(peer.machine?.limits);
+  for (const [key, id] of Object.entries(peerLimitsInputs())) {
+    $(id).value = fields[key];
+    $(id).removeAttribute("aria-invalid");
+  }
+  $("#peer-limits-dialog").showModal();
+  $("#peer-limits-memory").focus();
+}
+
+/** Asks the peer to keep the limits as typed; it saves them in its own profile or refuses. */
+async function submitPeerLimits(e) {
+  e.preventDefault();
+  const button = $("#peer-limits-submit");
+  const peer = peerLimitsPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#peer-limits-dialog");
+  const error = $("#peer-limits-error");
+  const inputs = peerLimitsInputs();
+  error.textContent = "";
+  for (const id of Object.values(inputs)) $(id).removeAttribute("aria-invalid");
+  const typed = Object.fromEntries(Object.entries(inputs).map(([key, id]) => [key, $(id).value]));
+  const { body, field, problem } = peerLimitsBody(typed);
+  if (!body) {
+    error.textContent = problem;
+    $(inputs[field]).setAttribute("aria-invalid", "true");
+    $(inputs[field]).focus();
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    await api(`/api/peers/${encodeURIComponent(peer.id)}/limits`, { method: "POST", body: JSON.stringify(body) });
+    if (dialog.open) dialog.close();
+    toast(`${peer.name} saved its machine limits`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save limits";
+    if (dialog.open && focusLost()) button.focus();
+  }
+}
+
+function peerLimitsButton(peer) {
+  const id = `peer-limits-${peer.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Machine limits for ${peer.name}`,
+    title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
+    onclick: () => openPeerLimits(peer, id),
+  }, "Machine limits…");
 }
 
 function resolvedRefusal(peer) {
@@ -7393,6 +7641,15 @@ function init() {
   $("#workiq-budget-form").addEventListener("submit", submitWorkiqBudget);
   $("#workiq-budget-cancel").addEventListener("click", () => $("#workiq-budget-dialog").close());
   $("#workiq-budget-dialog").addEventListener("close", () => focusWorkiq("budget"));
+  $("#peer-limits-form").addEventListener("submit", submitPeerLimits);
+  $("#peer-limits-cancel").addEventListener("click", () => $("#peer-limits-dialog").close());
+  $("#peer-limits-dialog").addEventListener("close", () => {
+    const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  for (const id of Object.values(peerLimitsInputs())) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
   for (const id of ["#workiq-account", "#workiq-per-day", "#workiq-per-run"]) {
     $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   }
@@ -7507,6 +7764,7 @@ function init() {
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
+    "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog"]) guardDialog($(id));
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();

@@ -1,12 +1,14 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{Agent, ControlState, ControlStatus, Profile};
+use crate::protocol::ResourceLimits;
 use crate::workers::{Supervisor, worker_of};
 
 const COMMAND_WAIT: Duration = Duration::from_secs(8);
@@ -19,8 +21,66 @@ struct Command {
     expires: u64,
 }
 
+/// A limits request for a peer (`proofkin peers limits`), in a `.limits` file.
+#[derive(Deserialize, Serialize)]
+struct LimitsCommand {
+    peer: String,
+    limits: ResourceLimits,
+    reset: bool,
+    expires: u64,
+}
+
 fn inbox(profile: &Profile) -> PathBuf {
     profile.dir.join("peer-control-requests")
+}
+
+/// Leaves `command` in the running profile's inbox in a file ending in `.kind`, and waits
+/// for the agent's reply.
+async fn ask_running<Reply: DeserializeOwned>(
+    profile: &Profile,
+    kind: &str,
+    command: &impl Serialize,
+) -> Result<Reply> {
+    ensure!(
+        profile.is_running(),
+        "profile '{}' is not running",
+        profile.name
+    );
+    let file = inbox(profile).join(uuid::Uuid::new_v4().to_string());
+    let request = file.with_extension(kind);
+    let reply = file.with_extension("reply");
+    crate::store::write_atomic_private(&request, &serde_json::to_vec(command)?)?;
+    let result = tokio::time::timeout(COMMAND_WAIT, async {
+        loop {
+            match fs::read(&reply) {
+                Ok(bytes) => {
+                    break serde_json::from_slice::<std::result::Result<Reply, String>>(&bytes)
+                        .context("reading the agent's control reply");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("reading the agent's control reply"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let _ = fs::remove_file(request);
+    let _ = fs::remove_file(reply);
+    result
+        .context("the running agent did not answer the control command")??
+        .map_err(anyhow::Error::msg)
+}
+
+/// Writes the agent's reply to the command in `file`.
+fn answer(file: &Path, result: &std::result::Result<impl Serialize, String>) {
+    let saved = serde_json::to_vec(result)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| {
+            crate::store::write_atomic_private(&file.with_extension("reply"), &bytes)
+        });
+    if let Err(error) = saved {
+        eprintln!("could not answer the peer control command: {error:#}");
+    }
 }
 
 impl Agent {
@@ -31,40 +91,31 @@ impl Agent {
         state: ControlState,
         now: bool,
     ) -> Result<ControlStatus> {
-        ensure!(
-            profile.is_running(),
-            "profile '{}' is not running",
-            profile.name
-        );
-        let file = inbox(profile).join(uuid::Uuid::new_v4().to_string());
-        let request = file.with_extension("request");
-        let reply = file.with_extension("reply");
         let command = Command {
             peer: peer.into(),
             state,
             now,
             expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
         };
-        crate::store::write_atomic_private(&request, &serde_json::to_vec(&command)?)?;
-        let result = tokio::time::timeout(COMMAND_WAIT, async {
-            loop {
-                match fs::read(&reply) {
-                    Ok(bytes) => {
-                        break serde_json::from_slice::<Result<ControlStatus, String>>(&bytes)
-                            .context("reading the agent's control reply");
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error).context("reading the agent's control reply"),
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await;
-        let _ = fs::remove_file(request);
-        let _ = fs::remove_file(reply);
-        result
-            .context("the running agent did not answer the control command")??
-            .map_err(anyhow::Error::msg)
+        ask_running(profile, "request", &command).await
+    }
+
+    /// Asks `peer` through the running profile's connections to change its resource
+    /// limits (see [`Agent::request_peer_limits`]).
+    pub async fn request_running_peer_limits(
+        profile: &Profile,
+        peer: &str,
+        limits: ResourceLimits,
+        reset: bool,
+    ) -> Result<ResourceLimits> {
+        limits.validate()?;
+        let command = LimitsCommand {
+            peer: peer.into(),
+            limits,
+            reset,
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "limits", &command).await
     }
 
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
@@ -83,16 +134,36 @@ impl Agent {
                 };
                 for entry in entries.flatten() {
                     let file = entry.path();
-                    if file.extension().is_none_or(|ext| ext != "request") {
+                    let kind = file.extension().and_then(|ext| ext.to_str());
+                    if kind != Some("request") && kind != Some("limits") {
                         continue;
                     }
-                    let command = fs::read(&file)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Command>(&bytes).ok());
+                    let limits = kind == Some("limits");
+                    let bytes = fs::read(&file).ok();
                     if fs::remove_file(&file).is_err() {
                         continue;
                     }
-                    let Some(command) = command.filter(|c| crate::runs::unix_now() <= c.expires)
+                    let Some(bytes) = bytes else { continue };
+                    if limits {
+                        let Some(command) = serde_json::from_slice::<LimitsCommand>(&bytes)
+                            .ok()
+                            .filter(|c| crate::runs::unix_now() <= c.expires)
+                        else {
+                            continue;
+                        };
+                        let agent = agent.clone();
+                        tokio::spawn(async move {
+                            let result = agent
+                                .request_peer_limits(&command.peer, command.limits, command.reset)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            answer(&file, &result);
+                        });
+                        continue;
+                    }
+                    let Some(command) = serde_json::from_slice::<Command>(&bytes)
+                        .ok()
+                        .filter(|c| crate::runs::unix_now() <= c.expires)
                     else {
                         continue;
                     };
@@ -102,17 +173,7 @@ impl Agent {
                         let result = apply(&agent, &profile, workers.as_ref(), command)
                             .await
                             .map_err(|error| format!("{error:#}"));
-                        let saved = serde_json::to_vec(&result)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|bytes| {
-                                crate::store::write_atomic_private(
-                                    &file.with_extension("reply"),
-                                    &bytes,
-                                )
-                            });
-                        if let Err(error) = saved {
-                            eprintln!("could not answer the peer control command: {error:#}");
-                        }
+                        answer(&file, &result);
                     });
                 }
             }

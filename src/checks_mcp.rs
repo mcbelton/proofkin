@@ -64,19 +64,30 @@ pub fn server(
     // The provider may start the server in a different directory or with a different
     // environment. Give it the same queue and limits as the worker's own checks.
     let slots = CheckSlots::for_user()?;
+    let mut env = BTreeMap::from([
+        (
+            "PROOFKIN_HOME".to_owned(),
+            slots
+                .home
+                .to_str()
+                .context("Proofkin home is not valid UTF-8")?
+                .to_owned(),
+        ),
+        (SLOTS_ENV.to_owned(), slots.limit.to_string()),
+        (QUICK_SECS_ENV.to_owned(), slots.quick_secs.to_string()),
+    ]);
+    if let Ok(floors) = std::env::var(crate::resources::FLOORS_ENV) {
+        env.insert(crate::resources::FLOORS_ENV.to_owned(), floors);
+    }
+    let limits = crate::resources::check_limits();
+    if !limits.is_empty() {
+        env.insert(
+            crate::resources::LIMITS_ENV.to_owned(),
+            serde_json::to_string(&limits)?,
+        );
+    }
     Ok(McpServer {
-        env: BTreeMap::from([
-            (
-                "PROOFKIN_HOME".to_owned(),
-                slots
-                    .home
-                    .to_str()
-                    .context("Proofkin home is not valid UTF-8")?
-                    .to_owned(),
-            ),
-            (SLOTS_ENV.to_owned(), slots.limit.to_string()),
-            (QUICK_SECS_ENV.to_owned(), slots.quick_secs.to_string()),
-        ]),
+        env,
         tools: vec![TOOL.to_owned()],
         timeout_secs: Some(CALL_TIMEOUT.as_secs()),
         ..McpServer::local(program.display().to_string(), args)
@@ -622,6 +633,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             limit: std::num::NonZeroUsize::MIN,
             quick_secs: 0,
+            gauge: None,
         };
         let slot = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
         let mut server = checks(dir.path());

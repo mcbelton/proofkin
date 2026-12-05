@@ -1439,6 +1439,7 @@ async fn start_inner(
                     }
                 }
                 Event::ModelsChanged => pump.broadcast_me(),
+                Event::MachineNotice { text } => pump.system("info", text),
                 Event::PeerControl { warn, text } => {
                     pump.system(if warn { "warn" } else { "info" }, text);
                     pump.broadcast_me();
@@ -1606,6 +1607,7 @@ async fn start_inner(
         .route("/api/audit", get(audit))
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
+        .route("/api/peers/{id}/limits", post(request_peer_limits))
         .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan))
         .route(
@@ -3525,6 +3527,51 @@ async fn request_peer_control(
     }
     s.agent
         .request_peer_control(&id, body.state, body.now)
+        .await
+        .map(Json)
+        .map_err(bad_request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsBody {
+    #[serde(default)]
+    memory_floor: Option<String>,
+    #[serde(default)]
+    disk_floor: Option<String>,
+    #[serde(default)]
+    cpu_ceiling: Option<u32>,
+    #[serde(default)]
+    machine_tasks: Option<u32>,
+    #[serde(default)]
+    reset: bool,
+}
+
+/// Asks a peer that lets this agent control it to set its machine limits, sizes read as
+/// `proofkin agent limits` reads them; answers with the limits the peer applied.
+async fn request_peer_limits(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<LimitsBody>,
+) -> Result<Json<crate::protocol::ResourceLimits>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    if s.agent.trusted().get(&peer).is_none() {
+        return Err(bad_request("that peer is not on the allowlist"));
+    }
+    let size = |what: &str, text: Option<String>| -> Result<Option<u64>, ApiError> {
+        text.map(|text| {
+            crate::resources::parse_size(&text).map_err(|why| bad_request(format!("{what}: {why}")))
+        })
+        .transpose()
+    };
+    let change = crate::protocol::ResourceLimits {
+        memory_floor: size("memory floor", body.memory_floor)?,
+        disk_floor: size("disk floor", body.disk_floor)?,
+        cpu_ceiling: body.cpu_ceiling,
+        machine_tasks: body.machine_tasks,
+    };
+    s.agent
+        .request_peer_limits(&id, change, body.reset)
         .await
         .map(Json)
         .map_err(bad_request)

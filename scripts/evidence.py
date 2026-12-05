@@ -221,6 +221,9 @@ def main():
             "CARGO_BUILD_BUILD_DIR": os.environ.get("CARGO_BUILD_BUILD_DIR", os.path.dirname(OUT)),
         })
     # When `claims` is itself a check, tests of workers must not wait on its slot.
+    # Nor on the machine's resources: the run was admitted already, the build just used the
+    # processors, and a CI runner's disk is small (see "Resource floors" in README.md).
+    test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
     with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
         test_env["PROOFKIN_HOME"] = home
         tests_ok, test_out = run("test", ["cargo", "test", "--locked", "--no-fail-fast", "--color", "never"], env=test_env)

@@ -3464,7 +3464,99 @@ pub fn preflight(
             );
         }
     }
+    problems.extend(machine_budget_warnings(plan, peers, squads));
     problems
+}
+
+/// Warnings for steps that can run at once on one machine's agents, more of them than its
+/// task budget lets run: the others wait there for a free slot. A step runs on a machine when
+/// it names a peer there, or every member of its squad that can run it is there. Steps at the
+/// same depth of `after=` can run at once.
+fn machine_budget_warnings(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> Vec<Problem> {
+    fn machine_of(peer: &PeerInfo) -> Option<String> {
+        peer.machine.as_ref().map(|m| m.id.clone())
+    }
+    let lands_on = |step: &Step| -> Option<String> {
+        if step.approve
+            || step.is_workiq()
+            || step.availability.is_some()
+            || step.applies_changes().is_some()
+        {
+            return None;
+        }
+        match &step.target {
+            Target::Peer(name) => machine_of(peers.iter().find(|p| &p.name == name)?),
+            Target::Squad(name) => {
+                let able: Vec<&PeerInfo> = squads
+                    .online(name, peers)?
+                    .into_iter()
+                    .filter(|p| unable(step, p).is_none())
+                    .collect();
+                let first = machine_of(able.first()?)?;
+                able.iter()
+                    .all(|p| machine_of(p).as_ref() == Some(&first))
+                    .then_some(first)
+            }
+            Target::Workiq => None,
+        }
+    };
+    let mut depth: HashMap<&str, usize> = HashMap::new();
+    for _ in 0..plan.steps.len() {
+        for step in &plan.steps {
+            let level = step
+                .after
+                .iter()
+                .map(|dep| depth.get(dep.as_str()).map_or(1, |level| level + 1))
+                .max()
+                .unwrap_or(0);
+            depth.insert(step.id.as_str(), level);
+        }
+    }
+    let mut together: BTreeMap<(usize, String), Vec<&Step>> = BTreeMap::new();
+    for step in &plan.steps {
+        if let Some(machine) = lands_on(step) {
+            let level = depth.get(step.id.as_str()).copied().unwrap_or(0);
+            together.entry((level, machine)).or_default().push(step);
+        }
+    }
+    let mut warnings = Vec::new();
+    for ((_, machine), steps) in together {
+        let agents: Vec<&PeerInfo> = peers
+            .iter()
+            .filter(|p| machine_of(p).as_deref() == Some(machine.as_str()))
+            .collect();
+        let reported = agents
+            .iter()
+            .filter_map(|p| p.machine.as_ref()?.task_budget)
+            .min();
+        let budget = reported.unwrap_or_else(|| {
+            agents
+                .iter()
+                .map(|p| {
+                    p.load
+                        .map_or(crate::agent::MAX_CONCURRENT_TASKS as u32, |load| load.slots)
+                })
+                .sum()
+        });
+        if steps.len() as u32 <= budget {
+            continue;
+        }
+        let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+        let names: Vec<&str> = agents.iter().map(|p| p.name.as_str()).collect();
+        warnings.push(Problem {
+            step: Some(steps[0].id.clone()),
+            claim: None,
+            code: None,
+            error: false,
+            message: format!(
+                "steps {} can run at once on one machine ({}), more than its task budget of {budget}: the others wait there for a free slot",
+                ids.join(", "),
+                names.join(", ")
+            ),
+            fixes: Vec::new(),
+        });
+    }
+    warnings
 }
 
 pub(crate) fn admits_step(peer: &PeerInfo, step: &Step) -> bool {
@@ -3594,6 +3686,7 @@ pub fn choose_peer(
         &HashMap::new(),
         checked_work_by,
         history,
+        None,
         |_| None,
     )
 }
@@ -3626,6 +3719,7 @@ fn choose_peer_with(
     pending_by_machine: &HashMap<String, u64>,
     checked_work_by: Option<&str>,
     history: &CheckHistory,
+    own_machine: Option<&str>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
@@ -3669,11 +3763,31 @@ fn choose_peer_with(
                 .filter(|p| refusal(p).is_none())
                 .collect();
             let mut pool = allowing(step, able);
+            // Not on the boss's own machine, if a member elsewhere can run it.
+            if let Some(own) = own_machine {
+                let elsewhere = |p: &&PeerInfo| p.machine.as_ref().is_none_or(|m| m.id != own);
+                if pool.iter().any(elsewhere) {
+                    pool.retain(elsewhere);
+                }
+            }
             // Its check is independent: another member does it, if one can.
             if let Some(by) = checked_work_by
                 && pool.iter().any(|p| p.name != by)
             {
                 pool.retain(|p| p.name != by);
+            }
+            // Not on a machine its agent holds tasks back on, if another member can run it.
+            let short: Vec<(String, String)> = pool
+                .iter()
+                .filter_map(|p| Some((p.name.clone(), p.machine.as_ref()?.under_floor()?)))
+                .collect();
+            let mut skipped: Vec<String> = Vec::new();
+            if !short.is_empty() && short.len() < pool.len() {
+                pool.retain(|p| !short.iter().any(|(name, _)| name == &p.name));
+                skipped = short
+                    .into_iter()
+                    .map(|(name, why)| format!("{name} skipped: {why}"))
+                    .collect();
             }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
             let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
@@ -3722,6 +3836,14 @@ fn choose_peer_with(
                     |why| format!("{why}; {}", paused.join("; ")),
                 ))
             };
+            let why = if skipped.is_empty() {
+                why
+            } else {
+                Some(why.map_or_else(
+                    || format!("on {}: {}", peer.name, skipped.join("; ")),
+                    |why| format!("{why}; {}", skipped.join("; ")),
+                ))
+            };
             Ok(Choice { peer, note, why })
         }
     }
@@ -3754,14 +3876,20 @@ fn pick_member<'a>(
             .min_by_key(|&p| (load(p), p.name.as_str()))
     };
     let by_load = |members: &[&'a PeerInfo]| {
-        members
+        let picked = members
             .iter()
             .copied()
-            .min_by_key(|&p| (machine_load(p), load(p), p.name.as_str()))
+            .min_by_key(|&p| (machine_load(p), load(p), p.name.as_str()))?;
+        Some(roomier(picked, members, |p| (machine_load(p), load(p))))
     };
     let machine_reason = |picked: &PeerInfo, rival: &PeerInfo| {
         if machine_load(picked) < machine_load(rival) {
             lighter_machine(picked, rival, pending)
+        } else if machine_load(picked) == machine_load(rival)
+            && load(picked) == load(rival)
+            && clearly_roomier(picked, rival)
+        {
+            Some(roomier_machine(picked, rival))
         } else {
             None
         }
@@ -3798,6 +3926,9 @@ fn pick_member<'a>(
             p.name.as_str(),
         )
     })?;
+    let picked = roomier(picked, &kept, |p| {
+        (machine_load(p), load(p), typical[p.name.as_str()])
+    });
     let mut why = Vec::new();
     let first_kept = if kept.iter().any(|p| p.name == first.name) {
         first
@@ -3805,10 +3936,13 @@ fn pick_member<'a>(
         why.push(timed_out_text(&first.name, &timed[first.name.as_str()]));
         by_tasks(&kept)?
     };
-    if let Some(reason) = machine_reason(picked, first_kept) {
+    let rival = by_load(&kept)?;
+    // Room only explains the pick when check times didn't decide it.
+    if let Some(reason) = machine_reason(picked, first_kept)
+        && (machine_load(picked) < machine_load(first_kept) || rival.name == picked.name)
+    {
         why.push(reason);
     }
-    let rival = by_load(&kept)?;
     if rival.name != picked.name
         && let Some(mine) = typical[picked.name.as_str()]
     {
@@ -3817,6 +3951,59 @@ fn pick_member<'a>(
     }
     let why = (!why.is_empty()).then(|| format!("on {}: {}", picked.name, why.join("; ")));
     Some((picked, why))
+}
+
+/// How much more room, in thousandths (see [`crate::protocol::MachineInfo::headroom`]), a
+/// machine needs to be preferred: ten points, so readings taken a moment apart don't decide.
+const ROOM_MARGIN: u64 = 100;
+
+fn headroom(peer: &PeerInfo) -> Option<u64> {
+    peer.machine
+        .as_ref()
+        .and_then(crate::protocol::MachineInfo::headroom)
+}
+
+/// Whether `peer`'s machine has clearly more room than `rival`'s, both having reported it.
+fn clearly_roomier(peer: &PeerInfo, rival: &PeerInfo) -> bool {
+    match (headroom(peer), headroom(rival)) {
+        (Some(mine), Some(theirs)) => mine >= theirs.saturating_add(ROOM_MARGIN),
+        _ => false,
+    }
+}
+
+/// Of the `members` that tie with `picked` by `tie`, the one whose machine has the most room,
+/// if that is clearly more than `picked`'s (first by name of equals); else `picked`.
+fn roomier<'a, K: PartialEq>(
+    picked: &'a PeerInfo,
+    members: &[&'a PeerInfo],
+    tie: impl Fn(&PeerInfo) -> K,
+) -> &'a PeerInfo {
+    members
+        .iter()
+        .copied()
+        .filter(|p| tie(p) == tie(picked) && clearly_roomier(p, picked))
+        .max_by(|a, b| {
+            headroom(a)
+                .cmp(&headroom(b))
+                .then_with(|| b.name.cmp(&a.name))
+        })
+        .unwrap_or(picked)
+}
+
+/// Why a member whose machine has as much work as `rival`'s was picked: it has more room.
+fn roomier_machine(picked: &PeerInfo, rival: &PeerInfo) -> String {
+    let resources = |peer: &PeerInfo| {
+        peer.machine.as_ref().map_or_else(
+            || "resources not reported".to_owned(),
+            |m| m.resources_summary(),
+        )
+    };
+    format!(
+        "its machine has more room than {}'s ({}, against {})",
+        rival.name,
+        resources(picked),
+        resources(rival)
+    )
 }
 
 fn lighter_machine(
@@ -5135,6 +5322,94 @@ struct StepRoute {
 /// A step's work: its result, to come.
 type Work = std::pin::Pin<Box<dyn Future<Output = Result<Delivered>> + Send>>;
 
+/// How long a squad step waits on its member for the machine's memory, disk, processors or
+/// task budget before it moves to another member.
+const RESOURCE_WAIT_MOVE: Duration = Duration::from_secs(30 * 60);
+
+/// Whether a member's progress says the step waits for its machine: its resources (see
+/// [`crate::resources::is_wait`]) or a free slot in the machine's task budget.
+fn held_by_machine(progress: &Progress) -> bool {
+    progress.phase == Phase::Queued
+        && (crate::resources::is_wait(&progress.text)
+            || progress.text.contains(crate::check_slots::MACHINE_FULL))
+}
+
+/// A squad step sent to a member, while it may wait there for the member's machine: since
+/// when, why, and how to take it back so it moves (see [`unless_moved`]).
+struct MachineWait {
+    since: Option<std::time::Instant>,
+    why: String,
+    looked: Option<std::time::Instant>,
+    mover: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+impl MachineWait {
+    fn new(mover: tokio::sync::oneshot::Sender<String>) -> Self {
+        Self {
+            since: None,
+            why: String::new(),
+            looked: None,
+            mover: Some(mover),
+        }
+    }
+
+    /// A wait for the machine starts (or goes on) with `progress` saying so, and ends with
+    /// any other progress.
+    fn saw(&mut self, progress: &Progress, now: std::time::Instant) {
+        if held_by_machine(progress) {
+            self.since.get_or_insert(now);
+            self.why = progress.text.clone();
+        } else {
+            self.since = None;
+            self.looked = None;
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.since.is_some() && self.mover.is_some()
+    }
+
+    /// Whether to look for another member now: after [`RESOURCE_WAIT_MOVE`], then at most
+    /// once a minute while none can take it.
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        let long = self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= RESOURCE_WAIT_MOVE);
+        let looked = self
+            .looked
+            .is_some_and(|looked| now.duration_since(looked) < Duration::from_secs(60));
+        if !self.waiting() || !long || looked {
+            return false;
+        }
+        self.looked = Some(now);
+        true
+    }
+
+    /// Takes the step back from its member, to move it: what its card says.
+    fn move_away(&mut self) -> bool {
+        let why = format!(
+            "it waited {} minutes for its machine: {}",
+            RESOURCE_WAIT_MOVE.as_secs() / 60,
+            self.why
+        );
+        self.mover
+            .take()
+            .is_some_and(|mover| mover.send(why).is_ok())
+    }
+}
+
+/// `work`, unless it is taken back to move before it ends: then the peer is treated as gone
+/// (see [`movable`]), and dropping `work` cancels its task there.
+async fn unless_moved(
+    work: Work,
+    moved: tokio::sync::oneshot::Receiver<String>,
+) -> Result<Delivered> {
+    tokio::select! {
+        result = work => result,
+        Ok(why) = moved => Err(PeerGone(why).into()),
+    }
+}
+
 /// The work of `step`, sent before this agent restarted, waited for again (see
 /// [`Resume`]): who it went to, and its result to come. It is left running if this
 /// agent stops again.
@@ -5723,6 +5998,7 @@ fn pick_peer(
         &loads.pending_by_machine,
         maker,
         history,
+        agent.machine_id().as_deref(),
         route_refusal,
     )
 }
@@ -5995,6 +6271,8 @@ pub(crate) async fn run_plan_reporting(
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
     let mut routes: HashMap<String, StepRoute> = HashMap::new();
+    // Squad steps sent to a member, while they may wait there for its machine.
+    let mut machine_waits: HashMap<String, MachineWait> = HashMap::new();
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: HashMap<String, String> = HashMap::new();
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
@@ -6749,7 +7027,15 @@ pub(crate) async fn run_plan_reporting(
                         .retro
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
-                    (peer.name, Box::pin(delegation.finish(progress)))
+                    let work: Work = Box::pin(delegation.finish(progress));
+                    if matches!(step.target, Target::Squad(_)) {
+                        let (mover, moved) = tokio::sync::oneshot::channel();
+                        machine_waits.insert(step.id.clone(), MachineWait::new(mover));
+                        let work: Work = Box::pin(unless_moved(work, moved));
+                        (peer.name, work)
+                    } else {
+                        (peer.name, work)
+                    }
                 };
                 // Its card says why it moved, was handed on or is done again, and why
                 // it went to this member when that needs saying.
@@ -6796,6 +7082,38 @@ pub(crate) async fn run_plan_reporting(
         if running.is_empty() && !waiting {
             break;
         }
+        // A squad step held back on its member's machine for long moves, if another can run it.
+        let now = std::time::Instant::now();
+        for (id, wait) in &mut machine_waits {
+            if !wait.due(now) {
+                continue;
+            }
+            let (Some(step), Some(StepState::Running { peer, .. })) =
+                (plan.steps.iter().find(|s| &s.id == id), states.get(id))
+            else {
+                continue;
+            };
+            let mut route = StepRoute {
+                tried: routes.get(id).map(|r| r.tried.clone()).unwrap_or_default(),
+                ..StepRoute::default()
+            };
+            route.tried.insert(peer.clone());
+            let held = agent
+                .peers()
+                .into_iter()
+                .find(|p| &p.name == peer)
+                .and_then(|p| p.machine)
+                .map(|m| m.id);
+            let elsewhere = pick_for_step(step, &states, Some(&route), &history).is_ok_and(|c| {
+                c.peer.machine.as_ref().is_none_or(|m| {
+                    m.under_floor().is_none() && held.as_deref() != Some(m.id.as_str())
+                })
+            });
+            if elsewhere {
+                wait.move_away();
+            }
+        }
+        let machine_waiting = machine_waits.values().any(MachineWait::waiting);
         merges.start_ready(agent, ctx, plan, &states);
         if !ctx.resume.pulls.is_empty() {
             approvals.send_replace(merges::all_approved(plan, &states));
@@ -6804,11 +7122,12 @@ pub(crate) async fn run_plan_reporting(
             biased;
             _ = ctx.cancellation.cancelled() => break,
             () = interruption.wait() => break,
-            () = tokio::time::sleep(Duration::from_secs(1)), if waiting => {}
+            () = tokio::time::sleep(Duration::from_secs(1)), if waiting || machine_waiting => {}
             joined = running.join_next(), if !running.is_empty() => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
                 };
+                machine_waits.remove(&id);
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 merges.stop(&id);
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
@@ -6956,6 +7275,9 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Some((id, mut progress)) = progress_rx.recv() => {
+                if let Some(wait) = machine_waits.get_mut(&id) {
+                    wait.saw(&progress, std::time::Instant::now());
+                }
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
                     if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
                         progress.text = format!("{}; {}", handoff.note(), progress.text);
@@ -10235,6 +10557,10 @@ p after a pr @bob:app {option}"
                 tasks_running: 1,
                 checks_running: 0,
                 checks_waiting: 0,
+                resources: None,
+                task_budget: None,
+                check_slots: None,
+                limits: Default::default(),
             });
         }
         let step = Plan::parse("work #any:app verify=test check it")
@@ -10291,10 +10617,229 @@ p after a pr @bob:app {option}"
             tasks_running: 1,
             checks_running: 0,
             checks_waiting: 0,
+            resources: None,
+            task_budget: None,
+            check_slots: None,
+            limits: Default::default(),
         });
         assert_eq!(
             learned(&step, &mixed, &squads, &history, &busy),
             ("w2".into(), None)
+        );
+    }
+
+    /// A report from an agent on machine `id`, with `memory` available of total and `disk`
+    /// free of total (in GiB), and its processors `cpu` percent busy.
+    fn machine_with(
+        id: &str,
+        memory: (u64, u64),
+        disk: (u64, u64),
+        cpu: u32,
+    ) -> crate::protocol::MachineInfo {
+        use crate::protocol::{DiskSpace, MachineInfo, MachineResources};
+        const GIB: u64 = 1 << 30;
+        MachineInfo {
+            id: id.into(),
+            tasks_running: 0,
+            checks_running: 0,
+            checks_waiting: 0,
+            resources: Some(MachineResources {
+                processors: Some(8),
+                cpu_percent: Some(cpu),
+                memory_total: Some(memory.1 * GIB),
+                memory_available: Some(memory.0 * GIB),
+                home_disk: Some(DiskSpace {
+                    free: disk.0 * GIB,
+                    total: disk.1 * GIB,
+                }),
+                worktree_disks: Vec::new(),
+                worktrees_size: None,
+            }),
+            task_budget: None,
+            check_slots: None,
+            limits: Default::default(),
+        }
+    }
+
+    /// Of members as busy as each other, a squad step goes to the one whose machine has
+    /// clearly more room (memory, disk and processors), and says why; a few points more
+    /// don't count, and a busier machine stays behind. A member whose machine is under a
+    /// floor is skipped while another can run it, and the step's progress says so.
+    #[test]
+    fn squad_steps_prefer_machines_with_more_room_and_skip_those_under_a_floor() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        // Headroom: w1 20% (disk), w2 75% (memory), w3 22% (disk).
+        peers[0].machine = Some(machine_with("m1", (4, 16), (100, 500), 50));
+        peers[1].machine = Some(machine_with("m2", (12, 16), (400, 500), 10));
+        peers[2].machine = Some(machine_with("m3", (5, 16), (110, 500), 40));
+        let mut squads = SquadStore::default();
+        squads.set("close", vec!["w1".into(), "w3".into()]).unwrap();
+        squads.set("short", vec!["w2".into()]).unwrap();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let any = parse("work #any:app check it");
+
+        let (peer, why) = learned(&any, &peers, &squads, &history, &[]);
+        assert_eq!(peer, "w2");
+        let why = why.unwrap();
+        assert!(
+            why.starts_with(
+                "on w2: its machine has more room than w1's (8 processors, 10% busy over the last minute; memory: 12 GiB of 16 GiB available"
+            ),
+            "{why}"
+        );
+        let close = parse("work #close:app check it");
+        assert_eq!(
+            learned(&close, &peers, &squads, &history, &[]),
+            ("w1".into(), None),
+            "two points more room don't decide"
+        );
+        peers[1].machine.as_mut().unwrap().tasks_running = 1;
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[("w2", 1)]),
+            ("w1".into(), None),
+            "more room comes after less work"
+        );
+
+        peers[1].machine = Some(machine_with("m2", (12, 16), (6, 50), 10));
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w1".into(),
+                Some("on w1: w2 skipped: 6 GiB free disk, under its 10 GiB floor".into())
+            )
+        );
+        let short = parse("work #short:app check it");
+        assert_eq!(
+            learned(&short, &peers, &squads, &history, &[]),
+            ("w2".into(), None),
+            "the only member runs it, and waits there"
+        );
+    }
+
+    /// A squad or `#any` step never goes to an agent on the boss's own machine while a member
+    /// elsewhere can run it, though that machine is less busy; it does when none can.
+    #[test]
+    fn squad_steps_avoid_the_boss_machine_while_another_member_can_run_them() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].machine = Some(machine_with("boss-machine", (12, 16), (400, 500), 10));
+        peers[1].machine = Some(machine_with("elsewhere", (4, 16), (100, 500), 50));
+        peers[1].machine.as_mut().unwrap().tasks_running = 1;
+        let busy = HashMap::from([("w2".to_owned(), 1)]);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let step = Plan::parse("work #any:app check it")
+            .unwrap()
+            .steps
+            .remove(0);
+        let choose = |own: Option<&str>, refused: Option<&str>| {
+            choose_peer_with(
+                &step,
+                &peers,
+                &squads,
+                &busy,
+                &HashMap::new(),
+                None,
+                &history,
+                own,
+                |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
+            )
+            .unwrap()
+            .peer
+            .name
+        };
+        assert_eq!(choose(None, None), "w1", "the less busy machine");
+        assert_eq!(choose(Some("boss-machine"), None), "w2");
+        assert_eq!(
+            choose(Some("boss-machine"), Some("w2")),
+            "w1",
+            "the only member that can run it"
+        );
+    }
+
+    /// A squad step waiting on its member's machine (memory, disk, processors or the task
+    /// budget) for 30 minutes is taken back so it moves, as from a peer that is gone; a wait
+    /// for the agent's own slots doesn't count, and one that ends starts the clock again.
+    /// While no other member can take it, it looks again at most once a minute.
+    #[tokio::test]
+    async fn a_squad_step_held_back_on_its_machine_for_long_moves_to_another_member() {
+        let start = std::time::Instant::now();
+        let (mover, moved) = tokio::sync::oneshot::channel();
+        let mut wait = MachineWait::new(mover);
+        let queued = |text: &str| Progress::new(Phase::Queued, text);
+        wait.saw(&queued("waiting for a slot"), start);
+        assert!(!wait.waiting());
+        let memory = "waiting for memory: 1.4 GiB available, the floor is 2 GiB";
+        wait.saw(&queued(memory), start);
+        assert!(wait.waiting());
+        let almost = start + RESOURCE_WAIT_MOVE - Duration::from_secs(1);
+        assert!(!wait.due(almost));
+        wait.saw(&Progress::new(Phase::Running, "working"), almost);
+        assert!(!wait.waiting());
+
+        let budget = "waiting for a free slot on this machine: 3 of 3 in use";
+        let again = almost + Duration::from_secs(5);
+        wait.saw(&queued(budget), again);
+        let long = again + RESOURCE_WAIT_MOVE;
+        assert!(!wait.due(long - Duration::from_secs(1)));
+        assert!(wait.due(long));
+        assert!(!wait.due(long + Duration::from_secs(30)));
+        assert!(wait.due(long + Duration::from_secs(60)));
+        assert!(wait.move_away());
+        assert!(!wait.waiting());
+
+        let work: Work = Box::pin(std::future::pending::<Result<Delivered>>());
+        let result = unless_moved(work, moved).await;
+        assert_eq!(
+            movable(&result).as_deref(),
+            Some(
+                "it waited 30 minutes for its machine: waiting for a free slot on this machine: 3 of 3 in use"
+            )
+        );
+    }
+
+    /// The plan check warns when more steps can run at once on one machine's agents (named,
+    /// or a squad all on it) than its task budget: the one its agents report, or else the
+    /// sum of their slots. Steps after others, and squads across machines, don't add up.
+    #[test]
+    fn the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget() {
+        let mut peers = checked_peers(&["w1", "w2", "w3"]);
+        for peer in &mut peers[..2] {
+            peer.machine = Some(machine_with("shared", (12, 16), (400, 500), 10));
+        }
+        peers[2].machine = Some(machine_with("other", (12, 16), (400, 500), 10));
+        let mut squads = SquadStore::default();
+        squads.set("pair", vec!["w1".into(), "w2".into()]).unwrap();
+        let warnings = |peers: &[PeerInfo], text: &str| {
+            machine_budget_warnings(&Plan::parse(text).unwrap(), peers, &squads)
+                .into_iter()
+                .map(|p| format!("{}: {}", p.step.unwrap_or_default(), p.message))
+                .collect::<Vec<_>>()
+        };
+        let five = "a @w1:app do a\nb @w1:app do b\nc @w2:app do c\nd #pair:app do d\n\
+                    e @w2:app do e\nf #any:app do f\ng @w3:app do g";
+        assert_eq!(
+            warnings(&peers, five),
+            [
+                "a: steps a, b, c, d, e can run at once on one machine (w1, w2), more than its task budget of 4: the others wait there for a free slot"
+            ]
+        );
+        let later = "a @w1:app do a\nb @w1:app do b\nc @w2:app do c\nd #pair:app do d\n\
+                     e after a @w2:app do e";
+        assert!(warnings(&peers, later).is_empty());
+
+        for peer in &mut peers[..2] {
+            peer.machine.as_mut().unwrap().task_budget = Some(3);
+        }
+        assert!(warnings(&peers, "a @w1:app do a\nb @w2:app do b\nc #pair:app do c").is_empty());
+        assert_eq!(
+            warnings(
+                &peers,
+                "a @w1:app do a\nb @w2:app do b\nc #pair:app do c\nd @w1:app do d"
+            ),
+            [
+                "a: steps a, b, c, d can run at once on one machine (w1, w2), more than its task budget of 3: the others wait there for a free slot"
+            ]
         );
     }
 

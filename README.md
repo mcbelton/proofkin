@@ -514,6 +514,58 @@ The locks live in `check-slots/slot-N.lock` in the Proofkin home (`PROOFKIN_HOME
 The oldest waiting check takes the next free slot. Read-only built-in checks, such as
 `spec:trace`, don't take a slot. The built-in `deps` check runs Cargo like a folder check.
 
+**Resource floors.** A worker also looks at what its machine has left before it starts work.
+A peer's task doesn't start while the machine's available memory is under the memory floor
+(the larger of a tenth of its memory and 2 GiB), or free space is under the disk floor (the
+larger of a tenth of the volume and 10 GiB) on the volume of the Proofkin home or of the
+worker's worktrees. A check that needs a slot waits for the same floors, on the volume of
+the Proofkin home and of the folder it runs in, and also while the processors were more
+than 90% busy over the last minute. The task or check waits next in line and says why in
+its live progress, for example **waiting for memory: 1.4 GiB available, the floor is 2
+GiB**, **waiting for disk space: 8.2 GiB free, the floor is 10 GiB** or **waiting for the
+processors: 95% busy over the last minute, the ceiling is 90%**. It starts as soon as that
+clears; the worker reads its resources at most every 30 seconds. Waits that hold no slot,
+such as a pull request step waiting for GitHub, a sign-off or a team, are never held back.
+Set `PROOFKIN_RESOURCE_FLOORS=off` in a worker's environment to start work without looking.
+The worker measures processor use and memory on Linux and Windows, and free disk space on
+Linux, macOS and Windows; what it can't measure never holds work back.
+
+**A task budget for the machine.** Set `PROOFKIN_MACHINE_TASKS` to the same positive whole
+number in the environment of each worker on a machine to cap the tasks they run at once,
+all together, for example `3`. They share it through `check-slots/task-N.lock` in the
+Proofkin home, as they share check slots. Without it, each worker runs as many tasks as its
+own slots allow. A task past the budget waits next in line saying **waiting for a free slot
+on this machine: 3 of 3 in use**, and starts when a task ends on any of the workers.
+
+**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
+ceiling and task budget; options set them in its profile:
+
+```sh
+proofkin agent limits --memory-floor 4GiB --disk-floor 20GiB --cpu-ceiling 85 --machine-tasks 3 --profile worker
+proofkin agent limits --reset --profile worker   # back to the defaults
+```
+
+Sizes take `MiB`, `GiB` and `TiB` (or `M`, `G`, `T`), and `MB`, `GB` and `TB` in powers of
+1000. A ceiling outside 1 to 100% or a budget of 0 is refused and changes nothing; options
+left out keep their value. A running agent applies the change within a second, to its tasks
+and to the checks it runs, and `--machine-tasks` takes the place of `PROOFKIN_MACHINE_TASKS`
+for that agent. From another agent, `proofkin peers limits worker --disk-floor 20GiB
+--profile boss` asks a connected peer that grants it control (`proofkin peers control boss
+on`, on the peer) to change its limits, and with no options shows them. The peer keeps
+them in its own profile, says so in its feed and answers with what it applied; a peer
+that doesn't grant control refuses, and an older release doesn't answer. In the web UI, a
+peer that grants control has **Machine limits…** on its card under **Connected peers**:
+the dialog shows the limits the peer reports, and **Save limits** asks it to keep them as
+typed, each empty field back to its default. A wrong value is named on its field, and the
+peer's refusal shows in the dialog, keeping what was typed.
+
+**Disk hygiene.** While free space on the volume of a worker's worktrees is under its disk
+floor, the worker removes the build caches (`<folder>/<peer>/.cache/N`) of its idle
+numbered worktrees, the least recently used first and never one a task works in, until it
+has the floor plus 5 GiB free. It looks at most every 30 seconds and says what it removed in
+its log and feed. `proofkin worktrees --profile P` lists the worktrees: whether a task works
+in each, the space it and its build caches take, and when a task last used it.
+
 **Updating Rust dependencies.** When a plan step adds or changes a crate in `Cargo.toml`,
 put `deps` first in `verify=`, for example `verify=deps,fmt,clippy`. After the model edits
 the manifest, the worker's runtime runs `cargo metadata --format-version 1` in the step's
@@ -1227,6 +1279,38 @@ report after api,tests @helper Write a one-paragraph status report
   list and `/peers` show which connected peers share a machine and its running tasks,
   checks using slots, and checks waiting for slots. When machine load changes which peer
   would have been picked by task count alone, the step's progress says why.
+  The machine report also gives the machine's resources, as numbers only (never paths or
+  host names): its logical processors and their use over the last minute, total and
+  available memory, free and total space on the volume of the Proofkin home and on each
+  other volume holding the agent's worktrees, and how much its worktrees take with their
+  build caches (measured at most every 10 minutes). The **Peers** list shows them short on
+  the machine line, for example `8 processors, 35% busy · 6 GiB of 16 GiB memory available
+  · 30 GiB of 100 GiB disk free` (the volume with the least free space), with every volume
+  in its tooltip; `/peers` prints them on a `Resources:` line. An agent from before this
+  report shows **resources not reported**.
+- **Squads and `#any` place steps by machine headroom.** After the rules above (how busy,
+  then check history), a squad or `#any` step prefers the member whose machine has clearly
+  more room: the scarcest of its available memory, free disk and idle processors, as a share
+  (machines within 10 points of each other count as equal, and older agents' as unknown),
+  and its
+  progress says so (*on worker: its machine has more room than w2's …*). It skips a member
+  whose machine is under its memory or disk floor (see **Resource floors** above) while
+  another member can run it, and says
+  why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It never
+  picks an agent on the boss's own machine (the same machine ID) while another member can
+  run it, so the boss's machine keeps its room for the boss.
+- **A step held back by its machine moves.** A squad or `#any` step that has waited 30
+  minutes on its worker for memory, disk space, the processors or a free task slot on that
+  machine moves to another member that can run it now, as a turned-down step moves (its
+  card says **moved here**: *it waited 30 minutes for its machine: waiting for memory: …*).
+  If no other member can take it, it keeps waiting where it is. A step on a named `@peer`
+  keeps waiting there, and its progress says why.
+- **The plan check counts a machine's task budget.** When steps that can run at once all
+  land on one machine's agents (named `@peer` steps, or squad steps whose only able members
+  share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
+  `--machine-tasks`, else the sum of its agents' slots), it warns: *steps a, b, c can run at
+  once on one machine (w1, w2), more than its task budget of 2: the others wait there for a
+  free slot*. It's a warning: the plan runs, the extra steps wait.
 - **`#any`** is a squad that is built in: every peer on your allowlist, so a plan needs no
   squad set up, and a peer you allow later is in it at once. A step on `#any:folder` (or
   `#any`, for the `data` folder) goes where a step on a squad of all of them would: the
@@ -3884,6 +3968,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   The machine line names the peers that share the peer's machine and the tasks and checks
   running there, or waiting for a slot, with every count in its tooltip. A long description
   shows two lines, with **More**.
+  Once peers report their machine, the list groups them by machine, each under a heading
+  (**Machine 01234567**, the whole ID in its tooltip) with its CPU use, memory available out
+  of total, disk free (the fullest volume), tasks running out of its task budget, checks
+  running out of its check slots (and how many wait), and a warning chip for each floor or
+  ceiling crossed (*Disk under its floor: 6 GiB free, the floor is 10 GiB*). Agents that
+  report no machine come last, under **Machine not reported**. The headings are real
+  headings for screen readers, the chips are text (never colour alone) and their colours
+  meet WCAG AA in both themes.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
   hourly limit and an access level: read only, edit files, or full, and with their GitHub
   account, which [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)
@@ -5778,7 +5870,9 @@ integration tests, and checks from the live internet test. For example:
 
 [scripts/evidence.py](scripts/evidence.py) runs the gates and the tests, matches each result
 to the claims and writes a report. It gives the tests a temporary Proofkin home so they can
-run their own checks even when the harness holds a check slot. If you run `cargo test`
+run their own checks even when the harness holds a check slot, and sets
+`PROOFKIN_RESOURCE_FLOORS=off` so they don't wait on the machine's resources (see
+**Resource floors**). If you run `cargo test`
 directly as a share check for this repository, give the tests a separate `PROOFKIN_HOME`.
 
 Run the harness with:
