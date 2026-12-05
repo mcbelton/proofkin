@@ -484,6 +484,17 @@
       ]
     },
     {
+      "id": "UI-16",
+      "area": "web ui",
+      "claim": "The agent numbers live events in order. The page's events that render from its state (me, peers, task, tasks, approvals, a sign-off's review change) wait for GET /api/state. The state reports which events it covers, so only newer events apply, in stream order, even if a Dev Tunnel delivers them before the state answers. An older task event cannot turn a task that already finished back into a running one. The connected peer cards render without this agent's state: the upgrade hint for an older peer then names the setting and the command without the boss's name.",
+      "tests": [
+        "ui::a_peers_event_before_the_page_state_waits_and_renders_once_it_loads",
+        "ui::held_task_events_only_apply_if_newer_than_the_page_state",
+        "ui::the_state_watermark_separates_earlier_and_later_task_events",
+        "ui::peer_cards_render_without_this_agents_state"
+      ]
+    },
+    {
       "id": "UI-2",
       "area": "web ui",
       "claim": "Any agent, including a boss that only delegates, can allowlist peers from the web UI; folder grants are checked only for peers that may delegate. A refused connection shows in the activity feed with the peer's endpoint id, so the page offers to allowlist it (a teammate who allowlisted this agent first), and a new agent with nobody on its allowlist shows its first steps there.",

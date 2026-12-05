@@ -12839,6 +12839,82 @@ fn reconnect_case(case: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Through a Dev Tunnel the stream opens with its first events, before GET /api/state answers:
+/// a peers event with an older peer that takes upgrade requests waits, nothing throws, and the
+/// peer's card renders with the boss's name once the state arrives (tests/early_events.test.cjs).
+#[test]
+fn a_peers_event_before_the_page_state_waits_and_renders_once_it_loads() {
+    early_events_case("early-peers");
+}
+
+#[test]
+fn held_task_events_only_apply_if_newer_than_the_page_state() {
+    early_events_case("early-tasks");
+}
+
+#[tokio::test]
+async fn the_state_watermark_separates_earlier_and_later_task_events() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page_with_executor(profile, None, Some(Arc::new(Echo))).await;
+    let mut events = page.events("/api/events").await;
+    let id = run_echo_task(&page, "snapshot").await;
+    let mut previous = 0;
+    let mut next = async || {
+        let event = next_chat_event(&mut events, false).await;
+        let seq = event["seq"].as_u64().expect("sequence on a live event");
+        assert!(seq > previous, "{event}");
+        previous = seq;
+        (seq, event)
+    };
+    let done_seq = loop {
+        let (seq, event) = next().await;
+        if event["type"] == "task" && event["task"]["id"] == id && event["task"]["status"] == "done"
+        {
+            break seq;
+        }
+    };
+    let snapshot = page.call("GET", "/api/state", None).await.json();
+    let snapshot_seq = snapshot["seq"].as_u64().expect("sequence on the state");
+    assert_eq!(snapshot["tasks"][0]["id"], id);
+    assert_eq!(snapshot["tasks"][0]["status"], "done");
+    assert!(done_seq <= snapshot_seq);
+
+    assert_eq!(page.call("DELETE", "/api/tasks", None).await.status, 200);
+    loop {
+        let (seq, event) = next().await;
+        if event["type"] == "tasks" {
+            assert_eq!(event["tasks"], json!([]));
+            assert!(seq > snapshot_seq);
+            break;
+        }
+    }
+    drop(events);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// The connected peer cards render while the page has no state for this agent (state.me unset):
+/// the upgrade hint names the setting and the command without the boss's name.
+#[test]
+fn peer_cards_render_without_this_agents_state() {
+    early_events_case("cards-without-me");
+}
+
+fn early_events_case(case: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("early_events.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the web UI early event tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
 /// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
 /// own named any, saved before `#any` was built in, says it hides it and offers only Remove);

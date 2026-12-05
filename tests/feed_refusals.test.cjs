@@ -21,8 +21,9 @@ const nodes = (node) => !node || typeof node === "string" || node.removed
 const actions = () => nodes(feed).filter((node) => node.attrs?.class === "feed-peer-actions");
 const refusal = (peer, text) => ({ kind: "system", level: "warn", peer, text });
 const unrelated = { kind: "system", level: "warn", text: "A different warning" };
+// The page's state has loaded (it has this agent), so the stream's peers events apply at once.
 const state = {
-  ignored: [], trusted: [], feed: [
+  me: { name: "boss" }, ignored: [], trusted: [], feed: [
     refusal("cli", "Refused a connection from cli"),
     unrelated,
     refusal("cli", "Refused 4 connections from cli"),
@@ -54,10 +55,12 @@ async function check() {
   const texts = () => feed.children.map((row) => row.children[0].children[0].textContent);
   const buttons = (peer) => actions().filter(({ dataset }) => dataset.peer === peer)
     .flatMap(({ children }) => children.filter(({ tag }) => tag === "button"));
-  const update = (msg) => events.onmessage({ data: JSON.stringify(msg) });
+  let seq = 0;
+  const update = (msg) => events.onmessage({ data: JSON.stringify({ ...msg, seq: ++seq }) });
   const peers = (ignored, trusted) => update({ type: "peers", peers: [], squads: [], ignored, trusted });
   page.renderFeed();
   page.connectEvents();
+  page.releaseHeldEvents(seq);
 
   const teammate = [{ id: "teammate" }];
   assert.deepEqual(buttons("teammate").map(({ textContent }) => textContent), ["Allowlist…", "Ignore"]);
