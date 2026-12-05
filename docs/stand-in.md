@@ -840,8 +840,10 @@ What the unit tests prove:
   meeting chats), skips messages the owner has read, keeps its checkpoints and keeps nothing
   else, polls at the rate for working hours and outside them, reads at most 5 pages a poll,
   backs off on errors and HTTP 429, pauses until midnight when its budget is spent, deletes its
-  checkpoints when the stand-in is turned off, and that the dry run posts nothing
-  ([#837](https://github.com/mcbelton/proofkin/issues/837));
+  checkpoints when the stand-in is turned off, and that the dry run decides each question once,
+  across polls and restarts, through the rules and the model, and posts nothing
+  ([#837](https://github.com/mcbelton/proofkin/issues/837); the claims STAND-13 and STAND-14
+  in `evidence/claims.json` name these tests, in `src/standin/chats.rs`);
 - that the replier posts nothing until Teams replies are turned on, then posts only to the
   question's own chat or thread, once, logs a failed post without retrying it blindly, and
   turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838)),

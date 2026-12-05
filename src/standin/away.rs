@@ -24,6 +24,7 @@ use serde_json::Value;
 use super::status::{self, Status, Wanted};
 use super::{Away, Decision, Inactive, Judgment, Owner, Posted, Question, StandIn};
 use crate::knowledge::KnowledgeBase;
+use crate::llm::Executor;
 use crate::profile::Profile;
 use crate::workiq::audit::{Audit, CallContext, Clock, Purpose, SystemClock};
 use crate::workiq::client::{Class, Client, ToolResult, WorkIqError, WorkIqErrorKind};
@@ -409,7 +410,7 @@ impl Absence {
 }
 
 /// `unix`, in seconds since the Unix epoch, as a time in `tz`.
-fn local<Tz: TimeZone>(unix: i64, tz: &Tz) -> Option<NaiveDateTime> {
+pub(super) fn local<Tz: TimeZone>(unix: i64, tz: &Tz) -> Option<NaiveDateTime> {
     Some(
         DateTime::from_timestamp(unix, 0)?
             .with_timezone(tz)
@@ -485,6 +486,48 @@ impl StandIn {
             judgment.reply = Some(self.take_message_reply(&owner.name, until));
         }
         judgment
+    }
+
+    /// Decides `question`, for an owner `owner`, as the stand-in decides every question it is
+    /// asked (see docs/stand-in.md, "A question arrives"), with the owner away or not as
+    /// `absence` says: the fixed rules (see [`StandIn::judge_when`]), counting the replies in
+    /// `posted` toward the limits; then, for an answer candidate, the model (see
+    /// [`StandIn::respond`]), run by `running` when it runs the stand-in's provider, or else
+    /// started with the Node bridge `bridge` (see [`StandIn::respond_with_model`]); and a
+    /// take-a-message reply has the end of the absence when it is known (see
+    /// [`StandIn::dated`]). Logs and posts nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide_when(
+        &self,
+        profile: &Profile,
+        owner: &Owner,
+        question: &Question,
+        posted: &[Posted],
+        absence: &Absence,
+        running: Option<&dyn Executor>,
+        bridge: PathBuf,
+    ) -> Judgment {
+        let judged = self.judge_when(owner, question, posted, &profile.knowledge(), absence);
+        if judged.decision != Decision::AnswerCandidate {
+            return judged;
+        }
+        // What answers for the stand-in, as for every other question: a stand-in agent
+        // release's instructions and model, or the built-in instructions on the profile's
+        // model (see [`StandIn::answerer`]).
+        let judged = match (running, self.answerer(profile).ok()) {
+            (Some(executor), Some(answerer))
+                if executor.providers().contains(&answerer.provider) =>
+            {
+                let asking = answerer.asking(executor);
+                self.respond(profile, owner, question, judged, &asking)
+                    .await
+            }
+            _ => {
+                self.respond_with_model(profile, owner, question, judged, bridge)
+                    .await
+            }
+        };
+        self.dated(owner, judged, absence)
     }
 }
 
@@ -683,18 +726,23 @@ impl<Tz: TimeZone> Watcher<Tz> {
     }
 }
 
+/// Connects to Work IQ with `profile` as saved at the time, recording the calls in the
+/// profile's audit file, where the stand-in's own budget counts them.
+pub(super) fn connect(profile: &Profile) -> Connect {
+    let saved = profile.clone();
+    Box::new(move || {
+        let current = saved.reload()?;
+        let audit = Arc::new(Audit::for_profile(&current));
+        Ok(crate::workiq::connect(&current)?.with_audit(audit))
+    })
+}
+
 /// Watches the automatic replies of `profile`'s owner in the background (see [`Watcher`]),
 /// by the machine's clock and in its time zone, logging to `log`. Each connection to Work IQ
 /// uses the profile as saved then, and records its calls in the profile's audit file, where
 /// the stand-in's own budget counts them.
 pub fn spawn(profile: &Profile, log: Log) {
-    let saved = profile.clone();
-    let connect: Connect = Box::new(move || {
-        let current = saved.reload()?;
-        let audit = Arc::new(Audit::for_profile(&current));
-        Ok(crate::workiq::connect(&current)?.with_audit(audit))
-    });
-    let mut watcher = Watcher::new(profile, connect, Arc::new(SystemClock), Local, log);
+    let mut watcher = Watcher::new(profile, connect(profile), Arc::new(SystemClock), Local, log);
     tokio::spawn(async move {
         loop {
             watcher.tick().await;

@@ -487,7 +487,7 @@ fn mail_lines(path: &str, message: &Value) -> String {
 
 /// `html` as plain text: tags removed (a line break for a break or the end of a block), and
 /// the common entities written out.
-fn html_text(html: &str) -> String {
+pub(crate) fn html_text(html: &str) -> String {
     let mut text = String::new();
     let mut rest = html;
     while let Some(start) = rest.find('<') {

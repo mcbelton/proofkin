@@ -38,6 +38,9 @@ pub const QUEUE_DAYS: u32 = 90;
 /// [`QUEUE_DAYS`] in seconds.
 const QUEUE_SECS: u64 = QUEUE_DAYS as u64 * DAY_SECS;
 
+/// How the log shows a dry run's reply (see [`Posting::DryRun`]).
+pub const DRY_RUN: &str = "dry run: would reply, nothing was posted";
+
 /// Who asked a question, as the log keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Who {
@@ -48,10 +51,13 @@ pub struct Who {
 }
 
 /// Whether the stand-in's reply was posted, added to the question's entry later (see
-/// [`record_posting`]).
+/// [`record_posting`]), or that it was a dry run that posted nothing (see [`record_dry_run`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum Posting {
+    /// A dry run: the stand-in would reply, but Teams replies are off, so nothing was posted.
+    /// The limits count it as a reply, as they would the reply.
+    DryRun,
     /// The reply was posted.
     Posted {
         /// When, in seconds since the Unix epoch.
@@ -69,9 +75,11 @@ pub enum Posting {
 }
 
 impl Posting {
-    /// The result in words: "posted *time* (message *id*)" or "failed *time*: *error*".
+    /// The result in words: "dry run: would reply, nothing was posted", "posted *time*
+    /// (message *id*)" or "failed *time*: *error*".
     pub fn describe(&self) -> String {
         match self {
+            Self::DryRun => DRY_RUN.to_owned(),
             Self::Posted { at, id } => format!("posted {} (message {id})", time(*at)),
             Self::Failed { at, error } => format!("failed {}: {error}", time(*at)),
         }
@@ -80,6 +88,7 @@ impl Posting {
     /// The result with secrets redacted.
     fn redacted(self) -> Self {
         match self {
+            Self::DryRun => Self::DryRun,
             Self::Posted { at, id } => Self::Posted {
                 at,
                 id: redacted(&id),
@@ -104,11 +113,15 @@ pub struct Entry {
     /// Where it was asked: the chat's ID, or the peer's.
     #[serde(rename = "where")]
     pub chat: String,
+    /// The question's own ID (in Teams, the message's), so it is decided once and gets one
+    /// reply at most; none in entries logged before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
     /// The question.
     pub question: String,
     /// What the stand-in decided.
     pub decision: Decision,
-    /// The rule that decided it, 1 to 8 (see [`Judgment::rule`]).
+    /// The rule that decided it, 0 to 8 (see [`Judgment::rule`]).
     pub rule: u8,
     /// Why, in words: the last of its reasons.
     pub reason: String,
@@ -146,6 +159,7 @@ impl Entry {
                 name: redacted(&question.asker.name),
             },
             chat: redacted(&question.chat),
+            question_id: Some(redacted(&question.id)),
             question: redacted(&question.text),
             decision: judged.decision,
             rule: judged.rule,
@@ -310,6 +324,23 @@ fn new_id(entries: &[Entry]) -> String {
 /// keeps nothing. Returns the entry as logged, whose ID [`record_posting`] takes. Fails for an
 /// answer candidate, which the model hasn't decided yet.
 pub fn record(profile: &Profile, question: &Question, judged: &Judgment) -> Result<Entry> {
+    log_entry(profile, question, judged, None)
+}
+
+/// Logs `question`, decided as `judged`, as [`record`] does, for a dry run that posts nothing:
+/// a reply the stand-in would post is marked [`Posting::DryRun`] at once.
+pub fn record_dry_run(profile: &Profile, question: &Question, judged: &Judgment) -> Result<Entry> {
+    let posting = judged.reply.as_ref().map(|_| Posting::DryRun);
+    log_entry(profile, question, judged, posting)
+}
+
+/// Logs `question`, decided as `judged`, with `posting` (see [`record`]).
+fn log_entry(
+    profile: &Profile,
+    question: &Question,
+    judged: &Judgment,
+    posting: Option<Posting>,
+) -> Result<Entry> {
     if judged.decision == Decision::AnswerCandidate {
         bail!("the model hasn't decided the question yet: log it once it has");
     }
@@ -317,7 +348,10 @@ pub fn record(profile: &Profile, question: &Question, judged: &Judgment) -> Resu
     let entry = {
         let _lock = lock(&path)?;
         let mut entries = read(&path)?;
-        let entry = Entry::of(new_id(&entries), question, judged);
+        let entry = Entry {
+            posting,
+            ..Entry::of(new_id(&entries), question, judged)
+        };
         entries.push(entry.clone());
         write(&path, &entries)?;
         entry
@@ -387,9 +421,9 @@ pub fn queue(profile: &Profile, now: u64) -> Result<Vec<Entry>> {
 }
 
 /// The replies in `profile`'s stand-in log, as the limits count them (see
-/// [`StandIn::judge`]): each entry with a reply whose posting didn't fail, in its chat, to its
-/// asker, at the time it was asked. The log doesn't keep a question's own ID, so the entry's
-/// ID stands for it.
+/// [`StandIn::judge`]): each entry with a reply whose posting didn't fail, a dry run's
+/// included, in its chat, to its asker, at the time it was asked, for its question's ID (the
+/// entry's ID for entries logged before the log kept the question's).
 pub fn replies(profile: &Profile) -> Result<Vec<Posted>> {
     let entries = read(&profile.standin_log_path())?;
     Ok(entries
@@ -398,11 +432,20 @@ pub fn replies(profile: &Profile) -> Result<Vec<Posted>> {
         .filter(|entry| !matches!(entry.posting, Some(Posting::Failed { .. })))
         .map(|entry| Posted {
             chat: entry.chat,
-            question: entry.id,
+            question: entry.question_id.unwrap_or(entry.id),
             asker: entry.asker.id,
             at: entry.at,
         })
         .collect())
+}
+
+/// Whether `profile`'s stand-in log has an entry for the question `id` asked in `chat`: the
+/// stand-in decides each question once.
+pub fn decided(profile: &Profile, chat: &str, id: &str) -> Result<bool> {
+    let (chat, id) = (redacted(chat), redacted(id));
+    Ok(read(&profile.standin_log_path())?
+        .iter()
+        .any(|entry| entry.chat == chat && entry.question_id.as_deref() == Some(id.as_str())))
 }
 
 /// The questions in `profile`'s stand-in log at `now`, with a retention period of

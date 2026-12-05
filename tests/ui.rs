@@ -16975,6 +16975,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         at: now,
         asker: who("adele@contoso.com", "Adele Vance"),
         chat: "19:payments@thread.v2".into(),
+        question_id: None,
         question: String::new(),
         decision: Decision::TakeMessage,
         rule: 8,

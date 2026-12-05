@@ -756,6 +756,7 @@ function standinStatus(entry, data) {
     else if (entry.waits) notes.push("Waits for you");
     else notes.push(`Left the queue after ${data.queue_days} days`);
   }
+  if (entry.posting?.result === "dry-run") notes.push("Dry run: the stand-in would reply, but nothing was posted");
   if (entry.posting?.result === "posted") notes.push(`Reply posted ${stamp(entry.posting.at * 1000)}`);
   if (entry.posting?.result === "failed") notes.push(`Posting the reply failed ${stamp(entry.posting.at * 1000)}: ${entry.posting.error}`);
   return notes.length ? el("p", { class: "muted small", text: notes.join(". ") }) : null;
