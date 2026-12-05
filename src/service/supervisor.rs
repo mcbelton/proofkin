@@ -86,10 +86,14 @@ fn agent_path(saved: Option<&OsStr>, inherited: Option<&OsStr>) -> Result<Option
     ))
 }
 
-struct Retry {
-    initial: Duration,
-    max: Duration,
-    reset_after: Duration,
+/// How long to wait before starting again something that stopped on its own: `initial`
+/// at first, doubling after each failure up to `max`, and `initial` again after a run
+/// that lasted `reset_after`.
+#[derive(Clone, Copy, Debug)]
+pub struct Retry {
+    pub initial: Duration,
+    pub max: Duration,
+    pub reset_after: Duration,
 }
 
 impl Default for Retry {
@@ -103,7 +107,9 @@ impl Default for Retry {
 }
 
 impl Retry {
-    fn after_run(&self, delay: Duration, running: Duration) -> Duration {
+    /// The wait before the next start, given the wait before this one and how long it
+    /// ran.
+    pub fn after_run(&self, delay: Duration, running: Duration) -> Duration {
         if running >= self.reset_after {
             self.initial
         } else {

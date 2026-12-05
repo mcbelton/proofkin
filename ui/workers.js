@@ -96,6 +96,9 @@ function workerNode(w) {
   const runs = w.providers.length ? `Runs ${w.providers.map(providerLabel).join(", ")}` : "Runs no models";
   const where = `works in ${["its data folder", ...w.folders].join(", ")}`;
   const p = w.process ?? {};
+  // Stopped on its own, it starts again after a wait: it's meant to be online, and taking
+  // it offline keeps it stopped.
+  const restarting = phase === "exited" && p.restart_at_ms != null;
   const release = w.release;
   return el("li", { class: "worker", "data-worker": w.name },
     avatar({ id: w.id, key: w.id ?? `worker:${w.name}`, kind: "worker" }, workerOnline(w)),
@@ -105,13 +108,15 @@ function workerNode(w) {
       w.role ? el("span", { class: "role", text: w.role }) : null,
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,
       el("span", { class: "sub", text: `${runs} · ${where}` }),
+      restarting ? el("span", { class: "sub", text: `Starts again at ${stamp(p.restart_at_ms)}, unless you take it offline` }) : null,
       phase === "exited" ? el("details", { class: "worker-log" },
         el("summary", { text: p.code === null || p.code === undefined ? "Why it stopped" : `Why it stopped (exit code ${p.code})` }),
         el("pre", { tabindex: "0", text: p.log || "Its log is empty." })) : null,
       el("div", { class: "worker-actions" },
         availabilityMenu({
           name: w.name, key: `worker-control-${w.name}`, route: `/api/workers/${encodeURIComponent(w.name)}/control`,
-          availability: peer?.availability, paused: peer?.load?.paused ?? w.paused, offline: !running || peer?.availability?.standby,
+          availability: peer?.availability, paused: peer?.load?.paused ?? w.paused,
+          offline: (!running && !restarting) || peer?.availability?.standby,
           disabled: running && !peer, render: renderWorkers, refresh: loadWorkers,
         }),
         w.providers.length ? el("button", {

@@ -174,11 +174,10 @@ impl Controls {
 }
 
 impl Agent {
-    pub(crate) fn report_worker_control(&self, text: String) {
-        let _ = self
-            .inner
-            .events
-            .send(Event::PeerControl { warn: false, text });
+    /// Says in this agent's feed (and on its terminal) what happened to one of its
+    /// digital workers; `warn` when it needs its owner's attention.
+    pub(crate) fn report_worker_control(&self, warn: bool, text: String) {
+        let _ = self.inner.events.send(Event::PeerControl { warn, text });
     }
 
     pub fn standby(&self) -> bool {

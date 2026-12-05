@@ -6762,6 +6762,10 @@ async fn run_join(args: proofkin::join::JoinArgs) -> Result<()> {
 }
 
 async fn run_agent(args: RunArgs) -> Result<ExitCode> {
+    // Says on stderr when this agent's runtime stops running its tasks (#855).
+    if let Err(error) = proofkin::watchdog::start() {
+        eprintln!("could not start the runtime watchdog: {error}");
+    }
     let service = proofkin::service::running_under_service();
     let Some(name) = args
         .name
@@ -6777,6 +6781,14 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             .exit();
     };
     let profile = Profile::open(args.profile.as_deref().unwrap_or(&name))?;
+    // A digital worker its owner's agent runs reads its input from the start: it stops
+    // when that agent stops or ends, which closes it.
+    let owner_input = (profile.config.owner.is_some()
+        && !args.ui
+        && !service
+        && !std::io::stdin().is_terminal()
+        && !proofkin::upgrade::restarted_without_stdin(&profile.name))
+    .then(proofkin::workers::owner_input);
     // One agent per profile: two would share one identity.
     if proofkin::upgrade::restarting_profile(&profile.name) {
         // The replacement is spawned before the old process releases its ports and lock.
@@ -7268,7 +7280,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     let tasks = RunningTasks::default();
     let mut m365 = None;
     let read_stdin = !service && !proofkin::upgrade::restarted_without_stdin(&profile.name);
-    let mut stdin = read_stdin.then(terminal_lines);
+    let mut stdin = owner_input.or_else(|| read_stdin.then(terminal_lines));
     if !read_stdin && !service {
         println!(
             "Restarted without terminal input (process ID {}).",

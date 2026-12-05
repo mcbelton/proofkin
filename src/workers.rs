@@ -4,26 +4,30 @@
 //! lists and deletes them, and starts and stops them for the owner's agent: a
 //! [`Supervisor`] runs each one as a background `proofkin` agent that dials its
 //! owner and takes its input from it, so it stops cleanly when the owner stops it,
-//! or when the owner's agent ends, however that ends.
+//! or when the owner's agent ends, however that ends (see [`owner_input`]). The
+//! supervisor starts again, after a growing wait, a worker that stops on its own, and
+//! takes over one that starts with its owner but runs outside its owner's agent
+//! without connecting to it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::agent::{Agent, Network};
 use crate::llm::{Access, Provider};
-use crate::profile::{Profile, validate_name};
+use crate::profile::{InstanceProcess, Profile, validate_name};
 use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share};
 use crate::trust::{DEFAULT_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
@@ -37,6 +41,13 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const UNLOCK_WAIT: Duration = Duration::from_secs(5);
 /// Lines of a worker's log kept when it ends on its own.
 const LOG_TAIL_LINES: usize = 40;
+/// How long a digital worker whose owner's agent closed its input gets to stop, before it
+/// ends itself (see [`owner_input`]).
+pub const INPUT_CLOSED_GRACE: Duration = Duration::from_secs(30);
+/// How often a worker found running outside this agent is looked at.
+const OUTSIDE_POLL: Duration = Duration::from_millis(250);
+/// How long a worker ended outside this agent gets to let go of its instance lock.
+const OUTSIDE_END_WAIT: Duration = Duration::from_secs(10);
 
 /// A worker to create: its name, what it's for, the providers it runs on its
 /// owner's sign-ins, and which of its owner's shared folders it works in.
@@ -309,11 +320,13 @@ pub enum Process {
     Running { since_ms: u128 },
     /// Stopped by its owner.
     Stopped { at_ms: u128 },
-    /// Ended on its own, with its exit code and the end of its log.
+    /// Ended on its own, with its exit code and the end of its log. This agent starts it
+    /// again at `restart_at_ms`, unless it is stopped or started before.
     Exited {
         at_ms: u128,
         code: Option<i32>,
         log: String,
+        restart_at_ms: Option<u128>,
     },
     /// Running, but not started by this agent.
     Elsewhere,
@@ -344,25 +357,85 @@ pub struct Launch {
     pub bridge: Option<PathBuf>,
 }
 
-/// Starts and stops an owner's digital workers as background agents of this one.
+/// How long a [`Supervisor`] waits before it acts on its own.
+#[derive(Debug, Clone, Copy)]
+pub struct Waits {
+    /// How long a worker that starts with its owner, found running outside this agent
+    /// (when it starts), gets to connect to it before it is ended there and started here.
+    pub to_connect: Duration,
+    /// When a worker that stopped on its own starts again: 5 s after its first stop,
+    /// twice as long after each stop that follows, up to 5 minutes, and 5 s again after
+    /// a run of 10 minutes.
+    pub restart: crate::service::Retry,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            to_connect: Duration::from_secs(60),
+            restart: crate::service::Retry::default(),
+        }
+    }
+}
+
+/// A worker's next start after it stopped on its own.
+struct Restart {
+    /// The wait before it: grows while the worker keeps stopping.
+    wait: Duration,
+    /// The start it waits for, if any. A stop or another start cancels it.
+    pending: Option<u64>,
+}
+
+/// What a start came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Launched {
+    Started,
+    /// Another process runs the worker.
+    Outside,
+    /// It was a start again that a stop, or another start, cancelled.
+    Cancelled,
+}
+
+/// Starts and stops an owner's digital workers as background agents of this one. It starts
+/// again those that stop on their own, and takes over those that start with it but run
+/// outside it, out of its reach.
 pub struct Supervisor {
     owner: Profile,
     agent: Agent,
     launch: Launch,
+    waits: Waits,
     running: Mutex<HashMap<String, Running>>,
+    /// Taken after `running` when both are.
+    restarts: Mutex<HashMap<String, Restart>>,
+    /// Taken after `running` and `restarts` when they are.
     ended: Mutex<HashMap<String, Process>>,
+    /// Workers found running outside this agent that it watches.
+    outside: Mutex<HashSet<String>>,
+    turns: AtomicU64,
+    /// Set when its owner's agent stops: nothing starts on its own any more.
+    closing: AtomicBool,
     changed: broadcast::Sender<String>,
 }
 
 impl Supervisor {
     /// A supervisor for `owner`'s workers, which dial `agent` (the owner's).
     pub fn new(owner: Profile, agent: Agent, launch: Launch) -> Arc<Self> {
+        Self::with_waits(owner, agent, launch, Waits::default())
+    }
+
+    /// [`Self::new`], waiting `waits` before it acts on its own.
+    pub fn with_waits(owner: Profile, agent: Agent, launch: Launch, waits: Waits) -> Arc<Self> {
         let supervisor = Arc::new(Self {
             owner,
             agent,
             launch,
+            waits,
             running: Mutex::new(HashMap::new()),
+            restarts: Mutex::new(HashMap::new()),
             ended: Mutex::new(HashMap::new()),
+            outside: Mutex::new(HashSet::new()),
+            turns: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
             changed: broadcast::channel(64).0,
         });
         supervisor.agent.set_worker_supervisor(&supervisor);
@@ -429,8 +502,18 @@ impl Supervisor {
     }
 
     /// Starts `owner`'s worker `name` as a background agent that dials this one; its
-    /// output goes to `agent.log` in its profile folder.
+    /// output goes to `agent.log` in its profile folder. Should it stop on its own, it
+    /// starts again after a wait (see [`Waits::restart`]), until it is stopped.
     pub fn start(self: &Arc<Self>, name: &str) -> Result<()> {
+        match self.launch(name, None)? {
+            Launched::Outside => bail!("'{name}' is already running, started outside this agent"),
+            Launched::Started | Launched::Cancelled => Ok(()),
+        }
+    }
+
+    /// Starts worker `name` as [`Self::start`] does, or with `restart`, as that start
+    /// again, unless a stop or another start cancelled it.
+    fn launch(self: &Arc<Self>, name: &str, restart: Option<u64>) -> Result<Launched> {
         let owner = self.owner.reload()?;
         let worker = worker_of(&owner, name)?;
         if let Some(p) = worker
@@ -452,11 +535,17 @@ impl Supervisor {
         .encode();
         // Held until it's recorded, so two starts can't both run it.
         let mut running = self.running.lock().unwrap();
+        let mut restarts = self.restarts.lock().unwrap();
+        if let Some(turn) = restart
+            && restarts.get(name).is_none_or(|r| r.pending != Some(turn))
+        {
+            return Ok(Launched::Cancelled);
+        }
         if running.contains_key(name) {
             bail!("'{name}' is already running");
         }
         if worker.is_running() {
-            bail!("'{name}' is already running, started outside this agent");
+            return Ok(Launched::Outside);
         }
         let log_path = worker.dir.join("agent.log");
         let log = std::fs::File::create(&log_path)
@@ -484,6 +573,13 @@ impl Supervisor {
                 stopping: false,
             },
         );
+        if restart.is_none() {
+            restarts.remove(name);
+        } else if let Some(next) = restarts.get_mut(name) {
+            // It keeps its wait, which grows if it stops on its own again soon.
+            next.pending = None;
+        }
+        drop(restarts);
         drop(running);
         self.ended.lock().unwrap().remove(name);
         let this = self.clone();
@@ -498,28 +594,146 @@ impl Supervisor {
             let _ = ended_tx.send(true);
         });
         let _ = self.changed.send(worker.name);
-        Ok(())
+        Ok(Launched::Started)
     }
 
-    fn finished(&self, name: &str, status: Option<ExitStatus>, log: &Path) {
+    /// Records how worker `name`'s process ended: stopped (by this agent, or going
+    /// offline), or on its own, when it starts again after a wait.
+    fn finished(self: &Arc<Self>, name: &str, status: Option<ExitStatus>, log: &Path) {
+        // The log is read outside the lock, for an end on its own only: until the lock is
+        // taken again, a stop still finds the worker running.
         let stopping = self
             .running
             .lock()
             .unwrap()
-            .remove(name)
-            .is_some_and(|r| r.stopping || r.worker.reload().is_ok_and(|w| w.config.standby));
+            .get(name)
+            .is_some_and(|r| r.stopping);
+        let log = if stopping {
+            String::new()
+        } else {
+            log_tail(log, LOG_TAIL_LINES)
+        };
         let at_ms = now_ms();
-        let process = if stopping {
+        let mut running = self.running.lock().unwrap();
+        let ended = running.remove(name);
+        let stopped = ended
+            .as_ref()
+            .is_some_and(|r| r.stopping || r.worker.reload().is_ok_and(|w| w.config.standby));
+        let mut restarts = self.restarts.lock().unwrap();
+        let process = if stopped {
+            restarts.remove(name);
             Process::Stopped { at_ms }
         } else {
+            let restart_at_ms = ended
+                .filter(|_| !self.closing.load(Ordering::Acquire))
+                .map(|r| {
+                    let ran = at_ms.saturating_sub(r.since_ms);
+                    let ran = Duration::from_millis(u64::try_from(ran).unwrap_or(u64::MAX));
+                    at_ms + self.schedule_restart(&mut restarts, name, ran).as_millis()
+                });
             Process::Exited {
                 at_ms,
                 code: status.and_then(|s| s.code()),
-                log: log_tail(log, LOG_TAIL_LINES),
+                log,
+                restart_at_ms,
             }
         };
         self.ended.lock().unwrap().insert(name.to_owned(), process);
+        drop(restarts);
+        drop(running);
         let _ = self.changed.send(name.to_owned());
+    }
+
+    /// Schedules the start again of worker `name`, which stopped on its own after
+    /// running for `ran`. Returns the wait before it.
+    fn schedule_restart(
+        self: &Arc<Self>,
+        restarts: &mut HashMap<String, Restart>,
+        name: &str,
+        ran: Duration,
+    ) -> Duration {
+        let retry = self.waits.restart;
+        let next = restarts.entry(name.to_owned()).or_insert(Restart {
+            wait: retry.initial,
+            pending: None,
+        });
+        let (wait, after) = restart_waits(&retry, next.wait, ran);
+        let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+        *next = Restart {
+            wait: after,
+            pending: Some(turn),
+        };
+        let this = Arc::downgrade(self);
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(this) = this.upgrade() {
+                this.restart(&name, turn);
+            }
+        });
+        wait
+    }
+
+    /// Starts again worker `name`, which stopped on its own, unless its start again
+    /// `turn` was cancelled (it was stopped or started meanwhile) or is no longer wanted.
+    fn restart(self: &Arc<Self>, name: &str, turn: u64) {
+        let wanted = !self.closing.load(Ordering::Acquire)
+            && worker_of(&self.owner, name).is_ok_and(|w| !w.config.standby);
+        if !wanted {
+            self.cancel_restart(name, Some(turn));
+            return;
+        }
+        match self.launch(name, Some(turn)) {
+            Ok(Launched::Started | Launched::Cancelled) => {}
+            Ok(Launched::Outside) => {
+                self.cancel_restart(name, Some(turn));
+                if worker_of(&self.owner, name).is_ok_and(|w| w.config.start_with_owner) {
+                    self.watch_outside(name);
+                }
+            }
+            Err(error) => {
+                let mut restarts = self.restarts.lock().unwrap();
+                if restarts.get(name).is_none_or(|r| r.pending != Some(turn)) {
+                    return;
+                }
+                let wait = self.schedule_restart(&mut restarts, name, Duration::ZERO);
+                if let Some(Process::Exited { restart_at_ms, .. }) =
+                    self.ended.lock().unwrap().get_mut(name)
+                {
+                    *restart_at_ms = Some(now_ms() + wait.as_millis());
+                }
+                drop(restarts);
+                let _ = self.changed.send(name.to_owned());
+                self.agent.report_worker_control(
+                    true,
+                    format!(
+                        "Digital worker {name} could not start again: {error:#}; it tries again in {}",
+                        wait_in_words(wait)
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Forgets worker `name`'s start again (only `turn`, if given). Returns whether one
+    /// was waiting.
+    fn cancel_restart(&self, name: &str, turn: Option<u64>) -> bool {
+        let mut restarts = self.restarts.lock().unwrap();
+        let waiting = restarts
+            .get(name)
+            .and_then(|r| r.pending)
+            .is_some_and(|pending| turn.is_none_or(|turn| turn == pending));
+        if waiting {
+            restarts.remove(name);
+            if let Some(Process::Exited { restart_at_ms, .. }) =
+                self.ended.lock().unwrap().get_mut(name)
+            {
+                *restart_at_ms = None;
+            }
+            drop(restarts);
+            let _ = self.changed.send(name.to_owned());
+        }
+        waiting
     }
 
     /// Running workers drain on their own work lock and then exit as on Stop.
@@ -567,6 +781,8 @@ impl Supervisor {
             }
             ControlState::Offline => {
                 worker.set_availability(state, self.agent.id(), true, false, false)?;
+                // One waiting to start again after stopping on its own stays stopped.
+                self.cancel_restart(name, None);
             }
             ControlState::Paused => bail!("bring digital worker {name} online before pausing it"),
         }
@@ -582,7 +798,7 @@ impl Supervisor {
         } else {
             format!("Digital worker {name} is offline")
         };
-        self.agent.report_worker_control(text);
+        self.agent.report_worker_control(false, text);
         let _ = self.changed.send(name.to_owned());
         if follow && state == ControlState::Online {
             let id = worker.identity()?.public();
@@ -684,13 +900,25 @@ impl Supervisor {
     /// Stops worker `name` if this agent started it: asks it to quit (it says
     /// goodbye to its peers), and ends it if it hasn't quit after a while. Then it
     /// waits, up to 5 seconds, until the worker's instance lock is free, so a worker
-    /// it stopped can be deleted or started again at once. Returns whether it was
-    /// running here.
+    /// it stopped can be deleted or started again at once. One waiting to start again,
+    /// after it stopped on its own, doesn't. Returns whether it was running here, or
+    /// waiting to.
     pub async fn stop(&self, name: &str) -> bool {
         let (worker, input, kill, mut ended) = {
             let mut running = self.running.lock().unwrap();
             let Some(r) = running.get_mut(name) else {
-                return false;
+                let waiting = self
+                    .restarts
+                    .lock()
+                    .unwrap()
+                    .remove(name)
+                    .is_some_and(|r| r.pending.is_some());
+                if waiting {
+                    let stopped = Process::Stopped { at_ms: now_ms() };
+                    self.ended.lock().unwrap().insert(name.to_owned(), stopped);
+                    let _ = self.changed.send(name.to_owned());
+                }
+                return waiting;
             };
             r.stopping = true;
             (
@@ -718,24 +946,257 @@ impl Supervisor {
         true
     }
 
-    /// Starts the owner's workers that start with it. Returns each one's outcome.
+    /// Starts the owner's workers that start with it. Returns each one's outcome. One
+    /// found running outside this agent is left there if it connects to this agent
+    /// within [`Waits::to_connect`]; if not, it is ended there and started here.
     pub fn start_all(self: &Arc<Self>) -> Vec<(String, Result<()>)> {
         workers_of(&self.owner)
             .unwrap_or_default()
             .into_iter()
             .filter(|w| w.config.start_with_owner && !w.config.standby)
             .map(|w| {
-                let started = self.start(&w.name);
+                let started = match self.launch(&w.name, None) {
+                    Ok(Launched::Outside) => {
+                        self.watch_outside(&w.name);
+                        Err(anyhow!(
+                            "'{}' is already running, started outside this agent: unless it connects to this agent within {}, it is ended there and started here",
+                            w.name,
+                            wait_in_words(self.waits.to_connect)
+                        ))
+                    }
+                    Ok(Launched::Started | Launched::Cancelled) => Ok(()),
+                    Err(error) => Err(error),
+                };
                 (w.name, started)
             })
             .collect()
     }
 
-    /// Stops every worker this agent started (when the owner's agent stops).
+    /// Watches worker `name`, which starts with this agent but runs outside it. Once it
+    /// connects to this agent, it is left there; if it stops there, it is started here;
+    /// if it does neither within [`Waits::to_connect`], it is ended there and started
+    /// here, where it runs supervised.
+    fn watch_outside(self: &Arc<Self>, name: &str) {
+        let id = match worker_of(&self.owner, name).and_then(|w| w.identity()) {
+            Ok(key) => key.public(),
+            Err(error) => {
+                self.agent.report_worker_control(
+                    true,
+                    format!(
+                        "Digital worker {name} runs outside this agent, which can't tell whether it connects: {error:#}"
+                    ),
+                );
+                return;
+            }
+        };
+        if !self.outside.lock().unwrap().insert(name.to_owned()) {
+            return;
+        }
+        let this = Arc::downgrade(self);
+        let name = name.to_owned();
+        let deadline = tokio::time::Instant::now() + self.waits.to_connect;
+        tokio::spawn(async move {
+            while let Some(supervisor) = this.upgrade() {
+                if !supervisor.look_outside(&name, id, deadline).await {
+                    supervisor.outside.lock().unwrap().remove(&name);
+                    return;
+                }
+                drop(supervisor);
+                tokio::time::sleep(OUTSIDE_POLL).await;
+            }
+        });
+    }
+
+    /// One look at worker `name` (its key `id`), running outside this agent, which
+    /// takes it over at `deadline`. Returns whether to look again.
+    async fn look_outside(
+        self: &Arc<Self>,
+        name: &str,
+        id: EndpointId,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let Ok(worker) = worker_of(&self.owner, name) else {
+            return false;
+        };
+        if self.closing.load(Ordering::Acquire)
+            || !worker.config.start_with_owner
+            || worker.config.standby
+            || self.running.lock().unwrap().contains_key(name)
+        {
+            return false;
+        }
+        if self.agent.peers().iter().any(|peer| peer.id == id) {
+            self.agent.report_worker_control(
+                false,
+                format!(
+                    "Digital worker {name} runs outside this agent and is connected to it: it is left there"
+                ),
+            );
+            return false;
+        }
+        if !worker.is_running() {
+            let (warn, text) = match self.launch(name, None) {
+                Ok(Launched::Outside) => return true,
+                Ok(_) => (
+                    false,
+                    format!("Digital worker {name} stopped outside this agent: it runs here now"),
+                ),
+                Err(error) => (
+                    true,
+                    format!(
+                        "Digital worker {name} stopped outside this agent, and could not start here: {error:#}"
+                    ),
+                ),
+            };
+            self.agent.report_worker_control(warn, text);
+            return false;
+        }
+        if tokio::time::Instant::now() < deadline {
+            return true;
+        }
+        let waited = wait_in_words(self.waits.to_connect);
+        let text = match end_outside(&worker).await.and_then(|()| self.start(name)) {
+            Ok(()) => format!(
+                "Digital worker {name} ran outside this agent and didn't connect to it within {waited}: it was ended there and runs here now"
+            ),
+            Err(error) => format!(
+                "Digital worker {name} runs outside this agent and didn't connect to it within {waited}, but it could not be taken over: {error:#}. Stop it there (/quit or Ctrl+C), then start it here (Digital workers, or proofkin peers online {name})"
+            ),
+        };
+        self.agent.report_worker_control(true, text);
+        false
+    }
+
+    /// Stops every worker this agent started, and those waiting to start again, when its
+    /// owner's agent stops: from then on, none starts on its own.
     pub async fn stop_all(&self) {
-        let names: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        self.closing.store(true, Ordering::Release);
+        let mut names: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        names.extend(
+            self.restarts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, r)| r.pending.is_some())
+                .map(|(name, _)| name.clone()),
+        );
+        names.sort();
+        names.dedup();
         futures_util::future::join_all(names.iter().map(|n| self.stop(n))).await;
     }
+}
+
+/// The wait before a worker that stopped on its own starts again, given the wait its last
+/// stop set and how long it ran; and the wait its next stop starts from.
+fn restart_waits(
+    retry: &crate::service::Retry,
+    wait: Duration,
+    ran: Duration,
+) -> (Duration, Duration) {
+    let wait = retry.after_run(wait, ran);
+    (wait, (wait * 2).min(retry.max))
+}
+
+/// A wait as the feed says it: "5 s", "2 min".
+pub(crate) fn wait_in_words(wait: Duration) -> String {
+    let secs = wait.as_secs_f64().ceil() as u64;
+    if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
+}
+
+/// Ends the process that runs `worker` outside this agent, and the processes it started,
+/// then waits for its instance lock to be free.
+async fn end_outside(worker: &Profile) -> Result<()> {
+    let recorded = worker
+        .instance_process()
+        .context("it didn't record its process (an older Proofkin may run it)")?;
+    tokio::task::spawn_blocking(move || end_recorded(recorded)).await??;
+    let deadline = tokio::time::Instant::now() + OUTSIDE_END_WAIT;
+    while worker.is_running() {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "it was ended, but its instance lock is still held"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Ends `recorded`'s process and those it started, if it is still the process that
+/// recorded itself (one with its ID that started when it says) and isn't this one.
+fn end_recorded(recorded: InstanceProcess) -> Result<()> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    ensure!(
+        recorded.pid != std::process::id(),
+        "it runs in this process"
+    );
+    let mut system = System::new().map_err(|e| anyhow!("could not list processes: {e}"))?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let pid = Pid::from_u32(recorded.pid);
+    // Start times are in whole seconds, which the system may round either way.
+    let started = system
+        .process(pid)
+        .filter(|p| crate::evidence::process_is_live(p))
+        .map(sysinfo::Process::start_time)
+        .filter(|started| started.abs_diff(recorded.started) <= 1)
+        .context("the process it recorded has ended (an older Proofkin may run it)")?;
+    let protected = HashSet::from([Pid::from_u32(std::process::id())]);
+    crate::evidence::end_process_trees(&mut system, &[pid], &protected, |p| {
+        p.start_time() >= started
+    });
+    Ok(())
+}
+
+/// The input of a digital worker run by its owner's agent, line by line. It closes when
+/// that agent stops or ends, and the worker then stops; should it still run
+/// [`INPUT_CLOSED_GRACE`] later, it ends itself, so it never runs on unsupervised.
+pub fn owner_input() -> mpsc::UnboundedReceiver<io::Result<String>> {
+    read_owner_input(io::stdin(), INPUT_CLOSED_GRACE, || {
+        crate::watchdog::say(&format!(
+            "the owner's agent closed this digital worker's input {} s ago, and it hasn't stopped since: ending it",
+            INPUT_CLOSED_GRACE.as_secs()
+        ));
+        std::process::exit(1);
+    })
+}
+
+/// Reads `input` line by line on a thread of its own. Once it closes, or can't be read,
+/// waits `grace`, then calls `end`.
+fn read_owner_input(
+    input: impl io::Read + Send + 'static,
+    grace: Duration,
+    end: impl FnOnce() + Send + 'static,
+) -> mpsc::UnboundedReceiver<io::Result<String>> {
+    use std::io::BufRead;
+    let (lines, received) = mpsc::unbounded_channel();
+    let failed = lines.clone();
+    let reader = std::thread::Builder::new()
+        .name("proofkin-owner-input".into())
+        .spawn(move || {
+            for line in io::BufReader::new(input).lines() {
+                let unreadable = line.is_err();
+                // Its agent may have stopped listening while it stops: read on until the
+                // input closes all the same.
+                let _ = lines.send(line);
+                if unreadable {
+                    break;
+                }
+            }
+            drop(lines);
+            std::thread::sleep(grace);
+            end();
+        });
+    if let Err(error) = reader {
+        let _ = failed.send(Err(error));
+    }
+    received
 }
 
 /// Waits until no agent holds `worker`'s instance lock, for at most `within`.
@@ -974,5 +1435,96 @@ mod tests {
         let tail = log_tail(&log, 3);
         assert_eq!(tail, "line 48\nline 49\nline 50");
         assert_eq!(log_tail(&dir.path().join("none"), 3), "");
+    }
+
+    #[test]
+    fn a_worker_ends_itself_a_grace_after_its_owners_input_closes() {
+        use std::io::Write;
+        let (input, mut owner) = std::io::pipe().unwrap();
+        let grace = Duration::from_millis(500);
+        let (ended, end) = std::sync::mpsc::channel();
+        let mut lines = read_owner_input(input, grace, move || {
+            let _ = ended.send(std::time::Instant::now());
+        });
+        owner.write_all(b"/peers\n").unwrap();
+        assert_eq!(lines.blocking_recv().unwrap().unwrap(), "/peers");
+        assert!(
+            end.recv_timeout(grace * 2).is_err(),
+            "it runs on while its input is open"
+        );
+        let closed = std::time::Instant::now();
+        drop(owner);
+        assert!(
+            lines.blocking_recv().is_none(),
+            "it stops reading once its input closes"
+        );
+        let at = end.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            at - closed >= grace,
+            "it ended {:?} after its input closed",
+            at - closed
+        );
+    }
+
+    #[test]
+    fn restart_waits_start_over_after_a_long_run() {
+        let ms = Duration::from_millis;
+        let retry = crate::service::Retry {
+            initial: ms(300),
+            max: ms(1200),
+            reset_after: ms(60_000),
+        };
+        // After the longest wait, a short run waits as long again; a long one, the first.
+        assert_eq!(
+            restart_waits(&retry, ms(1200), ms(59_999)),
+            (ms(1200), ms(1200))
+        );
+        assert_eq!(
+            restart_waits(&retry, ms(1200), ms(60_000)),
+            (ms(300), ms(600))
+        );
+    }
+
+    #[test]
+    fn a_process_is_ended_only_while_it_is_the_one_that_recorded_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "recorded").unwrap();
+        assert_eq!(profile.instance_process(), None);
+        let lock = profile.lock_instance().unwrap();
+        let me = InstanceProcess::current().expect("the system says when this process started");
+        assert_eq!(profile.instance_process(), Some(me));
+        drop(lock);
+        assert!(
+            end_recorded(me)
+                .unwrap_err()
+                .to_string()
+                .contains("this process")
+        );
+
+        let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        let recorded = InstanceProcess::of(child.id()).expect("the system says when it started");
+        // Another process given its ID later.
+        let reused = InstanceProcess {
+            started: recorded.started + 60,
+            ..recorded
+        };
+        let refused = format!("{:#}", end_recorded(reused).unwrap_err());
+        assert!(refused.contains("has ended"), "{refused}");
+        assert!(child.try_wait().unwrap().is_none(), "it was left alone");
+        end_recorded(recorded).unwrap();
+        let ended = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            child.try_wait().unwrap()
+        });
+        assert!(
+            ended.is_some(),
+            "the process that recorded itself was ended"
+        );
     }
 }

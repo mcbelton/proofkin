@@ -1863,6 +1863,9 @@ fn watch_workers(shared: &AppState) {
     let mut changes = supervisor.subscribe();
     let pump = shared.clone();
     tokio::spawn(async move {
+        // When each worker last stopped on its own, once said: its start again changing
+        // or being cancelled is no new stop.
+        let mut said = HashMap::new();
         loop {
             let name = match changes.recv().await {
                 Ok(name) => Some(name),
@@ -1871,12 +1874,27 @@ fn watch_workers(shared: &AppState) {
             };
             if let Some(name) = name
                 && let Ok(worker) = crate::workers::worker_of(&pump.info.profile, &name)
-                && let crate::workers::Process::Exited { code, .. } = supervisor.process(&worker)
+                && let crate::workers::Process::Exited {
+                    at_ms,
+                    code,
+                    restart_at_ms,
+                    ..
+                } = supervisor.process(&worker)
+                && said.insert(name.clone(), at_ms) != Some(at_ms)
             {
+                let again = restart_at_ms
+                    .map(|again| {
+                        let wait = u64::try_from(again.saturating_sub(at_ms)).unwrap_or(u64::MAX);
+                        format!(
+                            "; it starts again in {}",
+                            crate::workers::wait_in_words(Duration::from_millis(wait))
+                        )
+                    })
+                    .unwrap_or_default();
                 pump.system(
                     "warn",
                     format!(
-                        "Digital worker {name} stopped on its own{}; its log is under Digital workers",
+                        "Digital worker {name} stopped on its own{}{again}; its log is under Digital workers",
                         code.map(|c| format!(" (exit code {c})")).unwrap_or_default()
                     ),
                 );
@@ -2099,7 +2117,15 @@ async fn state(State(s): State<AppState>) -> Json<Value> {
 async fn events_stream(
     State(s): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = BroadcastStream::new(s.tx.subscribe())
+    live_events(s.tx.subscribe())
+}
+
+/// A page's live stream: the messages sent from now on, until the channel closes, when it
+/// ends. A page too slow to keep up misses those it fell behind on and goes on with the rest.
+fn live_events(
+    rx: broadcast::Receiver<String>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let stream = BroadcastStream::new(rx)
         .filter_map(|msg| msg.ok())
         .map(|msg| Ok(SseEvent::default().data(msg)));
     Sse::new(stream).keep_alive(KeepAlive::default())
@@ -6682,6 +6708,36 @@ mod tests {
         assert!(mail.try_recv().is_err());
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// Everything a live stream sends, once it has ended.
+    pub(super) async fn sent_until_it_ends(stream: impl IntoResponse) -> String {
+        let mut sent = Vec::new();
+        let mut frames = stream.into_response().into_body().into_data_stream();
+        let read = async {
+            while let Some(frame) = frames.next().await {
+                sent.extend_from_slice(&frame.unwrap());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the stream ends once its channel closes");
+        String::from_utf8(sent).unwrap()
+    }
+
+    /// A page's live stream goes on past what a page too slow to keep up missed, and ends once
+    /// its channel closes rather than trying it again (#855).
+    #[tokio::test]
+    async fn the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes() {
+        let (tx, rx) = broadcast::channel(2);
+        for message in ["one", "two", "three"] {
+            tx.send(message.to_owned()).unwrap();
+        }
+        drop(tx);
+        assert_eq!(
+            sent_until_it_ends(live_events(rx)).await,
+            "data: two\n\ndata: three\n\n"
+        );
     }
 
     fn task(id: u64, status: &'static str, plan: Option<u64>) -> TaskView {

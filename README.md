@@ -55,8 +55,10 @@ The installer puts `proofkin` in `%LOCALAPPDATA%\proofkin\bin` (Windows) or
 `~/.local/bin`, and adds it to `PATH`; open a new terminal afterwards. You can also
 download the archive for your platform from the
 [releases page](https://github.com/mcbelton/proofkin/releases) and put `proofkin`
-anywhere on `PATH`. To install a specific version on Windows, download `install.ps1` and
-run `.\install.ps1 -Version v0.1.2` (Linux/macOS: `PROOFKIN_VERSION=v0.1.2 sh install.sh`).
+anywhere on `PATH`; a `-symbols.zip` beside a Windows archive holds only its
+`proofkin.pdb`, for [stacks from a hung agent](#getting-a-stack-from-a-hung-agent). To
+install a specific version on Windows, download `install.ps1` and run
+`.\install.ps1 -Version v0.1.2` (Linux/macOS: `PROOFKIN_VERSION=v0.1.2 sh install.sh`).
 
 Run `proofkin --upgrade` (or `proofkin --update`) to install the latest release.
 `proofkin --upgrade 0.32.1` installs that version, even if it's older. The command
@@ -316,8 +318,10 @@ npm install
 ## Releasing
 
 Push a version tag; GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml))
-builds Windows, Linux and macOS binaries and publishes their archives, the install scripts,
-and a `SHA256SUMS` file covering both:
+builds Windows, Linux and macOS binaries and publishes their archives, each Windows build's
+`proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
+[stacks from a hung agent](#getting-a-stack-from-a-hung-agent); the install scripts and
+`--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all:
 
 ```powershell
 # bump version in Cargo.toml first
@@ -535,13 +539,14 @@ In alice's [web UI](#web-ui), **Digital workers** does the same: **New worker** 
 says what it's for, picks what it runs on alice's sign-ins (and signs alice in to Copilot
 with a GitHub CLI account if she isn't yet) and the folders of hers it works in. Each
 worker shows whether it is online, starting, going offline, offline, or stopped on its
-own (with the end of its log). Its **Availability** menu offers **Online**, **Paused**,
-**Offline when idle** and **Offline now…**, each saying what it does. **Offline when idle**
-lets accepted work finish before stopping the process; **Offline now…** stops it
-immediately. **Online** starts it again or resumes
-it if paused. A digital worker always grants its owner control. One explicitly taken
-offline stays stopped even if it is set to **Starts with this agent**; choose **Online**
-to start it again. **Delete** removes the worker and its identity.
+own (with the end of its log, and when it starts again). Its **Availability** menu offers
+**Online**, **Paused**, **Offline when idle** and **Offline now…**, each saying what it
+does. **Offline when idle** lets accepted work finish before stopping the process;
+**Offline now…** stops it immediately. **Online** starts it again (at once, for one
+waiting to start again) or resumes it if paused. A digital worker always grants its
+owner control. One explicitly taken offline stays stopped even if it is set to **Starts
+with this agent**, or was waiting to start again; choose **Online** to start it again.
+**Delete** removes the worker and its identity.
 
 - The worker is its own peer: its own key, allowlist, [shared folders](#shared-folders),
   hourly limits and [audit log](#audit-log). Peers allowlist it like any agent, and alice
@@ -560,9 +565,32 @@ to start it again. **Delete** removes the worker and its identity.
   checks) and the worker on the owner (chat only). Widen either with `peers allow`.
 - **Run by its owner:** a worker that starts with its owner (`--start-with-owner`, or
   started from the web UI) runs as a background agent of the owner's agent, with the
-  providers it was created with, and dials it. It stops when the owner's agent stops,
-  cleanly, even if the owner's agent is killed (the owner holds its input). Its output is
-  in `agent.log` in its profile folder.
+  providers it was created with, and dials it. Its output is in `agent.log` in its
+  profile folder. The owner's agent keeps it supervised
+  ([#855](https://github.com/mcbelton/proofkin/issues/855)):
+  - **It stops with its owner.** It reads its input, which the owner's agent holds, from
+    the moment it starts, and stops cleanly when that input closes: when the owner's
+    agent stops, or ends any other way, even killed. One still running 30 s after its
+    input closed (stuck while it stops) ends itself, writing `the owner's agent closed
+    this digital worker's input 30 s ago, and it hasn't stopped since: ending it` to its
+    `agent.log`.
+  - **It starts again when it stops on its own** (it crashed, or was ended in Task
+    Manager): 5 s after its first stop, then twice as long after each stop that follows,
+    up to 5 minutes, so one that keeps failing doesn't restart in a tight loop; after a
+    run of 10 minutes, the wait is 5 s again. The feed says `Digital worker tester stopped
+    on its own (exit code 1); it starts again in 5 s`, and **Digital workers** shows when.
+    To keep it stopped, take it **Offline** (its **Availability** menu, or
+    `proofkin peers offline tester`). If it can't start, the feed says why and when it
+    tries again.
+  - **It doesn't run on out of reach.** When the owner's agent starts and finds a worker
+    that starts with it already running in a process it didn't start (run by hand, or
+    left from an earlier run), it gives it 60 s to connect: one that connects is left
+    where it runs, and one that stops meanwhile is started by the owner's agent.
+    Otherwise the owner's agent ends that process (and those it started), and starts the
+    worker itself. The feed says which. It ends only the process that recorded itself in
+    the worker's profile folder when it started (`agent.pid`); one started by an older
+    Proofkin didn't, so the feed asks you to stop it yourself (`/quit` or Ctrl+C) and
+    start it from **Digital workers**.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
   takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its
@@ -3628,8 +3656,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   sign-ins (sign in to Copilot right there with a GitHub CLI account), in the folders you
   pick; choose **Online**, **Pause** or **Offline** (when idle or now) with the same menu
   as peers, choose whether they start with this agent,
-  set their **Models…** (your settings, or their own), read why one stopped on its own,
-  and delete them (they leave your allowlist and squads).
+  set their **Models…** (your settings, or their own), read why one stopped on its own
+  and when it starts again, and delete them (they leave your allowlist and squads).
 - **Your ticket** with a copy button, plus this agent's profile, network, providers, accounts,
   **Work from peers** with **Pause** and **Resume** for this agent,
   its [models](#models) with **Models…** to choose the ones peers may pick,
@@ -4884,19 +4912,63 @@ Workflow for a change:
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
+| `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |
+| `the agent's runtime recovered: the stall lasted 1 min 36 s of awake time` | The agent runs its tasks again after the stall above; nothing needs restarting. A stall is still a bug: report it with both lines, and if it happens again, [get a stack](#getting-a-stack-from-a-hung-agent) while it lasts. |
+| `the owner's agent closed this digital worker's input 30 s ago, and it hasn't stopped since: ending it` | In a digital worker's `agent.log`: its owner's agent stopped or ended, and the worker was stuck while it stopped, so it ended itself rather than run on without its owner ([Run by its owner](#digital-workers)). Its owner's agent starts it again when it next starts, if it starts with it. If this keeps happening, report it with the lines before it. |
 | `export ordinal too large` when linking `iroh` (Windows GNU) | Keep the `[patch.crates-io]` entry for `vendor/iroh` in `Cargo.toml` (see [vendor/iroh/VENDORED.md](vendor/iroh/VENDORED.md)). |
+
+### Getting a stack from a hung agent
+
+A stack shows where each of an agent's threads is stuck, which a restart loses. On Windows:
+
+1. **Dump the agent while it hangs.** In Task Manager, on the **Details** tab, right-click
+   the agent's `proofkin.exe` and choose **Create dump file**. Task Manager says where it
+   wrote the dump (`proofkin.DMP` in your `%TEMP%` folder). If several `proofkin.exe` are
+   running, right-click a column heading, choose **Select columns** and add
+   **Command line**: the agent is the one started with its options, such as
+   `--profile boss`. The one with `service run` is a sign-in service's supervisor, not the
+   agent.
+2. **Get the symbols of the same build.** Download `proofkin-<target>-symbols.zip` from the
+   [release](https://github.com/mcbelton/proofkin/releases) of the agent's version, for its
+   target:
+   `https://github.com/mcbelton/proofkin/releases/download/v<version>/proofkin-<target>-symbols.zip`.
+   The version is what `proofkin --version` says, unless you upgraded after the agent
+   started: it still runs the version the upgrade replaced
+   (`Upgraded proofkin <version> -> ...`). The target is `x86_64-pc-windows-msvc`, or on
+   Windows on Arm the one the installer downloaded (it said
+   `Downloaded proofkin-aarch64-pc-windows-msvc.zip (Arm64)`, or the x86_64 one). Unzip
+   its `proofkin.pdb` into a folder of its own, such as `C:\symbols\proofkin-<version>`.
+   Older releases have no symbols archive.
+3. **Read the stacks.** Install WinDbg (`winget install Microsoft.WinDbg`), open the dump
+   (**File** > **Start debugging** > **Open dump file**) and run in its command window:
+
+   ```text
+   .sympath+ C:\symbols\proofkin-<version>
+   .reload
+   .logopen C:\symbols\proofkin-stacks.txt
+   ~*k
+   .logclose
+   ```
+
+   `~*k` shows every thread's stack, with the agent's own functions as `proofkin!...`. If
+   they show as `proofkin+0x...` instead, the `proofkin.pdb` is from another version or
+   target: WinDbg takes only the one built with that `proofkin.exe`.
+4. **Report it** with `proofkin-stacks.txt` and the lines around the stall message (see
+   [#855](https://github.com/mcbelton/proofkin/issues/855)). Share the stacks, not the
+   dump: it holds the agent's memory, its tokens and keys too.
 
 ## Layout
 
 - [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, `peers`, `chat`, `private_chat`, `task_request`, `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
 - [src/agent.rs](src/agent.rs): `Agent` node on an iroh endpoint: allowlist enforcement, dialing, gossip, auto-reconnect, broadcast, task delegation with permissions and hourly limits, task slots and queue, live progress and load reports, the task grace for dropped peers, shutdown (telling peers)
 - [src/awake.rs](src/awake.rs): waits that count only the time the machine is awake (the task grace, a model run's limit, `timeout=`)
+- [src/watchdog.rs](src/watchdog.rs): the runtime-stall watchdog: a task on the agent's runtime beats every second, and a thread of its own says on stderr when the beats stop for 30 s of awake time and when they go on again
 - [src/trust.rs](src/trust.rs): allowlist (`peers.json`) and `p2pa1...` tickets
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`), with per-access tool allowlists and the path-checking permission handler
 - [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
-- [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner
+- [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach
 - [src/auth.rs](src/auth.rs): `auth login/status/logout` for Copilot, Claude and Codex
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK

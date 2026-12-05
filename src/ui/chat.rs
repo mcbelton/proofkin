@@ -13,7 +13,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
-use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
 use super::{ApiError, AppState, TaskBody, bad_request, now_ms, standalone_task, start_task_with};
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
@@ -78,13 +78,21 @@ pub(super) async fn history(State(app): State<AppState>) -> impl IntoResponse {
 
 pub(super) async fn events(State(app): State<AppState>) -> impl IntoResponse {
     let rx = app.private_chat.lock().unwrap().tx.subscribe();
+    no_store(live_updates(rx))
+}
+
+/// The private chat's live stream: the messages sent from now on, until the channel closes,
+/// when it ends. A page too slow to keep up gets a `refresh` to read the history again.
+fn live_updates(
+    rx: broadcast::Receiver<Item>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = BroadcastStream::new(rx).map(|update| {
         Ok::<_, Infallible>(match update {
             Ok(item) => Event::default().data(json!(item).to_string()),
             Err(_) => Event::default().event("refresh").data("history"),
         })
     });
-    no_store(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]
@@ -339,4 +347,39 @@ pub(super) async fn private(
     let sent = message.members.len() - 1;
     let item = app.private_chat.lock().unwrap().push(message);
     Ok(no_store(Json(json!({ "sent": sent, "item": item }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::sent_until_it_ends;
+    use super::*;
+
+    fn item(id: u64, text: &str) -> Item {
+        Item {
+            id,
+            ts: 0,
+            from: "sender".into(),
+            members: Vec::new(),
+            text: text.into(),
+        }
+    }
+
+    /// The private chat's live stream tells a page too slow to keep up to read the history
+    /// again, goes on, and ends once its channel closes rather than trying it again (#855).
+    #[tokio::test]
+    async fn the_chat_stream_tells_a_slow_page_to_catch_up_and_ends_when_its_channel_closes() {
+        let (tx, rx) = broadcast::channel(1);
+        for (id, text) in [(1, "one"), (2, "two")] {
+            assert!(tx.send(item(id, text)).is_ok());
+        }
+        drop(tx);
+        let sent = sent_until_it_ends(live_updates(rx)).await;
+        let (refresh, update) = sent.split_once("\n\n").unwrap();
+        assert_eq!(refresh, "event: refresh\ndata: history");
+        let update = update.strip_prefix("data: ").unwrap();
+        let update = update.strip_suffix("\n\n").unwrap();
+        let update: Value = serde_json::from_str(update).unwrap();
+        assert_eq!(update["id"], 2);
+        assert_eq!(update["text"], "two");
+    }
 }

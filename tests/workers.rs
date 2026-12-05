@@ -1,7 +1,10 @@
 //! Digital workers from their owner's web UI, end to end: a worker created there
 //! runs as a real proofkin agent that the owner's agent starts, connects to its
 //! owner, and is stopped, started and deleted from there; and deleting a running
-//! worker, with a stand-in for its program. Its own test binary because its tests
+//! worker, with a stand-in for its program. Then how the owner's agent keeps its
+//! workers supervised: a worker stops once that agent is killed, one found running
+//! outside it is ended there and started here unless it connects, and one that stops
+//! on its own starts again after growing waits. Its own test binary because its tests
 //! set this process's environment (profiles home, secrets in files) once, which the
 //! workers they start inherit.
 
@@ -14,13 +17,18 @@ use std::time::Duration;
 
 use common::wait;
 use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
+use proofkin::service::Retry;
 use proofkin::trust::{DEFAULT_TASKS_PER_HOUR, TrustedPeer};
 use proofkin::ui::{self, UiInfo};
-use proofkin::workers::{Launch, Supervisor};
-use proofkin::{Access, Agent, AgentConfig, LlmTask, Network, Profile, Provider, SecretKey};
+use proofkin::workers::{self, Launch, Process, Supervisor, Waits, WorkerSpec};
+use proofkin::{
+    Access, Agent, AgentConfig, EndpointAddr, EndpointId, Event, LlmTask, Network, Profile,
+    Provider, SecretKey, Ticket,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
 
@@ -700,10 +708,13 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
         "{exited}"
     );
     let (_, state) = ui.call("GET", "/api/state", Value::Null).await;
+    let said = "broken stopped on its own (exit code 1); it starts again in 5 s";
     assert!(
-        state["feed"].as_array().unwrap().iter().any(|i| i["text"]
-            .as_str()
-            .is_some_and(|t| t.contains("broken stopped on its own (exit code 1)"))),
+        state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"].as_str().is_some_and(|t| t.contains(said))),
         "{}",
         state["feed"]
     );
@@ -748,13 +759,23 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
 /// A stand-in, in `dir`, for the program a worker runs: it takes no instance lock, and
 /// ends when its input closes (a stop closes it).
 fn stand_in(dir: &Path) -> PathBuf {
-    let (name, script) = if cfg!(windows) {
-        ("worker.cmd", "@findstr \"^\" >nul\r\n")
+    script(
+        dir,
+        "worker",
+        "@findstr \"^\" >nul\r\n",
+        "#!/bin/sh\ncat >/dev/null\n",
+    )
+}
+
+/// Script `name` in `dir`: `windows` there (as `name.cmd`), `unix` elsewhere.
+fn script(dir: &Path, name: &str, windows: &str, unix: &str) -> PathBuf {
+    let (name, text) = if cfg!(windows) {
+        (format!("{name}.cmd"), windows)
     } else {
-        ("worker", "#!/bin/sh\ncat >/dev/null\n")
+        (name.to_owned(), unix)
     };
     let exe = dir.join(name);
-    std::fs::write(&exe, script).unwrap();
+    std::fs::write(&exe, text).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -868,5 +889,308 @@ async fn a_worker_whose_lock_stays_held_is_not_deleted_and_the_refusal_says_why(
     let (status, deleted) = ui.call("DELETE", "/api/workers/stuck", Value::Null).await;
     assert_eq!(status, 200, "{deleted}");
     assert!(!stuck.dir.exists());
+    agent.shutdown().await;
+}
+
+/// `owner`'s agent, what it says, and a supervisor that runs its workers with `exe` and
+/// waits `waits` before it acts on its own.
+async fn supervising(
+    owner: &str,
+    exe: PathBuf,
+    waits: Waits,
+) -> (Agent, UnboundedReceiver<Event>, Arc<Supervisor>) {
+    shared_home();
+    let me = Profile::open(owner).unwrap();
+    me.save().unwrap();
+    let mut config = AgentConfig::new(owner, me.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let launch = Launch {
+        exe,
+        network: Network::Local,
+        ip: Some([127, 0, 0, 1].into()),
+        bridge: None,
+    };
+    let supervisor = Supervisor::with_waits(me, agent.clone(), launch, waits);
+    (agent, events, supervisor)
+}
+
+/// A new digital worker `name` of `agent`'s owner, which starts with it, and its key. It
+/// knows its owner's key, but not where its agent is.
+fn worker_starting_with(agent: &Agent, name: &str) -> (Profile, EndpointId) {
+    let created = workers::create(
+        &Profile::open(agent.name()).unwrap(),
+        EndpointAddr::new(agent.id()),
+        &agent.trusted(),
+        &WorkerSpec {
+            name: name.to_owned(),
+            start_with_owner: true,
+            ..WorkerSpec::default()
+        },
+    )
+    .unwrap();
+    agent.allow(created.entry);
+    (created.worker, created.id)
+}
+
+/// Runs agent `name` as one does by hand, its input left open; with `peer`, a ticket, it
+/// connects to that agent.
+fn run_by_hand(name: &str, peer: Option<String>) -> tokio::process::Child {
+    let mut command = tokio::process::Command::new(EXE);
+    command.args([
+        "--name",
+        name,
+        "--network",
+        "local",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    if let Some(ticket) = peer {
+        command.arg("--peer").arg(ticket);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// Waits until `done` holds.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(wait(), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("still waiting until {what}"));
+}
+
+/// The first thing an agent says about `about` (see [`Event::PeerControl`]): whether it
+/// warns, and its words.
+async fn reported(events: &mut UnboundedReceiver<Event>, about: &str) -> (bool, String) {
+    tokio::time::timeout(wait(), async {
+        loop {
+            match events.recv().await {
+                Some(Event::PeerControl { warn, text }) if text.contains(about) => {
+                    break (warn, text);
+                }
+                Some(_) => {}
+                None => panic!("the agent stopped before it said anything about {about}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the agent said nothing about {about}"))
+}
+
+/// A digital worker its owner's agent started stops once that agent ends, even killed
+/// before it could stop it: the worker's input, which that agent held, closes.
+#[tokio::test]
+async fn a_digital_worker_stops_once_its_owners_agent_is_killed() {
+    shared_home();
+    let boss = Profile::open("warden").unwrap();
+    boss.save().unwrap();
+    let created = workers::create(
+        &boss,
+        EndpointAddr::new(boss.identity().unwrap().public()),
+        &boss.trust().unwrap(),
+        &WorkerSpec {
+            name: "inmate".to_owned(),
+            start_with_owner: true,
+            ..WorkerSpec::default()
+        },
+    )
+    .unwrap();
+    boss.update_trust(|trust| {
+        trust.allow(created.entry);
+        Ok(())
+    })
+    .unwrap();
+    let mut owner = run_by_hand("warden", None);
+    until("warden's agent starts inmate", || {
+        assert!(owner.try_wait().unwrap().is_none(), "warden's agent ended");
+        created.worker.is_running()
+    })
+    .await;
+    owner.kill().await.unwrap();
+    until("inmate stops", || !created.worker.is_running()).await;
+}
+
+/// A worker that starts with its owner, found running outside its owner's agent and not
+/// connected to it, is ended there once its time to connect is over, and started here,
+/// where it runs supervised.
+#[tokio::test]
+async fn a_worker_found_running_outside_unconnected_is_ended_there_and_started_here() {
+    let waits = Waits {
+        to_connect: Duration::from_secs(3),
+        ..Waits::default()
+    };
+    let (agent, mut events, supervisor) = supervising("overseer", EXE.into(), waits).await;
+    let (stray, id) = worker_starting_with(&agent, "stray");
+    let mut outside = run_by_hand("stray", None);
+    let pid = outside.id().unwrap();
+    until("stray runs outside", || {
+        assert!(outside.try_wait().unwrap().is_none(), "stray ended");
+        stray.instance_process().is_some_and(|p| p.pid == pid)
+    })
+    .await;
+    let asked = std::time::Instant::now();
+    let started = supervisor.start_all();
+    let [(name, Err(refused))] = started.as_slice() else {
+        panic!("{started:?}");
+    };
+    assert_eq!(name, "stray");
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains("unless it connects to this agent within 3 s"),
+        "{refused}"
+    );
+    let (warn, said) = reported(&mut events, "Digital worker stray").await;
+    assert!(warn, "{said}");
+    assert!(
+        said.ends_with("didn't connect to it within 3 s: it was ended there and runs here now"),
+        "{said}"
+    );
+    assert!(
+        asked.elapsed() >= Duration::from_secs(3),
+        "it had 3 s to connect"
+    );
+    assert!(
+        !outside.wait().await.unwrap().success(),
+        "it was ended there"
+    );
+    assert!(matches!(
+        supervisor.process(&stray),
+        Process::Running { .. }
+    ));
+    until("stray connects to overseer", || {
+        agent.peers().iter().any(|peer| peer.id == id)
+    })
+    .await;
+    supervisor.stop_all().await;
+    agent.shutdown().await;
+}
+
+/// A worker that starts with its owner, found running outside its owner's agent but
+/// connected to it, is left there.
+#[tokio::test]
+async fn a_worker_found_running_outside_and_connected_is_left_there() {
+    let waits = Waits {
+        to_connect: Duration::from_secs(2),
+        ..Waits::default()
+    };
+    let (agent, mut events, supervisor) = supervising("patron", EXE.into(), waits).await;
+    let (loyal, id) = worker_starting_with(&agent, "loyal");
+    let ticket = Ticket {
+        name: "patron".to_owned(),
+        addr: agent.addr(),
+    }
+    .encode();
+    let mut outside = run_by_hand("loyal", Some(ticket));
+    until("loyal connects to patron", || {
+        assert!(outside.try_wait().unwrap().is_none(), "loyal ended");
+        agent.peers().iter().any(|peer| peer.id == id)
+    })
+    .await;
+    let started = supervisor.start_all();
+    let [(_, Err(refused))] = started.as_slice() else {
+        panic!("{started:?}");
+    };
+    let refused = format!("{refused:#}");
+    assert!(refused.contains("within 2 s"), "{refused}");
+    let (warn, said) = reported(&mut events, "Digital worker loyal").await;
+    assert!(!warn, "{said}");
+    assert!(
+        said.ends_with("runs outside this agent and is connected to it: it is left there"),
+        "{said}"
+    );
+    // Its time to connect is over: it runs there still.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(outside.try_wait().unwrap().is_none(), "it was left running");
+    assert_eq!(supervisor.process(&loyal), Process::Elsewhere);
+    let mut input = outside.stdin.take().unwrap();
+    input.write_all(b"/quit\n").await.unwrap();
+    drop(input);
+    outside.wait().await.unwrap();
+    supervisor.stop_all().await;
+    agent.shutdown().await;
+}
+
+/// A worker that stops on its own starts again, after a wait that doubles with each stop
+/// up to the longest, so one that keeps failing doesn't restart in a tight loop; stopping
+/// it ends that.
+#[tokio::test]
+async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_stopped() {
+    let bin = tempfile::tempdir().unwrap();
+    let failing = script(
+        bin.path(),
+        "failing",
+        "@exit /b 3\r\n",
+        "#!/bin/sh\nexit 3\n",
+    );
+    let ms = Duration::from_millis;
+    let waits = Waits {
+        restart: Retry {
+            initial: ms(500),
+            max: ms(2000),
+            reset_after: Duration::from_secs(60),
+        },
+        ..Waits::default()
+    };
+    let (agent, _events, supervisor) = supervising("foreman", failing, waits).await;
+    let (flaky, _) = worker_starting_with(&agent, "flaky");
+    let mut changes = supervisor.subscribe();
+    supervisor.start("flaky").unwrap();
+    // Each stop on its own: when, its exit code, and when it starts again.
+    let mut stops: Vec<(u128, Option<i32>, u128)> = Vec::new();
+    tokio::time::timeout(wait(), async {
+        while stops.len() < 4 {
+            // A lag only skips names: look all the same.
+            if changes.recv().await.is_ok_and(|name| name != "flaky") {
+                continue;
+            }
+            if let Process::Exited {
+                at_ms,
+                code,
+                restart_at_ms: Some(again),
+                ..
+            } = supervisor.process(&flaky)
+                && stops.last().is_none_or(|&(last, ..)| last != at_ms)
+            {
+                stops.push((at_ms, code, again));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("flaky didn't stop on its own 4 times: {stops:?}"));
+    let waited: Vec<u128> = stops.iter().map(|&(at, _, again)| again - at).collect();
+    assert_eq!(waited, [500, 1000, 2000, 2000]);
+    assert!(
+        stops.iter().all(|&(_, code, _)| code == Some(3)),
+        "{stops:?}"
+    );
+    // Each start again waited until it was due.
+    for pair in stops.windows(2) {
+        assert!(pair[1].0 >= pair[0].2, "{stops:?}");
+    }
+    assert!(
+        supervisor.stop("flaky").await,
+        "it was waiting to start again"
+    );
+    assert!(matches!(
+        supervisor.process(&flaky),
+        Process::Stopped { .. }
+    ));
+    // Past when it was due to start again, it hasn't.
+    tokio::time::sleep(ms(3000)).await;
+    assert!(matches!(
+        supervisor.process(&flaky),
+        Process::Stopped { .. }
+    ));
+    supervisor.stop_all().await;
     agent.shutdown().await;
 }

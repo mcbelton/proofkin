@@ -17,7 +17,7 @@ mod supervisor;
 #[cfg(windows)]
 mod windows;
 
-pub use supervisor::run;
+pub use supervisor::{Retry, run};
 
 pub const SERVICE_ENV: &str = "PROOFKIN_SERVICE";
 pub const RESTART_EXIT: u8 = 75;
