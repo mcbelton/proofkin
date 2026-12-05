@@ -1482,14 +1482,19 @@ pub struct Judgment {
 }
 
 /// The label of another stand-in at the start of `text`, if any. On the first non-empty line,
-/// the label ends with `(AI)` after trimming and is either the entire line or followed by
-/// a colon (see [`StandIn::reply`]). A custom label can itself contain colons.
+/// the label ends with `(AI)` after trimming. A body must follow: on a later non-empty line
+/// if the label takes up the whole first line, or after a colon on the first line (see
+/// [`StandIn::reply`]). A custom label can itself contain colons.
 pub fn stand_in_label(text: &str) -> Option<&str> {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let before_colons = line.match_indices(':').map(|(at, _)| &line[..at]);
-    std::iter::once(line)
-        .chain(before_colons)
-        .map(str::trim_end)
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines.next()?;
+    let body_below = lines.next().is_some();
+    if body_below && says_ai(line) {
+        return Some(line);
+    }
+    line.match_indices(':')
+        .filter(|&(at, _)| body_below || at + 1 < line.len())
+        .map(|(at, _)| line[..at].trim_end())
         .find(|label| says_ai(label))
 }
 
@@ -3466,9 +3471,9 @@ mod tests {
 
     /// Rule 2: the owner (by any of their addresses or Teams user IDs, in any case), a bot and
     /// another stand-in get no reply. Another stand-in's message starts with a label that ends
-    /// with "(AI)" after trimming, on a line of its own or before a colon. "(AI)" elsewhere,
-    /// or in another case, isn't a label. Rule 2 wins over the deny list, the limits and the
-    /// never-answer subjects.
+    /// with "(AI)" after trimming, on a line of its own with a body below it or before a
+    /// colon with a body after it. "(AI)" elsewhere, or in another case, isn't a label. Rule 2
+    /// wins over the deny list, the limits and the never-answer subjects.
     #[test]
     fn rule_2_skips_the_owner_bots_and_other_stand_ins() {
         use Decision::{AnswerCandidate, Skip};
@@ -3513,6 +3518,8 @@ mod tests {
         assert_judged(&judge(&bot), Skip, 2, "the asker is a bot");
 
         for (text, label) in [
+            ("Bob's helper (AI): Bob is out.", "Bob's helper (AI)"),
+            ("Bob's helper (AI)\n\nBob is out.", "Bob's helper (AI)"),
             (
                 "Bob's stand-in (AI): Bob is out. I've saved your question for them.",
                 "Bob's stand-in (AI)",
@@ -3539,6 +3546,10 @@ mod tests {
             "Bob's stand-in (ai): Bob is out.",
             "Ask the AI: when does the payments release ship?",
             "Bob's stand-in (AI) says the payments release ships today",
+            "Any update on the Copilot (AI)",
+            "Who owns Fabric (AI)",
+            "Who owns Fabric (AI)\n \n",
+            "Bob's helper (AI): \n \n",
             "Thanks!\n  Dan's assistant (AI)  ",
             "Any update on the release?\nQuick question about Fabric (AI)",
             "Any update on the release?\nFabric (AI): Who owns the rollout?",
@@ -3910,9 +3921,9 @@ mod tests {
 
     /// Every reply is made by [`StandIn::reply`], which puts the label first, whatever the
     /// label and the body say: "label: body" for one line, the label on a line of its own for
-    /// more, and the label alone without a body. Another stand-in recognizes it by that label.
-    /// A reply's JSON is its text, and a judgment's take-a-message reply starts with the label
-    /// too.
+    /// more, and the label alone without a body. Another stand-in recognizes replies with a
+    /// body by that label. A reply's JSON is its text, and a judgment's take-a-message reply
+    /// starts with the label too.
     #[test]
     fn every_reply_starts_with_the_label() {
         let standin = StandIn::default();
@@ -3946,7 +3957,8 @@ mod tests {
             for body in bodies {
                 let reply = labeled.reply("Alice Smith", body);
                 assert!(reply.text().starts_with(expected), "{reply:?}");
-                assert_eq!(stand_in_label(reply.text()), Some(expected), "{reply:?}");
+                let recognized = (!body.trim().is_empty()).then_some(expected);
+                assert_eq!(stand_in_label(reply.text()), recognized, "{reply:?}");
             }
             let message = labeled.take_message_reply("Alice Smith", Some("Monday"));
             assert!(
