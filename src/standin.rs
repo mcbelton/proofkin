@@ -491,15 +491,45 @@ impl Topic {
         mcp: &[String],
         mode: TopicMode,
     ) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::of(
+            name,
+            about,
+            knowledge,
+            skills,
+            parse_mcp(mcp)?,
+            mode,
+        ))
+    }
+
+    /// [`Topic::new`] with the MCP tools given as a map from each server to its tools, as the
+    /// web UI sends them: servers and tools are trimmed, each tool kept once, and the tools
+    /// of servers that are the same once trimmed put together.
+    pub fn of(
+        name: &str,
+        about: &str,
+        knowledge: &[String],
+        skills: &[String],
+        mcp: BTreeMap<String, Vec<String>>,
+        mode: TopicMode,
+    ) -> Self {
+        let mut servers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (server, tools) in mcp {
+            let named = servers.entry(server.trim().to_owned()).or_default();
+            for tool in names(&tools) {
+                if !named.contains(&tool) {
+                    named.push(tool);
+                }
+            }
+        }
+        Self {
             name: name.trim().to_owned(),
             description: about.trim().to_owned(),
             knowledge: names(knowledge),
             skills: names(skills),
-            mcp: parse_mcp(mcp)?,
+            mcp: servers,
             mode,
             other: Map::new(),
-        })
+        }
     }
 
     /// Fails, saying what is wrong, unless the topic can work with `profile`: its name is one
@@ -509,6 +539,28 @@ impl Topic {
     /// configured, but not `workiq` (which reads the owner's Microsoft 365), with the tools
     /// named one by one, each one the server lets tasks call.
     pub fn check(&self, profile: &Profile) -> Result<()> {
+        self.check_fields(profile).map_err(|(_, e)| e)
+    }
+
+    /// [`Topic::check`], saying which of the topic's fields fails with the error: `name`,
+    /// `about`, `knowledge`, `skills` or `mcp`.
+    pub fn check_fields(
+        &self,
+        profile: &Profile,
+    ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
+        self.check_name().map_err(|e| ("name", e))?;
+        self.check_about().map_err(|e| ("about", e))?;
+        self.check_knowledge(profile)
+            .map_err(|e| ("knowledge", e))?;
+        let skills = profile.skills();
+        for skill in &self.skills {
+            skills.text(skill).map_err(|e| ("skills", e))?;
+        }
+        self.check_mcp(profile).map_err(|e| ("mcp", e))
+    }
+
+    /// Fails unless the topic's name can be a file's and isn't one topic routing keeps.
+    fn check_name(&self) -> Result<()> {
         let name = &self.name;
         ensure!(
             crate::profile::name_ok(name),
@@ -522,6 +574,11 @@ impl Topic {
             "a topic can't be called '{name}': topic routing sends the questions no topic takes \
              to 'never' or 'none'"
         );
+        Ok(())
+    }
+
+    /// Fails unless the topic says what it covers, in one line.
+    fn check_about(&self) -> Result<()> {
         ensure!(
             !self.description.is_empty(),
             "say what the topic covers with --about: topic routing reads it"
@@ -530,12 +587,7 @@ impl Topic {
             !self.description.chars().any(char::is_control),
             "what a topic covers (--about) is one line of text"
         );
-        self.check_knowledge(profile)?;
-        let skills = profile.skills();
-        for skill in &self.skills {
-            skills.text(skill)?;
-        }
-        self.check_mcp(profile)
+        Ok(())
     }
 
     /// Fails unless the topic answers from topics of `profile`'s knowledge base, named one by
