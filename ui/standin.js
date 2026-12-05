@@ -12,8 +12,9 @@
 const standinState = {
   info: null, tab: "general", editing: null, opener: "standin-open",
   // The queue and the log as /api/standin/queue and /api/standin/log last answered, and how
-  // many of the log's entries (of the kind picked) show.
-  queue: null, log: null, logShown: 20,
+  // many of the log's entries (of the kind picked) show; the digest as /api/standin/digest
+  // last answered.
+  queue: null, log: null, logShown: 20, digest: null,
 };
 
 // The control (or group) each field the server names in an error belongs to.
@@ -24,6 +25,7 @@ const STANDIN_FIELDS = {
   model: "standin-model",
   agent: "standin-agent",
   retention: "standin-retention",
+  digest_daily: "standin-digest-daily",
   audience: "standin-audience",
   "audience.everyone": "standin-audience",
   "audience.allow": "standin-allow",
@@ -150,6 +152,7 @@ function renderStandin() {
   if (away.read) notes.push(el("p", { class: "muted small", text: `Automatic replies last read ${stamp(away.read.at_ms)}.` }));
   notes.push(...standinPollNotes(info.polls));
   $("#standin").replaceChildren(facts, ...notes);
+  renderStandinDigest();
   if ($("#standin-dialog").open) {
     renderStandinTopics();
     renderStandinNever();
@@ -274,6 +277,7 @@ function standinFillGeneral() {
   $("#standin-agent").value = info.agent.set ?? "";
   $("#standin-agent-now").textContent = `Now: ${info.agent.shown}`;
   $("#standin-retention").value = `${info.retention.days}d`;
+  $("#standin-digest-daily").checked = info.digest.daily;
 }
 
 /// The label as replies will carry it, as the server makes it from what is typed.
@@ -306,6 +310,8 @@ async function standinSaveGeneral() {
   if (agent.trim() !== (info.agent.set ?? "")) body.agent = agent;
   const retention = $("#standin-retention").value;
   if (retention.trim() !== `${info.retention.days}d`) body.retention = retention;
+  const daily = $("#standin-digest-daily").checked;
+  if (daily !== info.digest.daily) body.digest_daily = daily;
   if (!Object.keys(body).length) {
     toast("Nothing to save: no setting changed");
     return;
@@ -693,22 +699,23 @@ const STANDIN_LOG_NONE = {
 
 const STANDIN_LOG_PAGE = 20;
 
-/// Reads the queue and the log, and shows them where they changed. A Done button (or the
-/// filter) that had focus keeps it.
+/// Reads the queue, the digest and the log, and shows them where they changed. A Done button
+/// (or the filter) that had focus keeps it.
 async function loadStandinLog() {
-  const read = async (path, error) => {
+  const read = async (path, error, what) => {
     try {
       const answer = await api(path);
       $(error).textContent = "";
       return answer;
     } catch (err) {
-      $(error).textContent = `Couldn't read the stand-in's ${path.endsWith("queue") ? "queue" : "log"}: ${err.message}`;
+      $(error).textContent = `Couldn't read the stand-in's ${what}: ${err.message}`;
       return null;
     }
   };
-  const [queue, log] = await Promise.all([
-    read("/api/standin/queue", "#standin-queue-error"),
-    read("/api/standin/log", "#standin-log-error"),
+  const [queue, digest, log] = await Promise.all([
+    read("/api/standin/queue", "#standin-queue-error", "queue"),
+    read("/api/standin/digest", "#standin-digest-error", "digest"),
+    read("/api/standin/log", "#standin-log-error", "log"),
   ]);
   if (queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue)) {
     const active = document.activeElement;
@@ -717,6 +724,10 @@ async function loadStandinLog() {
     standinState.queue = queue.queue;
     renderStandinQueue();
     if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] ${which}`)?.focus();
+  }
+  if (digest && JSON.stringify(digest) !== JSON.stringify(standinState.digest)) {
+    standinState.digest = digest;
+    renderStandinDigest();
   }
   if (log && JSON.stringify(log) !== JSON.stringify(standinState.log)) {
     standinState.log = log;
@@ -775,6 +786,88 @@ function renderStandinQueue() {
     text: "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you answer it or mark it done.",
   })]));
   renderStandinCount();
+}
+
+/// What the digest covers, in words.
+const STANDIN_DIGEST_PERIOD = {
+  away: "You are away: your time away so far",
+  last: "Your last time away",
+  since: "The time asked for",
+};
+
+/// A question in the digest: who asked and when, its gist, and for an answer the topic and
+/// the sources.
+function standinDigestItem(item, note) {
+  const meta = [`Asked ${stamp(item.at)}`];
+  if (item.topic) meta.push(`topic ${item.topic}`);
+  if (item.dry_run) meta.push("not posted: a dry run");
+  const sources = item.sources ?? [];
+  return el("li", { class: "standin-entry", "data-id": item.id },
+    el("div", { class: "standin-entry-head", text: standinAsker(item) }),
+    el("p", { class: "muted small", text: meta.join(" · ") }),
+    el("p", { text: item.gist }),
+    sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
+    note ? el("p", { class: "muted small", text: note }) : null);
+}
+
+/// A part of the digest: its title and its list, or nothing when the list is empty.
+function standinDigestList(title, items) {
+  if (!items.length) return [];
+  return [el("h4", { text: title }), el("ul", { class: "list standin-entries", role: "list" }, ...items)];
+}
+
+/// Where digests go and the last one, as the server says it.
+function standinDigestDelivery(data) {
+  const last = data.last;
+  if (!last) return null;
+  const kind = last.kind === "daily" ? "The last daily digest" : "The last digest, when you were back,";
+  const where = {
+    mail: "went by mail to your own address",
+    teams: "went to your Teams chat, with only the counts",
+    "web-only": "is here only: no sign-off notices are set to send it",
+    failed: `couldn't be sent (${last.why}), and isn't sent again`,
+  }[last.delivery] ?? last.delivery;
+  return el("p", { class: "muted small", text: `${kind} from ${stamp(last.from)} to ${stamp(last.to)} ${where}.` });
+}
+
+/// The digest of the owner's time away: counts by decision, what was answered, the messages
+/// that still wait, failed posts, the times the agent wasn't running and the days the
+/// stand-in's Work IQ budget was spent. Where it goes shows below it.
+function renderStandinDigest() {
+  const data = standinState.digest;
+  if (!data) return;
+  const digest = data.digest;
+  const parts = [];
+  if (!digest) {
+    parts.push(el("p", { class: "muted small", text: "No time away yet. Once the stand-in is on and you are away, this shows what it did while you were away." }));
+  } else {
+    const c = digest.counts;
+    const total = c.answered + c.taken + c.skipped;
+    parts.push(el("p", { class: "muted small", text: `${STANDIN_DIGEST_PERIOD[data.period] ?? ""}, from ${stamp(digest.from)} to ${stamp(digest.to)}.` }));
+    parts.push(el("p", {
+      text: total
+        ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped. ${digest.waiting.length} still ${digest.waiting.length === 1 ? "waits" : "wait"} for you.`
+        : "No questions.",
+    }));
+    parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item))));
+    parts.push(...standinDigestList("Taken messages that still wait for you", digest.waiting.map((item) => standinDigestItem(item))));
+    parts.push(...standinDigestList("Replies whose post failed (never retried)", digest.failed.map((item) =>
+      standinDigestItem(item, `Failed ${stamp(item.failed_at)}: ${item.error}`))));
+    const stops = digest.not_running.map((gap) => el("li", { text: `${stamp(gap.from)} to ${stamp(gap.to)}` }));
+    if (digest.not_running_since) stops.push(el("li", { text: `Since ${stamp(digest.not_running_since)}: no poll has come since` }));
+    parts.push(...standinDigestList("The agent wasn't running when polls were due (its machine off or asleep), so nothing was answered", stops));
+    parts.push(...standinDigestList("The stand-in's daily Work IQ budget was spent, so polling paused until midnight",
+      digest.budget_spent.map((at) => el("li", { text: stamp(at) }))));
+  }
+  const goes = data.notices?.to === "mail"
+    ? `When you are back, it goes by mail to ${data.notices.address ?? "your own address"}, in full`
+    : data.notices?.to === "teams"
+      ? "When you are back, it goes to your Teams chat, with only the counts"
+      : "It shows here only: set sign-off notices (proofkin workiq notices mail|teams) to also get it by mail or in Teams";
+  const daily = standinState.info?.digest?.daily ?? data.daily;
+  parts.push(el("p", { class: "muted small", text: `${goes}${data.notices && daily ? ", and each morning while you are away" : ""}.` }));
+  parts.push(standinDigestDelivery(data));
+  $("#standin-digest").replaceChildren(...parts.filter(Boolean));
 }
 
 /// A source of an answer: its title, a link only to an http or https address (opening with

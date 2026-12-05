@@ -484,6 +484,17 @@
       ]
     },
     {
+      "id": "UI-16",
+      "area": "web ui",
+      "claim": "The agent numbers live events in order. The page's events that render from its state (me, peers, task, tasks, approvals, a sign-off's review change) wait for GET /api/state. The state reports which events it covers, so only newer events apply, in stream order, even if a Dev Tunnel delivers them before the state answers. An older task event cannot turn a task that already finished back into a running one. The connected peer cards render without this agent's state: the upgrade hint for an older peer then names the setting and the command without the boss's name.",
+      "tests": [
+        "ui::a_peers_event_before_the_page_state_waits_and_renders_once_it_loads",
+        "ui::held_task_events_only_apply_if_newer_than_the_page_state",
+        "ui::the_state_watermark_separates_earlier_and_later_task_events",
+        "ui::peer_cards_render_without_this_agents_state"
+      ]
+    },
+    {
       "id": "UI-2",
       "area": "web ui",
       "claim": "Any agent, including a boss that only delegates, can allowlist peers from the web UI; folder grants are checked only for peers that may delegate. A refused connection shows in the activity feed with the peer's endpoint id, so the page offers to allowlist it (a teammate who allowlisted this agent first), and a new agent with nobody on its allowlist shows its first steps there.",
@@ -4188,6 +4199,25 @@
         "lib::standin::away::away_on_sets_a_status_message_without_an_end_and_each_way_back_clears_it",
         "lib::standin::away::a_failed_status_message_call_is_tried_again_in_15_minutes",
         "standin::status_message_on_and_off_change_standin_json_and_show_says_it"
+      ]
+    },
+    {
+      "id": "STAND-DIGEST",
+      "area": "stand-in",
+      "claim": "The digest of the owner's time away (issue #840), built from the stand-in's log, poll times and audit file without the model. It counts the period's questions by decision (answered, taken, skipped) and lists each answered question (who asked, a one-line gist of at most 120 characters with secrets redacted, the topic and the sources, and whether it was a dry run), each taken message of the period still waiting in the queue, the replies whose post failed, the times the agent wasn't running when polls were due (its machine off or asleep), and the days the stand-in's Work IQ budget was spent. The agent notices once a minute when an away period ends (the owner back, or the stand-in turned off; with away auto only on a fresh read of the automatic replies, not a stale one) and sends the digest once through the sign-off notice setting: in full by mail to the owner's own address, only the counts and a pointer to the web UI in a Teams chat, and with no notice setting it is in the web UI only. A failed send is recorded with its kind only and not retried. Every call is audited with purpose stand-in, on the stand-in's own daily Work IQ budget, and the agent's log says where the digest went, never a question. proofkin standin digest [--since <duration>] prints the period in progress, else the last one, or the given time, and where the last digest went; proofkin standin digest daily on|off sets digest_daily in standin.json (left out when off), and with it on the digest also goes each morning at the start of the owner's working hours on a working day while away (Monday to Friday at 08:00 when they can't be read). The web UI's Stand-in card shows the digest and where it goes, GET /api/standin/digest answers it, and the General settings turn the daily digest on or off.",
+      "tests": [
+        "lib::standin::digest::the_digest_counts_each_decision_and_lists_what_happened_in_the_period",
+        "lib::standin::digest::when_the_owner_is_back_the_digest_goes_by_mail_in_full_once",
+        "lib::standin::digest::in_a_teams_chat_the_digest_has_only_the_counts",
+        "lib::standin::digest::without_a_notice_setting_the_digest_is_in_the_web_ui_only",
+        "lib::standin::digest::a_digest_that_fails_to_send_is_recorded_and_not_retried",
+        "lib::standin::digest::a_digest_is_not_sent_when_its_state_cannot_be_saved",
+        "lib::standin::digest::a_stale_read_of_the_automatic_replies_is_no_return",
+        "lib::standin::digest::the_daily_digest_goes_each_working_morning_while_away",
+        "lib::standin::digest::without_working_hours_the_daily_digest_goes_at_eight",
+        "standin::digest_prints_the_time_away_and_daily_on_and_off_change_standin_json",
+        "ui::the_standin_api_shows_the_digest_of_the_time_away_and_turns_the_daily_digest_on",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count"
       ]
     },
     {

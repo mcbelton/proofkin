@@ -5007,6 +5007,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
 | `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer in the asker's Teams chat as you, quoting their question, with no AI label, through your Work IQ account (and its daily budget). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat (a peer's) or whose message the log doesn't have, and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
+| `proofkin standin digest [--since <duration>] --profile P` | Prints the digest of your time away (see **Digest** below): your time away so far while you are away, else your last one; `--since` covers that time instead, like `7d`. It also says where the last digest went |
+| `proofkin standin digest daily on\|off --profile P` | Also sends the digest each morning at the start of your working hours while you are away; off by default. `show`'s **digest** row says when digests go and where |
 | `proofkin standin retention <duration> --profile P` | How long the log keeps a question: whole days, from `1d` to `90d` (`30d` by default). `show` says it |
 
 **The Stand-in card.** The web UI (`--ui`) has a **Stand-in** card. It shows whether the
@@ -5017,7 +5019,7 @@ opens a dialog that changes everything the commands above change, in four tabs:
 
 - **General**: on or off, away mode, the label (with a preview of the label replies carry),
   the model, the stand-in agent (empty for the built-in instructions; it says which release
-  answers) and the retention.
+  answers), the retention and whether the digest also goes each morning while you are away.
 - **Topics**: each topic with what it covers, its knowledge base topics, skills and MCP
   tools, picked from what your profile has (Work IQ left out; a server whose tools are all
   allowed takes tool names, comma-separated), and whether it answers or only takes
@@ -5049,14 +5051,19 @@ its title says how many questions wait (none shows when none do):
   words, keeping what you typed; a send that failed is in the log too. Escape and **Cancel**
   close the dialog and give focus back to **Answer…**. The dialog is labelled, keyboard
   usable and meets WCAG AA contrast in the light and dark themes.
+- **Digest of your time away**: the digest, as `standin digest` prints it (see **Digest**
+  below): the counts by decision, each answered question with who asked, its gist, topic and
+  sources, the taken messages that still wait, the replies whose post failed, the times the
+  agent wasn't running and the days the stand-in's Work IQ budget ran out; then where it goes
+  and where the last one went. With no time away yet, it says so.
 - **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
   (**Show more** for the rest). **Decisions to show** picks every decision, or only those it
   answered, took a message for, or skipped. Each shows who asked, when and where, the
   question, the reply (or that the asker saw nothing), its sources (a source opens in a new
   tab, with no referrer, only when its link is an `http` or `https` address), why, and
   whether it waits for you or when you marked it done, and each answer you wrote to it (when,
-  whether it was sent or why not, and the topic it was saved to). The page reads both again
-  every 20 seconds.
+  whether it was sent or why not, and the topic it was saved to). The page refreshes the
+  queue, digest and log every 20 seconds.
 
 The web UI's API for the stand-in, which its Stand-in card uses, does the same, with
 the page's access token: `GET /api/standin` gives what `show` gives (its text, as `shown`,
@@ -5088,8 +5095,11 @@ refusing what can't be done as asked with the field it is about (`id`, `text`, `
 first (`{"log": [...], "since", "retention", "queue_days"}`), and with `?since=2d` only the
 questions asked within that time, as `log --since` does. Each entry is as `log --json` gives
 it, with `at_ms`, `done_ms` and `waits` (whether it waits in the queue), and its `answers`
-each with `at_ms`. These serve only
-your page: nothing of the log goes to peers.
+each with `at_ms`. `GET /api/standin/digest` gives the digest as `standin digest` does
+(`{"period", "digest", "last", "daily", "notices", "shown"}`: `period` is `away`, `last`,
+`since` or null, `notices` the sign-off notices setting or null, times in milliseconds), with
+`?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
+the daily digest. These serve only your page: nothing of the log goes to peers.
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -5210,6 +5220,29 @@ your page: nothing of the log goes to peers.
   message and when it set it, in the profile's owner-only `standin-status.json`: never your
   presence or your own message, which are neither kept nor logged. Tests with a fake Work IQ
   prove it (claim STAND-STATUS in `evidence/claims.json`).
+- **Digest.** When you are back, or you turn the stand-in off while you are away, the agent
+  makes a digest of your time away from the stand-in's log, without the model: the questions
+  counted by decision; each answered one with who asked, a gist of the question (one line, at
+  most 120 characters, secrets redacted), the topic and the sources, and whether its reply was
+  only a dry run; each taken message that still waits in the queue; the replies whose post
+  failed; the times the agent wasn't running when a poll was due (its machine off or asleep,
+  from `standin-polls.json`); and the days the stand-in's daily Work IQ budget was spent. It
+  goes through the profile's sign-off notices (`proofkin workiq notices`): by mail to your own
+  address in full, or in the chosen Teams chat with only the counts and the command for the
+  details (the chat may have other members), sent once and never retried (a failure is
+  recorded, and the agent logs only its kind). With no notices set, it is in the web UI's
+  Stand-in card and `standin digest` only. With `away auto`, coming back is noticed on a fresh
+  read of your automatic replies, not a stale one. With `digest daily on`, the agent also
+  sends one each morning at the start of your working hours (read from your Outlook settings
+  with `fetch /me/mailboxSettings` once a day; Monday to Friday from 08:00 when they can't be
+  read) while you are away, covering the time since the last one, with every message that
+  still waits. Its Work IQ calls count toward the stand-in's own daily budget. Proofkin keeps
+  only the digest's times and where each went, in the profile's owner-only
+  `standin-digest.json`; the digest itself is built again from the log when shown, so it keeps
+  nothing the log doesn't. The agent logs where each digest went ("stand-in: you are back: the
+  digest of your time away (3 questions, 1 waiting for you) went by mail to your own address;
+  ..."), never a question. Tests with a fake Work IQ prove it
+  (claim STAND-DIGEST in `evidence/claims.json`).
 - **When a read fails** (Work IQ can't be reached, refuses the call, or answers something
   Proofkin can't read), what was last read still holds, for up to an hour after that read:
   `show` says since when reads fail, why, and until when it holds, and the agent logs it. After

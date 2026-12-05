@@ -24,6 +24,7 @@ use crate::plan::timeout_text;
 use crate::profile::Profile;
 use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
+use crate::standin::digest;
 use crate::standin::log::{self, Entry};
 use crate::standin::polls::{self, Polls};
 use crate::standin::{
@@ -148,6 +149,10 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
             "subjects": standin.never_subjects(),
             "default": standin.never.is_none(),
             "shown": standin.describe_never(),
+        },
+        "digest": {
+            "daily": standin.digest_daily,
+            "shown": digest::describe_setting(standin, profile),
         },
         "topics": topics,
         "offer": offer(profile),
@@ -316,6 +321,7 @@ enum Change {
     Model(String),
     Agent(String),
     Retention(u32),
+    DigestDaily(bool),
 }
 
 impl Change {
@@ -341,6 +347,7 @@ impl Change {
                 standin.set_agent(profile, &name)?;
             }
             Self::Retention(days) => standin.set_retention(days)?,
+            Self::DigestDaily(on) => standin.digest_daily = on,
         }
         Ok(())
     }
@@ -388,7 +395,7 @@ fn only(field: &str, object: &Map<String, Value>, known: &[&str]) -> Result<(), 
 /// The changes `body` asks for, each with the field it changes, in a fixed order: refused,
 /// naming the field, when a value isn't one the setting takes.
 fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
-    const SETTINGS: [&str; 11] = [
+    const SETTINGS: [&str; 12] = [
         "enabled",
         "away",
         "label",
@@ -399,6 +406,7 @@ fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
         "model",
         "agent",
         "retention",
+        "digest_daily",
         "never",
     ];
     let body = body
@@ -503,6 +511,12 @@ fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
         let days =
             parse_retention(&text("retention", value)?).map_err(|e| refused("retention", e))?;
         add("retention", Change::Retention(days));
+    }
+    if let Some(value) = body.get("digest_daily") {
+        let on = value
+            .as_bool()
+            .ok_or_else(|| refused("digest_daily", "digest_daily is true or false"))?;
+        add("digest_daily", Change::DigestDaily(on));
     }
     Ok(changes)
 }
@@ -864,4 +878,30 @@ pub(super) async fn log_list(
         },
         "queue_days": log::QUEUE_DAYS,
     })))
+}
+
+/// The digest of the owner's time away, as `proofkin standin digest` gives it (see
+/// [`digest::View`]): with `?since=` (a number and a unit, like `7d`), of that time. Answers
+/// whether the daily digest is on and where digests go too: the profile's sign-off notices,
+/// or null for the web UI only.
+pub(super) async fn digest_view(
+    State(s): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let since = match query.get("since").map(|text| text.trim()) {
+        Some(text) if !text.is_empty() => {
+            Some(log::parse_since(text).map_err(|e| refused("since", e))?)
+        }
+        _ => None,
+    };
+    let profile = s.profile_now();
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let now = chrono::Local::now().timestamp();
+    let view = digest::View::of(&profile, now, since, &chrono::Local)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    let mut answer = view.to_json();
+    answer["daily"] = json!(standin.digest_daily);
+    answer["notices"] = crate::workiq::notice::Setting::of(&profile).to_json();
+    answer["shown"] = json!(view.describe(&profile.name, &chrono::Local));
+    Ok(Json(answer))
 }

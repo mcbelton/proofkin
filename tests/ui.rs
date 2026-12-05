@@ -12839,6 +12839,82 @@ fn reconnect_case(case: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Through a Dev Tunnel the stream opens with its first events, before GET /api/state answers:
+/// a peers event with an older peer that takes upgrade requests waits, nothing throws, and the
+/// peer's card renders with the boss's name once the state arrives (tests/early_events.test.cjs).
+#[test]
+fn a_peers_event_before_the_page_state_waits_and_renders_once_it_loads() {
+    early_events_case("early-peers");
+}
+
+#[test]
+fn held_task_events_only_apply_if_newer_than_the_page_state() {
+    early_events_case("early-tasks");
+}
+
+#[tokio::test]
+async fn the_state_watermark_separates_earlier_and_later_task_events() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page_with_executor(profile, None, Some(Arc::new(Echo))).await;
+    let mut events = page.events("/api/events").await;
+    let id = run_echo_task(&page, "snapshot").await;
+    let mut previous = 0;
+    let mut next = async || {
+        let event = next_chat_event(&mut events, false).await;
+        let seq = event["seq"].as_u64().expect("sequence on a live event");
+        assert!(seq > previous, "{event}");
+        previous = seq;
+        (seq, event)
+    };
+    let done_seq = loop {
+        let (seq, event) = next().await;
+        if event["type"] == "task" && event["task"]["id"] == id && event["task"]["status"] == "done"
+        {
+            break seq;
+        }
+    };
+    let snapshot = page.call("GET", "/api/state", None).await.json();
+    let snapshot_seq = snapshot["seq"].as_u64().expect("sequence on the state");
+    assert_eq!(snapshot["tasks"][0]["id"], id);
+    assert_eq!(snapshot["tasks"][0]["status"], "done");
+    assert!(done_seq <= snapshot_seq);
+
+    assert_eq!(page.call("DELETE", "/api/tasks", None).await.status, 200);
+    loop {
+        let (seq, event) = next().await;
+        if event["type"] == "tasks" {
+            assert_eq!(event["tasks"], json!([]));
+            assert!(seq > snapshot_seq);
+            break;
+        }
+    }
+    drop(events);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// The connected peer cards render while the page has no state for this agent (state.me unset):
+/// the upgrade hint names the setting and the command without the boss's name.
+#[test]
+fn peer_cards_render_without_this_agents_state() {
+    early_events_case("cards-without-me");
+}
+
+fn early_events_case(case: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("early_events.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the web UI early event tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
 /// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
 /// own named any, saved before `#any` was built in, says it hides it and offers only Remove);
@@ -18215,6 +18291,132 @@ async fn the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_savi
         faq.contains("## FAQ: Who owns the billing service?"),
         "{faq}"
     );
+    agent.shutdown().await;
+}
+
+/// The web UI's digest of the owner's time away (GET /api/standin/digest), for the owner's
+/// page only, is `proofkin standin digest`'s: with no time away yet, none, saying so; while
+/// the stand-in is on and the owner away, the time away so far, with the counts by decision,
+/// each answered question with who asked, its gist, topic and sources, and the taken messages
+/// that still wait; with `since`, that time, and a `since` it can't read is refused naming it.
+/// It says where digests go: nowhere but the web UI without sign-off notices, else the
+/// notices' setting. PUT /api/standin turns the daily digest on and off, refusing what isn't
+/// true or false.
+#[tokio::test]
+async fn the_standin_api_shows_the_digest_of_the_time_away_and_turns_the_daily_digest_on() {
+    use proofkin::standin::away::{self, LastRead, Replies};
+    use proofkin::standin::{StandIn, digest, log};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let path = "/api/standin/digest";
+    let anonymous = call_ui(port, None, "GET", path, Value::Null).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+
+    let none = standin_call(port, &token, "GET", path, Value::Null, 200).await;
+    assert_eq!(none["period"], Value::Null, "{none}");
+    assert_eq!(none["digest"], Value::Null);
+    assert_eq!(none["last"], Value::Null);
+    assert_eq!(none["daily"], false);
+    assert_eq!(
+        none["notices"],
+        Value::Null,
+        "no sign-off notices: the web UI only"
+    );
+    let shown = none["shown"].as_str().unwrap();
+    assert!(shown.contains("no time away yet"), "{shown}");
+
+    // Away for four hours, with the stand-in on.
+    let now = standin_logged(&profile);
+    let at = i64::try_from(now).unwrap();
+    let start = at - 4 * 3600;
+    let read = away::State {
+        read: Some(LastRead {
+            at: at - 60,
+            replies: Replies::Scheduled {
+                start,
+                end: at + 2 * 86_400,
+            },
+        }),
+        failing: None,
+    };
+    read.save(&away::path(&profile)).unwrap();
+    let on = json!({ "enabled": true });
+    standin_call(port, &token, "PUT", "/api/standin", on, 200).await;
+
+    let away = standin_call(port, &token, "GET", path, Value::Null, 200).await;
+    assert_eq!(away["period"], "away", "{away}");
+    let digest = &away["digest"];
+    assert_eq!(digest["from"], json!(start * 1000));
+    let counts = json!({ "answered": 1, "taken": 1, "skipped": 1 });
+    assert_eq!(digest["counts"], counts, "{digest}");
+    assert_eq!(entry_ids(&digest["answered"]), ["a1a1a1a1"]);
+    let answered = &digest["answered"][0];
+    let adele = json!({ "id": "adele@contoso.com", "name": "Adele Vance" });
+    assert_eq!(answered["asker"], adele);
+    assert_eq!(answered["gist"], "When does the payments release ship?");
+    assert_eq!(answered["topic"], "payments-release");
+    assert_eq!(answered["sources"][0]["title"], "Payments release plan");
+    assert_eq!(entry_ids(&digest["waiting"]), ["b2b2b2b2"]);
+    assert_eq!(digest["failed"], json!([]));
+    assert_eq!(digest["not_running"], json!([]));
+    let cli = digest::View::of(&profile, Utc::now().timestamp(), None, &chrono::Local).unwrap();
+    assert_eq!(
+        cli.to_json()["digest"]["counts"],
+        counts,
+        "as `standin digest` gives it"
+    );
+    let shown = away["shown"].as_str().unwrap();
+    assert!(shown.contains("you are away"), "{shown}");
+    assert!(
+        !shown.contains("lunch today?"),
+        "a skipped question isn't listed: {shown}"
+    );
+
+    let since = "/api/standin/digest?since=4d";
+    let recent = standin_call(port, &token, "GET", since, Value::Null, 200).await;
+    assert_eq!(recent["period"], "since", "{recent}");
+    let counts = json!({ "answered": 1, "taken": 3, "skipped": 1 });
+    assert_eq!(recent["digest"]["counts"], counts);
+    assert_eq!(
+        entry_ids(&recent["digest"]["waiting"]),
+        ["c3c3c3c3", "b2b2b2b2"],
+        "a message marked done doesn't wait"
+    );
+    let soon = "/api/standin/digest?since=soon";
+    let bad = standin_call(port, &token, "GET", soon, Value::Null, 400).await;
+    assert_eq!(bad["field"], "since", "{bad}");
+    assert_eq!(bad["error"], log::parse_since("soon").unwrap_err());
+
+    // With sign-off notices by mail, it says where digests go.
+    let config_path = profile.dir.join("profile.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["workiq_notices"] = json!({ "to": "mail" });
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let mail = standin_call(port, &token, "GET", path, Value::Null, 200).await;
+    let notices = json!({ "to": "mail", "address": "alice@contoso.com" });
+    assert_eq!(mail["notices"], notices, "{mail}");
+
+    // The daily digest: on, refused, off.
+    let daily = json!({ "digest_daily": true });
+    let state = standin_call(port, &token, "PUT", "/api/standin", daily, 200).await;
+    assert_eq!(state["digest"]["daily"], true, "{state}");
+    let shown = state["digest"]["shown"].as_str().unwrap();
+    assert!(shown.starts_with("daily: "), "{shown}");
+    assert!(shown.contains("by mail to alice@contoso.com"), "{shown}");
+    assert!(StandIn::load(&profile.standin_path()).unwrap().digest_daily);
+    let on = standin_call(port, &token, "GET", path, Value::Null, 200).await;
+    assert_eq!(on["daily"], true);
+    let wrong = json!({ "digest_daily": "yes" });
+    let refused = standin_call(port, &token, "PUT", "/api/standin", wrong, 400).await;
+    let why = json!({ "error": "digest_daily is true or false", "field": "digest_daily" });
+    assert_eq!(refused, why);
+    let off = json!({ "digest_daily": false });
+    let state = standin_call(port, &token, "PUT", "/api/standin", off, 200).await;
+    assert_eq!(state["digest"]["daily"], false, "{state}");
+    assert!(!StandIn::load(&profile.standin_path()).unwrap().digest_daily);
     agent.shutdown().await;
 }
 

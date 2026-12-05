@@ -67,7 +67,7 @@ const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.inc
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
 vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
-const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, el })", sandbox);
+const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, renderStandinDigest, el })", sandbox);
 
 // ---------- helpers ----------
 const card = $('section[aria-labelledby="standin-h"]');
@@ -578,6 +578,33 @@ async function logCases() {
   assert.ok(words(item("e5e5e5e5")).endsWith(`Marked done ${stamp(entry("e5e5e5e5").done_ms)}`));
   assert.ok($("#standin-log-more").hidden, "five entries fit on one page");
   assert.ok(queueDays > 0);
+
+  // The digest: with no time away yet it says so, and that without sign-off notices it shows
+  // here only. Of a time away: the counts by decision, each answered question with who asked,
+  // its gist, topic and sources (a link only to an http or https address), and the taken
+  // messages that still wait; not a skipped question.
+  const none = textOf("#standin-digest");
+  assert.ok(none.startsWith("No time away yet."), none);
+  assert.ok(none.includes("It shows here only: set sign-off notices"), none);
+  const day = (await raw("GET", "/api/standin/digest?since=1d")).body;
+  S.standinState.digest = { ...day, period: "away" };
+  S.renderStandinDigest();
+  const digest = textOf("#standin-digest");
+  const head = `You are away: your time away so far, from ${stamp(day.digest.from)} to ${stamp(day.digest.to)}. ` +
+    "3 questions: 1 answered, 1 message taken, 1 skipped. 1 still waits for you.";
+  assert.ok(digest.startsWith(head), digest);
+  assert.deepEqual($("#standin-digest").querySelectorAll("h4").map((h) => h.textContent),
+    ["Answered", "Taken messages that still wait for you"]);
+  assert.deepEqual(shown("#standin-digest ul"), ["a1a1a1a1"]);
+  const gist = words($('#standin-digest li[data-id="a1a1a1a1"]'));
+  for (const part of ["Adele Vance (adele@contoso.com)", `Asked ${stamp(answered.at_ms)} · topic payments-release`,
+    answered.question, "Payments release plan · Dates", "Runbook (javascript:alert(1))"]) {
+    assert.ok(gist.includes(part), `${part} in ${gist}`);
+  }
+  const digestLinks = $('#standin-digest li[data-id="a1a1a1a1"]').querySelectorAll("a");
+  assert.deepEqual(digestLinks.map((a) => a.getAttribute("href")), ["https://wiki.contoso.com/payments"]);
+  assert.ok($('#standin-digest li[data-id="b2b2b2b2"]'), "the taken message that waits");
+  assert.ok(!$('#standin-digest li[data-id="d4d4d4d4"]'), "a skipped question isn't listed");
 
   // The filter: every decision, or one kind.
   const kind = $("#standin-log-kind");

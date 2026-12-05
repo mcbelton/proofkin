@@ -340,7 +340,7 @@ function chipCases() {
   p.redrawChats();
   assert.deepEqual(p.drawn, { feed: 2, private: 2 });
   assert.equal(feed.scrollTop, 1000, "at the bottom, it stays at the bottom");
-  const events = app.split("source.onmessage = (e) => {")[1].split("source.onerror = ")[0];
+  const events = app.split("function applyEvent(msg) {")[1].split("// ---------- wiring ----------")[0];
   for (const kind of ['msg.type === "peers"', 'msg.type === "me"']) {
     assert.match(events.split(kind)[1].split("else if")[0], /redrawChats\(\);/, kind);
   }
