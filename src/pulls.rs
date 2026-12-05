@@ -7,6 +7,7 @@
 //! pull request opened with the owner's GitHub account, and only from a task branch whose
 //! signed record this agent made for the peer that asks.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -58,6 +59,35 @@ impl Default for ChecksWait {
             up_to: CHECKS_START_WAIT,
         }
     }
+}
+
+/// The check that runs the claims gate: every test must be named in a claim in the claims
+/// file (`evidence/claims.json`).
+pub(crate) const CLAIMS_CHECK: &str = "claims";
+
+/// Whether a pull request's checks include the claims gate: its folder defines a
+/// [`CLAIMS_CHECK`] (`checks`), or the repository checked out in `dir` has
+/// `evidence/claims.json`.
+pub(crate) fn has_claims_gate(dir: &Path, checks: &BTreeMap<String, String>) -> bool {
+    checks.contains_key(CLAIMS_CHECK) || dir.join("evidence").join("claims.json").is_file()
+}
+
+/// What a review round's or CI fix's model is told about this worker's checks. With the
+/// claims gate (`gate`), a test it adds must be named in a claim, and when the claims check
+/// is `offered` through the model's `run_check` tool, it runs that check before finishing.
+pub(crate) fn check_guidance(gate: bool, offered: bool) -> String {
+    let mut guidance = crate::evidence::WORKER_CHECK_GUIDANCE.to_owned();
+    if gate {
+        guidance += " A test you add must be named in a claim in the claims file, or the claims \
+                      gate fails.";
+        if offered {
+            guidance += &format!(
+                " Run the `{CLAIMS_CHECK}` check with the `{}` tool before you finish.",
+                crate::checks_mcp::TOOL
+            );
+        }
+    }
+    guidance
 }
 
 /// `wait` in words: whole seconds under a minute, else whole minutes, rounded up.

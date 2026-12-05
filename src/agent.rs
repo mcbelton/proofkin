@@ -50,8 +50,8 @@ pub use peer_upgrade::UpgradeActivity;
 
 #[derive(Clone, Copy)]
 enum PullTask<'a> {
-    /// The prompt, and the failed check it fixes.
-    Ci(&'a str, &'a str),
+    /// The failed check it fixes, and its job's log.
+    Ci(&'a FailedCheck, &'a str),
     Conflicts(&'a PendingMerge),
     Reviews(&'a [&'a ReviewThread]),
 }
@@ -6359,7 +6359,7 @@ impl Inner {
             )
             .await?;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
-            let prompt = check.prompt(&check.log(&repo, &creds).await?);
+            let log = check.log(&repo, &creds).await?;
             let fixed = self
                 .run_pull_task(
                     id,
@@ -6367,7 +6367,7 @@ impl Inner {
                     access,
                     &active,
                     &wt,
-                    PullTask::Ci(&prompt, job),
+                    PullTask::Ci(check, &log),
                     round,
                     signed,
                     retry,
@@ -6909,6 +6909,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             })
             .collect::<Result<Vec<_>>>()?;
+        let ctx = TaskContext::new(access, &wt.path);
+        // Tests added late must be named in a claim too, or the pull request's claims gate fails.
+        let claims_offered = ctx.mcp.contains_key(crate::checks_mcp::SERVER)
+            && checks.iter().any(|(name, command)| {
+                name.as_str() == crate::pulls::CLAIMS_CHECK && command.is_some()
+            });
+        let guidance = crate::pulls::check_guidance(
+            crate::pulls::has_claims_gate(&wt.path, &share.checks),
+            claims_offered,
+        );
         let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
@@ -6923,12 +6933,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     "merge resolution",
                 )
             }
-            PullTask::Ci(prompt, check) => {
-                failed_check = format!("fixing failed check `{check}`");
-                (prompt.to_owned(), failed_check.as_str(), "CI fix")
+            PullTask::Ci(check, log) => {
+                failed_check = format!("fixing failed check `{}`", check.name);
+                (
+                    check.prompt(log, &guidance),
+                    failed_check.as_str(),
+                    "CI fix",
+                )
             }
             PullTask::Reviews(threads) => (
-                reviews::prompt(threads),
+                reviews::prompt(threads, &guidance),
                 "addressing pull request review comments",
                 "review changes",
             ),
@@ -6947,7 +6961,6 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
         task.model = choice.pick(None)?;
         task.effort = choice.pick_effort(None)?;
-        let ctx = TaskContext::new(access, &wt.path);
         let pinned = if let Some(deployed) = &self.deployed {
             deployed
                 .admit(&task, false)

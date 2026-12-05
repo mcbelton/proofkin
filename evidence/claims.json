@@ -968,8 +968,10 @@
     {
       "id": "PR-5",
       "area": "plans",
-      "claim": "A failing owner-defined check is compared with the clean starting commit once per task or pull request round for that check and commit. Later attempts reuse the comparison and its note. A check that fails on a worker without the change too is left to the pull request's CI only in a review round or a plan step feeding a pull request, and the result says so. Otherwise, failed checks still block the work. Models are told not to change the build setup to make a worker's checks pass.",
+      "claim": "A failing owner-defined check is compared with the clean starting commit once per task or pull request round for that check and commit. Later attempts reuse the comparison and its note. A check that fails on a worker without the change too is left to the pull request's CI only in a review round or a plan step feeding a pull request, and the result says so.       Otherwise, failed checks still block the work. Models are told not to change the build setup to make a worker's checks pass. In a folder whose checks include the claims gate (a claims check, or a repository with evidence/claims.json), a review round's and a CI fix's model is told that a test it adds must be named in a claim in the claims file, or the claims gate fails, and, when the claims check is offered to it through run_check, to run that check before finishing; elsewhere their prompts don't mention claims.",
       "tests": [
+              "lib::pulls::reviews::review_and_ci_fix_prompts_name_new_tests_in_claims_only_with_the_claims_gate",
+              "lib::pulls::reviews::review_and_ci_fix_prompts_ask_to_run_the_claims_check_only_when_run_check_offers_it",
         "pull_updates::a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
         "pull_updates::a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change",
         "pull_updates::a_review_pushes_and_resolves_the_thread_when_its_check_also_fails_without_the_fix",
