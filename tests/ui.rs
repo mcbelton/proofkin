@@ -15612,7 +15612,7 @@ async fn deleting_a_knowledge_topic_needs_the_token_and_names_the_stand_in_topic
         ("start".to_owned(), false),
     ];
     let shown = standin_call(port, &token, "GET", path, Value::Null, 200).await;
-    let release = "The payments release ships on Friday.";
+    let release = "The payments release ships on Friday.\n";
     assert_eq!(shown["chars"], release.chars().count(), "{shown}");
     assert_eq!(standin_users(&shown), users);
     assert!(shown.get("standin_error").is_none(), "{shown}");
