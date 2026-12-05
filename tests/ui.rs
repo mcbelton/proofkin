@@ -9904,6 +9904,7 @@ async fn the_page_follows_the_ux_guidelines() {
     for script in [
         "/app.js",
         "/markdown.js",
+        "/md-preview.js",
         "/models.js",
         "/branches.js",
         "/resume.js",
@@ -10133,6 +10134,205 @@ fn plan_colors_come_from_the_theme_and_meet_wcag_aa_contrast_in_light_and_dark()
 #[test]
 fn a_plan_text_box_stays_plain_and_works_without_the_plan_colors() {
     plan_colors_cases("fallback");
+}
+
+/// Runs one section of Write / Preview's cases (tests/md_preview.test.cjs) in node, which
+/// loads ui/markdown.js, ui/md-preview.js and the code of ui/app.js and ui/tools.js that
+/// makes and shows the Markdown text boxes, on a small fake page.
+fn md_preview_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/md_preview.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run Write / Preview's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The chat composer, a sign-off's note, the skill editor and the plan editor's Describe
+/// tab (its goal and its note) each have a Write / Preview switch, and each preview is
+/// what the page shows of that text later, drawn by the page's own code (the audit log's
+/// note, View skill without its front matter, a task's card, a message's bubble), all
+/// through markdownShown and renderMarkdown, the one renderer. Labels still name the boxes.
+#[test]
+fn markdown_text_boxes_have_a_preview_switch_that_shows_the_text_as_it_is_shown_later() {
+    md_preview_cases("boxes");
+}
+
+/// The switch is a toggle button whose aria-pressed says whether the preview shows (by
+/// click or script), named for what it previews and its shortcut; the preview is a named
+/// region in the tab order with its own id; pressed differs from not in more than color,
+/// and the switch, the preview's text, code, tables, bubble and focus ring meet WCAG AA in
+/// the light, dark and system dark themes, and forced colors.
+#[test]
+fn the_preview_switch_is_a_toggle_button_with_its_state_and_meets_wcag_aa_contrast() {
+    md_preview_cases("toggle");
+}
+
+/// Ctrl+Shift+P switches to the preview from the box and back from the preview, moving
+/// the focus and keeping the browser's own shortcut from running, whatever the keyboard
+/// layout; other keys, other modifiers and typing with an input method don't switch, and
+/// only the box with the focus switches.
+#[test]
+fn ctrl_shift_p_switches_between_writing_and_preview() {
+    md_preview_cases("keys");
+}
+
+/// Switching to the preview and back, by keys or by the switch, keeps the text, the cursor
+/// and selection (with its direction) and the box's scroll position; the preview opens in
+/// the box's size, as far down as the box was; text a script sets redraws the preview, an
+/// emptied box (sent or saved) and a script's focus go back to writing.
+#[test]
+fn switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position() {
+    md_preview_cases("keeps");
+}
+
+/// Runs one section of the chat Markdown cases (tests/chat_markdown.test.cjs) in node, which
+/// loads ui/markdown.js, ui/md-preview.js, ui/avatars.js and the code of ui/app.js that
+/// draws chat messages, links them and sends them, on a small fake page.
+fn chat_markdown_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_markdown.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the chat Markdown tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Peers' chat messages (and yours, public and private) show in the feed as Markdown,
+/// drawn by renderMarkdown through feedNode: bold, code, lists, code blocks and the
+/// message's own line breaks, inside its bubble; a message without text is an empty bubble.
+#[test]
+fn peers_chat_messages_show_as_markdown_in_the_feed() {
+    chat_markdown_cases("feed");
+}
+
+/// @name of a peer the page knows (the allowlist's names, connected peers' and this
+/// agent's) is a chip that keeps the name as text, in the hue its avatar starts with;
+/// other @names, e-mail addresses and code stay text; the chips meet WCAG AA in the light,
+/// dark and system dark themes; messages redraw when the known names change.
+#[test]
+fn mentions_of_known_peers_are_chips_in_their_avatar_color_and_meet_wcag_aa() {
+    chat_markdown_cases("chips");
+}
+
+/// #N in a message links to issue N of the linked tracker's repository, opening a new tab
+/// and named for the issue; without a linked tracker, or with a repository name that isn't
+/// one, #N stays text, and messages redraw when the tracker is linked.
+#[test]
+fn issue_numbers_in_chat_link_to_the_linked_trackers_issues() {
+    chat_markdown_cases("issues");
+}
+
+/// HTML in a chat message, even around a mention or an issue number, stays text: the only
+/// elements in a bubble are those renderMarkdown builds, with textContent.
+#[test]
+fn html_in_a_chat_message_stays_text() {
+    chat_markdown_cases("html");
+}
+
+/// The chat composer's Write / Preview shows the message as the feed will: the same bubble,
+/// chips and issue links, drawn by the same code.
+#[test]
+fn the_chat_composers_preview_matches_the_message_in_the_feed() {
+    chat_markdown_cases("preview");
+}
+
+/// Sending a message that mentions peers posts it to the same recipients as without the
+/// mentions: public messages stay public, private ones go to their conversation only.
+#[test]
+fn mentions_leave_a_messages_recipients_unchanged() {
+    chat_markdown_cases("recipients");
+}
+
+/// Runs one section of the chat composer's cases (tests/chat_compose.test.cjs) in node, which
+/// loads ui/markdown.js, ui/md-preview.js, ui/avatars.js, ui/plan-text.js, ui/models.js and
+/// ui/plan-suggest.js, and the code of ui/app.js that wires them to the chat composer and the
+/// other Markdown text boxes, on a small fake page.
+fn chat_compose_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_compose.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the chat composer tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Typing @ in the chat composer, where a word starts, suggests the names a message shows as
+/// chips: the peers, online first, each saying whether it is online and whether it is a
+/// digital worker, and this agent; not folders, @workiq or @me. Typing narrows them; an
+/// e-mail address, code and a fenced block suggest nothing.
+#[test]
+fn typing_at_in_the_chat_composer_suggests_peers_and_agents() {
+    chat_compose_cases("mentions");
+}
+
+/// Typing # in the chat composer suggests the squads and the issues of the plans in Tasks,
+/// with their titles: #N in the linked tracker's repository (the link a message shows),
+/// owner/repo#N otherwise; a number or words of a title narrow them.
+#[test]
+fn typing_hash_in_the_chat_composer_suggests_squads_and_issues() {
+    chat_compose_cases("hashes");
+}
+
+/// The chat's suggestions are the plan editor's combobox: Up and Down choose; Enter, Tab or
+/// a click types the choice in with the browser's undo, a space after unless punctuation
+/// follows, without sending the message; Esc closes the list; closed, Enter sends; the
+/// mention shows as a chip in the preview.
+#[test]
+fn choosing_a_chat_suggestion_inserts_it_without_sending_the_message() {
+    chat_compose_cases("choosing");
+}
+
+/// Ctrl+B (Cmd+B) in every text box with Write / Preview wraps the selection in ** and
+/// unwraps it again, keeping the words selected and spaces outside; with nothing selected
+/// it types the marks around the caret; undo takes it back; the preview shows it bold; other
+/// keys, an input method and a read-only box are left alone.
+#[test]
+fn ctrl_b_wraps_the_selection_in_bold_marks_in_every_markdown_box() {
+    chat_compose_cases("bold");
+}
+
+/// Ctrl+I (Cmd+I) in every text box with Write / Preview wraps the selection in * and
+/// unwraps it again, apart from bold's marks; the preview shows it in italics, and stars
+/// between words stay text.
+#[test]
+fn ctrl_i_wraps_the_selection_in_italic_marks_in_every_markdown_box() {
+    chat_compose_cases("italic");
+}
+
+/// Ctrl+K (Cmd+K) in every text box with Write / Preview makes the selected text a Markdown
+/// link with its address selected to type over, or a selected address a link to it; the
+/// preview shows a link opening a new tab; only web addresses become links.
+#[test]
+fn ctrl_k_makes_the_selection_a_markdown_link() {
+    chat_compose_cases("link");
+}
+
+/// Pasting a web address over selected text in a box with Write / Preview makes the text a
+/// link to it, with the browser's undo; any other paste is the browser's own.
+#[test]
+fn pasting_a_url_over_selected_text_makes_a_link() {
+    chat_compose_cases("paste");
 }
 
 /// Runs one section of the plan suggestions' cases (tests/plan_suggest.test.cjs) in node,

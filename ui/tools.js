@@ -887,6 +887,9 @@ function buildSkillsPanel() {
   });
   const error = el("p", { class: "form-error", role: "alert" });
   const save = el("button", { type: "submit", class: "btn primary" }, "Save skill");
+  // The label names the text box, so the field comes first; then Write / Preview wraps the box.
+  const instructions = field("Instructions (Markdown)", text);
+  mdPreview.attach(text, { name: "the skill", shown: "skill" });
   const form = el("form", {
     class: "tool-form", novalidate: true,
     onsubmit: async (e) => {
@@ -917,7 +920,7 @@ function buildSkillsPanel() {
   },
   el("div", { class: "form-actions start" }, el("label", { class: "btn small file-btn" }, "Load a SKILL.md or Markdown file…", file)),
   field("Name", name, "Optional when its front matter has a name: line. The same name as a built-in skill replaces it for this profile."),
-  field("Instructions (Markdown)", text),
+  instructions,
   error,
   el("div", { class: "form-actions" }, save));
   $("#panel-skills").replaceChildren(

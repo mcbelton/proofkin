@@ -155,6 +155,23 @@ status), not every update.
   about (a step, not just a claim id); when the fix is clear, a button makes it.
 - Live previews for anything with consequences in time or scope (next runs, what a
   plugin contains, the plan check).
+- A text box whose text is shown as Markdown gets a Write / Preview switch
+  (`mdPreview.attach` in `ui/md-preview.js`) whose preview renders through the same
+  `markdownShown` function as the place that shows the text later, so the two never
+  differ. Put it inside the field after its `<label for>`, never inside a wrapping
+  `<label>` (the switch would take the label). Its Markdown shortcuts (Ctrl+B, Ctrl+I,
+  Ctrl+K, a pasted address over a selection) come with it: edit through
+  `document.execCommand` so the browser's undo takes them back, and list them in
+  `aria-keyshortcuts`.
+- Suggestions while typing (@ and #) use `planSuggest.on` in `ui/plan-suggest.js`, one
+  ARIA combobox for the plan editor and the chat (`{ prose: true }` reads what is typed
+  with `planText.mentionAt`); don't build a second list. While it is open, its Enter,
+  Tab and Esc are its own (a chat's Enter doesn't send).
+- Chat messages link through `renderMarkdown`'s `refs` only (`chatRefs` in `ui/app.js`):
+  a mention chip keeps the `@name` as text and is tinted in the peer's avatar color (a
+  `.mention[data-hue]` rule in `ui/app.css` for each avatar hue, AA in both themes), so
+  color never carries the meaning alone; `#N` links only to the linked tracker's issues.
+  What a message links never changes who gets it.
 
 ## Microcopy
 

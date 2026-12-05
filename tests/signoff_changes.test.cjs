@@ -58,6 +58,7 @@ const render = vm.runInNewContext([branches, ...helpers, "renderApprovals"].join
   Node, state: { approvals }, $: (id) => elements[id],
   document: { body, createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
   renderMarkdown: (text) => new Node(null, text),
+  mdPreview: { attach: (input) => ({ box: input }) },
   api: async (target) => { calls.push(target); return { steps }; },
 });
 

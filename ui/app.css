@@ -285,6 +285,46 @@ textarea { resize: vertical; }
 .msg.self { align-self: flex-end; flex-direction: row-reverse; }
 .msg.self .bubble { background: var(--accent); border-color: var(--accent); color: var(--on-accent); border-radius: 12px 12px 4px 12px; }
 .msg.self .meta { text-align: right; }
+/* A message's Markdown (markdown.js), at the bubble's size, no margin at its edges. In your own
+   bubble (the accent) its code, tables, folded sections and links take the bubble's colors. */
+.msg .bubble .md { font-size: inherit; }
+.msg .bubble > .md > :first-child { margin-top: 0; }
+.msg .bubble > .md > :last-child { margin-bottom: 0; }
+.msg.self .md code, .msg.self .md pre, .msg.self .md th { background: var(--accent-hover); color: var(--on-accent); }
+.msg.self .md pre, .msg.self .md th, .msg.self .md td, .msg.self .md hr { border-color: var(--on-accent); }
+.msg.self .md summary, .msg.self .md a.md-issue, .msg.self .md a.md-link { color: var(--on-accent); }
+/* #N of the linked tracker and [text](https://…) (markdown.js): links, underlined so color never says it alone. */
+.md a.md-issue, .md a.md-link { color: var(--accent); font-weight: 600; text-decoration: underline; }
+/* @name of a peer the page knows (markdown.js): a chip in the hue its avatar starts with, the
+   name kept as text. Its text meets WCAG AA on it, a light chip in the light theme, a dark one
+   in the dark theme. data-hue is the avatar's (avatars.js HUES). */
+.mention {
+  --mention-hue: 232;
+  display: inline-block; padding: 0 6px; border-radius: 999px; font-weight: 600; line-height: 1.35; white-space: nowrap;
+  background: hsl(var(--mention-hue) 85% 94%); color: hsl(var(--mention-hue) 75% 25%);
+  border: 1px solid hsl(var(--mention-hue) 75% 25% / 40%);
+}
+.mention[data-hue="0"] { --mention-hue: 0; } .mention[data-hue="14"] { --mention-hue: 14; }
+.mention[data-hue="24"] { --mention-hue: 24; } .mention[data-hue="145"] { --mention-hue: 145; }
+.mention[data-hue="160"] { --mention-hue: 160; } .mention[data-hue="175"] { --mention-hue: 175; }
+.mention[data-hue="190"] { --mention-hue: 190; } .mention[data-hue="205"] { --mention-hue: 205; }
+.mention[data-hue="218"] { --mention-hue: 218; } .mention[data-hue="232"] { --mention-hue: 232; }
+.mention[data-hue="248"] { --mention-hue: 248; } .mention[data-hue="264"] { --mention-hue: 264; }
+.mention[data-hue="280"] { --mention-hue: 280; } .mention[data-hue="296"] { --mention-hue: 296; }
+.mention[data-hue="314"] { --mention-hue: 314; } .mention[data-hue="332"] { --mention-hue: 332; }
+:root[data-theme="dark"] .mention {
+  background: hsl(var(--mention-hue) 40% 21%); color: hsl(var(--mention-hue) 85% 82%);
+  border-color: hsl(var(--mention-hue) 85% 82% / 40%);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .mention {
+    background: hsl(var(--mention-hue) 40% 21%); color: hsl(var(--mention-hue) 85% 82%);
+    border-color: hsl(var(--mention-hue) 85% 82% / 40%);
+  }
+}
+@media (forced-colors: active) {
+  .mention { border-color: CanvasText; }
+}
 /* Activity: a row per notice, a mark of its kind, its words, then its time; never a bubble. */
 .sys {
   display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: start; gap: 0 10px;
@@ -655,7 +695,28 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .task-top .badge, .task-top .status { flex: none; white-space: nowrap; }
 .approvals-panel { border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; background: var(--warn-soft); }
 .approvals-panel > p { margin: 0 0 8px; }
-.task.approval .approval-note { width: 100%; margin-top: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+.task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
+.task.approval .md-box { margin-top: 8px; }
+/* Write / Preview (md-preview.js): the switch above a Markdown text box, and its preview in
+   the box's place and size. Pressed, the switch reads as on in both themes (WCAG AA). */
+.md-box { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.md-box > textarea { flex: none; width: 100%; }
+.input-row > .md-box { flex: 1; }
+.md-switch-bar { display: flex; justify-content: flex-end; }
+.md-switch-bar .btn.md-switch { margin-top: 0; }
+.md-switch[aria-pressed="true"], .md-switch[aria-pressed="true"]:hover {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent);
+}
+.md-preview {
+  min-height: 44px; max-height: 60vh; overflow: auto; overscroll-behavior: contain; padding: 7px 10px; font-weight: 400;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere;
+}
+.md-preview:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.md-preview .msg { max-width: 100%; margin: 0; }
+.md-preview-empty { margin: 0; }
+@media (forced-colors: active) {
+  .md-switch[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; border-color: Highlight; color: HighlightText; }
+}
 .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* Buttons keep their labels on one line; the row wraps, Reject apart on the right. */
 .approval-actions .btn { white-space: nowrap; }

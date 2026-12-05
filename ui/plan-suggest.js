@@ -5,6 +5,8 @@
 // efforts); in after and apply=, the plan's steps. ui/plan-text.js typingAt says what is
 // typed at the caret; the page gives what to suggest for each kind of part (`sources`, by
 // typingAt's `what`), from what it knows.
+// The chat composer suggests with the same list (on's `prose`): after @ the peers and this
+// agent, after # the squads and the issues, wherever a word starts (plan-text.js mentionAt).
 // The text box stays the browser's own and is the combobox (ARIA combobox pattern): the
 // list is its listbox, the active choice its aria-activedescendant. Up and Down move, Enter
 // or Tab inserts (and does nothing else while the list is open), Esc closes; keys are left
@@ -38,6 +40,8 @@ const planSuggest = (() => {
     issue: (typing) => (typing.key === "issue" ? " " : ""),
     value: (typing) => (typing.listed ? "" : " "),
     step: (typing) => (typing.key === "apply" ? " " : ""),
+    // In a message, a space, unless punctuation follows ("@alice," stays so).
+    mention: (typing) => (/^\S/.test(typing.next ?? "") ? "" : " "),
   };
   // What the list is of, for screen readers, by typingAt's `what`.
   const ABOUT = {
@@ -45,6 +49,7 @@ const planSuggest = (() => {
     issue: () => "the issue",
     value: (typing) => `the values of ${typing.key}=`,
     step: (typing) => (typing.key === "apply" ? "the step whose work it starts from" : "the steps it waits for"),
+    mention: (typing) => (typing.typed.startsWith("@") ? "the peer or agent to mention" : "the squad or issue to mention"),
   };
 
   /// Who can run a plan's step, as choices for the suggestions after @ and #, from what the
@@ -55,7 +60,8 @@ const planSuggest = (() => {
   /// adds #any's folders) with how many of their members are online. `folderLabel` names a
   /// folder; `notice` says a connected peer's availability when it isn't plainly online
   /// (offline at your request, going offline when idle). Each choice is {value, type,
-  /// online, detail}, type one of me, peer, folder, squad, squad-folder or workiq.
+  /// online, detail}, type one of me, peer, folder, squad, squad-folder or workiq; a peer's
+  /// also says its availability alone, `status`.
   function targetChoices(known = {}, helpers = {}) {
     const [peers, trusted, squads] = [known.peers ?? [], known.trusted ?? [], known.squads ?? []];
     const { squadTargets = null, folderLabel = (s) => s.name, notice = () => null } = helpers;
@@ -66,7 +72,7 @@ const planSuggest = (() => {
       const online = Boolean(peer) && !peer.availability?.standby;
       const said = (peer && notice(peer.availability)) || (online ? "online" : "offline");
       return [
-        { value: `@${p.name}`, type: "peer", online, detail: peer ? said : `${said}: its folders show when it connects` },
+        { value: `@${p.name}`, type: "peer", online, status: said, detail: peer ? said : `${said}: its folders show when it connects` },
         ...(peer?.shares ?? []).filter((s) => s.name !== "data").map((s) => ({
           value: `@${p.name}:${s.name}`, type: "folder", online, detail: `${said} · folder ${folderLabel(s)}`,
         })),
@@ -115,6 +121,7 @@ const planSuggest = (() => {
     const inside = [];
     for (const c of all) {
       const keys = (c.keys ?? [c.value]).map((k) => k.toLowerCase()).filter((k) => !sigil || k.startsWith(sigil));
+      if (!keys.length) continue;
       if (keys.some((k) => k.startsWith(typed))) starting.push(c);
       else if (rest && ((!c.keys && keys.some((k) => k.slice(sigil.length).includes(rest)))
         || (/\D/.test(rest) && c.search?.toLowerCase().includes(rest)))) inside.push(c);
@@ -180,6 +187,23 @@ const planSuggest = (() => {
       }
     }
     return out;
+  }
+
+  /// What a message suggests after @ and # (mentionAt's "mention"), from the plan's choices
+  /// (`targets`, targetChoices; `issues`, issueChoices): after @ the peers, online first, and
+  /// this agent (`me`, its name), the names a message shows as chips, each saying whether it
+  /// is online and whether it is a digital worker (`worker`, by name); after # the squads,
+  /// then the issues. Not folders, @workiq or @me: a message mentions agents, not where or
+  /// how a step runs.
+  function messageChoices(targets = [], issues = [], { me = null, worker = () => false } = {}) {
+    const peers = (targets ?? []).filter((c) => c.type === "peer").map((c) => ({
+      value: c.value, type: "peer", online: c.online,
+      detail: [c.status ?? c.detail, worker(c.value.slice(1)) ? "digital worker" : null].filter(Boolean).join(" · "),
+    }));
+    const self = me && !peers.some((c) => c.value === `@${me}`)
+      ? [{ value: `@${me}`, type: "me", online: true, detail: "this agent" }] : [];
+    const squads = (targets ?? []).filter((c) => c.type === "squad");
+    return [...peers, ...self, ...squads, ...(issues ?? [])];
   }
 
   /// The step on the line of plan `text` at `pos`, as planText.parseStep reads it.
@@ -427,7 +451,7 @@ const planSuggest = (() => {
     if (!c.on || (!opening && !c.open)) return;
     const { input } = c;
     const pos = input.selectionStart;
-    const typing = pos === input.selectionEnd ? planText.typingAt(input.value, pos) : null;
+    const typing = pos === input.selectionEnd ? planText[c.prose ? "mentionAt" : "typingAt"](input.value, pos) : null;
     const items = typing ? choices(typing, c.sources, input.value.slice(typing.from, typing.to), input.value) : [];
     if (items.length) show(c, typing, items);
     else close(c);
@@ -489,7 +513,7 @@ const planSuggest = (() => {
     const status = make("p", "visually-hidden", { role: "status", "aria-live": "polite" });
     status.id = `${input.id}-suggestions-status`;
     const c = {
-      input, list, status, mirror: null, sources: {}, on: false, failed: false, open: false,
+      input, list, status, mirror: null, sources: {}, prose: false, on: false, failed: false, open: false,
       items: [], active: -1, typing: null, inserting: false,
     };
     boxes.set(input, c);
@@ -522,9 +546,11 @@ const planSuggest = (() => {
 
   /// Makes plan text box `input` suggest as it is typed (on), from `sources` (by what is
   /// typed: target, issue, value, step; each a function of typingAt's result and the
-  /// box's text giving choices), or not (off). Never throws: a box whose suggestions fail
-  /// stays a plain text box.
-  function on(input, yes, sources) {
+  /// box's text giving choices), or not (off). With `prose`, the box holds free text (a
+  /// chat message): what is typed is read by mentionAt, so @ and # suggest wherever a word
+  /// starts, from sources.mention. Never throws: a box whose suggestions fail stays a plain
+  /// text box.
+  function on(input, yes, sources, { prose } = {}) {
     if (!input || typeof planText === "undefined") return;
     let c = boxes.get(input);
     if (!c && yes) {
@@ -537,6 +563,7 @@ const planSuggest = (() => {
     }
     if (!c || c.failed) return;
     if (sources) c.sources = sources;
+    if (prose !== undefined) c.prose = Boolean(prose);
     if (!yes) {
       if (c.on) guard(c, () => off(c));
       return;
@@ -552,5 +579,5 @@ const planSuggest = (() => {
     });
   }
 
-  return { on, choices, targetChoices, issueChoices, valueChoices, stepChoices, TARGETS, MAX };
+  return { on, choices, targetChoices, issueChoices, messageChoices, valueChoices, stepChoices, TARGETS, MAX };
 })();

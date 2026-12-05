@@ -48,6 +48,7 @@ const page = vm.runInNewContext(
     externalLink: (href, text) => Object.assign(new Node("a", text), { href }),
     openRun: () => {},
     renderMarkdown: (text) => { markdown.push(text); return new Node("markdown", text); },
+    markdownShown: { note: (text) => { markdown.push(text); return new Node("markdown", text); } },
   });
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);

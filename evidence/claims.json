@@ -3782,6 +3782,44 @@
         "lib::standin::a_stand_in_agent_must_have_an_active_release_that_passed_the_stand_ins_evals",
         "standin::agent_refuses_an_agent_without_a_release_and_default_keeps_the_built_in_instructions"
       ]
+    },
+    {
+      "id": "MD-PREVIEW-1",
+      "area": "web ui",
+      "claim": "Each web UI text box whose text is shown as Markdown has a Write / Preview switch (ui/md-preview.js): the chat composer, a sign-off's note (now a multi-line box), the skill editor and the plan editor's Describe tab (what the plan should do, and what should change). Preview shows the text in the box's place and size as the page shows it later, with the same renderer called the same way (markdownShown: a message in its bubble in the feed, a note as the audit log shows it, a skill as View skill shows it without its front matter, a task's text as its card shows it, a knowledge topic as Knowledge shows it), and renderMarkdown stays the only renderer, building the DOM with textContent only. The switch is a toggle button (aria-pressed, aria-controls, aria-keyshortcuts) that keeps its name; the preview is a named region in the tab order. Ctrl+Shift+P switches while the box or its preview has the focus, moving the focus to the one shown; other keys and typing with an input method don't. Switching keeps the text, the cursor and selection and the scroll position, and the preview opens as far down as the box was; text a script sets redraws the preview, and an emptied box or a script's focus goes back to writing. Pressed differs from not in more than color, and the switch, the preview's text, code, tables, bubble and focus ring meet WCAG AA in the light, dark and system dark themes, with forced colors.",
+      "tests": [
+        "ui::markdown_text_boxes_have_a_preview_switch_that_shows_the_text_as_it_is_shown_later",
+        "ui::the_preview_switch_is_a_toggle_button_with_its_state_and_meets_wcag_aa_contrast",
+        "ui::ctrl_shift_p_switches_between_writing_and_preview",
+        "ui::switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position"
+      ]
+    },
+    {
+      "id": "CHAT-MD-1",
+      "area": "web ui",
+      "claim": "Chat messages in the feed (peers' and yours, public and private) show as Markdown, drawn by renderMarkdown (ui/markdown.js) through feedNode and markdownShown.chat, keeping the message's own line breaks; renderMarkdown stays the only renderer. In messages and in the chat composer's preview, @name of a peer the page knows (an allowlisted name, a connected peer's name or this agent's) is a chip that keeps the name as text, in the hue its avatar starts with, meeting WCAG AA in the light, dark and system dark themes; other @names, e-mail addresses and code stay text. #N is a link to issue N of the linked tracker's GitHub repository, opening a new tab; without a linked tracker it stays text. Chips and links are built with textContent like everything else renderMarkdown builds, so HTML in a message stays text. Messages redraw when the known names or the tracker change, and the composer's preview is the feed's bubble. Mentions don't change who gets a message: public messages go to the connected peers as before, private ones to their conversation.",
+      "tests": [
+        "ui::peers_chat_messages_show_as_markdown_in_the_feed",
+        "ui::mentions_of_known_peers_are_chips_in_their_avatar_color_and_meet_wcag_aa",
+        "ui::issue_numbers_in_chat_link_to_the_linked_trackers_issues",
+        "ui::html_in_a_chat_message_stays_text",
+        "ui::the_chat_composers_preview_matches_the_message_in_the_feed",
+        "ui::mentions_leave_a_messages_recipients_unchanged"
+      ]
+    },
+    {
+      "id": "CHAT-COMPOSE-1",
+      "area": "web ui",
+      "claim": "In the chat composer, typing @ where a word starts suggests the names a message shows as chips: the peers (online first, each saying whether it is online and whether it is a digital worker) and this agent; typing # suggests the squads and the issues of the plans in Tasks, #N in the linked tracker's repository and owner/repo#N otherwise, found by number or title. Nothing is suggested in an e-mail address, inline code or a fenced block. It is the plan editor's suggestion list (ui/plan-suggest.js, an ARIA combobox) with its sources, reading what is typed with ui/plan-text.js mentionAt: Up and Down choose, Enter, Tab or a click types the choice in with the browser's undo and never sends the message, Esc closes the list, and closed, Enter sends as before. Every text box with Write / Preview (ui/md-preview.js: the chat composer, a sign-off's note, the skill editor and the plan editor's Describe tab) has the Markdown shortcuts, named in aria-keyshortcuts: Ctrl+B and Ctrl+I (Cmd on a Mac) wrap the selection in ** and * and unwrap it again, Ctrl+K makes the selection a link with its address selected to type over, and pasting a web address over selected text makes the text a link to it; each with the browser's undo, leaving other keys, input methods and read-only boxes alone. renderMarkdown shows *italics* and [links](https://...) opening a new tab, built with textContent; only web addresses become links.",
+      "tests": [
+        "ui::typing_at_in_the_chat_composer_suggests_peers_and_agents",
+        "ui::typing_hash_in_the_chat_composer_suggests_squads_and_issues",
+        "ui::choosing_a_chat_suggestion_inserts_it_without_sending_the_message",
+        "ui::ctrl_b_wraps_the_selection_in_bold_marks_in_every_markdown_box",
+        "ui::ctrl_i_wraps_the_selection_in_italic_marks_in_every_markdown_box",
+        "ui::ctrl_k_makes_the_selection_a_markdown_link",
+        "ui::pasting_a_url_over_selected_text_makes_a_link"
+      ]
     }
   ]
 }

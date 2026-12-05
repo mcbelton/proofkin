@@ -1,0 +1,258 @@
+// Write / Preview for the text boxes whose text is shown as Markdown (the chat composer, a
+// sign-off's note, the skill editor and the plan editor's Describe tab): a toggle button
+// above the box shows its text as it will look, rendered by renderMarkdown (ui/markdown.js)
+// the same way as where it is shown later, and back. Ctrl+Shift+P switches while the box or
+// its preview has the focus; switching keeps the text, the cursor and the scroll position.
+// The rest of the Markdown toolbar comes with it, as keys in the box: Ctrl+B and Ctrl+I wrap
+// the selection in ** and * (or unwrap it), Ctrl+K makes it a link, and pasting a web
+// address over selected text makes that text a link to it; each edit is the browser's own,
+// so its undo takes it back.
+// Loaded after markdown.js, before app.js.
+"use strict";
+
+/// How each kind of text is shown, one way for the page and the previews alike.
+const markdownShown = {
+  // A chat message, in its bubble in the feed: what it links (`refs`, as renderMarkdown takes
+  // them) is the page's, its peers' @names and its tracker's issues, and its line breaks show.
+  chat: (text, refs) => mdEl("div", { class: "bubble" }, renderMarkdown(text, { ...refs, breaks: true })),
+  // A sign-off's note, as the audit log shows it ("What the model said").
+  note: (text) => mdEl("div", { class: "md" }, renderMarkdown(text)),
+  // A skill, as View skill shows it: without its front matter.
+  skill: (text) => renderMarkdown(text.replace(/^---[\s\S]*?\n---\n/, "")),
+  // A knowledge topic, as Knowledge shows it: without the mark of where it came from.
+  topic: (text) => renderMarkdown(text.replace(/^<!--.*-->\n/, "")),
+  // A task's text, as its card shows it.
+  task: (text) => mdEl("div", { class: "task-prompt" }, renderMarkdown(text)),
+};
+
+const mdPreview = (() => {
+  const SHORTCUT = "Control+Shift+P";
+  const EMPTY = "Nothing to preview yet: write something first.";
+  // What a preview needs around it to look as its text does where it is shown: a message
+  // in its bubble in the feed, as the peers it goes to see it.
+  const FRAMES = {
+    chat: (node) => mdEl("div", { class: "msg" }, mdEl("div", { class: "msg-body" }, node)),
+  };
+  const boxes = new WeakMap();
+  let made = 0;
+
+  const switchKey = (e) => e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && !e.isComposing
+    && (e.code === "KeyP" || String(e.key).toLowerCase() === "p");
+
+  function draw(c) {
+    const text = c.input.value;
+    const frame = FRAMES[c.shown] ?? ((node) => node);
+    c.preview.replaceChildren(text.trim()
+      ? frame(markdownShown[c.shown](text, c.refs?.()))
+      : mdEl("p", { class: "muted small md-preview-empty", text: EMPTY }));
+  }
+
+  /// Shows the preview (`on`) or the text box, in the same place and size. The text box
+  /// gets back its selection and scroll position as they were; the preview opens as far
+  /// down as the box was. `focus` moves the focus to the one shown.
+  function show(c, on, focus) {
+    if (on === c.on) return;
+    const { input, preview } = c;
+    if (on) {
+      c.caret = [input.selectionStart, input.selectionEnd, input.selectionDirection];
+      c.scroll = [input.scrollTop, input.scrollLeft];
+      const room = input.scrollHeight - input.clientHeight;
+      const share = room > 0 ? input.scrollTop / room : 0;
+      const height = input.offsetHeight;
+      draw(c);
+      preview.style.height = height > 0 ? `${height}px` : "";
+      input.hidden = true;
+      preview.hidden = false;
+      c.on = true;
+      preview.scrollTop = Math.round(share * Math.max(0, preview.scrollHeight - preview.clientHeight));
+      if (focus) preview.focus({ preventScroll: true });
+    } else {
+      preview.hidden = true;
+      input.hidden = false;
+      c.on = false;
+      if (focus) c.focusBox.call(input, { preventScroll: true });
+      const [start, end, direction] = c.caret;
+      input.setSelectionRange(start, end, direction ?? "none");
+      [input.scrollTop, input.scrollLeft] = c.scroll;
+    }
+    c.toggle.setAttribute("aria-pressed", String(on));
+  }
+
+  // ---------- the Markdown shortcuts ----------
+  const KEYS = "Control+B Control+I Control+K";
+  // A web address alone: what renderMarkdown links (http and https only).
+  const ADDRESS = /^https?:\/\/[^\s()<>"]+$/;
+
+  /// The letter of a Markdown shortcut pressed (b, i or k), else null: with Ctrl (Cmd on a
+  /// Mac), without Shift or Alt, not while an input method composes. The letter is the one
+  /// the key types; one that types no Latin letter (another script) counts by its place.
+  function shortcutOf(e) {
+    if (!(e.ctrlKey || e.metaKey) || (e.ctrlKey && e.metaKey) || e.shiftKey || e.altKey || e.isComposing) return null;
+    const key = String(e.key ?? "");
+    const code = String(e.code ?? "");
+    const letter = /^[a-z]$/i.test(key) ? key.toLowerCase() : /^Key[A-Z]$/.test(code) ? code.slice(3).toLowerCase() : null;
+    return ["b", "i", "k"].includes(letter) ? letter : null;
+  }
+
+  /// Replaces [from, to) of the box's text with `text` as the browser's own edit (so its
+  /// undo takes it back), then selects [start, end).
+  function edit(input, from, to, text, start, end) {
+    const before = input.value;
+    const want = before.slice(0, from) + text + before.slice(to);
+    input.setSelectionRange(from, to);
+    const edited = typeof document.execCommand === "function"
+      && document.execCommand(text ? "insertText" : "delete", false, text);
+    if (!edited || input.value !== want) {
+      // Without the browser's editing: the text all the same, and the page hears of it.
+      input.value = want;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    input.setSelectionRange(start, end);
+  }
+
+  /// The selection without the spaces at its ends (a double click takes the one after a word).
+  function selected(input) {
+    const { value } = input;
+    let [a, b] = [input.selectionStart, input.selectionEnd];
+    while (a < b && /\s/.test(value[a])) a++;
+    while (b > a && /\s/.test(value[b - 1])) b--;
+    return [a, b, value.slice(a, b)];
+  }
+
+  // Whether a run of `n` stars is emphasis of `mark`: 1 italic, 2 bold, 3 both.
+  const marks = (n, mark) => (mark.length === 2 ? n === 2 || n === 3 : n === 1 || n === 3);
+
+  /// Ctrl+B (`mark` **) and Ctrl+I (*): wraps the selection in `mark`, or unwraps it when it
+  /// is wrapped so already (the marks around it or at its ends); the words stay selected, so
+  /// pressing it again takes it back. With nothing selected, the marks, the caret between.
+  function emphasize(input, mark) {
+    const { value } = input;
+    const [a, b, text] = selected(input);
+    const n = mark.length;
+    const around = Math.min(/\**$/.exec(value.slice(0, a))[0].length, /^\**/.exec(value.slice(b))[0].length);
+    const ends = Math.min(/^\**/.exec(text)[0].length, /\**$/.exec(text)[0].length);
+    if (marks(around, mark)) edit(input, a - n, b + n, text, a - n, b - n);
+    else if (text.length > 2 * n && /[^*]/.test(text) && marks(ends, mark)) edit(input, a, b, text.slice(n, -n), a, b - 2 * n);
+    else edit(input, a, b, mark + text + mark, a + n, b + n);
+  }
+
+  /// Ctrl+K: makes the selection a link, [text](url) with url selected to type the address
+  /// over; a selected address becomes [](address) and nothing selected [](url), the caret
+  /// where the link's text goes. Text a link's text can't hold (a line break, ]) stays.
+  function link(input) {
+    const [a, b, text] = selected(input);
+    if (/[\n\]]/.test(text)) return;
+    if (!text || ADDRESS.test(text)) edit(input, a, b, `[](${text || "url"})`, a + 1, a + 1);
+    else edit(input, a, b, `[${text}](url)`, a + text.length + 3, a + text.length + 6);
+  }
+
+  /// Pasting a web address over selected text makes the text a link to it, the caret after
+  /// it; true if it did. Over an address, where a link's address goes, or over text a link
+  /// can't hold, the paste is the browser's own.
+  function pasteLink(input, e) {
+    const pasted = String(e.clipboardData?.getData("text/plain") ?? "").trim();
+    if (input.selectionStart === input.selectionEnd || !ADDRESS.test(pasted)) return false;
+    const [a, b, text] = selected(input);
+    if (!text || ADDRESS.test(text) || /[\n\]]/.test(text) || input.value.slice(0, a).endsWith("](")) return false;
+    e.preventDefault();
+    const made = `[${text}](${pasted})`;
+    edit(input, a, b, made, a + made.length, a + made.length);
+    return true;
+  }
+
+  /// The Markdown shortcuts of box `input`.
+  function shortcuts(input) {
+    const named = input.getAttribute("aria-keyshortcuts");
+    input.setAttribute("aria-keyshortcuts", named ? `${named} ${KEYS}` : KEYS);
+    input.addEventListener("keydown", (e) => {
+      const letter = shortcutOf(e);
+      if (!letter || input.readOnly || input.disabled) return;
+      // The browser's own (bookmarks, page info, its search box) don't run.
+      e.preventDefault();
+      if (letter === "k") link(input);
+      else emphasize(input, letter === "b" ? "**" : "*");
+    });
+    input.addEventListener("paste", (e) => {
+      if (!input.readOnly && !input.disabled) pasteLink(input, e);
+    });
+  }
+
+  /// Calls `after` whenever a script sets the box's text (input events come only from
+  /// typing), so the preview never shows other text than the box holds.
+  function watchValue(input, after) {
+    let proto = input;
+    let value = null;
+    while (proto && !(value = Object.getOwnPropertyDescriptor(proto, "value"))) proto = Object.getPrototypeOf(proto);
+    if (!value?.set) return;
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      enumerable: value.enumerable,
+      get() {
+        return value.get.call(this);
+      },
+      set(v) {
+        value.set.call(this, v);
+        after();
+      },
+    });
+  }
+
+  /// Adds the switch to text box `input`, whose text is shown as `shown` (a key of
+  /// markdownShown); `name` says what the text is ("your message"); `refs`, when given, says
+  /// what the text links where it is shown, as the page has it when the preview is drawn.
+  /// The box, its switch and its preview go in a wrapper, in the box's place when it has
+  /// one; returns them.
+  function attach(input, { name, shown, refs }) {
+    if (boxes.has(input)) return boxes.get(input);
+    if (!markdownShown[shown]) throw new Error(`no way to show ${shown} text`);
+    if (!input.id) input.id = `md-box-${++made}`;
+    const toggle = mdEl("button", {
+      type: "button", class: "btn small md-switch", "aria-pressed": "false",
+      "aria-controls": `${input.id}-preview`, "aria-keyshortcuts": SHORTCUT, "aria-label": `Preview ${name}`,
+      title: "Show the text as it will look, or go back to writing it (Ctrl+Shift+P)",
+    }, "Preview");
+    const preview = mdEl("div", {
+      id: `${input.id}-preview`, class: "md-preview", tabindex: "0", role: "region", "aria-label": `Preview of ${name}`,
+    });
+    preview.hidden = true;
+    const box = mdEl("div", { class: "md-box" });
+    if (input.parentNode) input.replaceWith(box);
+    box.append(mdEl("div", { class: "md-switch-bar" }, toggle), input, preview);
+    const c = {
+      input, preview, toggle, box, shown, refs, on: false, caret: [0, 0, "none"], scroll: [0, 0], focusBox: input.focus,
+    };
+    toggle.addEventListener("click", () => show(c, !c.on, false));
+    const onKey = (e) => {
+      if (!switchKey(e)) return;
+      e.preventDefault();
+      show(c, !c.on, true);
+    };
+    input.addEventListener("keydown", onKey);
+    preview.addEventListener("keydown", onKey);
+    shortcuts(input);
+    input.addEventListener("input", () => { if (c.on) draw(c); });
+    watchValue(input, () => {
+      if (!c.on) return;
+      // Emptied (sent or saved): back to writing the next one.
+      if (!input.value) show(c, false, document.activeElement === preview);
+      else draw(c);
+    });
+    // A script focusing the box wants it written in: back from the preview first.
+    input.focus = function focus(options) {
+      show(c, false, false);
+      return c.focusBox.call(this, options);
+    };
+    const controls = {
+      box, toggle, preview,
+      previewing: () => c.on,
+      show: (on, focus = false) => show(c, on, focus),
+    };
+    boxes.set(input, controls);
+    return controls;
+  }
+
+  /// The wrapper of a box with the switch (to hide or place it), else the box itself.
+  const boxOf = (input) => boxes.get(input)?.box ?? input;
+
+  return { attach, boxOf, SHORTCUT, KEYS };
+})();

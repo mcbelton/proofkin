@@ -935,7 +935,7 @@ function feedNode(item) {
       item.self ? null : avatar({ id, key: id ?? item.from }),
       el("div", { class: "msg-body" },
         el("div", { class: "meta" }, item.self ? "You" : from, " · ", el("time", { text: stamp(item.ts) })),
-        el("div", { class: "bubble", text: item.text })));
+        markdownShown.chat(item.text ?? "", chatRefs())));
   }
   const sleepWarning = item.action === "keep-awake-on-battery";
   return el("div", { class: "sys", "data-level": item.level ?? "info" },
@@ -1091,6 +1091,36 @@ function chatName(id) {
   const peer = state.trusted.find((item) => item.id === id);
   const name = peer?.name ?? `Peer ${id.slice(0, 8)}`;
   return id === state.me?.boss ? `${name} (boss)` : name;
+}
+
+/** What a chat message links, as renderMarkdown takes them: the @names this page knows (the
+ * allowlist's names first, then the names connected peers give themselves, then this
+ * agent's), each as a chip in the hue its avatar starts with, and #N as an issue of the
+ * linked tracker. Shown only: who gets a message is its conversation's, whoever it mentions. */
+function chatRefs() {
+  const mentions = new Map();
+  const add = (name, id) => {
+    if (name && id && !mentions.has(name)) mentions.set(name, avatars.design(id).from[0]);
+  };
+  for (const t of state.trusted ?? []) add(t.name, t.id);
+  for (const p of state.peers ?? []) add(p.name, p.id);
+  add(state.me?.name, state.me?.id);
+  return { mentions, issues: tracker?.linked ? tracker.tracker?.repo ?? null : null };
+}
+const chatRefsKey = (refs) => JSON.stringify([refs.issues, [...refs.mentions]]);
+let chatRefsDrawn = null;
+
+/** Draws the messages again when what they link changed (a peer's name came or went, the
+ * tracker was linked or changed), where the conversation was scrolled to. */
+function redrawChats() {
+  const key = chatRefsKey(chatRefs());
+  if (key === chatRefsDrawn) return;
+  chatRefsDrawn = key;
+  const feed = $("#feed");
+  const [top, atBottom] = [feed.scrollTop, feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80];
+  renderFeed();
+  if (!atBottom) feed.scrollTop = top;
+  renderPrivateFeed();
 }
 
 function privateChatAudience() {
@@ -1522,7 +1552,7 @@ function promptNode(t) {
   if (t.pull_request && !t.prompt.trim()) {
     return el("div", { class: "task-prompt muted", text: "Opens the pull request with the work before it, titled as that work" });
   }
-  const text = el("div", { class: "task-prompt" }, renderMarkdown(t.prompt));
+  const text = markdownShown.task(t.prompt);
   const long = t.prompt.split("\n").length > PROMPT_LINES || t.prompt.length > PROMPT_LINES * 80;
   if (!long) return text;
   const open = expandedPrompts.has(t.id);
@@ -2515,10 +2545,12 @@ function renderApprovals() {
   $("#approvals-panel").hidden = !approvals.length;
   $("#approvals-count").textContent = approvals.length;
   list.replaceChildren(...approvals.map((a) => {
-    const note = el("input", {
-      type: "text", class: "approval-note", maxlength: "500", "aria-label": `Note for request ${a.id}`,
+    const note = el("textarea", {
+      rows: "2", class: "approval-note", maxlength: "500", "aria-label": `Note for request ${a.id}`,
       placeholder: a.changes ? "Note (required to ask for changes or reject)" : "Note (required to reject)",
     });
+    // Its note is Markdown: Write / Preview shows it as it will look.
+    const noteBox = mdPreview.attach(note, { name: `the note for request ${a.id}`, shown: "note" }).box;
     const error = el("p", { class: "form-error", role: "alert" });
     // approve: true, "changes" or false (reject).
     const answer = async (how, button) => {
@@ -2559,7 +2591,7 @@ function renderApprovals() {
             ? "Read the decks and design documents, and click through the prototype, before you answer"
             : "Click through the UX prototype before you answer",
         })) : null,
-      note,
+      noteBox,
       error,
       el("div", { class: "approval-actions" },
         el("button", { type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
@@ -3691,6 +3723,25 @@ function lookedUpIssues() {
   return new Map(issues.map((i) => [i.url, i]));
 }
 
+/// What the chat composer suggests as a message is typed (plan-text.js mentionAt says where
+/// @ or # is typed), from the plan's text boxes' sources: after @ the peers (online first)
+/// and this agent, the names a message shows as chips; after # the squads and the issues of
+/// the plans in Tasks, #N in the linked tracker's repository, where #N links. Shown only:
+/// who gets a message is its conversation's, whoever it mentions.
+const CHAT_SUGGEST_SOURCES = {
+  mention: (typing, text) => planSuggestions()?.messageChoices(
+    PLAN_SUGGEST_SOURCES.target(typing, text),
+    planSuggestions()?.issueChoices(state, { repo: chatRefs().issues, titles: lookedUpIssues() }),
+    {
+      me: state.me?.name ?? null,
+      worker: (name) => {
+        const known = [...(state.peers ?? []), ...(state.trusted ?? [])].find((p) => p.name === name);
+        return Boolean(known?.id) && agentKind(known.id) === "worker";
+      },
+    },
+  ) ?? [],
+};
+
 /// A button that makes one of the plan check's fixes in the plan `input` (the composer
 /// or the plan editor), then checks the plan again into `box`.
 function fixButton(f, input, box) {
@@ -4568,7 +4619,7 @@ async function openSkill(name) {
   try {
     const res = await api(`/api/skills/${encodeURIComponent(name)}`);
     runDialogFor(`Skill: ${name}`);
-    $("#run-report").replaceChildren(renderMarkdown(res.text.replace(/^---[\s\S]*?\n---\n/, "")));
+    $("#run-report").replaceChildren(markdownShown.skill(res.text));
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
@@ -4623,7 +4674,7 @@ async function openTopic(topic) {
     const res = await api(`/api/kb/${encodeURIComponent(topic)}`);
     runDialogFor(`Knowledge: ${topic}`);
     if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
-    else $("#run-report").replaceChildren(renderMarkdown(res.text.replace(/^<!--.*-->\n/, "")));
+    else $("#run-report").replaceChildren(markdownShown.topic(res.text));
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
@@ -5378,6 +5429,8 @@ async function signOutWorkiq() {
 let tracker = null;
 async function loadTracker() {
   tracker = await api("/api/tracker");
+  // Messages link #N to the tracker's issues.
+  redrawChats();
   trackRepoLookups.clear();
   planTrack.sync();
   editorTrack.sync();
@@ -5703,7 +5756,7 @@ function auditNote(e) {
   const key = `${e.ts_ms}:${e.task_id}`;
   const details = el("details", { class: "audit-note", open: openAuditNotes.has(key) || undefined },
     el("summary", { text: "What the model said" }),
-    el("div", { class: "md" }, renderMarkdown(e.approval_note)));
+    markdownShown.note(e.approval_note));
   details.addEventListener("toggle", () => {
     if (details.open) openAuditNotes.add(key); else openAuditNotes.delete(key);
   });
@@ -5934,7 +5987,8 @@ function updateComposer() {
   $("#chat-label").hidden = !chatting;
   $("#chat-label").textContent = asking ? "Question" : "Message";
   const chatInput = $("#chat-input");
-  chatInput.hidden = !chatting;
+  // Its wrapper, with the Write / Preview switch, so the preview never shows outside chat.
+  mdPreview.boxOf(chatInput).hidden = !chatting;
   chatInput.readOnly = composerBusy;
   chatInput.placeholder = asking ? "Write a question…"
     : chat.active === "all" ? "Message all connected peers…" : "Write a private message…";
@@ -6609,6 +6663,7 @@ function connectEvents() {
       renderMe();
       renderTaskOptions();
       renderPlanDraftModels();
+      redrawChats();
     }
     else if (msg.type === "peers") {
       state.peers = msg.peers;
@@ -6618,6 +6673,7 @@ function connectEvents() {
       renderPeers();
       renderSquads();
       renderWorkers();
+      redrawChats();
     }
   };
   source.onerror = () => {
@@ -6635,6 +6691,14 @@ function connectEvents() {
 }
 
 // ---------- wiring ----------
+/// Write / Preview (ui/md-preview.js) for the page's text boxes whose text is shown as
+/// Markdown; a sign-off's note gets it in renderApprovals, a skill in buildSkillsPanel.
+function markdownBoxes() {
+  mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs });
+  mdPreview.attach($("#plan-draft-goal"), { name: "what the plan should do", shown: "task" });
+  mdPreview.attach($("#plan-draft-note"), { name: "what should change", shown: "task" });
+}
+
 async function startSession() {
   const failed = await signIn;
   if (authLost) {
@@ -6658,6 +6722,9 @@ async function startSession() {
 
 function init() {
   applyTheme();
+  markdownBoxes();
+  // @ and # suggest as a message is typed, in the box with its switch (ui/plan-suggest.js).
+  planSuggestions()?.on($("#chat-input"), true, CHAT_SUGGEST_SOURCES, { prose: true });
   $("#update-reload").addEventListener("click", reloadUpdatedUi);
   $("#session-form").addEventListener("submit", openNewLink);
   $("#session-link").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
