@@ -11,9 +11,10 @@
 //! [`StandIn::judge`]); then the model routes it to a topic and answers from that topic alone,
 //! with its sources, or the stand-in takes a message (see [`StandIn::respond`]). Every reply
 //! carries the label (see [`StandIn::reply`]), and `proofkin standin ask` tries a question
-//! (see [`StandIn::ask_with_model`]), keeping nothing. The log keeps each question from Teams
-//! or a peer that the stand-in decided, and the queue the taken messages waiting for the owner,
-//! for the retention period the owner sets (see [`log`]). Nothing answers in Teams yet: the
+//! (see [`StandIn::ask_with_model`]), keeping nothing. Peers and agents ask it over MCP and A2A
+//! (see [`peers`]). The log keeps each question from Teams or a peer that the stand-in decided,
+//! and the queue the taken messages waiting for the owner, for the retention period the owner
+//! sets (see [`log`]). Nothing answers in Teams yet: the
 //! Teams side comes with later items. Fields this version doesn't know (`channels`,
 //! `status_message`, and those inside `topics`, `audience`, `escalation` and `limits`) are kept
 //! as they are when the file changes. With `away auto`, the owner counts as away while their
@@ -42,6 +43,7 @@ use crate::workiq::content::UNKNOWN;
 
 pub mod away;
 pub mod log;
+pub mod peers;
 
 /// The configuration's file in the profile's folder.
 pub const FILE: &str = "standin.json";

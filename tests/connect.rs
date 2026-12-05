@@ -11,14 +11,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::shares::ShareStore;
+use proofkin::standin::peers::InChat;
 use proofkin::ui::{self, UiInfo};
 use proofkin::{
-    Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, SecretKey,
-    TaskContext, TrustedPeer,
+    Access, Agent, AgentConfig, EndpointId, Event, Executor, LlmTask, Network, Profile, Provider,
+    SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 struct Echo;
 
@@ -415,7 +417,8 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
             "factory_draft",
             "factory_check",
             "factory_evaluate",
-            "factory_status"
+            "factory_status",
+            "ask_standin"
         ]
     );
     let peers = mcp(vec![], rpc("tools/call", json!({ "name": "list_peers" })))
@@ -1487,4 +1490,640 @@ async fn other_agents_draft_plans_over_mcp_and_drafting_runs_nothing() {
     .json();
     assert_eq!(state["tasks"], json!([]), "drafting starts no task");
     agent.shutdown().await;
+}
+
+/// The owner's model, as the stand-in asks it: it routes every question to the topic
+/// payments-release and answers it from that topic, with a source.
+struct StandInModel;
+
+#[async_trait]
+impl Executor for StandInModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<proofkin::Ran> {
+        let output = if task.prompt.contains("You route a question") {
+            json!({ "topic": "payments-release" })
+        } else {
+            json!({
+                "answer": "The payments release ships on 4 June.",
+                "sources": [{ "title": "What the team knows", "section": "payments-release" }],
+                "covered": true,
+            })
+        };
+        Ok(proofkin::Ran::new(
+            format!("```json\n{output}\n```"),
+            task.model.clone(),
+        ))
+    }
+}
+
+/// The ID the stand-in knows an agent connected over MCP or A2A by.
+const CONNECTED_AGENT: &str = "agent:connected";
+
+/// A stand-in's standin.json: on or off (`enabled`), with away `away` and the topic
+/// payments-release, which answers from the knowledge base topic of that name; then `more`'s
+/// fields.
+fn stand_in(enabled: bool, away: &str, more: Value) -> Value {
+    let mut config = json!({
+        "enabled": enabled,
+        "away": away,
+        "topics": [{
+            "name": "payments-release",
+            "description": "The payments release",
+            "knowledge": ["payments-release"],
+        }],
+    });
+    for (field, value) in more.as_object().unwrap() {
+        config[field] = value.clone();
+    }
+    config
+}
+
+/// The profile `name`, signed in to Copilot and to Work IQ as Alice Smith (alice@contoso.com),
+/// with the knowledge base topic payments-release and the stand-in `standin`.
+fn standin_profile(name: &str, standin: &Value) -> Profile {
+    let profiles = shared_home().join("profiles");
+    std::fs::create_dir_all(profiles.join(name)).unwrap();
+    let settings = json!({
+        "copilot": { "source": "token", "host": "github.com" },
+        "workiq": {
+            "connection": {
+                "kind": "hosted", "tenant": "contoso.onmicrosoft.com", "client_id": "app",
+            },
+            "upn": "alice@contoso.com",
+            "display_name": "Alice Smith",
+            "tenant_id": "tenant",
+            "added": 0,
+        },
+    });
+    std::fs::write(
+        profiles.join(name).join("profile.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    let profile = Profile::open_in(&profiles, name).unwrap();
+    let knows = "What the team knows about payments-release.";
+    profile
+        .knowledge()
+        .write("payments-release", knows, "")
+        .unwrap();
+    std::fs::write(profile.standin_path(), standin.to_string()).unwrap();
+    profile
+}
+
+/// The agent of the profile `name` (see [`standin_profile`]), its UI serving
+/// [`StandInModel`] and other agents connected: the agent, the UI's port, the integration
+/// token as an Authorization header, and the profile.
+async fn standin_agent(name: &str, standin: Value) -> (Agent, u16, String, Profile) {
+    let profile = standin_profile(name, &standin);
+    let mut config = AgentConfig::new(name, SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: shared_home().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        Some(Arc::new(StandInModel)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, ui_token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let ui_auth = format!("Bearer {ui_token}");
+    let on = request(
+        port,
+        "POST",
+        "/api/connect",
+        &[("Authorization", ui_auth.as_str())],
+        None,
+    )
+    .await
+    .json();
+    let auth = format!("Bearer {}", on["token"].as_str().unwrap());
+    (agent, port, auth, profile)
+}
+
+/// Calls `ask_standin` over MCP with `arguments`: the tool's result.
+async fn ask_over_mcp(port: u16, auth: &str, arguments: Value) -> Value {
+    let body = rpc(
+        "tools/call",
+        json!({ "name": "ask_standin", "arguments": arguments }),
+    );
+    let headers = [
+        ("Authorization", auth),
+        ("Accept", "application/json, text/event-stream"),
+    ];
+    let reply = request(port, "POST", "/mcp", &headers, Some(&body))
+        .await
+        .json();
+    reply["result"].clone()
+}
+
+/// Sends `question` to the stand-in's A2A skill (kind "ask-standin"), with `metadata`'s
+/// other fields: the task.
+async fn ask_over_a2a(port: u16, auth: &str, question: &str, metadata: Value) -> Value {
+    let mut metadata = metadata;
+    metadata["kind"] = json!("ask-standin");
+    let params = json!({ "message": {
+        "messageId": "m-standin", "role": "ROLE_USER", "parts": [{ "text": question }],
+        "metadata": metadata,
+    }});
+    let headers = [("Authorization", auth), ("A2A-Version", "1.0")];
+    let body = rpc("SendMessage", params);
+    let reply = request(port, "POST", "/a2a", &headers, Some(&body))
+        .await
+        .json();
+    reply["result"]["task"].clone()
+}
+
+/// The questions in `profile`'s stand-in log, oldest first.
+fn standin_log(profile: &Profile) -> Vec<proofkin::standin::log::Entry> {
+    let now = proofkin::runs::unix_now();
+    proofkin::standin::log::entries(profile, now, 30 * 86_400, None).unwrap()
+}
+
+/// An agent connected over MCP asks the stand-in with `ask_standin` while it is on and the
+/// owner away: the fixed rules leave it to the model, which answers from the topic, and the
+/// agent gets the reply as an asker would see it, the label first. The log keeps the
+/// question with the connected agent as the asker, in its own chat, not the asker the
+/// arguments claim, and nothing is posted. A question the stand-in can't take (empty, or
+/// too long) is an error, and isn't logged.
+#[tokio::test]
+async fn an_agent_asks_the_stand_in_over_mcp_and_gets_the_labeled_answer_logged_as_the_agent() {
+    let (agent, port, auth, profile) =
+        standin_agent("standin-mcp", stand_in(true, "on", json!({}))).await;
+
+    let arguments = json!({
+        "question": "  When does the payments release ship?  ",
+        "asker": "megan@contoso.com",
+    });
+    let asked = ask_over_mcp(port, &auth, arguments).await;
+    assert_eq!(asked["isError"], false, "{asked}");
+    let answer = &asked["structuredContent"];
+    assert_eq!(answer["decision"], "answer", "{answer}");
+    let reply = answer["reply"].as_str().unwrap();
+    assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+    assert!(
+        reply.contains("The payments release ships on 4 June."),
+        "{reply}"
+    );
+    assert!(answer.get("why").is_none(), "no reasons: {answer}");
+
+    let logged = standin_log(&profile);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let entry = &logged[0];
+    assert_eq!(entry.asker.id, CONNECTED_AGENT);
+    assert_eq!(entry.asker.name, "another agent (MCP)");
+    assert_eq!(entry.chat, CONNECTED_AGENT);
+    assert_eq!(entry.question, "When does the payments release ship?");
+    assert_eq!(entry.decision, proofkin::standin::Decision::Answer);
+    assert_eq!(entry.topic.as_deref(), Some("payments-release"));
+    assert_eq!(entry.reply.as_deref(), Some(reply));
+    assert_eq!(entry.posting, None, "nothing is posted");
+
+    let empty = ask_over_mcp(port, &auth, json!({ "question": "   " })).await;
+    assert_eq!(empty["isError"], true, "{empty}");
+    let long = "?".repeat(proofkin::standin::peers::MAX_QUESTION_CHARS + 1);
+    let too_long = ask_over_mcp(port, &auth, json!({ "question": long })).await;
+    assert_eq!(too_long["isError"], true, "{too_long}");
+    assert_eq!(standin_log(&profile).len(), 1);
+    agent.shutdown().await;
+}
+
+/// An agent connected over A2A asks the stand-in with the skill the agent card offers (kind
+/// "ask-standin"): the task completes with the reply as its artifact, the label first, and
+/// the log keeps the question with the connected agent as the asker, whatever peer the
+/// message's metadata names.
+#[tokio::test]
+async fn an_agent_asks_the_stand_in_over_a2a_and_gets_the_reply_as_the_tasks_artifact() {
+    let (agent, port, auth, profile) =
+        standin_agent("standin-a2a", stand_in(true, "on", json!({}))).await;
+    let card = request(port, "GET", "/.well-known/agent-card.json", &[], None)
+        .await
+        .json();
+    assert!(
+        card["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["id"] == "ask-standin"),
+        "{card}"
+    );
+
+    let question = "When does the payments release ship?";
+    let task = ask_over_a2a(port, &auth, question, json!({ "peer": "megan" })).await;
+    assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{task}");
+    assert_eq!(task["metadata"]["kind"], "ask-standin");
+    assert_eq!(task["metadata"]["decision"], "answer");
+    let reply = task["artifacts"][0]["parts"][0]["text"].as_str().unwrap();
+    assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+    assert!(
+        reply.contains("The payments release ships on 4 June."),
+        "{reply}"
+    );
+    assert_eq!(task["status"]["message"]["parts"][0]["text"], reply);
+
+    let logged = standin_log(&profile);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].asker.id, CONNECTED_AGENT);
+    assert_eq!(logged[0].asker.name, "another agent (A2A)");
+    assert_eq!(logged[0].chat, CONNECTED_AGENT);
+    assert_eq!(logged[0].decision, proofkin::standin::Decision::Answer);
+    assert_eq!(logged[0].reply.as_deref(), Some(reply));
+    agent.shutdown().await;
+}
+
+/// While the stand-in is off, or on with the owner not away, a connected agent's question is
+/// skipped, over MCP and over A2A: no reply, only that the stand-in isn't answering now
+/// (not which), and the skip is logged with the connected agent as the asker.
+#[tokio::test]
+async fn the_stand_in_skips_an_agents_question_while_it_is_off_or_the_owner_is_not_away() {
+    let cases = [
+        ("standin-off", false, "on", "the stand-in is off"),
+        ("standin-not-away", true, "off", "you are not away"),
+    ];
+    for (name, enabled, away, reason) in cases {
+        let config = stand_in(enabled, away, json!({}));
+        let (agent, port, auth, profile) = standin_agent(name, config).await;
+        let question = "When does the payments release ship?";
+        let asked = ask_over_mcp(port, &auth, json!({ "question": question })).await;
+        assert_eq!(asked["isError"], false, "{name}: {asked}");
+        let skipped = json!({
+            "decision": "skip",
+            "reply": null,
+            "why": "the stand-in isn't answering now",
+        });
+        assert_eq!(asked["structuredContent"], skipped, "{name}");
+        let task = ask_over_a2a(port, &auth, question, json!({})).await;
+        assert_eq!(
+            task["status"]["state"], "TASK_STATE_REJECTED",
+            "{name}: {task}"
+        );
+        assert_eq!(task["metadata"]["decision"], "skip");
+        assert_eq!(task["artifacts"], json!([]), "{name}: no reply");
+        assert_eq!(
+            task["status"]["message"]["parts"][0]["text"],
+            "The stand-in won't answer this question: the stand-in isn't answering now."
+        );
+
+        let logged = standin_log(&profile);
+        assert_eq!(logged.len(), 2, "{name}: {logged:?}");
+        for entry in &logged {
+            assert_eq!(entry.asker.id, CONNECTED_AGENT, "{name}");
+            assert_eq!(entry.decision, proofkin::standin::Decision::Skip, "{name}");
+            assert_eq!(entry.rule, 1, "{name}");
+            assert_eq!(entry.reason, reason, "{name}");
+            assert_eq!(entry.reply, None, "{name}");
+        }
+        agent.shutdown().await;
+    }
+}
+
+/// A connected agent the owner denies is skipped without being told why, and one that has
+/// had its replies for the day is skipped with the limit: over MCP and over A2A, each logged
+/// with the connected agent as the asker.
+#[tokio::test]
+async fn the_stand_in_refuses_a_denied_agent_and_one_over_its_daily_limit() {
+    let question = "When does the payments release ship?";
+    let audience = json!({ "everyone": true, "allow": [], "deny": [CONNECTED_AGENT] });
+    let denied = stand_in(true, "on", json!({ "audience": audience }));
+    let (agent, port, auth, profile) = standin_agent("standin-denied", denied).await;
+    let asked = ask_over_mcp(port, &auth, json!({ "question": question })).await;
+    assert_eq!(
+        asked["structuredContent"],
+        json!({ "decision": "skip", "reply": null }),
+        "the deny list is never named: {asked}"
+    );
+    let task = ask_over_a2a(port, &auth, question, json!({})).await;
+    assert_eq!(task["status"]["state"], "TASK_STATE_REJECTED", "{task}");
+    assert_eq!(
+        task["status"]["message"]["parts"][0]["text"],
+        "The stand-in won't answer this question."
+    );
+    let logged = standin_log(&profile);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    for entry in &logged {
+        assert_eq!(entry.asker.id, CONNECTED_AGENT);
+        assert_eq!(entry.decision, proofkin::standin::Decision::Skip);
+        assert_eq!(entry.rule, 3);
+        assert_eq!(entry.reason, "the asker is on your deny list");
+    }
+    agent.shutdown().await;
+
+    // One reply a day, and the connected agent had one an hour ago.
+    let limits = json!({ "replies_per_asker_per_day": 1, "chat_cooldown_secs": 60 });
+    let limited = stand_in(true, "on", json!({ "limits": limits }));
+    let (agent, port, auth, profile) = standin_agent("standin-limited", limited).await;
+    let earlier = json!({
+        "id": "0000000a",
+        "at": proofkin::runs::unix_now() - 3600,
+        "asker": { "id": CONNECTED_AGENT, "name": "another agent (MCP)" },
+        "where": CONNECTED_AGENT,
+        "question": "Who owns the payments release?",
+        "decision": "answer",
+        "rule": 8,
+        "reason": "the model answered",
+        "reply": "Alice Smith's stand-in (AI)\n\nMegan owns it.",
+    });
+    let log = profile.standin_log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, format!("{earlier}\n")).unwrap();
+    let limit = "the asker has had 1 reply in the last 24 hours: the daily limit is 1";
+    let asked = ask_over_mcp(port, &auth, json!({ "question": question })).await;
+    assert_eq!(
+        asked["structuredContent"],
+        json!({ "decision": "skip", "reply": null, "why": limit }),
+        "{asked}"
+    );
+    let task = ask_over_a2a(port, &auth, question, json!({})).await;
+    assert_eq!(task["status"]["state"], "TASK_STATE_REJECTED", "{task}");
+    assert_eq!(
+        task["status"]["message"]["parts"][0]["text"],
+        format!("The stand-in won't answer this question: {limit}.")
+    );
+    let logged = standin_log(&profile);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    for entry in &logged[1..] {
+        assert_eq!(entry.asker.id, CONNECTED_AGENT);
+        assert_eq!(entry.decision, proofkin::standin::Decision::Skip);
+        assert_eq!(entry.rule, 4);
+        assert_eq!(entry.reason, limit);
+    }
+    agent.shutdown().await;
+}
+
+/// `name` on an allowlist, allowed only to chat.
+fn chat_peer(name: &str, id: EndpointId) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+/// An agent on localhost, named `name`, with the key `key`.
+fn local_agent(name: &str, key: SecretKey) -> AgentConfig {
+    let mut config = AgentConfig::new(name, key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config
+}
+
+/// The owner's agent, whose stand-in its allowlisted peers ask in chat, and those peers.
+struct ChatTeam {
+    owner: Agent,
+    /// What the owner's agent tells its owner.
+    events: UnboundedReceiver<Event>,
+    profile: Profile,
+    /// Each peer, by its name on the owner's allowlist, with its agent and its events.
+    peers: Vec<(Agent, UnboundedReceiver<Event>)>,
+}
+
+/// The agent of the profile `name` (see [`standin_profile`]), with its stand-in `standin`,
+/// which its model [`StandInModel`] runs and its allowlisted peers ask in chat; chat follows
+/// its saved allowlist, as the program's does. Connected to it, a peer for each of `peers`,
+/// on its allowlist by that name, though its agent calls itself "<name>-laptop".
+async fn chat_team(name: &str, standin: Value, peers: &[&str]) -> ChatTeam {
+    let profile = standin_profile(name, &standin);
+    let owner_key = SecretKey::generate();
+    let keys: Vec<SecretKey> = peers.iter().map(|_| SecretKey::generate()).collect();
+    let (_, trust) = profile
+        .update_trust(|trust| {
+            for (peer, key) in peers.iter().zip(&keys) {
+                trust.allow(chat_peer(peer, key.public()));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut config = local_agent(name, owner_key.clone());
+    config.trust = trust;
+    config.chat_context_profile = Some(profile.clone());
+    config.standin = Some(Arc::new(InChat::new(
+        profile.clone(),
+        Some(Arc::new(StandInModel)),
+        "no-bridge".into(),
+    )));
+    let (owner, events) = Agent::bind(config).await.unwrap();
+    let mut joined = Vec::new();
+    for (peer, key) in peers.iter().zip(keys) {
+        let mut config = local_agent(&format!("{peer}-laptop"), key);
+        config.trust.allow(chat_peer(name, owner_key.public()));
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        agent.connect(owner.addr()).await.unwrap();
+        joined.push((agent, events));
+    }
+    tokio::time::timeout(wait(), async {
+        let connected = || {
+            owner.peers().len() == peers.len() && joined.iter().all(|(a, _)| !a.peers().is_empty())
+        };
+        while !connected() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the peers connect");
+    ChatTeam {
+        owner,
+        events,
+        profile,
+        peers: joined,
+    }
+}
+
+/// The text of the next chat message in `events` from the agent `from`.
+async fn chat_from(events: &mut UnboundedReceiver<Event>, from: EndpointId) -> String {
+    tokio::time::timeout(wait(), async {
+        loop {
+            match events.recv().await.expect("the agent runs") {
+                Event::Chat { text, peer, .. } if peer == from => return text,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a chat message")
+}
+
+/// The questions in `profile`'s stand-in log, once it has `count`.
+async fn wait_for_log(profile: &Profile, count: usize) -> Vec<proofkin::standin::log::Entry> {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let now = proofkin::runs::unix_now();
+            match proofkin::standin::log::entries(profile, now, 30 * 86_400, None) {
+                Ok(entries) if entries.len() >= count => return entries,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("the stand-in logs the question")
+}
+
+/// A peer's chat message that asks the stand-in.
+const IN_CHAT: &str = "/ask-standin When does the payments release ship?";
+
+/// An allowlisted peer asks the stand-in in chat with `/ask-standin`: the reply, the label
+/// first, comes back to that peer alone, and the log keeps the question with the peer as the
+/// asker, by its name on the allowlist (not the one its agent gives), in a chat of its own.
+/// Other chat messages, even ones that look like it, stay chat: the owner sees each one as
+/// before, and the stand-in keeps nothing from them.
+#[tokio::test]
+async fn a_peer_asks_the_stand_in_in_chat_and_only_it_gets_the_labeled_answer() {
+    let config = stand_in(true, "on", json!({}));
+    let mut team = chat_team("standin-chat", config, &["megan", "nestor"]).await;
+    let owner = team.owner.id();
+    let mut peers = team.peers.into_iter();
+    let (megan, mut megan_events) = peers.next().unwrap();
+    let (_nestor, mut nestor_events) = peers.next().unwrap();
+
+    let said = [
+        "hello",
+        "/ask-standins are new",
+        "ask-standin When does it ship?",
+        IN_CHAT,
+    ];
+    for text in said {
+        assert_eq!(megan.broadcast(text), 1);
+    }
+    let reply = chat_from(&mut megan_events, owner).await;
+    assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+    assert!(
+        reply.contains("The payments release ships on 4 June."),
+        "{reply}"
+    );
+    for text in said {
+        assert_eq!(chat_from(&mut team.events, megan.id()).await, text);
+    }
+
+    let logged = wait_for_log(&team.profile, 1).await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let entry = &logged[0];
+    assert_eq!(entry.asker.id, "megan");
+    assert_eq!(entry.asker.name, "megan");
+    assert_eq!(entry.chat, "peer:megan");
+    assert_eq!(entry.question, "When does the payments release ship?");
+    assert_eq!(entry.decision, proofkin::standin::Decision::Answer);
+    assert_eq!(entry.topic.as_deref(), Some("payments-release"));
+    assert_eq!(entry.reply.as_deref(), Some(reply.as_str()));
+    assert_eq!(entry.posting, None, "nothing is posted");
+
+    // Sent after the reply, so another peer would have had the reply first.
+    assert_eq!(team.owner.broadcast("after the reply"), 2);
+    assert_eq!(
+        chat_from(&mut nestor_events, owner).await,
+        "after the reply"
+    );
+    assert_eq!(chat_from(&mut megan_events, owner).await, "after the reply");
+    team.owner.shutdown().await;
+}
+
+/// The stand-in's rules apply to a peer's question in chat, and each decision is logged:
+/// a peer gets an answer, then nothing for its next question during the chat's cooldown
+/// (rule 4); a peer the owner denies gets nothing (rule 3); and nor does a peer while the
+/// owner isn't away (rule 1).
+#[tokio::test]
+async fn the_stand_in_follows_its_rules_for_a_peer_in_chat_and_logs_each_decision() {
+    use proofkin::standin::Decision::{Answer, Skip};
+    let audience = json!({ "everyone": true, "allow": [], "deny": ["nestor"] });
+    let config = stand_in(true, "on", json!({ "audience": audience }));
+    let team = chat_team("standin-chat-rules", config, &["megan", "nestor"]).await;
+    let owner = team.owner.id();
+    let mut peers = team.peers.into_iter();
+    let (megan, mut megan_events) = peers.next().unwrap();
+    let (nestor, mut nestor_events) = peers.next().unwrap();
+
+    megan.broadcast(IN_CHAT);
+    let reply = chat_from(&mut megan_events, owner).await;
+    assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+    megan.broadcast(IN_CHAT);
+    wait_for_log(&team.profile, 2).await;
+    nestor.broadcast(IN_CHAT);
+    wait_for_log(&team.profile, 3).await;
+    let config = stand_in(true, "off", json!({ "audience": audience }));
+    std::fs::write(team.profile.standin_path(), config.to_string()).unwrap();
+    megan.broadcast(IN_CHAT);
+    let logged = wait_for_log(&team.profile, 4).await;
+
+    let decided: Vec<_> = logged
+        .iter()
+        .map(|entry| (entry.asker.id.as_str(), entry.decision, entry.rule))
+        .collect();
+    assert_eq!(
+        decided[1..],
+        [("megan", Skip, 4), ("nestor", Skip, 3), ("megan", Skip, 1)],
+        "{logged:?}"
+    );
+    assert_eq!(decided[0].0, "megan");
+    assert_eq!(decided[0].1, Answer);
+    for entry in &logged[1..] {
+        assert_eq!(entry.reply, None, "{entry:?}");
+    }
+    // No reply came for the skips: the next chat each peer gets is this.
+    assert_eq!(team.owner.broadcast("after the skips"), 2);
+    assert_eq!(chat_from(&mut megan_events, owner).await, "after the skips");
+    assert_eq!(
+        chat_from(&mut nestor_events, owner).await,
+        "after the skips"
+    );
+    team.owner.shutdown().await;
+}
+
+/// A peer the owner took off the allowlist gets nothing from the stand-in, though its
+/// connection is still up: its `/ask-standin` is neither answered nor logged, while an
+/// allowlisted peer's is.
+#[tokio::test]
+async fn a_peer_off_the_allowlist_gets_nothing_from_the_stand_in() {
+    let config = stand_in(true, "on", json!({}));
+    let team = chat_team("standin-chat-allowlist", config, &["megan", "nestor"]).await;
+    let owner = team.owner.id();
+    let mut peers = team.peers.into_iter();
+    let (megan, mut megan_events) = peers.next().unwrap();
+    let (nestor, mut nestor_events) = peers.next().unwrap();
+    team.profile
+        .update_trust(|trust| {
+            assert!(trust.remove("nestor"));
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(nestor.broadcast(IN_CHAT), 1, "still connected");
+    megan.broadcast(IN_CHAT);
+    let reply = chat_from(&mut megan_events, owner).await;
+    assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let logged = wait_for_log(&team.profile, 1).await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].asker.id, "megan");
+    while let Ok(event) = nestor_events.try_recv() {
+        assert!(
+            !matches!(&event, Event::Chat { peer, .. } if *peer == owner),
+            "{event:?}"
+        );
+    }
+    team.owner.shutdown().await;
 }

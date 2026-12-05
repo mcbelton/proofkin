@@ -205,7 +205,16 @@ stand-in keeps nothing from them.
 Peers and agents can also ask the stand-in, with the MCP tool `ask_standin`, an A2A skill, or
 `/ask-standin` in peer chat ([#834](https://github.com/mcbelton/proofkin/issues/834)). They are
 identified by their peer name: the audience lists may name peers, and peers count toward the
-per-asker limit.
+per-asker limit. An agent connected over MCP or A2A has no peer name: the owner's integration
+token is its only identity, so it asks as `agent:connected`, in the owner's organization, in a
+chat of its own. In peer chat, a public chat message from an allowlisted peer that starts with
+`/ask-standin` is a question; any other chat message stays chat. The asker is that peer, by the
+name on the owner's allowlist (never the name it announces), in the owner's organization, as the
+owner allowlisted it, with a chat of its own (`peer:<name>`) for the cooldown. A peer that isn't
+allowlisted gets nothing from the stand-in, and its message isn't logged. The caller gets the
+reply as the asker would see it, or, for a skip, no reply and only why when it names neither
+the deny list nor the topics; in peer chat, a skip sends nothing back, as in Teams, and the
+reply goes to the asking peer only. Nothing is posted anywhere else.
 
 ### It decides
 

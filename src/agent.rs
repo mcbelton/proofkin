@@ -390,6 +390,9 @@ pub struct AgentConfig {
     /// What its owner publishes from their factory: each peer's catalog, and the bundles
     /// peers import (see [`crate::factory::catalog`]). None: it publishes nothing.
     pub publisher: Option<Arc<dyn crate::factory::catalog::Publisher>>,
+    /// The stand-in its allowlisted peers ask in peer chat with `/ask-standin <question>`
+    /// (see [`crate::standin::peers::InChat`]). None: such a message is only chat.
+    pub standin: Option<Arc<crate::standin::peers::InChat>>,
 }
 
 impl AgentConfig {
@@ -431,6 +434,7 @@ impl AgentConfig {
             owner_id: None,
             deployed: None,
             publisher: None,
+            standin: None,
         }
     }
 }
@@ -1480,6 +1484,8 @@ struct Inner {
     events: mpsc::UnboundedSender<Event>,
     private_chat: bool,
     chat_context_profile: Option<crate::profile::Profile>,
+    /// The stand-in allowlisted peers ask in peer chat (see [`Inner::ask_standin`]).
+    standin: Option<Arc<crate::standin::peers::InChat>>,
     context_serve_timeout: Duration,
     context_slots: Arc<Semaphore>,
     #[cfg(test)]
@@ -1649,6 +1655,7 @@ impl Agent {
             events,
             private_chat: config.private_chat,
             chat_context_profile: config.chat_context_profile,
+            standin: config.standin,
             context_serve_timeout,
             context_slots: Arc::new(Semaphore::new(8)),
             #[cfg(test)]
@@ -3779,6 +3786,54 @@ impl Inner {
                 let _ = self
                     .events
                     .send(Event::PrivateChat(PrivateChat::new(from, recipients, text)));
+            }
+        });
+    }
+
+    /// Asks the stand-in `question`, from the allowlisted peer `from`'s `/ask-standin` chat
+    /// message (see [`crate::standin::peers::InChat`]), when this agent has one. The asker
+    /// is the peer by its name on the allowlist, never the name its messages give. The
+    /// reply goes to that peer alone, as a chat message; a skip, or a question the stand-in
+    /// can't take, sends nothing.
+    fn ask_standin(self: &Arc<Self>, from: EndpointId, question: String) {
+        let Some(standin) = self.standin.clone() else {
+            return;
+        };
+        // The saved allowlist's name, as the owner's audience lists use it, when there is one.
+        let saved = self
+            .chat_context_profile
+            .as_ref()
+            .and_then(|p| p.trust().ok());
+        let name = match saved {
+            Some(saved) => saved.get(&from).map(|p| p.name.clone()),
+            None => self
+                .trust
+                .lock()
+                .unwrap()
+                .get(&from)
+                .map(|p| p.name.clone()),
+        };
+        let Some(name) = name else {
+            return;
+        };
+        let inner = self.clone();
+        tokio::spawn(async move {
+            let asked = match standin.ask(&name, &question).await {
+                Ok(asked) => asked,
+                Err(error) => {
+                    eprintln!("the stand-in couldn't take {name}'s question: {error:#}");
+                    return;
+                }
+            };
+            let Some(text) = asked.reply else {
+                return;
+            };
+            let reply = Message::Chat {
+                from: inner.name.clone(),
+                text,
+            };
+            if let Some(peer) = inner.peers.lock().unwrap().get(&from) {
+                let _ = peer.tx.send(reply);
             }
         });
     }
@@ -9044,15 +9099,23 @@ async fn run_connection(
             }
             match message {
                 Message::Goodbye => break,
-                Message::Chat { from, text } => inner.with_chat_allowlist(|allowed| {
-                    if allowed(&peer_id) {
-                        let _ = inner.events.send(Event::Chat {
-                            from,
-                            text,
-                            peer: peer_id,
-                        });
+                Message::Chat { from, text } => {
+                    let question = crate::standin::peers::question_in(&text).map(str::to_owned);
+                    let allowed = inner.with_chat_allowlist(|allowed| {
+                        let allowed = allowed(&peer_id);
+                        if allowed {
+                            let _ = inner.events.send(Event::Chat {
+                                from,
+                                text,
+                                peer: peer_id,
+                            });
+                        }
+                        allowed
+                    });
+                    if allowed && let Some(question) = question {
+                        inner.ask_standin(peer_id, question);
                     }
-                }),
+                }
                 Message::PrivateChat { recipients, text } => {
                     if private_chat {
                         inner.receive_private_chat(peer_id, recipients, text);
