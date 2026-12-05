@@ -1715,3 +1715,97 @@ fn teams_replies_on_refuses_without_an_agent_release_and_off_goes_back_to_the_dr
     let shown = standin(home, &["show"]);
     assert!(shown.contains(&row("teams", off)), "{shown}");
 }
+
+/// `digest` prints the digest of alice's time away: with none yet, that there is none and how
+/// to see the last days; with `--since`, the questions of that time counted by decision and
+/// the taken messages that still wait in the queue, oldest first, each with who asked and the
+/// gist of the question with its secrets redacted, but not a skipped question or one marked
+/// done; while she is away with the stand-in on, her time away so far. `digest daily on|off`
+/// turns the daily digest on or off in standin.json (left out when off), and `show` says when
+/// digests go and that without sign-off notices they are in the web UI only. It refuses
+/// `daily` without on or off, `daily` with `--since`, and a `--since` it can't read.
+#[test]
+fn digest_prints_the_time_away_and_daily_on_and_off_change_standin_json() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    signed_in_as(home, "Alice Smith");
+    let none = "profile 'alice': no time away yet: the digest covers one once the stand-in is on \
+                and you are away; for the last 7 days: proofkin standin digest --since 7d \
+                --profile alice\n";
+    assert_eq!(standin(home, &["digest"]), none);
+
+    let sam = "Sam Smith <sam@fabrikam.com>";
+    let alice = "Alice Smith <alice@contoso.com>";
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let older = logged(home, sam, &format!("Is {token} our deploy token?"), 3 * DAY);
+    let done = logged(home, sam, "Who approves the budget?", 2 * DAY);
+    let newer = logged(home, sam, "When is the offsite?", DAY);
+    let skipped = logged(home, alice, "Note to self: book the room", 3600);
+    let gone = logged(home, sam, "Is the old plan still on?", 5 * DAY);
+    standin(home, &["queue", "done", done.id.as_str()]);
+
+    let digest = standin(home, &["digest", "--since", "4d"]);
+    let head = "profile 'alice': the stand-in's digest from ";
+    assert!(digest.starts_with(head), "{digest}");
+    for part in [
+        "\n  4 questions: 0 answered, 3 messages taken, 1 skipped\n",
+        "\n  2 messages wait for you in the queue\n",
+        "\nwaiting for you (once you have answered one: proofkin standin queue done <id> \
+         --profile alice):\n",
+        "  Sam Smith (sam@fabrikam.com)\n    \"Is [REDACTED:github-token] our deploy token?\"\n",
+        "  Sam Smith (sam@fabrikam.com)\n    \"When is the offsite?\"\n",
+        "\nit covers the last 4d\n",
+    ] {
+        assert!(digest.contains(part), "{part:?} isn't in:\n{digest}");
+    }
+    let at = |id: &str| digest.find(id);
+    assert!(at(&older.id).unwrap() < at(&newer.id).unwrap(), "{digest}");
+    for left_out in [&done.id, &skipped.id, &gone.id] {
+        assert_eq!(at(left_out), None, "{left_out} is in:\n{digest}");
+    }
+    assert!(!digest.contains(&token), "{digest}");
+    let error = refused(home, &["digest", "--since", "2w"]);
+    let why = "--since is a number and a unit (s, m, h or d), like 2d, not \"2w\"";
+    assert!(error.contains(why), "{error}");
+
+    standin(home, &["on"]);
+    standin(home, &["away", "on"]);
+    let away = standin(home, &["digest"]);
+    assert!(away.starts_with(head), "{away}");
+    assert!(
+        away.ends_with("\nyou are away: it covers your time away so far\n"),
+        "{away}"
+    );
+
+    let web_only = "the digest of your time away is in the web UI and proofkin standin digest \
+                    only, as no sign-off notices are set (proofkin workiq notices mail|teams)";
+    let off = format!(
+        "when you are back, {web_only}; to also get one each morning while you are away: \
+         proofkin standin digest daily on --profile alice"
+    );
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("digest", &off)), "{shown}");
+    let on = format!(
+        "daily: when you are back, and each morning at the start of your working hours while \
+         you are away, {web_only}"
+    );
+    let said = standin(home, &["digest", "daily", "on"]);
+    assert_eq!(said, format!("profile 'alice': digest is {on}\n"));
+    assert_eq!(config(home)["digest_daily"], json!(true));
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("digest", &on)), "{shown}");
+    let said = standin(home, &["digest", "daily", "off"]);
+    assert_eq!(said, format!("profile 'alice': digest is {off}\n"));
+    assert_eq!(config(home).get("digest_daily"), None);
+
+    let before = files(home);
+    let error = refused(home, &["digest", "daily"]);
+    assert!(error.contains("<STATE>"), "{error}");
+    let error = refused(home, &["digest", "daily", "on", "--since", "2d"]);
+    assert!(error.contains("cannot be used with"), "{error}");
+    assert_eq!(
+        files(home),
+        before,
+        "a refused digest command changed something"
+    );
+}

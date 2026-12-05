@@ -303,6 +303,36 @@ card), and can save an answer to the topic so
 the stand-in knows it next time ([#842](https://github.com/mcbelton/proofkin/issues/842), phase
 3). Optionally (`proofkin standin digest daily on`), the digest is also built daily.
 
+The agent watches for the end of an away period once a minute while it runs
+([#840](https://github.com/mcbelton/proofkin/issues/840)). An away period starts when the
+stand-in is on and the owner away (with `away auto`, at the start of the automatic replies'
+schedule) and ends when the owner is back or the stand-in is turned off. With `away auto`, a
+return counts only on a fresh read of the automatic replies, not one too old to hold, as after
+the machine slept. The digest of the period holds:
+
+- the questions counted by decision (answered, taken messages, skipped);
+- each answered question: who asked, a gist of the question (one line, at most 120
+  characters, secrets redacted), the topic and the sources, and whether the reply was only a
+  dry run;
+- each taken message from the period that still waits in the queue;
+- the replies whose post failed (never retried);
+- the times the agent wasn't running when polls were due (its machine off or asleep), from the
+  poll times, and a poll overdue now;
+- the days the stand-in's Work IQ budget was spent (from the audit file's refused stand-in
+  calls).
+
+It is sent at most once through the sign-off notice setting, as the profile is saved then: the
+mail's subject has only the counts. The agent saves the attempt before sending; if that save
+fails, it logs the error and doesn't send. An interrupted or failed delivery is shown and not
+retried; a failed send records only its kind (never what Work IQ said). The agent logs where
+each digest went, never a question. With `digest daily on`, it also sends one each morning, at
+the start of the owner's working hours on a working day (read with `fetch /me/mailboxSettings`
+once a day; Monday to Friday from 08:00 while they can't be read), while the owner is away: it
+covers the time since the last one, and lists every taken message of the period that still
+waits. `proofkin standin digest` and the web
+UI's **Stand-in** card show the period in progress so far, else the last one (`--since` for
+another time), and where the last digest went.
+
 ## Configuration
 
 The configuration is stored in the owner's profile, in `standin.json`, and changed with
@@ -339,7 +369,7 @@ placeholders until those commands' work items settle them.
 | `retention` | How long the log is kept, in whole days from 1 to 90 (`retention_days` in the file, left out for the default). A taken message stays in the queue until the owner marks it done, for at most 90 days. | 30 days |
 | `agent` | The stand-in agent: the name of a factory agent drafted from the `stand-in` template, whose active release (its instructions and model) the stand-in answers by. Teams replies can be turned on only with a release that passed its evals. | None: the built-in instructions, the template's |
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
-| `digest_daily` | Whether the digest is also built daily. | Off |
+| `digest_daily` | Whether the digest is also sent each morning, at the start of the owner's working hours, while the owner is away (left out of the file when off). | Off |
 | `budget` | The stand-in's own daily Work IQ budget, in calls, separate from the profile's budget for plans. | 600 calls a day |
 
 ### Example
@@ -459,8 +489,8 @@ Each command below follows `proofkin standin`:
 | `channel add <team> <channel>` | Watches a channel for @mentions of the owner. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
 | `channel remove` | Stops watching a channel. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
 | `channel list` | Lists the watched channels. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
-| `digest [--since <duration>]` | Shows the digest. | [#840](https://github.com/mcbelton/proofkin/issues/840) |
-| `digest daily on\|off` | Also builds the digest daily, or stops (off by default). | [#840](https://github.com/mcbelton/proofkin/issues/840) |
+| `digest [--since <duration>]` | Shows the digest: of the away period so far, else of the last one; `--since` of that time. | [#840](https://github.com/mcbelton/proofkin/issues/840) |
+| `digest daily on\|off` | Also sends the digest each morning at the start of working hours while away, or stops (off by default). | [#840](https://github.com/mcbelton/proofkin/issues/840) |
 | `budget <calls>` | Sets the stand-in's daily Work IQ budget (600 calls by default). | [#837](https://github.com/mcbelton/proofkin/issues/837), decided in [#847](https://github.com/mcbelton/proofkin/issues/847) |
 
 Peers and agents ask the stand-in with the MCP tool `ask_standin`, an A2A skill, or
@@ -643,6 +673,7 @@ the stand-in uses from each reply and what it must not keep.
 | Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies` | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | The owner's presence | `fetch /me/presence`, before setting the status message and when the owner is back | Whether the owner has a status message, and whether it is still the stand-in's own | The owner's availability and activity, and the owner's own status message |
 | Teams status message | `do_action /me/presence/setStatusMessage` with an expiry (the end of the absence, when it is known); empty content clears it | Whether it was set or cleared | Nothing more |
+| The digest by mail or Teams | Through the [sign-off notice setting](../README.md#sign-off-notices-in-teams-or-mail): `do_action /me/sendMail` to the owner's own address, or `create_entity /chats/{chatId}/messages` in the chosen chat; for the daily digest, `fetch /me/mailboxSettings` once a day ([#840](https://github.com/mcbelton/proofkin/issues/840)) | Whether it was sent; the working hours' days and start | Work IQ's answer and an error's text; the other mailbox settings |
 
 What the stand-in keeps from these calls is what
 [Data handling and retention](#data-handling-and-retention) lists, and nothing else. Proofkin
@@ -716,6 +747,7 @@ Kept, on the owner's machine only:
 | Questions waiting for the owner | The owner answers them when back | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
 | A checkpoint per chat and channel: IDs and times only | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
 | The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, and when the agent wasn't running when polls were due; times only | Saying in `show`, the web UI and the digest when the stand-in last ran and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the times it wasn't running for the log's retention period (at most 100), also after the stand-in is turned off | The owner |
+| The digest's times (`standin-digest.json`): when the away period in progress started, the last one's start and end, when the last daily digest went, and the last digest's period and where it went (or the kind of failure); never a digest's text, which is built again from the log | Sending the digest once, and showing the last one | Owner-only file in the owner's profile | Until the next digest replaces it | The owner |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
 beyond the question, anything from chats that didn't ask the owner something (except their
@@ -996,7 +1028,23 @@ What the unit tests prove:
   `tests/standin.rs`), and that mentions in channel thread replies are found
   ([#839](https://github.com/mcbelton/proofkin/issues/839));
 - the digest built from the log without the model, with only the counts in a Teams chat
-  ([#840](https://github.com/mcbelton/proofkin/issues/840)).
+  ([#840](https://github.com/mcbelton/proofkin/issues/840); the claim STAND-DIGEST in
+  `evidence/claims.json` names these tests:
+  `the_digest_counts_each_decision_and_lists_what_happened_in_the_period`,
+  `when_the_owner_is_back_the_digest_goes_by_mail_in_full_once`,
+  `in_a_teams_chat_the_digest_has_only_the_counts`,
+  `without_a_notice_setting_the_digest_is_in_the_web_ui_only`,
+  `a_digest_that_fails_to_send_is_recorded_and_not_retried`,
+  `a_digest_is_not_sent_when_its_state_cannot_be_saved`,
+  `a_stale_read_of_the_automatic_replies_is_no_return`,
+  `the_daily_digest_goes_each_working_morning_while_away` and
+  `without_working_hours_the_daily_digest_goes_at_eight` in `src/standin/digest.rs`, with a
+  fake Work IQ;
+  `digest_prints_the_time_away_and_daily_on_and_off_change_standin_json` in
+  `tests/standin.rs`; and, for the web UI,
+  `the_standin_api_shows_the_digest_of_the_time_away_and_turns_the_daily_digest_on` and
+  `the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count` in
+  `tests/ui.rs`).
 
 Like the rest of Proofkin, each behavior gets a claim in `evidence/claims.json`, and the CI
 claims gate checks that a test proves it.

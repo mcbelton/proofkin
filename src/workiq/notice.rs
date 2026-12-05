@@ -392,6 +392,28 @@ impl Notifier {
         .await
     }
 
+    /// Where the notices go.
+    pub fn setting(&self) -> &WorkIqNotices {
+        &self.setting
+    }
+
+    /// Sends the stand-in's digest (see [`crate::standin::digest`]): `mail` by mail to the
+    /// account's own address, or `teams` in the chosen Teams chat, which may have other
+    /// members. One call of a Work IQ change tool, audited with purpose `stand-in`, so it counts
+    /// toward the stand-in's own daily budget; it is never sent again.
+    pub(crate) async fn send_standin_digest(
+        &self,
+        subject: &str,
+        mail: &str,
+        teams: &str,
+    ) -> Result<()> {
+        let text = match self.setting {
+            WorkIqNotices::Mail => mail,
+            WorkIqNotices::Teams { .. } => teams,
+        };
+        self.send_message(subject, text, Purpose::StandIn).await
+    }
+
     async fn send_message(&self, subject: &str, text: &str, purpose: Purpose) -> Result<()> {
         let (client, address) = self.account.as_ref().map_err(|e| anyhow!("{e}"))?;
         match &self.setting {

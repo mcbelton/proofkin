@@ -210,6 +210,11 @@
           <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
         </div>
         <div class="standin-part">
+          <h3 id="standin-digest-h">Digest of your time away</h3>
+          <div class="standin-digest" id="standin-digest" role="group" aria-labelledby="standin-digest-h"><p class="muted small">Loading…</p></div>
+          <p class="form-error field-error" id="standin-digest-error" role="alert"></p>
+        </div>
+        <div class="standin-part">
           <h3 id="standin-log-h">Log</h3>
           <div class="field">
             <label for="standin-log-kind">Decisions to show</label>
@@ -999,6 +1004,14 @@
             <input id="standin-retention" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-retention-hint standin-retention-error">
             <span class="muted small" id="standin-retention-hint">Whole days, like 30d (the default). A taken message stays in the queue until you mark it done.</span>
             <p class="form-error field-error" id="standin-retention-error" role="alert"></p>
+          </div>
+          <div class="field">
+            <label class="check">
+              <input id="standin-digest-daily" type="checkbox" aria-describedby="standin-digest-daily-hint standin-digest-daily-error">
+              <span>Also send the digest each morning while you are away</span>
+            </label>
+            <span class="muted small" id="standin-digest-daily-hint">At the start of your working hours, through your sign-off notices. The digest of your whole time away goes when you are back either way.</span>
+            <p class="form-error field-error" id="standin-digest-daily-error" role="alert"></p>
           </div>
           <p class="form-error field-error" id="standin-general-error" role="alert"></p>
           <div class="dialog-actions">

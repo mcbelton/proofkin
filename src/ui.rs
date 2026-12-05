@@ -1776,6 +1776,7 @@ async fn start_inner(
         .route("/api/standin/queue", get(standin::queue_list))
         .route("/api/standin/queue/{id}/done", post(standin::queue_done))
         .route("/api/standin/log", get(standin::log_list))
+        .route("/api/standin/digest", get(standin::digest_view))
         .route(
             "/api/connect",
             get(connect::state)

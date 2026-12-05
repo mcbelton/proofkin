@@ -160,7 +160,7 @@ impl Polls {
 }
 
 /// `secs` in words: "12 min", "5 h 56 min" or "2 days 3 h".
-fn span(secs: i64) -> String {
+pub(super) fn span(secs: i64) -> String {
     let minutes = secs / 60;
     let (days, hours) = (minutes / 1440, minutes / 60 % 24);
     match (days, hours) {
