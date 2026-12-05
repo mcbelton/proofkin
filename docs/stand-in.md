@@ -676,6 +676,13 @@ allow.
 `proofkin standin teams replies on` governs posting, not `proofkin workiq changes`, which lets
 the profile's plans and tasks make the changes the owner signs off.
 
+Teams chat replies require a known owner tenant. For an asker outside it, the stand-in posts
+the take-a-message reply only if Outlook automatic replies allow everyone outside the
+organization (`externalAudience: all`). With `none`, `contactsOnly` (Teams senders can't be
+matched to Outlook contacts), or no confirmed setting, the reply is held and the question
+waits in the owner's queue. While Teams replies are on, the chat poll refreshes the setting
+from `/me/mailboxSettings` when the last read is at least 15 minutes old. Dry runs are unchanged.
+
 ## Rules that can't be turned off
 
 No setting, command or web UI control turns these off:
@@ -984,8 +991,9 @@ What the unit tests prove:
   `tests/ui.rs`);
 - that the replier posts nothing until Teams replies are turned on, then posts only to the
   question's own chat or thread, once, logs a failed post without retrying it blindly, and
-  turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838)),
-  and that mentions in channel thread replies are found
+  turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838);
+  the claim STAND-15 names these tests, in `src/standin/chats.rs`, `src/standin.rs` and
+  `tests/standin.rs`), and that mentions in channel thread replies are found
   ([#839](https://github.com/mcbelton/proofkin/issues/839));
 - the digest built from the log without the model, with only the counts in a Teams chat
   ([#840](https://github.com/mcbelton/proofkin/issues/840)).

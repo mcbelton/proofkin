@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::protocol::MachineInfo;
+use crate::protocol::{MachineInfo, ResourceLimits};
+use crate::resources::{Gauge, Volume, Work, gib, gib_up};
+use crate::worktree::NumberedWorktree;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HISTORY_LEN: usize = 5;
@@ -26,6 +29,8 @@ pub(crate) struct CheckSlots {
     pub home: PathBuf,
     pub limit: NonZeroUsize,
     pub quick_secs: u64,
+    /// Holds checks back while the machine is short of resources; none starts them at once.
+    pub gauge: Option<Arc<Gauge>>,
 }
 
 pub(crate) struct Slot {
@@ -33,11 +38,39 @@ pub(crate) struct Slot {
     _lock: Lock,
 }
 
+/// What a check waits for before it takes a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SlotWait {
+    /// A free slot, with this many checks running.
+    Queue(usize),
+    /// The machine's resources, saying why (see [`Gauge::hold_with`]).
+    Resources(String),
+}
+
 /// Agents using the same Proofkin home share both the check queue and this load report.
 pub(crate) struct Machine {
     dir: PathBuf,
     id: String,
+    home: PathBuf,
+    /// The agent's worktrees folder, with a folder of worktrees for each shared folder.
+    worktrees: Option<PathBuf>,
+    gauge: Arc<Gauge>,
+    /// Holds tasks back while the machine is short of resources; none starts them at once.
+    admission: Option<Arc<Gauge>>,
+    /// The agent's own floors, ceiling and task budget (`proofkin agent limits`).
+    limits: Mutex<ResourceLimits>,
+    /// The task budget from [`MACHINE_TASKS_ENV`], unless the limits set one.
+    budget_env: Option<usize>,
+    /// The machine's check slots, for its report.
+    check_slots: Option<u32>,
 }
+
+/// The tasks the agents on one machine run at once, all together; without it, each agent
+/// runs as many as its own slots allow.
+pub(crate) const MACHINE_TASKS_ENV: &str = "PROOFKIN_MACHINE_TASKS";
+
+/// How much free space past the disk floor removing build caches aims for.
+const CLEAN_MARGIN: u64 = 5 << 30;
 
 pub(crate) struct RunningTask {
     _lock: Lock,
@@ -61,12 +94,85 @@ impl Machine {
                 id
             }
         };
-        Ok(Self { dir, id })
+        Ok(Self {
+            dir,
+            id,
+            home,
+            worktrees: None,
+            gauge: crate::resources::system(),
+            admission: crate::resources::admission(),
+            limits: Mutex::default(),
+            budget_env: machine_tasks_env(),
+            check_slots: slot_limit()
+                .ok()
+                .and_then(|slots| u32::try_from(slots.get()).ok()),
+        })
+    }
+
+    /// The machine's random ID, shared by the agents using this Proofkin home.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Reports the volumes and size of the agent's worktrees in `dir` too, and holds tasks
+    /// back while one of these volumes is short of space.
+    pub fn with_worktrees(self, dir: PathBuf) -> Self {
+        Self {
+            worktrees: Some(dir),
+            ..self
+        }
+    }
+
+    /// Reads the machine through `gauge`, and holds tasks back by it.
+    #[cfg(test)]
+    pub fn with_gauge(self, gauge: Arc<Gauge>) -> Self {
+        Self {
+            gauge: gauge.clone(),
+            admission: Some(gauge),
+            ..self
+        }
+    }
+
+    /// Why a task can't start now, if the machine is short of memory or disk space, or its
+    /// agents already run as many tasks as its budget allows.
+    pub fn hold_task(&self) -> Option<String> {
+        let limits = self.limits();
+        if let Some(gauge) = &self.admission {
+            let mut volumes = vec![self.home.clone()];
+            if let Some(dir) = &self.worktrees {
+                volumes.extend(crate::resources::worktree_roots(dir));
+            }
+            if let Some(why) = gauge.hold_with(Work::Task, &volumes, &limits) {
+                return Some(why);
+            }
+        }
+        let budget = self.budget()?;
+        let running = match self.running_tasks() {
+            Ok(running) => running,
+            Err(error) => {
+                eprintln!("could not count the tasks on this machine: {error:#}");
+                return None;
+            }
+        };
+        (running >= budget).then(|| budget_text(running, budget))
     }
 
     /// Like the check slots, these files stay in place and only a held lock counts.
     /// A task finishing, being cancelled, or losing its process releases its lock.
-    pub fn start_task(&self) -> Result<RunningTask> {
+    /// None when the agents on this machine already run as many tasks as its budget allows.
+    pub fn start_task(&self) -> Result<Option<RunningTask>> {
+        let Some(budget) = self.budget() else {
+            return self.take_task_lock().map(Some);
+        };
+        // Agents count and take task locks one at a time, so two can't both take the last.
+        let _queue = lock_queue(&self.dir)?;
+        if self.running_tasks()? >= budget {
+            return Ok(None);
+        }
+        self.take_task_lock().map(Some)
+    }
+
+    fn take_task_lock(&self) -> Result<RunningTask> {
         for number in 1u64.. {
             if let Some(lock) = try_lock(&self.dir.join(format!("task-{number}.lock")))? {
                 return Ok(RunningTask { _lock: lock });
@@ -75,9 +181,92 @@ impl Machine {
         unreachable!("a machine cannot run u64::MAX tasks")
     }
 
+    /// The tasks the agents using this Proofkin home run now.
+    fn running_tasks(&self) -> Result<usize> {
+        let mut running = 0;
+        let entries =
+            fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_none_or(|name| lock_number(name, "task-").is_none())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            if try_lock_file(file, &path, File::try_lock_shared)?.is_none() {
+                running += 1;
+            }
+        }
+        Ok(running)
+    }
+
+    /// The tasks the agents on this machine may run at once, all together, if limited.
+    pub fn budget(&self) -> Option<usize> {
+        self.limits()
+            .machine_tasks
+            .and_then(|budget| usize::try_from(budget).ok())
+            .or(self.budget_env)
+    }
+
+    pub fn limits(&self) -> ResourceLimits {
+        *self.limits.lock().unwrap()
+    }
+
+    pub fn set_limits(&self, limits: ResourceLimits) {
+        *self.limits.lock().unwrap() = limits;
+    }
+
+    /// While free space on a volume of the agent's worktrees is under the disk floor,
+    /// removes the build caches of its idle worktrees there, the least recently used first,
+    /// until 5 GiB more than the floor is free. Returns what it did, for the agent's log.
+    pub fn clean_caches(&self) -> Vec<String> {
+        let (Some(gauge), Some(dir)) = (&self.admission, &self.worktrees) else {
+            return Vec::new();
+        };
+        let limits = self.limits();
+        let mut volumes: Vec<(Volume, PathBuf, Vec<NumberedWorktree>)> = Vec::new();
+        for worktree in crate::worktree::numbered_worktrees(dir) {
+            let Some(volume) = gauge.volume_now(&worktree.folder) else {
+                continue;
+            };
+            match volumes.iter_mut().find(|(seen, _, _)| seen.id == volume.id) {
+                Some((_, _, worktrees)) => worktrees.push(worktree),
+                None => volumes.push((volume, worktree.folder.clone(), vec![worktree])),
+            }
+        }
+        let mut notes = Vec::new();
+        for (volume, folder, worktrees) in volumes {
+            let floor = crate::resources::disk_floor(volume.total, &limits);
+            if volume.total == 0 || volume.free >= floor {
+                continue;
+            }
+            let target = floor.saturating_add(CLEAN_MARGIN);
+            let free = || gauge.volume_now(&folder).map_or(0, |now| now.free);
+            let removed = crate::worktree::remove_idle_caches(worktrees, || free() >= target);
+            if removed.is_empty() {
+                continue;
+            }
+            let now = free();
+            notes.push(format!(
+                "The disk of this agent's worktrees had {} free, under its floor of {}: removed the build caches of {} idle worktree{}, the least recently used first ({}); {} free now",
+                gib(volume.free),
+                gib_up(floor),
+                removed.len(),
+                if removed.len() == 1 { "" } else { "s" },
+                removed.join(", "),
+                gib(now)
+            ));
+        }
+        notes
+    }
+
     /// Holding the queue lock lets us inspect slot and ticket locks without racing admission.
     pub fn load(&self) -> Result<Option<MachineInfo>> {
-        let Some(_queue) = try_lock_queue(&self.dir)? else {
+        let Some(queue) = try_lock_queue(&self.dir)? else {
             return Ok(None);
         };
         let mut load = MachineInfo {
@@ -85,6 +274,10 @@ impl Machine {
             tasks_running: 0,
             checks_running: 0,
             checks_waiting: 0,
+            resources: None,
+            task_budget: self.budget().and_then(|budget| u32::try_from(budget).ok()),
+            check_slots: self.check_slots,
+            limits: self.limits(),
         };
         let entries =
             fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
@@ -107,6 +300,8 @@ impl Machine {
                 *count += 1;
             }
         }
+        drop(queue);
+        load.resources = Some(self.gauge.read(&self.home, self.worktrees.as_deref()));
         Ok(Some(load))
     }
 }
@@ -150,6 +345,8 @@ struct Ticket {
 enum Admission {
     Granted(Lock),
     Waiting(usize),
+    /// First in line, waiting for the machine's resources.
+    Held(String),
     Retry,
 }
 
@@ -168,16 +365,7 @@ impl CheckSlots {
     pub fn for_user() -> Result<Self> {
         let home = std::path::absolute(crate::profile::data_root()?)
             .context("resolving Proofkin home for check slots")?;
-        let limit = match std::env::var(SLOTS_ENV) {
-            Ok(value) => value
-                .parse()
-                .with_context(|| format!("{SLOTS_ENV} must be a positive whole number"))?,
-            Err(std::env::VarError::NotPresent) => {
-                let cores = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-                NonZeroUsize::new(cores.get() / 4).unwrap_or(NonZeroUsize::MIN)
-            }
-            Err(e) => return Err(e).with_context(|| format!("reading {SLOTS_ENV}")),
-        };
+        let limit = slot_limit()?;
         let quick_secs = match std::env::var(QUICK_SECS_ENV) {
             Ok(value) => value
                 .parse()
@@ -189,6 +377,7 @@ impl CheckSlots {
             home,
             limit,
             quick_secs,
+            gauge: crate::resources::admission(),
         })
     }
 
@@ -200,27 +389,43 @@ impl CheckSlots {
         }
     }
 
+    #[cfg(test)]
+    pub async fn acquire(&self, on_wait: impl FnMut(SlotWait)) -> Result<Slot> {
+        self.acquire_for(None, on_wait).await
+    }
+
     /// Dropping this future leaves at most an unlocked ticket for the next waiter to reap.
-    pub async fn acquire(&self, on_wait: impl FnOnce(usize)) -> Result<Slot> {
+    /// When first in line, it waits while the machine is short of memory, of free space on
+    /// the volume of the Proofkin home or of `check_dir`, or of processor time. `on_wait`
+    /// hears each new reason to wait.
+    pub async fn acquire_for(
+        &self,
+        check_dir: Option<&Path>,
+        mut on_wait: impl FnMut(SlotWait),
+    ) -> Result<Slot> {
         let dir = self.home.join("check-slots");
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let requested = Instant::now();
         let mut ticket = None;
-        let mut on_wait = Some(on_wait);
+        let mut reported: Option<SlotWait> = None;
         loop {
-            match self.admit(&dir, &mut ticket, on_wait.is_some())? {
+            let should_report = !matches!(reported, Some(SlotWait::Queue(_)));
+            let wait = match self.admit(&dir, &mut ticket, should_report, check_dir)? {
                 Admission::Granted(lock) => {
                     return Ok(Slot {
-                        waited: on_wait.is_none().then(|| requested.elapsed()),
+                        waited: reported.is_some().then(|| requested.elapsed()),
                         _lock: lock,
                     });
                 }
-                Admission::Waiting(running) => {
-                    if let Some(report) = on_wait.take() {
-                        report(running);
-                    }
-                }
-                Admission::Retry => {}
+                Admission::Waiting(running) => Some(SlotWait::Queue(running)),
+                Admission::Held(why) => Some(SlotWait::Resources(why)),
+                Admission::Retry => None,
+            };
+            if let Some(wait) = wait
+                && reported.as_ref() != Some(&wait)
+            {
+                on_wait(wait.clone());
+                reported = Some(wait);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -231,6 +436,7 @@ impl CheckSlots {
         dir: &Path,
         ticket: &mut Option<Ticket>,
         should_report: bool,
+        check_dir: Option<&Path>,
     ) -> Result<Admission> {
         // The queue and slot files stay in place: deleting a locked file could let two
         // processes lock different files by the same name. The queue lock is never held
@@ -259,7 +465,16 @@ impl CheckSlots {
             remove_ticket(&path, stale)?;
         }
         let limit = self.limit.get();
-        if first {
+        let held = if first {
+            self.gauge.as_ref().and_then(|gauge| {
+                let mut volumes = vec![self.home.clone()];
+                volumes.extend(check_dir.map(Path::to_path_buf));
+                gauge.hold_with(Work::Check, &volumes, &crate::resources::check_limits())
+            })
+        } else {
+            None
+        };
+        if first && held.is_none() {
             for number in 1..=limit {
                 if let Some(lock) = try_lock(&slot_path(dir, number))? {
                     if let Some(own) = ticket.take() {
@@ -279,6 +494,10 @@ impl CheckSlots {
             let path = ticket_path(dir, number);
             let lock = try_lock(&path)?.context("a new check slot ticket is already locked")?;
             *ticket = Some(Ticket { number, lock });
+        }
+        if let Some(why) = held {
+            // Keep the ticket: the first in line waits for the machine, and the rest behind it.
+            return Ok(Admission::Held(why));
         }
         if !should_report {
             return Ok(Admission::Retry);
@@ -419,6 +638,55 @@ fn try_lock_queue(dir: &Path) -> Result<Option<Lock>> {
     try_lock(&dir.join("queue.lock"))
 }
 
+/// Waits for the queue lock: others hold it only for a moment.
+fn lock_queue(dir: &Path) -> Result<Lock> {
+    let path = dir.join("queue.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(Lock(file))
+}
+
+/// How a task says it waits for the machine's task budget (see [`budget_text`]).
+pub(crate) const MACHINE_FULL: &str = "waiting for a free slot on this machine";
+
+/// The machine's check slots: [`SLOTS_ENV`], or a quarter of its logical processors (at
+/// least one).
+fn slot_limit() -> Result<NonZeroUsize> {
+    match std::env::var(SLOTS_ENV) {
+        Ok(value) => value
+            .parse()
+            .with_context(|| format!("{SLOTS_ENV} must be a positive whole number")),
+        Err(std::env::VarError::NotPresent) => {
+            let cores = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+            Ok(NonZeroUsize::new(cores.get() / 4).unwrap_or(NonZeroUsize::MIN))
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {SLOTS_ENV}")),
+    }
+}
+
+/// How a task says it waits for the machine's task budget, with `running` tasks running.
+pub(crate) fn budget_text(running: usize, budget: usize) -> String {
+    format!("{MACHINE_FULL}: {running} of {budget} in use")
+}
+
+/// The task budget in [`MACHINE_TASKS_ENV`], if it holds a positive whole number.
+fn machine_tasks_env() -> Option<usize> {
+    let value = std::env::var(MACHINE_TASKS_ENV).ok()?;
+    match value.trim().parse() {
+        Ok(budget) if budget > 0 => Some(budget),
+        _ => {
+            eprintln!("ignoring {MACHINE_TASKS_ENV}={value}: it must be a positive whole number");
+            None
+        }
+    }
+}
+
 fn try_lock(path: &Path) -> Result<Option<Lock>> {
     let file = OpenOptions::new()
         .create(true)
@@ -459,6 +727,7 @@ mod tests {
             home: home.to_path_buf(),
             limit: NonZeroUsize::MIN,
             quick_secs: DEFAULT_QUICK_SECS,
+            gauge: None,
         }
     }
 
@@ -489,8 +758,8 @@ mod tests {
         let (one, two) = (a.start_task().unwrap(), b.start_task().unwrap());
         let slots = one_slot(home.path());
         let check = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
-        let mut waiting = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
-        let mut cancelled = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
+        let mut waiting = Box::pin(slots.acquire(|wait| assert_eq!(wait, SlotWait::Queue(1))));
+        let mut cancelled = Box::pin(slots.acquire(|wait| assert_eq!(wait, SlotWait::Queue(1))));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         assert!(futures_util::poll!(&mut cancelled).is_pending());
 
@@ -509,6 +778,180 @@ mod tests {
         assert_eq!(counts(), (0, 0, 0));
     }
 
+    #[test]
+    fn the_machine_report_carries_its_resources_and_holds_tasks_when_short() {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let root = tempfile::tempdir().unwrap();
+        let worktrees = root.path().join("worktrees");
+        std::fs::create_dir_all(worktrees.join("app")).unwrap();
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.volumes = vec![(worktrees.join("app"), 300 * GIB, 1000 * GIB)]);
+        let machine = Machine::open(&root.path().join("home"))
+            .unwrap()
+            .with_worktrees(worktrees.clone())
+            .with_gauge(gauge);
+
+        let resources = machine.load().unwrap().unwrap().resources.unwrap();
+        assert_eq!(resources.processors, Some(8));
+        assert_eq!(
+            (resources.memory_total, resources.memory_available),
+            (Some(16 * GIB), Some(12 * GIB))
+        );
+        assert_eq!(resources.home_disk.map(|disk| disk.free), Some(400 * GIB));
+        assert_eq!(
+            resources.worktree_disks,
+            [crate::protocol::DiskSpace {
+                free: 300 * GIB,
+                total: 1000 * GIB
+            }]
+        );
+        assert_eq!(machine.hold_task(), None);
+
+        // The gauge reads again after 30 seconds: a fresh one reads the shortage at once.
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.volumes = vec![(worktrees.join("app"), tenths(95), 100 * GIB)]);
+        let machine = machine.with_gauge(gauge);
+        assert_eq!(
+            machine.hold_task().as_deref(),
+            Some("waiting for disk space: 9.5 GiB free, the floor is 10 GiB")
+        );
+    }
+
+    #[test]
+    fn agents_on_one_machine_share_its_task_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let budget = ResourceLimits {
+            machine_tasks: Some(2),
+            ..ResourceLimits::default()
+        };
+        let (a, b) = (
+            Machine::open(home.path()).unwrap(),
+            Machine::open(home.path()).unwrap(),
+        );
+        a.set_limits(budget);
+        b.set_limits(budget);
+        assert_eq!(a.hold_task(), None);
+        let one = a.start_task().unwrap().expect("the machine has room");
+        let two = b.start_task().unwrap().expect("the machine has room");
+        let full = "waiting for a free slot on this machine: 2 of 2 in use";
+        assert_eq!(a.hold_task().as_deref(), Some(full));
+        assert_eq!(b.hold_task().as_deref(), Some(full));
+        assert!(a.start_task().unwrap().is_none());
+        assert!(b.start_task().unwrap().is_none());
+
+        drop(one);
+        assert_eq!(a.hold_task(), None, "a task finished");
+        let three = b.start_task().unwrap().expect("a task finished");
+        assert!(a.start_task().unwrap().is_none());
+        assert_eq!(a.hold_task().as_deref(), Some(full));
+        drop((two, three));
+        assert!(a.start_task().unwrap().is_some());
+    }
+
+    #[test]
+    fn under_the_disk_floor_idle_worktrees_lose_their_build_caches_oldest_first() {
+        use crate::resources::fake::{FakeDisk, GIB};
+        use std::time::SystemTime;
+        let root = tempfile::tempdir().unwrap();
+        let worktrees = root.path().join("worktrees");
+        let cache = worktrees.join("app").join("boss").join(".cache");
+        let minutes_ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
+        let mut busy = None;
+        for (number, used) in [(1, 30), (2, 10), (3, 20), (4, 40)] {
+            fs::create_dir_all(cache.join(number.to_string())).unwrap();
+            fs::write(cache.join(format!("{number}/build.bin")), [0u8; 3000]).unwrap();
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(cache.join(format!("{number}.lock")))
+                .unwrap();
+            lock.set_modified(minutes_ago(used)).unwrap();
+            if number == 4 {
+                // A task works in the least recently used one.
+                lock.lock().unwrap();
+                busy = Some(lock);
+            }
+        }
+        // Each byte of a cache takes a MiB: the four take 11.7 GiB of a 100 GiB disk.
+        let (fake, gauge) = crate::resources::fake::Fake::gauge();
+        fake.set(|r| {
+            r.disk = Some(FakeDisk {
+                root: worktrees.clone(),
+                total: 100 * GIB,
+                free: 21_360 << 20,
+                per_byte: 1 << 20,
+            });
+        });
+        let machine = Machine::open(&root.path().join("home"))
+            .unwrap()
+            .with_worktrees(worktrees.clone())
+            .with_gauge(gauge);
+
+        assert_eq!(
+            machine.clean_caches(),
+            [
+                "The disk of this agent's worktrees had 9.1 GiB free, under its floor of 10 GiB: removed the build caches of 2 idle worktrees, the least recently used first (app/boss/1, app/boss/3); 15 GiB free now"
+            ]
+        );
+        let left = |number: u32| cache.join(number.to_string()).exists();
+        assert_eq!(
+            [left(1), left(2), left(3), left(4)],
+            [false, true, false, true]
+        );
+        assert!(machine.clean_caches().is_empty(), "over the floor now");
+        drop(busy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_waits_for_resources_saying_why_and_starts_when_they_clear() {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let home = tempfile::tempdir().unwrap();
+        let worktree = home.path().join("worktrees").join("app");
+        let (fake, gauge) = Fake::gauge();
+        let slots = CheckSlots {
+            gauge: Some(gauge),
+            ..one_slot(home.path())
+        };
+        fake.set(|r| r.memory = (16 * GIB, tenths(14)));
+        let waits = std::sync::Mutex::new(Vec::new());
+        let mut check = Box::pin(slots.acquire_for(Some(worktree.as_path()), |wait| {
+            waits.lock().unwrap().push(wait)
+        }));
+        let wait_a_while = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
+        tokio::select! {
+            _ = &mut check => panic!("the machine is short of memory"),
+            () = wait_a_while(1) => {}
+        }
+
+        // Memory clears, but the volume of the check's folder runs short of space.
+        fake.set(|r| {
+            r.memory = (16 * GIB, 8 * GIB);
+            r.volumes = vec![(worktree.clone(), tenths(82), 50 * GIB)];
+        });
+        tokio::select! {
+            _ = &mut check => panic!("the check's volume is short of space"),
+            () = wait_a_while(31) => {}
+        }
+        fake.set(|r| r.volumes.clear());
+        let slot = tokio::time::timeout(Duration::from_secs(60), check)
+            .await
+            .expect("the check starts when the machine has room again")
+            .unwrap();
+        assert!(slot.waited.is_some());
+        assert_eq!(
+            *waits.lock().unwrap(),
+            [
+                SlotWait::Resources(
+                    "waiting for memory: 1.4 GiB available, the floor is 2 GiB".into()
+                ),
+                SlotWait::Resources(
+                    "waiting for disk space: 8.2 GiB free, the floor is 10 GiB".into()
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn one_slot_admits_waiting_checks_in_ticket_order() {
         let home = tempfile::tempdir().unwrap();
@@ -517,30 +960,30 @@ mod tests {
         let first = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
         let (mut second, mut third) = (None, None);
         assert!(matches!(
-            slots.admit(&dir, &mut second, true).unwrap(),
+            slots.admit(&dir, &mut second, true, None).unwrap(),
             Admission::Waiting(1)
         ));
         assert!(matches!(
-            slots.admit(&dir, &mut third, true).unwrap(),
+            slots.admit(&dir, &mut third, true, None).unwrap(),
             Admission::Waiting(1)
         ));
         drop(first);
 
         // Even when the newest waiter polls first, it can't overtake the older one.
         assert!(matches!(
-            slots.admit(&dir, &mut third, true).unwrap(),
+            slots.admit(&dir, &mut third, true, None).unwrap(),
             Admission::Waiting(0)
         ));
-        let Admission::Granted(second) = slots.admit(&dir, &mut second, true).unwrap() else {
+        let Admission::Granted(second) = slots.admit(&dir, &mut second, true, None).unwrap() else {
             panic!("the oldest waiter should take the free slot");
         };
         assert!(matches!(
-            slots.admit(&dir, &mut third, true).unwrap(),
+            slots.admit(&dir, &mut third, true, None).unwrap(),
             Admission::Waiting(1)
         ));
         drop(second);
         assert!(matches!(
-            slots.admit(&dir, &mut third, true).unwrap(),
+            slots.admit(&dir, &mut third, true, None).unwrap(),
             Admission::Granted(_)
         ));
     }
@@ -550,8 +993,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let slots = one_slot(home.path());
         let holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
-        let mut cancelled = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
-        let mut next = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
+        let mut cancelled = Box::pin(slots.acquire(|wait| assert_eq!(wait, SlotWait::Queue(1))));
+        let mut next = Box::pin(slots.acquire(|wait| assert_eq!(wait, SlotWait::Queue(1))));
         assert!(futures_util::poll!(&mut cancelled).is_pending());
         assert!(futures_util::poll!(&mut next).is_pending());
         drop(cancelled);

@@ -145,8 +145,10 @@ fn parse_events(raw: Vec<u8>) -> (String, Vec<Value>) {
     (head, sse_events(&text))
 }
 
-/// The JSON data of a stream's events.
+/// The JSON data of a stream's events. Every stream opens with a comment and the retry
+/// delay before its first event, so a proxy passes its headers on at once (#1000).
 fn sse_events(text: &str) -> Vec<Value> {
+    assert!(text.starts_with(": open\nretry: 3000\n\n"), "{text}");
     text.split("\n\n")
         .flat_map(|event| event.lines())
         .filter_map(|line| line.strip_prefix("data:"))

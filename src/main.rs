@@ -274,6 +274,12 @@ examples:
         #[arg(long)]
         json: bool,
     },
+    /// List a profile's numbered task worktrees: whether a task works in each, the space it
+    /// and its build caches take, and when a task last used it.
+    Worktrees {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -753,6 +759,9 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Post the stand-in's replies in your Teams chats, or not.
+    #[command(subcommand)]
+    Teams(StandinTeamsCommand),
     /// Set how the stand-in's replies are labeled. If the trimmed label doesn't end with
     /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the
     /// display name of your Work IQ account, or else the profile's name.
@@ -997,6 +1006,33 @@ enum AudienceAll {
 enum QueueAction {
     /// Mark the question done: it leaves the queue.
     Done,
+}
+
+#[derive(Subcommand)]
+enum StandinTeamsCommand {
+    /// Turn posting replies in Teams on, or off (the default): off is a dry run, where the
+    /// agent reads your Teams chats while you are away and decides on each question, but
+    /// posts nothing. On, it posts each answer or take-a-message reply in the question's chat,
+    /// quoting the question, labeled as an AI acting for you. Turning it on shows the rules
+    /// that can't be turned off and asks for confirmation (--yes gives it, for scripts), and
+    /// needs a stand-in agent release that passed its evals (proofkin standin agent).
+    #[command(after_help = "\
+examples:
+  proofkin standin teams replies on --profile alice
+  proofkin standin teams replies on --yes --profile alice
+  proofkin standin teams replies off --profile alice     (back to the dry run)
+Posting needs the tenant's Work IQ to allow do_action. If it refuses a reply (HTTP 403), the
+stand-in turns replies off, and proofkin standin show says what your admin must allow. A failed
+post is logged, waits in your queue and is never retried.")]
+    Replies {
+        #[arg(value_enum)]
+        state: Switch,
+        /// Confirm turning replies on without being asked.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1740,6 +1776,20 @@ skills with them, and the step's folder must offer its MCP servers.")]
     /// Remove a profile agent (a plugin's go with their plugin).
     Remove {
         name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Show or set when this agent's tasks and checks wait for the machine: its memory and
+    /// disk floors, processor ceiling and the machine's task budget. A running agent
+    /// applies them within a second.
+    #[command(after_help = "\
+examples:
+  proofkin agent limits --profile boss
+  proofkin agent limits --memory-floor 4GiB --disk-floor 20GiB --cpu-ceiling 85 --machine-tasks 3 --profile boss
+  proofkin agent limits --reset --profile boss")]
+    Limits {
+        #[command(flatten)]
+        limits: LimitsArgs,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -2687,6 +2737,16 @@ agent's own --access.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Show or set the limits of a connected peer that grants this agent control (see
+    /// `proofkin agent limits`). The peer keeps them in its own profile and may refuse.
+    Limits {
+        /// Peer name or endpoint id.
+        peer: String,
+        #[command(flatten)]
+        limits: LimitsArgs,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Set (or forget, with --off) an allowlisted peer's GitHub account: pull request
     /// steps ask it to review when it signed off on the work, or is named in reviewers=.
     #[command(after_help = "\
@@ -3012,9 +3072,43 @@ struct PeerStateArgs {
     profile: ProfileArg,
 }
 
+#[derive(ClapArgs)]
+struct LimitsArgs {
+    /// Hold tasks and checks while available memory is under SIZE, such as 4GiB (default:
+    /// the larger of a tenth of memory and 2 GiB).
+    #[arg(long, value_name = "SIZE", value_parser = proofkin::resources::parse_size)]
+    memory_floor: Option<u64>,
+    /// Hold tasks and checks while free disk space is under SIZE, such as 20GiB, and remove
+    /// idle worktrees' build caches (default: the larger of a tenth of the disk and 10 GiB).
+    #[arg(long, value_name = "SIZE", value_parser = proofkin::resources::parse_size)]
+    disk_floor: Option<u64>,
+    /// Hold checks while the processors are busier than PERCENT over a minute (default: 90).
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=100))]
+    cpu_ceiling: Option<u32>,
+    /// Run at most N tasks at once on this machine, counting every agent on it (default:
+    /// PROOFKIN_MACHINE_TASKS, else each agent's own task slots).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    machine_tasks: Option<u32>,
+    /// Go back to the defaults first, then apply the options given.
+    #[arg(long)]
+    reset: bool,
+}
+
+impl LimitsArgs {
+    fn change(&self) -> proofkin::protocol::ResourceLimits {
+        proofkin::protocol::ResourceLimits {
+            memory_floor: self.memory_floor,
+            disk_floor: self.disk_floor,
+            cpu_ceiling: self.cpu_ceiling,
+            machine_tasks: self.machine_tasks,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    proofkin::resources::hold_work_for_resources();
     if let Some(version) = cli.upgrade {
         run_upgrade(version).await?;
         return Ok(ExitCode::SUCCESS);
@@ -3106,6 +3200,7 @@ async fn main() -> Result<ExitCode> {
             limit,
             json,
         }) => run_audit(&profile.name, limit, json),
+        Some(Command::Worktrees { profile }) => run_worktrees(&profile.name),
         Some(Command::TaskChecks { dir, checks, deps }) => {
             proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?, deps).await
         }
@@ -3590,6 +3685,7 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
                 );
             }
         }
+        StandinCommand::Teams(command) => run_standin_teams(command)?,
         StandinCommand::Label { text, profile } => {
             let (profile, standin) = change_standin(&profile, |standin| standin.set_label(&text))?;
             println!(
@@ -3773,6 +3869,43 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
         }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
         StandinCommand::Never(command) => run_standin_never(command)?,
+    }
+    Ok(())
+}
+
+/// Turns posting the stand-in's replies in Teams on, after showing the rules that can't be
+/// turned off and asking for confirmation, or off.
+fn run_standin_teams(command: StandinTeamsCommand) -> Result<()> {
+    let StandinTeamsCommand::Replies {
+        state,
+        yes,
+        profile,
+    } = command;
+    let profile = Profile::open(&profile.name)?;
+    let path = profile.standin_path();
+    let on = state == Switch::On;
+    if on {
+        proofkin::standin::StandIn::load(&path)?.teams_release(&profile)?;
+        let stdin = std::io::stdin();
+        let interactive = stdin.is_terminal();
+        proofkin::standin::confirm_teams_replies(
+            &profile.name,
+            yes,
+            interactive,
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+        )?;
+    }
+    let standin = proofkin::standin::StandIn::update(&path, |standin| {
+        standin.set_teams_replies(&profile, on)
+    })?;
+    println!(
+        "profile '{}': teams replies are {}",
+        profile.name,
+        standin.describe_teams_replies(&profile)
+    );
+    if on {
+        println!("the stand-in {}", standin.activity_in(&profile));
     }
     Ok(())
 }
@@ -5899,8 +6032,63 @@ fn run_agent_command(command: AgentCommand) -> Result<()> {
                 bail!("profile has no agent '{name}' of its own");
             }
         }
+        AgentCommand::Limits { limits, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let change = limits.change();
+            let now = if change.is_empty() && !limits.reset {
+                profile.config.limits
+            } else {
+                profile.update_limits(&change, limits.reset)?
+            };
+            println!("profile '{}': {}", profile.name, now.summary());
+        }
     }
     Ok(())
+}
+
+/// Bytes in GiB with one decimal, for the command line.
+fn gib_text(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn run_worktrees(profile: &str) -> Result<()> {
+    let profile = Profile::open(profile)?;
+    let worktrees = proofkin::worktree::numbered_worktrees(&profile.worktrees_dir());
+    if worktrees.is_empty() {
+        println!("profile '{}' has no task worktrees yet", profile.name);
+        return Ok(());
+    }
+    let width = worktrees.iter().map(|w| w.name.len()).max().unwrap_or(0);
+    let mut total = 0u64;
+    for worktree in &worktrees {
+        let size = worktree.size();
+        total = total.saturating_add(size);
+        let state = if worktree.in_use() { "in use" } else { "idle" };
+        let used = worktree
+            .used
+            .and_then(|at| at.elapsed().ok())
+            .map_or_else(|| "never used".to_owned(), |age| used_ago(age.as_secs()));
+        println!(
+            "  {:<width$}  {state:<6}  {:>10}  {used}",
+            worktree.name,
+            gib_text(size)
+        );
+    }
+    println!(
+        "{} worktrees, {} with their build caches",
+        worktrees.len(),
+        gib_text(total)
+    );
+    Ok(())
+}
+
+fn used_ago(secs: u64) -> String {
+    match secs {
+        0..120 => "used just now".to_owned(),
+        120..7_200 => format!("used {} minutes ago", secs / 60),
+        7_200..172_800 => format!("used {} hours ago", secs / 3_600),
+        _ => format!("used {} days ago", secs / 86_400),
+    }
 }
 
 fn run_playbook(command: PlaybookCommand) -> Result<()> {
@@ -7507,6 +7695,17 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             Agent::request_running_peer_upgrade(&profile, &peer).await?;
             println!("Asked {peer} to upgrade; see the agent's feed for its answer.");
         }
+        PeersCommand::Limits {
+            peer,
+            limits,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let now =
+                Agent::request_running_peer_limits(&profile, &peer, limits.change(), limits.reset)
+                    .await?;
+            println!("{peer}: {}", now.summary());
+        }
         PeersCommand::Github {
             peer,
             login,
@@ -8181,6 +8380,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerControl { warn: _, text } => println!("{text}"),
+                Event::MachineNotice { .. } => {}
                 Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::ModelsChanged => {}
                 Event::PauseChanged { paused } => println!(
                     "{}",
@@ -8422,6 +8622,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             &machine.id[..8],
                             machine.summary()
                         );
+                        println!("    Resources: {}", machine.resources_summary());
                     }
                 }
             }

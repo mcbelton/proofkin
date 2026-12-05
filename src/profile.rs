@@ -428,6 +428,13 @@ pub struct ProfileConfig {
     /// profile's own (`proofkin ui github-users add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_github_accounts: Vec<String>,
+    /// This agent's limits on starting work: its memory and disk floors, processor
+    /// ceiling and the machine's task budget (`proofkin agent limits`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::ResourceLimits::is_empty"
+    )]
+    pub limits: crate::protocol::ResourceLimits,
 }
 
 /// Held while an agent runs with a profile, so a profile runs in one agent at a
@@ -653,6 +660,26 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.install_releases = enabled;
         profile.write_config()
+    }
+
+    /// Sets the resource limits in `change`, after clearing them all with `reset`, and
+    /// returns the limits the profile has now. Invalid limits change nothing.
+    pub fn update_limits(
+        &self,
+        change: &crate::protocol::ResourceLimits,
+        reset: bool,
+    ) -> Result<crate::protocol::ResourceLimits> {
+        change.validate()?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let base = if reset {
+            crate::protocol::ResourceLimits::default()
+        } else {
+            profile.config.limits
+        };
+        profile.config.limits = base.with(change);
+        profile.write_config()?;
+        Ok(profile.config.limits)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
@@ -1816,6 +1843,62 @@ mod tests {
             b.home(Provider::Codex).unwrap()
         );
         assert!(root.path().join("a/codex").is_dir());
+    }
+
+    #[test]
+    fn agent_limits_are_kept_in_the_profile_merged_reset_and_validated() {
+        use crate::protocol::ResourceLimits;
+        let root = tempfile::tempdir().unwrap();
+        let p = Profile::open_in(root.path(), "w").unwrap();
+        let disk = ResourceLimits {
+            disk_floor: Some(20 << 30),
+            machine_tasks: Some(3),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(p.update_limits(&disk, false).unwrap(), disk);
+        let cpu = ResourceLimits {
+            cpu_ceiling: Some(85),
+            ..ResourceLimits::default()
+        };
+        let both = ResourceLimits {
+            cpu_ceiling: Some(85),
+            ..disk
+        };
+        assert_eq!(p.update_limits(&cpu, false).unwrap(), both);
+        assert_eq!(p.reload().unwrap().config.limits, both);
+        assert_eq!(
+            both.summary(),
+            "memory floor: the larger of 10% and 2 GiB; disk floor: 20 GiB; processor ceiling: 85%; tasks on this machine: 3"
+        );
+
+        let refused = ResourceLimits {
+            cpu_ceiling: Some(0),
+            ..ResourceLimits::default()
+        };
+        let error = p.update_limits(&refused, false).unwrap_err().to_string();
+        assert!(error.contains("from 1 to 100"), "{error}");
+        let none = ResourceLimits {
+            machine_tasks: Some(0),
+            ..ResourceLimits::default()
+        };
+        assert!(p.update_limits(&none, true).is_err());
+        assert_eq!(
+            p.reload().unwrap().config.limits,
+            both,
+            "refused: unchanged"
+        );
+
+        let memory = ResourceLimits {
+            memory_floor: Some(4 << 30),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(p.update_limits(&memory, true).unwrap(), memory);
+        assert_eq!(
+            p.update_limits(&ResourceLimits::default(), true).unwrap(),
+            ResourceLimits::default()
+        );
+        let json = std::fs::read_to_string(root.path().join("w/profile.json")).unwrap();
+        assert!(!json.contains(r#""limits""#), "{json}");
     }
 
     #[test]

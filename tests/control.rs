@@ -10,7 +10,8 @@ use proofkin::audit::{AuditLog, AuditRecord};
 use proofkin::llm::Ran;
 use proofkin::plan::{self, Plan, SquadStore, StepState, run_plan};
 use proofkin::protocol::{
-    ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, Waiting, write_message,
+    ALPN, ControlState, ControlStatus, Message, Origin, PeerPauseReport, ResourceLimits, Waiting,
+    write_message,
 };
 use proofkin::schedule::{Launch, Outcome, Schedule, ScheduleStore, Scheduler};
 use proofkin::shares::ShareStore;
@@ -373,6 +374,137 @@ async fn a_request_without_control_permission_is_refused_on_the_wire() {
     .await
     .unwrap();
     assert!(!worker.paused() && !worker.standby());
+    worker.shutdown().await;
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profile() {
+    let mut mesh = Mesh::new().await;
+    let change = ResourceLimits {
+        disk_floor: Some(20 << 30),
+        cpu_ceiling: Some(85),
+        ..ResourceLimits::default()
+    };
+    let applied = mesh
+        .boss
+        .request_peer_limits("worker", change, false)
+        .await
+        .unwrap();
+    assert_eq!(applied, change);
+    assert_eq!(mesh.profile.reload().unwrap().config.limits, change);
+    timeout(wait(), async {
+        loop {
+            if let Some(Event::PeerControl { warn, text }) = mesh.boss_events.recv().await
+                && text.starts_with("worker's limits: ")
+            {
+                assert!(!warn);
+                assert!(
+                    text.contains("disk floor: 20 GiB; processor ceiling: 85%"),
+                    "{text}"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the boss's feed shows the peer's limits");
+
+    // No change asks for the peer's limits; a reset starts again from its defaults.
+    let asked = ResourceLimits::default();
+    let read = mesh.boss.request_peer_limits("worker", asked, false).await;
+    assert_eq!(read.unwrap(), change);
+    let budget = ResourceLimits {
+        machine_tasks: Some(2),
+        ..ResourceLimits::default()
+    };
+    let reset = mesh.boss.request_peer_limits("worker", budget, true).await;
+    assert_eq!(reset.unwrap(), budget);
+    assert_eq!(mesh.profile.reload().unwrap().config.limits, budget);
+
+    // Only a peer that grants control may ask; a bad value isn't sent.
+    let error = mesh
+        .third
+        .request_peer_limits("worker", change, false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "worker does not allow control from this agent"
+    );
+    let bad = ResourceLimits {
+        cpu_ceiling: Some(0),
+        ..ResourceLimits::default()
+    };
+    assert!(
+        mesh.boss
+            .request_peer_limits("worker", bad, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(mesh.profile.reload().unwrap().config.limits, budget);
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn a_limits_request_without_control_permission_is_refused_on_the_wire() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let identity = SecretKey::generate();
+    let mut config = local("worker", SecretKey::generate());
+    config.trust.allow(grant(
+        "boss",
+        iroh::EndpointAddr::new(identity.public()),
+        false,
+    ));
+    config.pause_profile = Some(profile.clone());
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(identity)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    timeout(wait(), async {
+        let conn = endpoint.connect(worker.addr(), ALPN).await.unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        let hello = serde_json::from_value(serde_json::json!({
+            "type": "hello", "name": "boss", "addr": endpoint.addr(), "can_control": true,
+        }))
+        .unwrap();
+        write_message(&mut send, &hello).await.unwrap();
+        let limits = ResourceLimits {
+            machine_tasks: Some(1),
+            ..ResourceLimits::default()
+        };
+        let request = Message::LimitsRequest {
+            request_id: 81,
+            limits,
+            reset: false,
+        };
+        write_message(&mut send, &request).await.unwrap();
+        let mut lines = BufReader::new(recv).lines();
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if let Message::LimitsStatus {
+                request_id,
+                limits,
+                refused,
+            } = serde_json::from_str(&line).unwrap()
+            {
+                assert_eq!((request_id, limits), (81, None));
+                assert_eq!(
+                    refused.as_deref(),
+                    Some("this agent does not allow control from boss")
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(profile.reload().unwrap().config.limits.is_empty());
     worker.shutdown().await;
     endpoint.close().await;
 }

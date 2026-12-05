@@ -235,11 +235,15 @@ impl PullRound {
     }
 }
 
-/// Whether the task waits for one of its agent's task slots or for a check slot.
+/// Whether the task waits for one of its agent's task slots, for a check slot or for the
+/// machine's resources before a check.
 fn waits_for_slot(progress: &Progress) -> bool {
     match progress.phase {
         Phase::Queued => true,
-        Phase::Checking => progress.text.contains(crate::check_slots::WAITING),
+        Phase::Checking => {
+            progress.text.contains(crate::check_slots::WAITING)
+                || crate::resources::is_wait(&progress.text)
+        }
         _ => false,
     }
 }
