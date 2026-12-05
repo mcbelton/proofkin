@@ -745,6 +745,9 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Post the stand-in's replies in your Teams chats, or not.
+    #[command(subcommand)]
+    Teams(StandinTeamsCommand),
     /// Set how the stand-in's replies are labeled. If the trimmed label doesn't end with
     /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the
     /// display name of your Work IQ account, or else the profile's name.
@@ -989,6 +992,33 @@ enum AudienceAll {
 enum QueueAction {
     /// Mark the question done: it leaves the queue.
     Done,
+}
+
+#[derive(Subcommand)]
+enum StandinTeamsCommand {
+    /// Turn posting replies in Teams on, or off (the default): off is a dry run, where the
+    /// agent reads your Teams chats while you are away and decides on each question, but
+    /// posts nothing. On, it posts each answer or take-a-message reply in the question's chat,
+    /// quoting the question, labeled as an AI acting for you. Turning it on shows the rules
+    /// that can't be turned off and asks for confirmation (--yes gives it, for scripts), and
+    /// needs a stand-in agent release that passed its evals (proofkin standin agent).
+    #[command(after_help = "\
+examples:
+  proofkin standin teams replies on --profile alice
+  proofkin standin teams replies on --yes --profile alice
+  proofkin standin teams replies off --profile alice     (back to the dry run)
+Posting needs the tenant's Work IQ to allow do_action. If it refuses a reply (HTTP 403), the
+stand-in turns replies off, and proofkin standin show says what your admin must allow. A failed
+post is logged, waits in your queue and is never retried.")]
+    Replies {
+        #[arg(value_enum)]
+        state: Switch,
+        /// Confirm turning replies on without being asked.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3582,6 +3612,7 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
                 );
             }
         }
+        StandinCommand::Teams(command) => run_standin_teams(command)?,
         StandinCommand::Label { text, profile } => {
             let (profile, standin) = change_standin(&profile, |standin| standin.set_label(&text))?;
             println!(
@@ -3765,6 +3796,43 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
         }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
         StandinCommand::Never(command) => run_standin_never(command)?,
+    }
+    Ok(())
+}
+
+/// Turns posting the stand-in's replies in Teams on, after showing the rules that can't be
+/// turned off and asking for confirmation, or off.
+fn run_standin_teams(command: StandinTeamsCommand) -> Result<()> {
+    let StandinTeamsCommand::Replies {
+        state,
+        yes,
+        profile,
+    } = command;
+    let profile = Profile::open(&profile.name)?;
+    let path = profile.standin_path();
+    let on = state == Switch::On;
+    if on {
+        proofkin::standin::StandIn::load(&path)?.teams_release(&profile)?;
+        let stdin = std::io::stdin();
+        let interactive = stdin.is_terminal();
+        proofkin::standin::confirm_teams_replies(
+            &profile.name,
+            yes,
+            interactive,
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+        )?;
+    }
+    let standin = proofkin::standin::StandIn::update(&path, |standin| {
+        standin.set_teams_replies(&profile, on)
+    })?;
+    println!(
+        "profile '{}': teams replies are {}",
+        profile.name,
+        standin.describe_teams_replies(&profile)
+    );
+    if on {
+        println!("the stand-in {}", standin.activity_in(&profile));
     }
     Ok(())
 }

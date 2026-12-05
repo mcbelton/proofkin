@@ -846,8 +846,9 @@ What the unit tests prove:
   in `evidence/claims.json` name these tests, in `src/standin/chats.rs`);
 - that the replier posts nothing until Teams replies are turned on, then posts only to the
   question's own chat or thread, once, logs a failed post without retrying it blindly, and
-  turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838)),
-  and that mentions in channel thread replies are found
+  turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838);
+  the claim STAND-15 names these tests, in `src/standin/chats.rs`, `src/standin.rs` and
+  `tests/standin.rs`), and that mentions in channel thread replies are found
   ([#839](https://github.com/mcbelton/proofkin/issues/839));
 - the digest built from the log without the model, with only the counts in a Teams chat
   ([#840](https://github.com/mcbelton/proofkin/issues/840)).

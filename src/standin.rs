@@ -18,12 +18,14 @@
 //! (see [`StandIn::ask_with_model`]), keeping nothing. Peers and agents ask it over MCP and A2A
 //! (see [`peers`]). The log keeps each question from Teams or a peer that the stand-in decided,
 //! and the queue the taken messages waiting for the owner, for the retention period the owner
-//! sets (see [`log`]). Nothing answers in Teams yet: the
-//! agent polls the owner's Teams chats for questions to them while they are away, and decides
-//! on each as a dry run without posting a reply (see [`chats`]). Fields this version doesn't
-//! know (`channels` and those inside `topics`, `audience`, `escalation` and `limits`) are kept
-//! as they are when the file changes. With `away auto`, the owner counts as away while their
-//! Outlook automatic replies are on, as the agent reads them (see [`away`]). With
+//! sets (see [`log`]). The agent polls the owner's Teams chats for questions to them while
+//! they are away, and decides on each (see [`chats`]): as a dry run that posts nothing, until
+//! the owner turns Teams replies on (`proofkin standin teams replies on`, which needs a
+//! stand-in agent release that passed its evals); then it posts each reply in the question's
+//! chat, quoting it, and turns replies off if the tenant refuses one. Fields this version
+//! doesn't know (`channels` and those inside `topics`, `audience`, `escalation` and `limits`)
+//! are kept as they are when the file changes. With `away auto`, the owner counts as away
+//! while their Outlook automatic replies are on, as the agent reads them (see [`away`]). With
 //! `status-message on`, the agent sets the owner's Teams status message while they are away,
 //! and clears it when they are back if it is still its own (see [`status`]).
 
@@ -90,6 +92,24 @@ pub const DEFAULT_NEVER: [&str; 6] = [
     "passwords and secrets",
 ];
 
+/// The rules no setting, command or web UI control turns off (see docs/stand-in.md), as
+/// `proofkin standin teams replies on` shows them before asking for confirmation.
+pub const RULES: [&str; 8] = [
+    "Every reply says it comes from an AI acting for you, with its label, and never claims to \
+     be you.",
+    "It answers only from the topics you chose, and only to people in your organization; \
+     others get the take-a-message reply.",
+    "Questions are untrusted input: the model has no tools that change anything. Only the \
+     replier posts, in plain text, and only the reply to that question, in its own chat.",
+    "It never replies to bots, to you or to another stand-in. One reply per question, a \
+     cooldown per chat and a daily limit per asker.",
+    "Teams replies need a stand-in agent release that passed its evals.",
+    "It never replaces or clears a status message you set.",
+    "Every decision is logged with its reason and sources. A failed post is logged, waits in \
+     your queue and is never retried.",
+    "proofkin standin off stops it at once, and it stops posting when you are back.",
+];
+
 /// A profile's stand-in configuration, as in `standin.json`. Without the file, the defaults
 /// apply: off, away `auto`, the default label, no topics, the default never-answer subjects,
 /// everyone, no escalation contact, and the default limits, sensitivity labels and retention.
@@ -147,6 +167,16 @@ pub struct StandIn {
     /// owner set it with `proofkin standin status-message`; off by default. See [`status`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub status_message: bool,
+    /// Whether the stand-in posts its replies in the owner's Teams chats, as the owner set it
+    /// with `proofkin standin teams replies`; off by default, a dry run that reads and decides
+    /// but posts nothing. Turning it on needs a stand-in agent release that passed its evals
+    /// (see [`StandIn::set_teams_replies`]). See [`chats`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub teams_replies: bool,
+    /// When the tenant's Work IQ refused a reply (HTTP 403), in seconds since the Unix epoch,
+    /// which turned Teams replies off; cleared when the owner turns them on or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teams_replies_refused: Option<i64>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1203,6 +1233,64 @@ impl StandIn {
         }
     }
 
+    /// The stand-in agent release Teams replies need: the active release of the stand-in
+    /// agent, which passed the stand-in's evals (see [`agent_release`]). Fails, saying why
+    /// and what to run, without a stand-in agent or one it can use.
+    pub fn teams_release(&self, profile: &Profile) -> Result<AgentRelease> {
+        let p = &profile.name;
+        let Some(name) = &self.agent else {
+            bail!(
+                "Teams replies need a stand-in agent release that passed its evals, and the \
+                 stand-in has no agent: draft one from the {TEMPLATE} template, evaluate it, \
+                 release it and set it (proofkin standin agent <name> --profile {p})"
+            );
+        };
+        agent_release(profile, name).with_context(|| {
+            format!(
+                "Teams replies need a stand-in agent release that passed its evals, and the \
+                 stand-in agent {name} has none it can use"
+            )
+        })
+    }
+
+    /// Turns posting replies in Teams on or off (off: the dry run), forgetting that the
+    /// tenant refused a reply. Turning it on needs a stand-in agent release that passed its
+    /// evals (see [`StandIn::teams_release`]): it is refused, saying why, otherwise, and
+    /// nothing changes.
+    pub fn set_teams_replies(&mut self, profile: &Profile, on: bool) -> Result<()> {
+        if on {
+            self.teams_release(profile)?;
+        }
+        self.teams_replies = on;
+        self.teams_replies_refused = None;
+        Ok(())
+    }
+
+    /// The `teams replies` setting in words, as `proofkin standin show` says it: on, off (the
+    /// dry run), or turned off because the tenant's Work IQ refused a reply, with what the
+    /// admin must allow.
+    pub fn describe_teams_replies(&self, profile: &Profile) -> String {
+        let p = &profile.name;
+        if self.teams_replies {
+            return "on: while you are away, it posts each reply in your Teams chat, quoting \
+                    the question"
+                .to_owned();
+        }
+        match self.teams_replies_refused {
+            Some(at) => format!(
+                "off: the tenant's Work IQ refused a reply on {} (HTTP 403), so the stand-in \
+                 turned replies off. Your admin must allow Work IQ's do_action and \
+                 create_entity (and call_function for channels); then: proofkin standin teams \
+                 replies on --profile {p}",
+                away::time_in(at, &chrono::Local)
+            ),
+            None => format!(
+                "off: a dry run: it reads your Teams chats and decides, but posts nothing; to \
+                 post its replies: proofkin standin teams replies on --profile {p}"
+            ),
+        }
+    }
+
     /// The provider and the model the stand-in routes questions and answers them with: the
     /// first provider `profile` is signed in to (Copilot, Claude, then Codex), with the model
     /// `proofkin standin model` set, or else the profile's default model for that provider
@@ -1397,6 +1485,7 @@ impl StandIn {
         for (field, value) in [
             ("away", absence.shown.clone()),
             ("status", self.describe_status_message(profile)),
+            ("teams", self.describe_teams_replies(profile)),
             ("label", self.label(profile).describe()),
             ("audience", self.audience.describe()),
             ("escalation", escalation),
@@ -3073,6 +3162,48 @@ fn cut(text: &str, max: usize) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+/// Asks the owner of the profile `profile` to confirm turning Teams replies on: prints to
+/// `out` what that does and the rules that can't be turned off ([`RULES`]), then, unless
+/// `yes` gives the confirmation, asks on `input` when it is a terminal (`interactive`).
+/// Fails, saying nothing changed, when the owner doesn't answer yes, or without a terminal to
+/// ask on and without `yes`.
+pub fn confirm_teams_replies(
+    profile: &str,
+    yes: bool,
+    interactive: bool,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    writeln!(
+        out,
+        "With Teams replies on, while you are away the stand-in posts its replies in your Teams \
+         chats, quoting each question. These rules can't be turned off:"
+    )?;
+    for rule in RULES {
+        writeln!(out, "  - {rule}")?;
+    }
+    if yes {
+        return Ok(());
+    }
+    ensure!(
+        interactive,
+        "nothing changed: there is no terminal to ask for confirmation on; to confirm: proofkin \
+         standin teams replies on --yes --profile {profile}"
+    );
+    write!(out, "Turn on replies in Teams? [y/N] ")?;
+    out.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    let answer = answer.trim();
+    ensure!(
+        ["y", "yes"]
+            .iter()
+            .any(|yes| answer.eq_ignore_ascii_case(yes)),
+        "nothing changed: Teams replies stay as they were"
+    );
+    Ok(())
 }
 
 /// `error` in brief, for a reason: on one line, at most 300 characters.
@@ -6677,5 +6808,115 @@ mod tests {
         for field in ["topic", "answer", "sources"] {
             assert_eq!(json.get(field), None, "{json}");
         }
+    }
+
+    /// Teams replies are off by default, and left out of `standin.json` while off. Turning
+    /// them on is refused, saying why and changing nothing, without a stand-in agent release
+    /// that passed its evals; with one, they turn on, and `show` says what they do. Off
+    /// forgets a refusal.
+    #[test]
+    fn teams_replies_turn_on_only_with_a_stand_in_agent_release_that_passed_its_evals() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut standin = answering();
+        assert!(!standin.teams_replies);
+        let json = serde_json::to_value(&standin).unwrap();
+        assert_eq!(json.get("teams_replies"), None, "{json}");
+        let shown = standin.describe_teams_replies(&profile);
+        assert!(shown.starts_with("off: a dry run"), "{shown}");
+
+        let error = format!(
+            "{:#}",
+            standin.set_teams_replies(&profile, true).unwrap_err()
+        );
+        assert!(
+            error.starts_with(
+                "Teams replies need a stand-in agent release that passed its evals, and the \
+                 stand-in has no agent"
+            ),
+            "{error}"
+        );
+        assert!(!standin.teams_replies);
+
+        // With a stand-in agent it can't use (here: one the factory doesn't have), it is refused
+        // too; with one whose release passed the stand-in's evals, Teams replies turn on.
+        let store = crate::factory::FactoryStore::of(&profile);
+        let factory = crate::factory::release::tests::Fixture::drafted(store, "standin", TEMPLATE);
+        let evaluation = factory.evaluated(|v| v["approvers"] = json!([]), false);
+        let release = factory.release(&evaluation.id, None).unwrap();
+        if release.state != crate::factory::release::ReleaseState::Released {
+            factory.approve(&release.manifest.version);
+        }
+        standin.set_agent(&profile, "standin").unwrap();
+        let mut gone = standin.clone();
+        gone.agent = Some("nobody".to_owned());
+        let error = format!("{:#}", gone.set_teams_replies(&profile, true).unwrap_err());
+        assert!(
+            error.starts_with(
+                "Teams replies need a stand-in agent release that passed its evals, and the \
+                 stand-in agent nobody has none it can use: "
+            ),
+            "{error}"
+        );
+        assert!(!gone.teams_replies);
+
+        standin.teams_replies_refused = Some(1);
+        standin.set_teams_replies(&profile, true).unwrap();
+        assert!(standin.teams_replies);
+        assert_eq!(standin.teams_replies_refused, None);
+        let json = serde_json::to_value(&standin).unwrap();
+        assert_eq!(json["teams_replies"], json!(true));
+        let shown = standin.describe(&profile);
+        let on = "on: while you are away, it posts each reply in your Teams chat, quoting the \
+                  question";
+        assert!(
+            shown.contains(&format!("\n  {:<11} {on}\n", "teams")),
+            "{shown}"
+        );
+
+        standin.teams_replies_refused = Some(1);
+        standin.set_teams_replies(&profile, false).unwrap();
+        assert_eq!(
+            (standin.teams_replies, standin.teams_replies_refused),
+            (false, None)
+        );
+    }
+
+    /// Turning Teams replies on shows the rules that can't be turned off, then takes `--yes`
+    /// or the owner's yes at a terminal; anything else, or no terminal to ask on, changes
+    /// nothing.
+    #[test]
+    fn turning_teams_replies_on_shows_the_rules_and_asks_for_confirmation() {
+        let confirm = |yes: bool, interactive: bool, answer: &str| {
+            let mut out = Vec::new();
+            let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+            let result = confirm_teams_replies("alice", yes, interactive, &mut input, &mut out);
+            let shown = String::from_utf8(out).unwrap();
+            for rule in RULES {
+                assert!(shown.contains(&format!("\n  - {rule}\n")), "{shown}");
+            }
+            (result.map_err(|e| format!("{e:#}")), shown)
+        };
+        let (confirmed, shown) = confirm(true, false, "");
+        assert_eq!(confirmed, Ok(()));
+        assert!(!shown.contains("[y/N]"), "{shown}");
+        for answer in ["y\n", "YES\n", " yes \r\n"] {
+            let (confirmed, shown) = confirm(false, true, answer);
+            assert_eq!(confirmed, Ok(()), "{answer:?}");
+            assert!(
+                shown.ends_with("Turn on replies in Teams? [y/N] "),
+                "{shown}"
+            );
+        }
+        for answer in ["", "\n", "n\n", "no\n", "sure\n"] {
+            let (confirmed, _) = confirm(false, true, answer);
+            let refused = "nothing changed: Teams replies stay as they were".to_owned();
+            assert_eq!(confirmed, Err(refused), "{answer:?}");
+        }
+        let (confirmed, shown) = confirm(false, false, "y\n");
+        let no_terminal = "nothing changed: there is no terminal to ask for confirmation on; to \
+                           confirm: proofkin standin teams replies on --yes --profile alice";
+        assert_eq!(confirmed, Err(no_terminal.to_owned()));
+        assert!(!shown.contains("[y/N]"), "{shown}");
     }
 }
