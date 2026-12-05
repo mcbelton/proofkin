@@ -167,10 +167,13 @@ The stand-in is active only while it is on and the owner is away:
   set to `auto`, the default);
 - or when the owner says so (`away on` or `off`).
 
-With `auto`, the stand-in reads the automatic replies when it starts and every 15 minutes
-([#835](https://github.com/mcbelton/proofkin/issues/835)). After a failed read, the last state
-holds for up to an hour, then counts as not away. Until #835 is built, `auto` counts as not
-away.
+With `auto`, the agent reads the automatic replies when it starts and every 15 minutes while
+the stand-in is on ([#835](https://github.com/mcbelton/proofkin/issues/835)), and logs each
+change of state. After a failed read, the last state read holds for up to an hour after that
+read, then counts as not away. `proofkin standin show` says whether the owner counts as away,
+why (the automatic replies, or `away on` or `off`) and until when, and, while reads fail, since
+when and why. The end of a schedule fills "out until *date*" in the take-a-message reply, in
+the owner's time zone. `away on` and `off` override the automatic replies.
 
 Optionally (`status-message on`; off by default), it sets the owner's Teams status message
 while away ([#836](https://github.com/mcbelton/proofkin/issues/836)):
@@ -303,7 +306,7 @@ placeholders until those commands' work items settle them.
 | Field | What it sets | Default |
 | --- | --- | --- |
 | `enabled` | Whether the stand-in is on. | Off |
-| `away` | When it is active: `auto` (while the owner's Outlook automatic replies are on, always or within their schedule), `on` or `off`. Until [#835](https://github.com/mcbelton/proofkin/issues/835) is built, `auto` counts as not away. | `auto` |
+| `away` | When it is active: `auto` (while the owner's Outlook automatic replies are on, always or within their schedule; see [Away](#away)), `on` or `off`. | `auto` |
 | `label` | How replies are signed. The label is trimmed, then ` (AI)` is appended unless it already ends with `(AI)`. For example, `Alice, not an AI` becomes `Alice, not an AI (AI)`. | "*Name*'s stand-in (AI)", with *Name* the profile's display name |
 | `topics[]` | The topics it answers from, each with the fields below. | None |
 | `topics[].name` | The topic's name: letters, digits, `-`, `_` and `.`, but not `never` or `none`, which [topic routing](#2-topic-routing) uses. | Required |
@@ -613,7 +616,7 @@ the stand-in uses from each reply and what it must not keep.
 
 | Need | Work IQ call | What the stand-in uses | What it must not keep |
 | --- | --- | --- | --- |
-| Is the owner away | `fetch /me/mailboxSettings`, when the stand-in starts and every 15 minutes: `automaticRepliesSetting.status` is `disabled`, `alwaysEnabled` or `scheduled` (with `scheduledStartDateTime`/`scheduledEndDateTime`). `$select` is ignored and the reply texts come back too: keep only the status, the schedule and the working hours. | `automaticRepliesSetting.status`, the schedule's start and end when it is `scheduled`, and `workingHours` (days, times and time zone), for the polling rate | The automatic reply texts (`internalReplyMessage`, `externalReplyMessage`), and the other mailbox settings that come back |
+| Is the owner away | `fetch /me/mailboxSettings`, when the stand-in starts and every 15 minutes: `automaticRepliesSetting.status` is `disabled`, `alwaysEnabled` or `scheduled` (with `scheduledStartDateTime`/`scheduledEndDateTime`). `$select` is ignored and the reply texts come back too: keep only the status, the schedule and the working hours. | `automaticRepliesSetting.status`, the schedule's start and end when it is `scheduled`, and `workingHours` (days, times and time zone), for the polling rate (kept from [#837](https://github.com/mcbelton/proofkin/issues/837), which polls; [#835](https://github.com/mcbelton/proofkin/issues/835) keeps only the status and the schedule) | The automatic reply texts (`internalReplyMessage`, `externalReplyMessage`), and the other mailbox settings that come back |
 | Owner's ID | `fetch /me?$select=id` | `id`, to find mentions of the owner and to tell the owner's own messages apart | Anything else that comes back |
 | Chats with new messages | `fetch /me/chats?$expand=lastMessagePreview`, comparing each preview with the stand-in's checkpoint for that chat (and `viewpoint.lastMessageReadDateTime`) | Each chat's ID and type (`chatType`; a `meeting` chat counts as a group chat), its last message preview's ID and time, and `viewpoint.lastMessageReadDateTime`, to skip the messages the owner has read (sent at or before it) | The preview texts, chat names and members. For a chat that didn't ask the owner anything, nothing but its checkpoint |
 | New messages in those chats | batch `fetch /chats/{chatId}/messages` (no `$top`, no date filter: filter locally). Count only `messageType` `message` from someone else. | For each message after the checkpoint with `messageType` `message` from someone else: its ID, time, sender (`from`: a user, with their tenant and identity type `userIdentityType`, or an application for a bot) and body | The rest of the chat's history, the owner's own messages, system messages, and new messages that aren't a question to the owner |
@@ -684,6 +687,7 @@ Kept, on the owner's machine only:
 | Data | Purpose | Where | How long | Who can read it |
 | --- | --- | --- | --- | --- |
 | The owner's configuration (`standin.json`) | What to answer, for whom, and how | The owner's profile | Until the owner changes it | The owner |
+| What was last read of the Outlook automatic replies (`standin-away.json`): their status, the schedule's start and end, when they were read, and since when and why reads fail | Whether the owner is away, and until when | Owner-only file in the owner's profile | Until the next read replaces it | The owner |
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model and the time | Accountability for every decision, and the digest | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner | The owner answers them when back | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
 | A checkpoint per chat and channel: IDs and times only | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
@@ -794,10 +798,14 @@ What the unit tests prove:
   for at most 90 days ([#830](https://github.com/mcbelton/proofkin/issues/830));
 - that peers and agents are identified by their peer name, and count toward the per-asker
   limit ([#834](https://github.com/mcbelton/proofkin/issues/834));
-- away detection, every 15 minutes with the one-hour hold after a failed read, and that only
-  the status, the schedule and the working hours are kept
-  ([#835](https://github.com/mcbelton/proofkin/issues/835)), and the status message: set only
-  when the owner has none, and cleared only while it is still the stand-in's own
+- away detection: each status and schedule (before, during and after it), the end date in the
+  take-a-message reply, whether the fixed rules or the model take the message, reads at start
+  and every 15 minutes while the stand-in is on, the one-hour hold after a failed read and what
+  `show` says then, that `away on` and `off` override it, and that only the status and the
+  schedule are kept, never the reply texts, in the state file, the agent's log or the audit
+  file ([#835](https://github.com/mcbelton/proofkin/issues/835); the claim STAND-5 in
+  `evidence/claims.json` names these tests, in `src/standin/away.rs`), and the status message:
+  set only when the owner has none, and cleared only while it is still the stand-in's own
   ([#836](https://github.com/mcbelton/proofkin/issues/836));
 - that the watcher finds exactly the questions to the owner (only @mentions in group and
   meeting chats), skips messages the owner has read, keeps its checkpoints and keeps nothing

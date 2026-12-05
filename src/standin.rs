@@ -14,7 +14,8 @@
 //! (see [`StandIn::ask_with_model`]). Nothing answers in Teams yet: the Teams side and the log
 //! come with later items. Fields this version doesn't know (`channels`, `status_message`, and
 //! those inside `topics`, `audience`, `escalation` and `limits`) are kept as they are when the
-//! file changes.
+//! file changes. With `away auto`, the owner counts as away while their Outlook automatic
+//! replies are on, as the agent reads them (see [`away`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ use crate::profile::Profile;
 use crate::shares::ShareStore;
 use crate::trust::{M365Grant, M365GrantError};
 use crate::workiq::content::UNKNOWN;
+
+pub mod away;
 
 /// The configuration's file in the profile's folder.
 pub const FILE: &str = "standin.json";
@@ -119,7 +122,7 @@ pub struct StandIn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Away {
-    /// Follow your Outlook automatic replies (not read yet: until then, you are not away).
+    /// Follow your Outlook automatic replies: you are away while they are on.
     #[default]
     Auto,
     /// You are away.
@@ -129,8 +132,8 @@ pub enum Away {
 }
 
 impl Away {
-    /// Whether the owner counts as away now. `auto` will follow the owner's Outlook automatic
-    /// replies; until Proofkin reads them, it counts as not away.
+    /// Whether the setting alone says the owner is away: only `on` does. With `auto`, the
+    /// Outlook automatic replies decide (see [`away::Absence`]).
     pub fn is_away(self) -> bool {
         self == Self::On
     }
@@ -138,10 +141,7 @@ impl Away {
     /// The setting in words.
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Auto => {
-                "auto: it follows your Outlook automatic replies, which Proofkin doesn't read \
-                 yet, so you count as not away"
-            }
+            Self::Auto => "auto: it follows your Outlook automatic replies",
             Self::On => "on: you are away",
             Self::Off => "off: you are not away",
         }
@@ -1060,8 +1060,8 @@ impl StandIn {
     }
 
     /// Why the stand-in would not answer now (empty when it would): it is off, the owner is
-    /// not away (`auto` counts as not away until Proofkin reads the Outlook automatic
-    /// replies), or it has no topics yet.
+    /// not away by the setting alone (`auto` counts as not away here; see
+    /// [`StandIn::inactive_when`]), or it has no topics yet.
     pub fn inactive(&self) -> Vec<Inactive> {
         [
             (!self.enabled).then_some(Inactive::Off),
@@ -1103,8 +1103,9 @@ impl StandIn {
             let names: Vec<&str> = self.topics.iter().map(|t| t.name.as_str()).collect();
             names.join(", ")
         };
+        let absence = away::Absence::now(self.away, profile);
         for (field, value) in [
-            ("away", self.away.describe().to_owned()),
+            ("away", absence.shown.clone()),
             ("label", self.label(profile).describe()),
             ("audience", self.audience.describe()),
             ("escalation", escalation),
@@ -1126,7 +1127,7 @@ impl StandIn {
                 text.push_str(&format!("    {line}\n"));
             }
         }
-        let why = self.inactive();
+        let why = self.inactive_when(&absence);
         if why.is_empty() {
             text.push_str("it would be active now\n");
         } else {
@@ -1729,8 +1730,8 @@ impl StandIn {
     /// 8. otherwise: answer-candidate, for the model to route to a topic that answers (see
     ///    [`StandIn::respond`]).
     ///
-    /// A take-message decision comes with the take-a-message reply, without a date for now
-    /// (`away on` has no end, and Proofkin doesn't read the automatic replies yet).
+    /// A take-message decision comes with the take-a-message reply, without a date here:
+    /// [`StandIn::dated`] adds the end of the absence when it is known.
     pub fn judge(
         &self,
         owner: &Owner,
@@ -2175,7 +2176,8 @@ impl StandIn {
     /// does: as if the stand-in were on and the owner away (see [`ASK_NOTE`]), in a chat of
     /// its own with no replies yet, so it counts toward no limit. The fixed rules judge it
     /// (see [`StandIn::judge`]), then, for an answer candidate, the model, with `asking` (see
-    /// [`StandIn::respond`]). It keeps nothing.
+    /// [`StandIn::respond`]). A take-a-message reply has the end of the owner's absence when
+    /// it is known (see [`StandIn::dated`]). It keeps nothing.
     pub async fn ask(
         &self,
         profile: &Profile,
@@ -2187,7 +2189,8 @@ impl StandIn {
         let judgment = standin
             .respond(profile, &owner, &question, judged, asking)
             .await;
-        Trial::of(profile, question, judgment)
+        let absence = away::Absence::now(self.away, profile);
+        Trial::of(profile, question, standin.dated(&owner, judgment, &absence))
     }
 
     /// [`StandIn::ask`] with `profile`'s model, started for an answer candidate only, with the
@@ -2203,7 +2206,8 @@ impl StandIn {
         let judgment = standin
             .respond_with_model(profile, &owner, &question, judged, bridge)
             .await;
-        Trial::of(profile, question, judgment)
+        let absence = away::Absence::now(self.away, profile);
+        Trial::of(profile, question, standin.dated(&owner, judgment, &absence))
     }
 
     /// What `proofkin standin ask` judges `text`, asked by `asker` of `profile`'s owner now,
@@ -2882,9 +2886,8 @@ mod tests {
         }
     }
 
-    /// The stand-in would be active only when it is on, the owner is away (`away on`; `auto`
-    /// counts as not away until Outlook automatic replies are read) and it has topics; when
-    /// it isn't, it says why.
+    /// The stand-in would be active only when it is on, the owner is away (`away on`; by the
+    /// setting alone, `auto` counts as not away) and it has topics; when it isn't, it says why.
     #[test]
     fn it_is_active_only_when_on_away_and_with_topics() {
         let mut standin = StandIn::default();
@@ -4205,8 +4208,8 @@ mod tests {
     }
 
     /// Rule 1: while the stand-in is off, or its owner isn't away (away off, or auto, which
-    /// counts as not away for now), every question is skipped, whoever asks and whatever it
-    /// says; on, with the owner away, rule 1 lets it through.
+    /// counts as not away by the setting alone), every question is skipped, whoever asks and
+    /// whatever it says; on, with the owner away, rule 1 lets it through.
     #[test]
     fn rule_1_skips_every_question_while_the_stand_in_is_off_or_the_owner_is_not_away() {
         let dir = tempfile::tempdir().unwrap();

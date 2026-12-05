@@ -1028,8 +1028,8 @@ usage by peer and provider, as providers reported it:
 
 Every call to [Work IQ](docs/work-iq.md) (Microsoft 365 work context), whether it is done,
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
-step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, or a
-sign-off's `notice`, with its run and step when it has them),
+step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
+sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -1040,7 +1040,9 @@ A write error only warns.
 
 Calls are limited to 200 a day (the local date) and 25 per run. A call over a budget is not
 sent: it fails saying which budget is used up and how to raise it, and is recorded as
-`refused` (refused calls don't count). Use comes from the log.
+`refused` (refused calls don't count). Use comes from the log. The stand-in's calls (purpose
+`stand-in`, like its reads of your automatic replies) have their own budget of 600 a day
+instead, and `workiq usage` leaves them out.
 
 ```text
 > proofkin workiq usage --profile alice
@@ -4236,9 +4238,9 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
-| `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, will follow your Outlook automatic replies; until Proofkin reads them, `auto` counts as not away |
+| `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
 | `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
 | `proofkin standin audience --allow <people> --profile P` | Answers only these people |
@@ -4258,6 +4260,24 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
   it was added.
+- **Away.** With `away auto`, the agent reads your Outlook automatic replies through Work IQ
+  (`fetch /me/mailboxSettings`) when it starts and every 15 minutes while the stand-in is on.
+  You count as away while they are on: always, or within their schedule. The end of the
+  schedule fills "out until *date*" in the take-a-message reply, whether a rule or the model
+  takes the message, in your time zone. Proofkin
+  keeps only their status and the schedule's start and end, in the profile's owner-only
+  `standin-away.json`: never the reply texts, which Work IQ sends too, nor Work IQ's answer or
+  an error's text, which could quote them. The agent logs each change ("stand-in: your
+  Outlook automatic replies are on until Wed 2026-12-16 18:00, so you are away until then"),
+  and `show` says whether you count as away, why and until when. These reads count toward the
+  stand-in's own daily Work IQ budget (600 calls), not the profile's. `away on` and
+  `away off` override the automatic replies, and nothing is read then.
+- **When a read fails** (Work IQ can't be reached, refuses the call, or answers something
+  Proofkin can't read), what was last read still holds, for up to an hour after that read:
+  `show` says since when reads fail, why, and until when it holds, and the agent logs it. After
+  that hour, you count as not away until a read succeeds again, and `show` says so. Before the
+  agent has read them, or when its last read is over an hour old (it isn't running, or the
+  stand-in is off), `auto` counts as not away too, and `show` says so.
 - **People** are email addresses or Teams user IDs, separated by commas
   (`--allow megan@contoso.com,sam@contoso.com`) and kept as given. An asker is one of them
   when their address or Teams user ID is, in any case. Each audience command replaces the
@@ -4319,7 +4339,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
   The take-a-message reply is "*label*: *Name* is out[ until *date*]. I've saved your
   question for them.[ For urgent issues, contact *escalation contact*.]", each part in
-  brackets only when it is known (the date will come from your Outlook automatic replies).
+  brackets only when it is known (the date is the end of your Outlook automatic replies'
+  schedule, with `away auto`; see **Away** above).
   Every reply is made by one function that puts the label first, so nothing can post without
   it.
 - **The model answer.** A question no rule stops goes to the model (the one
