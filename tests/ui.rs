@@ -9201,6 +9201,108 @@ fn fixture_plugin(dir: &std::path::Path) {
 }
 
 #[tokio::test]
+async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares.add("app", app.path(), Access::Full).unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    let (_agent, port, token) = ui_of(home.path(), "owner").await;
+    let host = format!("127.0.0.1:{port}");
+    let call = |method: &'static str, body: Value| {
+        let (host, token) = (host.clone(), token.clone());
+        async move {
+            let body = (!body.is_null()).then(|| body.to_string());
+            request(
+                port,
+                method,
+                "/api/mcp",
+                &host,
+                Some(&token),
+                body.as_deref(),
+            )
+            .await
+        }
+    };
+
+    let catalog = call("GET", Value::Null).await.json();
+    assert_eq!(
+        catalog["azure_data_explorer"],
+        json!({"version": "4.0.0-beta.11", "tools": [
+            "kusto_cluster_list", "kusto_cluster_get", "kusto_database_list",
+            "kusto_table_list", "kusto_table_schema", "kusto_sample", "kusto_query",
+        ]})
+    );
+    let page = include_str!("../ui/tools.js");
+    assert!(page.contains(r#"["adx", "Azure Data Explorer"]"#));
+    assert!(page.contains("azure_data_explorer: true"));
+
+    let offered = call(
+        "POST",
+        json!({"share": "app", "name": "adx", "azure_data_explorer": true,
+               "cluster_uri": "https://help.kusto.windows.net", "version": "",
+               "tools": ["kusto_query", "kusto_sample"]}),
+    )
+    .await;
+    assert_eq!(offered.status, 200, "{}", offered.body);
+    let server = &offered.json()["server"];
+    assert_eq!(
+        server["describe"],
+        "npx -y @azure/mcp@4.0.0-beta.11 server start --namespace kusto --mode all --read-only"
+    );
+    assert_eq!(
+        server["preset"],
+        "Azure Data Explorer (--azure-data-explorer), @azure/mcp 4.0.0-beta.11, only the cluster https://help.kusto.windows.net"
+    );
+    let cluster = "cluster-uri=https://help.kusto.windows.net,https://help.kusto.windows.net/";
+    assert_eq!(
+        server["rules"],
+        json!([
+            "--deny-arg-prefix kusto_query:query=.",
+            format!("--allow-arg kusto_sample:{cluster}"),
+            format!("--allow-arg kusto_query:{cluster}"),
+        ])
+    );
+    let saved = profile.shares().unwrap().get("app").unwrap().mcp["adx"].clone();
+    assert!(saved.preset.is_some());
+    assert_eq!(saved.tools, ["kusto_query", "kusto_sample"]);
+    let listed = call("GET", Value::Null).await.json();
+    assert_eq!(listed["shares"][0]["mcp"][0]["rules"], server["rules"]);
+
+    for (body, error) in [
+        (
+            json!({"share": "app", "name": "adx2", "azure_data_explorer": true,
+                   "cluster_uri": "http://help.kusto.windows.net"}),
+            "https:// address",
+        ),
+        (
+            json!({"share": "app", "name": "adx2", "azure_data_explorer": true,
+                   "command_line": "npx other-server"}),
+            "its own command",
+        ),
+        (
+            json!({"share": "app", "name": "adx2", "command_line": "npx other-server",
+                   "cluster_uri": "https://help.kusto.windows.net"}),
+            "only for the built-in Azure Data Explorer server",
+        ),
+    ] {
+        let refused = call("POST", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains(error), "{}", refused.body);
+    }
+    assert!(
+        !profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .mcp
+            .contains_key("adx2")
+    );
+}
+
+#[tokio::test]
 async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     let home = tempfile::tempdir().unwrap();
     let app = tempfile::tempdir().unwrap();

@@ -3,11 +3,14 @@
 // Protocol: one JSON object per line.
 //   stdin : {"id":1,"provider":"claude"|"codex","prompt":"...","cwd":"...","access":"read-only"|"workspace-write"|"full","model":null,
 //            "effort":"minimal"|"low"|"medium"|"high"|"xhigh"|"max" (optional),
-//            "mcp":{"name":{"type":"stdio","command":"...","args":[],"env":{},"tools":[]}}}  (mcp optional)
+//            "mcp":{"name":{"type":"stdio","command":"...","args":[],"env":{},"tools":[],"argRules":[]}}}  (mcp optional;
+//            argRules: the owner's rules on tool arguments, checked before each call, see argRefusal)
 //   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...}} or {"id":1,"ok":false,"error":"..."}
 //           (model: the model that answered, when the SDK says; effort: the effort it was given;
 //            usage: input_tokens (cached ones included), cached_input_tokens, output_tokens and
 //            cost_usd, each only when the SDK reports it)
+//   stdin : {"id":2,"features":true} asks what this bridge can do: {"id":2,"ok":true,"text":"<FEATURES, space-separated>"}
+//           (a bridge from before the question answers ok:false, "unknown provider")
 // stdout is reserved for protocol lines; all logging goes to stderr.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -19,6 +22,9 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 console.log = console.info = console.debug = (...args) => console.error(...args);
+
+/** What this bridge can do beyond running tasks; proofkin asks before relying on it. */
+export const FEATURES = ["mcp-arg-rules"];
 
 const READ = ["Read", "Glob", "Grep"];
 const WRITE = ["Edit", "Write", "NotebookEdit"];
@@ -118,7 +124,7 @@ export function commandRefusal(cwd, text) {
 
 /** Why Claude may not run `tool` with `input` at `access`, or null. `mcp`: the task's MCP servers. */
 export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnly = false) {
-  if (typeof tool === "string" && tool.startsWith("mcp__")) return mcpRefusal(mcp, tool);
+  if (typeof tool === "string" && tool.startsWith("mcp__")) return mcpRefusal(mcp, tool, input);
   if (questionOnly) return "Built-in tools are disabled for chat questions.";
   if (!CLAUDE_TOOLS[access]?.includes(tool)) return `${tool} is not allowed with ${access} access`;
   switch (tool) {
@@ -166,15 +172,96 @@ function mcpParts(tool) {
   return { server: rest.slice(0, end), tool: rest.slice(end + 2) };
 }
 
-/** Why Claude may not call MCP tool `tool` (`mcp__<server>__<tool>`), or null. */
-export function mcpRefusal(mcp, tool) {
+/** Why Claude may not call MCP tool `tool` (`mcp__<server>__<tool>`) with `input`, or null. */
+export function mcpRefusal(mcp, tool, input = {}) {
   const parts = mcpParts(tool);
   const entry = parts && Object.entries(mcp ?? {}).find(([name]) => mcpName(name) === parts.server);
   if (!entry) return `${tool} is not from an MCP server this task may use`;
   const [name, server] = entry;
   const allowed = server.tools ?? [];
-  if (allowed.length === 0 || allowed.some((t) => mcpName(t) === parts.tool)) return null;
-  return `${tool} is not one of the tools the owner allows on MCP server ${name}`;
+  if (allowed.length > 0 && !allowed.some((t) => mcpName(t) === parts.tool)) {
+    return `${tool} is not one of the tools the owner allows on MCP server ${name}`;
+  }
+  return argRefusal(name, server, parts.tool, input);
+}
+
+// Rules on MCP tools' arguments: the same checks as McpServer::arg_refusal in src/mcp.rs.
+// Blank is what Rust's char::is_whitespace is, and the byte order mark (\s has it).
+const trimBlank = (text) => text.replace(/^[\s\u0085]+|[\s\u0085]+$/g, "");
+const trimStartBlank = (text) => text.replace(/^[\s\u0085]+/, "");
+const LINE_BREAK = /[\n\r\u0085\u2028\u2029]/;
+const foldAscii = (text) => text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+const quoted = (text) => {
+  const chars = [...text];
+  return JSON.stringify(chars.length > 60 ? `${chars.slice(0, 60).join("")}…` : text);
+};
+
+/** `value` from its first character that isn't blank or in a line starting with `//`. */
+function pastComments(value) {
+  let rest = trimStartBlank(value);
+  while (rest.startsWith("//")) {
+    const end = rest.search(LINE_BREAK);
+    rest = end < 0 ? "" : trimStartBlank(rest.slice(end));
+  }
+  return rest;
+}
+
+const readableRule = (rule) =>
+  rule && typeof rule === "object" && typeof rule.tool === "string" && typeof rule.arg === "string" && rule.arg !== "" &&
+  ((rule.rule === "allow" && Array.isArray(rule.values) && rule.values.length > 0) ||
+    (rule.rule === "deny_prefix" && typeof rule.prefix === "string" && rule.prefix !== ""));
+
+const describeRule = (rule) =>
+  rule.rule === "allow"
+    ? `--allow-arg ${rule.tool}:${rule.arg}=${rule.values.join(",")}`
+    : `--deny-arg-prefix ${rule.tool}:${rule.arg}=${rule.prefix}`;
+
+/** Why `rule` refuses a call with the arguments object `args`, or null. */
+function ruleRefusal(rule, args) {
+  const name = rule.arg;
+  // Servers that match names regardless of case get no way around the rule.
+  const found = Object.keys(args).filter((key) => foldAscii(key) === foldAscii(name)).map((key) => args[key]);
+  if (rule.rule === "allow") {
+    if (found.length === 0) return `the call has no argument ${JSON.stringify(name)}`;
+    for (const value of found) {
+      if (typeof value !== "string") return `${name} isn't a string`;
+      const text = trimBlank(value);
+      if (!rule.values.includes(text)) return `${name} is ${quoted(text)}`;
+    }
+    return null;
+  }
+  for (const value of found) {
+    if (typeof value !== "string") return `${name} isn't a string`;
+    const start = pastComments(value);
+    if (foldAscii(start.slice(0, rule.prefix.length)) === foldAscii(rule.prefix)) {
+      return `${name} starts with ${quoted(rule.prefix)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Why the argument rules of MCP server `name` refuse a call of its tool `tool` (Claude's
+ * name for it) with `input`, or null. All of a tool's rules must hold; rules that can't be
+ * read refuse every call of the server.
+ */
+export function argRefusal(name, server, tool, input) {
+  const rules = server?.argRules;
+  if (rules === undefined || rules === null) return null;
+  if (!Array.isArray(rules) || !rules.every(readableRule)) {
+    return `MCP server ${name}: its argument rules can't be read, so none of its calls are allowed`;
+  }
+  const mine = rules.filter((rule) => mcpName(rule.tool) === mcpName(tool));
+  if (mine.length === 0) return null;
+  const args = input ?? {};
+  if (typeof args !== "object" || Array.isArray(args)) {
+    return `MCP server ${name}: refused: the arguments of ${tool} aren't an object, so its rules can't be checked`;
+  }
+  for (const rule of mine) {
+    const why = ruleRefusal(rule, args);
+    if (why) return `MCP server ${name}: refused by the rule ${describeRule(rule)}: ${why}`;
+  }
+  return null;
 }
 
 // Same envelope as src/boundary.rs: MCP results are external content.
@@ -213,7 +300,8 @@ export function claudeMcp(mcp) {
   const servers = {};
   const allowed = [];
   for (const [name, server] of Object.entries(mcp ?? {})) {
-    const { tools = [], ...config } = server;
+    // Argument rules are checked here, before each call (see argRefusal); the SDK never sees them.
+    const { tools = [], argRules: _rules, ...config } = server;
     // Tool search isn't pre-approved, so the server's tools must be loaded up front.
     servers[name] = { ...config, alwaysLoad: true };
     if (tools.length === 0) allowed.push(`mcp__${mcpName(name)}`);
@@ -249,8 +337,12 @@ export function claudeEffort(effort) {
   return effort === "minimal" ? "low" : ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined;
 }
 
-async function runClaude({ prompt, cwd, model, effort, access, mcp, question_only, review_files }, abortController) {
-  const { query } = await import("@anthropic-ai/claude-agent-sdk");
+export async function runClaude(
+  { prompt, cwd, model, effort, access, mcp, question_only, review_files },
+  abortController,
+  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk") } = {},
+) {
+  const { query } = await loadSdk();
   const servers = claudeMcp(mcp);
   const checkTransportTimeout = mcp?.["proofkin-checks"]?.timeout;
   const level = claudeEffort(effort);
@@ -603,6 +695,10 @@ async function handle(line) {
     return;
   }
   const { id, provider, access } = request;
+  if (request.features !== undefined) {
+    reply({ id, ok: true, text: FEATURES.join(" ") });
+    return;
+  }
   const controller = new AbortController();
   running.set(id, controller);
   try {

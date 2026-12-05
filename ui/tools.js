@@ -389,6 +389,8 @@ function offeredItem(sh, s) {
       el("span", { class: `status ${status[0]}`, text: status[1] })),
     s.description ? el("div", { class: "task-meta", text: s.description }) : null,
     el("div", { class: "task-meta" }, el("code", { class: "mono", text: s.describe })),
+    s.preset ? el("div", { class: "task-meta", text: `Built in: ${s.preset}` }) : null,
+    s.rules?.length ? el("div", { class: "task-meta" }, "Argument rules: ", ...s.rules.flatMap((r, i) => [i ? " · " : null, el("code", { class: "mono", text: r })]).filter(Boolean)) : null,
     el("div", {
       class: "task-meta",
       text: `Needs ${accessText(s.access)} access · tools: ${s.tools.length ? s.tools.join(", ") : "all"}${s.plugin ? ` · from plugin ${s.plugin.plugin}` : ""}`,
@@ -551,7 +553,7 @@ function buildOfferForm() {
   f.share = el("select", { id: "offer-share" });
   f.name = el("input", { type: "text", id: "offer-name", maxlength: "64", spellcheck: "false", autocomplete: "off", placeholder: "e.g. browser…" });
   f.from = el("div", { class: "segmented", role: "radiogroup", "aria-label": "Where the server comes from" },
-    ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"], ["workiq", "Work IQ"]].map(([value, label]) =>
+    ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"], ["workiq", "Work IQ"], ["adx", "Azure Data Explorer"]].map(([value, label]) =>
       el("button", { type: "button", role: "radio", "data-from": value, "aria-checked": String(value === tools.from), tabindex: value === tools.from ? "0" : "-1" }, label)));
   radioGroup(f.from, (btn) => {
     tools.from = btn.dataset.from;
@@ -612,6 +614,13 @@ function buildOfferForm() {
     field("Kind", f.kind),
     f.commandField, f.urlField, f.sseField, f.pairsField);
 
+  f.clusterUri = el("input", { type: "url", class: "mono", spellcheck: "false", autocomplete: "off", placeholder: "e.g. https://mycluster.westeurope.kusto.windows.net…" });
+  f.adxVersion = el("input", { type: "text", class: "mono", spellcheck: "false", autocomplete: "off" });
+  f.adxBox = el("div", { class: "offer-from", hidden: true },
+    el("p", { class: "muted small", text: "Runs Microsoft's Azure MCP server (@azure/mcp) here with npx (Node.js 18 or later), with only its read-only Kusto tools. Calls run with your Azure sign-in on this machine, so tasks get your access to the clusters: Viewer or more on a database to read it. Queries that start with \".\" (management commands) are refused. Results reach the model as untrusted content. Claude and Copilot tasks can use it; Codex tasks can't." }),
+    field("Cluster", f.clusterUri, "Its https:// address. Tasks may then use only this cluster; leave blank to allow any cluster your sign-in can read."),
+    field("@azure/mcp version", f.adxVersion, "Leave blank for the tested version."));
+
   f.access = accessSelect("full");
   f.tools = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "all of its tools…" });
   f.nameField = field("Name tasks use", f.name);
@@ -625,7 +634,7 @@ function buildOfferForm() {
       field("Folder", f.share),
       f.nameField),
     el("div", { class: "field" }, el("span", { text: "Where it comes from" }), f.from),
-    f.pluginBox, f.configBox, f.handBox,
+    f.pluginBox, f.configBox, f.handBox, f.adxBox,
     field("Least access a peer's task needs to use it", f.access,
       "A server runs with your rights and may reach the network: Full lets only the tasks you trust most use it."),
     f.toolField, f.workiqBox,
@@ -646,6 +655,13 @@ function syncOfferFrom() {
   f.pluginBox.hidden = tools.from !== "plugin";
   f.configBox.hidden = tools.from !== "config";
   f.handBox.hidden = tools.from !== "hand";
+  const adx = tools.from === "adx";
+  f.adxBox.hidden = !adx;
+  if (adx) {
+    const catalog = tools.mcp?.azure_data_explorer;
+    if (catalog) f.adxVersion.placeholder = `default: ${catalog.version}…`;
+    if (!f.name.value) f.name.value = "adx";
+  }
   const workiq = tools.from === "workiq";
   if (workiq && f.otherAccess === undefined) {
     f.otherAccess = f.access.value;
@@ -812,6 +828,8 @@ async function submitOffer(e) {
   try {
     if (tools.from === "workiq") {
       Object.assign(body, { workiq: true, ...f.workiqPicker.selection() });
+    } else if (tools.from === "adx") {
+      Object.assign(body, { azure_data_explorer: true, cluster_uri: f.clusterUri.value.trim(), version: f.adxVersion.value.trim() });
     } else if (tools.from === "plugin") {
       const [plugin, server] = f.template.value.split("/");
       if (!plugin) return fail("Import a plugin with MCP servers first, or pick another source.");
@@ -836,7 +854,7 @@ async function submitOffer(e) {
     await api("/api/mcp", { method: "POST", body: JSON.stringify(body) });
     toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
     if (body.workiq) f.workiqPicker = null;
-    for (const field of [f.name, f.tools, f.description, f.command, f.url]) field.value = "";
+    for (const field of [f.name, f.tools, f.description, f.command, f.url, f.clusterUri, f.adxVersion]) field.value = "";
     f.pairs.replaceChildren();
     addPairRow(false);
     for (const box of [f.pluginInputs, f.configInputs]) for (const input of box.querySelectorAll("input")) input.value = "";

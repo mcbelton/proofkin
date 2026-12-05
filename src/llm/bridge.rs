@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -57,6 +57,9 @@ struct Response {
     usage: Option<serde_json::Value>,
 }
 
+/// The feature of a bridge that checks MCP servers' argument rules before each call.
+pub const ARG_RULES_FEATURE: &str = "mcp-arg-rules";
+
 /// Client for `bridge/index.mjs`, a long-lived Node process that runs tasks
 /// with the official Claude Agent SDK and OpenAI Codex SDK. Requests are
 /// multiplexed by id, so several tasks can run concurrently.
@@ -67,6 +70,8 @@ pub struct Bridge {
     /// Cancel lines, written by a background task (`Drop` can't await the stdin lock).
     cancels: mpsc::UnboundedSender<Vec<u8>>,
     child: Child,
+    /// What the bridge can do, once asked (see [`Bridge::features`]).
+    features: tokio::sync::OnceCell<Vec<String>>,
 }
 
 impl Bridge {
@@ -145,6 +150,7 @@ impl Bridge {
             next_id: AtomicU64::new(1),
             cancels,
             child,
+            features: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -176,15 +182,8 @@ impl Bridge {
         mcp: &BTreeMap<String, McpServer>,
         review_files: bool,
     ) -> Result<Ran> {
+        self.check_arg_rules(task.provider, mcp).await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or_else(|| anyhow!("bridge process exited"))?
-            .insert(id, tx);
-
         let request = Request {
             id,
             provider: task.provider,
@@ -201,7 +200,69 @@ impl Bridge {
                 .map(|(name, server)| (name.clone(), server.to_json()))
                 .collect(),
         };
-        let mut line = serde_json::to_vec(&request)?;
+        self.send(id, &request)
+            .await?
+            .map_err(|error| anyhow!(error))
+    }
+
+    /// What the bridge can do, as it says (asked once). An older bridge, which doesn't
+    /// know the question, can do none of it.
+    pub async fn features(&self) -> Result<&[String]> {
+        let features = self
+            .features
+            .get_or_try_init(|| async {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let request = serde_json::json!({ "id": id, "features": true });
+                Ok::<_, anyhow::Error>(match self.send(id, &request).await? {
+                    Ok(ran) => ran.output.split_whitespace().map(str::to_owned).collect(),
+                    Err(_) => Vec::new(),
+                })
+            })
+            .await?;
+        Ok(features)
+    }
+
+    /// Fails unless the task's provider, through this bridge, checks the argument rules of
+    /// its MCP servers before each call: a server with rules is never given unchecked.
+    async fn check_arg_rules(
+        &self,
+        provider: Provider,
+        mcp: &BTreeMap<String, McpServer>,
+    ) -> Result<()> {
+        let Some((name, _)) = mcp.iter().find(|(_, s)| !s.arg_rules.is_empty()) else {
+            return Ok(());
+        };
+        if provider != Provider::Claude {
+            bail!(
+                "MCP server '{name}' has argument rules {provider} tasks can't enforce, so \
+                 this task doesn't get it; use Copilot or Claude"
+            );
+        }
+        if !self
+            .features()
+            .await?
+            .iter()
+            .any(|f| f == ARG_RULES_FEATURE)
+        {
+            bail!(
+                "MCP server '{name}' has argument rules this agent's Claude bridge can't \
+                 enforce, so this task doesn't get it; run `proofkin setup` to update the bridge"
+            );
+        }
+        Ok(())
+    }
+
+    /// Sends request `id` and waits for its reply: the bridge's error as `Err` inside.
+    async fn send(&self, id: u64, request: &impl Serialize) -> Result<Result<Ran, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| anyhow!("bridge process exited"))?
+            .insert(id, tx);
+
+        let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
         let written = {
             let mut stdin = self.stdin.lock().await;
@@ -224,11 +285,7 @@ impl Bridge {
         };
         let result = rx.await;
         guard.armed = false;
-        match result {
-            Ok(Ok(ran)) => Ok(ran),
-            Ok(Err(error)) => Err(anyhow!(error)),
-            Err(_) => Err(anyhow!("bridge process exited")),
-        }
+        result.map_err(|_| anyhow!("bridge process exited"))
     }
 
     /// Tells the bridge to abort request `id` (best effort; never blocks).

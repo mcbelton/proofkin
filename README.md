@@ -132,7 +132,7 @@ the peer used the GitHub CLI's sign-in.
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, internet relay, profiles
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
@@ -4644,8 +4644,9 @@ proofkin mcp remove app docs --profile alice
 
 Changes take effect for a running agent's peers within seconds, also when made from the
 command line. In the web UI, **Plugins & tools › MCP servers** does the same: offer a
-server by hand, from a pasted (or loaded) MCP configuration or from a
-[plugin](#plugins-skills-agents-and-mcp-servers-packaged-together), type the values it needs
+server by hand, from a pasted (or loaded) MCP configuration, from a
+[plugin](#plugins-skills-agents-and-mcp-servers-packaged-together) or built in (Work IQ,
+[Azure Data Explorer](#azure-data-explorer---azure-data-explorer)), type the values it needs
 (secrets in hidden fields; they are never shown again), and pause, edit or remove offered
 servers. It warns when a server needs more access than its folder ever gives.
 
@@ -4668,6 +4669,93 @@ look @alice:app mcp=browser Open http://localhost:3000 and report what the home 
 
 Servers run on your machine with your rights, outside the shell sandbox, so offer only
 servers you trust. Remote URLs must be `https://`, except `http://` on this machine.
+
+#### Argument rules: tools allowed only for some argument values
+
+Some servers put safe and unsafe actions behind one tool, chosen by an argument: a Dev Box
+server's `devbox_resource` takes `operation=read|create|delete`, so allowing it to list dev
+boxes would also allow deleting one. Argument rules narrow such a tool:
+
+```powershell
+# devbox_resource only to read, devbox_action only to start and stop
+proofkin mcp add app devbox --tool devbox_resource --tool devbox_action `
+  --allow-arg devbox_resource:operation=read --allow-arg devbox_action:action=start,stop `
+  --profile alice -- npx -y @microsoft/devbox-mcp
+# queries, but no KQL management commands that start with .drop or .set
+proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop `
+  --deny-arg-prefix kusto_query:query=.set --profile alice -- node kusto-server.js
+```
+
+- `--allow-arg TOOL:ARG=VALUE[,VALUE…]` (repeatable): a call of `TOOL` is allowed only when
+  its argument `ARG` is a string whose value, trimmed, is exactly one of the values. A call
+  without the argument, or with another value, is refused.
+- `--deny-arg-prefix TOOL:ARG=PREFIX` (repeatable): a call is refused when the value of `ARG`,
+  past leading blanks, blank lines and lines that start with `//`, starts with `PREFIX`
+  (compared ignoring ASCII case). A call without the argument is allowed.
+- Every rule on a tool must hold. Argument names are matched ignoring ASCII case, and every
+  matching argument is checked. A rule's tool must be one of the server's `--tool`s.
+- A refused call never reaches the server: the model is told `denied by proofkin: MCP server
+  devbox: refused by the rule --allow-arg devbox_resource:operation=read: operation is
+  "delete"`. Calls that meet the rules go to the server unchanged.
+
+The rules are saved with the server in the folder's configuration and apply wherever its
+tools are offered: plan steps with `mcp=`, chat questions and stand-in topics.
+`proofkin mcp add` and `proofkin mcp list` print them (`rule: --allow-arg …`), and editing
+the server in the web UI keeps them. An MCP configuration file can carry them as `argRules`
+(`[{"rule": "allow", "tool": …, "arg": …, "values": […]}, {"rule": "deny_prefix", "tool": …,
+"arg": …, "prefix": …}]`); `proofkin mcp import` keeps the rules it can express and notes
+each one it leaves out.
+
+| | Who checks the rules |
+| --- | --- |
+| Copilot | The task's pre-tool hook denies a call that breaks a rule before it runs, and the permission handler checks the call's arguments again when its request carries them. |
+| Claude | The bridge's PreToolUse hook, the tool policy that confines paths and tools, denies it. A bridge from before the rules can't check them: a Claude task doesn't get a server with rules from it, and is told to run `proofkin setup`. |
+| Codex | Can't check them (and can't use MCP servers here): a task that asks for a server with rules is refused. |
+
+#### Azure Data Explorer (`--azure-data-explorer`)
+
+A folder can offer Azure Data Explorer (Kusto) to its tasks with one command, with safe
+defaults:
+
+```powershell
+# any cluster your Azure sign-in can read
+proofkin mcp add app adx --azure-data-explorer --profile alice
+# only one cluster, and another @azure/mcp version
+proofkin mcp add app adx --azure-data-explorer --cluster-uri https://mycluster.westeurope.kusto.windows.net `
+  --version 4.0.0-beta.11 --profile alice
+```
+
+- It runs Microsoft's Azure MCP server with only its Kusto tools, read-only:
+  `npx -y @azure/mcp@<V> server start --namespace kusto --mode all --read-only`. `V` is the
+  tested `4.0.0-beta.11` unless `--version` gives another.
+- Tasks may call `kusto_cluster_list`, `kusto_cluster_get`, `kusto_database_list`,
+  `kusto_table_list`, `kusto_table_schema`, `kusto_sample` and `kusto_query`: the server's
+  tools in that mode, all annotated read-only. `--tool` narrows them to fewer.
+- `kusto_query` refuses KQL management commands (a query that starts with `.`, such as
+  `.drop` or `.set`), even though the server marks the tool read-only, because its
+  description says it can run management operations
+  (`--deny-arg-prefix kusto_query:query=.`).
+- With `--cluster-uri`, every tool that takes `cluster-uri` (`kusto_database_list`,
+  `kusto_table_list`, `kusto_table_schema`, `kusto_sample`, `kusto_query`) must be given that
+  URI (with or without a trailing `/`), so a task stays on that cluster
+  (`--allow-arg <tool>:cluster-uri=…`). A call that names its cluster another way, or not at
+  all, is refused.
+- These are [argument rules](#argument-rules-tools-allowed-only-for-some-argument-values), so
+  Copilot and Claude tasks can use the server and Codex tasks can't. The server must stay
+  what the preset makes: editing it can narrow its tools (their rules come with them) and
+  add rules of your own, but not change its command or drop its rules.
+  `proofkin mcp list` shows the preset, its version and its rules
+  (`preset: Azure Data Explorer (--azure-data-explorer), @azure/mcp 4.0.0-beta.11, any
+  cluster`). In the web UI, pick **Azure Data Explorer** under **Where it comes from**.
+
+Calls run with **your** Azure identity on this machine: the server signs in with
+`DefaultAzureCredential` (the Azure CLI, VS Code, Azure PowerShell or Windows SSO), so tasks
+read what that identity's Azure RBAC lets it read, and a database needs the Viewer role or
+more. Grant the folder to peers with that in mind. As for every MCP server, query results
+come back to the model as untrusted content, inside the `<external_content>` envelope. It
+needs Node.js 18 or later for `npx`. `proofkin doctor` checks Node.js and `npx`, and whether
+an Azure sign-in is available (`az account show`, when the Azure CLI is installed), and says
+what to do. It prints only the account's user and subscription names, never a token.
 
 #### Work IQ as a tool for tasks (`mcp=workiq`)
 

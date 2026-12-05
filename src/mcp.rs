@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::Access;
+use crate::mcp_preset::McpPreset;
 
 fn full() -> Access {
     Access::Full
@@ -85,6 +86,223 @@ pub struct McpServer {
     /// default. Set for the step's checks and for Work IQ change calls waiting for sign-off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Rules on the arguments of its tools, checked before each call reaches the server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_rules: Vec<ArgRule>,
+    /// The built-in server it was made from, if any (`--azure-data-explorer`): it must
+    /// stay what the preset makes (see [`McpPreset::check`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<McpPreset>,
+}
+
+/// A rule on one argument of one of a server's tools, checked before a call reaches the
+/// server (`--allow-arg`, `--deny-arg-prefix`). A tool's rules must all hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum ArgRule {
+    /// A call is allowed only when `arg` is present, a string, and, trimmed, exactly one
+    /// of `values`.
+    Allow {
+        tool: String,
+        arg: String,
+        values: Vec<String>,
+    },
+    /// A call is refused when `arg`, trimmed and past leading blank lines and lines that
+    /// start with `//`, starts with `prefix` (regardless of case), or isn't a string.
+    DenyPrefix {
+        tool: String,
+        arg: String,
+        prefix: String,
+    },
+}
+
+/// Blank, for trimming argument values: Unicode white space and the byte order mark.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// `value` from its first character that isn't blank or in a line starting with `//`.
+fn past_comments(value: &str) -> &str {
+    let mut rest = value.trim_start_matches(is_blank);
+    while rest.starts_with("//") {
+        rest = rest
+            .find(is_line_break)
+            .map_or("", |i| &rest[i..])
+            .trim_start_matches(is_blank);
+    }
+    rest
+}
+
+/// A tool name as the providers name it in their tool lists (`mcp__<server>__<tool>`).
+fn tool_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// A value for a message: quoted, cut to its first 60 characters.
+fn quoted(value: &str) -> String {
+    let mut cut: String = value.chars().take(60).collect();
+    if cut.len() < value.len() {
+        cut.push('…');
+    }
+    format!("{cut:?}")
+}
+
+impl ArgRule {
+    /// Parses `--allow-arg TOOL:ARG=VALUE[,VALUE…]`.
+    pub fn parse_allow(def: &str) -> Result<Self> {
+        let (tool, arg, values) = split_rule(def, "--allow-arg", "TOOL:ARG=VALUE[,VALUE…]")?;
+        let values = values.split(',').map(|v| v.trim_matches(is_blank));
+        let rule = ArgRule::Allow {
+            tool,
+            arg,
+            values: values.map(str::to_owned).collect(),
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    /// Parses `--deny-arg-prefix TOOL:ARG=PREFIX`.
+    pub fn parse_deny_prefix(def: &str) -> Result<Self> {
+        let (tool, arg, prefix) = split_rule(def, "--deny-arg-prefix", "TOOL:ARG=PREFIX")?;
+        let rule = ArgRule::DenyPrefix {
+            tool,
+            arg,
+            prefix: prefix.trim_matches(is_blank).to_owned(),
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    /// The tool it applies to.
+    pub fn tool(&self) -> &str {
+        match self {
+            ArgRule::Allow { tool, .. } | ArgRule::DenyPrefix { tool, .. } => tool,
+        }
+    }
+
+    fn arg(&self) -> &str {
+        match self {
+            ArgRule::Allow { arg, .. } | ArgRule::DenyPrefix { arg, .. } => arg,
+        }
+    }
+
+    /// Fails unless the rule can be checked as written.
+    pub fn validate(&self) -> Result<()> {
+        let (tool, arg) = (self.tool(), self.arg());
+        if !valid_tool(tool) {
+            bail!("invalid tool name {tool:?} in the rule {self}");
+        }
+        let plain = |text: &str| {
+            !text.is_empty()
+                && text.trim_matches(is_blank) == text
+                && !text.chars().any(char::is_control)
+        };
+        if !plain(arg) || arg.chars().count() > 128 || arg.contains([':', '=', ',']) {
+            bail!("invalid argument name {arg:?} in the rule {self}");
+        }
+        match self {
+            ArgRule::Allow { values, .. } => {
+                if values.is_empty() || values.len() > 64 {
+                    bail!("the rule {self} needs 1 to 64 values");
+                }
+                if let Some(bad) = values.iter().find(|v| !plain(v) || v.contains(',')) {
+                    bail!(
+                        "invalid value {bad:?} in the rule {self}: values can't be empty or \
+                         hold a comma"
+                    );
+                }
+            }
+            ArgRule::DenyPrefix { prefix, .. } => {
+                if !plain(prefix) {
+                    bail!("the rule {self} needs a prefix that isn't empty");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the rule refuses a call with these arguments, if it does.
+    fn refusal(&self, args: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+        let name = self.arg();
+        // Servers that match names regardless of case get no way around the rule.
+        let found: Vec<&serde_json::Value> = args
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+            .collect();
+        let refused = |why: String| Some(format!("refused by the rule {self}: {why}"));
+        match self {
+            ArgRule::Allow { values, .. } => {
+                if found.is_empty() {
+                    return refused(format!("the call has no argument {name:?}"));
+                }
+                for value in found {
+                    let Some(text) = value.as_str() else {
+                        return refused(format!("{name} isn't a string"));
+                    };
+                    let text = text.trim_matches(is_blank);
+                    if !values.iter().any(|v| v == text) {
+                        return refused(format!("{name} is {}", quoted(text)));
+                    }
+                }
+                None
+            }
+            ArgRule::DenyPrefix { prefix, .. } => {
+                for value in found {
+                    let Some(text) = value.as_str() else {
+                        return refused(format!("{name} isn't a string"));
+                    };
+                    let start = past_comments(text).as_bytes();
+                    if start
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                    {
+                        return refused(format!("{name} starts with {}", quoted(prefix)));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ArgRule {
+    /// The rule as its owner gives it on the command line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArgRule::Allow { tool, arg, values } => {
+                write!(f, "--allow-arg {tool}:{arg}={}", values.join(","))
+            }
+            ArgRule::DenyPrefix { tool, arg, prefix } => {
+                write!(f, "--deny-arg-prefix {tool}:{arg}={prefix}")
+            }
+        }
+    }
+}
+
+fn split_rule(def: &str, flag: &str, shape: &str) -> Result<(String, String, String)> {
+    let parts = def.split_once(':').and_then(|(tool, rest)| {
+        rest.split_once('=')
+            .map(|(arg, value)| (tool.trim(), arg.trim(), value))
+    });
+    match parts {
+        Some((tool, arg, value)) if !tool.is_empty() && !arg.is_empty() => {
+            Ok((tool.to_owned(), arg.to_owned(), value.to_owned()))
+        }
+        _ => bail!("{flag} {def:?} must look like {shape}"),
+    }
 }
 
 /// The plugin server template an [`McpServer`] was made from, with the values its
@@ -129,6 +347,8 @@ impl McpServer {
             workiq: false,
             changes: false,
             timeout_secs: None,
+            arg_rules: Vec::new(),
+            preset: None,
         }
     }
 
@@ -170,6 +390,9 @@ impl McpServer {
                 "invalid MCP server name {name:?}: use letters, digits and single '-' or '_' inside"
             );
         }
+        if let Some(preset) = &self.preset {
+            preset.check(self, name)?;
+        }
         if self.workiq {
             return self.validate_workiq(name);
         }
@@ -210,6 +433,7 @@ impl McpServer {
         if let Some(bad) = self.tools.iter().find(|t| !valid_tool(t)) {
             bail!("MCP server '{name}': invalid tool name {bad:?}");
         }
+        self.validate_rules(name)?;
         if self.description.chars().count() > MAX_DESCRIPTION
             || self.description.contains(['\n', '\r'])
         {
@@ -261,6 +485,7 @@ impl McpServer {
                 TOOLS.join(", ")
             );
         }
+        self.validate_rules(name)?;
         if self.description.chars().count() > MAX_DESCRIPTION
             || self.description.contains(['\n', '\r'])
         {
@@ -314,6 +539,65 @@ impl McpServer {
         self.tools.is_empty() || self.tools.iter().any(|t| t == tool)
     }
 
+    fn validate_rules(&self, name: &str) -> Result<()> {
+        if self.arg_rules.len() > 64 {
+            bail!("MCP server '{name}': at most 64 argument rules");
+        }
+        for rule in &self.arg_rules {
+            rule.validate()
+                .with_context(|| format!("MCP server '{name}'"))?;
+        }
+        Ok(())
+    }
+
+    /// Fails unless every argument rule is on a tool tasks may call: a rule on a tool the
+    /// server doesn't offer would never apply.
+    pub fn check_rules_on_allowed_tools(&self, name: &str) -> Result<()> {
+        if let Some(rule) = self.arg_rules.iter().find(|r| !self.allows_tool(r.tool())) {
+            bail!(
+                "MCP server '{name}': the rule {rule} is on a tool it doesn't offer; add --tool {}",
+                rule.tool()
+            );
+        }
+        Ok(())
+    }
+
+    /// Adds the rules it doesn't have yet.
+    pub fn add_rules(&mut self, rules: &[ArgRule]) {
+        for rule in rules {
+            if !self.arg_rules.contains(rule) {
+                self.arg_rules.push(rule.clone());
+            }
+        }
+    }
+
+    /// Why its argument rules refuse a call of `tool` with `args` (the call's arguments
+    /// object; null: none), if they do. A rule applies to the tools the providers can't
+    /// tell apart from its own (`a.b` and `a_b`).
+    pub fn arg_refusal(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
+        let key = tool_key(tool);
+        let rules: Vec<&ArgRule> = self
+            .arg_rules
+            .iter()
+            .filter(|r| tool_key(r.tool()) == key)
+            .collect();
+        if rules.is_empty() {
+            return None;
+        }
+        let none = serde_json::Map::new();
+        let args = match args {
+            serde_json::Value::Null => &none,
+            serde_json::Value::Object(map) => map,
+            _ => {
+                return Some(format!(
+                    "refused: the arguments of {tool} aren't an object, so its rules can't be \
+                     checked"
+                ));
+            }
+        };
+        rules.iter().find_map(|rule| rule.refusal(args))
+    }
+
     /// How it starts or where it is, with secret values hidden (for listings).
     pub fn describe(&self) -> String {
         if self.workiq {
@@ -359,7 +643,8 @@ impl McpServer {
     }
 
     /// The server as JSON for the providers' SDKs: `{type, command, args, env}` or
-    /// `{type, url, headers}`, plus `tools`, and `timeout` (in milliseconds) when it has one.
+    /// `{type, url, headers}`, plus `tools`, `timeout` (in milliseconds) when it has one,
+    /// and `argRules` (its [`ArgRule`]s) when it has any.
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::json;
         let mut v = match (&self.command, &self.url) {
@@ -379,6 +664,9 @@ impl McpServer {
         v["tools"] = json!(self.tools);
         if let Some(secs) = self.timeout_secs {
             v["timeout"] = json!(secs.saturating_mul(1000));
+        }
+        if !self.arg_rules.is_empty() {
+            v["argRules"] = json!(self.arg_rules);
         }
         v
     }
@@ -428,6 +716,9 @@ pub struct McpTemplate {
     /// The values its owner provides, in order of first use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<McpInput>,
+    /// Rules on its tools' arguments (`argRules`, as [`McpServer::to_json`] writes them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_rules: Vec<ArgRule>,
     /// Microsoft's Work IQ server (its hosted address, or `@microsoft/workiq mcp`): offered
     /// as this agent's own Work IQ, through its sign-in and gateway ([`McpServer::workiq`]),
     /// never as a connection of its own.
@@ -726,6 +1017,8 @@ impl McpTemplate {
             workiq: false,
             changes: false,
             timeout_secs: None,
+            arg_rules: self.arg_rules.clone(),
+            preset: None,
         })
     }
 }
@@ -748,6 +1041,49 @@ fn string_map(value: Option<&serde_json::Value>, what: &str) -> Result<BTreeMap<
         map.insert(k.clone(), v);
     }
     Ok(map)
+}
+
+/// The argument rules of a server in an MCP configuration (`argRules`, as
+/// [`McpServer::to_json`] writes them): those proofkin can't express or check are left out,
+/// each with a note.
+fn parse_rules(
+    rules: Option<&serde_json::Value>,
+    t: &McpTemplate,
+    notes: &mut Vec<String>,
+    name: &str,
+) -> Vec<ArgRule> {
+    let mut kept: Vec<ArgRule> = Vec::new();
+    let Some(rules) = rules else {
+        return kept;
+    };
+    let Some(list) = rules.as_array() else {
+        notes.push(format!(
+            "{name}: its argument rules (argRules) aren't a list proofkin can express, left out"
+        ));
+        return kept;
+    };
+    for entry in list {
+        let rule = match serde_json::from_value::<ArgRule>(entry.clone()) {
+            Ok(rule) => rule,
+            Err(_) => {
+                notes.push(format!(
+                    "{name}: its argument rule {} can't be expressed here, left out",
+                    quoted(&entry.to_string())
+                ));
+                continue;
+            }
+        };
+        if let Err(e) = rule.validate() {
+            notes.push(format!("{name}: left out an argument rule: {e:#}"));
+        } else if !(t.tools.is_empty() || t.tools.iter().any(|tool| tool == rule.tool())) {
+            notes.push(format!(
+                "{name}: its rule {rule} is on a tool it doesn't offer, left out"
+            ));
+        } else if !kept.contains(&rule) {
+            kept.push(rule);
+        }
+    }
+    kept
 }
 
 fn parse_server(
@@ -797,6 +1133,7 @@ fn parse_server(
             t.tools = tools;
         }
     }
+    let rules = obj.get("argRules");
     if is_workiq(&t) {
         use crate::workiq::gateway::DEFAULT_TOOLS;
         notes.push(format!(
@@ -804,6 +1141,11 @@ fn parse_server(
              login workiq) and gateway, with only its tools that read; the server's own \
              connection and sign-in settings aren't used"
         ));
+        if rules.is_some() {
+            notes.push(format!(
+                "{name}: its argument rules (argRules) can't be expressed for Work IQ, left out"
+            ));
+        }
         let mut tools = t.tools;
         if !tools.is_empty() {
             tools.retain(|tool| DEFAULT_TOOLS.contains(&tool.as_str()));
@@ -822,6 +1164,7 @@ fn parse_server(
     if obj.contains_key("cwd") {
         notes.push(format!("{name}: its working folder (cwd) isn't used"));
     }
+    t.arg_rules = parse_rules(rules, &t, notes, name);
     if obj
         .keys()
         .any(|k| k.starts_with("oauth") || k == "headersHelper")
@@ -1224,5 +1567,239 @@ mod tests {
             ]
         );
         assert!(split_command("node \"unclosed").is_err());
+    }
+
+    fn devbox() -> McpServer {
+        let mut server = McpServer::local("npx", vec!["@microsoft/devbox-mcp".into()]);
+        server.tools = vec![
+            "devbox_resource".into(),
+            "devbox_action".into(),
+            "kusto_query".into(),
+        ];
+        server.arg_rules = vec![
+            ArgRule::parse_allow("devbox_resource:operation=read").unwrap(),
+            ArgRule::parse_allow(" devbox_action : action = start, stop ,restart").unwrap(),
+            ArgRule::parse_deny_prefix("kusto_query:query=.drop").unwrap(),
+            ArgRule::parse_deny_prefix("kusto_query:query=.set").unwrap(),
+        ];
+        server
+    }
+
+    #[test]
+    fn argument_rules_are_parsed_validated_saved_and_given_to_the_providers() {
+        let server = devbox();
+        server.validate("devbox").unwrap();
+        server.check_rules_on_allowed_tools("devbox").unwrap();
+        assert_eq!(
+            server
+                .arg_rules
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "--allow-arg devbox_resource:operation=read",
+                "--allow-arg devbox_action:action=start,stop,restart",
+                "--deny-arg-prefix kusto_query:query=.drop",
+                "--deny-arg-prefix kusto_query:query=.set",
+            ]
+        );
+        let saved = serde_json::to_string(&server).unwrap();
+        assert_eq!(serde_json::from_str::<McpServer>(&saved).unwrap(), server);
+        let json = server.to_json();
+        assert_eq!(
+            json["argRules"][0],
+            serde_json::json!({
+                "rule": "allow", "tool": "devbox_resource", "arg": "operation", "values": ["read"]
+            })
+        );
+        assert_eq!(json["argRules"][2]["rule"], "deny_prefix");
+        assert!(
+            McpServer::local("x", vec![])
+                .to_json()
+                .get("argRules")
+                .is_none(),
+            "servers without rules are given as before"
+        );
+
+        for bad in [
+            "devbox_resource",
+            "devbox_resource:operation",
+            ":operation=read",
+            "devbox_resource:=read",
+            "devbox_resource:operation=",
+            "devbox_resource:operation=read,,delete",
+            "bad tool:operation=read",
+        ] {
+            assert!(ArgRule::parse_allow(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["kusto_query:query=", "kusto_query:query=  ", "kusto_query"] {
+            assert!(ArgRule::parse_deny_prefix(bad).is_err(), "{bad:?}");
+        }
+        let mut unlisted = devbox();
+        unlisted.tools = vec!["devbox_action".into(), "kusto_query".into()];
+        let err = unlisted
+            .check_rules_on_allowed_tools("devbox")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("add --tool devbox_resource"), "{err}");
+        let mut all_tools = devbox();
+        all_tools.tools.clear();
+        all_tools.check_rules_on_allowed_tools("devbox").unwrap();
+        let mut sneaky = devbox();
+        sneaky.arg_rules.push(ArgRule::Allow {
+            tool: "devbox_resource".into(),
+            arg: "operation".into(),
+            values: vec![" read".into()],
+        });
+        assert!(
+            sneaky.validate("devbox").is_err(),
+            "a value is kept trimmed"
+        );
+    }
+
+    #[test]
+    fn argument_rules_refuse_calls_that_break_them_and_pass_the_rest() {
+        use serde_json::json;
+        let server = devbox();
+        let refused = |tool: &str, args: serde_json::Value| server.arg_refusal(tool, &args);
+        for (tool, args) in [
+            ("devbox_resource", json!({"operation": "read"})),
+            (
+                "devbox_resource",
+                json!({"operation": "  read\n", "name": "box1"}),
+            ),
+            ("devbox_action", json!({"action": "restart"})),
+            ("kusto_query", json!({"query": "StormEvents | take 10"})),
+            (
+                "kusto_query",
+                json!({"query": "// .drop is refused\nT | where x == '.drop'"}),
+            ),
+            ("kusto_query", json!({})),
+            ("other_tool", json!({"operation": "delete"})),
+            ("other_tool", json!("not an object")),
+        ] {
+            assert_eq!(refused(tool, args.clone()), None, "{tool} {args}");
+        }
+        let cases = [
+            (
+                "devbox_resource",
+                json!({"operation": "delete"}),
+                "operation is \"delete\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": "Read"}),
+                "operation is \"Read\"",
+            ),
+            (
+                "devbox_resource",
+                json!({}),
+                "has no argument \"operation\"",
+            ),
+            (
+                "devbox_resource",
+                serde_json::Value::Null,
+                "has no argument",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": ["read"]}),
+                "isn't a string",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": "read", "Operation": "delete"}),
+                "operation is \"delete\"",
+            ),
+            (
+                "devbox_resource",
+                json!("operation=read"),
+                "aren't an object",
+            ),
+            (
+                "devbox_action",
+                json!({"action": "repair"}),
+                "start,stop,restart",
+            ),
+            (
+                "kusto_query",
+                json!({"query": ".drop table T"}),
+                "starts with \".drop\"",
+            ),
+            (
+                "kusto_query",
+                json!({"query": "  \n.SET x <| T"}),
+                "starts with \".set\"",
+            ),
+            (
+                "kusto_query",
+                json!({"query": "// a comment\r\n\n  // another\u{2028}\t.drop table T"}),
+                "--deny-arg-prefix kusto_query:query=.drop",
+            ),
+            ("kusto_query", json!({"query": null}), "isn't a string"),
+            (
+                "kusto_query",
+                json!({"Query": ".drop table T"}),
+                "starts with",
+            ),
+        ];
+        for (tool, args, why) in cases {
+            let refusal = refused(tool, args.clone()).unwrap_or_default();
+            assert!(refusal.contains(why), "{tool} {args}: {refusal:?}");
+            assert!(refusal.contains("refused"), "{refusal}");
+        }
+        let long = "x".repeat(500);
+        let refusal = refused("devbox_resource", json!({ "operation": long })).unwrap();
+        assert!(refusal.len() < 200, "the value is cut: {refusal}");
+    }
+
+    #[test]
+    fn importing_keeps_the_argument_rules_proofkin_can_express_and_notes_the_rest() {
+        let config = serde_json::json!({ "mcpServers": {
+            "devbox": {
+                "command": "npx",
+                "args": ["@microsoft/devbox-mcp"],
+                "tools": ["devbox_resource", "task_resource"],
+                "argRules": [
+                    {"rule": "allow", "tool": "devbox_resource", "arg": "operation",
+                     "values": ["read"]},
+                    {"rule": "allow_regex", "tool": "task_resource", "arg": "operation",
+                     "pattern": "^list"},
+                    {"rule": "allow", "tool": "devbox_action", "arg": "action",
+                     "values": ["start"]},
+                    {"rule": "allow", "tool": "task_resource", "arg": "operation",
+                     "values": [""]}
+                ]
+            },
+            "workiq": {
+                "url": "https://workiq.svc.cloud.microsoft/mcp",
+                "argRules": []
+            }
+        }});
+        let (found, notes) = parse_config(&config, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            found["devbox"].arg_rules,
+            [ArgRule::parse_allow("devbox_resource:operation=read").unwrap()]
+        );
+        for expected in [
+            "devbox: its argument rule \"{",
+            "devbox: its rule --allow-arg devbox_action:action=start is on a tool it doesn't offer",
+            "devbox: left out an argument rule: invalid value \"\"",
+            "workiq: its argument rules (argRules) can't be expressed for Work IQ",
+        ] {
+            assert!(
+                notes.iter().any(|n| n.starts_with(expected)),
+                "{expected}: {notes:?}"
+            );
+        }
+        assert!(notes.iter().any(|n| n.contains("allow_regex")), "{notes:?}");
+        let fill = Fill {
+            plugin_root: None,
+            data_dir: None,
+            folder: std::path::Path::new("/work"),
+            values: &BTreeMap::new(),
+        };
+        let server = found["devbox"].instantiate(&fill).unwrap();
+        assert_eq!(server.arg_rules, found["devbox"].arg_rules);
     }
 }

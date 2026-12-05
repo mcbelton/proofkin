@@ -551,6 +551,7 @@ fn session_options(
         Some(Arc::new(TaskHooks {
             access,
             workspace: policy.workspace.clone(),
+            mcp: mcp.clone(),
         }))
     } else {
         None
@@ -1304,23 +1305,27 @@ pub async fn check_cli() -> Result<CliCheck> {
 }
 
 /// A task's session hooks. An `apply_patch` call is refused before it runs if a path its
-/// patch touches is refused ([`patch_refusal`]), so no part of it is applied. And the
-/// results of the task's MCP tools go in the external-content envelope (see
-/// [`crate::boundary`]): they come from outside the task, e.g. a web page.
+/// patch touches is refused ([`patch_refusal`]), so no part of it is applied, and an MCP
+/// tool call before it reaches its server if it breaks the owner's argument rules
+/// ([`mcp_arg_refusal`]). And the results of the task's MCP tools go in the
+/// external-content envelope (see [`crate::boundary`]): they come from outside the task,
+/// e.g. a web page.
 struct TaskHooks {
     access: Access,
     workspace: Workspace,
+    mcp: BTreeMap<String, McpServer>,
 }
 
 impl TaskHooks {
     /// The decision on a call of `tool` with the arguments `args` before it runs: a refused
-    /// patch is denied; `None` leaves the call to the permission handler.
+    /// patch or MCP call is denied; `None` leaves the call to the permission handler.
     fn before_tool(&self, tool: &str, args: &Value) -> Option<PreToolUseOutput> {
-        if tool != PATCH_TOOL {
-            return None;
-        }
-        let reason = patch_refusal(self.access, &self.workspace, args)?;
-        eprintln!("  copilot: denied {PATCH_TOOL} ({reason})");
+        let reason = if tool == PATCH_TOOL {
+            patch_refusal(self.access, &self.workspace, args)?
+        } else {
+            mcp_arg_refusal(&self.mcp, tool, args)?
+        };
+        eprintln!("  copilot: denied {tool} ({reason})");
         Some(PreToolUseOutput {
             permission_decision: Some("deny".into()),
             permission_decision_reason: Some(format!("denied by proofkin: {reason}")),
@@ -1498,8 +1503,48 @@ pub(crate) fn mcp_refusal(mcp: &BTreeMap<String, McpServer>, req: &Value) -> Opt
         Some(s) if !s.allows_tool(tool) => Some(format!(
             "{tool:?} is not one of the tools the owner allows on MCP server {server}"
         )),
-        Some(_) => None,
+        // The pre-tool hook checks every call's arguments; this checks them again when the
+        // request carries them.
+        Some(s) => match req.get("args").or_else(|| req.get("arguments")) {
+            Some(args) if !args.is_null() => s
+                .arg_refusal(tool, &json_args(args))
+                .map(|why| format!("MCP server {server}: {why}")),
+            _ => None,
+        },
     }
+}
+
+/// A tool call's arguments as an object, also when they come as JSON text.
+fn json_args(args: &Value) -> Value {
+    match args {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| args.clone()),
+        _ => args.clone(),
+    }
+}
+
+/// Why the argument rules of the task's MCP servers refuse Copilot's call of `tool` (its
+/// name in hooks, `mcp-<server>-<tool>`) with `args`, or `None` to let it go on: every
+/// server the name could belong to is checked, so no name gets past a server's rules.
+pub(crate) fn mcp_arg_refusal(
+    mcp: &BTreeMap<String, McpServer>,
+    tool: &str,
+    args: &Value,
+) -> Option<String> {
+    let args = json_args(args);
+    mcp.iter()
+        .filter(|(_, server)| !server.arg_rules.is_empty())
+        .find_map(|(name, server)| {
+            let own = tool.strip_prefix(&session_server(name)).and_then(|rest| {
+                let mut chars = rest.chars();
+                (!chars.next()?.is_ascii_alphanumeric()).then_some(chars.as_str())
+            });
+            // The bare name too, should the CLI ever name a tool without its server.
+            [own, Some(tool)]
+                .into_iter()
+                .flatten()
+                .find_map(|t| server.arg_refusal(t, &args))
+                .map(|why| format!("MCP server {name}: {why}"))
+        })
 }
 
 /// String values of `key` in a permission request (string, array or map values).
@@ -1672,6 +1717,7 @@ fn short(req: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::ArgRule;
     use PermissionRequestKind::*;
     use serde_json::json;
 
@@ -2173,6 +2219,7 @@ mod tests {
         let hooks = TaskHooks {
             access: Access::WorkspaceWrite,
             workspace: ws.clone(),
+            mcp: BTreeMap::new(),
         };
         let body = |refused: &str| {
             format!(
@@ -2274,6 +2321,250 @@ mod tests {
         assert_eq!(config["mcp-browser"]["env"]["TOKEN"], "t");
         assert_eq!(config["mcp-docs"]["type"], "sse");
         assert_eq!(config["mcp-docs"]["tools"], json!(["*"]));
+    }
+
+    /// tests/fixtures/args_mcp.mjs as a running MCP server, recording the calls it receives
+    /// in `log`: a minimal client that sends a call and waits for its reply.
+    struct FakeMcpServer {
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+        stdout: std::io::BufReader<std::process::ChildStdout>,
+        next: u64,
+    }
+
+    impl FakeMcpServer {
+        fn start(log: &Path) -> Self {
+            use std::process::{Command, Stdio};
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/args_mcp.mjs");
+            let mut child = Command::new("node")
+                .arg(script)
+                .env("ARGS_MCP_LOG", log)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("node must be installed to run MCP tests");
+            let stdin = child.stdin.take().unwrap();
+            let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut server = Self {
+                child,
+                stdin,
+                stdout,
+                next: 1,
+            };
+            server.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+            server
+        }
+
+        fn request(&mut self, method: &str, params: Value) -> Value {
+            use std::io::{BufRead, Write};
+            let id = self.next;
+            self.next += 1;
+            let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            writeln!(self.stdin, "{message}").unwrap();
+            self.stdin.flush().unwrap();
+            let mut line = String::new();
+            self.stdout.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id);
+            reply["result"].clone()
+        }
+    }
+
+    impl Drop for FakeMcpServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn copilot_calls_that_break_argument_rules_never_reach_the_mcp_server() {
+        let (dir, ws) = workspace();
+        let log = dir.path().join("calls.jsonl");
+        let mut devbox = McpServer::local("npx", vec!["@microsoft/devbox-mcp".into()]);
+        devbox.tools = ["devbox_resource", "devbox_action", "kusto_query"]
+            .map(String::from)
+            .to_vec();
+        devbox.add_rules(&[
+            ArgRule::parse_allow("devbox_resource:operation=read").unwrap(),
+            ArgRule::parse_allow("devbox_action:action=start,stop").unwrap(),
+            ArgRule::parse_deny_prefix("kusto_query:query=.drop").unwrap(),
+        ]);
+        let docs = McpServer::remote("https://docs.example.com/mcp", true);
+        let mcp = BTreeMap::from([("devbox".to_owned(), devbox), ("docs".to_owned(), docs)]);
+        let hooks = TaskHooks {
+            access: Access::ReadOnly,
+            workspace: ws,
+            mcp: mcp.clone(),
+        };
+        let mut server = FakeMcpServer::start(&log);
+        // What Copilot does with a call: the pre-tool hook, then the permission handler,
+        // then the server, only if neither refused it.
+        let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
+            let name = format!("mcp-devbox-{tool}");
+            let hook = hooks.before_tool(&name, &args).map(|d| {
+                assert_eq!(d.permission_decision.as_deref(), Some("deny"));
+                d.permission_decision_reason.unwrap_or_default()
+            });
+            let req = json!({ "kind": "mcp", "serverName": "mcp-devbox", "toolName": name, "args": args });
+            let refusals: Vec<String> = hook.into_iter().chain(mcp_refusal(&mcp, &req)).collect();
+            if !refusals.is_empty() {
+                return Err(refusals);
+            }
+            let result = server.request("tools/call", json!({ "name": tool, "arguments": args }));
+            Ok(result["content"][0]["text"].as_str().unwrap().to_owned())
+        };
+        let allowed = [
+            (
+                "devbox_resource",
+                json!({ "operation": "read", "name": "box-1" }),
+            ),
+            (
+                "devbox_action",
+                json!({ "action": "stop\n", "name": "box-1" }),
+            ),
+            ("kusto_query", json!({ "query": "StormEvents | take 1" })),
+        ];
+        for (tool, args) in &allowed {
+            let ran = call(tool, args.clone()).expect("allowed");
+            assert!(ran.starts_with(&format!("ran {tool} ")), "{ran}");
+        }
+        for (tool, args, rule) in [
+            (
+                "devbox_resource",
+                json!({ "operation": "delete", "name": "box-1" }),
+                "--allow-arg devbox_resource:operation=read: operation is \"delete\"",
+            ),
+            (
+                "devbox_resource",
+                json!({ "name": "box-1" }),
+                "the call has no argument \"operation\"",
+            ),
+            (
+                "devbox_action",
+                json!({ "action": "restart" }),
+                "--allow-arg devbox_action:action=start,stop: action is \"restart\"",
+            ),
+            (
+                "kusto_query",
+                json!({ "query": "// clean up\n  .DROP table StormEvents" }),
+                "--deny-arg-prefix kusto_query:query=.drop: query starts with \".drop\"",
+            ),
+        ] {
+            let refusals = call(tool, args.clone()).expect_err("refused");
+            assert_eq!(
+                refusals.len(),
+                2,
+                "hook and permission handler: {refusals:?}"
+            );
+            assert!(
+                refusals[0].starts_with("denied by proofkin: MCP server devbox: refused by"),
+                "{refusals:?}"
+            );
+            assert!(refusals.iter().all(|r| r.contains(rule)), "{refusals:?}");
+        }
+        // Arguments as JSON text, and a tool named without its server, are checked too.
+        let delete = json!({ "operation": "delete" });
+        assert!(
+            hooks
+                .before_tool("mcp-devbox-devbox_resource", &json!(delete.to_string()))
+                .is_some()
+        );
+        assert!(hooks.before_tool("devbox_resource", &delete).is_some());
+        // Another server's tools, and calls of tools without rules, go on.
+        assert!(hooks.before_tool("mcp-docs-search", &delete).is_none());
+        drop(server);
+        let received: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected: Vec<Value> = allowed
+            .iter()
+            .map(|(tool, args)| json!({ "name": tool, "arguments": args }))
+            .collect();
+        assert_eq!(received, expected, "only the allowed calls, unchanged");
+    }
+
+    #[test]
+    fn copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server() {
+        let (dir, ws) = workspace();
+        let log = dir.path().join("calls.jsonl");
+        let uri = "https://help.kusto.windows.net";
+        let adx = crate::mcp_preset::McpPreset::azure_data_explorer(None, Some(uri))
+            .unwrap()
+            .server(&[])
+            .unwrap();
+        let mcp = BTreeMap::from([("adx".to_owned(), adx)]);
+        let hooks = TaskHooks {
+            access: Access::ReadOnly,
+            workspace: ws,
+            mcp: mcp.clone(),
+        };
+        let mut server = FakeMcpServer::start(&log);
+        let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
+            let name = format!("mcp-adx-{tool}");
+            let hook = hooks
+                .before_tool(&name, &args)
+                .map(|d| d.permission_decision_reason.unwrap_or_default());
+            let req =
+                json!({ "kind": "mcp", "serverName": "mcp-adx", "toolName": name, "args": args });
+            let refusals: Vec<String> = hook.into_iter().chain(mcp_refusal(&mcp, &req)).collect();
+            if !refusals.is_empty() {
+                return Err(refusals);
+            }
+            let result = server.request("tools/call", json!({ "name": tool, "arguments": args }));
+            Ok(result["content"][0]["text"].as_str().unwrap().to_owned())
+        };
+        let allowed = [
+            (
+                "kusto_query",
+                json!({ "cluster-uri": uri, "database": "Samples", "query": "StormEvents | take 5" }),
+            ),
+            (
+                "kusto_table_list",
+                json!({ "cluster-uri": format!("{uri}/"), "database": "Samples" }),
+            ),
+            ("kusto_cluster_list", json!({ "subscription": "sub" })),
+        ];
+        for (tool, args) in &allowed {
+            let ran = call(tool, args.clone()).expect("allowed");
+            assert!(ran.starts_with(&format!("ran {tool} ")), "{ran}");
+        }
+        for (tool, args, rule) in [
+            (
+                "kusto_query",
+                json!({ "cluster-uri": uri, "database": "Samples", "query": ".drop table StormEvents" }),
+                "--deny-arg-prefix kusto_query:query=.: query starts with \".\"",
+            ),
+            (
+                "kusto_query",
+                json!({ "cluster-uri": "https://other.kusto.windows.net", "database": "Samples", "query": "T | take 1" }),
+                "cluster-uri is \"https://other.kusto.windows.net\"",
+            ),
+            (
+                "kusto_sample",
+                json!({ "subscription": "sub", "cluster": "other", "database": "Samples", "table": "T" }),
+                "the call has no argument \"cluster-uri\"",
+            ),
+        ] {
+            let refusals = call(tool, args.clone()).expect_err("refused");
+            assert!(
+                !refusals.is_empty() && refusals.iter().all(|r| r.contains(rule)),
+                "{refusals:?}"
+            );
+        }
+        drop(server);
+        let received: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected: Vec<Value> = allowed
+            .iter()
+            .map(|(tool, args)| json!({ "name": tool, "arguments": args }))
+            .collect();
+        assert_eq!(received, expected, "only the allowed calls, unchanged");
     }
 
     #[test]

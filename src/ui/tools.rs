@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, Shared, bad_request, internal};
 use crate::llm::Access;
 use crate::mcp::{Fill, McpServer, McpTemplate};
+use crate::mcp_preset::McpPreset;
 use crate::plugins::{Fetched, Inspection, Plugin, Source, display_source};
 use crate::shares::{DATA_SHARE, McpOffer, ShareStore, parse_task_limit};
 
@@ -171,6 +172,8 @@ fn server_json(name: &str, d: &McpServer) -> Value {
             "server": f.server,
             "values": f.values.keys().collect::<Vec<_>>(),
         })),
+        "preset": d.preset.as_ref().map(|p| p.to_string()),
+        "rules": d.arg_rules.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
     })
 }
 
@@ -408,6 +411,10 @@ pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
             "write": TOOLS.into_iter().filter(|tool| *tool != ACTION_TOOL).collect::<Vec<_>>(),
             "actions": [ACTION_TOOL],
         },
+        "azure_data_explorer": {
+            "version": crate::mcp_preset::ADX_VERSION,
+            "tools": crate::mcp_preset::ADX_TOOLS,
+        },
         "shares": shares.shares.iter().filter(|sh| sh.name != DATA_SHARE).map(|sh| json!({
             "name": sh.name,
             "path": sh.path,
@@ -484,6 +491,13 @@ pub(super) struct OfferBody {
     workiq: bool,
     #[serde(default)]
     changes: bool,
+    /// The built-in Azure Data Explorer server, with its optional cluster and version.
+    #[serde(default)]
+    azure_data_explorer: bool,
+    #[serde(default)]
+    cluster_uri: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
     /// From a plugin's template (`server`: which one).
     #[serde(default)]
     plugin: Option<String>,
@@ -520,6 +534,13 @@ pub(super) async fn offer_mcp(
             "Change tools are only configurable for Work IQ",
         ));
     }
+    if !body.azure_data_explorer
+        && (nonblank(&body.cluster_uri).is_some() || nonblank(&body.version).is_some())
+    {
+        return Err(bad_request(
+            "A cluster URI and a version are only for the built-in Azure Data Explorer server",
+        ));
+    }
     let offer = McpOffer {
         share: body.share.clone(),
         name: body.name.trim().to_owned(),
@@ -530,6 +551,7 @@ pub(super) async fn offer_mcp(
         }),
         tools: clean(&body.tools),
         description: body.description.clone(),
+        arg_rules: Vec::new(),
         replace: body.replace,
     };
     let values = filled(&body.values);
@@ -554,6 +576,30 @@ pub(super) async fn offer_mcp(
         }
         let mut server = McpServer::workiq(Vec::new());
         server.changes = body.changes;
+        profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))
+    } else if body.azure_data_explorer {
+        if [
+            &body.plugin,
+            &body.config,
+            &body.server,
+            &body.command_line,
+            &body.url,
+        ]
+        .into_iter()
+        .any(|value| nonblank(value).is_some())
+            || body.sse
+            || !body.env.is_empty()
+            || !body.headers.is_empty()
+            || !values.is_empty()
+        {
+            return Err(bad_request(
+                "The Azure Data Explorer server starts with its own command; do not supply a server or connection",
+            ));
+        }
+        let server =
+            McpPreset::azure_data_explorer(nonblank(&body.version), nonblank(&body.cluster_uri))
+                .and_then(|preset| preset.server(&offer.tools))
+                .map_err(err400)?;
         profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))
     } else if let Some(plugin) = nonblank(&body.plugin) {
         let store = profile.plugins();
@@ -894,6 +940,7 @@ pub(super) async fn edit_mcp(
                     fresh.description = server.description.clone();
                     fresh.paused = server.paused;
                     fresh.plugin_off = server.plugin_off;
+                    fresh.add_rules(&server.arg_rules);
                     *server = fresh;
                 }
                 if let Some(access) = body.access {
