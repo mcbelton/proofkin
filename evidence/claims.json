@@ -94,6 +94,7 @@
         "lib::service::scheduler::linux_enables_replaces_queries_and_removes_the_user_unit",
         "lib::service::scheduler::macos_loads_replaces_queries_and_removes_the_launch_agent",
         "lib::service::scheduler::install_refuses_a_missing_profile_without_calling_the_scheduler",
+        {"test": "lib::profile::dropping_the_instance_lock_releases_it_with_a_duplicated_descriptor", "os": "unix"},
         "lib::service::supervisor::supervisor_waits_for_the_profile_retries_failures_and_upgrade_then_stops_on_success",
         "lib::service::supervisor::supervised_agent_uses_saved_path_before_missing_scheduler_entries",
         "lib::service::supervisor::retry_delay_resets_to_five_seconds_after_ten_minutes",

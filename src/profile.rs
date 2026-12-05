@@ -419,7 +419,17 @@ pub struct ProfileConfig {
 /// ends, however it ends.
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // On Unix a child being started on another thread can inherit the descriptor
+        // until exec. Closing only our copy would leave the lock held in the meantime.
+        if let Err(error) = self.file.unlock() {
+            eprintln!("could not release the agent's instance lock: {error}");
+        }
+    }
 }
 
 /// The process that took a profile's [`InstanceLock`], as it recorded itself: its ID, and
@@ -1349,7 +1359,7 @@ impl Profile {
                 {
                     eprintln!("could not record this agent's process: {error:#}");
                 }
-                Ok(InstanceLock { _file: file })
+                Ok(InstanceLock { file })
             }
             Err(std::fs::TryLockError::WouldBlock) => bail!(
                 "profile '{}' is already running in another proofkin agent",
@@ -1371,8 +1381,17 @@ impl Profile {
 
     /// Whether an agent runs with this profile now, in any process.
     pub fn is_running(&self) -> bool {
-        std::fs::File::open(self.instance_lock_path())
-            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        let Ok(file) = std::fs::File::open(self.instance_lock_path()) else {
+            return false;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                drop(InstanceLock { file });
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        }
     }
 
     /// The profile whose accounts this profile's tasks run on: itself, or for a
@@ -1563,6 +1582,19 @@ pub fn gh_token(user: &str, host: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_instance_lock_releases_it_with_a_duplicated_descriptor() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        let lock = profile.lock_instance().unwrap();
+        // This shares the lock just like a descriptor inherited by a child before exec.
+        let _inherited = lock.file.try_clone().unwrap();
+        assert!(profile.is_running());
+        drop(lock);
+        assert!(!profile.is_running());
+    }
 
     #[test]
     fn rejects_path_like_names() {
