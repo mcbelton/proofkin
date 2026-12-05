@@ -12,7 +12,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Access, LlmTask, Provider, Ran, Usage};
-use crate::mcp::McpServer;
+use crate::mcp::{ArgRule, McpServer};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Ran, String>>>>>>;
@@ -59,6 +59,9 @@ struct Response {
 
 /// The feature of a bridge that checks MCP servers' argument rules before each call.
 pub const ARG_RULES_FEATURE: &str = "mcp-arg-rules";
+
+/// The feature of a bridge that also checks `--deny-arg` rules ([`ArgRule::Deny`]).
+pub const ARG_DENY_FEATURE: &str = "mcp-arg-deny";
 
 /// Client for `bridge/index.mjs`, a long-lived Node process that runs tasks
 /// with the official Claude Agent SDK and OpenAI Codex SDK. Requests are
@@ -238,14 +241,23 @@ impl Bridge {
                  this task doesn't get it; use Copilot or Claude"
             );
         }
-        if !self
-            .features()
-            .await?
-            .iter()
-            .any(|f| f == ARG_RULES_FEATURE)
-        {
+        let features = self.features().await?;
+        if !features.iter().any(|f| f == ARG_RULES_FEATURE) {
             bail!(
                 "MCP server '{name}' has argument rules this agent's Claude bridge can't \
+                 enforce, so this task doesn't get it; run `proofkin setup` to update the bridge"
+            );
+        }
+        let deny = mcp.iter().find(|(_, s)| {
+            s.arg_rules
+                .iter()
+                .any(|r| matches!(r, ArgRule::Deny { .. }))
+        });
+        if let Some((name, _)) = deny
+            && !features.iter().any(|f| f == ARG_DENY_FEATURE)
+        {
+            bail!(
+                "MCP server '{name}' has --deny-arg rules this agent's Claude bridge can't \
                  enforce, so this task doesn't get it; run `proofkin setup` to update the bridge"
             );
         }

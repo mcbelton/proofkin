@@ -2487,6 +2487,97 @@ mod tests {
     }
 
     #[test]
+    fn copilot_calls_with_a_denied_argument_never_reach_the_mcp_server() {
+        let (dir, ws) = workspace();
+        let log = dir.path().join("calls.jsonl");
+        let mut kusto = McpServer::local("node", vec!["kusto-server.js".into()]);
+        kusto.tools = ["kusto_query", "kusto_table_list"]
+            .map(String::from)
+            .to_vec();
+        kusto.add_rules(&[
+            ArgRule::parse_deny("kusto_query:cluster").unwrap(),
+            ArgRule::parse_deny("kusto_query:subscription").unwrap(),
+        ]);
+        let mcp = BTreeMap::from([("kusto".to_owned(), kusto)]);
+        let hooks = TaskHooks {
+            access: Access::ReadOnly,
+            workspace: ws,
+            mcp: mcp.clone(),
+        };
+        let mut server = FakeMcpServer::start(&log);
+        let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
+            let name = format!("mcp-kusto-{tool}");
+            let hook = hooks
+                .before_tool(&name, &args)
+                .map(|d| d.permission_decision_reason.unwrap_or_default());
+            let req =
+                json!({ "kind": "mcp", "serverName": "mcp-kusto", "toolName": name, "args": args });
+            let refusals: Vec<String> = hook.into_iter().chain(mcp_refusal(&mcp, &req)).collect();
+            if !refusals.is_empty() {
+                return Err(refusals);
+            }
+            let result = server.request("tools/call", json!({ "name": tool, "arguments": args }));
+            Ok(result["content"][0]["text"].as_str().unwrap().to_owned())
+        };
+        let uri = "https://help.kusto.windows.net";
+        let allowed = [
+            (
+                "kusto_query",
+                json!({ "cluster-uri": uri, "query": "T | take 1" }),
+            ),
+            ("kusto_query", json!({ "query": "T | take 1" })),
+            // The rules are on kusto_query only.
+            (
+                "kusto_table_list",
+                json!({ "cluster": "other", "subscription": "sub" }),
+            ),
+        ];
+        for (tool, args) in &allowed {
+            let ran = call(tool, args.clone()).expect("allowed");
+            assert!(ran.starts_with(&format!("ran {tool} ")), "{ran}");
+        }
+        for (args, rule) in [
+            (
+                json!({ "cluster-uri": uri, "cluster": "other", "query": "T" }),
+                "refused by the rule --deny-arg kusto_query:cluster: the call has the argument \
+                 \"cluster\"",
+            ),
+            (
+                json!({ "cluster-uri": uri, "Subscription": "sub", "query": "T" }),
+                "refused by the rule --deny-arg kusto_query:subscription: the call has the \
+                 argument \"Subscription\"",
+            ),
+            (
+                json!({ "query": "T", "CLUSTER": null }),
+                "the call has the argument \"CLUSTER\"",
+            ),
+        ] {
+            let refusals = call("kusto_query", args.clone()).expect_err("refused");
+            assert_eq!(
+                refusals.len(),
+                2,
+                "hook and permission handler: {refusals:?}"
+            );
+            assert!(
+                refusals[0].starts_with("denied by proofkin: MCP server kusto: refused by"),
+                "{refusals:?}"
+            );
+            assert!(refusals.iter().all(|r| r.contains(rule)), "{refusals:?}");
+        }
+        drop(server);
+        let received: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected: Vec<Value> = allowed
+            .iter()
+            .map(|(tool, args)| json!({ "name": tool, "arguments": args }))
+            .collect();
+        assert_eq!(received, expected, "only the allowed calls, unchanged");
+    }
+
+    #[test]
     fn copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server() {
         let (dir, ws) = workspace();
         let log = dir.path().join("calls.jsonl");
@@ -2546,6 +2637,16 @@ mod tests {
                 "kusto_sample",
                 json!({ "subscription": "sub", "cluster": "other", "database": "Samples", "table": "T" }),
                 "the call has no argument \"cluster-uri\"",
+            ),
+            (
+                "kusto_query",
+                json!({ "cluster-uri": uri, "cluster": "other", "database": "Samples", "query": "T" }),
+                "--deny-arg kusto_query:cluster: the call has the argument \"cluster\"",
+            ),
+            (
+                "kusto_table_list",
+                json!({ "cluster-uri": uri, "subscription": "sub", "database": "Samples" }),
+                "--deny-arg kusto_table_list:subscription: the call has the argument \"subscription\"",
             ),
         ] {
             let refusals = call(tool, args.clone()).expect_err("refused");

@@ -248,6 +248,12 @@ impl ShareStore {
         store
             .shares
             .extend(saved.shares.into_iter().filter(|s| s.name != DATA_SHARE));
+        // A built-in server saved before its preset needed more rules gets them.
+        for server in store.shares.iter_mut().flat_map(|s| s.mcp.values_mut()) {
+            if let Some(preset) = server.preset.clone() {
+                server.add_rules(&preset.rules(&server.tools));
+            }
+        }
         Ok(store)
     }
 

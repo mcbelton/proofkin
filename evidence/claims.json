@@ -1002,10 +1002,10 @@
     {
       "id": "PR-5",
       "area": "plans",
-      "claim": "A failing owner-defined check is compared with the clean starting commit once per task or pull request round for that check and commit. Later attempts reuse the comparison and its note. A check that fails on a worker without the change too is left to the pull request's CI only in a review round or a plan step feeding a pull request, and the result says so.       Otherwise, failed checks still block the work. Models are told not to change the build setup to make a worker's checks pass. In a folder whose checks include the claims gate (a claims check, or a repository with evidence/claims.json), a review round's and a CI fix's model is told that a test it adds must be named in a claim in the claims file, or the claims gate fails, and, when the claims check is offered to it through run_check, to run that check before finishing; elsewhere their prompts don't mention claims.",
+      "claim": "A failing owner-defined check is compared with the clean starting commit once per task or pull request round for that check and commit. Later attempts reuse the comparison and its note. A check that fails on a worker without the change too is left to the pull request's CI only in a review round or a plan step feeding a pull request, and the result says so. Otherwise, failed checks still block the work. Models are told not to change the build setup to make a worker's checks pass. In a folder whose checks include the claims gate (a claims check, or a repository with evidence/claims.json), a review round's and a CI fix's model is told that a test it adds must be named in a claim in the claims file, or the claims gate fails, and, when the claims check is offered to it through run_check, to run that check before finishing; elsewhere their prompts don't mention claims.",
       "tests": [
-              "lib::pulls::reviews::review_and_ci_fix_prompts_name_new_tests_in_claims_only_with_the_claims_gate",
-              "lib::pulls::reviews::review_and_ci_fix_prompts_ask_to_run_the_claims_check_only_when_run_check_offers_it",
+        "lib::pulls::reviews::review_and_ci_fix_prompts_name_new_tests_in_claims_only_with_the_claims_gate",
+        "lib::pulls::reviews::review_and_ci_fix_prompts_ask_to_run_the_claims_check_only_when_run_check_offers_it",
         "pull_updates::a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
         "pull_updates::a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change",
         "pull_updates::a_review_pushes_and_resolves_the_thread_when_its_check_also_fails_without_the_fix",
@@ -1483,6 +1483,31 @@
         "lib::mcp_preset::a_preset_server_changed_away_from_what_it_makes_is_refused",
         "lib::mcp_preset::the_azure_data_explorer_rules_refuse_management_commands_and_other_clusters",
         "lib::mcp_preset::doctor_says_whether_npx_and_an_azure_sign_in_are_ready_and_never_prints_tokens",
+        "lib::llm::copilot::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
+        "factory::mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it",
+        "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules"
+      ]
+    },
+    {
+      "id": "MCP-6",
+      "area": "security",
+      "claim": "An owner can refuse an MCP server tool's argument outright (--deny-arg TOOL:ARG): a call that has ARG, with any value and its name in any ASCII case, is refused before it reaches the server, naming the rule (refused by the rule --deny-arg TOOL:ARG: the call has the argument \"ARG\"), by Copilot's pre-tool hook and permission handler and the Claude bridge's tool policy, while a call without it reaches the server unchanged. mcp add saves and prints it, mcp list shows it and mcp import keeps it from argRules ({\"rule\": \"deny\", \"tool\", \"arg\"}). A Claude bridge that checks the other rules but not --deny-arg never gets a server that has one, and is told to run proofkin setup.",
+      "tests": [
+        "lib::mcp::a_deny_arg_rule_refuses_calls_that_have_the_argument_in_any_case_and_passes_the_rest",
+        "lib::llm::copilot::copilot_calls_with_a_denied_argument_never_reach_the_mcp_server",
+        "bridge::claude_calls_with_a_denied_argument_never_reach_the_mcp_server",
+        "bridge::a_bridge_that_cant_enforce_deny_arg_rules_never_gets_a_server_with_them",
+        "bridge::the_bridge_says_it_checks_argument_rules",
+        "factory::mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them"
+      ]
+    },
+    {
+      "id": "MCP-7",
+      "area": "security",
+      "claim": "With --azure-data-explorer --cluster-uri URI, each tool that takes cluster-uri also gets --deny-arg TOOL:cluster and --deny-arg TOOL:subscription, so a call can name only the pinned URI: one that gives cluster or subscription next to it is refused and never reaches the server, while a call with only the pinned URI goes through. The preset's check needs these rules and accepts rules of the owner's own on top, and a pinned server saved before them gets them when its folder is loaded.",
+      "tests": [
+        "lib::mcp_preset::a_pinned_cluster_uri_refuses_calls_that_also_name_a_cluster_or_subscription",
+        "lib::mcp_preset::the_azure_data_explorer_preset_runs_the_pinned_read_only_kusto_server_with_its_rules",
         "lib::llm::copilot::copilot_never_sends_adx_management_commands_or_other_clusters_to_the_server",
         "factory::mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it",
         "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules"

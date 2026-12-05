@@ -10233,7 +10233,11 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
         json!([
             "--deny-arg-prefix kusto_query:query=.",
             format!("--allow-arg kusto_sample:{cluster}"),
+            "--deny-arg kusto_sample:cluster",
+            "--deny-arg kusto_sample:subscription",
             format!("--allow-arg kusto_query:{cluster}"),
+            "--deny-arg kusto_query:cluster",
+            "--deny-arg kusto_query:subscription",
         ])
     );
     let saved = profile.shares().unwrap().get("app").unwrap().mcp["adx"].clone();
