@@ -6866,6 +6866,8 @@ function init() {
     if (!token || document.hidden) return;
     loadOps().catch(() => {});
     loadInvites(); // Expiries and invites changed through the CLI.
+    // The stand-in decides on questions from Teams and peers while you are away.
+    if (typeof loadStandinLog === "function") loadStandinLog();
   }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());

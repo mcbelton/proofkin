@@ -15192,7 +15192,347 @@ async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in
     let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
     let pay = "/api/standin/topics/payments-release";
     standin_call(port, &token, "PUT", pay, topic, 200).await;
+    standin_logged(&profile);
 
     standin_page("accessibility", port, &token).await;
+    agent.shutdown().await;
+}
+
+/// Writes alice's stand-in log as the stand-in keeps it, at now: a1a1a1a1 answered an hour
+/// ago from payments-release, with an https source and a `javascript:` one, its reply posted;
+/// b2b2b2b2 a taken message from Megan Bowen two hours ago, for two reasons; d4d4d4d4 skipped
+/// three hours ago; c3c3c3c3 a taken message from the peer bob two days ago; e5e5e5e5 a taken
+/// message three days ago, marked done a day ago; and 0a0a0a0a, a taken message never marked
+/// done, a hundred days ago: past the retention period and the queue's 90 days. Returns now.
+fn standin_logged(profile: &Profile) -> u64 {
+    use proofkin::standin::log::{Entry, Posting, Who};
+    use proofkin::standin::{Decision, Source};
+
+    const DAY: u64 = 86_400;
+    let now = u64::try_from(Utc::now().timestamp()).unwrap();
+    let who = |id: &str, name: &str| Who {
+        id: id.into(),
+        name: name.into(),
+    };
+    let took = "Alice's stand-in (AI): Alice is away. I've taken a message for her.";
+    let taken = Entry {
+        id: String::new(),
+        at: now,
+        asker: who("adele@contoso.com", "Adele Vance"),
+        chat: "19:payments@thread.v2".into(),
+        question: String::new(),
+        decision: Decision::TakeMessage,
+        rule: 8,
+        reason: "no topic answers it".into(),
+        reasons: Vec::new(),
+        topic: None,
+        reply: Some(took.into()),
+        sources: Vec::new(),
+        model: None,
+        posting: None,
+        done: None,
+    };
+    let entries = [
+        Entry {
+            id: "0a0a0a0a".into(),
+            at: now - 100 * DAY,
+            question: "Can we talk about the spring offsite?".into(),
+            ..taken.clone()
+        },
+        Entry {
+            id: "e5e5e5e5".into(),
+            at: now - 3 * DAY,
+            question: "Can you sign off the budget?".into(),
+            done: Some(now - DAY),
+            ..taken.clone()
+        },
+        Entry {
+            id: "c3c3c3c3".into(),
+            at: now - 2 * DAY,
+            asker: who("bob", "bob"),
+            chat: "bob".into(),
+            question: "Who owns the billing service?".into(),
+            ..taken.clone()
+        },
+        Entry {
+            id: "d4d4d4d4".into(),
+            at: now - 3 * 3600,
+            question: "lunch today?".into(),
+            decision: Decision::Skip,
+            rule: 1,
+            reason: "it isn't a question for Alice".into(),
+            reply: None,
+            ..taken.clone()
+        },
+        Entry {
+            id: "b2b2b2b2".into(),
+            at: now - 2 * 3600,
+            asker: who("megan@contoso.com", "Megan Bowen"),
+            chat: "19:design@thread.v2".into(),
+            question: "Can you review my design doc by Friday?".into(),
+            reasons: vec![
+                "it asks Alice to do something".into(),
+                "no topic answers it".into(),
+            ],
+            ..taken.clone()
+        },
+        Entry {
+            id: "a1a1a1a1".into(),
+            at: now - 3600,
+            question: "When does the payments release ship?".into(),
+            decision: Decision::Answer,
+            reason: "the topic payments-release answers it".into(),
+            topic: Some("payments-release".into()),
+            reply: Some("Alice's stand-in (AI): The payments release ships on Friday.".into()),
+            sources: vec![
+                Source {
+                    title: "Payments release plan".into(),
+                    link: Some("https://wiki.contoso.com/payments".into()),
+                    section: Some("Dates".into()),
+                },
+                Source {
+                    title: "Runbook".into(),
+                    link: Some("javascript:alert(1)".into()),
+                    section: None,
+                },
+            ],
+            model: Some("copilot/gpt-5".into()),
+            posting: Some(Posting::Posted {
+                at: now - 3590,
+                id: "msg-1".into(),
+            }),
+            ..taken
+        },
+    ];
+    let path = profile.standin_log_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines: String = entries
+        .iter()
+        .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+        .collect();
+    std::fs::write(&path, lines).unwrap();
+    now
+}
+
+/// The ids of the log entries in `list`, in order.
+fn entry_ids(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect()
+}
+
+/// The web UI's stand-in queue and log, for the owner's page only (each endpoint refuses a
+/// request without the access token). The queue lists the taken messages not marked done, as
+/// `proofkin standin queue` does, oldest first, each with who asked, when, where and the
+/// question. The log lists the decisions newest first, as `proofkin standin log` keeps them
+/// (not a question past the retention period that no longer waits), each with its reply,
+/// sources and reason; `since` keeps only the newer ones, and a `since` it can't read is
+/// refused naming it. Marking a question done refuses an answered or skipped question and an
+/// ID the log doesn't have in `log::mark_done`'s words, naming the field `id`, and changes
+/// nothing; a taken message leaves the queue, stays in the log with when it was marked done,
+/// and a second Done keeps that time.
+#[tokio::test]
+async fn the_standin_api_lists_the_queue_and_the_log_and_marks_only_a_taken_message_done() {
+    use proofkin::standin::log;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let now = standin_logged(&profile);
+
+    for (method, path) in [
+        ("GET", "/api/standin/queue"),
+        ("GET", "/api/standin/log"),
+        ("POST", "/api/standin/queue/b2b2b2b2/done"),
+    ] {
+        let response = call_ui(port, None, method, path, Value::Null).await;
+        assert_eq!(response.status, 401, "{method} {path}: {}", response.body);
+    }
+    let get = |path: &'static str| {
+        let token = token.clone();
+        async move { standin_call(port, &token, "GET", path, Value::Null, 200).await }
+    };
+
+    let queue = get("/api/standin/queue").await;
+    assert_eq!(entry_ids(&queue["queue"]), ["c3c3c3c3", "b2b2b2b2"]);
+    let cli: Vec<String> = log::queue(&profile, now)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(
+        entry_ids(&queue["queue"]),
+        cli,
+        "as `standin queue` lists it"
+    );
+    let bob = &queue["queue"][0];
+    assert_eq!(bob["asker"], json!({ "id": "bob", "name": "bob" }));
+    assert_eq!(bob["where"], "bob");
+    assert_eq!(bob["question"], "Who owns the billing service?");
+    assert_eq!(bob["at_ms"], json!((now - 2 * 86_400) * 1000));
+    assert_eq!(bob["decision"], "take-message");
+    assert_eq!(bob["waits"], true);
+    assert_eq!(bob["done_ms"], Value::Null);
+
+    let all = get("/api/standin/log").await;
+    let newest_first = ["a1a1a1a1", "b2b2b2b2", "d4d4d4d4", "c3c3c3c3", "e5e5e5e5"];
+    assert_eq!(entry_ids(&all["log"]), newest_first, "{all}");
+    assert_eq!(all["since"], Value::Null);
+    assert_eq!(all["retention"]["days"], 30);
+    assert_eq!(all["queue_days"], log::QUEUE_DAYS);
+    let answered = &all["log"][0];
+    assert_eq!(answered["decision"], "answer");
+    assert_eq!(
+        answered["reply"],
+        "Alice's stand-in (AI): The payments release ships on Friday."
+    );
+    assert_eq!(answered["reason"], "the topic payments-release answers it");
+    assert_eq!(answered["topic"], "payments-release");
+    assert_eq!(
+        answered["sources"][0]["link"],
+        "https://wiki.contoso.com/payments"
+    );
+    assert_eq!(answered["sources"][1]["link"], "javascript:alert(1)");
+    assert_eq!(answered["posting"]["result"], "posted");
+    assert_eq!(answered["waits"], false);
+    assert_eq!(all["log"][1]["reasons"].as_array().unwrap().len(), 2);
+    assert_eq!(all["log"][2]["decision"], "skip");
+    assert_eq!(all["log"][2].get("reply"), None, "a skip has no reply");
+    assert_eq!(all["log"][4]["done_ms"], json!((now - 86_400) * 1000));
+    let kept: Vec<String> = log::entries(&profile, now, 30 * 86_400, None)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(entry_ids(&all["log"]), kept, "as `standin log` keeps it");
+
+    let recent = get("/api/standin/log?since=1d").await;
+    assert_eq!(
+        entry_ids(&recent["log"]),
+        ["a1a1a1a1", "b2b2b2b2", "d4d4d4d4"]
+    );
+    assert_eq!(recent["since"], 86_400);
+    let bad = standin_call(
+        port,
+        &token,
+        "GET",
+        "/api/standin/log?since=soon",
+        Value::Null,
+        400,
+    )
+    .await;
+    assert_eq!(bad["field"], "since", "{bad}");
+    assert_eq!(bad["error"], log::parse_since("soon").unwrap_err());
+
+    // Refused: an answered question, a skipped one, and an ID the log doesn't have.
+    let before = std::fs::read(profile.standin_log_path()).unwrap();
+    for id in ["a1a1a1a1", "d4d4d4d4", "00000000"] {
+        let path = format!("/api/standin/queue/{id}/done");
+        let refused = call_ui(port, Some(&token), "POST", &path, Value::Null).await;
+        assert_eq!(refused.status, 400, "{id}: {}", refused.body);
+        let refused = refused.json();
+        assert_eq!(refused["field"], "id", "{refused}");
+        let expected = log::mark_done(&profile, id, now).unwrap_err();
+        assert_eq!(refused["error"], format!("{expected:#}"), "{id}");
+    }
+    let answered_why = call_ui(
+        port,
+        Some(&token),
+        "POST",
+        "/api/standin/queue/a1a1a1a1/done",
+        Value::Null,
+    )
+    .await
+    .json();
+    assert!(
+        answered_why["error"]
+            .as_str()
+            .unwrap()
+            .contains("the stand-in decided answer for it"),
+        "{answered_why}"
+    );
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        before,
+        "a refused Done changed the log"
+    );
+
+    // Done: out of the queue, in the log with when.
+    let done = standin_call(
+        port,
+        &token,
+        "POST",
+        "/api/standin/queue/b2b2b2b2/done",
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(done["done"]["id"], "b2b2b2b2");
+    assert_eq!(done["done"]["waits"], false);
+    let marked = done["done"]["done_ms"]
+        .as_u64()
+        .expect("when it was marked done");
+    assert!(marked >= now * 1000, "{done}");
+    assert_eq!(entry_ids(&done["queue"]), ["c3c3c3c3"]);
+    assert_eq!(
+        entry_ids(&get("/api/standin/queue").await["queue"]),
+        ["c3c3c3c3"]
+    );
+    let later = get("/api/standin/log").await;
+    assert_eq!(
+        entry_ids(&later["log"]),
+        newest_first,
+        "it stays in the log"
+    );
+    assert_eq!(later["log"][1]["done_ms"], marked);
+    let again = standin_call(
+        port,
+        &token,
+        "POST",
+        "/api/standin/queue/b2b2b2b2/done",
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(
+        again["done"]["done_ms"], marked,
+        "a second Done keeps the time"
+    );
+    let cli: Vec<String> = log::queue(&profile, now + 60)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(cli, ["c3c3c3c3"], "`standin queue` agrees");
+    agent.shutdown().await;
+}
+
+/// The Stand-in card shows the queue: each taken message with who asked, when, where and
+/// the question, and a Done button that says it is busy, takes the question out of the queue
+/// and the count by the card's title, shows it marked done in the log, and moves focus to the
+/// next question's Done (to the queue once it is empty). A Done the server refuses shows its
+/// words and keeps the question. The count says how many questions wait, for screen readers
+/// too, and goes when none do. The log shows the decisions newest first, filterable by kind
+/// (answered, took a message, skipped), each with the reply, the sources and why; a source is
+/// a link only to an http or https address, opening with no referrer. A long log shows 20 at a
+/// time, and an empty one or kind says so.
+#[tokio::test]
+async fn the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let now = standin_logged(&profile);
+
+    standin_page("log", port, &token).await;
+
+    let waiting: Vec<String> = proofkin::standin::log::queue(&profile, now + 60)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert!(waiting.is_empty(), "the page marked both done: {waiting:?}");
     agent.shutdown().await;
 }

@@ -4374,6 +4374,21 @@ opens a dialog that changes everything the commands above change, in four tabs:
 A change the stand-in refuses shows its message next to the field that is wrong, keeping
 what you typed, and saves nothing.
 
+Under its settings the card shows what the stand-in did and what waits for you; the count by
+its title says how many questions wait (none shows when none do):
+
+- **Waiting for you**: the queue, as `standin queue` lists it, oldest first: each question
+  the stand-in took a message for, with who asked, when, where (the Teams chat, or the peer)
+  and the question. **Done** marks it done, as `queue done` does: it leaves the queue and the
+  count, and stays in the log.
+- **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
+  (**Show more** for the rest). **Decisions to show** picks every decision, or only those it
+  answered, took a message for, or skipped. Each shows who asked, when and where, the
+  question, the reply (or that the asker saw nothing), its sources (a source opens in a new
+  tab, with no referrer, only when its link is an `http` or `https` address), why, and
+  whether it waits for you or when you marked it done. The page reads both again every 20
+  seconds.
+
 The web UI's API for the stand-in, which its Stand-in card uses, does the same, with
 the page's access token: `GET /api/standin` gives what `show` gives (its text, as `shown`,
 and each setting with whether it is the default), the topics, whether the stand-in would be
@@ -4391,7 +4406,15 @@ add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode"}`, with 
 state. A change the commands refuse is refused with their message and the field that is
 wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with `{"asker",
 "question"}` judges a question as `standin ask` does, keeping nothing, and gives what
-`ask --json` gives, with the text `ask` prints as `shown`.
+`ask --json` gives, with the text `ask` prints as `shown`. `GET /api/standin/queue` gives
+the entries `queue --json` gives, under `queue`; `POST
+/api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
+(`done`) and the queue now, refusing a question the stand-in didn't take a message for, and
+an ID the log doesn't have, with field `id`; `GET /api/standin/log` gives the log newest
+first (`{"log": [...], "since", "retention", "queue_days"}`), and with `?since=2d` only the
+questions asked within that time, as `log --since` does. Each entry is as `log --json` gives
+it, with `at_ms`, `done_ms` and `waits` (whether it waits in the queue). These serve only
+your page: nothing of the log goes to peers.
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -5357,7 +5380,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card and its dialog, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

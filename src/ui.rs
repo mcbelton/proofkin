@@ -1656,6 +1656,9 @@ async fn start_inner(
             delete(standin::remove_never),
         )
         .route("/api/standin/try", post(standin::try_question))
+        .route("/api/standin/queue", get(standin::queue_list))
+        .route("/api/standin/queue/{id}/done", post(standin::queue_done))
+        .route("/api/standin/log", get(standin::log_list))
         .route(
             "/api/connect",
             get(connect::state)

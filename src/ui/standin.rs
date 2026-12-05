@@ -2,14 +2,16 @@
 //! `proofkin standin show` gives it, whether it would be active now and why not, and the away
 //! state, with where it comes from and until when; changes to every setting the
 //! `proofkin standin` commands change, checked as they check them, saying which field is
-//! wrong; and trying a question as `proofkin standin ask` does, keeping nothing. Each handler
-//! reads the profile as it is now, and each change holds the configuration's lock.
+//! wrong; trying a question as `proofkin standin ask` does, keeping nothing; and the queue and
+//! the log, as `proofkin standin queue` and `log` give them, with marking a taken message done.
+//! Each handler reads the profile as it is now, and each change holds the configuration's (or
+//! the log's) lock. The log serves only the owner's web UI: nothing of it goes to peers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
@@ -18,6 +20,7 @@ use super::{ApiError, AppState, bad_request, internal};
 use crate::plan::timeout_text;
 use crate::profile::Profile;
 use crate::standin::away::{self, Absence, Replies};
+use crate::standin::log::{self, Entry};
 use crate::standin::{
     Away, Inactive, StandIn, Topic, TopicMode, parse_asker, parse_cooldown, parse_mcp,
     parse_retention,
@@ -696,4 +699,77 @@ pub(super) async fn try_question(
     let mut answer = serde_json::to_value(&trial).map_err(internal)?;
     answer["shown"] = json!(trial.describe());
     Ok(Json(answer))
+}
+
+/// `entry` as the page shows it: as `proofkin standin log --json` gives it, with when it was
+/// asked (`at_ms`) and marked done (`done_ms`) in milliseconds, and whether it waits in the
+/// queue at `now` (`waits`).
+fn entry_of(entry: &Entry, now: u64) -> Value {
+    let mut value = json!(entry);
+    value["at_ms"] = json!(entry.at.saturating_mul(1000));
+    value["done_ms"] = json!(entry.done.map(|done| done.saturating_mul(1000)));
+    value["waits"] = json!(entry.waits(now));
+    value
+}
+
+/// The questions waiting in `profile`'s queue at `now`, oldest first (see [`log::queue`]).
+fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
+    let queue = log::queue(profile, now).map_err(|e| internal(format!("{e:#}")))?;
+    Ok(queue.iter().map(|entry| entry_of(entry, now)).collect())
+}
+
+/// The questions waiting for the owner, as `proofkin standin queue` lists them: the taken
+/// messages not marked done, for at most [`log::QUEUE_DAYS`] days, oldest first.
+pub(super) async fn queue_list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    Ok(Json(json!({ "queue": queue_of(&profile, now)? })))
+}
+
+/// Marks the taken message `id` done, as `proofkin standin queue done <id>` does: it leaves
+/// the queue and stays in the log. Refuses an ID the log doesn't have and a question the
+/// stand-in didn't take a message for, in its words, naming the field `id`, and changes
+/// nothing then. Answers the entry as changed (`done`) and the queue now.
+pub(super) async fn queue_done(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry = log::mark_done(&profile, &id, now).map_err(|e| refused("id", format!("{e:#}")))?;
+    Ok(Json(json!({
+        "done": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// The stand-in's log, as `proofkin standin log` gives it but newest first: with `?since=`
+/// (a number and a unit, like `2d`), only the questions asked within that time. Answers the
+/// retention period and how long a taken message may wait too.
+pub(super) async fn log_list(
+    State(s): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let since = match query.get("since").map(|text| text.trim()) {
+        Some(text) if !text.is_empty() => {
+            Some(log::parse_since(text).map_err(|e| refused("since", e))?)
+        }
+        _ => None,
+    };
+    let profile = s.profile_now();
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let now = crate::runs::unix_now();
+    let mut entries = log::entries(&profile, now, standin.retention_secs(), since)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    entries.reverse();
+    let shown: Vec<Value> = entries.iter().map(|entry| entry_of(entry, now)).collect();
+    Ok(Json(json!({
+        "log": shown,
+        "since": since,
+        "retention": {
+            "days": standin.retention(),
+            "shown": standin.describe_retention(),
+        },
+        "queue_days": log::QUEUE_DAYS,
+    })))
 }
