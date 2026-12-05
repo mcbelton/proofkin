@@ -3215,6 +3215,14 @@
       ]
     },
     {
+      "id": "DIAG-1",
+      "area": "operations",
+      "claim": "The built-in skill diagnose is built in and listed, and tells a model that diagnoses (a lead, or the boss's maintenance rounds) to read the step's card, the feed and the run before acting; to map each message to its cause (a peer that stopped before it finished the task is a machine stop the boss resumes); to leave a pending automatic resume alone or take it over with a resume by hand, which cancels the boss's retry; to move a step whose peer stays away to another connected peer that shares the folder; to review every commit the boss adds to a pull request, checking a merge of main with git diff <merge>^2 <merge>; and never to weaken a test to make a check pass.",
+      "tests": [
+        "lib::skills::the_diagnose_skill_is_built_in_and_says_to_read_first_and_never_weaken_a_test"
+      ]
+    },
+    {
       "id": "REL-3",
       "area": "tracking",
       "claim": "proofkin release publish vX.Y.Z --notes FILE [--repo owner/repo] [--sha SHA] [--wait MINUTES] --profile P publishes a release with the profile's GitHub sign-in. It refuses, saying why and tagging nothing, a version that isn't vX.Y.Z, empty notes, a tag that already exists, a named commit that isn't on the default branch, and a commit whose combined check status isn't a success (no checks, failed or unfinished checks, each named). Otherwise it makes the annotated tag on the default branch's head (or the named commit) through GitHub's API, waits for the workflows the tag starts (not the same commit's branch runs) within the time limit, printing each change in their state, and stops if one fails or the limit passes. It checks every asset of the release they made against the release's SHA256SUMS when it has one (an unlisted asset, a listed file the release lacks or another checksum stops it before publishing; without one it says the assets weren't checked), then sets the release's title (<Repository name> vX.Y.Z), notes, not draft or prerelease and Latest, and confirms GitHub's latest release is it. A failure after tagging says the tag was made and the release isn't published.",

@@ -33,6 +33,13 @@ sensitivity labels you choose, and every call is audited. See
 [Microsoft 365 work context (Work IQ)](#microsoft-365-work-context-work-iq) for setup, your
 admin's steps and a first plan.
 
+**When something goes wrong.** [docs/troubleshooting.md](docs/troubleshooting.md) says
+where to look when a plan step fails, stalls or is slow, what each progress and failure
+message means, how to tell whether the boss resumed a run, why a worker can't build, how
+to review the commits the boss adds to a pull request, and how to reach the web UI
+remotely. The built-in [`diagnose` skill](#the-lifecycle-from-a-fresh-project-to-operations) gives a
+model the same steps.
+
 ## Install (no source code or Rust needed)
 
 Prebuilt binaries for Windows (x64, ARM64), Linux (x64, ARM64) and macOS (Apple Silicon) are published as
@@ -534,7 +541,8 @@ check name and command hash in `check-slots/durations.json`. A check skips the s
 only if all five runs finished in under 30 seconds. If a check that skipped the queue is
 still running after 60 seconds, it is recorded as slow right away so its next run takes a
 slot. Set `PROOFKIN_CHECK_SLOTS_QUICK_SECS` in each worker's environment to change the
-30-second cutoff; `0` makes every check command take a slot.
+30-second cutoff; `0` makes every check command take a slot. To read a peer's load and
+its machine's, see [Slow work and overload](docs/troubleshooting.md#slow-work-and-overload).
 
 `proofkin profile delete --profile P` removes a profile: its identity key, stored
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
@@ -692,6 +700,8 @@ it prints its new process ID. You'll see **Upgrading when idle** on its card and
 result and restart in both feeds. If the peer doesn't answer within 10 seconds, the boss's
 feed says so and tells you to run `proofkin --upgrade` on the peer. Source builds can't
 replace themselves. Peers that don't report a version are treated as up to date for routing.
+What to check after an upgrade or a restart is in
+[After a deploy or upgrade](docs/troubleshooting.md#after-a-deploy-or-upgrade).
 
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
@@ -1395,7 +1405,9 @@ the same reuse and evidence checks as **Resume…**. The old and new run cards l
 another. If the peer following an open pull request hasn't come back within an hour,
 automatic resume moves the step to an eligible peer or has the boss watch it, but only
 in the repository recorded for the step's folder. The feed names the new peer and why
-it took over. Use **Resume…** to take over a run without waiting for the boss.
+it took over. Use **Resume…** to take over a run without waiting for the boss. To tell
+whether a run was resumed, and why a second resume is refused, see
+[Did it resume?](docs/troubleshooting.md#did-it-resume)
 
 #### What the boss does by itself
 
@@ -1413,7 +1425,8 @@ sign-offs, cancelled runs, and work a model says it can't do wait for the owner.
 
 Automatic resumes are on by default. Change this in the **Plans** card or with
 `proofkin plans auto-resume on|off --profile boss`. To turn them off for one plan, add
-`resume: off` to its text. Manual resumes are still available.
+`resume: off` to its text. Manual resumes are still available. How to tell that a resume
+happened, or is still to come: [Did it resume?](docs/troubleshooting.md#did-it-resume)
 
 The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn on **delegated
 sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
@@ -1691,6 +1704,8 @@ shows both kinds of load on connected peers and squad members.
 Tasks carry where they come from, so a worker's activity and audit log say "boss delegated
 step build of run 20261121-… to this agent". Agents that connect over
 [MCP or A2A](#connect-other-agents-mcp-and-a2a) get the same status text while they poll a task.
+[What the messages mean](docs/troubleshooting.md#what-the-messages-mean) lists each
+progress and failure line with its cause and what to do.
 
 ### Microsoft 365 search in a step (`workiq=`)
 
@@ -1931,7 +1946,10 @@ proofkin share pull-requests shop --approve --profile alice   # you approve each
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
-**Ask me to approve each one**). The boss can then open a pull request from the plan:
+**Ask me to approve each one**). To review the commits the boss's maintenance rounds add
+to a pull request (CI fixes, review rounds, merges of `main`), see
+[Commits the boss adds to a pull request](docs/troubleshooting.md#commits-the-boss-adds-to-a-pull-request).
+The boss can then open a pull request from the plan:
 
 ```text
 claim: F-1 Reports can be exported as CSV
@@ -2641,6 +2659,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `architecture-design`, `adr`, `data-design`, `threat-modeling`, `test-strategy`, `operability-design` | The design package: architecture and diagrams, decision records, data dictionary and flows, STRIDE threat model, test plan, operations plan |
 | `review-technical`, `review-product`, `review-leadership`, `review-customer` | The review pack, each in its audience's tone: technical, product (PM), leadership (LT) decks and the customer feedback document |
 | `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
+| `diagnose` | Diagnosing a failed, stalled or slow step or pull request, for a lead or the boss's maintenance rounds: read the step's card, the feed and the run before acting; map each message to its cause; leave a pending automatic resume alone or take it over by hand; move a step whose peer stays away to another peer sharing the folder; review every commit the boss adds to a pull request; never weaken a test to make a check pass ([docs/troubleshooting.md](docs/troubleshooting.md)) |
 
 Add your team's own, or replace a built-in one with the same name:
 
@@ -2978,7 +2997,8 @@ its root. `apply=` needs a `--worktrees` folder, and approvers must be connected
 that applies another step's work to check it on the peer that made it
 gets a warning ([squads and plans](#squads-and-plans)). A plan with errors is not started, and
 every reason is listed. The web UI checks plans as you type and shows the problems under
-the editor.
+the editor. Common messages and what to do about them are in
+[Plan check messages](docs/troubleshooting.md#plan-check-messages).
 
 <a id="github-repositories"></a>
 
@@ -2989,7 +3009,9 @@ shared as a folder with a worktree per task. Peers you share it with see its rep
 isn't github.com). Other peers don't see it, and unlinked folders don't report a repository.
 The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
-the clone's config.
+the clone's config. A worker builds in its clone and worktrees with the Rust toolchain
+rustup picks there; if its checks fail while CI is green, see
+[A worker that can't build](docs/troubleshooting.md#a-worker-that-cant-build).
 
 ```powershell
 gh auth login                                           # once, if you haven't (or github login --new, below)
@@ -4403,7 +4425,8 @@ matter. A running agent picks up a change within seconds. Every other host is st
 refused. The UI still listens on `127.0.0.1` only, and every tab still needs its own
 sign-in. MCP, A2A and the agent card (see below) never answer at these hosts. While a
 host is allowed, **This agent** › **Web UI** shows it, and the feed says so when the agent
-starts.
+starts. For `forbidden host` and the other refusals at a remote host, see
+[Reaching the web UI remotely](docs/troubleshooting.md#reaching-the-web-ui-remotely).
 
 ## Connect other agents (MCP and A2A)
 
@@ -5006,7 +5029,8 @@ your page: nothing of the log goes to peers.
   `proofkin open --sign-out --profile <NAME>` forgets them without changing the current link.
 - The web UI answers only requests whose `Host` is `127.0.0.1`/`localhost` with its port, or
   an exact host the owner allowed with `proofkin ui hosts add` (for a private Dev Tunnel);
-  everything else gets `403`. MCP, A2A and the agent card answer only at loopback.
+  everything else gets `403`. MCP, A2A and the agent card answer only at loopback (see
+  [Reaching the web UI remotely](docs/troubleshooting.md#reaching-the-web-ui-remotely)).
 - At an allowed host a tab needs a GitHub sign-in (OAuth device flow with the profile's own
   client ID, no scopes) by the profile's own github.com account or one the owner added; the
   link and its sessions open nothing there, unless the host was added with
@@ -5669,6 +5693,10 @@ Workflow for a change:
 
 ## Troubleshooting
 
+For plan steps, resumes, pull requests, workers that can't build, slow work and plan check
+messages, see [docs/troubleshooting.md](docs/troubleshooting.md). This table covers
+install, sign-in and connection errors.
+
 | Symptom | Fix |
 | --- | --- |
 | `this proofkin was built from source` | Update it the way you built it, or use the [installer](#install-no-source-code-or-rust-needed) to switch to a release binary. |
@@ -5793,6 +5821,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
 - [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
+- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, and what each message means
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))

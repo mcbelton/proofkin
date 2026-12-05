@@ -1,0 +1,350 @@
+# Troubleshooting plans, peers and pull requests
+
+This guide says where to look when a plan step fails, stalls or is slow, and what to do.
+It is for any owner of a boss and its workers. For install, sign-in and connection
+errors, see the [README's Troubleshooting](../README.md#troubleshooting) table.
+
+In the examples, `boss` is the boss's profile, `worker` a worker's profile and `app` a
+folder the worker shares. Use your own names.
+
+- [Where to look first](#where-to-look-first)
+- [What the messages mean](#what-the-messages-mean)
+- [Did it resume?](#did-it-resume)
+- [A worker that can't build](#a-worker-that-cant-build)
+- [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
+- [Slow work and overload](#slow-work-and-overload)
+- [Plan check messages](#plan-check-messages)
+- [After a deploy or upgrade](#after-a-deploy-or-upgrade)
+- [Reaching the web UI remotely](#reaching-the-web-ui-remotely)
+
+## Where to look first
+
+Read what the boss already knows before you change anything.
+
+| Where | What it tells you |
+| --- | --- |
+| The step's card under **Tasks** | Its status (**Running**, **Waiting**, done or failed) and its progress line, such as `attempt 2 of 3: running check test (3 of 4); fmt failed, clippy passed`. A waiting step says what it waits for; hover **Waiting** to see it. A pull request step folds its last round's report under **Last maintenance round**. |
+| The feed's **Activity** view | What the agent did, in order, each line with its time: steps sent and ended, peers that came and went, resumes, merges, upgrades. The terminal prints the same lines. |
+| The evidence run (**Evidence runs**, then the run) | How each step ended, with its signed result, its checks and their output, and the runs it resumes or is resumed by. |
+| `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load` and `machine`), `approvals` and `me` (this agent, with its `version`). |
+| `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
+| The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
+
+The API answers at the web UI's own address, with the link's token as a bearer. Print the
+link with `proofkin open --print --profile boss`, and use the part after `#t=`:
+
+```powershell
+$token = "<the part after #t=>"
+Invoke-RestMethod http://127.0.0.1:<port>/api/state -Headers @{ Authorization = "Bearer $token" }
+Invoke-RestMethod http://127.0.0.1:<port>/api/runs/<run-id> -Headers @{ Authorization = "Bearer $token" }
+```
+
+On the terminal prompt and the command line:
+
+| Command | What it shows |
+| --- | --- |
+| `/peers` | Connected peers and their versions, and which share a machine: `Machine 1a2b3c4d (shared with ...): 2 tasks running, 1 check running, 0 checks waiting for a slot` |
+| `/tasks` | Tasks and their progress |
+| `/runs` | Saved runs |
+| `/approvals` | Sign-offs waiting for you |
+| `proofkin runs list --profile boss` | Saved runs, newest first |
+| `proofkin runs show <id> --profile boss` | A run's evidence report, which names the run it resumes |
+| `proofkin runs verify <id> --profile boss` | Checks every signature in a run |
+| `proofkin audit --profile boss` | The audit log |
+| `proofkin squad list --profile boss` | Squads and their members |
+| `proofkin doctor` | Sign-ins and tools on this machine |
+
+## What the messages mean
+
+The progress lines and failures below come from the code as written. `<...>` stands for a
+name or number that changes.
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `<peer> stopped before it finished the task` | The peer's agent shut down or restarted in the middle of the task (Ctrl+C, an upgrade, a service restart). Every step running there fails at the same moment with this line. | Nothing at first: it is a machine stop, so the boss resumes the run on its own (see [Did it resume?](#did-it-resume)). |
+| `<peer> went offline before it finished the task` | The peer was taken offline (**Availability**) while it ran the task. | Also a machine stop: the boss resumes it. Bring the peer back online, or let a squad step move. |
+| `stopped: <boss> was gone for 60 s` | The requester dropped for longer than the task grace, so the worker stopped an ordinary task. | Reconnect; run the task again. `PROOFKIN_TASK_GRACE_SECS` changes the grace. |
+| `stopped: <boss> no longer waits for it` | The requester came back but didn't ask for its running plan step again within two minutes. | Resume the run. |
+| `cancelled by <name>` | Someone cancelled it. | Nothing; cancelled runs are never resumed by the boss. |
+| `the model ran out of time` | The model's run hit its time limit (for Copilot, an hour of awake time) before it finished. Its next attempt goes on from its work. | If it happens on every attempt, split the step, give it more `attempts=`, or resume it on a faster peer (`--on STEP=@peer:folder`). |
+| `the model stopped before it finished` | The model's run ended early (its provider failed or stopped). | As above. If the last attempt stops, the step fails with `the model's run stopped: ...`, and the boss resumes it as a machine stop. |
+| `attempt 1 of 3: the model is working` | The first of the step's model attempts (`attempts=`, at most 5). | Wait. |
+| `attempt 2 of 3: the model is working, told what failed (fmt)` | An earlier attempt's checks failed; this one has their output. | Wait. If the last attempt fails too, read the check output in the evidence run. |
+| `attempt 2 of 3: the model is working, going on from where its last run stopped` | The earlier attempt's model run stopped; this one goes on from the work it left. | Wait. |
+| `attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed` | The worker runs the step's checks (`verify=`), in order, after the model. | Wait. A check waiting for a check slot counts in the peer's `checks_waiting` ([Slow work](#slow-work-and-overload)). |
+| `the model changed nothing` | The attempt left no change, and a later step builds on this step's work. | Make the task clearer, or resume with `--send-back`. |
+| `CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `test`` | A pull request's GitHub check failed, and the boss asked the folder's agent to fix it. A pull request gets at most 2 CI fixes and 3 rounds in all, review rounds included. Past that, a fix someone asks for says `CI fix 3, asked for`. | Wait, then [review the fix](#commits-the-boss-adds-to-a-pull-request). |
+| `waiting for GitHub checks on `abc1234` (Fix CI: `test`)` | The fix was pushed; the boss waits for CI on that commit. | Wait. |
+| `CI needs a person: `test`` | The fix failed, or the rounds are used up. The boss also commented on the pull request. | Fix it yourself, or **Try again** on the card (`POST /api/pr/retry`). |
+| `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
+| `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
+| `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
+| `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
+| `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
+| `pull request #12 is open: waiting for it to be merged (<url>)`, `waiting for it to be merged` | The pull request is open, green or waiting for its CI, and nothing needs a person. | Merge it, or turn on automatic merges. |
+| `2 review threads need you` | Open review threads from people. | Answer them on GitHub. |
+| `ready for you to merge` | Green, and automatic merges are off. | Merge it, or `proofkin plans merge auto --profile boss`. |
+| `ready to merge; the boss is waiting for the plan's sign-offs` | Green, but a sign-off in the plan is still open. | Answer the sign-off (`/approvals`). |
+| `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or move the step to a less busy peer. See [Slow work](#slow-work-and-overload). |
+| `waiting for folder app: another task works there (next in line)` | The folder allows fewer editing tasks at once (`share tasks app 1`) and one is running. | Wait, or raise the folder's limit. |
+| `timed out after 1800s` (a check's output) | The check ran for 30 minutes. A squad avoids a member whose last run of that check timed out. | See [A worker that can't build](#a-worker-that-cant-build). |
+
+## Did it resume?
+
+### When the boss resumes on its own
+
+While the boss runs, it resumes a run whose failed steps all stopped for the machine: a
+peer stopped or went offline, a model run or check stopped (such as a timeout or an
+out-of-memory error), or GitHub refused a pull request push after its retries.
+
+- It waits **5 minutes** before the first resume and **20 minutes** before the second.
+  After two, it tells the owner if the run stops again.
+- A **squad** step goes to another able member, not the one that stopped, using the least
+  loaded machine first.
+- A step for a **named peer** waits up to an hour from the stop for that peer to connect
+  again; if it doesn't, the feed says `run <id> needs the owner: could not resume
+  automatically: <peer> did not connect again within an hour`.
+- A **pull request step** waits for its peer to follow the pull request again (`waiting for
+  <peer> to follow the pull request`). After an hour it moves to another connected peer
+  whose folder is linked to the same repository and takes pull request steps, or the boss
+  watches it for merging. The feed names who took over and why.
+
+It never resumes on its own:
+
+- checks that ran and failed;
+- rejected sign-offs;
+- cancelled runs;
+- work a model says it can't do;
+- a plan with `resume: off` in its text;
+- any run while automatic resumes are off (`proofkin plans auto-resume off --profile boss`,
+  or the **Plans** card).
+
+### How to tell
+
+- The feed says `resumed run <id> automatically: <step> stopped on <peer>: <why>; try 1 of
+  2` for an automatic resume, and `Resuming run <id>: 2 steps reused, 1 to run` for one you
+  started.
+- After two tries: `run <id> needs the owner: <why>; 2 automatic resumes already tried`.
+- The old run's card says **Resumed in run** with a link, and how the new run went (for
+  example `pull request #12 merged`). The new run says **Resumed by run** on the old one's
+  evidence run and links back.
+- In the API, `resumed_by` in a run's summary (`GET /api/runs`, or `summary` in
+  `GET /api/runs/{id}`) lists the runs that resume it. The new run's `run.json` names the
+  run it resumes in `resumes`, and an automatic one has `automatic_resume` (`try_number`,
+  `message`).
+- A resume that is scheduled but hasn't started is kept as `auto-resume.pending` in the
+  run's folder. Nothing else shows it until it starts.
+
+### Resuming by hand
+
+Use **Resume…** on the run's card or evidence run, `POST /api/runs/{id}/resume`, or
+`proofkin runs resume <id> --profile boss` while the agent isn't running. You can run a
+failed step on another peer or folder (`--on STEP=@peer:folder`) or send its work back
+(`--send-back STEP --note "..."`).
+
+A resume by hand takes over a pending automatic one: the boss's retry is dropped
+(`automatic resume of run <id> was turned off or taken over`).
+
+A run is resumed once. A second resume is refused:
+
+- `run <id> was already resumed in run <next>`: resume the newer run instead.
+- `run <id> is still going: it can be resumed once it has stopped`
+- `run <id> is being resumed by run <next>, which is still going`
+- `every step of run <id> is done: there is nothing to resume`
+- `run <id> is another agent's: only the agent that ran it resumes it`
+
+### A pull request that merged just before its peer stopped
+
+If the pull request merged, or closed, before its peer stopped, there is nothing left to
+follow. The resume doesn't take it over: it sees the pull request merged and only closes
+the step (`Pull request #12 was merged: <url>`).
+
+## A worker that can't build
+
+**Symptoms.** On one worker, `clippy` fails within seconds, or tests time out (`timed out
+after 1800s`), while the same commit's CI is green.
+
+**Cause.** The worker builds with the Rust toolchain rustup picks in its folders:
+
+- linked repositories are cloned into `~/.proofkin-repos/<profile>/<name>`;
+- each task's worktree is under `~/.proofkin-worktrees/<profile>`;
+- with `PROOFKIN_HOME` set, both live under it.
+
+rustup uses, in order: `RUSTUP_TOOLCHAIN`, a directory override, the repository's
+`rust-toolchain.toml`, then the machine's default. Without the others, that is the default,
+which may be an old pinned version or another target. `rustup update stable` updates the
+`stable` toolchain but doesn't change the default.
+
+**Diagnose.** On the worker's machine, as the user that runs the agent:
+
+```powershell
+cd $HOME/.proofkin-repos/worker/app;   rustup show active-toolchain
+cd $HOME/.proofkin-worktrees/worker;   rustup show active-toolchain
+```
+
+Each names the toolchain and why rustup chose it: the default, a directory override,
+`RUSTUP_TOOLCHAIN` or a toolchain file. Run it in the worker's agent's environment: a
+`RUSTUP_TOOLCHAIN` set only there doesn't show in another terminal.
+
+**Fix.** Either:
+
+- set a directory override on both folders. It covers their subfolders, so every new
+  worktree too. It needs no restart, and leaves the machine's default alone:
+
+  ```powershell
+  rustup override set stable --path $HOME/.proofkin-repos/worker/app
+  rustup override set stable --path $HOME/.proofkin-worktrees/worker
+  ```
+
+- or set `RUSTUP_TOOLCHAIN=stable` in the environment the agent starts with (for a
+  sign-in service, the user's environment), then restart the agent.
+
+A directory override and `RUSTUP_TOOLCHAIN` both win over a repository's
+`rust-toolchain.toml`. If the repository pins its toolchain, install that one instead
+(`rustup toolchain install <version>`).
+
+**Verify.** Run a one-step plan on that worker that changes no files and runs the
+folder's checks (here named `fmt` and `clippy`):
+
+```text
+check @worker:app verify=fmt,clippy Change no files. Reply DONE.
+```
+
+It passes once the toolchain builds. The first run after the change is a full build, so
+give it time.
+
+## Commits the boss adds to a pull request
+
+The boss's maintenance rounds push commits to a pull request's branch. They are committed
+as `proofkin <proofkin@localhost>`, with these subjects:
+
+| Subject | Round |
+| --- | --- |
+| `Fix CI: <check>` | A CI fix |
+| `Address review comments` | A review round |
+| `Merge <base> into <branch>` | A conflict update |
+
+List them:
+
+```powershell
+git fetch origin
+git log --format="%h %an %s" origin/main..origin/<branch>
+gh pr view <number> --json commits --jq ".commits[] | .oid[0:7] + \" \" + .messageHeadline"
+```
+
+Each round also comments on the pull request: `Fixed CI: `test`. Changed files: ...`,
+with the model's `Reason:`, or `CI needs a person: ...`.
+
+### What a CI fix may change
+
+A CI fix is told to fix the cause of the failed check, change nothing else, and never
+skip, weaken or delete a test. Expected changes:
+
+- lint and format fixes;
+- a test corrected to match the design, when the test was wrong.
+
+Look closer at:
+
+- removed or loosened assertions;
+- `#[ignore]`, skipped or deleted tests;
+- new `#[allow(...)]` or lint exceptions;
+- any change in behaviour, rather than in the test or the lint.
+
+Show a fix with `git show <commit>`. If it weakened a test, revert the commit and fix the
+cause.
+
+### Check a merge of main
+
+A conflict update's merge commit has the pull request's head as its first parent and
+`main` as its second. To see what the merge adds on top of `main`:
+
+```powershell
+git diff <merge>^2 <merge>
+```
+
+This should be the pull request's own change. A line from `main` shown as removed means the
+merge dropped it. `git diff <merge>^1 <merge>` shows what came from `main`.
+
+Also look for semantic conflicts, which merge without a textual conflict but break:
+
+- a struct literal in one side's code, missing a field the other side added;
+- two sides each adding a claim with the same ID to the claims file;
+- a function one side renamed or removed, still called by new code from the other.
+
+CI catches most of these; a review catches the rest.
+
+## Slow work and overload
+
+Each peer in `GET /api/state` has:
+
+| Field | What it says |
+| --- | --- |
+| `load` | `running` and `queued` tasks, its task `slots`, how many of those are `yours`, `waiting` (tasks waiting on `github`, the `owner` or a `team`, which don't hold a slot), and `paused` |
+| `machine` | The machine's random `id` (never a host name), `tasks_running`, `checks_running` and `checks_waiting`, for every agent sharing that Proofkin home |
+
+The web UI's **Peers** list and `/peers` show the same.
+
+- **Task slots** are per agent: a serving agent runs 2 tasks at a time and queues the rest.
+  A folder can allow fewer editing tasks at once (`proofkin share tasks app 1 --profile
+  worker`).
+- **Check slots** are per machine: every agent on a machine with the same Proofkin home
+  shares them, across profiles. The default is a quarter of the logical processors, at least
+  one. Set `PROOFKIN_CHECK_SLOTS` to the same number in each agent's environment. Checks
+  whose last five runs took under 30 seconds skip the queue
+  (`PROOFKIN_CHECK_SLOTS_QUICK_SECS`).
+- So two workers on one machine don't double its builds: a squad picks the least loaded
+  machine, and `checks_waiting` shows checks held back.
+
+What usually makes a pull request slow:
+
+- CI time: each maintenance push waits for its checks again.
+- A CI fix or conflict update takes a task slot on the folder's agent, then waits for a
+  check slot for its checks. A busy worker queues it.
+- `main` moving often: each move can mean another conflict update.
+- Waits for people: review threads, sign-offs, or a merge with automatic merges off.
+- A round stopped for the machine, tried again after 10 and then 30 minutes.
+
+## Plan check messages
+
+The plan check runs as you type in the web UI and before a plan starts.
+
+| Message | What to do |
+| --- | --- |
+| `about: a plan's description has at most 6,000 characters (this one has 6412)` | Shorten `about:`. Put long background in knowledge (`context=`) instead. |
+| `verify=test is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example` | A warning: a word that looks like an option comes after the task text, where it is plain text. Move the option before the text, or write it in backticks (`` `verify=test` ``) if it is only an example. |
+| `step review checks the work of impl on the same peer (worker): name another peer, or use a squad` | A warning: a step that checks another step's work (`apply=`) runs on the peer that made it. Name another peer, or a squad. |
+| `step review checks the work of impl on the same peer (worker): only worker in #dev can run it` | A warning: the squad has only one member that can run the step, and it made the work. Add a member, or name another peer. |
+
+## After a deploy or upgrade
+
+- **The web UI's link changes when the agent restarts.** Tabs already signed in stay
+  signed in. Scripts that use the link's token get `missing or wrong access token`: print
+  the new one with `proofkin open --print --profile boss`.
+- **Plan runs go on after a restart.** Running steps are asked for again once their peers
+  connect; a peer keeps a step's result for 24 hours. Don't resume a run that is still
+  going.
+- **Check each agent's version.** `proofkin --version` on each machine; the **Peers** list,
+  `/peers` and `version` in `GET /api/state` for connected peers (an older one is marked
+  **older than this boss**, and `older_than_boss` is true). Upgrade one with **Upgrade to
+  vVERSION** or `proofkin peers upgrade <name> --profile boss`.
+- **When a check fails, rule out the check itself first.** Run the same command by hand in
+  the worker's clone. Look at its toolchain ([above](#a-worker-that-cant-build)), its time
+  limit (`timed out after 1800s`) and whether the same commit passes CI, before you change
+  the code.
+
+## Reaching the web UI remotely
+
+The web UI listens on `127.0.0.1` only. From another device, reach it through a private
+tunnel and allow the tunnel's host name (see the README's
+[Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)).
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `403` with `forbidden host` | The request names a host that isn't this computer's own address or an allowed host. | `proofkin ui hosts add <HOST> --profile boss`, or **This agent** › **Web UI**. `proofkin ui hosts list --profile boss` shows the allowed hosts. A host is one exact name, with its port only if you gave one. |
+| `The web UI at <host> needs a GitHub sign-in, and profile 'boss' has no GitHub client ID for it yet. ...` | The host needs a GitHub sign-in, and the profile has no OAuth app for it. | Register a GitHub OAuth app with **Enable Device Flow**, then `proofkin ui github-app <CLIENT_ID> --profile boss`. Or add the host with `--no-github-sign-in` to have it take the link alone. |
+| `At <host>, sign in with GitHub: the agent's link alone doesn't open the web UI here.` | The link's token doesn't open a host that needs a GitHub sign-in. | Sign in with GitHub on the page, as an allowed account (`proofkin ui github-users list --profile boss`). |
+
+MCP (`/mcp`), A2A (`/a2a`) and the agent card (`/.well-known/agent-card.json`) answer only
+at this computer's own address (`127.0.0.1:<port>` or `localhost:<port>`), never at an
+allowed host: there they get `forbidden host` too. Connect other agents from the same
+computer.
