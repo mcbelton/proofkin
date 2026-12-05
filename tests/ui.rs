@@ -8757,6 +8757,195 @@ async fn ui_link_open_prints_only_a_running_agents_link() {
 }
 
 #[tokio::test]
+async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_host() {
+    let fixture = TrackerFixture::new();
+    let cli = |args: &[&str]| {
+        let args = [args, &["--profile", "boss"]].concat();
+        let mut command = fixture.command(&args);
+        async move {
+            let out = tokio::time::timeout(wait(), command.output())
+                .await
+                .expect("the command finished")
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            (out.status.success(), stdout, stderr)
+        }
+    };
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+
+    let (ok, listed, _) = cli(&["ui", "hosts", "list"]).await;
+    assert!(ok);
+    assert!(
+        listed.contains("answers only at 127.0.0.1 and localhost"),
+        "{listed}"
+    );
+    for (host, why) in [
+        ("*.devtunnels.ms", "wildcard"),
+        ("10.0.0.0/24", "IP range"),
+        ("192.168.1.20", "IP address"),
+        ("[::1]:7420", "IP address"),
+        ("https://abc123-7420.usw2.devtunnels.ms", "is a URL"),
+        ("abc123-7420.usw2.devtunnels.ms.", "ends with a dot"),
+        ("abc123-7420.usw2.devtunnels.ms:99999", "invalid port"),
+    ] {
+        let (ok, _, error) = cli(&["ui", "hosts", "add", host]).await;
+        assert!(!ok, "{host} was allowed");
+        assert!(error.contains(why), "{host}: {error}");
+    }
+    assert!(fixture.profile.reload().unwrap().config.ui_hosts.is_empty());
+    let (ok, _, error) = cli(&["open", "--print", "--host", tunnel]).await;
+    assert!(!ok);
+    assert!(error.contains("doesn't answer at"), "{error}");
+    assert!(error.contains("proofkin ui hosts add"), "{error}");
+
+    let (ok, added, error) = cli(&["ui", "hosts", "add", "ABC123-7420.usw2.DevTunnels.ms"]).await;
+    assert!(ok, "{error}");
+    assert!(
+        added.contains(&format!("also answers at {tunnel}")),
+        "{added}"
+    );
+    assert!(added.contains("never --allow-anonymous"), "{added}");
+    let (ok, again, _) = cli(&["ui", "hosts", "add", tunnel]).await;
+    assert!(ok);
+    assert!(again.contains("already answers"), "{again}");
+    let (_, listed, _) = cli(&["ui", "hosts", "list"]).await;
+    assert_eq!(listed.trim(), tunnel);
+
+    let (mut child, port, token) = fixture.start_ui("60").await;
+    let local = format!("127.0.0.1:{port}");
+    let state = request(port, "GET", "/api/state", &local, Some(&token), None).await;
+    let state = state.json();
+    assert_eq!(state["me"]["ui_hosts"], serde_json::json!([tunnel]));
+    let notices: Vec<_> = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("The web UI also answers at this host"))
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["level"], "warn");
+    assert!(notices[0]["text"].as_str().unwrap().contains(tunnel));
+
+    // The allowed host works, in any case, still only with the link's token.
+    let upper = tunnel.to_ascii_uppercase();
+    for host in [tunnel, upper.as_str()] {
+        let page = request(port, "GET", "/", host, None, None).await;
+        assert_eq!(page.status, 200, "{host}");
+        let api = request(port, "GET", "/api/state", host, Some(&token), None).await;
+        assert_eq!(api.status, 200, "{host}");
+        let anonymous = request(port, "GET", "/api/state", host, None, None).await;
+        assert_eq!(anonymous.status, 401, "{host}");
+    }
+    // Every other non-loopback host is still refused, and other agents' endpoints never
+    // answer at the allowed host.
+    for host in [
+        "xyz789-7420.usw2.devtunnels.ms",
+        "abc123-7420.usw2.devtunnels.ms:443",
+        "abc123-7420.usw2.devtunnels.ms.",
+        "devtunnels.ms",
+        "evil.example",
+    ] {
+        let res = request(port, "GET", "/api/state", host, Some(&token), None).await;
+        assert_eq!(
+            (res.status, res.body.as_str()),
+            (403, "forbidden host"),
+            "{host}"
+        );
+        assert_eq!(
+            request(port, "GET", "/", host, None, None).await.status,
+            403
+        );
+    }
+    for path in ["/mcp", "/.well-known/agent-card.json"] {
+        let res = request(port, "GET", path, tunnel, None, None).await;
+        assert_eq!(res.status, 403, "{path}");
+    }
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/.well-known/agent-card.json",
+            &local,
+            None,
+            None
+        )
+        .await
+        .status,
+        200
+    );
+    for host in [local.clone(), format!("localhost:{port}")] {
+        let res = request(port, "GET", "/api/state", &host, Some(&token), None).await;
+        assert_eq!(res.status, 200, "{host}");
+    }
+
+    let (ok, link, error) = cli(&["open", "--print", "--host", upper.as_str()]).await;
+    assert!(ok, "{error}");
+    assert_eq!(link.trim_end(), format!("https://{tunnel}/#t={token}"));
+    let (ok, _, error) = cli(&[
+        "open",
+        "--print",
+        "--host",
+        "xyz789-7420.usw2.devtunnels.ms",
+    ])
+    .await;
+    assert!(!ok);
+    assert!(error.contains("doesn't answer at"), "{error}");
+
+    // The running agent picks up the CLI's changes within seconds.
+    let status_at = |host: String| {
+        let token = token.clone();
+        async move {
+            request(port, "GET", "/api/state", &host, Some(&token), None)
+                .await
+                .status
+        }
+    };
+    let becomes = |host: &'static str, status: u16| async move {
+        tokio::time::timeout(wait(), async {
+            while status_at(host.to_owned()).await != status {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{host} never answered {status}"));
+    };
+    let other = "box-7420.euw.devtunnels.ms";
+    let (ok, _, error) = cli(&["ui", "hosts", "add", other]).await;
+    assert!(ok, "{error}");
+    becomes(other, 200).await;
+    let (ok, removed, error) = cli(&["ui", "hosts", "remove", other]).await;
+    assert!(ok, "{error}");
+    assert!(
+        removed.contains(&format!("no longer answers at {other}")),
+        "{removed}"
+    );
+    becomes(other, 403).await;
+    let (ok, _, error) = cli(&["ui", "hosts", "remove", other]).await;
+    assert!(!ok);
+    assert!(error.contains("doesn't answer at"), "{error}");
+
+    // The page's Remove: the host stops working at once.
+    let path = format!("/api/ui-hosts/{tunnel}");
+    let anonymous = request(port, "DELETE", &path, &local, None, None).await;
+    assert_eq!(anonymous.status, 401);
+    let removed = request(port, "DELETE", &path, &local, Some(&token), None).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(removed.json()["ui_hosts"], serde_json::json!([]));
+    assert_eq!(status_at(tunnel.to_owned()).await, 403);
+    let (_, listed, _) = cli(&["ui", "hosts", "list"]).await;
+    assert!(
+        listed.contains("answers only at 127.0.0.1 and localhost"),
+        "{listed}"
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not() {
     let fixture = TrackerFixture::new();
     let (mut child, port, old_link) = fixture.start_ui("0").await;
@@ -11164,6 +11353,20 @@ fn peer_cards_and_local_settings_show_the_sign_in_service() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the service card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn this_agent_shows_the_allowed_web_ui_hosts_each_with_remove() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("ui_hosts.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the web UI host tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

@@ -2632,6 +2632,17 @@
       ]
     },
     {
+      "id": "UI-11",
+      "area": "web ui",
+      "claim": "The owner can let the web UI answer at exact host names too, such as a private Microsoft Dev Tunnel's (issue #942): proofkin ui hosts add|remove|list --profile P saves them with the profile, refusing wildcards, IP addresses and ranges, URLs, a trailing dot and anything else that isn't a host name with an optional port, and a running agent picks a change up within seconds. A request whose Host is an allowed host, compared exactly ignoring case and with a port only when one was given, reaches the web UI, still only with the link's token or a session; every other non-loopback host (another devtunnels.ms host, the host with another port or a trailing dot) is still refused with 403 forbidden host, loopback still works, and MCP, A2A and the agent card answer only at loopback. proofkin open --print --host H prints https://H/#t=... for an allowed host and refuses any other. While a host is allowed, This agent's Web UI fact shows it with Remove (confirmed; its button says Removing... while the request runs), and the feed says so once when the agent starts.",
+      "tests": [
+        "ui::ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_host",
+        "ui::this_agent_shows_the_allowed_web_ui_hosts_each_with_remove",
+        "lib::ui::hosts::a_ui_host_is_one_exact_host_name_with_an_optional_port",
+        "lib::ui::hosts::an_allowed_host_matches_exactly_ignoring_case_and_only_with_its_own_port"
+      ]
+    },
+    {
       "id": "SQD-5",
       "area": "squads",
       "claim": "A task on its own can go to a squad (the web UI's Run on lists squads with an online member serving the provider, /delegate <provider>@#squad, the MCP and A2A delegate with peer #squad): its least busy member that can run it, as a plan step on the squad would, moving to another member while one turns it down or goes away before running it; its card names the member and the squad. A squad that doesn't exist, or that no member can run the task for, is refused with the reason.",

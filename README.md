@@ -3577,7 +3577,9 @@ proofkin playbook show rehearse --set peer=alice --set folder=shop --set change=
 | `--ui-port <PORT>` | reuse the profile port | Port for the web UI on 127.0.0.1 (needs `--ui`); `0` picks a free port |
 | `--no-open` | off | Don't open a browser at startup (needs `--ui`) |
 | `proofkin open --profile <NAME> [--print]` | open a browser | Open a running agent's web UI or print its current link |
+| `proofkin open --print --host <HOST> --profile <NAME>` | | Print the link through a host the web UI also answers at (`https://<HOST>/#t=…`); refuses a host that isn't allowed |
 | `proofkin open --sign-out --profile <NAME>` | | Sign out every tab for the profile and report how many sign-ins were forgotten |
+| `proofkin ui hosts add\|remove\|list <HOST> --profile <NAME>` | none | Exact host names the web UI also answers at, such as a private Dev Tunnel's ([Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
@@ -3586,7 +3588,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -4095,9 +4097,45 @@ the profile's `ui-link` file, next to `ui-port`, readable only by the profile's 
 on Unix). It is not logged or printed to redirected startup output. The agent removes
 `ui-link` on normal shutdown; if a crash leaves it behind, `proofkin open` checks the
 link with the agent before opening or printing it. Requests whose `Host` isn't
-`127.0.0.1`/`localhost` are refused (DNS-rebinding defense). Pages use a strict
+`127.0.0.1`/`localhost`, or a host you allowed with `proofkin ui hosts add`, are refused
+with `403 forbidden host` (DNS-rebinding defense). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
+
+### Reach the web UI through a Dev Tunnel
+
+To open the web UI from another device over the internet, forward its port with a
+private [Microsoft Dev Tunnel](https://learn.microsoft.com/azure/developer/dev-tunnels/)
+and allow the tunnel's host name:
+
+```powershell
+proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel's host stays the same
+devtunnel host -p 7420                       # private: never add --allow-anonymous
+proofkin ui hosts add abc123-7420.usw2.devtunnels.ms --profile boss
+proofkin open --print --host abc123-7420.usw2.devtunnels.ms --profile boss
+# https://abc123-7420.usw2.devtunnels.ms/#t=3f9c…   open this on the other device
+```
+
+Use it safely:
+
+- **Keep the tunnel private**, so only your Microsoft or GitHub account can open it. Never
+  host it with `--allow-anonymous`: then anyone with the address reaches the page, and only
+  the link token stands in their way.
+- **The link token rotates** each time the agent restarts: print the link again with
+  `proofkin open --print --host …`. Tabs already signed in stay signed in.
+- **Sign out every tab** with `proofkin open --sign-out --profile boss`, for example after
+  using a device you don't own.
+- **Remove the host when you're done**: `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
+  --profile boss`, or **Remove** next to it under **This agent** › **Web UI**.
+  `proofkin ui hosts list --profile boss` shows the hosts allowed.
+
+Each host is one exact name, saved with the profile: no wildcards, IP addresses or ranges,
+and a port only if you give one (then only requests naming that port match). Case doesn't
+matter. A running agent picks up a change within seconds. Every other host is still
+refused. The UI still listens on `127.0.0.1` only, and every tab still needs the link or its
+own sign-in. MCP, A2A and the agent card (see below) never answer at these hosts. While a
+host is allowed, **This agent** › **Web UI** shows it, and the feed says so when the agent
+starts.
 
 ## Connect other agents (MCP and A2A)
 
@@ -4650,6 +4688,9 @@ your page: nothing of the log goes to peers.
   data. A session expires after 7 days unused; its last use is saved at most hourly. At
   most 20 sessions are kept: a new one drops the least recently used if full.
   `proofkin open --sign-out --profile <NAME>` forgets them without changing the current link.
+- The web UI answers only requests whose `Host` is `127.0.0.1`/`localhost` with its port, or
+  an exact host the owner allowed with `proofkin ui hosts add` (for a private Dev Tunnel);
+  everything else gets `403`. MCP, A2A and the agent card answer only at loopback.
 
 - `proofkin --upgrade` trusts the public GitHub releases of the repository that built
   the binary. It downloads over HTTPS and checks the archive against the release's

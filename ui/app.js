@@ -447,6 +447,7 @@ function renderMe() {
   const fact = (k, v) => facts.append(el("dt", { text: k }), el("dd", {}, v));
   fact("Profile", me.profile);
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
+  fact("Web UI", webUiAccess(me));
   const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
   fact("Start at sign-in", me.service
     ? "The sign-in service runs this agent and restarts it after a failure."
@@ -526,6 +527,50 @@ function renderMe() {
         title: "Choose the models and reasoning levels your digital workers use, unless they have their own",
         onclick: (e) => openModelsDialog(null, e.currentTarget),
       }, "Models…")));
+  }
+}
+
+// The host whose Remove runs now, or null.
+let removingUiHost = null;
+
+/** How the web UI is protected, with the host names it also answers (e.g. a private Dev
+ * Tunnel's, added with `proofkin ui hosts add`), each with Remove. */
+function webUiAccess(me) {
+  const hosts = me.ui_hosts ?? [];
+  if (!hosts.length) return "Only on this computer (127.0.0.1); each tab needs this agent's link to sign in.";
+  return el("div", { class: "facts-models" },
+    el("span", { text: "On this computer (127.0.0.1) and also at these host names; each tab still needs this agent's link to sign in." }),
+    el("ul", { class: "share-list ui-hosts" }, ...hosts.map((host) => el("li", {},
+      el("span", { class: "mono", text: host }),
+      el("button", {
+        type: "button", class: "btn small danger", disabled: removingUiHost !== null,
+        "aria-label": `Remove host ${host}`,
+        title: "Stop the web UI answering at this host name",
+        onclick: () => removeUiHost(host),
+      }, removingUiHost === host ? "Removing…" : "Remove")))),
+    el("span", { class: "muted small", text: "Keep a tunnel to it private, and remove its host when you're done." }));
+}
+
+async function removeUiHost(host) {
+  const ok = await confirmDialog({
+    title: `Remove host ${host}?`,
+    body: "The web UI stops answering at this host name, so tabs opened through it stop working. It still answers on this computer, and its other hosts stay.",
+    confirm: "Remove host",
+    danger: true,
+  });
+  if (!ok) return;
+  removingUiHost = host;
+  renderMe();
+  try {
+    const res = await api(`/api/ui-hosts/${encodeURIComponent(host)}`, { method: "DELETE" });
+    state.me.ui_hosts = res.ui_hosts;
+    toast(`The web UI no longer answers at ${host}`);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    removingUiHost = null;
+    renderMe();
+    if (focusLost()) ($(".ui-hosts button") ?? $("#pause-agent"))?.focus();
   }
 }
 

@@ -412,6 +412,10 @@ pub struct ProfileConfig {
         skip_serializing_if = "crate::factory::memory::Memory::is_empty"
     )]
     pub memory: crate::factory::memory::Memory,
+    /// Host names the web UI also answers besides 127.0.0.1 and localhost, e.g. a private
+    /// Microsoft Dev Tunnel's (`proofkin ui hosts`, see [`crate::ui::hosts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_hosts: Vec<String>,
 }
 
 /// Held while an agent runs with a profile, so a profile runs in one agent at a
@@ -754,6 +758,37 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.plan_merge = mode;
         profile.write_config()
+    }
+
+    /// Lets the web UI answer requests for `host` too (see [`crate::ui::hosts`]): the host as
+    /// saved, and whether it is new.
+    pub fn add_ui_host(&self, host: &str) -> Result<(String, bool)> {
+        let host = crate::ui::hosts::parse(host)?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        if profile.config.ui_hosts.contains(&host) {
+            return Ok((host, false));
+        }
+        profile.config.ui_hosts.push(host.clone());
+        profile.write_config()?;
+        Ok((host, true))
+    }
+
+    /// The web UI stops answering requests for `host`; false if it didn't.
+    pub fn remove_ui_host(&self, host: &str) -> Result<bool> {
+        let host = host.trim();
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let before = profile.config.ui_hosts.len();
+        profile
+            .config
+            .ui_hosts
+            .retain(|kept| !kept.eq_ignore_ascii_case(host));
+        if profile.config.ui_hosts.len() == before {
+            return Ok(false);
+        }
+        profile.write_config()?;
+        Ok(true)
     }
 
     fn write_config(&self) -> Result<()> {
