@@ -4007,6 +4007,20 @@
       ]
     },
     {
+      "id": "STAND-15",
+      "area": "stand-in",
+      "claim": "The stand-in posts its replies in Teams chats once its owner turns Teams replies on (issue #838), run against a fake Work IQ and a fake model. proofkin standin teams replies on|off sets teams_replies in standin.json, off by default (a dry run that decides and posts nothing) and then left out of the file; on refuses, changing nothing, without a stand-in agent release that passed its evals, prints the rules that can't be turned off and asks for confirmation, which --yes gives and which fails without a terminal; off goes back to the dry run; show says which. While they are on, each answer or take-a-message reply is logged first, so it counts toward the limits across restarts, then posted once with do_action /chats/{chatId}/messages/replyWithQuote, quoting the question in its own chat, in plain text with the label, through the stand-in's own daily Work IQ budget, and the result (posted, with the message's ID, or failed and why in words, never Work IQ's text) is added to its log entry; a skip posts nothing, and the chat cooldown and the per-asker limit hold. Nothing is posted while replies are off, once the owner is back or the stand-in is off, and such a reply is logged as not posted. A failed post is logged, waits in the queue until marked done, doesn't count toward the limits and is never retried, even when the question is seen again; one the tenant refuses (HTTP 403) also turns Teams replies off, and show says when and what the admin must allow. The agent's log says only the decision and the result, never the question, the reply or the asker.",
+      "tests": [
+        "lib::standin::chats::replies_are_posted_quoting_the_question_with_the_label_once_within_the_limits",
+        "lib::standin::chats::nothing_is_posted_while_replies_are_off_or_once_the_owner_is_back",
+        "lib::standin::chats::a_failed_post_is_logged_and_queued_and_never_retried",
+        "lib::standin::chats::a_refused_post_turns_teams_replies_off_and_show_says_what_to_allow",
+        "lib::standin::teams_replies_turn_on_only_with_a_stand_in_agent_release_that_passed_its_evals",
+        "lib::standin::turning_teams_replies_on_shows_the_rules_and_asks_for_confirmation",
+        "standin::teams_replies_on_refuses_without_an_agent_release_and_off_goes_back_to_the_dry_run"
+      ]
+    },
+    {
       "id": "PLAN-EDIT-1",
       "area": "web ui",
       "claim": "The plan editor reads plan text as the plan parser does, part by part, for its colors and its suggestions as you type (issue #884). ui/plan-text.js tokenize splits each line into parts with where each starts and ends, in order and never overlapping: comments (// lines), headers (claim:, tracker:, track:, retro:, resume:, delegate:, model:, effort:, kind:, about:) and their values, a claim line's id, a step's name (marked when the parser refuses it, such as a reserved name), after and the steps it names, step kinds (approve, team, pr, online, pause, offline, and now after offline @peer), targets (@peer, @peer:folder, @me, @workiq, #squad, #squad:folder), using and its provider, options (key=value; the steps apply= names, the claims claims= names) and issue references (#N and owner/repo#N in text, issue=#N, track: #N). A key=value whose key the parser doesn't take is marked unknown, and what to do starts there, as the parser reads it; words after what to do starts are text, and lines indented under a step or about: continue its text: they are never steps or headers. Its headers, option keys, step kinds and reserved step names are the ones the parser takes, no more and no fewer, checked against the parser itself. typingAt says what is typed at the caret and which part a suggestion replaces: a target after @ or # in a step's who-runs-it place (with the step's kind), an issue in issue= or after # in track:, the value of a known option after = (one of a list option's comma-separated values, with the others), or a step name in after or apply= (with the step's own name); anywhere else, nothing.",

@@ -2,9 +2,10 @@
 //! commands that change it and show it, and `standin ask`, which tries a question on the
 //! answer rules and then the model, run as the binary against a profiles home of their own.
 //! The profiles here are signed in to no provider, so no model is ever reached: a question
-//! the rules leave to the model takes a message, saying why. Nothing answers in Teams yet, so
-//! the questions in the stand-in's log, for `log`, `queue` and `retention`, are logged here
-//! as the stand-in will log those from Teams and peers.
+//! the rules leave to the model takes a message, saying why. Teams replies need a stand-in
+//! agent release, so nothing answers in Teams here; the questions in the stand-in's log, for
+//! `log`, `queue` and `retention`, are logged here as the stand-in logs those from Teams and
+//! peers.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1675,4 +1676,42 @@ fn status_message_on_and_off_change_standin_json_and_show_says_it() {
     assert!(error.contains("'auto'"), "{error}");
     assert!(error.contains("possible values: on, off"), "{error}");
     assert_eq!(config(home).get("status_message"), None);
+}
+
+/// Teams replies are off by default, a dry run, and `show` says how to turn them on. `teams
+/// replies on` is refused without a stand-in agent release that passed its evals, `--yes`
+/// or not, and changes nothing; `off` goes back to the dry run, left out of standin.json.
+#[test]
+fn teams_replies_on_refuses_without_an_agent_release_and_off_goes_back_to_the_dry_run() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    signed_in_as(home, "Alice Smith");
+    let off = "off: a dry run: it reads your Teams chats and decides, but posts nothing; to post \
+               its replies: proofkin standin teams replies on --profile alice\n";
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("teams", off)), "{shown}");
+
+    let file = profile_dir(home).join("standin.json");
+    let before = std::fs::read(&file).ok();
+    for args in [
+        &["teams", "replies", "on"][..],
+        &["teams", "replies", "on", "--yes"],
+    ] {
+        let error = refused(home, args);
+        assert!(
+            error.contains(
+                "Teams replies need a stand-in agent release that passed its evals, and the \
+                 stand-in has no agent: draft one from the stand-in template, evaluate it, \
+                 release it and set it (proofkin standin agent <name> --profile alice)"
+            ),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&file).ok(), before, "{args:?}");
+    }
+
+    let said = standin(home, &["teams", "replies", "off"]);
+    assert_eq!(said, format!("profile 'alice': teams replies are {off}"));
+    assert_eq!(config(home).get("teams_replies"), None);
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("teams", off)), "{shown}");
 }
