@@ -18,6 +18,7 @@
   <script src="/models.js?v={{version}}" defer></script>
   <script src="/branches.js?v={{version}}" defer></script>
   <script src="/resume.js?v={{version}}" defer></script>
+  <script src="/task-clear.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -422,6 +423,13 @@
             <span class="count" id="task-count"></span>
           </span>
         </div>
+        <div class="task-clear-bar" id="task-clear-bar" role="group" aria-label="Clear the selected tasks" hidden>
+          <button type="button" class="btn small" id="select-failed-btn">Select failed</button>
+          <button type="button" class="btn small" id="select-finished-btn">Select all finished</button>
+          <button type="button" class="btn small danger" id="clear-selected-btn">Clear selected</button>
+          <p class="form-error" id="task-clear-error" role="alert"></p>
+        </div>
+        <p class="visually-hidden" id="task-clear-status" role="status"></p>
         <ol class="task-list" id="task-list"></ol>
       </section>
       <section class="runs-panel" aria-labelledby="health-h">

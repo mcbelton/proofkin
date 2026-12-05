@@ -1,0 +1,198 @@
+// Proofkin web UI: picking finished plans and tasks in Tasks and clearing only those
+// (DELETE /api/tasks with their IDs), next to Clear finished, which clears them all. Each
+// finished card has a checkbox; once one is ticked, a bar offers Clear selected (N), Select
+// failed and Select all finished. The pure helpers at the top are tested in node
+// (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el, api, toast,
+// confirmDialog, stamp, state, renderTasks) when it runs.
+"use strict";
+
+/** The plans and tasks ticked to clear, by key: "plan:ID" or "task:ID". */
+const taskClearPicked = new Set();
+/** While Clear selected's request runs. */
+let taskClearBusy = false;
+
+const taskClearGoing = (t) => t.status === "running" || t.status === "waiting";
+
+/** How `tasks` (a task, or a plan's steps) ended: failed when one failed, else cancelled
+ * when one was cancelled, else done. */
+function taskClearStatus(tasks) {
+  if (tasks.some((t) => t.status === "failed")) return "failed";
+  if (tasks.some((t) => t.status === "cancelled")) return "cancelled";
+  return "done";
+}
+
+/** What Tasks can clear of `tasks`: each task on its own that has ended and each plan (or
+ * team run this agent leads) whose steps all have, in list order, as { key, kind, id,
+ * status, started_ms, lead }. Running and waiting ones, and a plan that goes on, can't. */
+function taskClearItems(tasks) {
+  const plans = new Map();
+  for (const t of tasks) if (t.plan != null) (plans.get(t.plan) ?? plans.set(t.plan, []).get(t.plan)).push(t);
+  const items = [];
+  const seen = new Set();
+  for (const t of tasks) {
+    if (t.plan == null) {
+      if (!taskClearGoing(t)) {
+        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, status: taskClearStatus([t]), started_ms: t.started_ms, lead: null });
+      }
+      continue;
+    }
+    if (seen.has(t.plan)) continue;
+    seen.add(t.plan);
+    const steps = plans.get(t.plan);
+    if (steps.some(taskClearGoing)) continue;
+    items.push({
+      key: `plan:${t.plan}`, kind: "plan", id: t.plan, status: taskClearStatus(steps),
+      started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null,
+    });
+  }
+  return items;
+}
+
+/** Keeps in `picked` only what `tasks` can still clear: one cleared elsewhere, or that runs
+ * again, goes. */
+function taskClearPrune(picked, tasks) {
+  const keys = new Set(taskClearItems(tasks).map((i) => i.key));
+  for (const key of [...picked]) if (!keys.has(key)) picked.delete(key);
+}
+
+/** Adds to `picked` what Select failed (`which` "failed") or Select all finished
+ * ("finished") picks of `tasks`, keeping what was picked; how many it added. */
+function taskClearSelect(picked, tasks, which) {
+  const before = picked.size;
+  for (const i of taskClearItems(tasks)) if (which === "finished" || i.status === which) picked.add(i.key);
+  return picked.size - before;
+}
+
+/** The body of DELETE /api/tasks for `picked`: its plans and its tasks by ID. */
+function taskClearBody(picked) {
+  const ids = (kind) => [...picked].filter((k) => k.startsWith(`${kind}:`))
+    .map((k) => Number(k.slice(kind.length + 1))).sort((a, b) => a - b);
+  return { plans: ids("plan"), tasks: ids("task") };
+}
+
+/** `picked` in words: "1 plan", "2 tasks", "1 plan and 2 tasks". */
+function taskClearWords(picked) {
+  const { plans, tasks } = taskClearBody(picked);
+  const count = (n, word) => (n ? `${n} ${word}${n === 1 ? "" : "s"}` : "");
+  return [count(plans.length, "plan"), count(tasks.length, "task")].filter(Boolean).join(" and ");
+}
+
+// ---------- the checkboxes, the bar and Clear selected ----------
+/** What a finished item's checkbox says it picks, for screen readers. */
+function taskClearName(item) {
+  const what = item.kind === "task" ? `task #${item.id}`
+    : item.lead ? `the team run for ${item.lead}'s team step` : `the plan started ${stamp(item.started_ms)}`;
+  return `Select ${what} (${item.status}) to clear`;
+}
+
+/** Puts a checkbox on the title line of each finished card in `list` (the cards
+ * renderTasks drew from `tasks`), ticked as picked, and gives focus back to the one that
+ * had it before the list was drawn again (`focused`, its key). */
+function taskClearMark(list, tasks, focused = null) {
+  const items = new Map(taskClearItems(tasks).map((i) => [i.key, i]));
+  for (const card of list.children) {
+    const key = card.hasAttribute("data-plan") ? `plan:${card.getAttribute("data-plan")}`
+      : card.hasAttribute("data-task") ? `task:${card.getAttribute("data-task")}` : null;
+    const item = items.get(key);
+    const top = card.querySelector(".plan-head, .task-top");
+    if (!item || !top) continue;
+    const box = el("input", {
+      type: "checkbox", "data-clear": key, "aria-label": taskClearName(item), checked: taskClearPicked.has(key),
+      onchange: () => {
+        if (box.checked) taskClearPicked.add(key);
+        else taskClearPicked.delete(key);
+        $("#task-clear-error").textContent = "";
+        renderTaskClearBar();
+      },
+    });
+    top.prepend(el("label", { class: "task-pick", title: "Select to clear" }, box));
+    if (key === focused) box.focus();
+  }
+}
+
+/** The key of the checkbox in `list` that has focus, if one has. */
+function taskClearFocused(list) {
+  const active = document.activeElement;
+  return active && list.contains(active) ? active.getAttribute?.("data-clear") ?? null : null;
+}
+
+/** Sets `node`'s text to `text` unless it says it already. */
+function taskClearSay(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+/** What the polite status last said of the selection: it speaks again only once that changes,
+ * not on every redraw of the list. */
+let taskClearSaid = "";
+
+/** The bar over the list: shown while something is picked, with Clear selected (N). */
+function renderTaskClearBar() {
+  const bar = $("#task-clear-bar");
+  const n = taskClearPicked.size;
+  const hide = !n && !taskClearBusy;
+  if (hide && !bar.hidden && bar.contains(document.activeElement)) $("#tasks-h").focus();
+  bar.hidden = hide;
+  const button = $("#clear-selected-btn");
+  button.disabled = taskClearBusy;
+  taskClearSay(button, taskClearBusy ? "Clearing…" : `Clear selected (${n})`);
+  const said = n ? `${taskClearWords(taskClearPicked)} selected` : "";
+  if (said !== taskClearSaid) {
+    taskClearSaid = said;
+    $("#task-clear-status").textContent = said;
+  }
+}
+
+/** Select failed or Select all finished (`which`): picks them, keeping what was picked. */
+function taskClearSelectAll(which) {
+  const added = taskClearSelect(taskClearPicked, state.tasks, which);
+  $("#task-clear-error").textContent = "";
+  renderTasks();
+  // Nothing more to tick: say so, rather than seem to do nothing.
+  if (!added) {
+    $("#task-clear-status").textContent = which === "failed"
+      ? "No other failed plans or tasks to select."
+      : "Every finished plan and task is selected.";
+  }
+}
+
+/** Clear selected: asks once, saying how many, then clears only those. */
+async function clearPickedTasks() {
+  if (!taskClearPicked.size || taskClearBusy) return;
+  const words = taskClearWords(taskClearPicked);
+  const ok = await confirmDialog({
+    title: `Clear ${words}?`,
+    body: `The ${words} you selected leave this list, a plan with all its steps. The rest of Tasks stays, and so do evidence runs.`,
+    confirm: "Clear selected",
+    danger: true,
+  });
+  if (!ok) return;
+  const body = taskClearBody(taskClearPicked);
+  const sent = [...taskClearPicked];
+  taskClearBusy = true;
+  $("#task-clear-error").textContent = "";
+  renderTaskClearBar();
+  try {
+    const res = await api("/api/tasks", { method: "DELETE", body: JSON.stringify(body) });
+    for (const key of sent) taskClearPicked.delete(key);
+    taskClearBusy = false;
+    state.tasks = res.tasks;
+    renderTasks();
+    toast(`Cleared ${words}`);
+  } catch (err) {
+    // In the server's words, by the button; what was picked stays picked.
+    $("#task-clear-error").textContent = err.message;
+  } finally {
+    taskClearBusy = false;
+    renderTaskClearBar();
+    const bar = $("#task-clear-bar");
+    // The bar is gone once nothing is picked: focus stays in the panel.
+    if (bar.hidden) $("#tasks-h").focus();
+    else if (!bar.contains(document.activeElement)) $("#clear-selected-btn").focus();
+  }
+}
+
+function initTaskClear() {
+  $("#clear-selected-btn").addEventListener("click", clearPickedTasks);
+  $("#select-failed-btn").addEventListener("click", () => taskClearSelectAll("failed"));
+  $("#select-finished-btn").addEventListener("click", () => taskClearSelectAll("finished"));
+}

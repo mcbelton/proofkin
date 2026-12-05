@@ -3788,6 +3788,226 @@ async fn tasks_outlive_a_restart_and_finished_ones_can_be_cleared() {
     agent.shutdown().await;
 }
 
+/// The tasks of `page`'s list, by ID, with their status.
+async fn task_statuses(page: &ChatPage) -> Vec<(u64, String)> {
+    let state = page.call("GET", "/api/state", None).await.json();
+    let mut all: Vec<(u64, String)> = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["id"].as_u64().unwrap(),
+                t["status"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// The IDs of the tasks in `page`'s list.
+async fn task_ids(page: &ChatPage) -> Vec<u64> {
+    task_statuses(page)
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Waits until task `id` of `page` is `want`.
+async fn wait_status(page: &ChatPage, id: u64, want: &str) {
+    let reached = tokio::time::timeout(wait(), async {
+        loop {
+            let now = task_statuses(page).await;
+            if now.iter().any(|(t, status)| *t == id && status == want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "task #{id} isn't {want}: {:?}",
+        task_statuses(page).await
+    );
+}
+
+/// Runs `prompt` on `page`'s agent with [`Echo`]: its task ID.
+async fn run_echo_task(page: &ChatPage, prompt: &str) -> u64 {
+    let body = json!({ "provider": "copilot", "prompt": prompt, "target": "local" });
+    let started = page.call("POST", "/api/tasks", Some(body)).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    started.json()["id"].as_u64().unwrap()
+}
+
+/// Starts plan `text` on `page` (no retrospective): its plan ID and its steps' task IDs.
+async fn start_plan_on(page: &ChatPage, text: &str) -> Value {
+    let text = format!("retro: off\n{text}");
+    let started = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    started.json()
+}
+
+/// Approves the open sign-off `approval` of `page`.
+async fn approve_signoff(page: &ChatPage, approval: &str) {
+    let answer = page
+        .call("POST", approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+}
+
+/// Sends `DELETE /api/tasks` to `page` with `body` as it is.
+async fn delete_tasks(page: &ChatPage, body: &str) -> Response {
+    request(
+        page.port,
+        "DELETE",
+        "/api/tasks",
+        &page.host,
+        Some(&page.token),
+        Some(body),
+    )
+    .await
+}
+
+/// `DELETE /api/tasks` with a list of plans and tasks clears only those, a plan with all
+/// its steps, and the rest stay. It refuses, clearing nothing, a list that names nothing,
+/// a plan or task it doesn't have, a plan's step, or one that hasn't finished. Without a
+/// list it still clears every finished one (a going plan keeps its steps).
+#[tokio::test]
+async fn delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page_with_executor(profile, None, Some(Arc::new(Echo))).await;
+
+    // Tasks on their own: two done, one cancelled, one running.
+    let one = run_echo_task(&page, "one").await;
+    let two = run_echo_task(&page, "two").await;
+    let cancelled = run_echo_task(&page, "hang").await;
+    let running = run_echo_task(&page, "hang").await;
+    wait_status(&page, one, "done").await;
+    wait_status(&page, two, "done").await;
+    let cancel = page
+        .call("DELETE", &format!("/api/tasks/{cancelled}"), None)
+        .await;
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+    wait_status(&page, cancelled, "cancelled").await;
+    wait_status(&page, running, "running").await;
+    // A plan that ended, and one that goes on with its first step done.
+    let ended = start_plan_on(&page, "ok approve @me Ship it?").await;
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let ended_step = ended["steps"]["ok"].as_u64().unwrap();
+    wait_status(&page, ended_step, "done").await;
+    let going = start_plan_on(
+        &page,
+        "first approve @me First?\nsecond after first approve @me Second?",
+    )
+    .await;
+    let first = open_signoff(&page).await;
+    approve_signoff(&page, &first).await;
+    assert_ne!(open_signoff(&page).await, first);
+    let first_step = going["steps"]["first"].as_u64().unwrap();
+    let second_step = going["steps"]["second"].as_u64().unwrap();
+    wait_status(&page, first_step, "done").await;
+    let ended = ended["plan"].as_u64().unwrap();
+    let going = going["plan"].as_u64().unwrap();
+    let all = task_ids(&page).await;
+    assert_eq!(all.len(), 7, "{:?}", task_statuses(&page).await);
+
+    let unauthorized = request(
+        page.port,
+        "DELETE",
+        "/api/tasks",
+        &page.host,
+        None,
+        Some(r#"{"tasks":[1]}"#),
+    )
+    .await;
+    assert_eq!(unauthorized.status, 401);
+    for body in [r#"{"runs":["r1"]}"#, "not json", r#"{"tasks":"all"}"#] {
+        let answer = delete_tasks(&page, body).await;
+        assert_eq!(answer.status, 400, "{body}: {}", answer.body);
+        let error = answer.json()["error"].as_str().unwrap().to_owned();
+        assert!(
+            error.starts_with("the plans and tasks to clear: "),
+            "{error}"
+        );
+    }
+    let refusals = [
+        (
+            json!({ "plans": [], "tasks": [] }),
+            400,
+            "name the plans and tasks to clear".to_owned(),
+        ),
+        (
+            json!({ "tasks": [one, 999] }),
+            404,
+            "there is no task #999 in the task list".to_owned(),
+        ),
+        (
+            json!({ "plans": [999] }),
+            404,
+            "there is no plan 999 in the task list".to_owned(),
+        ),
+        (
+            json!({ "tasks": [first_step] }),
+            400,
+            format!("task #{first_step} is a step of plan {going}: clear the plan"),
+        ),
+        (
+            json!({ "tasks": [one, running] }),
+            409,
+            format!(
+                "task #{running} hasn't finished: only finished plans and tasks can be cleared"
+            ),
+        ),
+        (
+            json!({ "plans": [ended, going], "tasks": [running] }),
+            409,
+            format!(
+                "plan {going}, task #{running} haven't finished: only finished plans and \
+                 tasks can be cleared"
+            ),
+        ),
+    ];
+    for (body, status, error) in refusals {
+        let answer = delete_tasks(&page, &body.to_string()).await;
+        assert_eq!(answer.status, status, "{body}: {}", answer.body);
+        assert_eq!(answer.json()["error"], error, "{body}");
+    }
+    assert_eq!(task_ids(&page).await, all, "a refused list clears nothing");
+
+    // The ended plan, with its step, and the chosen tasks go; the rest stay.
+    let body = json!({ "plans": [ended], "tasks": [cancelled, one] }).to_string();
+    let cleared = delete_tasks(&page, &body).await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(cleared.json()["cleared"], 3);
+    let mut left: Vec<u64> = cleared.json()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_u64().unwrap())
+        .collect();
+    left.sort();
+    let mut want = vec![two, running, first_step, second_step];
+    want.sort();
+    assert_eq!(left, want, "what is left");
+    assert_eq!(task_ids(&page).await, want);
+
+    // Without a list, every finished one goes but the going plan's done step.
+    let rest = page.call("DELETE", "/api/tasks", None).await;
+    assert_eq!(rest.status, 200, "{}", rest.body);
+    assert_eq!(rest.json()["cleared"], 1);
+    let mut want = vec![running, first_step, second_step];
+    want.sort();
+    assert_eq!(task_ids(&page).await, want);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// Runs the tasks it is given like [`Echo`], holding those whose prompt has a gate until
 /// it opens; it notes each task as it starts and ends.
 struct Gated {
@@ -9913,6 +10133,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/models.js",
         "/branches.js",
         "/resume.js",
+        "/task-clear.js",
         "/m365.js",
         "/link.js",
         "/menu.js",
@@ -10007,6 +10228,24 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
         .arg(&cases)
         .output()
         .expect("node must be installed to run the task card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Finished plans and tasks in the Tasks card each have a checkbox (running and waiting
+/// ones don't); once one is ticked a bar offers Clear selected (N), Select failed and Select
+/// all finished. Clearing asks once, sends only their IDs and keeps the rest, focus and
+/// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
+/// still clears them all (tests/task_clear.test.cjs, run in node).
+#[test]
+fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/task_clear.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the task clearing tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

@@ -2072,6 +2072,8 @@ function planNode(planId, steps) {
 
 function renderTasks() {
   const list = $("#task-list");
+  // Its checkbox keeps focus when the list is drawn again (it is, on every update).
+  const focusedPick = taskClearFocused(list);
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
   $("#clear-tasks-btn").hidden = !state.tasks.some((t) => !["running", "waiting"].includes(t.status));
@@ -2088,6 +2090,10 @@ function renderTasks() {
       list.append(planNode(t.plan, state.tasks.filter((s) => s.plan === t.plan)));
     }
   }
+  // Finished plans and tasks can be picked to clear (ui/task-clear.js).
+  taskClearPrune(taskClearPicked, state.tasks);
+  taskClearMark(list, state.tasks, focusedPick);
+  renderTaskClearBar();
   for (const p of state.peers) {
     document.getElementById(`peer-load-${p.id}`)?.replaceWith(loadBadge(p));
   }
@@ -6898,6 +6904,7 @@ function init() {
   $("#team-remove").addEventListener("click", removeTeamPlan);
   $("#team-who").addEventListener("change", showTeamBy);
   $("#clear-tasks-btn").addEventListener("click", clearTasks);
+  initTaskClear();
   $("#plan-auto-resume").addEventListener("click", changeAutoResume);
   $("#plan-keep-awake-form").addEventListener("submit", changeKeepAwake);
   $("#plan-keep-awake").addEventListener("change", renderKeepAwakeControls);

@@ -834,6 +834,15 @@
       "tests": ["ui::tasks_outlive_a_restart_and_finished_ones_can_be_cleared"]
     },
     {
+      "id": "UI-3B",
+      "area": "web ui",
+      "claim": "Tasks can clear only some finished work: each done, failed or cancelled plan or task card has a checkbox (running and waiting ones and a plan that goes on don't), and once one is ticked a bar offers Clear selected (N), Select failed and Select all finished, with Clear finished still clearing them all. Clearing asks once, saying how many, keeps evidence runs, keeps focus in the panel and tells screen readers what is selected; a refusal shows inline in the agent's words and keeps the picks. DELETE /api/tasks with a list of plan and task IDs clears only those, a plan with all its steps, and refuses the whole list, clearing nothing, when it names nothing, an unknown plan or task, a plan's step or one that hasn't finished; without a list it clears every finished one as before.",
+      "tests": [
+        "ui::delete_tasks_with_ids_clears_only_those_finished_and_refuses_the_rest",
+        "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card"
+      ]
+    },
+    {
       "id": "UI-4",
       "area": "ui",
       "claim": "The web UI shows a task's prompt and a team step's text as Markdown (code spans, bold, lists, rules, code blocks and paragraphs; a line of ---, *** or ___ after a blank line is a rule, so a signed result's summary shows under one; a code block ends only at a fence at least as long as its own, so one in a longer fence stays inside it; built as DOM nodes so markup in the text stays text), compactly; a long prompt is cut at about four lines with a fade until Show all.",

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
@@ -66,6 +67,7 @@ const MD_PREVIEW_JS: &str = include_str!("../ui/md-preview.js");
 const MODELS_JS: &str = include_str!("../ui/models.js");
 const BRANCHES_JS: &str = include_str!("../ui/branches.js");
 const RESUME_JS: &str = include_str!("../ui/resume.js");
+const TASK_CLEAR_JS: &str = include_str!("../ui/task-clear.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
 const LINK_JS: &str = include_str!("../ui/link.js");
 const MENU_JS: &str = include_str!("../ui/menu.js");
@@ -1803,6 +1805,10 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", RESUME_JS) }),
         )
         .route(
+            "/task-clear.js",
+            get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
+        )
+        .route(
             "/m365.js",
             get(|| async { asset("text/javascript; charset=utf-8", M365_JS) }),
         )
@@ -2766,23 +2772,115 @@ fn cancelled_by(shared: &Shared, by: &str) -> String {
     format!("Cancelled by {who}.")
 }
 
-/// Lets every finished task go (a plan's steps once the whole plan has ended); running
-/// ones stay. Other agents can no longer look up work of theirs that is let go.
-async fn clear_tasks(State(s): State<AppState>) -> Json<Value> {
+/// The finished plans and tasks `DELETE /api/tasks` clears, by ID: a plan with all its
+/// steps, and tasks on their own.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearTasksBody {
+    #[serde(default)]
+    plans: Vec<u64>,
+    #[serde(default)]
+    tasks: Vec<u64>,
+}
+
+/// Lets finished tasks go: without a body, every finished task (a plan's steps once the
+/// whole plan has ended), while running ones stay; with a list of plans and tasks, only
+/// those (see [`chosen_tasks`]). Other agents can no longer look up work of theirs that
+/// is let go. Evidence runs stay.
+async fn clear_tasks(State(s): State<AppState>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    let chosen = if body.trim_ascii().is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_slice::<ClearTasksBody>(&body)
+                .map_err(|e| bad_request(format!("the plans and tasks to clear: {e}")))?,
+        )
+    };
     let (cleared, tasks) = {
         let mut tasks = s.tasks.lock().unwrap();
-        let before = tasks.len();
-        let running: std::collections::HashSet<u64> = tasks
-            .iter()
-            .filter(|t| !t.finished())
-            .filter_map(|t| t.plan)
-            .collect();
-        tasks.retain(|t| !t.finished() || t.plan.is_some_and(|p| running.contains(&p)));
-        (before - tasks.len(), tasks.clone())
+        let gone = match &chosen {
+            None => finished_tasks(&tasks),
+            Some(chosen) => chosen_tasks(&tasks, chosen)?,
+        };
+        tasks.retain(|t| !gone.contains(&t.id));
+        (gone.len(), tasks.clone())
     };
     s.unsaved.notify_one();
     s.send(json!({ "type": "tasks", "tasks": tasks }));
-    Json(json!({ "cleared": cleared, "tasks": tasks }))
+    Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
+}
+
+/// The IDs of every finished task but the steps of a plan that goes on.
+fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
+    let going: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| !t.finished())
+        .filter_map(|t| t.plan)
+        .collect();
+    tasks
+        .iter()
+        .filter(|t| t.finished() && !t.plan.is_some_and(|p| going.contains(&p)))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// The IDs of the tasks `chosen` names: each plan's steps and each task on its own. It
+/// refuses the whole list, clearing nothing, when it names nothing, a plan or task the
+/// list doesn't have, a plan's step (it goes with its plan), or a plan or task that
+/// hasn't finished.
+fn chosen_tasks(tasks: &[TaskView], chosen: &ClearTasksBody) -> Result<HashSet<u64>, ApiError> {
+    if chosen.plans.is_empty() && chosen.tasks.is_empty() {
+        return Err(bad_request("name the plans and tasks to clear"));
+    }
+    let missing = |what: String| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("there is no {what} in the task list") })),
+        )
+    };
+    let mut gone = HashSet::new();
+    let mut going = Vec::new();
+    for &plan in &chosen.plans {
+        let steps: Vec<&TaskView> = tasks.iter().filter(|t| t.plan == Some(plan)).collect();
+        if steps.is_empty() {
+            return Err(missing(format!("plan {plan}")));
+        }
+        if steps.iter().any(|t| !t.finished()) {
+            going.push(format!("plan {plan}"));
+        }
+        gone.extend(steps.iter().map(|t| t.id));
+    }
+    for &id in &chosen.tasks {
+        let Some(t) = tasks.iter().find(|t| t.id == id) else {
+            return Err(missing(format!("task #{id}")));
+        };
+        if let Some(plan) = t.plan {
+            return Err(bad_request(format!(
+                "task #{id} is a step of plan {plan}: clear the plan"
+            )));
+        }
+        if !t.finished() {
+            going.push(format!("task #{id}"));
+        }
+        gone.insert(id);
+    }
+    if !going.is_empty() {
+        let verb = if going.len() == 1 {
+            "hasn't"
+        } else {
+            "haven't"
+        };
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "{} {verb} finished: only finished plans and tasks can be cleared",
+                    going.join(", ")
+                )
+            })),
+        ));
+    }
+    Ok(gone)
 }
 
 #[derive(Deserialize)]
