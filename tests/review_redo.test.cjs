@@ -38,6 +38,7 @@ const planNode = vm.runInNewContext([statuses, ...declarations, "planNode"].join
   stamp: () => "now", duration: () => "1s", providerLabel: () => "Copilot",
   showStep: (id) => shown.push(id),
   promptNode: () => null, resumeOffer: () => ({}), resumeCardLine: () => null,
+  planResumeParts: () => ({ actions: [], line: null }),
   ICONS: {}, icon: () => null,
   renderMarkdown: (text) => new Node(null, text),
 });

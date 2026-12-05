@@ -465,6 +465,8 @@ textarea { resize: vertical; }
 .status.waiting, .status.skipped { background: var(--surface-2); color: var(--muted); }
 .status.waiting[data-wait="external"] { background: var(--info-soft); color: var(--info); }
 .status.waiting[data-wait="person"] { background: var(--warn-soft); color: var(--warn); }
+/* A failed step a later run of its plan took up (ui/plan-family.js). */
+.status.resumed { background: var(--info-soft); color: var(--info); }
 .who .role { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 /* Peer cards and allowlist rows: a title line (name, what it's doing), meta lines, then actions. */
 .list li.peer { align-items: flex-start; }
@@ -885,6 +887,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip.done .dot { background: var(--success); }
 .step-chip.failed .dot { background: var(--danger); }
 .step-chip.cancelled .dot { background: var(--warn); }
+.step-chip.resumed .dot { background: var(--info); }
 .step-chip.waiting .dot { background: transparent; border: 1px solid var(--muted); }
 .step-chip.waiting[data-wait="external"] { border-color: color-mix(in srgb, var(--info) 55%, var(--border)); }
 .step-chip.waiting[data-wait="person"] { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
@@ -895,6 +898,13 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .plan-steps > .task-list { margin-top: 8px; }
+/* The runs that resume a plan, inside its card (ui/plan-family.js): a second resume inside
+   the first. */
+.plan-children { list-style: none; margin: 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.plan-group.plan-child { background: var(--surface); }
+.plan-auto { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.plan-auto .form-error { flex-basis: 100%; }
+.plan-auto .form-error:empty { display: none; }
 .team-run { margin-top: 6px; }
 .team-run > .task-meta { margin: 0 0 4px; }
 .team-steps { list-style: none; margin: 0; padding: 0 0 0 10px; border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 4px; }

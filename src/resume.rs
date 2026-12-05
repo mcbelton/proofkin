@@ -162,6 +162,8 @@ pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
 }
 
 const AUTO_DELAYS: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(20 * 60)];
+/// How many times the boss resumes a run by itself.
+pub const AUTO_TRIES: usize = AUTO_DELAYS.len();
 
 /// The automatic resume's record, kept in its checkpoint and its evidence run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,8 +176,9 @@ pub struct Automatic {
 }
 
 impl Automatic {
-    /// Only runs whose failures are all machine stops can be resumed unattended.
-    pub(crate) fn after(run: &RunRecord) -> Result<Option<Self>, String> {
+    /// Only runs whose failures are all machine stops can be resumed unattended. With the
+    /// resume, why the run stopped.
+    pub(crate) fn after(run: &RunRecord) -> Result<Option<(Self, String)>, String> {
         let mut first = None;
         let mut avoid = BTreeMap::new();
         for record in &run.steps {
@@ -217,14 +220,15 @@ impl Automatic {
                 run.id
             ));
         }
-        Ok(Some(Self {
+        let automatic = Self {
             try_number,
             message: format!(
                 "resumed run {} automatically: {reason}; try {try_number} of {max}",
                 run.id
             ),
             avoid,
-        }))
+        };
+        Ok(Some((automatic, reason)))
     }
 
     pub(crate) fn delay(&self) -> Duration {

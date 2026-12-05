@@ -47,6 +47,7 @@ const { taskNode: card, planNode } = vm.runInNewContext(
     stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
     promptNode: () => null, reviewText: () => "",
     resumeOffer: () => ({}), resumeCardLine: () => null, ICONS: {}, icon: () => null,
+    planResumeParts: () => ({ actions: [], line: null }),
     externalLink: (href, text) => new Node("a", text),
     renderMarkdown: (text) => new Node("markdown", text),
   });
