@@ -45,6 +45,7 @@ mod github_sign_in;
 pub mod hosts;
 mod invites;
 mod models;
+mod proxy;
 mod releases;
 mod retro;
 mod sessions;
@@ -521,6 +522,8 @@ struct Shared {
     auth: Arc<sessions::Auth>,
     /// GitHub sign-ins that wait for their codes (see [`github_sign_in`]).
     github_sign_ins: github_sign_in::SignIns,
+    /// The forwarded hosts the feed said a rewritten request came for (see [`proxy`]).
+    proxy_refusals: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -1231,6 +1234,7 @@ async fn start_inner(
         ui_hosts: Mutex::new(ui_hosts),
         auth,
         github_sign_ins: github_sign_in::SignIns::default(),
+        proxy_refusals: Mutex::new(HashSet::new()),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -2199,9 +2203,10 @@ fn is_local_host(s: &Shared, host: &str) -> bool {
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
 }
 
-/// Rejects requests whose Host isn't this loopback server (DNS-rebinding defense).
+/// Rejects requests whose Host isn't this loopback server (DNS-rebinding defense), and every
+/// request a proxy forwarded, whatever its Host (see [`proxy`]).
 async fn require_local_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
-    if is_local_host(&s, host_of(&req)) {
+    if !proxy::is_forwarded(req.headers()) && is_local_host(&s, host_of(&req)) {
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, "forbidden host").into_response()
@@ -2209,10 +2214,19 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
 }
 
 /// Rejects requests whose Host isn't this loopback server or a host the profile allows for
-/// the web UI (DNS-rebinding defense; see [`hosts`]).
+/// the web UI (DNS-rebinding defense; see [`hosts`]). A request a proxy forwarded is never
+/// this computer's, and one whose Host the proxy rewrote is refused with how to fix the proxy
+/// (see [`proxy`]).
 async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let host = host_of(&req);
-    if is_local_host(&s, host) || s.ui_host_allowed(host) {
+    let allowed = match proxy::route(req.headers(), host) {
+        proxy::Route::Direct => is_local_host(&s, host) || s.ui_host_allowed(host),
+        proxy::Route::Proxied => s.ui_host_allowed(host),
+        proxy::Route::Rewritten(forwarded) => {
+            return proxy::refuse(&s, req.uri().path(), &forwarded);
+        }
+    };
+    if allowed {
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, "forbidden host").into_response()

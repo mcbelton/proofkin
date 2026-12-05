@@ -102,6 +102,36 @@ pub fn link_through(link: &str, host: &str) -> Option<String> {
     Some(format!("https://{host}/#t={token}"))
 }
 
+/// The command that makes a Dev Tunnel's port forward the `Host` and `Origin` headers
+/// unchanged (it rewrites them to localhost by default): the agent's local `port`.
+pub fn dev_tunnel_fix(port: &str) -> String {
+    format!(
+        "devtunnel port update <tunnel> -p {port} --host-header unchanged --origin-header \
+         unchanged"
+    )
+}
+
+/// For a Dev Tunnel's host (`<tunnel>-<port>.<region>.devtunnels.ms`): that its port must keep
+/// the `Host` and `Origin` headers, and how.
+pub fn dev_tunnel_hint(host: &str) -> Option<String> {
+    let name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    if !name.ends_with(".devtunnels.ms") {
+        return None;
+    }
+    let port = name
+        .split('.')
+        .next()
+        .and_then(|label| label.rsplit_once('-'))
+        .map(|(_, port)| port)
+        .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("<port>");
+    Some(format!(
+        "The tunnel's port must keep the Host and Origin headers: a Dev Tunnel rewrites them to \
+         localhost by default, and the web UI then refuses its tabs. Run: {}",
+        dev_tunnel_fix(port)
+    ))
+}
+
 /// What adding an allowed host changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostChange {
@@ -388,6 +418,27 @@ mod tests {
             link_through("http://127.0.0.1:7420/#t=abc", EXAMPLE).unwrap(),
             format!("https://{EXAMPLE}/#t=abc")
         );
+    }
+
+    #[test]
+    fn a_dev_tunnel_host_gets_the_hint_to_keep_its_host_and_origin_headers() {
+        let hint = dev_tunnel_hint(EXAMPLE).unwrap();
+        assert!(
+            hint.contains(
+                "devtunnel port update <tunnel> -p 7420 --host-header unchanged \
+                 --origin-header unchanged"
+            ),
+            "{hint}"
+        );
+        let hint = dev_tunnel_hint("MyBox.euw.DevTunnels.ms:443").unwrap();
+        assert!(hint.contains("-p <port> --host-header unchanged"), "{hint}");
+        for host in [
+            "box.example.com",
+            "devtunnels.ms",
+            "abc-7420.devtunnels.ms.evil",
+        ] {
+            assert_eq!(dev_tunnel_hint(host), None, "{host}");
+        }
     }
 
     #[test]

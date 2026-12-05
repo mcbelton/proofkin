@@ -327,10 +327,15 @@ enum UiHostsCommand {
     #[command(after_help = "\
 examples (a private Microsoft Dev Tunnel to an agent started with --ui --ui-port 7420):
   devtunnel user login -g
-  devtunnel host -p 7420
+  devtunnel create boss-ui
+  devtunnel port create boss-ui -p 7420 --protocol http --host-header unchanged --origin-header unchanged
+  devtunnel host boss-ui
   proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   (once)
-  proofkin ui hosts add abc123-7420.usw2.devtunnels.ms --profile boss
-  open https://abc123-7420.usw2.devtunnels.ms/ and sign in with GitHub
+  proofkin ui hosts add boss-ui-7420.usw2.devtunnels.ms --profile boss
+  open https://boss-ui-7420.usw2.devtunnels.ms/ and sign in with GitHub
+The tunnel's port must keep the Host and Origin headers: by default a Dev Tunnel rewrites
+them to localhost, and the web UI refuses its tabs (fix an existing port with devtunnel port
+update <tunnel> -p 7420 --host-header unchanged --origin-header unchanged).
 Keep the tunnel private, so only your Microsoft or GitHub account can open it: never
 --allow-anonymous. A GitHub sign-in lasts until its tab closes, 12 hours at most;
 proofkin open --sign-out signs out every tab. Remove the host when you're done.")]
@@ -441,6 +446,9 @@ fn run_ui_hosts(command: UiHostsCommand) -> Result<()> {
                      proofkin ui github-app <CLIENT_ID> --profile {name} (see proofkin ui \
                      github-app --help)"
                 );
+            }
+            if let Some(hint) = proofkin::ui::hosts::dev_tunnel_hint(&host) {
+                println!("{hint}");
             }
         }
         UiHostsCommand::Remove { host, profile } => {
