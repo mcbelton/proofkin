@@ -4865,6 +4865,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
 | `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question and the reply |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
+| `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer in the asker's Teams chat as you, quoting their question, with no AI label, through your Work IQ account (and its daily budget). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat (a peer's) or whose message the log doesn't have, and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
 | `proofkin standin retention <duration> --profile P` | How long the log keeps a question: whole days, from `1d` to `90d` (`30d` by default). `show` says it |
 
@@ -4898,13 +4899,24 @@ its title says how many questions wait (none shows when none do):
   the stand-in took a message for, or whose reply failed to post (saying why), with who
   asked, when, where (the Teams chat, or the peer) and the question. **Done** marks it done,
   as `queue done` does: it leaves the queue and the count, and stays in the log.
+  **Answer…** opens a dialog, as `queue answer` does, that quotes the question: write your
+  answer, then tick **Send to asker** (posted in their Teams chat as you, quoting the
+  question, with no AI label; it can't be ticked for a question asked by a peer, and its hint
+  says why), **Save to topic** (pick the topic: it adds an FAQ entry to the topic's
+  knowledge), or both. The button says what it does (**Send to asker**, **Save to topic** or
+  **Send and save**) and that it is busy. Either marks the question done; focus goes to the
+  next question's **Answer…**. A refusal shows next to the field it is about, in the agent's
+  words, keeping what you typed; a send that failed is in the log too. Escape and **Cancel**
+  close the dialog and give focus back to **Answer…**. The dialog is labelled, keyboard
+  usable and meets WCAG AA contrast in the light and dark themes.
 - **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
   (**Show more** for the rest). **Decisions to show** picks every decision, or only those it
   answered, took a message for, or skipped. Each shows who asked, when and where, the
   question, the reply (or that the asker saw nothing), its sources (a source opens in a new
   tab, with no referrer, only when its link is an `http` or `https` address), why, and
-  whether it waits for you or when you marked it done. The page reads both again every 20
-  seconds.
+  whether it waits for you or when you marked it done, and each answer you wrote to it (when,
+  whether it was sent or why not, and the topic it was saved to). The page reads both again
+  every 20 seconds.
 
 The web UI's API for the stand-in, which its Stand-in card uses, does the same, with
 the page's access token: `GET /api/standin` gives what `show` gives (its text, as `shown`,
@@ -4927,10 +4939,16 @@ wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with 
 the entries `queue --json` gives, under `queue`; `POST
 /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
 (`done`) and the queue now, refusing a question that doesn't go into the queue, and
-an ID the log doesn't have, with field `id`; `GET /api/standin/log` gives the log newest
+an ID the log doesn't have, with field `id`; `POST /api/standin/queue/{id}/answer` with
+`{"text", "send", "topic"}` (`send` true or false, `topic` a stand-in topic's name or `null`)
+answers a question as `queue answer` does and gives it (`answered`) and the queue now,
+refusing what can't be done as asked with the field it is about (`id`, `text`, `send` or
+`topic`) and changing nothing; a send that fails is logged and answered 502 with field
+`send`. `GET /api/standin/log` gives the log newest
 first (`{"log": [...], "since", "retention", "queue_days"}`), and with `?since=2d` only the
 questions asked within that time, as `log --since` does. Each entry is as `log --json` gives
-it, with `at_ms`, `done_ms` and `waits` (whether it waits in the queue). These serve only
+it, with `at_ms`, `done_ms` and `waits` (whether it waits in the queue), and its `answers`
+each with `at_ms`. These serve only
 your page: nothing of the log goes to peers.
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds

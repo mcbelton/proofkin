@@ -1462,6 +1462,15 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-entry .plain-list { overflow-wrap: anywhere; }
 .standin-entry a { color: var(--accent); }
 .standin-entry .btn.small { align-self: flex-start; }
+.standin-entry-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* The answer dialog quotes the question as the asker wrote it, and the log shows each answer
+   the owner wrote under the question. */
+.standin-quote {
+  margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text);
+  background: var(--surface-2); border-left: 3px solid var(--border); border-radius: var(--radius-sm);
+}
+.standin-quote:empty { display: none; }
+.standin-answers { display: flex; flex-direction: column; gap: 4px; }
 
 @media (max-width: 760px) {
   .editor-shell { padding: 12px; }

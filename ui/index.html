@@ -1088,6 +1088,46 @@
     </div>
   </dialog>
 
+  <dialog id="standin-answer-dialog" aria-labelledby="standin-answer-h" aria-describedby="standin-answer-intro">
+    <form id="standin-answer-form" class="tool-form standin-form" novalidate>
+      <h2 id="standin-answer-h">Answer a question</h2>
+      <p class="muted small" id="standin-answer-intro">Write your answer, then send it to the asker, save it to a topic, or both. Either marks the question done.</p>
+      <p class="muted small" id="standin-answer-asked"></p>
+      <blockquote class="standin-quote" id="standin-answer-question"></blockquote>
+      <div class="field">
+        <label for="standin-answer-text">Your answer</label>
+        <textarea id="standin-answer-text" rows="5" maxlength="4000" aria-describedby="standin-answer-text-hint standin-answer-text-error"></textarea>
+        <span class="muted small" id="standin-answer-text-hint">In your own words, at most 4000 characters.</span>
+        <p class="form-error field-error" id="standin-answer-text-error" role="alert"></p>
+      </div>
+      <div class="field">
+        <label class="check">
+          <input id="standin-answer-send" type="checkbox" aria-describedby="standin-answer-send-hint standin-answer-send-error">
+          <span>Send to asker</span>
+        </label>
+        <span class="muted small" id="standin-answer-send-hint">Posts your answer in their Teams chat as you, quoting their question, without the stand-in's AI label.</span>
+        <p class="form-error field-error" id="standin-answer-send-error" role="alert"></p>
+      </div>
+      <div class="field">
+        <label class="check">
+          <input id="standin-answer-save" type="checkbox" aria-describedby="standin-answer-save-hint">
+          <span>Save to topic</span>
+        </label>
+        <span class="muted small" id="standin-answer-save-hint">Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time.</span>
+      </div>
+      <div class="field" id="standin-answer-topic-field" hidden>
+        <label for="standin-answer-topic">Topic</label>
+        <select id="standin-answer-topic" aria-describedby="standin-answer-topic-error"></select>
+        <p class="form-error field-error" id="standin-answer-topic-error" role="alert"></p>
+      </div>
+      <p class="form-error field-error" id="standin-answer-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="standin-answer-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="standin-answer-submit">Send to asker</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="monitor-dialog" aria-labelledby="monitor-h">
     <form method="dialog" id="monitor-form" novalidate>
       <h2 id="monitor-h">Add a monitor</h2>

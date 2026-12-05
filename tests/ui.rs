@@ -17704,6 +17704,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         model: None,
         posting: None,
         done: None,
+        answers: Vec::new(),
     };
     let entries = [
         Entry {
@@ -17742,6 +17743,7 @@ fn standin_logged(profile: &Profile) -> u64 {
             at: now - 2 * 3600,
             asker: who("megan@contoso.com", "Megan Bowen"),
             chat: "19:design@thread.v2".into(),
+            question_id: Some("1700000000002".into()),
             question: "Can you review my design doc by Friday?".into(),
             reasons: vec![
                 "it asks Alice to do something".into(),
@@ -17980,6 +17982,219 @@ async fn the_standin_api_lists_the_queue_and_the_log_and_marks_only_a_taken_mess
         .map(|entry| entry.id)
         .collect();
     assert_eq!(cli, ["c3c3c3c3"], "`standin queue` agrees");
+    agent.shutdown().await;
+}
+
+/// The web UI answers a question in the queue for the owner's page only (401 without the
+/// access token). Send to asker and Save to topic together post the owner's answer through
+/// Work IQ (here the fake Work IQ CLI) in the question's own Teams chat, quoting its message,
+/// with the text as written and no AI label, and add the question and answer to the topic's
+/// knowledge as an FAQ entry answered by Alice Smith on the day; the question leaves the
+/// queue, marked done, and the log keeps the answer, the posted message and the topic. Save
+/// to topic alone answers a peer's question. Refused, naming the field and changing nothing:
+/// a send to a peer's question, an empty answer, neither send nor save, a topic the stand-in
+/// doesn't have, an answered question, an unknown field, and a question already answered.
+#[tokio::test]
+async fn the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_saving_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_actions(&profile);
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    standin_logged(&profile);
+    let knowledge = || {
+        let kb = profile.knowledge();
+        kb.read_if_exists("payments-release").unwrap().unwrap()
+    };
+    let actions = || standin_actions(cli_state.path());
+    let answer = "Yes: I'll review it on Thursday.";
+    let both = json!({ "text": answer, "send": true, "topic": "payments-release" });
+    let path = "/api/standin/queue/b2b2b2b2/answer";
+    let unauthorized = call_ui(port, None, "POST", path, both.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    let kb_before = knowledge();
+    for (id, body, field, why) in [
+        (
+            "c3c3c3c3",
+            json!({ "text": answer, "send": true }),
+            "send",
+            "in bob",
+        ),
+        (
+            "b2b2b2b2",
+            json!({ "text": " ", "send": true }),
+            "text",
+            "write your answer",
+        ),
+        (
+            "b2b2b2b2",
+            json!({ "text": answer }),
+            "send",
+            "save it to a topic, or both",
+        ),
+        (
+            "b2b2b2b2",
+            json!({ "text": answer, "topic": "billing" }),
+            "topic",
+            "no topic",
+        ),
+        (
+            "a1a1a1a1",
+            both.clone(),
+            "id",
+            "the stand-in decided answer",
+        ),
+        (
+            "b2b2b2b2",
+            json!({ "text": answer, "to": "x" }),
+            "answer.to",
+            "no field 'to'",
+        ),
+    ] {
+        let path = format!("/api/standin/queue/{id}/answer");
+        let refused = standin_call(port, &token, "POST", &path, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(why), "{why:?} isn't in {error:?}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused answer changed the log"
+    );
+    assert_eq!(knowledge(), kb_before);
+    assert_eq!(actions(), Vec::<Value>::new(), "a refused answer was sent");
+
+    let answered = standin_call(port, &token, "POST", path, both.clone(), 200).await;
+    assert_eq!(
+        actions(),
+        [json!({
+            "actionUrl": "/chats/19:design@thread.v2/messages/replyWithQuote",
+            "jsonBody": {
+                "messageIds": ["1700000000002"],
+                "replyMessage": { "body": { "contentType": "text", "content": answer } },
+            },
+        })],
+        "posted in Megan's chat, quoting her question, without a label"
+    );
+    let entry = &answered["answered"];
+    assert_eq!(entry["id"], "b2b2b2b2");
+    assert_eq!(entry["waits"], false);
+    assert!(entry["done_ms"].is_u64(), "{entry}");
+    let logged = &entry["answers"][0];
+    assert_eq!(logged["text"], answer);
+    assert_eq!(logged["sent"]["result"], "posted");
+    assert_eq!(logged["sent"]["id"], "reply-1");
+    assert_eq!(
+        logged["saved"],
+        json!({ "topic": "payments-release", "knowledge": "payments-release" })
+    );
+    let at = logged["at"].as_i64().unwrap();
+    assert_eq!(logged["at_ms"], json!(at * 1000));
+    let day = chrono::DateTime::from_timestamp(at, 0)
+        .unwrap()
+        .format("%Y-%m-%d");
+    assert_eq!(
+        knowledge(),
+        format!(
+            "{}\n\n## FAQ: Can you review my design doc by Friday?\n\n{answer}\n\nAnswered by \
+             Alice Smith on {day}.\n",
+            kb_before.trim_end()
+        )
+    );
+    assert_eq!(entry_ids(&answered["queue"]), ["c3c3c3c3"]);
+
+    let again = standin_call(port, &token, "POST", path, both, 400).await;
+    assert_eq!(again["field"], "id", "{again}");
+    let save = json!({ "text": "The billing team owns it.", "topic": "payments-release" });
+    let bob = "/api/standin/queue/c3c3c3c3/answer";
+    let saved = standin_call(port, &token, "POST", bob, save, 200).await;
+    assert_eq!(saved["answered"]["answers"][0].get("sent"), None);
+    assert_eq!(saved["queue"], json!([]));
+    assert!(knowledge().contains("## FAQ: Who owns the billing service?\n\nThe billing team"));
+    assert_eq!(actions().len(), 1, "saving alone sends nothing");
+    agent.shutdown().await;
+}
+
+/// Signs alice (as Alice Smith) in to Work IQ through the fake Work IQ CLI, which keeps the
+/// actions it is asked to do (posting in Teams): see [`standin_actions`]. Returns the CLI's
+/// folder and its state's, which must outlive the test.
+fn standin_workiq_actions(profile: &Profile) -> (tempfile::TempDir, tempfile::TempDir) {
+    use proofkin::profile::{WorkIqAccount, WorkIqConnection};
+
+    let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cli = fake_workiq_cli_at(bin.path(), cli_state.path(), "actions");
+    let mut signed_in = profile.clone();
+    signed_in.config.workiq = Some(WorkIqAccount {
+        connection: WorkIqConnection::Cli {
+            account: Some("alice@contoso.com".into()),
+            program: Some(cli),
+        },
+        upn: "alice@contoso.com".into(),
+        display_name: "Alice Smith".into(),
+        tenant_id: "tenant".into(),
+        added: 0,
+    });
+    signed_in.save().unwrap();
+    (bin, cli_state)
+}
+
+/// The actions the fake Work IQ CLI of [`standin_workiq_actions`] was asked to do, oldest
+/// first: each call's arguments.
+fn standin_actions(cli_state: &std::path::Path) -> Vec<Value> {
+    match std::fs::read_to_string(cli_state.join("actions.jsonl")) {
+        Ok(text) => text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The Stand-in card answers a question in the queue in a dialog: Answer… opens it with the
+/// question quoted and focus in the answer; Send to asker is ticked for a question asked in a
+/// Teams chat, and can't be ticked for a peer's (the hint says why); the topic shows once
+/// Save to topic is ticked; the primary button says what it does and that it is busy. Each
+/// refusal (an empty answer, neither send nor save, a topic the stand-in no longer has) shows
+/// next to its field in the server's words, keeping what was typed. Send and save posts the
+/// answer in Megan's chat through Work IQ (the fake Work IQ CLI) and adds the FAQ entry; the
+/// question leaves the queue, the log shows the answer, and focus goes to the next question's
+/// Answer…. Escape closes the dialog and gives focus back.
+#[tokio::test]
+async fn the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_actions(&profile);
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    standin_logged(&profile);
+
+    standin_page("answer", port, &token).await;
+
+    let posted = standin_actions(cli_state.path());
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    let url = "/chats/19:design@thread.v2/messages/replyWithQuote";
+    assert_eq!(posted[0]["actionUrl"], url);
+    assert_eq!(
+        posted[0]["jsonBody"]["replyMessage"]["body"]["content"],
+        "Yes: I'll review it on Thursday."
+    );
+    let kb = profile.knowledge();
+    let faq = kb.read_if_exists("payments-release").unwrap().unwrap();
+    assert!(
+        faq.contains("## FAQ: Can you review my design doc by Friday?"),
+        "{faq}"
+    );
+    assert!(
+        faq.contains("## FAQ: Who owns the billing service?"),
+        "{faq}"
+    );
     agent.shutdown().await;
 }
 

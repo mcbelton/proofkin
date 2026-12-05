@@ -928,22 +928,41 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     },
     /// List the questions waiting for you, oldest first: those the stand-in took a message for
     /// that you haven't marked done, for at most 90 days. queue done <ID> marks one done, so it
-    /// leaves the queue; it stays in the log.
+    /// leaves the queue; it stays in the log. queue answer <ID> --text TEXT answers one: --send
+    /// posts your answer in the asker's Teams chat, as you, quoting their question; --save-to
+    /// TOPIC adds the question and your answer to that topic's knowledge as an FAQ entry the
+    /// stand-in answers from. Either marks it done.
     #[command(after_help = "\
 examples:
   proofkin standin queue --profile alice
   proofkin standin queue done 3f2a9c1e --profile alice
+  proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --send --profile alice
+  proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --save-to payments --profile alice
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
-period, for at most 90 days.")]
+period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
+label; it can be sent to questions from Teams chats only. A send that fails is logged, saves
+nothing and leaves the question in the queue.")]
     Queue {
-        /// done, to mark the question <ID> done.
+        /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
+        /// --save-to or both).
         #[arg(value_enum, requires = "id")]
         action: Option<QueueAction>,
         /// The question's ID, as the queue lists it.
         #[arg(requires = "action")]
         id: Option<String>,
-        /// Print the questions, or the question marked done, as JSON.
+        /// With answer: your answer, at most 4000 characters.
+        #[arg(long, value_name = "TEXT", requires = "id")]
+        text: Option<String>,
+        /// With answer: post your answer in the asker's Teams chat, as you, quoting their
+        /// question.
+        #[arg(long, requires = "text")]
+        send: bool,
+        /// With answer: add the question and your answer to the knowledge of this stand-in
+        /// topic, as an FAQ entry the stand-in answers from.
+        #[arg(long, value_name = "TOPIC", requires = "text")]
+        save_to: Option<String>,
+        /// Print the questions, or the question marked done or answered, as JSON.
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -1006,6 +1025,8 @@ enum AudienceAll {
 enum QueueAction {
     /// Mark the question done: it leaves the queue.
     Done,
+    /// Answer the question: send your answer to the asker, save it to a topic, or both.
+    Answer,
 }
 
 #[derive(Subcommand)]
@@ -3849,9 +3870,19 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
         StandinCommand::Queue {
             action,
             id,
+            text,
+            send,
+            save_to,
             json,
             profile,
-        } => run_standin_queue(action, id, json, &profile)?,
+        } => {
+            let answer = text.map(|text| proofkin::standin::answers::Answer {
+                text,
+                send,
+                save_to,
+            });
+            run_standin_queue(action, id, answer, json, &profile).await?;
+        }
         StandinCommand::Log {
             since,
             json,
@@ -3910,19 +3941,20 @@ fn run_standin_teams(command: StandinTeamsCommand) -> Result<()> {
     Ok(())
 }
 
-/// Lists the questions waiting in the queue of the profile `profile` names, or with `done` and
-/// `id`, marks that one done.
-fn run_standin_queue(
+/// Lists the questions waiting in the queue of the profile `profile` names; with `done` and
+/// `id`, marks that one done; with `answer`, `id` and `answer`, answers it.
+async fn run_standin_queue(
     action: Option<QueueAction>,
     id: Option<String>,
+    answer: Option<proofkin::standin::answers::Answer>,
     json: bool,
     profile: &ProfileArg,
 ) -> Result<()> {
-    use proofkin::standin::log;
+    use proofkin::standin::{answers, log};
     let profile = Profile::open(&profile.name)?;
     let now = proofkin::runs::unix_now();
-    match (action, id) {
-        (Some(QueueAction::Done), Some(id)) => {
+    match (action, id, answer) {
+        (Some(QueueAction::Done), Some(id), None) => {
             let entry = log::mark_done(&profile, &id, now)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&entry)?);
@@ -3934,7 +3966,20 @@ fn run_standin_queue(
                 );
             }
         }
-        (None, None) => {
+        (Some(QueueAction::Answer), Some(id), Some(answer)) => {
+            let connect = || answers::connect(&profile);
+            let entry = answers::answer(&profile, &id, &answer, connect, now).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                print!("{}", answers::describe_answered(&entry));
+            }
+        }
+        (Some(QueueAction::Answer), Some(_), None) => bail!(
+            "give your answer with --text, and --send, --save-to TOPIC or both: proofkin standin \
+             queue answer <id> --text TEXT --send"
+        ),
+        (None, None, None) => {
             let queue = log::queue(&profile, now)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&queue)?);
@@ -3942,7 +3987,14 @@ fn run_standin_queue(
                 print!("{}", log::describe_queue(&profile.name, &queue));
             }
         }
-        _ => bail!("give done and the question's ID: proofkin standin queue done <id>"),
+        (Some(QueueAction::Done), Some(_), Some(_)) => bail!(
+            "--text, --send and --save-to go with answer, not done: proofkin standin queue \
+             answer <id> --text TEXT --send"
+        ),
+        _ => bail!(
+            "give done or answer and the question's ID: proofkin standin queue done <id>, or \
+             proofkin standin queue answer <id> --text TEXT --send"
+        ),
     }
     Ok(())
 }

@@ -22,6 +22,9 @@ Modes:
                 file in the state dir says it did)
   crash-always  exits without answering on every tools/call
   eula          says on stderr that the EULA is not accepted, and exits at once
+  actions       offers only `do_action`, records each call's arguments in
+                <state dir>/actions.jsonl and answers Microsoft Graph's 201 with the
+                message id reply-1, as Work IQ answers a posted Teams message
 
 Before every response it sends a notification and a line that is not JSON, which a client
 has to skip. Every start and every message's method is appended to <state dir>/log.txt.
@@ -75,6 +78,8 @@ if MODE in ("full", "chat"):
     TOOL_NAMES = ("retrieve", "ask", "list_agents")
 elif MODE == "local-tools":
     TOOL_NAMES = ("accept_eula", "ask", "list_agents", "get_debug_link")
+elif MODE == "actions":
+    TOOL_NAMES = ("do_action",)
 else:
     TOOL_NAMES = ("retrieve", "send_mail", "inspect")
 
@@ -177,6 +182,15 @@ def chat_result(name, arguments):
     return full_result(name, arguments)
 
 
+def action_result(arguments):
+    """What the `actions` mode answers to `do_action`: Microsoft Graph's 201, as Work IQ wraps
+    it, after recording the arguments."""
+    with open(os.path.join(STATE_DIR, "actions.jsonl"), "a", encoding="utf-8") as out:
+        out.write(json.dumps(arguments) + "\n")
+    answer = {"results": [{"statusCode": 201, "data": {"id": "reply-1"}}]}
+    return {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
+
+
 for line in sys.stdin:
     try:
         msg = json.loads(line)
@@ -209,6 +223,8 @@ for line in sys.stdin:
         arguments = params.get("arguments") or {}
         if MODE == "chat":
             result = chat_result(params.get("name"), arguments)
+        elif MODE == "actions":
+            result = action_result(arguments)
         elif MODE == "full":
             result = full_result(params.get("name"), arguments)
         elif params.get("name") == "inspect":

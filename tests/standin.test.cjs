@@ -5,7 +5,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|try|log|accessibility> http://127.0.0.1:PORT TOKEN
+//   node tests/standin.test.cjs <card|try|log|answer|accessibility> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -14,8 +14,8 @@ const contrastOf = require("./factory-contrast.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const [section, base, token] = process.argv.slice(2);
-assert.ok(["card", "try", "log", "accessibility"].includes(section) && base && token,
-  "usage: standin.test.cjs <card|try|log|accessibility> BASE_URL TOKEN");
+assert.ok(["card", "try", "log", "answer", "accessibility"].includes(section) && base && token,
+  "usage: standin.test.cjs <card|try|log|answer|accessibility> BASE_URL TOKEN");
 
 // ---------- the page: the card, its dialog and the confirmation dialog ----------
 const ui = path.join(__dirname, "..", "ui");
@@ -57,17 +57,17 @@ vm.createContext(sandbox);
 vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-answer-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
-assert.ok(guarded.includes('"#standin-dialog"'), "app.js guards the stand-in's dialog");
+for (const id of ["#standin-dialog", "#standin-answer-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
 for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
 vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
-const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog })", sandbox);
+const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, el })", sandbox);
 
 // ---------- helpers ----------
 const card = $('section[aria-labelledby="standin-h"]');
@@ -132,8 +132,8 @@ async function submit(sel, button, busy) {
 }
 
 /// Asserts `message` shows next to the control `id`, tied to it, which is marked invalid and
-/// has focus, and that no other error shows in the dialog.
-function shownAt(id, message) {
+/// has focus, and that no other error shows in the dialog `root`.
+function shownAt(id, message, root = dialog) {
   const target = $(`#${id}`);
   const error = $(`#${id}-error`);
   assert.equal(error.textContent, message, `the error next to #${id}`);
@@ -144,7 +144,7 @@ function shownAt(id, message) {
   assert.ok(controls.length);
   for (const c of controls) assert.equal(c.getAttribute("aria-invalid"), "true", `#${id} must be marked invalid`);
   assert.ok(target.contains(document.activeElement), `focus must be on #${id}, not ${document.activeElement.id}`);
-  const others = dialog.querySelectorAll(".form-error").filter((p) => p !== error && p.textContent);
+  const others = root.querySelectorAll(".form-error").filter((p) => p !== error && p.textContent);
   assert.deepEqual(others.map((p) => p.id), [], "only one error shows");
 }
 
@@ -536,10 +536,13 @@ async function logCases() {
   for (const [i, li] of $("#standin-queue").children.entries()) {
     const entry = queue[i];
     const asker = entry.asker.id === entry.asker.name ? entry.asker.name : `${entry.asker.name} (${entry.asker.id})`;
-    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${entry.where} ${entry.question} Done`);
-    const done = li.querySelector("button");
+    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${entry.where} ${entry.question} Answer… Done`);
+    const done = li.querySelector(".standin-done");
     assert.equal(done.getAttribute("type"), "button");
     assert.equal(done.getAttribute("aria-label"), `Done: ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
+    const answer = li.querySelector(".standin-answer");
+    assert.equal(answer.getAttribute("type"), "button");
+    assert.equal(answer.getAttribute("aria-label"), `Answer ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
   }
   assert.equal(textOf('#standin-queue li[data-id="b2b2b2b2"] .standin-entry-head'), "Megan Bowen (megan@contoso.com)");
 
@@ -598,7 +601,7 @@ async function logCases() {
   // when, and focus goes to the next question's Done.
   await filter("take-message");
   let sent = requests.length;
-  const first = $('#standin-queue li[data-id="c3c3c3c3"] button');
+  const first = $('#standin-queue li[data-id="c3c3c3c3"] .standin-done');
   const marking = fire(first, "click");
   assert.equal(first.textContent, "Marking done…");
   assert.ok(first.disabled, "Done is disabled while it sends");
@@ -607,7 +610,7 @@ async function logCases() {
   assert.deepEqual(ids(await queueNow()), ["b2b2b2b2"]);
   assert.deepEqual(shown("#standin-queue"), ["b2b2b2b2"]);
   counted(1, "1 question waits for you");
-  assert.equal(document.activeElement, $('#standin-queue li[data-id="b2b2b2b2"] button'));
+  assert.equal(document.activeElement, $('#standin-queue li[data-id="b2b2b2b2"] .standin-done'));
   const marked = (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === "c3c3c3c3");
   assert.ok(marked.done_ms, "the log keeps it, marked done");
   assert.ok(words(item("c3c3c3c3")).endsWith(`Marked done ${stamp(marked.done_ms)}`), words(item("c3c3c3c3")));
@@ -621,7 +624,7 @@ async function logCases() {
   S.renderStandinQueue();
   counted(2, "2 questions wait for you");
   const why = await refusal("POST", "/api/standin/queue/a1a1a1a1/done", undefined, "id");
-  const stale = $('#standin-queue li[data-id="a1a1a1a1"] button');
+  const stale = $('#standin-queue li[data-id="a1a1a1a1"] .standin-done');
   await fire(stale, "click");
   assert.equal(textOf("#standin-queue-error"), why);
   assert.equal($("#standin-queue-error").getAttribute("role"), "alert");
@@ -636,10 +639,10 @@ async function logCases() {
 
   // The last one: the queue says nothing waits, the count goes, focus stays in the queue.
   sent = requests.length;
-  await fire($('#standin-queue li[data-id="b2b2b2b2"] button'), "click");
+  await fire($('#standin-queue li[data-id="b2b2b2b2"] .standin-done'), "click");
   assert.equal(requests.length - sent, 1);
   assert.deepEqual(await queueNow(), []);
-  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you mark it done.");
+  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you answer it or mark it done.");
   assert.equal(count.childNodes.length, 0, "no count when nothing waits");
   assert.equal(count.getAttribute("title"), null);
   assert.equal(document.activeElement, $("#standin-queue"));
@@ -663,6 +666,114 @@ async function logCases() {
   S.standinState.log = { ...S.standinState.log, log: [] };
   S.renderStandinLog();
   assert.equal(textOf("#standin-log"), "No questions yet: what the stand-in decides for each question from Teams and peers shows here.");
+}
+
+// ---------- answering from the queue ----------
+// tests/ui.rs seeds alice's log as for the log cases, gives the stand-in the topic
+// payments-release and signs alice in to the fake Work IQ CLI, which keeps what it posts.
+async function answerCases() {
+  const answering = $("#standin-answer-dialog");
+  const send = $("#standin-answer-send");
+  const save = $("#standin-answer-save");
+  const queued = () => $("#standin-queue").children.map((li) => li.dataset.id);
+  const answerOf = (id) => $(`#standin-queue li[data-id="${id}"] .standin-answer`);
+  const path = (id) => `/api/standin/queue/${id}/answer`;
+  const toggle = async (box, on) => {
+    tick(`#${box.id}`, on);
+    await fire(box, "change");
+  };
+  await S.loadStandin();
+  assert.deepEqual(queued(), ["c3c3c3c3", "b2b2b2b2"]);
+
+  // Bob asked as a peer, not in a Teams chat: his question can only be saved, and the hint
+  // says why. Escape closes the dialog, and focus goes back to the button that opened it.
+  await fire(answerOf("c3c3c3c3"), "click");
+  assert.ok(answering.open);
+  assert.equal(document.activeElement, $("#standin-answer-text"));
+  assert.equal(textOf("#standin-answer-h"), "Answer bob");
+  assert.equal(textOf("#standin-answer-question"), "Who owns the billing service?");
+  assert.ok(send.disabled && !send.checked, "a peer's question can't be sent");
+  assert.ok(textOf("#standin-answer-send-hint").startsWith("It was asked in bob, not in a Teams chat"));
+  assert.ok($("#standin-answer-topic-field").hidden, "the topic shows once Save to topic is ticked");
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!answering.open);
+  assert.equal(document.activeElement, answerOf("c3c3c3c3"));
+
+  // Megan asked in a Teams chat: Send to asker is ticked, and the button says what it does.
+  await fire(answerOf("b2b2b2b2"), "click");
+  assert.equal(textOf("#standin-answer-question"), "Can you review my design doc by Friday?");
+  assert.ok(send.checked && !send.disabled);
+  assert.ok(!save.checked && !save.disabled);
+  assert.equal(textOf("#standin-answer-submit"), "Send to asker");
+
+  // Each refusal shows next to the field the server names, in its words, keeping what was
+  // typed, and nothing is sent.
+  const empty = await refusal("POST", path("b2b2b2b2"), { text: "", send: true, topic: null }, "text");
+  await submit("#standin-answer-form");
+  shownAt("standin-answer-text", empty, answering);
+  const answer = "Yes: I'll review it on Thursday.";
+  await type("#standin-answer-text", answer);
+  await toggle(send, false);
+  assert.equal(textOf("#standin-answer-submit"), "Send to asker");
+  const neither = await refusal("POST", path("b2b2b2b2"), { text: answer, send: false, topic: null }, "send");
+  await submit("#standin-answer-form");
+  shownAt("standin-answer-send", neither, answering);
+  assert.equal($("#standin-answer-text").value, answer, "what was typed stays");
+  await toggle(send, true);
+  await toggle(save, true);
+  assert.ok(!$("#standin-answer-topic-field").hidden);
+  assert.equal(document.querySelector('label[for="standin-answer-topic"]').textContent, "Topic");
+  assert.deepEqual($("#standin-answer-topic").querySelectorAll("option").map((o) => o.value), ["payments-release"]);
+  assert.equal(textOf("#standin-answer-submit"), "Send and save");
+  // A topic the stand-in no longer has (a page out of date).
+  $("#standin-answer-topic").append(S.el("option", { value: "billing", text: "billing" }));
+  $("#standin-answer-topic").value = "billing";
+  const gone = await refusal("POST", path("b2b2b2b2"), { text: answer, send: true, topic: "billing" }, "topic");
+  await submit("#standin-answer-form");
+  shownAt("standin-answer-topic", gone, answering);
+  assert.ok(answering.open);
+  assert.deepEqual(queued(), ["c3c3c3c3", "b2b2b2b2"]);
+
+  // Send and save: busy while it sends, then the dialog closes, the question leaves the queue,
+  // the log shows the answer, and focus goes to the next question's Answer….
+  $("#standin-answer-topic").value = "payments-release";
+  let sent = requests.length;
+  await submit("#standin-answer-form", "#standin-answer-submit", "Sending…");
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: path("b2b2b2b2") }]);
+  assert.ok(!answering.open);
+  assert.deepEqual(queued(), ["c3c3c3c3"]);
+  assert.equal(document.activeElement, answerOf("c3c3c3c3"));
+  assert.equal(lastToast(), "Sent your answer to Megan Bowen and saved it to the topic payments-release");
+  const logged = (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === "b2b2b2b2");
+  const [written] = logged.answers;
+  assert.equal(written.text, answer);
+  const megan = words($('#standin-log li[data-id="b2b2b2b2"]'));
+  const notes = `Your answer: ${answer} Written ${stamp(written.at_ms)}, sent to the asker `
+    + `${stamp(written.sent.at * 1000)}, saved to the topic payments-release as an FAQ entry.`;
+  assert.ok(megan.includes(notes), megan);
+  assert.ok(megan.endsWith(`Marked done ${stamp(logged.done_ms)}`), megan);
+  assert.ok($('#standin-log li[data-id="b2b2b2b2"] .standin-answers .standin-reply'));
+
+  // Save to topic alone: the dialog starts afresh, and the button says it saves.
+  await fire(answerOf("c3c3c3c3"), "click");
+  assert.equal($("#standin-answer-text").value, "");
+  assert.equal(textOf("#standin-answer-text-error"), "");
+  assert.equal(textOf("#standin-answer-send-error"), "");
+  await type("#standin-answer-text", "The billing team owns it.");
+  await toggle(save, true);
+  assert.equal(textOf("#standin-answer-submit"), "Save to topic");
+  sent = requests.length;
+  await submit("#standin-answer-form", "#standin-answer-submit", "Saving…");
+  assert.equal(requests.length - sent, 1);
+  assert.ok(!answering.open);
+  assert.equal(lastToast(), "Saved your answer to the topic payments-release");
+  assert.deepEqual((await raw("GET", "/api/standin/queue")).body.queue, []);
+  assert.equal($("#standin-queue").children.length, 1);
+  assert.ok($("#standin-queue li.empty"), "the queue says nothing waits");
+  assert.equal(document.activeElement, $("#standin-queue"));
+  const bob = words($('#standin-log li[data-id="c3c3c3c3"]'));
+  assert.ok(bob.includes("saved to the topic payments-release as an FAQ entry."), bob);
+  assert.ok(!bob.includes("sent to the asker"), bob);
 }
 
 // ---------- labels, keyboard and contrast ----------
@@ -765,6 +876,35 @@ async function accessibilityCases() {
   audit(card);
   $("#standin-queue-error").textContent = "";
 
+  // The answer dialog: named, its fields labelled and tied to their errors, in order, the
+  // topic too once Save to topic is ticked; Escape gives focus back to Answer….
+  const answering = $("#standin-answer-dialog");
+  const opener = $('#standin-queue li[data-id="b2b2b2b2"] .standin-answer');
+  await fire(opener, "click");
+  assert.equal(document.activeElement, $("#standin-answer-text"));
+  audit(answering);
+  inOrder(answering, "#standin-answer-text", "#standin-answer-send", "#standin-answer-save",
+    "#standin-answer-cancel", "#standin-answer-submit");
+  tick("#standin-answer-save");
+  await fire($("#standin-answer-save"), "change");
+  for (const id of ["standin-answer-text", "standin-answer-send", "standin-answer-topic"]) {
+    assert.ok(ref($(`#${id}`), "aria-describedby").some((p) => p.id === `${id}-error` && p.getAttribute("role") === "alert"),
+      `#${id} must be described by its error`);
+    $(`#${id}-error`).textContent = "the server's words";
+  }
+  $("#standin-answer-error").textContent = "the server's words";
+  audit(answering);
+  inOrder(answering, "#standin-answer-text", "#standin-answer-send", "#standin-answer-save",
+    "#standin-answer-topic", "#standin-answer-cancel", "#standin-answer-submit");
+  await key("Escape");
+  assert.ok(!answering.open);
+  assert.equal(document.activeElement, opener);
+  // A question asked as a peer can't be sent: the box is out of the keyboard order, and its
+  // hint says why.
+  await fire($('#standin-queue li[data-id="c3c3c3c3"] .standin-answer'), "click");
+  audit(answering);
+  assert.ok(!stops(answering).includes($("#standin-answer-send")));
+  await key("Escape");
   await fire($("#standin-open"), "click");
   audit(dialog);
   inOrder(dialog, "#standin-close", "#standin-tab-general", "#standin-panel-general", "#standin-enabled",
@@ -834,7 +974,7 @@ async function accessibilityCases() {
   assert.equal(document.activeElement, $("#standin-try-open"));
 }
 
-const cases = { card: cardCases, try: tryCases, log: logCases, accessibility: accessibilityCases };
+const cases = { card: cardCases, try: tryCases, log: logCases, answer: answerCases, accessibility: accessibilityCases };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),
   (err) => {
