@@ -4030,13 +4030,22 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   is cut at about four lines
   with a fade until **Show all**.
 - **Write / Preview**: the text boxes whose text shows as Markdown (the chat composer, a
-  sign-off's note, **Add a skill** and the plan editor's **Describe** tab) have a
-  **Preview** switch above them that shows the text in the box's place as it will look
+  sign-off's note, **Add a skill** and the plan editor's **Describe** tab, both its goal
+  and its **What should change?** note) have **Write | Preview** at their top left, as
+  GitHub's comment boxes do: two options, the current one selected (one radio group, so
+  screen readers announce which is checked; the arrow keys switch too). **Preview** shows
+  the text in the box's place as it will look
   (a message in its bubble, a note as the audit log shows it, a skill without its front
-  matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box or
-  its preview has the focus; switching back keeps the text, the cursor and where the box
-  was scrolled. The preview is in the tab order, so it can be scrolled and read by
-  keyboard and screen reader; the switch says whether it is on (aria-pressed). The same
+  matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box,
+  its preview or the switch has the focus; switching back keeps the text, the cursor and
+  where the box was scrolled. The preview is in the tab order, so it can be scrolled and
+  read by keyboard and screen reader. A short hint under each of these boxes says what it
+  takes: Markdown (`**bold**`, `*italic*`, `[link](https://…)`, `` `code` ``) and
+  **Ctrl+Shift+P** to preview, and in the chat composer that `@` mentions a peer and `#`
+  links an issue. In Plan mode, and in the plan editor's **Text** view, the hint under the
+  plan says that it is colored as you type and that `@`, `#` and `key=` (like `verify=`)
+  suggest what to type. The hints are muted text readable in the light and dark themes
+  (WCAG AA), and screen readers read them with their box. The same
   boxes have the Markdown shortcuts (Cmd on a Mac): **Ctrl+B** and **Ctrl+I** wrap the
   selection in `**` and `*` (again to unwrap), **Ctrl+K** makes it a link with its address
   selected to type over, and pasting a web address over selected text makes the text a

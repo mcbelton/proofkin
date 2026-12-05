@@ -158,11 +158,20 @@ status), not every update.
 - A text box whose text is shown as Markdown gets a Write / Preview switch
   (`mdPreview.attach` in `ui/md-preview.js`) whose preview renders through the same
   `markdownShown` function as the place that shows the text later, so the two never
-  differ. Put it inside the field after its `<label for>`, never inside a wrapping
+  differ. The switch is **Write | Preview** at the box's top left, one radio group with
+  the current option checked (`aria-checked`), never a lone button. Put it inside the
+  field after its `<label for>`, never inside a wrapping
   `<label>` (the switch would take the label). Its Markdown shortcuts (Ctrl+B, Ctrl+I,
   Ctrl+K, a pasted address over a selection) come with it: edit through
   `document.execCommand` so the browser's undo takes them back, and list them in
   `aria-keyshortcuts`.
+- A text box that does something as you type says so in a short `.muted.small` hint
+  right under it, tied to the box with `aria-describedby` next to its other
+  descriptions: a Markdown box names the marks with an example of each, `@` and `#` only
+  where they suggest (the chat composer, `mentions: true`), and Ctrl+Shift+P; a plan's
+  box (Plan mode, the plan editor's Text view) says it is colored as you type and that
+  `@`, `#` and `key=` suggest (`showPlanHint` in `ui/app.js`). The hint is shown only
+  while it is true (not under a task prompt), in `--muted`, AA in both themes.
 - Suggestions while typing (@ and #) use `planSuggest.on` in `ui/plan-suggest.js`, one
   ARIA combobox for the plan editor and the chat (`{ prose: true }` reads what is typed
   with `planText.mentionAt`); don't build a second list. While it is open, its Enter,

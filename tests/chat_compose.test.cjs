@@ -315,10 +315,10 @@ function page({ editing = true, tracker = linked } = {}) {
 /// What the box's preview shows (Write / Preview's own switch), then back to writing.
 function previewOf(p, box = p.input) {
   const c = p.mdPreview.attach(box, {});
-  c.toggle.dispatchEvent({ type: "click" });
+  c.previewOption.dispatchEvent({ type: "click" });
   assert.ok(c.previewing());
   const shownNow = c.preview.firstChild;
-  c.toggle.dispatchEvent({ type: "click" });
+  c.writeOption.dispatchEvent({ type: "click" });
   return shownNow;
 }
 
@@ -431,7 +431,7 @@ function choosingCases() {
   assert.equal(input.getAttribute("aria-autocomplete"), "list");
   assert.equal(input.getAttribute("aria-controls"), "chat-input-suggestions");
   assert.equal(input.getAttribute("aria-expanded"), "false");
-  assert.equal(input.getAttribute("aria-describedby"), "chat-audience");
+  assert.equal(input.getAttribute("aria-describedby"), "chat-audience chat-input-md-hint");
 
   p.write("Thanks ");
   p.type("@");

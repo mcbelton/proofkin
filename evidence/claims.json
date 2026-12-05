@@ -3851,14 +3851,23 @@
     {
       "id": "MD-PREVIEW-1",
       "area": "web ui",
-      "claim": "Each web UI text box whose text is shown as Markdown has a Write / Preview switch (ui/md-preview.js): the chat composer, a sign-off's note (now a multi-line box), the skill editor and the plan editor's Describe tab (what the plan should do, and what should change). Preview shows the text in the box's place and size as the page shows it later, with the same renderer called the same way (markdownShown: a message in its bubble in the feed, a note as the audit log shows it, a skill as View skill shows it without its front matter, a task's text as its card shows it, a knowledge topic as Knowledge shows it), and renderMarkdown stays the only renderer, building the DOM with textContent only. The switch is a toggle button (aria-pressed, aria-controls, aria-keyshortcuts) that keeps its name; the preview is a named region in the tab order. Ctrl+Shift+P switches while the box or its preview has the focus, moving the focus to the one shown; other keys and typing with an input method don't. Switching keeps the text, the cursor and selection and the scroll position, and the preview opens as far down as the box was; text a script sets redraws the preview, and an emptied box or a script's focus goes back to writing. Pressed differs from not in more than color, and the switch, the preview's text, code, tables, bubble and focus ring meet WCAG AA in the light, dark and system dark themes, with forced colors.",
+      "claim": "Each web UI text box whose text is shown as Markdown has a Write / Preview switch (ui/md-preview.js): the chat composer, a sign-off's note (now a multi-line box), the skill editor and the plan editor's Describe tab (what the plan should do, and what should change). Preview shows the text in the box's place and size as the page shows it later, with the same renderer called the same way (markdownShown: a message in its bubble in the feed, a note as the audit log shows it, a skill as View skill shows it without its front matter, a task's text as its card shows it, a knowledge topic as Knowledge shows it), and renderMarkdown stays the only renderer, building the DOM with textContent only.       The switch is Write | Preview at the box's top left: one radio group (role radiogroup, named for what it previews) of two labeled options whose aria-checked says which shows, with a roving tabindex, aria-controls and aria-keyshortcuts; the preview is a named region in the tab order. Ctrl+Shift+P switches while the box, its preview or either option has the focus, moving the focus to the one shown, and the arrow keys move between Write and Preview; other keys and typing with an input method don't. Switching keeps the text, the cursor and selection and the scroll position, and the preview opens as far down as the box was; text a script sets redraws the preview, and an emptied box or a script's focus goes back to writing. The checked option differs from the other in more than color, and the options, the preview's text, code, tables, bubble and focus ring meet WCAG AA in the light, dark and system dark themes, with forced colors.",
       "tests": [
         "ui::markdown_text_boxes_have_a_preview_switch_that_shows_the_text_as_it_is_shown_later",
-        "ui::the_preview_switch_is_a_toggle_button_with_its_state_and_meets_wcag_aa_contrast",
+              "ui::the_write_preview_switch_is_a_radio_group_with_its_state_and_meets_wcag_aa_contrast",
         "ui::ctrl_shift_p_switches_between_writing_and_preview",
         "ui::switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position"
       ]
     },
+          {
+            "id": "MD-HINTS-1",
+            "area": "web ui",
+            "claim": "The Markdown editor and the plan suggestions are easy to find (issue #920). Under each box with Write | Preview (the chat composer, a sign-off's note, the skill editor, and the plan editor's Describe tab, used by Draft with a model) a short muted hint says Markdown works (**bold**, *italic*, [link](https://…), `code`) and Ctrl+Shift+P previews; only the chat composer's hint, where they suggest something, adds that @ mentions a peer and # links an issue. Each hint is tied to its box with aria-describedby, keeping the box's other descriptions. In Plan mode the composer, and always the plan editor's Text view, show a hint that plans are colored as you type and that @, # and key= suggest what to type; in Chat mode the composer's plan hint is hidden and leaves aria-describedby. The hints are built with textContent, colored with the theme's muted color and meet WCAG AA on every background they sit on in the light, dark and system dark themes.",
+            "tests": [
+              "ui::markdown_and_plan_boxes_say_what_they_take_in_a_muted_hint",
+              "ui::the_write_preview_switch_is_a_radio_group_with_its_state_and_meets_wcag_aa_contrast"
+            ]
+          },
     {
       "id": "CHAT-MD-1",
       "area": "web ui",

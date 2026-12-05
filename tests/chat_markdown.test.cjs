@@ -489,7 +489,7 @@ function previewCases() {
   const c = p.mdPreview.attach(input, {});
   const text = "**Ready** for @alice and @bob:\nfixes #12, not @dave.\n\n- `make check`\n- tell #qa";
   input.value = text;
-  c.toggle.fire("click");
+  c.previewOption.fire("click");
   assert.ok(c.previewing());
   // The preview is a message from a peer: its body and its bubble, the feed's own.
   const msg = c.preview.firstChild;
@@ -504,13 +504,13 @@ function previewCases() {
   assert.equal(walk(previewed, (n) => n.tagName === "A").length, 1);
   // The preview asks the page what messages link when it is drawn: a peer allowlisted
   // meanwhile is a chip in it, as it is in the feed.
-  c.toggle.fire("click");
+  c.writeOption.fire("click");
   p.state.trusted = [...allowlist, { id: ids.carol, name: "dave" }];
-  c.toggle.fire("click");
+  c.previewOption.fire("click");
   const again = c.preview.firstChild.firstChild.firstChild;
   assert.deepEqual(walk(again, (n) => n.className === "mention").map((n) => n.textContent), ["@alice", "@bob", "@dave"]);
   assert.equal(shape(again), shape(bubble(p, text)));
-  assert.match(fn(app, "markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{ name: "your message", shown: "chat", refs: chatRefs \}\);/);
+  assert.match(fn(app, "markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{ name: "your message", shown: "chat", refs: chatRefs, mentions: true \}\);/);
   return "preview (the composer's and the feed's bubbles alike)";
 }
 

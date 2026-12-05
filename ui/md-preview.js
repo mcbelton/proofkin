@@ -1,8 +1,10 @@
 // Write / Preview for the text boxes whose text is shown as Markdown (the chat composer, a
-// sign-off's note, the skill editor and the plan editor's Describe tab): a toggle button
-// above the box shows its text as it will look, rendered by renderMarkdown (ui/markdown.js)
-// the same way as where it is shown later, and back. Ctrl+Shift+P switches while the box or
-// its preview has the focus; switching keeps the text, the cursor and the scroll position.
+// sign-off's note, the skill editor and the plan editor's Describe tab): Write | Preview,
+// two options at the box's top left (one radio group, the current one checked), shows its
+// text as it will look, rendered by renderMarkdown (ui/markdown.js) the same way as where it
+// is shown later, and back. Ctrl+Shift+P switches while the box, its preview or the switch
+// has the focus; switching keeps the text, the cursor and the scroll position. A short hint
+// under the box says what it takes: Markdown, @ and # where they suggest, Ctrl+Shift+P.
 // The rest of the Markdown toolbar comes with it, as keys in the box: Ctrl+B and Ctrl+I wrap
 // the selection in ** and * (or unwrap it), Ctrl+K makes it a link, and pasting a web
 // address over selected text makes that text a link to it; each edit is the browser's own,
@@ -75,7 +77,34 @@ const mdPreview = (() => {
       input.setSelectionRange(start, end, direction ?? "none");
       [input.scrollTop, input.scrollLeft] = c.scroll;
     }
-    c.toggle.setAttribute("aria-pressed", String(on));
+    checked(c);
+  }
+
+  /// The switch says which one shows: that option checked, and the one Tab reaches.
+  function checked(c) {
+    for (const [option, on] of [[c.writeOption, !c.on], [c.previewOption, c.on]]) {
+      option.setAttribute("aria-checked", String(on));
+      option.setAttribute("tabindex", on ? "0" : "-1");
+    }
+  }
+
+  /// Ties hint `id` to box `input` (`on`) or unties it, keeping the box's other descriptions.
+  function describe(input, id, on) {
+    const ids = (input.getAttribute("aria-describedby") ?? "").split(/\s+/).filter((d) => d && d !== id);
+    if (on) ids.push(id);
+    if (ids.length) input.setAttribute("aria-describedby", ids.join(" "));
+    else input.removeAttribute("aria-describedby");
+  }
+
+  /// What a box takes, under it: Markdown with an example of each mark, then @ and # where
+  /// they suggest (`mentions`), then the preview's key.
+  function hintParts(mentions) {
+    const code = (text) => mdEl("code", { text });
+    return [
+      "Markdown works: ", code("**bold**"), ", ", code("*italic*"), ", ", code("[link](https://…)"), ", ", code("`code`"),
+      ...(mentions ? [" · ", code("@"), " mentions a peer · ", code("#"), " links an issue"] : []),
+      " · Ctrl+Shift+P previews",
+    ];
   }
 
   // ---------- the Markdown shortcuts ----------
@@ -199,34 +228,54 @@ const mdPreview = (() => {
 
   /// Adds the switch to text box `input`, whose text is shown as `shown` (a key of
   /// markdownShown); `name` says what the text is ("your message"); `refs`, when given, says
-  /// what the text links where it is shown, as the page has it when the preview is drawn.
-  /// The box, its switch and its preview go in a wrapper, in the box's place when it has
-  /// one; returns them.
-  function attach(input, { name, shown, refs }) {
+  /// what the text links where it is shown, as the page has it when the preview is drawn;
+  /// `mentions` says that @ and # suggest in the box, for its hint. The switch, the box, its
+  /// preview and its hint go in a wrapper, in the box's place when it has one; returns them.
+  function attach(input, { name, shown, refs, mentions = false }) {
     if (boxes.has(input)) return boxes.get(input);
     if (!markdownShown[shown]) throw new Error(`no way to show ${shown} text`);
     if (!input.id) input.id = `md-box-${++made}`;
-    const toggle = mdEl("button", {
-      type: "button", class: "btn small md-switch", "aria-pressed": "false",
-      "aria-controls": `${input.id}-preview`, "aria-keyshortcuts": SHORTCUT, "aria-label": `Preview ${name}`,
-      title: "Show the text as it will look, or go back to writing it (Ctrl+Shift+P)",
-    }, "Preview");
+    const option = (label, controls, title) => mdEl("button", {
+      type: "button", role: "radio", class: "md-switch-option", "aria-checked": "false", tabindex: "-1",
+      "aria-controls": controls, "aria-keyshortcuts": SHORTCUT, title,
+    }, label);
+    const writeOption = option("Write", input.id, "Write the text (Ctrl+Shift+P switches)");
+    const previewOption = option("Preview", `${input.id}-preview`, "Show the text as it will look (Ctrl+Shift+P switches)");
+    const choice = mdEl("div", {
+      class: "md-switch", role: "radiogroup", "aria-label": `Write or preview ${name}`,
+    }, writeOption, previewOption);
     const preview = mdEl("div", {
       id: `${input.id}-preview`, class: "md-preview", tabindex: "0", role: "region", "aria-label": `Preview of ${name}`,
     });
     preview.hidden = true;
+    const hint = mdEl("p", { id: `${input.id}-md-hint`, class: "muted small md-hint" }, hintParts(mentions));
     const box = mdEl("div", { class: "md-box" });
     if (input.parentNode) input.replaceWith(box);
-    box.append(mdEl("div", { class: "md-switch-bar" }, toggle), input, preview);
+    box.append(mdEl("div", { class: "md-switch-bar" }, choice), input, preview, hint);
+    describe(input, hint.id, true);
     const c = {
-      input, preview, toggle, box, shown, refs, on: false, caret: [0, 0, "none"], scroll: [0, 0], focusBox: input.focus,
+      input, preview, writeOption, previewOption, box, shown, refs, on: false, caret: [0, 0, "none"], scroll: [0, 0],
+      focusBox: input.focus,
     };
-    toggle.addEventListener("click", () => show(c, !c.on, false));
+    checked(c);
     const onKey = (e) => {
       if (!switchKey(e)) return;
       e.preventDefault();
       show(c, !c.on, true);
     };
+    // A radio group: a click or an arrow key checks an option, and its view shows.
+    for (const [opt, other, on] of [[writeOption, previewOption, false], [previewOption, writeOption, true]]) {
+      opt.addEventListener("click", () => show(c, on, false));
+      opt.addEventListener("keydown", (e) => {
+        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && !e.altKey && !e.ctrlKey && !e.metaKey) {
+          e.preventDefault();
+          show(c, !on, false);
+          other.focus();
+        } else {
+          onKey(e);
+        }
+      });
+    }
     input.addEventListener("keydown", onKey);
     preview.addEventListener("keydown", onKey);
     shortcuts(input);
@@ -243,7 +292,7 @@ const mdPreview = (() => {
       return c.focusBox.call(this, options);
     };
     const controls = {
-      box, toggle, preview,
+      box, choice, writeOption, previewOption, preview, hint,
       previewing: () => c.on,
       show: (on, focus = false) => show(c, on, focus),
     };
@@ -254,5 +303,5 @@ const mdPreview = (() => {
   /// The wrapper of a box with the switch (to hide or place it), else the box itself.
   const boxOf = (input) => boxes.get(input)?.box ?? input;
 
-  return { attach, boxOf, SHORTCUT, KEYS };
+  return { attach, boxOf, describe, SHORTCUT, KEYS };
 })();
