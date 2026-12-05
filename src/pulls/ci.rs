@@ -181,6 +181,30 @@ pub(crate) async fn require_passed_checks(
     }
 }
 
+/// The checks GitHub reports for `head`, the head of pull request `number`, and the failed
+/// check to look at first with the last lines of its job's log (or why there is no log), as
+/// a lead session reads them.
+pub(crate) async fn lead_checks(
+    repo: &Repo,
+    creds: &GithubCredentials,
+    number: u64,
+    head: &str,
+) -> Result<(Vec<PullRequestCheck>, Option<(String, String)>)> {
+    let api = GhApi::new(creds.clone());
+    let (_, checks) = check_results(&api, &repo.slug, number, CheckedHead::Ready(head)).await?;
+    let failed = match failed_check(repo, creds.clone(), number, head).await? {
+        Some(failed) => {
+            let log = match failed.log(repo, creds).await {
+                Ok(log) => log,
+                Err(e) => format!("(no log: {e:#})"),
+            };
+            Some((failed.name, log))
+        }
+        None => None,
+    };
+    Ok((checks, failed))
+}
+
 pub(crate) async fn merged_evidence(
     api: &GhApi,
     slug: &str,

@@ -647,6 +647,12 @@ impl Worktree {
         Self::detached(repo, root, "check-baseline", base, false).await
     }
 
+    /// A clean checkout of `base` for a lead session's turn to read (see
+    /// [`crate::develop`]), with no task files or saved build caches.
+    pub(crate) async fn for_reading(repo: &Path, root: &Path, base: &str) -> Result<Self> {
+        Self::detached(repo, root, "lead", base, false).await
+    }
+
     async fn detached(
         repo: &Path,
         root: &Path,

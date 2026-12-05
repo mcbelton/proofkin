@@ -1,0 +1,602 @@
+// Cases for the composer's Develop tab (ui/develop.js), run by tests/ui.rs: the pure helpers,
+// then the pane as the page draws it (ui/index.html's markup, app.js's own $, el, api,
+// confirmDialog, externalLink, usageText and taskActivityNode, on the small fake page of
+// tests/fake-page.cjs), with the agent's answers played by a fake fetch.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+
+const ui = path.join(__dirname, "..", "ui");
+const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+const take = (name) => {
+  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
+  assert.ok(found, `app.js defines ${name}`);
+  return found[0];
+};
+const dollar = /^const \$ = .*$/m.exec(app);
+assert.ok(dollar, "app.js defines $");
+const helpers = [dollar[0], ...["el", "api", "confirmDialog", "externalLink", "usageText", "taskActivityNode"].map(take)];
+
+// ---------- the page ----------
+const toasts = [];
+const requests = [];
+const renders = [];
+const submits = [];
+const shownSteps = [];
+const boxes = new Map();
+let routes = {};
+let gate = Promise.resolve();
+const sandbox = {
+  document, Node, HTMLElement: Element,
+  signIn: Promise.resolve(), authLost: false, token: "token",
+  SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  fetch: async (p, options = {}) => {
+    const request = { method: options.method ?? "GET", path: p, body: options.body ? JSON.parse(options.body) : undefined };
+    requests.push(request);
+    await gate;
+    const route = routes[`${request.method} ${p}`];
+    assert.ok(route, `no answer for ${request.method} ${p}`);
+    const { status = 200, body } = route(request);
+    return { ok: status < 400, status, statusText: "", json: async () => body };
+  },
+  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+  stamp: (ms) => `T${ms}`,
+  providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
+  STATUS_TEXT: { running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" },
+  state: {
+    me: { providers: ["copilot", "claude", "codex"], model_lists: { listing: ["copilot"] } },
+    tasks: [],
+  },
+  github: { repos: [{ name: "web", slug: "acme/web" }, { name: "api", slug: "acme/api" }, { name: "loose" }] },
+  tracker: { linked: true, tracker: { repo: "ACME/api" } },
+  composerBusy: false,
+  markdownShown: {
+    chat: (text) => sandbox.el("div", { class: "md", text }),
+    note: (text) => sandbox.el("div", { class: "md", text }),
+  },
+  mdPreview: {
+    attach() {},
+    boxOf: (input) => {
+      if (!boxes.has(input)) boxes.set(input, new Element("div"));
+      return boxes.get(input);
+    },
+  },
+  planSuggestions: () => ({ on: (...args) => sandbox.suggested.push(args) }),
+  suggested: [],
+  CHAT_SUGGEST_SOURCES: { peers: true },
+  chatRefs: () => ({ issues: "acme/api" }),
+  // Run task's own picker (ui/models.js), as it lists This agent's models: what it was
+  // asked to list, and what it says was chosen.
+  modelPicker: (prefix) => ({
+    render: (...args) => renders.push([prefix, ...args]),
+    selected: () => ({ model: "gpt-5.5", effort: "high" }),
+  }),
+  openPlanEditor: () => {
+    $("#plan-editor-text").value = $("#composer-input").value;
+    $("#plan-editor").showModal();
+  },
+  renderPlanExplain() {},
+  showStep: (id) => shownSteps.push(id),
+  updateComposer() {},
+  submitComposer: (press) => submits.push(press.key),
+  setTimeout, clearTimeout, console,
+};
+vm.createContext(sandbox);
+vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
+const D = vm.runInContext(`({ developState, developFolders, developProviders, developResult, developMade,
+  developPlanStatus, developBlocked, developKeys, developComposer, developShow, developSend, developRunEdited,
+  onDevelopEvent, loadDevelop, initDevelop })`, sandbox);
+const json = (value) => JSON.parse(JSON.stringify(value));
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Send as"');
+mount(index, "section", 'id="develop-pane"');
+mount(index, "div", 'class="feed develop-feed" id="develop-feed"');
+mount(index, "label", 'for="develop-input"');
+mount(index, "textarea", 'id="develop-input"');
+mount(index, "dialog", 'id="confirm-dialog"');
+const editor = new Element("dialog");
+editor.id = "plan-editor";
+for (const [tag, id, text] of [["textarea", "plan-editor-text"], ["button", "plan-editor-run", "Run plan"],
+  ["button", "plan-editor-schedule", "Schedule…"]]) {
+  const node = new Element(tag);
+  node.id = id;
+  if (text) node.textContent = text;
+  editor.append(node);
+}
+document.body.append(editor);
+mount(index, "div", 'class="plan-editor-develop" id="plan-editor-develop"');
+const composer = new Element("textarea");
+composer.id = "composer-input";
+document.body.append(composer);
+// app.js's own: however the editor closes, its text goes back to the composer (before
+// ui/develop.js puts the composer's own text back, its listener being added later).
+editor.addEventListener("close", () => { composer.value = $("#plan-editor-text").value; });
+const confirmCancel = app.split(/\r?\n/).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
+assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
+vm.runInContext(confirmCancel, sandbox);
+D.initDevelop();
+
+// ---------- the agent's sessions ----------
+const view = (more = {}) => ({
+  id: "s1", title: "Plan the open sub-issues of #811", folder: "api", provider: "copilot", model: "gpt-5.5",
+  effort: "high", created_ms: 100, updated_ms: 200, mode: "on_its_own", messages: [], turn: null, usage: null,
+  waiting: null, ...more,
+});
+const owner = (text, at, more = {}) => ({ role: "owner", text, at_ms: at, ...more });
+const lead = (text, at, more = {}) => ({ role: "lead", text, at_ms: at, ...more });
+const filed = (number, title) => JSON.stringify({
+  repo: "acme/api", number, url: `https://github.com/acme/api/issues/${number}`, title, status: "Ready", problems: [],
+}, null, 2);
+const settings = { settings: { turns_per_day: 200, turn_minutes: 20, tool_calls: 30 }, turns_today: 3 };
+
+// ---------- the helpers ----------
+function helperCases() {
+  // The folders linked to a repository; the tracker's first, whatever its case.
+  assert.deepEqual(json(D.developFolders(sandbox.github.repos, "ACME/API")),
+    { folders: [{ name: "web", slug: "acme/web" }, { name: "api", slug: "acme/api" }], preferred: "api" });
+  assert.equal(D.developFolders(sandbox.github.repos, null).preferred, "web");
+  assert.deepEqual(json(D.developFolders(null, "acme/api")), { folders: [], preferred: "" });
+
+  // Codex tasks get no MCP servers, so no lead tools: it is listed, and why it can't lead.
+  const providers = D.developProviders(["copilot", "codex"]);
+  assert.deepEqual(providers.map((p) => [p.value, p.usable]), [["copilot", true], ["codex", false]]);
+  assert.match(providers[1].why, /lead tools/);
+
+  // A change's result: one made on the lead's own is wrapped in {done, result}; one cut at
+  // its size limit is read by its fields; a request for approval is a sentence.
+  assert.deepEqual(json(D.developResult(JSON.stringify({ done: "filed #5", result: { number: 5, repo: "acme/api" } }))),
+    { number: 5, repo: "acme/api" });
+  const cut = `${filed(12, 'Add "X"').slice(0, -40)}\n…(cut)`;
+  assert.deepEqual(json(D.developResult(cut)),
+    { repo: "acme/api", number: 12, url: "https://github.com/acme/api/issues/12", title: 'Add "X"' });
+  assert.equal(D.developResult("The owner is asked to approve this: file issue \"X\"."), null);
+
+  // What a session made, each once: issues filed and plans run, on its own or approved;
+  // not a failed call, a request, nor another tool's result.
+  const made = D.developMade([
+    owner("File it", 1),
+    lead("Asking", 2, { tools: [{ name: "file_issue", arguments: { title: "A" }, result: "The owner is asked to approve this" }] }),
+    owner("I approved your request", 3, { answers: "r1", tools: [{ name: "file_issue", arguments: { title: "A" }, result: filed(12, "A") }] }),
+    lead("Done", 4, { tools: [
+      { name: "file_issue", arguments: { title: "B" }, result: JSON.stringify({ done: "filed #13", result: JSON.parse(filed(13, "B")) }) },
+      { name: "file_issue", arguments: { title: "C" }, result: "no such parent: #9", error: true },
+      { name: "read_issue", arguments: { number: 12 }, result: filed(12, "A") },
+      { name: "run_plan", arguments: { plan: "…" }, result: JSON.stringify({ done: "ran plan 7", result: { plan: 7, steps: {} } }) },
+      { name: "run_plan", arguments: { plan: "…" }, result: JSON.stringify({ plan: 7 }) },
+    ] }),
+  ]);
+  assert.deepEqual(json(made.issues.map((i) => [i.number, i.title, i.url])), [
+    [12, "A", "https://github.com/acme/api/issues/12"], [13, "B", "https://github.com/acme/api/issues/13"],
+  ]);
+  assert.deepEqual(json(made.plans), [{ plan: 7 }]);
+
+  // A plan's status, from its steps in Tasks.
+  const steps = (...statuses) => statuses.map((status) => ({ plan: 7, status }));
+  assert.equal(D.developPlanStatus(7, steps("done", "waiting")), "running");
+  assert.equal(D.developPlanStatus(7, steps("done", "failed", "cancelled")), "failed");
+  assert.equal(D.developPlanStatus(7, steps("done", "cancelled")), "cancelled");
+  assert.equal(D.developPlanStatus(7, steps("done", "skipped")), "done");
+  assert.equal(D.developPlanStatus(7, [{ plan: 8, status: "done" }]), "gone");
+
+  // Why the owner can't send now, in plain words.
+  const usable = D.developProviders(["copilot"]);
+  const folders = [{ name: "api", slug: "acme/api" }];
+  assert.equal(D.developBlocked({ session: null, folders, providers: usable }), "");
+  assert.match(D.developBlocked({ session: null, folders, providers: D.developProviders(["codex"]) }), /sign this agent in to Copilot or Claude/);
+  assert.match(D.developBlocked({ session: null, folders: [], providers: usable }), /link a repository/);
+  assert.match(D.developBlocked({ session: view({ turn: { status: "Thinking" } }), folders, providers: usable }), /answering/);
+  assert.match(D.developBlocked({ session: view({ waiting: { id: "r1" } }), folders, providers: usable }), /approve or reject/);
+  assert.equal(D.developBlocked({ session: view(), folders: [], providers: [] }), "", "an open session needs neither");
+
+  // A message keeps its key as the session grows.
+  assert.deepEqual(D.developKeys([owner("a", 1), lead("b", 1), lead("c", 1), owner("ok", 2, { answers: "r1" })]),
+    ["owner:1:", "lead:1:", "lead:1::2", "owner:2:r1"]);
+}
+
+// ---------- the pane ----------
+const feed = $("#develop-feed");
+const cards = () => feed.querySelectorAll(".develop-approval");
+const button = (root, text) => root.querySelectorAll("button").find((b) => b.textContent === text);
+
+async function newSessionCases() {
+  // The Develop tab is in the composer's radio group, after Plan.
+  assert.deepEqual(document.querySelectorAll("[data-mode]").map((b) => [b.getAttribute("role"), b.dataset.mode]),
+    [["radio", "chat"], ["radio", "task"], ["radio", "plan"], ["radio", "develop"]]);
+
+  // Hidden until the tab is chosen; then its pane, conversation and text box show.
+  assert.equal(D.developComposer(false), "");
+  assert.ok($("#develop-pane").hidden && feed.hidden && $("#develop-label").hidden);
+  assert.ok(sandbox.mdPreview.boxOf($("#develop-input")).hidden);
+  assert.equal(sandbox.suggested[0][0], $("#develop-input"), "@ and # suggestions, as Chat has");
+
+  routes = {
+    "GET /api/develop/sessions": () => ({ body: { sessions: [], limits: { sessions: 20, messages: 200 } } }),
+    "GET /api/develop/settings": () => ({ body: settings }),
+  };
+  await D.loadDevelop();
+  assert.equal($("#develop-error").textContent, "");
+  assert.equal(D.developComposer(true), "");
+  assert.ok(!$("#develop-pane").hidden && !feed.hidden && !$("#develop-label").hidden);
+  assert.ok(!sandbox.mdPreview.boxOf($("#develop-input")).hidden);
+  assert.equal($("#develop-session").value, "", "a new session");
+  assert.ok($("#develop-delete").hidden);
+  assert.equal(feed.querySelector("h2").textContent, "A new lead session");
+
+  // The lead: This agent, its providers (Codex listed, but not usable), Run task's model
+  // list for This agent, and the tracker's folder.
+  assert.ok(!$("#develop-lead").hidden);
+  assert.equal($("#develop-where").textContent, "This agent");
+  const providers = $("#develop-provider").querySelectorAll("option");
+  assert.deepEqual(providers.map((o) => [o.value, o.disabled]), [["copilot", false], ["claude", false], ["codex", true]]);
+  assert.match(providers[2].textContent, /^Codex \(.*lead tools/);
+  assert.equal($("#develop-provider").value, "copilot");
+  assert.deepEqual(json(renders.at(-1)), json(["develop-", [sandbox.state.me], "copilot", true, true]));
+  assert.deepEqual($("#develop-folder").querySelectorAll("option").map((o) => o.textContent), ["web (acme/web)", "api (acme/api)"]);
+  assert.equal($("#develop-folder").value, "api");
+  $("#develop-provider").value = "claude";
+  await fire($("#develop-provider"), "change");
+  assert.deepEqual(json(renders.at(-1)), json(["develop-", [sandbox.state.me], "claude", true, false]));
+  $("#develop-provider").value = "copilot";
+  await fire($("#develop-provider"), "change");
+  assert.equal($("#develop-usage").textContent,
+    "Turns today: 3 of 200 · each turn at most 30 tool calls and 20 minutes");
+
+  // Ask me first by default; Act on its own applies to the session it starts.
+  const radios = document.querySelectorAll('input[name="develop-mode"]');
+  assert.deepEqual(radios.map((r) => [r.value, r.checked]), [["ask_first", true], ["on_its_own", false]]);
+  radios[1].checked = true;
+  await fire(radios[1], "change");
+  assert.equal(D.developState.newMode, "on_its_own");
+  assert.equal(requests.length, 2, "nothing is saved before the session starts");
+
+  // Enter sends; Shift+Enter is a new line.
+  await fire($("#develop-input"), "keydown", { key: "Enter", shiftKey: true });
+  await fire($("#develop-input"), "keydown", { key: "Enter" });
+  assert.deepEqual(submits, ["Enter"]);
+
+  // The first message starts a session with the lead chosen, then goes to it.
+  const asked = owner("Plan the open sub-issues of #811", 210);
+  const turn = { id: 1, status: "Thinking", started_ms: 220, activity: { tool_calls: 2, idle_secs: 3 } };
+  routes = {
+    "POST /api/develop/sessions": () => ({ body: view() }),
+    "POST /api/develop/sessions/s1/messages": () => ({ body: view({ messages: [asked], turn }) }),
+  };
+  requests.length = 0;
+  await D.developSend("Plan the open sub-issues of #811");
+  assert.deepEqual(requests.map((r) => [r.method, r.path, r.body]), [
+    ["POST", "/api/develop/sessions", { folder: "api", provider: "copilot", model: "gpt-5.5", effort: "high", mode: "on_its_own" }],
+    ["POST", "/api/develop/sessions/s1/messages", { text: "Plan the open sub-issues of #811" }],
+  ]);
+  assert.equal($("#develop-session").value, "s1");
+  assert.match($("#develop-session").querySelectorAll("option")[1].textContent, /^Plan the open sub-issues of #811 · T200 · answering$/);
+  assert.ok($("#develop-lead").hidden, "an open session shows its lead in a line");
+  assert.equal($("#develop-summary").textContent, "This agent · Copilot · gpt-5.5 · high reasoning · reads api");
+  assert.match($("#develop-mode-now").textContent, /acts on its own/);
+  assert.equal(feed.children.length, 1);
+  assert.match(feed.children[0].className, /\bself\b/);
+  assert.equal(feed.children[0].querySelector(".md").textContent, "Plan the open sub-issues of #811");
+
+  // The running turn shows live, as a task does, with Cancel turn; Send waits.
+  assert.equal($("#develop-turn-status").textContent, "Lead: Thinking");
+  assert.equal($("#develop-turn-status").getAttribute("role"), "status");
+  assert.equal($("#develop-turn-since").textContent, "since T220");
+  assert.ok(!$("#develop-turn-spinner").hidden && !$("#develop-cancel").hidden);
+  assert.equal($("#develop-turn-activity").textContent, "2 tool calls · active 3\u00a0s ago");
+  assert.match(D.developComposer(true), /The lead is answering/);
+  assert.match($("#develop-why").textContent, /The lead is answering/);
+  const first = feed.children[0];
+  requests.length = 0;
+  D.onDevelopEvent({ type: "develop", session: "s1", turn: { ...turn, status: "Reading issue #811" } });
+  assert.equal($("#develop-turn-status").textContent, "Lead: Reading issue #811");
+  assert.equal(requests.length, 0, "a turn's status needs no request");
+  assert.equal(feed.children[0], first, "the conversation isn't drawn again");
+
+  // Cancel turn says so while it runs, then the turn's end shows.
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  routes = {
+    "POST /api/develop/sessions/s1/cancel": () => ({
+      body: view({ messages: [asked, lead("", 230, { ended: "cancelled" })] }),
+    }),
+  };
+  const cancelling = fire($("#develop-cancel"), "click");
+  await tick();
+  assert.equal($("#develop-cancel").textContent, "Cancelling…");
+  assert.ok($("#develop-cancel").disabled);
+  open();
+  await cancelling;
+  gate = Promise.resolve();
+  assert.ok($("#develop-cancel").hidden && $("#develop-turn-spinner").hidden);
+  assert.equal($("#develop-turn-status").textContent, "");
+  assert.equal(feed.children.length, 2);
+  assert.equal(feed.children[0], first, "the earlier message stays as it was");
+  assert.equal(feed.children[1].querySelector(".badge").textContent, "Cancelled");
+  assert.equal(D.developComposer(true), "");
+  assert.equal(document.activeElement, $("#develop-input"));
+}
+
+async function approvalCases() {
+  // Switching the session to Ask me first is saved at once.
+  routes = {
+    "POST /api/develop/sessions/s1/mode": (r) => {
+      assert.deepEqual(r.body, { mode: "ask_first" });
+      return { body: view({ mode: "ask_first", messages: D.developState.open.messages }) };
+    },
+  };
+  const radios = document.querySelectorAll('input[name="develop-mode"]');
+  radios[0].checked = true;
+  await fire(radios[0], "change");
+  assert.match($("#develop-mode-now").textContent, /asks you first/);
+
+  // The lead asks to file an issue: its card shows what it is; Send waits for the answer.
+  const request = {
+    id: "r1", tool: "file_issue", state: "waiting", summary: "file issue \"Add X\"",
+    arguments: { title: "Add X", body: "Done when X is there", kind: "feature", parent: 811, labels: ["ui", "lead"] },
+  };
+  const before = D.developState.open.messages;
+  const asking = lead("I'll file it.", 300, { approval: request, tools: [{ name: "file_issue", arguments: request.arguments, result: "The owner is asked to approve this" }] });
+  D.developShow(view({ mode: "ask_first", messages: [...before, asking], waiting: request }));
+  assert.ok(!$("#develop-waiting").hidden, "the tab says a session needs you");
+  assert.match($("#develop-session").querySelectorAll("option")[1].textContent, /needs your approval$/);
+  assert.match(D.developComposer(true), /approve or reject it first/);
+  const [card] = cards();
+  assert.equal(card.getAttribute("role"), "group");
+  assert.equal(card.querySelector("h3").textContent, "Waiting for your approval: File an issue");
+  assert.equal(card.getAttribute("aria-labelledby"), card.querySelector("h3").id);
+  assert.deepEqual(card.querySelectorAll("dd").map((d) => d.textContent), ["Add X", "feature", "#811", "ui, lead"]);
+  assert.equal(card.querySelector(".develop-issue-body").textContent, "Done when X is there");
+  assert.equal(feed.querySelector(".develop-tools summary").textContent, "1 tool call");
+  assert.deepEqual(card.querySelectorAll(".develop-actions")[1].children.map((b) => b.textContent), ["Reject…", "Approve"],
+    "the primary button on the right; no Edit for an issue");
+
+  // Reject… opens its note; a refusal shows inline in the agent's words and keeps the note.
+  await fire(button(card, "Reject…"), "click");
+  const note = card.querySelector("textarea");
+  assert.ok(!card.querySelector(".develop-reject").hidden);
+  assert.equal(button(card, "Reject…").getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, note);
+  assert.equal(card.querySelector(`label[for="${note.id}"]`).textContent, "Note for the lead (optional)");
+  note.value = "  Use the tasks repository  ";
+  routes = { "POST /api/develop/approvals/r1": () => ({ status: 400, body: { error: "the agent is busy: try again" } }) };
+  await fire(button(card, "Reject"), "click");
+  const error = card.querySelector(".form-error");
+  assert.equal(error.textContent, "the agent is busy: try again");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.ok(card.querySelectorAll("button").every((b) => !b.disabled));
+  assert.equal(note.value, "  Use the tasks repository  ");
+  assert.equal(document.activeElement, button(card, "Reject"));
+
+  // Rejected with the note: the card says so, and the note goes back to the lead.
+  const rejected = { ...request, state: "rejected", note: "Use the tasks repository", decided_ms: 310, outcome: "Nothing was changed." };
+  const told = owner("I rejected your request. My note: Use the tasks repository", 310, { answers: "r1" });
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  routes = {
+    "POST /api/develop/approvals/r1": (r) => {
+      assert.deepEqual(r.body, { approve: false, note: "Use the tasks repository" });
+      return { body: { outcome: "rejected", session: view({ mode: "ask_first", messages: [...before, { ...asking, approval: rejected }, told] }) } };
+    },
+  };
+  const rejecting = fire(button(card, "Reject"), "click");
+  await tick();
+  assert.ok(button(card, "Rejecting…").disabled, "it says so while it runs");
+  assert.ok(button(card, "Approve").disabled);
+  open();
+  await rejecting;
+  gate = Promise.resolve();
+  const [done] = cards();
+  assert.equal(done.querySelector("h3").textContent, "Rejected: File an issue");
+  assert.equal(done.querySelector("button"), null, "nothing left to answer");
+  assert.match(done.textContent, /You rejected it · T310/);
+  assert.match(done.textContent, /Your note: Use the tasks repository/);
+  assert.equal(toasts.at(-1), "Rejected: the lead is told, with your note");
+  assert.equal(document.activeElement, $("#develop-input"));
+  assert.ok($("#develop-waiting").hidden);
+
+  // Approved: the issue is filed; What it made links it to GitHub, with its state.
+  const again = { ...request, id: "r2" };
+  const asked = lead("Filing it in acme/api.", 320, { approval: again });
+  const base = D.developState.open.messages;
+  D.developShow(view({ mode: "ask_first", messages: [...base, asked], waiting: again }));
+  const card2 = cards()[1];
+  routes = {
+    "POST /api/develop/approvals/r2": (r) => {
+      assert.deepEqual(r.body, { approve: true });
+      const approved = owner("I approved your request.", 330, { answers: "r2", tools: [{ name: "file_issue", arguments: again.arguments, result: filed(812, "Add X") }] });
+      return { body: {
+        outcome: "approved", next_turn: "the lead's turns today are used up (200)",
+        session: view({ mode: "ask_first", messages: [...base, { ...asked, approval: { ...again, state: "approved", decided_ms: 330 } }, approved] }),
+      } };
+    },
+    "GET /api/tracker/issues/812?repo=acme%2Fapi": () => ({ body: { repo: "acme/api", issue: { number: 812, open: true } } }),
+  };
+  await fire(button(card2, "Approve"), "click");
+  assert.equal(cards()[1].querySelector("h3").textContent, "Approved: File an issue");
+  assert.equal($("#develop-error").textContent, "The lead couldn't answer: the lead's turns today are used up (200)");
+  await tick();
+  assert.ok(!$("#develop-made").hidden);
+  const chip = $("#develop-made-list").children[0];
+  const link = chip.querySelector("a");
+  assert.equal(link.textContent, "#812");
+  assert.equal(link.getAttribute("href"), "https://github.com/acme/api/issues/812");
+  assert.equal(link.getAttribute("aria-label"), "Issue #812, Add X, on GitHub (opens a new tab)");
+  assert.equal(chip.querySelector(".badge").textContent, "open");
+  assert.equal(feed.querySelectorAll(".develop-tools summary").at(-1).textContent, "What was done");
+}
+
+async function planCases() {
+  // The lead asks to run a plan: its text, and its check's problems (asked once).
+  const plan = "kind: code\neffort: high\n\nwork @web Add X\n";
+  const request = { id: "r3", tool: "run_plan", state: "waiting", summary: "run a plan", arguments: { plan } };
+  const base = D.developState.open.messages;
+  const asking = lead("Here is the plan.", 400, { approval: request });
+  routes = {
+    "POST /api/plans/check": (r) => {
+      assert.deepEqual(r.body, { text: plan });
+      return { body: { ok: true, problems: [{ error: false, step: "a", message: "peer web is offline" }] } };
+    },
+  };
+  requests.length = 0;
+  D.developShow(view({ mode: "ask_first", messages: [...base, asking], waiting: request }));
+  await tick();
+  const card = cards().at(-1);
+  assert.equal(card.querySelector("h3").textContent, "Waiting for your approval: Run a plan");
+  assert.equal(card.querySelector("pre.develop-plan").textContent, plan);
+  assert.match(card.querySelector(".plan-problems").textContent, /Its check found warnings:Warning \(step a\): peer web is offline/);
+  D.developShow(view({ mode: "ask_first", messages: [...base, asking], waiting: request, title: "Renamed" }));
+  D.developState.drawn.clear();
+  D.developShow(view({ mode: "ask_first", messages: [...base, asking], waiting: request }));
+  await tick();
+  assert.equal(requests.filter((r) => r.path === "/api/plans/check").length, 1, "checked once");
+  assert.deepEqual(cards().at(-1).querySelectorAll(".develop-actions").at(-1).children.map((b) => b.textContent),
+    ["Reject…", "Edit plan", "Approve"]);
+
+  // Edit plan opens the plan editor with its text; its Run approves the request.
+  composer.value = "my own draft";
+  const edit = button(cards().at(-1), "Edit plan");
+  edit.focus();
+  await fire(edit, "click");
+  assert.ok(editor.open);
+  assert.equal($("#plan-editor-text").value, plan);
+  assert.ok(!$("#plan-editor-develop").hidden);
+  assert.equal($("#plan-editor-run").textContent, "Approve and run plan");
+  assert.ok($("#plan-editor-schedule").hidden, "Schedule doesn't answer the lead");
+
+  // Closed without running: nothing is sent, the composer and the editor are as they were.
+  editor.close();
+  assert.equal(composer.value, "my own draft");
+  assert.equal($("#plan-editor-run").textContent, "Run plan");
+  assert.ok(!$("#plan-editor-schedule").hidden && $("#plan-editor-develop").hidden);
+  assert.equal(document.activeElement, edit, "focus goes back to Edit plan");
+  assert.equal(requests.filter((r) => r.path === "/api/plans").length, 0);
+
+  // Edited and run: a refusal shows in the editor, which stays open with the edited text.
+  await fire(edit, "click");
+  const edited = `${plan}work @api Add Y\n`;
+  $("#plan-editor-text").value = edited;
+  routes = { "POST /api/plans": () => ({ status: 400, body: { error: "the request was answered already" } }) };
+  await D.developRunEdited();
+  assert.equal($("#plan-editor-develop-error").textContent, "the request was answered already");
+  assert.ok(editor.open);
+  assert.equal($("#plan-editor-text").value, edited);
+  assert.equal($("#plan-editor-run").textContent, "Approve and run plan");
+  assert.ok(!$("#plan-editor-run").disabled);
+
+  // Then run: the plan as edited approves the request; the session shows what it ran.
+  const ran = owner("I edited your plan and ran it.", 410, { answers: "r3", tools: [{ name: "run_plan", arguments: { plan: edited }, result: JSON.stringify({ plan: 9, steps: { a: 1, b: 2 } }) }] });
+  routes = {
+    "POST /api/plans": (r) => {
+      assert.deepEqual(r.body, { text: edited, develop_approval: "r3" });
+      return { body: { plan: 9, steps: { a: 1, b: 2 }, develop: "s1" } };
+    },
+    "GET /api/develop/sessions/s1": () => ({
+      body: view({ mode: "ask_first", messages: [...base, { ...asking, approval: { ...request, state: "approved" } }, ran] }),
+    }),
+  };
+  sandbox.state.tasks = [{ id: 1, plan: 9, status: "done" }, { id: 2, plan: 9, status: "running" }];
+  await D.developRunEdited();
+  assert.ok(!editor.open);
+  assert.equal(composer.value, "my own draft", "the composer gets its own text back");
+  assert.equal($("#plan-editor-run").textContent, "Run plan");
+  assert.equal(toasts.at(-1), "Plan 9 started: 2 steps. The lead's request is approved.");
+  assert.equal(cards().at(-1).querySelector("h3").textContent, "Approved: Run a plan");
+  assert.equal(document.activeElement, $("#develop-input"), "Edit plan is gone: focus goes to the message box");
+
+  // What it made: the plan, with its status in Tasks, showing its card there.
+  const chip = $("#develop-made-list").children.at(-1);
+  assert.equal(chip.querySelector(".status").textContent, "Running");
+  const planCard = new Element("li");
+  planCard.id = "plan-9";
+  document.body.append(planCard);
+  await fire(button(chip, "Plan 9"), "click");
+  assert.equal(document.activeElement, planCard);
+  sandbox.state.tasks = [];
+  vm.runInContext("renderDevelopMade()", sandbox);
+  assert.equal($("#develop-made-list").children.at(-1).textContent, "Plan 9cleared from Tasks");
+}
+
+async function cancelTaskAndDeleteCases() {
+  // A request to cancel a task names it, with a way to its card in Tasks.
+  const task = new Element("li");
+  task.setAttribute("data-task", "4");
+  document.body.append(task);
+  const request = { id: "r4", tool: "cancel_task", state: "waiting", summary: "cancel task 4", arguments: { task_id: 4 } };
+  D.developShow(view({ mode: "ask_first", messages: [...D.developState.open.messages, lead("Cancelling it.", 500, { approval: request })], waiting: request }));
+  const card = cards().at(-1);
+  assert.equal(card.querySelector("h3").textContent, "Waiting for your approval: Cancel a task");
+  assert.match(card.textContent, /Cancel task 4/);
+  await fire(button(card, "Show it in Tasks"), "click");
+  assert.deepEqual(shownSteps, [4]);
+
+  // A request the lead moved on from (its turn ended) can't be answered any more.
+  D.developShow(view({ mode: "ask_first", messages: D.developState.open.messages, waiting: null }));
+  assert.match(cards().at(-1).textContent, /No longer asked/);
+  assert.equal(button(cards().at(-1), "Approve"), undefined);
+
+  // Delete session asks first, then goes back to a new session.
+  routes = { "DELETE /api/develop/sessions/s1": () => ({ body: { deleted: true } }) };
+  const deleting = fire($("#develop-delete"), "click");
+  const dialog = $("#confirm-dialog");
+  assert.ok(dialog.open);
+  assert.equal($("#confirm-h").textContent, "Delete this session?");
+  dialog.returnValue = "ok";
+  dialog.close();
+  await deleting;
+  assert.equal($("#develop-session").value, "");
+  assert.equal($("#develop-session").querySelectorAll("option").length, 1);
+  assert.equal(feed.querySelector("h2").textContent, "A new lead session");
+  assert.ok($("#develop-made").hidden);
+  assert.equal(toasts.at(-1), "Session deleted");
+  assert.equal(document.activeElement, $("#develop-session"));
+
+  // Another session's change reloads the list; the latest 20 show, latest first.
+  routes = {
+    "GET /api/develop/sessions": () => ({ body: { sessions: [
+      { id: "a", title: "Older", updated_ms: 50, waiting: false, running: false },
+      { id: "b", title: "", updated_ms: 90, waiting: true, running: false },
+    ], limits: {} } }),
+    "GET /api/develop/settings": () => ({ body: settings }),
+  };
+  D.onDevelopEvent({ type: "develop", session: "b" });
+  await tick();
+  await tick();
+  assert.deepEqual($("#develop-session").querySelectorAll("option").map((o) => o.textContent),
+    ["New session", "Untitled · T90 · needs your approval", "Older · T50"]);
+  assert.equal($("#develop-session").value, "", "the open (new) session stays open");
+}
+
+function wiringCases() {
+  // app.js shows the pane with the tab, sends through it, and hands it live updates and the
+  // plan editor's Run while it edits a lead's plan.
+  assert.match(take("updateComposer"), /const developWhy = developComposer\(developing\);/);
+  assert.match(take("updateComposer"), /Boolean\(developWhy\)/);
+  assert.match(take("submitComposer"), /else if \(developing\) \{\s*await developSend\(text\);/);
+  assert.match(app, /msg\.type === "develop" && typeof onDevelopEvent === "function"\) onDevelopEvent\(msg\)/);
+  assert.match(take("loadState"), /loadDevelop\(\)/);
+  assert.match(app, /if \(developState\.editing\) \{\s*developRunEdited\(\);\s*return;\s*\}/);
+  assert.match(app, /guardDialog\(\$\(id\)\);\r?\n\s+initDevelop\(\);/, "after app.js's own editor close listener");
+  for (const id of ["develop-error", "plan-editor-develop-error"]) {
+    assert.match(index, new RegExp(`class="form-error" id="${id}" role="alert"`));
+  }
+  assert.match(index, /<label for="develop-folder">Folder<\/label>/);
+  assert.match(index, /value="ask_first" checked/);
+}
+
+(async () => {
+  helperCases();
+  await newSessionCases();
+  await approvalCases();
+  await planCases();
+  await cancelTaskAndDeleteCases();
+  wiringCases();
+  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing and what it made");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

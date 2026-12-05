@@ -2253,9 +2253,10 @@ function taskNode(t, planGoing = false) {
     : t.step
       ? `Step ${t.step} · ${stepLabel()} → ${t.target}`
       : `#${t.id} · ${runs(providerLabel(t.provider))} → ${t.target}${t.squad ? ` · #${t.squad}` : ""}`;
-  // Started by another agent (over MCP or A2A), not in this UI; or a step of a team
-  // run this agent leads for a peer.
-  const via = t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
+  // Started by another agent (over MCP or A2A) or a lead session, not in this UI; or a
+  // step of a team run this agent leads for a peer.
+  const via = t.via === "Develop" ? " · asked by a lead session"
+    : t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
   // A task the agent stopped in the middle (it restarted since) has no end time.
   // A step that waits (see shownStatus) has been under way that long, not running.
   const status = shownStatus(t);
@@ -2554,6 +2555,8 @@ function renderTasks() {
     document.getElementById(`peer-load-${p.id}`)?.replaceWith(loadBadge(p));
   }
   renderSquads();
+  // A lead session's plan chips show their plan's status (ui/develop.js).
+  if (typeof renderDevelopMade === "function") renderDevelopMade();
 }
 async function clearTasks() {
   const ok = await confirmDialog({
@@ -6769,9 +6772,10 @@ function updateComposer() {
   const asking = chatting && chat.active === "ask";
   const task = state.mode === "task";
   const plan = state.mode === "plan";
+  const developing = state.mode === "develop";
   const input = $("#composer-input");
-  input.hidden = chatting;
-  $("#composer-label").hidden = chatting;
+  input.hidden = chatting || developing;
+  $("#composer-label").hidden = chatting || developing;
   $("#chat-label").hidden = !chatting;
   $("#chat-label").textContent = asking ? "Question" : "Message";
   const chatInput = $("#chat-input");
@@ -6793,9 +6797,11 @@ function updateComposer() {
   const showPrivate = chatting && !asking && chat.active !== "all" && !authLost;
   const showing = !$("#private-feed").hidden;
   $("#private-feed").hidden = !showPrivate;
-  $("#feed").hidden = showPrivate || !$("#ask-feed").hidden;
+  $("#feed").hidden = showPrivate || !$("#ask-feed").hidden || developing;
   if (showPrivate && !showing) renderPrivateFeed(true);
   if (!showPrivate && showing) $("#feed").scrollTop = $("#feed").scrollHeight;
+  // The Develop tab's pane, conversation and text box (ui/develop.js), and why it can't send.
+  const developWhy = developComposer(developing);
   for (const button of document.querySelectorAll("[data-mode]")) button.disabled = composerBusy || authLost;
   const noProviders = task && !availableProviders().length;
   $("#task-opts").hidden = !task;
@@ -6819,7 +6825,7 @@ function updateComposer() {
   if (!asking) {
     $("#send-btn").querySelector("span").textContent = plan ? "Run plan" : task ? "Run"
       : composerBusy ? "Sending…" : "Send";
-    $("#send-btn").disabled = authLost || composerBusy || noProviders || (task && !$("#target").value);
+    $("#send-btn").disabled = authLost || composerBusy || noProviders || (task && !$("#target").value) || Boolean(developWhy);
   }
   if (chatting) {
     renderChatPicker();
@@ -6837,7 +6843,8 @@ function updateComposer() {
 async function submitComposer(e) {
   e?.preventDefault();
   const chatting = state.mode === "chat";
-  const input = $(chatting ? "#chat-input" : "#composer-input");
+  const developing = state.mode === "develop";
+  const input = $(chatting ? "#chat-input" : developing ? "#develop-input" : "#composer-input");
   const text = input.value.trim();
   if (!text || composerBusy || $("#send-btn").disabled) return;
   // An existing issue chosen without its number: the choice asks for it.
@@ -6900,6 +6907,8 @@ async function submitComposer(e) {
           return;
         }
       }
+    } else if (developing) {
+      await developSend(text);
     } else if (state.mode === "plan") {
       if (!(await checkPlan(text))) {
         toast("Fix the plan's errors first (listed under the plan)", "error");
@@ -6933,6 +6942,7 @@ async function submitComposer(e) {
     input.value = "";
   } catch (err) {
     if (chatting) $("#chat-error").textContent = err.message;
+    else if (developing) $("#develop-error").textContent = err.message;
     else toast(err.message, "error");
   } finally {
     composerBusy = false;
@@ -7323,7 +7333,7 @@ async function copyInviteCommand() {
 
 // ---------- live updates ----------
 function hasUnsavedText() {
-  if ($("#chat-input").value || $("#composer-input").value) return true;
+  if ($("#chat-input").value || $("#composer-input").value || $("#develop-input")?.value) return true;
   // The text box, not the copy stored when switching away, owns the active draft.
   for (const [conversation, text] of chat.drafts) if (conversation !== chat.active && text) return true;
   return Array.from(document.querySelectorAll("dialog[open] :is(input, textarea)")).some(({ type, value }) =>
@@ -7386,7 +7396,8 @@ async function loadState() {
   renderApprovals();
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
-    typeof loadStandin === "function" ? loadStandin() : null]);
+    typeof loadStandin === "function" ? loadStandin() : null,
+    typeof loadDevelop === "function" ? loadDevelop() : null]);
 }
 
 let events = null;
@@ -7428,6 +7439,7 @@ function connectEvents() {
     else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
     else if (msg.type === "invites") loadInvites();
     else if (msg.type === "factory") onFactoryEvent(msg);
+    else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
     else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
     else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
     else if (msg.type === "approvals") {
@@ -7535,7 +7547,10 @@ function init() {
     }
     renderTaskOptions();
     // Keyboard users stay in the switch (arrow keys); mouse users go straight to typing.
-    if (!viaKeyboard) $(state.mode === "chat" ? "#chat-input" : "#composer-input").focus();
+    if (!viaKeyboard) {
+      $(state.mode === "chat" ? "#chat-input" : state.mode === "develop" ? "#develop-input" : "#composer-input").focus();
+    }
+    if (state.mode === "develop") developShown();
   });
   for (const b of document.querySelectorAll("[data-mode]")) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
   radioGroup($("#feed-filter"), (btn) => setFeedShow(btn.dataset.feedShow));
@@ -7749,6 +7764,11 @@ function init() {
   });
   $("#plan-editor-run").addEventListener("click", () => {
     if (!planBuilder.ready() || !editorTrack.ready()) return;
+    // A lead's plan opened from its approval card: running it approves the request.
+    if (developState.editing) {
+      developRunEdited();
+      return;
+    }
     editorToComposer();
     $("#plan-editor").close();
     submitComposer();
@@ -7766,6 +7786,7 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog"]) guardDialog($(id));
+  initDevelop();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();

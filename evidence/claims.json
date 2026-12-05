@@ -4223,6 +4223,77 @@
       ]
     },
     {
+      "id": "LEAD-1",
+      "area": "lead sessions",
+      "claim": "The owner starts lead sessions on this agent through the token-protected web UI API (GET/POST /api/develop/sessions, GET/DELETE /api/develop/sessions/{id}): each in a folder this agent shares that is a Git repository with a commit, with a provider this agent runs that can use MCP servers (Codex is refused), and an optional model and reasoning effort checked like a task's. Sessions are kept in the profile's develop folder, one owner-only file each written atomically under a lock, listed the latest changed first. An agent keeps at most 20 sessions of at most 200 messages each; a message is at most 20,000 characters; an answer is cut to 40,000 and each lead tool result kept with it to 4,000; requests beyond a limit are refused in plain words.",
+      "tests": [
+        "lib::develop::a_session_is_kept_in_an_owner_only_file_and_listed_newest_first",
+        "lib::develop::sessions_and_their_messages_are_limited",
+        "lib::ui::develop::a_lead_session_needs_a_shared_git_folder_and_a_provider_that_takes_mcp"
+      ]
+    },
+    {
+      "id": "LEAD-2",
+      "area": "lead sessions",
+      "claim": "A lead's turn gets the conversation so far cut to a size limit: the oldest messages are left out first, the newest that fit are kept whole and in order, and a note says how many earlier messages were left out. The lead's own earlier answers come back to it as external content.",
+      "tests": [
+        "lib::develop::the_conversation_leaves_out_the_oldest_messages_first_and_says_so"
+      ]
+    },
+    {
+      "id": "LEAD-3",
+      "area": "lead sessions",
+      "claim": "POST /api/develop/sessions/{id}/messages runs one lead turn at a time: a task for this agent's executor with the session's provider, model and effort, skills/lead.md as its instructions, read-only, in a worktree of the session's folder at its default branch fetched first, with live status while it runs. Its only tools are the lead tools (state, board_items, read_issue, read_pull_request, get_run, lessons): an MCP server on this agent's loopback address for that turn alone, reached with a per-turn bearer token kept only in memory; the web UI's token, a browser Origin and the turn's token after the turn ends are refused. What a tool returns reaches the model as external content with secrets redacted, a tool's failure is a tool error, and the answer is saved with the tools it called.",
+      "tests": [
+        "lib::ui::develop::a_turn_answers_with_the_read_tools_as_external_content_and_its_token_ends_with_it"
+      ]
+    },
+    {
+      "id": "LEAD-4",
+      "area": "lead sessions",
+      "claim": "POST /api/develop/sessions/{id}/cancel stops a lead's running turn: its task is aborted, its lead tools and their token are refused from then on, and the session records the turn as cancelled with the tools it had called. Cancelling when no turn runs is refused.",
+      "tests": [
+        "lib::ui::develop::the_owner_cancels_a_running_turn_and_its_token_is_refused"
+      ]
+    },
+    {
+      "id": "LEAD-5",
+      "area": "lead sessions",
+      "claim": "The lead's file_issue tool files an issue in the tracker this agent links, with its kind's label (bug, feature or task) and issue type and any labels it names, as a sub-issue of the parent it names and with the board's ready status (To do); a parent that doesn't exist is refused before anything is filed.",
+      "tests": [
+        "lib::tracker::a_filed_issue_gets_its_kinds_label_and_type_its_parent_and_ready_on_the_board"
+      ]
+    },
+    {
+      "id": "LEAD-6",
+      "area": "lead sessions",
+      "claim": "While a lead session asks first (the default), a change tool call (file_issue, run_plan, cancel_task) makes no change: it ends the turn with one request for approval, and the session takes no new message until the owner answers it with POST /api/develop/approvals/{id}. Approving makes the change; rejecting makes none and keeps the owner's note; either way the outcome goes back to the lead as its next turn, an unknown request is 404 and an answered one is refused. Editing the plan in the plan editor and running it from there (POST /api/plans with develop_approval) approves it with the edited plan. run_plan checks the plan first and refuses it with its errors, so the lead can fix it with check_plan. A session set to act on its own makes its change at once. Each change made or failed is in the activity feed and the agent's audit log as \"Develop: ...\" naming the session, and the tasks of a plan the lead ran are marked as asked by a lead session.",
+      "tests": [
+        "lib::ui::develop::an_issue_is_filed_after_the_owner_approves_it_and_is_in_the_feed_and_audit",
+        "lib::ui::develop::a_plan_refused_by_its_check_is_fixed_approved_and_run",
+        "lib::ui::develop::a_rejection_with_a_note_goes_back_to_the_lead_as_its_next_turn",
+        "lib::ui::develop::a_lead_on_its_own_makes_its_change_at_once",
+        "lib::ui::develop::editing_and_running_the_plan_in_the_plan_editor_approves_it"
+      ]
+    },
+    {
+      "id": "LEAD-7",
+      "area": "lead sessions",
+      "claim": "The lead's budgets, per profile and settable through GET/POST /api/develop/settings within checked bounds: at most 30 tool calls a turn (later calls are refused as tool errors and not recorded), 200 turns a day (UTC) for all sessions (a message past it is refused), and a 20-minute turn (a longer turn is stopped and the session says so). Each answer keeps the model's usage and a session shows the sum of its turns.",
+      "tests": [
+        "lib::develop::the_leads_turns_a_day_are_limited_and_its_settings_checked",
+        "lib::ui::develop::the_leads_budgets_limit_tool_calls_turns_and_time"
+      ]
+    },
+    {
+      "id": "LEAD-8",
+      "area": "web ui",
+      "claim": "The composer's Develop tab, after Plan in its radio group, runs lead sessions from the page (ui/develop.js). A new session's lead runs on This agent with a provider it is signed in to (Codex is listed but can't be chosen, saying why), Run task's model and reasoning lists for This agent, and a folder this agent shares that is linked to a repository (the tracker's by default); its changes ask first by default or act on its own, saved at once for an open session. The first message starts the session with those choices. The conversation shows the owner's and the lead's messages as Markdown with the tools each turn called, drawn again only where it changed; the running turn shows its live status, activity and Cancel turn, and Send says why it waits while a turn runs or a request waits. Each change the lead asks for is a card saying what it is (an issue's title, kind, parent, labels and body; a plan's text and its check's problems; the task to cancel), with Approve, Reject with an optional note, and for a plan Edit plan, which opens the plan editor with its text: its Run (Approve and run plan) approves the request with the edited plan, and closing it gives the composer its own text back. Answer buttons say so while they run, an error shows inline in the agent's words keeping the note, and focus goes to the message box. What the session made shows as chips: its issues linking to GitHub with their state, its plans with their status in Tasks, showing their card. Sessions are listed latest first, saying which needs the owner (as the tab does), and Delete session asks first.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
       "id": "MACHINE-RESOURCES-1",
       "area": "squads",
       "claim": "A worker's machine report adds its resources as numbers only, never paths or host names, measured at most every 30 seconds: logical processors, processor use averaged over a minute, total and available memory, free and total space on the volume of the Proofkin home and on each other volume holding the agent's worktrees, and the size of its worktrees with their build caches (measured at most every 10 minutes). The fields are optional: an older agent parses a report with them, and a report without them parses and shows as 'resources not reported' in the web UI's Peers list and /peers. A peer's task doesn't start while available memory is under the memory floor (the larger of 10% of total and 2 GiB) or free disk under the disk floor (the larger of 10% and 10 GiB); a check that needs a check slot waits for the same floors and while the processors are over 90% busy over a minute. Each waits next in line saying why in its live progress ('waiting for memory: 1.4 GiB available, the floor is 2 GiB'), and starts when that clears. Waits that hold no slot (pull request steps waiting for GitHub, sign-offs, team waits) are not held back (issue #977).",
