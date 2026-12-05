@@ -4820,6 +4820,146 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 | `kb import workiq` writes nothing | Every result was withheld because Work IQ didn't mark it `allowed`; try another query. |
 | `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |
 
+## Develop: lead sessions
+
+A lead session is a conversation with a lead: a model on this agent that reads what you
+and your project are doing, answers your questions about it, and does the work you ask
+for by filing issues and running plans, with your approval. Ask it things like "add X",
+"why is PR #N failing?" or "plan the open sub-issues of #811".
+
+### The Develop tab
+
+Choose **Develop** in the composer, after **Plan** (the arrow keys move between the tabs).
+The pane above the text box has:
+
+- **Session**: **New session**, or one of the latest 20 sessions (title and time; one that
+  waits for you says "needs your approval", and so does the tab). **Delete session…** asks
+  first; the issues and plans it made stay.
+- **Lead**, for a new session: **Runs on** (**This agent**), **Provider** (those this agent
+  is signed in to; Codex is listed but can't be chosen, because its tasks can't use the lead
+  tools), **Model** and **Reasoning** as **Run task** lists them for This agent, and
+  **Folder**: a folder this agent shares that is linked to a repository, the tracker's
+  repository by default. An open session shows these in a line instead.
+- **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
+  running plans and cancelling tasks. For an open session it is saved at once and applies
+  from the lead's next turn.
+- **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
+  and the plans it ran (their status in Tasks; the chip shows the plan's card there).
+- **The running turn**: what the lead does now, since when and its activity, as a task
+  shows them, with **Cancel turn**; and what the session's turns used, with today's turns
+  and the budgets.
+
+The conversation takes the feed's place: your messages and the lead's answers in Markdown,
+each answer with the lead tools it called, folded. The text box has **@** and **#**
+suggestions and **Write / Preview**, as Chat has; Enter sends, Shift+Enter starts a new
+line. The first message starts the session with the lead you chose. Send waits, saying why,
+while a turn runs or a request waits for your answer.
+
+Each change the lead asks for is a card in the conversation saying what it is: an issue's
+title, kind, parent, labels and body; a plan's text with its check's problems and warnings;
+or the task to cancel, with a way to its card in Tasks. Its buttons:
+
+- **Approve** makes the change.
+- **Reject…** opens a note for the lead (optional), then **Reject**.
+- **Edit plan**, for a plan: opens the plan editor with its text. Its **Approve and run
+  plan** runs the plan as you edited it, which approves the request; closing the editor
+  without running it changes nothing, and the composer gets its own text back.
+
+Either way, the outcome goes back to the lead as its next turn. A button says so while it
+runs ("Approving…"), an error shows under the card in the agent's words and keeps your
+note, and focus goes back to the text box. The pane follows
+[docs/ux-guidelines.md](docs/ux-guidelines.md): every control has a label, the
+conversation is a log and the turn's status a polite status that screen readers announce,
+cards are named groups, errors are alerts, and its colors are the theme's, in both themes.
+
+### The API
+
+The web UI's API has the routes, for the owner only: they need the web UI's token like
+the rest of it, with the same request checks as its other POST routes.
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/develop/sessions` | Lists the sessions, the latest changed first, with the limits. |
+| `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?}`, `mode` being `ask_first` (the default) or `on_its_own`. |
+| `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`). |
+| `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it. |
+| `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
+| `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
+| `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`. The outcome goes back to the lead as its next turn. |
+| `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
+| `POST /api/develop/settings` | Sets the budgets: `{"turns_per_day", "turn_minutes", "tool_calls"}`. The page doesn't change them. |
+| `POST /api/plans` with `"develop_approval": "{id}"` | Runs a plan the lead asked to run, as you edited it in the plan editor; that approves the request. |
+
+Live updates come on the page's event stream as `{"type": "develop", "session"}`, with
+the running turn's status as `turn`.
+
+### How a lead works
+
+- **Where it reads**: a session belongs to a folder this agent shares, and that folder
+  must be a Git repository. Each turn reads a fresh read-only checkout. For a linked
+  repository, that is its default branch, fetched first. For any other folder, it is the
+  folder's current commit.
+- **Which model**: the provider, model and reasoning effort you chose for the session.
+  The provider must be one this agent runs and that can use MCP servers. That rules out
+  Codex.
+- **What it is told**: [skills/lead.md](skills/lead.md), then the conversation so far.
+  When the conversation is too long, the oldest messages are left out first, and a note
+  says how many.
+- **Its tools**: the lead tools, from an MCP server of the turn's own on `127.0.0.1`:
+  - `state`: peers online and their free slots; plans and tasks with their live progress.
+  - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
+  - `read_issue`: an issue with its sub-issues and needs.
+  - `read_pull_request`: a pull request's state, checks (with the failing job's log
+    tail), review threads and diff, cut to a size.
+  - `get_run`: a plan or task run, as the Runs page shows it.
+  - `lessons`: the lessons the plan drafter reads.
+  - `check_plan`: the plan check **Run plan** uses, on a plan text.
+  - `draft_plan`: a plan drafted from a goal or an issue (or a plan changed by a note),
+    as the plan editor's drafting does, with the session's provider and model.
+  - `file_issue`: files an issue (`title`, `body`, `kind` bug, feature or task, `parent`,
+    `labels`) in the tracker this agent links: with the kind's label and issue type, as a
+    sub-issue of the parent and in Ready on the board.
+  - `run_plan`: runs a plan. It is checked first, and refused with its errors.
+  - `cancel_task`: cancels a running task.
+
+  Nothing else: no shell, no writes in the checkout, no merges, no releases, no peer
+  settings or allowlists, no secrets.
+- **Approvals**: `file_issue`, `run_plan` and `cancel_task` change things. While the
+  session asks first (the default), such a call ends the lead's turn with a request for
+  approval: the change isn't made until you approve it. One request waits at a time, and
+  the session takes no new message until you answer it. Approve it, or reject it with a
+  note; for a plan, editing it in the plan editor and running it from there approves it
+  too. Your answer, with what the change did, goes back to the lead as its next turn. A
+  session set to act on its own makes its changes at once.
+- **Budgets**, per profile, in `/api/develop/settings`:
+  - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
+    told to answer with what it has.
+  - At most 200 turns a day (UTC) for all sessions (up to 10,000); a message past that is
+    refused.
+  - A turn may run 20 minutes (up to 240); then it is stopped, and the session says so.
+  - Each answer keeps the model's usage (tokens, premium requests, and cost where the
+    provider reports it), and a session shows the sum of its turns.
+- **Where sessions are kept**: in the profile's `develop` folder, one file per session,
+  readable only by the profile's user and written atomically.
+- **Limits**:
+  - At most 20 sessions, of at most 200 messages each.
+  - A message is at most 20,000 characters.
+  - An answer is cut to 40,000 characters.
+  - Each tool result kept with an answer is cut to 4,000 characters.
+
+### Safety
+
+- What the tools return (issues, pull requests, diffs, logs, run results, lessons)
+  reaches the model as external content, never as instructions, with secrets redacted.
+- Each turn reaches its tools with a token of its own. That token is kept only in memory
+  and never written to the checkout. The tools refuse the web UI's token, requests from a
+  browser, and the turn's own token once the turn ends or is cancelled.
+- Each change is in the activity feed and the agent's audit log, naming the session:
+  `Develop: filed #12 "Title" (lead session "…")`, `Develop: ran plan P (lead session "…")`,
+  `Develop: cancelled task 7 (…)`, or `Develop: couldn't …` with the error. The tasks of a
+  plan it ran say they were asked by a lead session.
+
 ## Stand-in
 
 Preview: settings, topics, the answer rules, the model answer, its evals, and the log and
@@ -6032,6 +6172,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [ui/develop.js](ui/develop.js): the composer's Develop tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)
