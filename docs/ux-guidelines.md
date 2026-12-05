@@ -169,13 +169,21 @@ status), not every update.
   right under it, tied to the box with `aria-describedby` next to its other
   descriptions: a Markdown box names the marks with an example of each, `@` and `#` only
   where they suggest (the chat composer, `mentions: true`), and Ctrl+Shift+P; a plan's
-  box (Plan mode, the plan editor's Text view) says it is colored as you type and that
-  `@`, `#` and `key=` suggest (`showPlanHint` in `ui/app.js`). The hint is shown only
+  box (Plan mode, the plan editor's Text view) says it is colored as you type, that
+  Ctrl+Space suggests at the caret, and that `@`, `#` and `key=` suggest (`showPlanHint`
+  in `ui/app.js`). The hint is shown only
   while it is true (not under a task prompt), in `--muted`, AA in both themes.
-- Suggestions while typing (@ and #) use `planSuggest.on` in `ui/plan-suggest.js`, one
+- Suggestions while typing (@ and #, a plan's option keys, header lines and step kinds)
+  use `planSuggest.on` in `ui/plan-suggest.js`, one
   ARIA combobox for the plan editor and the chat (`{ prose: true }` reads what is typed
   with `planText.mentionAt`); don't build a second list. While it is open, its Enter,
-  Tab and Esc are its own (a chat's Enter doesn't send).
+  Tab and Esc are its own (a chat's Enter doesn't send). In a plan, Ctrl+Space opens it
+  at the caret (named in `aria-keyshortcuts`), and each choice says what it means.
+- What a plan's words mean is said once, in `planText.GRAMMAR.meanings` next to the
+  parser's word lists (a test in `src/plan.rs` keeps them equal): the suggestions show it
+  beside each choice and the plan's colors show it on hover and, in `.pc-meaning` under
+  the box (named in its `aria-describedby`, not a live region), for the part at the caret.
+  Don't write a meaning anywhere else.
 - Chat messages link through `renderMarkdown`'s `refs` only (`chatRefs` in `ui/app.js`):
   a mention chip keeps the `@name` as text and is tinted in the peer's avatar color (a
   `.mention[data-hue]` rule in `ui/app.css` for each avatar hue, AA in both themes), so

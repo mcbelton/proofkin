@@ -11664,6 +11664,44 @@ process.stdout.write(JSON.stringify(require('node:vm').runInNewContext(code + '\
             parser(RESERVED_STEP_NAMES),
             "reserved step names"
         );
+        // What each word means, said beside each suggestion and where a part of a plan is
+        // pointed at: every word above has one, in one short line, and no other word has.
+        let meanings = |key: &str| -> std::collections::BTreeSet<String> {
+            let said = grammar["meanings"][key]
+                .as_object()
+                .unwrap_or_else(|| panic!("ui/plan-text.js has no meanings of its {key}"));
+            for (word, meaning) in said {
+                let meaning = meaning.as_str().unwrap_or_default();
+                assert!(
+                    !meaning.trim().is_empty()
+                        && !meaning.contains('\n')
+                        && meaning.chars().count() <= 100,
+                    "{key}: {word} means something in one short line, not {meaning:?}"
+                );
+            }
+            said.keys().cloned().collect()
+        };
+        assert_eq!(
+            meanings("headers"),
+            editor("headers"),
+            "header lines' meanings"
+        );
+        assert_eq!(
+            meanings("options"),
+            editor("options"),
+            "option keys' meanings"
+        );
+        assert_eq!(meanings("kinds"), editor("kinds"), "step kinds' meanings");
+        // The step line's other words: after, using, and now (offline now), a reserved name.
+        let mut words = meanings("words");
+        assert!(words.remove("now"), "offline now's now has a meaning");
+        assert!(RESERVED_STEP_NAMES.contains(&"now"));
+        words.extend(meanings("kinds"));
+        assert_eq!(
+            words,
+            parser(found.keywords.as_slice()),
+            "step line words' meanings"
+        );
     }
 
     #[test]

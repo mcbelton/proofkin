@@ -4,7 +4,11 @@
 // in Tasks; after a known option's =, its values (checks, skills, models, MCP servers,
 // efforts); in after and apply=, the plan's steps. ui/plan-text.js typingAt says what is
 // typed at the caret; the page gives what to suggest for each kind of part (`sources`, by
-// typingAt's `what`), from what it knows.
+// typingAt's `what`), from what it knows. The plan's own words come from plan-text.js
+// GRAMMAR (issue #926): option keys in a step's options (only those its kind takes), header
+// lines and a new step at the start of a line, and step kinds before who runs a step, each
+// with what it means; these open by themselves once a letter is typed, and Ctrl+Space
+// opens the list at the caret anywhere.
 // The chat composer suggests with the same list (on's `prose`): after @ the peers and this
 // agent, after # the squads and the issues, wherever a word starts (plan-text.js mentionAt).
 // The text box stays the browser's own and is the combobox (ARIA combobox pattern): the
@@ -15,6 +19,8 @@
 const planSuggest = (() => {
   // At most this many choices show; typing more narrows them.
   const MAX = 50;
+  // The key that opens the list at the caret, as aria-keyshortcuts names it.
+  const CTRL_SPACE = "Control+Space";
   // Who can run each kind of step (src/plan.rs): a task runs on a peer, in its data folder
   // or a folder it shares, on a squad or on Microsoft 365 (@workiq); a sign-off is a
   // person's (@me or @peer); a team step goes to a lead's folder or a squad; a pull request
@@ -42,6 +48,10 @@ const planSuggest = (() => {
     step: (typing) => (typing.key === "apply" ? " " : ""),
     // In a message, a space, unless punctuation follows ("@alice," stays so).
     mention: (typing) => (/^\S/.test(typing.next ?? "") ? "" : " "),
+    // key= is followed by its value.
+    key: () => "",
+    kind: () => " ",
+    line: () => " ",
   };
   // What the list is of, for screen readers, by typingAt's `what`.
   const ABOUT = {
@@ -50,7 +60,24 @@ const planSuggest = (() => {
     value: (typing) => `the values of ${typing.key}=`,
     step: (typing) => (typing.key === "apply" ? "the step whose work it starts from" : "the steps it waits for"),
     mention: (typing) => (typing.typed.startsWith("@") ? "the peer or agent to mention" : "the squad or issue to mention"),
+    key: () => "the options this step takes",
+    line: () => "what a plan line starts with",
+    kind: () => "the kind of step",
   };
+  // Parts the list opens on by itself only once a letter of them is typed (a space after
+  // who runs a step, or a new line, doesn't open it); Ctrl+Space opens it anywhere.
+  const QUIET = new Set(["key", "line", "kind"]);
+  // The option keys in the order they are offered: the most used first. Aliases (skills=,
+  // claim=, reviewer=) aren't offered: their option is.
+  const KEY_ORDER = [
+    "verify", "claims", "skill", "mcp", "model", "effort", "attempts", "timeout", "issue", "apply", "base",
+    "context", "save", "agent", "workiq", "levels", "changes", "delegate", "reviewers", "update", "comments",
+    "ci", "draft", "merge",
+  ];
+  // The header lines in the order they are offered; claim: may be given more than once, the
+  // others once, and kind:, about:, model: and effort: only before the claims and steps.
+  const HEADER_ORDER = ["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate"];
+  const EARLY_HEADERS = new Set(["kind", "about", "model", "effort"]);
 
   /// Who can run a plan's step, as choices for the suggestions after @ and #, from what the
   /// page knows (`known`): each peer (connected ones first, from `peers`, then the others on your
@@ -293,6 +320,58 @@ const planSuggest = (() => {
     });
   }
 
+  // ---------- the plan's own words: option keys, header lines, step kinds ----------
+  // Other ways to write an option (skills= is skill=): only the option is offered.
+  const ALIASES = { skills: "skill", claim: "claims", reviewer: "reviewers" };
+  const meanings = () => planText.GRAMMAR.meanings ?? { headers: {}, options: {}, kinds: {}, words: {} };
+
+  /// The option keys the step being typed (`typing`, typingAt's key) in plan `text` takes,
+  /// as choices: `key=`, each with what it means, not those it has already. Choosing one
+  /// opens its values.
+  function keyChoices(typing, text = "") {
+    const step = stepAt(text, typing.from);
+    const has = new Set(step.options.map((o) => o.slice(0, o.indexOf("="))).map((k) => ALIASES[k] ?? k));
+    const all = planText.GRAMMAR.options;
+    const keys = [...KEY_ORDER.filter((k) => all.includes(k)), ...all.filter((k) => !KEY_ORDER.includes(k) && !(k in ALIASES))];
+    return keys.filter((k) => planText.takesOption(step, k) && !has.has(k)).map((k) => ({
+      value: `${k}=`, keys: [`${k}=`], detail: meanings().options[k], reopen: true,
+    }));
+  }
+
+  /// What a line of plan `text` can start with (`typing`, typingAt's line), as choices: a
+  /// new step (its name: the first free stepN), then the header lines with what each
+  /// means, but not one the plan has that it takes once, nor, below a claim or step, one
+  /// that goes before them.
+  function lineChoices(typing, text = "") {
+    const start = text.lastIndexOf("\n", typing.from - 1) + 1;
+    const end = text.indexOf("\n", typing.from);
+    const above = text.slice(0, start);
+    const others = above + (end < 0 ? "" : text.slice(end + 1));
+    const kinds = planText.lineKinds(others).map((l) => l.kind);
+    const body = planText.lineKinds(above.slice(0, -1)).some((l) => l.kind === "claim" || l.kind === "step");
+    const ids = new Set(planText.stepIds(others));
+    let n = ids.size + 1;
+    while (ids.has(`step${n}`)) n++;
+    const headers = HEADER_ORDER.filter((h) => planText.GRAMMAR.headers.includes(h)
+      && (h === "claim" || !kinds.includes(h)) && !(body && EARLY_HEADERS.has(h)));
+    return [
+      { value: `step${n}`, keys: [`step${n}`], detail: "a new step: its name, then who runs it, its options and what to do" },
+      ...headers.map((h) => ({ value: `${h}:`, keys: [`${h}:`], detail: meanings().headers[h] })),
+    ];
+  }
+
+  /// The kinds a step can be (`typing`, typingAt's kind), as choices with what each means;
+  /// first after, where it can go (choosing it opens the plan's steps).
+  function kindChoices(typing) {
+    const said = meanings();
+    return [
+      ...(typing.after ? [{ value: "after", keys: ["after"], detail: said.words.after, reopen: true }] : []),
+      ...planText.GRAMMAR.kinds.map((k) => ({ value: k, keys: [k], detail: said.kinds[k] })),
+    ];
+  }
+  // What the box suggests from the plan's own words, whatever the page gives.
+  const BUILT_IN = { key: keyChoices, line: lineChoices, kind: kindChoices };
+
   // ---------- the list under the caret ----------
   const boxes = new WeakMap();
   // What a hidden copy of the box takes from it, so a character there is where it is in the box.
@@ -312,6 +391,7 @@ const planSuggest = (() => {
   };
 
   function close(c) {
+    c.asked = false;
     if (!c.open && c.list.hidden) return;
     c.open = false;
     c.items = [];
@@ -348,6 +428,7 @@ const planSuggest = (() => {
     for (const name of ["role", "aria-autocomplete", "aria-haspopup", "aria-expanded", "aria-controls", "aria-activedescendant"]) {
       c.input.removeAttribute(name);
     }
+    shortcut(c.input, false);
   }
 
   function setActive(c, i, scroll = true) {
@@ -446,28 +527,37 @@ const planSuggest = (() => {
   }
 
   /// Looks again at what is typed at the caret: opens the list if `opening` (something
-  /// was typed), else only keeps it up to date or closes it.
-  function update(c, opening) {
+  /// was typed), else only keeps it up to date or closes it. A QUIET part opens by itself
+  /// only once some of it is typed, or when it was `asked` for (Ctrl+Space) and until the
+  /// list closes.
+  function update(c, opening, asked = false) {
     if (!c.on || (!opening && !c.open)) return;
     const { input } = c;
     const pos = input.selectionStart;
     const typing = pos === input.selectionEnd ? planText[c.prose ? "mentionAt" : "typingAt"](input.value, pos) : null;
-    const items = typing ? choices(typing, c.sources, input.value.slice(typing.from, typing.to), input.value) : [];
-    if (items.length) show(c, typing, items);
-    else close(c);
+    const quiet = typing && QUIET.has(typing.what) && !typing.typed && !asked && !c.asked;
+    const items = typing && !quiet ? choices(typing, c.sources, input.value.slice(typing.from, typing.to), input.value) : [];
+    if (items.length) {
+      show(c, typing, items);
+      if (asked) c.asked = true;
+    } else {
+      close(c);
+    }
   }
 
   /// Types choice `i` in place of the part being typed, with the browser's own editing
   /// (so undo takes it back), then what follows it (AFTER: a space after a target, unless
-  /// one is there: the caret goes past it).
+  /// one is there: the caret goes past it) and the typing's `tail` (the caret stays before
+  /// it). A choice that `reopen`s shows what goes next (key=: its values).
   function insert(c, i) {
     const choice = c.items[i];
     const { typing, input } = c;
     if (!choice || !typing) return;
     const text = choice.insert ?? choice.value;
     const then = choice.then ?? AFTER[typing.what]?.(typing) ?? "";
+    const tail = typing.tail ?? "";
     const next = input.value.slice(typing.to, typing.to + then.length);
-    const typed = then && next === then ? text : text + then;
+    const typed = (then && next === then ? text : text + then) + tail;
     close(c);
     c.inserting = true;
     try {
@@ -487,11 +577,22 @@ const planSuggest = (() => {
     } finally {
       c.inserting = false;
     }
+    if (choice.reopen) update(c, true);
   }
 
-  /// The keys of the open list: true if it took the key (nothing else should).
+  /// Whether `e` is Ctrl+Space, which opens the list at the caret.
+  const asks = (e) => e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (e.key === " " || e.code === "Space");
+
+  /// The keys of the open list: true if it took the key (nothing else should). Ctrl+Space
+  /// opens it, in a plan's box.
   function key(c, e) {
-    if (!c.open || e.isComposing || e.keyCode === 229) return false;
+    if (e.isComposing || e.keyCode === 229) return false;
+    if (!c.prose && asks(e)) {
+      update(c, true, true);
+      if (!c.open) c.status.textContent = "No suggestions here.";
+      return true;
+    }
+    if (!c.open) return false;
     const n = c.items.length;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (e.altKey) return false;
@@ -513,8 +614,8 @@ const planSuggest = (() => {
     const status = make("p", "visually-hidden", { role: "status", "aria-live": "polite" });
     status.id = `${input.id}-suggestions-status`;
     const c = {
-      input, list, status, mirror: null, sources: {}, prose: false, on: false, failed: false, open: false,
-      items: [], active: -1, typing: null, inserting: false,
+      input, list, status, mirror: null, sources: { ...BUILT_IN }, prose: false, on: false, failed: false, open: false,
+      items: [], active: -1, typing: null, inserting: false, asked: false,
     };
     boxes.set(input, c);
     guard(c, () => {
@@ -546,7 +647,9 @@ const planSuggest = (() => {
 
   /// Makes plan text box `input` suggest as it is typed (on), from `sources` (by what is
   /// typed: target, issue, value, step; each a function of typingAt's result and the
-  /// box's text giving choices), or not (off). With `prose`, the box holds free text (a
+  /// box's text giving choices), or not (off). The plan's own words it suggests itself
+  /// (keyChoices, lineChoices, kindChoices, unless `sources` gives its own), and Ctrl+Space
+  /// opens the list at the caret. With `prose`, the box holds free text (a
   /// chat message): what is typed is read by mentionAt, so @ and # suggest wherever a word
   /// starts, from sources.mention. Never throws: a box whose suggestions fail stays a plain
   /// text box.
@@ -562,7 +665,7 @@ const planSuggest = (() => {
       }
     }
     if (!c || c.failed) return;
-    if (sources) c.sources = sources;
+    if (sources) c.sources = { ...BUILT_IN, ...sources };
     if (prose !== undefined) c.prose = Boolean(prose);
     if (!yes) {
       if (c.on) guard(c, () => off(c));
@@ -576,8 +679,21 @@ const planSuggest = (() => {
       input.setAttribute("aria-haspopup", "listbox");
       input.setAttribute("aria-expanded", "false");
       input.setAttribute("aria-controls", c.list.id);
+      if (!c.prose) shortcut(input, true);
     });
   }
 
-  return { on, choices, targetChoices, issueChoices, messageChoices, valueChoices, stepChoices, TARGETS, MAX };
+  /// Lists Ctrl+Space in the box's aria-keyshortcuts (`yes`) or takes it out, keeping the
+  /// box's other shortcuts (its Markdown ones).
+  function shortcut(input, yes) {
+    const named = (input.getAttribute("aria-keyshortcuts") ?? "").split(/\s+/).filter((k) => k && k !== CTRL_SPACE);
+    if (yes) named.push(CTRL_SPACE);
+    if (named.length) input.setAttribute("aria-keyshortcuts", named.join(" "));
+    else input.removeAttribute("aria-keyshortcuts");
+  }
+
+  return {
+    on, choices, targetChoices, issueChoices, messageChoices, valueChoices, stepChoices,
+    keyChoices, lineChoices, kindChoices, TARGETS, MAX,
+  };
 })();

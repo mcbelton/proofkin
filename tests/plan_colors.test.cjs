@@ -5,7 +5,8 @@
 //   said at the caret and in the tooltip;
 // - contrast: the colors are the theme's and meet WCAG AA in the light and dark themes, and
 //   what is wrong is underlined too;
-// - fallback: without the script, or when the layer fails, the plain text box shows.
+// - fallback: without the script, or when the layer fails, the plain text box shows;
+// - meanings: what a part means is said at the caret and in the tooltip (issue #926).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -220,7 +221,7 @@ function layerCases() {
   // points at it for screen readers.
   assert.equal(note.id, "composer-input-note");
   assert.equal(note.getAttribute("role"), "status");
-  assert.equal(input.getAttribute("aria-describedby"), "composer-hint composer-input-note");
+  assert.equal(input.getAttribute("aria-describedby"), "composer-hint composer-input-note composer-input-meaning");
   const fixLine = PLAN.indexOf("fix @");
   document.activeElement = input;
   input.selectionStart = fixLine + 2;
@@ -238,11 +239,11 @@ function layerCases() {
   input.fire("blur");
   assert.equal(note.textContent, "", "nothing is said once the box loses the focus");
 
-  // Hovering a problem shows its message as the box's tooltip.
+  // Hovering a problem shows what the part means and the problem as the box's tooltip.
   const marked = layer.spans.find((s) => s.className === "pc-step pc-error");
   marked.rects = [{ left: 22, top: 90, right: 40, bottom: 110 }];
   input.fire("mousemove", { clientX: 30, clientY: 100 });
-  assert.equal(input.getAttribute("title"), "Error: peer alice is not connected");
+  assert.equal(input.getAttribute("title"), "the step's name: other steps name it in after and apply=\nError: peer alice is not connected");
   input.fire("mousemove", { clientX: 300, clientY: 30 });
   assert.equal(input.getAttribute("title"), null);
 
@@ -262,7 +263,7 @@ function layerCases() {
   assert.equal(input.getAttribute("aria-describedby"), "composer-hint");
   colors.on(input, true);
   assert.ok(input.classList.contains("pc-input"));
-  assert.equal(row.childNodes.length, 3, "turned on again, it keeps its one layer");
+  assert.equal(row.childNodes.length, 4, "turned on again, it keeps its one layer");
 
   // A step name or claim id the parser refuses is underlined and says why.
   const refused = (text) => Array.from(colors.partMarks(text, planText.tokenize(text)).map((m) => `${m.kind}/${m.level}: ${m.message}`));
@@ -364,6 +365,7 @@ function contrastCases() {
   assert.notEqual(styles.get("error"), styles.get("warning"), "errors and warnings differ in more than color");
   // What is said at the caret, on the composer's and the editor's backgrounds.
   for (const bg of ["var(--surface)", "var(--bg)"]) meets("the note at the caret", rule(".pc-note").color, bg, 4.5);
+  for (const bg of ["var(--surface)", "var(--bg)"]) meets("the meaning at the caret", rule(".pc-meaning").color, bg, 4.5);
   // The caret and the placeholder stay visible over the transparent text.
   const box = rule("textarea.pc-input");
   meets("the caret", box["caret-color"], layer.background, 3);
@@ -453,7 +455,87 @@ function fallbackCases() {
   return `fallback (${cases} ways the colors can fail)`;
 }
 
-const sections = { layer: layerCases, contrast: contrastCases, fallback: fallbackCases };
+function meaningsCases() {
+  const { colors, document, row, input, planText } = page();
+  const plan = [
+    "track: #12",
+    "claim: C-1 It works",
+    "fix @alice:app verify=test claims=C-1 Fix #7",
+    "ok after fix approve @me Check it",
+    "pr after ok pr @me:app draft=on Open it",
+  ].join("\n");
+  input.value = plan;
+  colors.on(input, true);
+  const [layer, , note, meaning] = row.childNodes;
+  assert.equal(meaning.className, "pc-meaning");
+  assert.equal(meaning.id, "composer-input-meaning");
+  assert.equal(meaning.getAttribute("role"), null, "read with the box, not announced at each caret move");
+  assert.equal(input.getAttribute("aria-describedby"), "composer-hint composer-input-note composer-input-meaning");
+
+  // Focused, the caret's part is said under the box: in a part, or just after one.
+  document.activeElement = input;
+  input.fire("focus");
+  const at = (pos) => {
+    input.selectionStart = pos;
+    input.fire("keyup");
+    return meaning.textContent;
+  };
+  const means = planText.GRAMMAR.meanings;
+  const of = (word, line = 0, from = 0) => {
+    const start = plan.split("\n").slice(0, line).join("\n").length + (line ? 1 : 0);
+    return start + plan.split("\n")[line].indexOf(word, from);
+  };
+  assert.equal(at(1), means.headers.track);
+  assert.equal(at(of("#12") + 1), "the issue the run works on: its steps become sub-issues of it");
+  assert.equal(at(of("C-1", 1)), "a claim's id: the steps that prove it name it in claims=C-1");
+  assert.equal(at(of("fix", 2) + 3), "the step's name: other steps name it in after and apply=", "the part the caret ends");
+  assert.equal(at(of("@alice", 2) + 2), "who runs it: peer alice's agent, in its folder app");
+  assert.equal(at(of("verify=", 2) + 1), means.options.verify);
+  assert.equal(at(of("C-1", 2)), "the claim this step proves: C-1, It works");
+  assert.equal(at(of("#7", 2)), "an issue this text names");
+  assert.equal(at(of("after", 3)), means.words.after);
+  assert.equal(at(of("fix", 3) + 1), "a step this one waits for: fix");
+  assert.equal(at(of("approve", 3) + 1), means.kinds.approve);
+  assert.equal(at(of("@me", 3) + 1), "who signs it off: you, in this UI");
+  assert.equal(at(of("pr @me", 4)), means.kinds.pr);
+  assert.equal(at(of("@me", 4) + 1), "where the pull request is opened from: you, in its folder app");
+  assert.equal(at(of("draft=", 4)), means.options.draft);
+  assert.equal(at(of("Check", 3) + 2), "", "what to do means only itself");
+  assert.equal(note.textContent, "", "the note keeps to what is wrong");
+
+  // Without the focus, nothing is said.
+  at(1);
+  document.activeElement = null;
+  input.fire("blur");
+  assert.equal(meaning.textContent, "");
+
+  // Hovering a part shows what it means; hovering a problem, its meaning and the problem.
+  const span = (cls, text) => layer.spans.find((s) => s.className === cls && s.textContent === text);
+  span("pc-kind", "approve").rects = [{ left: 50, top: 70, right: 100, bottom: 90 }];
+  input.fire("mousemove", { clientX: 60, clientY: 80 });
+  assert.equal(input.getAttribute("title"), means.kinds.approve);
+  span("pc-option", "verify=").rects = [{ left: 120, top: 50, right: 180, bottom: 70 }];
+  input.fire("mousemove", { clientX: 130, clientY: 60 });
+  assert.equal(input.getAttribute("title"), means.options.verify);
+  input.fire("mouseleave");
+  assert.equal(input.getAttribute("title"), null);
+  input.value = "fix @x verfy=1 Do";
+  layer.spans.find((s) => s.className === "pc-option pc-unknown").rects = [{ left: 0, top: 0, right: 40, bottom: 20 }];
+  input.fire("mousemove", { clientX: 10, clientY: 10 });
+  assert.equal(input.getAttribute("title"), "Warning: verfy= isn't an option a step takes, so the step's text (what to do) starts here", "an unknown key says only what is wrong");
+
+  // Off: the meaning goes, and the box no longer points at it.
+  document.activeElement = input;
+  at(1);
+  assert.notEqual(meaning.textContent, "");
+  colors.on(input, false);
+  assert.equal(meaning.textContent, "");
+  assert.equal(meaning.hidden, true);
+  assert.equal(input.getAttribute("aria-describedby"), "composer-hint");
+  return "meanings";
+}
+
+const sections = { layer: layerCases, contrast: contrastCases, fallback: fallbackCases, meanings: meaningsCases };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 const done = chosen.map((name) => {
   assert.ok(sections[name], `no section ${name}`);

@@ -741,6 +741,177 @@ function stepsCases() {
   return "steps";
 }
 
+function grammarCases() {
+  const { suggest, input, row, key, type } = page();
+  const meanings = tokenizer.GRAMMAR.meanings;
+  const offered = (withCaret, sources = { key: suggest.keyChoices, line: suggest.lineChoices, kind: suggest.kindChoices }) => {
+    const { text, typing } = typingIn(withCaret);
+    return Array.from(suggest.choices(typing, sources, typing && text.slice(typing.from, typing.to), text), (c) => `${c.value} | ${c.detail}`);
+  };
+  const ids = (withCaret) => offered(withCaret).map((v) => v.split(" | ")[0]);
+
+  // Option keys in a step's options: those its kind takes, each with what it means.
+  assert.deepEqual(offered("a @bob:app ").slice(0, 2), [
+    "verify= | checks run after the step as signed proof of its work",
+    "claims= | the claims the step's checks or sign-off prove",
+  ]);
+  assert.deepEqual(ids("a @bob:app "), ["verify=", "claims=", "skill=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq="]);
+  assert.deepEqual(ids("p after a pr @bob:app "), ["timeout=", "issue=", "delegate=", "reviewers=", "update=", "comments=", "ci=", "draft=", "merge="], "a pr step: only what it takes");
+  assert.deepEqual(ids("ok after a approve @me "), ["claims=", "skill=", "mcp=", "timeout=", "issue=", "context=", "changes=", "delegate="]);
+  assert.deepEqual(ids("l team #q:app "), ["claims=", "skill=", "timeout=", "issue=", "context=", "save=", "workiq=", "levels="]);
+  assert.deepEqual(ids("w @workiq "), ["timeout=", "issue=", "apply=", "save=", "agent="]);
+  assert.deepEqual(ids("o offline @bob "), [], "an availability step takes no options");
+  // Narrowed by what is typed, from its start; not those the step has already.
+  assert.deepEqual(ids("a @bob:app s"), ["skill=", "save="]);
+  assert.deepEqual(ids("a @bob:app M"), ["mcp=", "model="]);
+  assert.deepEqual(ids("a @bob:app fy"), [], "a key fits only from its start");
+  assert.deepEqual(ids("p pr @bob:app d"), ["delegate=", "draft="]);
+  assert.deepEqual(ids("a @bob:app verify=test skills=adr |Do it"), ["claims=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq="]);
+  assert.deepEqual(ids("a @bob:app Fix it"), [], "what to do has begun");
+  // Every option (not another way to write one) is offered to some step, with its meaning.
+  const keys = new Set(["a @bob:app ", "p pr @bob:app ", "ok approve @me ", "l team #q:app "].flatMap(ids));
+  const aliases = ["skills", "claim", "reviewer"];
+  assert.deepEqual([...keys].sort(), Array.from(tokenizer.GRAMMAR.options).filter((k) => !aliases.includes(k)).map((k) => `${k}=`).sort());
+  for (const k of tokenizer.GRAMMAR.options) assert.ok(meanings.options[k], `${k}= means something`);
+
+  // At the start of a line: a new step and the header lines, each with what it means.
+  assert.deepEqual(offered(""), [
+    "step1 | a new step: its name, then who runs it, its options and what to do",
+    ...["claim", "track", "kind", "about", "model", "effort", "tracker", "retro", "resume", "delegate"].map((h) => `${h}: | ${meanings.headers[h]}`),
+  ]);
+  assert.deepEqual(ids("tr"), ["track:", "tracker:"]);
+  assert.deepEqual(ids("track: #1\nclaim: C-1 Works\na @x Do\n|\nstep2 @y Go"), ["step3", "claim:", "tracker:", "retro:", "resume:", "delegate:"],
+    "once-only headers the plan has, and below a claim or step those that go before them, aren't offered");
+  assert.deepEqual(ids("kind: bug\n|"), ["step1", "claim:", "track:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:"]);
+  assert.deepEqual(ids("fix"), [], "a step's own name");
+
+  // A step's kind, before who runs it, with after where it can go.
+  assert.deepEqual(offered("a "), [
+    `after | ${meanings.words.after}`,
+    ...tokenizer.GRAMMAR.kinds.map((k) => `${k} | ${meanings.kinds[k]}`),
+  ]);
+  assert.deepEqual(ids("a p"), ["pr", "pause"]);
+  assert.deepEqual(ids("a A"), ["after", "approve"]);
+  assert.deepEqual(ids("b after a "), ["approve", "team", "pr", "online", "pause", "offline"], "after is there already");
+  assert.deepEqual(ids("a pr "), []);
+
+  // Typed in the box: a letter opens the list; choosing a key inserts key= and opens its
+  // values, a kind or a header goes in with a space, after opens the plan's steps.
+  suggest.on(input, true, {
+    value: (t) => (t.option === "verify" ? [{ value: "test" }, { value: "clippy" }] : []),
+    step: suggest.stepChoices,
+  });
+  const [, list, status] = row.childNodes;
+  const labels = () => list.options.map((o) => o.textContent);
+  type("fix @bob:app ");
+  assert.equal(list.hidden, true, "a space after who runs it doesn't open the list");
+  type("ver");
+  assert.deepEqual(labels(), [`verify= ${meanings.options.verify}`]);
+  assert.equal(status.textContent, "1 suggestion for the options this step takes: Up and Down to choose, Enter or Tab to insert, Esc to close.");
+  key("Enter");
+  assert.equal(input.value, "fix @bob:app verify=");
+  assert.deepEqual(labels(), ["test", "clippy"], "its values open");
+  assert.equal(status.textContent, "2 suggestions for the values of verify=: Up and Down to choose, Enter or Tab to insert, Esc to close.");
+  key("Enter");
+  assert.equal(input.value, "fix @bob:app verify=test");
+  type("\n");
+  assert.equal(list.hidden, true, "a new line doesn't open the list");
+  type("ok af");
+  assert.deepEqual(labels(), [`after ${meanings.words.after}`]);
+  key("Tab");
+  assert.equal(input.value, "fix @bob:app verify=test\nok after ");
+  assert.deepEqual(labels(), ["fix @bob:app"], "the plan's steps open");
+  key("Enter");
+  type(" ap");
+  assert.equal(status.textContent, "1 suggestion for the kind of step: Up and Down to choose, Enter or Tab to insert, Esc to close.");
+  key("Enter");
+  assert.equal(input.value, "fix @bob:app verify=test\nok after fix approve ");
+  type("@me\ncl");
+  key("Enter");
+  assert.equal(input.value, "fix @bob:app verify=test\nok after fix approve @me\nclaim: ");
+  return "grammar";
+}
+
+function ctrlSpaceCases() {
+  const { suggest, input, row, did, key, type } = page();
+  input.setAttribute("aria-keyshortcuts", "Control+B Control+I");
+  suggest.on(input, true, { value: (t) => (t.option === "verify" ? [{ value: "test" }] : []) });
+  const [, list, status] = row.childNodes;
+  const labels = () => list.options.map((o) => o.textContent.split(" ")[0]);
+  const ctrlSpace = (more = {}) => key(" ", { ctrlKey: true, code: "Space", ...more });
+  // The box names it with its other shortcuts.
+  assert.equal(input.getAttribute("aria-keyshortcuts"), "Control+B Control+I Control+Space");
+
+  // At the caret, whatever goes there: the options after who runs a step...
+  type("fix @bob:app ");
+  assert.equal(list.hidden, true);
+  const e = ctrlSpace();
+  assert.ok(e.defaultPrevented, "Ctrl+Space is the list's");
+  assert.deepEqual(did, []);
+  assert.equal(list.hidden, false);
+  assert.equal(labels()[0], "verify=");
+  assert.match(status.textContent, /^15 suggestions for the options this step takes:/);
+  // ...staying open as the caret moves in the list, and choosing one opens its values.
+  key("ArrowDown");
+  key("ArrowUp");
+  assert.equal(list.hidden, false);
+  key("Enter");
+  assert.equal(input.value, "fix @bob:app verify=");
+  assert.deepEqual(labels(), ["test"]);
+  key("Escape");
+  // Right before what to do: the key goes in with a space after it, the caret before it.
+  input.value = "fix @bob:app Do it";
+  input.setSelectionRange(13, 13);
+  ctrlSpace();
+  key("ArrowDown");
+  key("Enter");
+  assert.equal(input.value, "fix @bob:app claims= Do it");
+  assert.equal(input.selectionStart, "fix @bob:app claims=".length);
+  // An empty line: a step and the header lines; a step's kind after its name.
+  input.value = "";
+  input.setSelectionRange(0, 0);
+  ctrlSpace();
+  assert.deepEqual(labels(), ["step1", "claim:", "track:", "kind:", "about:", "model:", "effort:", "tracker:", "retro:", "resume:", "delegate:"]);
+  key("Escape");
+  input.value = "fix ";
+  input.setSelectionRange(4, 4);
+  ctrlSpace();
+  assert.deepEqual(labels(), ["after", "approve", "team", "pr", "online", "pause", "offline"]);
+  // Closed with Esc, a space or the caret moving doesn't open it again.
+  key("Escape");
+  assert.equal(list.hidden, true);
+  key("ArrowRight");
+  assert.equal(list.hidden, true);
+  // Where nothing goes, it says so.
+  input.value = "fix @bob:app Do it";
+  input.setSelectionRange(input.value.length, input.value.length);
+  ctrlSpace();
+  assert.equal(list.hidden, true);
+  assert.equal(status.textContent, "No suggestions here.");
+  // Other keys with Space, and an IME's, aren't it.
+  did.length = 0;
+  for (const more of [{ shiftKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) {
+    input.value = "fix ";
+    input.setSelectionRange(4, 4);
+    const other = ctrlSpace(more);
+    assert.equal(other.defaultPrevented, false, JSON.stringify(more));
+    assert.equal(list.hidden, true);
+  }
+  // Off, the box's other shortcuts stay.
+  suggest.on(input, false);
+  assert.equal(input.getAttribute("aria-keyshortcuts"), "Control+B Control+I");
+  suggest.on(input, true);
+  assert.equal(input.getAttribute("aria-keyshortcuts"), "Control+B Control+I Control+Space");
+
+  // A chat message isn't a plan: Ctrl+Space is the browser's there.
+  const chat = page();
+  chat.suggest.on(chat.input, true, { mention: () => [{ value: "@bob" }] }, { prose: true });
+  assert.equal(chat.input.getAttribute("aria-keyshortcuts"), null);
+  chat.type("Hi ");
+  assert.equal(chat.key(" ", { ctrlKey: true, code: "Space" }).defaultPrevented, false);
+  return "ctrlspace";
+}
+
 function pageCases() {
   // It loads after the tokenizer, and the page reaches it only once it loaded.
   const html = read("index.html");
@@ -837,7 +1008,10 @@ function pageCases() {
   return `page (${cases} cases)`;
 }
 
-const sections = { choices: choicesCases, keys: keysCases, issues: issuesCases, values: valuesCases, steps: stepsCases, page: pageCases };
+const sections = {
+  choices: choicesCases, keys: keysCases, issues: issuesCases, values: valuesCases, steps: stepsCases,
+  grammar: grammarCases, ctrlspace: ctrlSpaceCases, page: pageCases,
+};
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 const done = chosen.map((name) => {
   assert.ok(sections[name], `no section ${name}`);
