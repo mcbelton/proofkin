@@ -1538,7 +1538,7 @@ async fn start_inner(
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
         .route("/api/pause", put(change_pause))
-        .route("/api/plans", post(create_plan))
+        .route("/api/plans", post(create_plan_route))
         .route(
             "/api/plans/upgrade-peers",
             get(upgrade_peers_setting).put(change_upgrade_peers_setting),
@@ -3033,16 +3033,19 @@ fn chosen_tasks(tasks: &[TaskView], chosen: &ClearTasksBody) -> Result<HashSet<u
 #[derive(Deserialize)]
 struct PlanBody {
     text: String,
+}
+
+#[derive(Deserialize)]
+struct CreatePlanBody {
+    text: String,
     /// A lead session's request to run a plan, which running this edited plan approves.
     #[serde(default)]
     develop_approval: Option<String>,
 }
 
-/// Runs a plan (see [`crate::plan`]); each step shows up as a task, updated live.
-/// When it ends, the run and its evidence report are saved in the profile.
-async fn create_plan(
+async fn create_plan_route(
     State(s): State<AppState>,
-    Json(body): Json<PlanBody>,
+    Json(body): Json<CreatePlanBody>,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(request) = body.develop_approval {
         let decided = develop::decide(&s, &request, develop::Answer::Edited(body.text)).await?;
@@ -3052,6 +3055,15 @@ async fn create_plan(
             "develop": decided["session"]["id"],
         })));
     }
+    create_plan(State(s), Json(PlanBody { text: body.text })).await
+}
+
+/// Runs a plan (see [`crate::plan`]); each step shows up as a task, updated live.
+/// When it ends, the run and its evidence report are saved in the profile.
+async fn create_plan(
+    State(s): State<AppState>,
+    Json(body): Json<PlanBody>,
+) -> Result<Json<Value>, ApiError> {
     s.agent.settle_peers().await;
     let started = start_plan(&s, body.text, None).map_err(bad_request)?;
     Ok(Json(

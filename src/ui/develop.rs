@@ -2894,9 +2894,9 @@ mod tests {
         let request = request_of(&f.messages(&id, 2).await);
         let edited = "ok approve @me Approve the release and its notes";
         let run = || {
-            super::super::create_plan(
+            super::super::create_plan_route(
                 State(f.shared()),
-                Json(super::super::PlanBody {
+                Json(super::super::CreatePlanBody {
                     text: edited.to_owned(),
                     develop_approval: Some(request.clone()),
                 }),
