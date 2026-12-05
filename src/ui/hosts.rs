@@ -1,8 +1,11 @@
 //! Host names the owner lets the web UI answer besides `127.0.0.1` and `localhost`
 //! (`proofkin ui hosts`), so a private tunnel such as a Microsoft Dev Tunnel can reach it.
 //! Each is one exact host name with an optional port: no wildcards, IP addresses or ranges.
-//! The server still listens on 127.0.0.1 only, every tab still needs the link or a session,
-//! and other agents' endpoints (MCP, A2A, the agent card) never answer on these hosts.
+//! The server still listens on 127.0.0.1 only, and other agents' endpoints (MCP, A2A, the
+//! agent card) never answer on these hosts. A tab at one signs in with GitHub (see
+//! [`super::github_sign_in`]) as an account the profile allows, unless the host was added with
+//! `--no-github-sign-in`: then the link or a session made with it opens it, as on this
+//! computer.
 
 use anyhow::{Result, bail};
 use axum::Json;
@@ -10,9 +13,10 @@ use axum::extract::{Path, State};
 use serde_json::{Value, json};
 
 use super::{ApiError, AppState, Shared, bad_request};
-use crate::profile::ProfileConfig;
+use crate::profile::{Profile, ProfileConfig};
 
 const EXAMPLE: &str = "abc123-7420.usw2.devtunnels.ms";
+const CLIENT_ID_EXAMPLE: &str = "Ov23liAbCdEf12345678";
 
 /// `text` as a host the web UI may answer: a host name, lowercase, with an optional port.
 pub fn parse(text: &str) -> Result<String> {
@@ -98,31 +102,188 @@ pub fn link_through(link: &str, host: &str) -> Option<String> {
     Some(format!("https://{host}/#t={token}"))
 }
 
+/// What adding an allowed host changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostChange {
+    Added,
+    /// It was allowed already, with the other way to sign in.
+    Changed,
+    Unchanged,
+}
+
+/// Whether the allowed `host` takes the link alone (added with `--no-github-sign-in`).
+pub fn link_only(config: &ProfileConfig, host: &str) -> bool {
+    allows(&config.ui_hosts_link_only, host)
+}
+
+/// `text` as the client ID of a GitHub OAuth app, such as Ov23liAbCdEf12345678.
+pub fn parse_client_id(text: &str) -> Result<String> {
+    let id = text.trim();
+    if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "that looks like a client secret: give the app's Client ID (the sign-in needs no \
+             secret)"
+        );
+    }
+    let valid = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        bail!(
+            "'{id}' isn't a GitHub client ID: copy the Client ID from the OAuth app's page on \
+             GitHub, such as {CLIENT_ID_EXAMPLE}"
+        );
+    }
+    Ok(id.to_owned())
+}
+
+/// `text` as a GitHub login, without a leading `@`.
+pub fn parse_login(text: &str) -> Result<String> {
+    let text = text.trim();
+    let login = text.strip_prefix('@').unwrap_or(text);
+    let valid = (1..=39).contains(&login.len())
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !valid {
+        bail!("'{text}' isn't a GitHub login: give the account's user name, such as octocat");
+    }
+    Ok(login.to_owned())
+}
+
+/// The GitHub accounts that may sign in to the web UI at an allowed host: the profile's own
+/// on github.com (the one Proofkin uses), then those the owner added.
+pub fn accounts(profile: &Profile) -> Vec<String> {
+    let own = profile.github_com_user();
+    let mut accounts: Vec<String> = Vec::new();
+    for login in own
+        .iter()
+        .chain(&profile.config.ui_github_accounts)
+        .filter_map(|login| parse_login(login).ok())
+    {
+        if !accounts
+            .iter()
+            .any(|kept| kept.eq_ignore_ascii_case(&login))
+        {
+            accounts.push(login);
+        }
+    }
+    accounts
+}
+
+/// What a request must show to use the web UI, by the host it came through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Access {
+    /// This computer, or an allowed host that takes the link alone: the link, or a session
+    /// made with it.
+    Link,
+    /// Another allowed host: a session from a GitHub sign-in at that host by an allowed
+    /// account.
+    Github {
+        host: String,
+        client_id: String,
+        accounts: Vec<String>,
+    },
+    /// Another allowed host while the profile has no GitHub client ID: nothing opens it.
+    NoClientId { host: String },
+}
+
+/// The web UI's allowed hosts and how tabs sign in at them, as the profile last said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Settings {
+    hosts: Vec<String>,
+    link_only: Vec<String>,
+    client_id: Option<String>,
+    accounts: Vec<String>,
+}
+
+impl Settings {
+    pub(super) fn of(profile: &Profile) -> Self {
+        let config = &profile.config;
+        let hosts = allowed(config);
+        let link_only = hosts
+            .iter()
+            .filter(|host| link_only(config, host))
+            .cloned()
+            .collect();
+        Self {
+            hosts,
+            link_only,
+            client_id: config
+                .ui_github_client_id
+                .as_deref()
+                .and_then(|id| parse_client_id(id).ok()),
+            accounts: accounts(profile),
+        }
+    }
+
+    /// What a request through `host`, an allowed host that isn't this computer, must show.
+    fn access(&self, host: &str) -> Access {
+        if allows(&self.link_only, host) {
+            return Access::Link;
+        }
+        let host = host.to_ascii_lowercase();
+        match &self.client_id {
+            Some(client_id) => Access::Github {
+                host,
+                client_id: client_id.clone(),
+                accounts: self.accounts.clone(),
+            },
+            None => Access::NoClientId { host },
+        }
+    }
+}
+
 impl Shared {
     /// Whether `host` (a request's `Host`) is one the profile allows for the web UI.
     pub(super) fn ui_host_allowed(&self, host: &str) -> bool {
-        allows(&self.ui_hosts.lock().unwrap(), host)
+        allows(&self.ui_hosts.lock().unwrap().hosts, host)
     }
 
-    /// The allowed hosts now: the CLI changes them while the agent runs. Pages show a change.
+    /// What a request through `host` (its `Host`) must show to use the web UI.
+    pub(super) fn access(&self, host: &str) -> Access {
+        if super::is_local_host(self, host) {
+            return Access::Link;
+        }
+        self.ui_hosts.lock().unwrap().access(host)
+    }
+
+    /// The allowed hosts and their sign-ins now: the CLI changes them while the agent runs.
+    /// Pages show a change.
     pub(super) fn refresh_ui_hosts(&self) {
         let Ok(profile) = self.info.profile.reload() else {
             return;
         };
-        let fresh = allowed(&profile.config);
-        let changed = {
-            let mut hosts = self.ui_hosts.lock().unwrap();
-            let changed = *hosts != fresh;
-            *hosts = fresh;
-            changed
+        let fresh = Settings::of(&profile);
+        let shown = {
+            let mut settings = self.ui_hosts.lock().unwrap();
+            let shown = settings.hosts != fresh.hosts
+                || settings.link_only != fresh.link_only
+                || settings.client_id.is_some() != fresh.client_id.is_some();
+            *settings = fresh;
+            shown
         };
-        if changed {
+        if shown {
             self.broadcast_me();
         }
     }
 
     pub(super) fn ui_hosts(&self) -> Vec<String> {
-        self.ui_hosts.lock().unwrap().clone()
+        self.ui_hosts.lock().unwrap().hosts.clone()
+    }
+
+    /// The allowed hosts that take the link alone.
+    pub(super) fn ui_hosts_link_only(&self) -> Vec<String> {
+        self.ui_hosts.lock().unwrap().link_only.clone()
+    }
+
+    /// Whether the profile has a GitHub app's client ID, without which nothing opens the web
+    /// UI at the hosts that need a GitHub sign-in.
+    pub(super) fn ui_github_app(&self) -> bool {
+        self.ui_hosts.lock().unwrap().client_id.is_some()
     }
 }
 
@@ -141,7 +302,10 @@ pub(super) async fn remove(
         );
     }
     s.refresh_ui_hosts();
-    Ok(Json(json!({ "ui_hosts": s.ui_hosts() })))
+    Ok(Json(json!({
+        "ui_hosts": s.ui_hosts(),
+        "ui_hosts_link_only": s.ui_hosts_link_only(),
+    })))
 }
 
 #[cfg(test)]
@@ -224,5 +388,54 @@ mod tests {
             link_through("http://127.0.0.1:7420/#t=abc", EXAMPLE).unwrap(),
             format!("https://{EXAMPLE}/#t=abc")
         );
+    }
+
+    #[test]
+    fn a_host_needs_a_github_sign_in_by_an_allowed_account_unless_added_to_take_the_link() {
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.config.ui_hosts = vec![EXAMPLE.into(), "box.example.com".into()];
+        profile.config.ui_hosts_link_only = vec!["BOX.example.com".into()];
+        profile.config.ui_github_accounts = vec!["@bob".into(), "Bob".into(), "not a login".into()];
+        let settings = Settings::of(&profile);
+        assert_eq!(settings.access("box.example.com"), Access::Link);
+        assert_eq!(
+            settings.access(&EXAMPLE.to_uppercase()),
+            Access::NoClientId {
+                host: EXAMPLE.into()
+            }
+        );
+
+        profile.config.ui_github_client_id = Some(CLIENT_ID_EXAMPLE.into());
+        assert_eq!(
+            Settings::of(&profile).access(EXAMPLE),
+            Access::Github {
+                host: EXAMPLE.into(),
+                client_id: CLIENT_ID_EXAMPLE.into(),
+                accounts: vec!["bob".into()],
+            }
+        );
+
+        for (text, login) in [("octocat", "octocat"), (" @Mona-Lisa_2 ", "Mona-Lisa_2")] {
+            assert_eq!(parse_login(text).unwrap(), login);
+        }
+        for text in [
+            "",
+            "@",
+            "-mona",
+            "mona-",
+            "mona lisa",
+            "a/b",
+            &"x".repeat(40),
+        ] {
+            assert!(parse_login(text).is_err(), "{text}");
+        }
+        assert_eq!(parse_client_id(" Iv1.abc_DEF-9 ").unwrap(), "Iv1.abc_DEF-9");
+        let secret = "0123456789abcdef0123456789abcdef01234567";
+        let error = parse_client_id(secret).unwrap_err().to_string();
+        assert!(error.contains("client secret"), "{error}");
+        for text in ["", "has space", "https://github.com/x", &"x".repeat(65)] {
+            assert!(parse_client_id(text).is_err(), "{text}");
+        }
     }
 }

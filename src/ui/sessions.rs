@@ -1,4 +1,5 @@
-//! Per-start UI links and the per-tab sessions they can make.
+//! Per-start UI links and the per-tab sessions they can make, and the sessions a GitHub
+//! sign-in makes at an allowed host (see [`super::github_sign_in`]).
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -19,19 +20,56 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{ApiError, internal};
+use super::hosts::Access;
+use super::{ApiError, AppState, Shared, github_sign_in, internal};
 use crate::profile::Profile;
 use crate::store::{FileLock, write_atomic_private};
 
 const LIMIT: usize = 20;
 const IDLE_NS: u128 = Duration::from_secs(7 * 24 * 60 * 60).as_nanos();
 const SAVE_NS: u128 = Duration::from_secs(60 * 60).as_nanos();
+/// A GitHub sign-in's session ends 12 hours after it began, used or not.
+const GITHUB_NS: u128 = Duration::from_secs(12 * 60 * 60).as_nanos();
 
 #[derive(Deserialize, Serialize)]
 struct Session {
     sha256: String,
     created_ns: u128,
     last_used_ns: u128,
+    /// Set for a session a GitHub sign-in made at an allowed host (see
+    /// [`super::github_sign_in`]); none for one the link made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github: Option<GithubSession>,
+}
+
+/// Who a GitHub sign-in's session is for, and the host it opens.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(super) struct GithubSession {
+    pub(super) login: String,
+    pub(super) host: String,
+}
+
+/// The sessions a request may use, by the host it came through (see [`Access`]).
+#[derive(Debug, Clone)]
+enum Kind {
+    Link,
+    Github { host: String, accounts: Vec<String> },
+}
+
+impl Kind {
+    fn opens(&self, entry: &Session, now: u128) -> bool {
+        match (self, &entry.github) {
+            (Kind::Link, None) => true,
+            (Kind::Github { host, accounts }, Some(github)) => {
+                github.host.eq_ignore_ascii_case(host)
+                    && accounts
+                        .iter()
+                        .any(|login| login.eq_ignore_ascii_case(&github.login))
+                    && now.saturating_sub(entry.created_ns) < GITHUB_NS
+            }
+            _ => false,
+        }
+    }
 }
 
 struct Use {
@@ -40,22 +78,21 @@ struct Use {
 }
 
 pub(super) struct Auth {
-    link: String,
     path: PathBuf,
     // The file is authoritative for membership. Track unsaved uses for idle expiry and LRU.
     recent: Mutex<HashMap<String, Use>>,
 }
 
 impl Auth {
-    pub(super) fn new(profile: &Profile, link: String) -> Arc<Self> {
+    pub(super) fn new(profile: &Profile) -> Arc<Self> {
         Arc::new(Self {
-            link,
             path: path(profile),
             recent: Mutex::default(),
         })
     }
 
-    fn create(&self) -> Result<String> {
+    /// A new session: the link's, or a GitHub sign-in's at an allowed host.
+    pub(super) fn create(&self, github: Option<GithubSession>) -> Result<String> {
         let mut recent = self.recent.lock().unwrap();
         let _lock = FileLock::acquire(&self.path)?;
         let mut kept = load(&self.path)?;
@@ -72,12 +109,13 @@ impl Auth {
             sha256: digest(&token),
             created_ns: now,
             last_used_ns: now,
+            github,
         });
         write_atomic_private(&self.path, &serde_json::to_vec_pretty(&kept)?)?;
         Ok(token)
     }
 
-    fn check(&self, hash: &str, record: bool) -> Result<bool> {
+    fn check(&self, hash: &str, record: bool, kind: &Kind) -> Result<bool> {
         let mut recent = self.recent.lock().unwrap();
         let mut lock = None;
         loop {
@@ -93,7 +131,7 @@ impl Auth {
             };
             let now = now_ns();
             let last_used = last_use(entry, &recent);
-            if now.saturating_sub(last_used) >= IDLE_NS {
+            if now.saturating_sub(last_used) >= IDLE_NS || !kind.opens(entry, now) {
                 return Ok(false);
             }
             if record {
@@ -189,15 +227,29 @@ fn unauthorized() -> ApiError {
     )
 }
 
+/// The sessions a request through `host` may use, or why nothing opens the web UI there.
+fn kind_at(s: &Shared, host: &str) -> Result<Kind, ApiError> {
+    match s.access(host) {
+        Access::Link => Ok(Kind::Link),
+        Access::Github { host, accounts, .. } => Ok(Kind::Github { host, accounts }),
+        Access::NoClientId { host } => Err(github_sign_in::no_client_id(s, &host)),
+    }
+}
+
 pub(super) async fn create(
-    State(auth): State<Arc<Auth>>,
+    State(s): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    // At a host that needs a GitHub sign-in the link alone opens nothing.
+    if let Kind::Github { host, .. } = kind_at(&s, super::host_in(&headers))? {
+        return Err(github_sign_in::needed(&host));
+    }
     // A session never mints another session; only this start's link does.
-    if !bearer(&headers).is_some_and(|token| same_secret(token, &auth.link)) {
+    if !bearer(&headers).is_some_and(|token| same_secret(token, &s.token)) {
         return Err(unauthorized());
     }
-    let token = tokio::task::spawn_blocking(move || auth.create())
+    let auth = s.auth.clone();
+    let token = tokio::task::spawn_blocking(move || auth.create(None))
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -212,19 +264,24 @@ pub(super) struct TokenQuery {
     token: Option<String>,
 }
 
-/// The current link or a live session, as a bearer or in EventSource's query.
+/// The current link or a live session, as a bearer or in EventSource's query. At an allowed
+/// host that needs a GitHub sign-in, only a live session from one there by an account the
+/// profile still allows.
 pub(super) async fn require_token(
-    State(auth): State<Arc<Auth>>,
+    State(s): State<AppState>,
     Query(query): Query<TokenQuery>,
     headers: HeaderMap,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let host = super::host_of(&req).to_owned();
+    let kind = kind_at(&s, &host)?;
     let tokens = [bearer(&headers), query.token.as_deref()];
-    if tokens
-        .into_iter()
-        .flatten()
-        .any(|token| same_secret(token, &auth.link))
+    if matches!(kind, Kind::Link)
+        && tokens
+            .into_iter()
+            .flatten()
+            .any(|token| same_secret(token, &s.token))
     {
         return Ok(next.run(req).await);
     }
@@ -234,21 +291,24 @@ pub(super) async fn require_token(
         .filter(|token| token.len() == 64)
     {
         let hash = digest(token);
-        if check(auth.clone(), hash.clone(), true).await? {
-            return Ok(guard_stream(next.run(req).await, auth, hash));
+        if check(s.auth.clone(), hash.clone(), true, kind.clone()).await? {
+            return Ok(guard_stream(next.run(req).await, s, host, hash));
         }
     }
-    Err(unauthorized())
+    Err(match kind {
+        Kind::Github { host, .. } => github_sign_in::needed(&host),
+        Kind::Link => unauthorized(),
+    })
 }
 
-async fn check(auth: Arc<Auth>, hash: String, record: bool) -> Result<bool, ApiError> {
-    tokio::task::spawn_blocking(move || auth.check(&hash, record))
+async fn check(auth: Arc<Auth>, hash: String, record: bool, kind: Kind) -> Result<bool, ApiError> {
+    tokio::task::spawn_blocking(move || auth.check(&hash, record, &kind))
         .await
         .map_err(internal)?
         .map_err(internal)
 }
 
-fn guard_stream(res: Response, auth: Arc<Auth>, hash: String) -> Response {
+fn guard_stream(res: Response, s: AppState, host: String, hash: String) -> Response {
     if !res
         .headers()
         .get(header::CONTENT_TYPE)
@@ -256,12 +316,79 @@ fn guard_stream(res: Response, auth: Arc<Auth>, hash: String) -> Response {
     {
         return res;
     }
-    // Recheck before each event or keepalive so a signed-out tab's open streams end too.
+    // Recheck before each event or keepalive so a signed-out tab's open streams end too, as
+    // do a GitHub sign-in's when it ends or its account or host is no longer allowed.
     // Sending data to a tab isn't a use of its sign-in.
     let (parts, body) = res.into_parts();
     let stream = body.into_data_stream().take_while(move |_| {
-        let (auth, hash) = (auth.clone(), hash.clone());
-        async move { check(auth, hash, false).await.unwrap_or(false) }
+        let (s, host, hash) = (s.clone(), host.clone(), hash.clone());
+        async move {
+            let Ok(kind) = kind_at(&s, &host) else {
+                return false;
+            };
+            check(s.auth.clone(), hash, false, kind)
+                .await
+                .unwrap_or(false)
+        }
     });
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn github(login: &str, host: &str) -> Option<GithubSession> {
+        Some(GithubSession {
+            login: login.into(),
+            host: host.into(),
+        })
+    }
+
+    #[test]
+    fn a_github_session_opens_only_its_host_for_an_allowed_account_and_for_twelve_hours() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let auth = Auth::new(&profile);
+        let tunnel = "abc123-7420.usw2.devtunnels.ms";
+        let at_tunnel = |accounts: &[&str]| Kind::Github {
+            host: tunnel.to_ascii_uppercase(),
+            accounts: accounts.iter().map(ToString::to_string).collect(),
+        };
+        let link = auth.create(None).unwrap();
+        let alice = auth.create(github("alice", tunnel)).unwrap();
+        let other_host = auth.create(github("alice", "box.example.com")).unwrap();
+        let opens = |token: &str, kind: &Kind| auth.check(&digest(token), true, kind).unwrap();
+
+        assert!(opens(&alice, &at_tunnel(&["Alice", "bob"])));
+        assert!(
+            !opens(&alice, &at_tunnel(&["bob"])),
+            "an account no longer allowed"
+        );
+        assert!(!opens(&alice, &Kind::Link), "a GitHub session at loopback");
+        assert!(
+            !opens(&other_host, &at_tunnel(&["alice"])),
+            "another host's"
+        );
+        assert!(!opens(&link, &at_tunnel(&["alice"])), "the link's session");
+        assert!(opens(&link, &Kind::Link));
+
+        // 12 hours after it began it ends, even if used since.
+        let mut saved = load(&auth.path).unwrap();
+        let now = now_ns();
+        for (entry, age_hours) in saved.iter_mut().zip([13u64, 11, 0]) {
+            entry.created_ns = now - Duration::from_secs(age_hours * 3600).as_nanos();
+            entry.last_used_ns = now;
+        }
+        write_atomic_private(&auth.path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        auth.recent.lock().unwrap().clear();
+        assert!(
+            opens(&link, &Kind::Link),
+            "a link's session lasts while used"
+        );
+        assert!(opens(&alice, &at_tunnel(&["alice"])), "11 hours old");
+        saved[1].created_ns = now - Duration::from_secs(12 * 3600 + 1).as_nanos();
+        write_atomic_private(&auth.path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(!opens(&alice, &at_tunnel(&["alice"])), "12 hours old");
+    }
 }

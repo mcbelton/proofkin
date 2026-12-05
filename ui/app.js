@@ -130,19 +130,40 @@ function takeHashToken() {
   if (link) history.replaceState(null, "", location.pathname);
   return link;
 }
+// At an allowed host that isn't this computer, tabs sign in with GitHub (GET /api/sign-in):
+// the agent's link opens nothing there.
+let githubHere = false;
+// The GitHub sign-in waiting for its code to be entered at GitHub: { flow, timer }, or null.
+let githubFlow = null;
+async function signInMethod() {
+  if (location.hostname === "127.0.0.1" || location.hostname === "localhost") return { github: false };
+  try {
+    const res = await fetch("/api/sign-in", { redirect: "error" });
+    return res.ok ? await res.json() : { github: false };
+  } catch {
+    return { github: false };
+  }
+}
 // A link the page opened with (or an older page's, in its old storage key) is exchanged for a
 // session at once. Calls made meanwhile wait for it (see api) instead of failing, and an expired
-// link ends the session before they go on.
+// link ends the session before they go on. At an allowed host where tabs sign in with GitHub a
+// link opens nothing: a tab without a session shows the GitHub sign-in instead.
 const signIn = (() => {
   const link = takeHashToken() || sessionStorage.getItem("p2pagents-token");
   sessionStorage.removeItem("p2pagents-token");
-  if (!link) return Promise.resolve(null);
-  return exchangeLink(link).then((session) => {
-    token = session;
-    return null;
-  }, (err) => {
-    if (!token && err.status === 401) showAuthError();
-    return err;
+  return signInMethod().then((method) => {
+    if (method.github) {
+      showGithubSignIn(method.error);
+      return null;
+    }
+    if (!link) return null;
+    return exchangeLink(link).then((session) => {
+      token = session;
+      return null;
+    }, (err) => {
+      if (!token && err.status === 401) showAuthError();
+      return err;
+    });
   });
 })();
 
@@ -184,10 +205,115 @@ function showAuthError() {
   for (const c of document.querySelectorAll("#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn")) c.disabled = true;
   $("#update-banner").hidden = true;
   // Inert before the dialogs close, so their openers don't take the focus back.
-  for (const part of document.querySelectorAll("body > :not(#session-banner):not(dialog):not(#toasts)")) part.inert = true;
+  for (const part of document.querySelectorAll("body > :not(#session-banner):not(#github-signin-banner):not(dialog):not(#toasts)")) part.inert = true;
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   document.body.classList.add("session-ended");
-  $("#session-banner").hidden = false;
+  if (githubHere) {
+    $("#github-signin-banner").hidden = false;
+    $("#github-signin-start").focus();
+  } else {
+    $("#session-banner").hidden = false;
+  }
+}
+
+/** At an allowed host where tabs sign in with GitHub (not this computer), a tab without a
+ * session shows the sign-in, with why nothing opens the web UI here yet if the agent says. */
+function showGithubSignIn(error) {
+  githubHere = true;
+  $("#github-signin-error").textContent = error ?? "";
+  if (!token) showAuthError();
+}
+
+/** The GitHub sign-in's button: the agent asks GitHub for a code, shown here with where to
+ * enter it, and this tab asks the agent every 2 seconds whether it was entered. */
+async function startGithubSignIn() {
+  if (githubFlow) return;
+  const start = $("#github-signin-start");
+  start.disabled = true;
+  start.textContent = "Starting…";
+  $("#github-signin-error").textContent = "";
+  let res;
+  try {
+    res = await fetch("/api/sign-in/github", { method: "POST", redirect: "error" });
+  } catch {
+    endGithubSignIn(UNREACHABLE);
+    return;
+  }
+  const body = await res.json().catch(() => ({}));
+  const verify = typeof body.verification_uri === "string" && body.verification_uri.startsWith("https://");
+  if (!res.ok || !body.flow || !body.user_code || !verify) {
+    endGithubSignIn(body.error || `${res.status} ${res.statusText}`);
+    return;
+  }
+  $("#github-signin-user-code").textContent = body.user_code;
+  const link = $("#github-signin-verify");
+  const where = body.verification_uri.replace(/^https:\/\//, "");
+  link.href = body.verification_uri;
+  link.textContent = where;
+  link.setAttribute("aria-label", `${where} (opens GitHub in a new tab)`);
+  const minutes = Math.max(1, Math.round((body.expires_in || 900) / 60));
+  $("#github-signin-status").textContent = `Waiting for the code to be entered at GitHub (it works for ${minutes} minutes)…`;
+  $("#github-signin-next").hidden = true;
+  $("#github-signin-code").hidden = false;
+  $("#github-signin-cancel").hidden = false;
+  start.textContent = "Waiting for GitHub…";
+  pollGithubSignIn(body.flow);
+  // The start button is disabled now: the next step is the link to GitHub.
+  link.focus();
+}
+
+function pollGithubSignIn(flow) {
+  const timer = setTimeout(async () => {
+    if (githubFlow?.flow !== flow) return;
+    const path = `/api/sign-in/github/${encodeURIComponent(flow)}`;
+    let res;
+    try {
+      res = await fetch(path, { redirect: "error", cache: "no-store" });
+    } catch {
+      // The agent may be restarting: ask again.
+      if (githubFlow?.flow === flow) pollGithubSignIn(flow);
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (githubFlow?.flow !== flow) return;
+    if (res.ok && body.state === "waiting") {
+      pollGithubSignIn(flow);
+      return;
+    }
+    githubFlow = null;
+    if (res.ok && body.state === "signed-in" && /^[0-9a-f]{64}$/.test(body.session ?? "")) {
+      sessionStorage.setItem(UI_SESSION_KEY, body.session);
+      $("#github-signin-status").textContent = `Signed in as @${body.login}. Opening…`;
+      location.replace(location.pathname);
+      return;
+    }
+    endGithubSignIn(body.error || `${res.status} ${res.statusText}`);
+  }, 2000);
+  githubFlow = { flow, timer };
+}
+
+/** Cancel: the agent stops waiting for the code too. */
+function cancelGithubSignIn() {
+  const flow = githubFlow?.flow;
+  if (!flow) return;
+  clearTimeout(githubFlow.timer);
+  githubFlow = null;
+  fetch(`/api/sign-in/github/${encodeURIComponent(flow)}`, { method: "DELETE", redirect: "error" }).catch(() => {});
+  endGithubSignIn("");
+}
+
+/** The sign-in stopped: its code goes, `error` (the agent's words) shows, and focus goes back
+ * to the button that starts it again. */
+function endGithubSignIn(error) {
+  $("#github-signin-code").hidden = true;
+  $("#github-signin-cancel").hidden = true;
+  $("#github-signin-next").hidden = false;
+  $("#github-signin-status").textContent = "";
+  $("#github-signin-error").textContent = error;
+  const start = $("#github-signin-start");
+  start.disabled = false;
+  start.textContent = "Sign in with GitHub";
+  start.focus();
 }
 
 /** Private chat is for the owner alone: once the session has ended, the page forgets
@@ -534,14 +660,22 @@ function renderMe() {
 let removingUiHost = null;
 
 /** How the web UI is protected, with the host names it also answers (e.g. a private Dev
- * Tunnel's, added with `proofkin ui hosts add`), each with Remove. */
+ * Tunnel's, added with `proofkin ui hosts add`), each with how a tab signs in there and
+ * Remove. */
 function webUiAccess(me) {
   const hosts = me.ui_hosts ?? [];
   if (!hosts.length) return "Only on this computer (127.0.0.1); each tab needs this agent's link to sign in.";
+  const linkOnly = me.ui_hosts_link_only ?? [];
+  const how = (host) => {
+    if (linkOnly.includes(host)) return "the agent's link alone, no GitHub sign-in";
+    if (me.ui_github_app === false) return "needs a GitHub sign-in, but no GitHub app is set, so nothing opens it yet (proofkin ui github-app)";
+    return "needs a GitHub sign-in";
+  };
   return el("div", { class: "facts-models" },
-    el("span", { text: "On this computer (127.0.0.1) and also at these host names; each tab still needs this agent's link to sign in." }),
+    el("span", { text: "On this computer (127.0.0.1) with this agent's link, and also at these host names, where a tab signs in with GitHub as an account this profile allows unless the host says otherwise." }),
     el("ul", { class: "share-list ui-hosts" }, ...hosts.map((host) => el("li", {},
       el("span", { class: "mono", text: host }),
+      el("span", { class: "muted small", text: how(host) }),
       el("button", {
         type: "button", class: "btn small danger", disabled: removingUiHost !== null,
         "aria-label": `Remove host ${host}`,
@@ -564,6 +698,7 @@ async function removeUiHost(host) {
   try {
     const res = await api(`/api/ui-hosts/${encodeURIComponent(host)}`, { method: "DELETE" });
     state.me.ui_hosts = res.ui_hosts;
+    state.me.ui_hosts_link_only = res.ui_hosts_link_only ?? [];
     toast(`The web UI no longer answers at ${host}`);
   } catch (err) {
     toast(err.message, "error");
@@ -6963,6 +7098,8 @@ function init() {
   planSuggestions()?.on($("#chat-input"), true, CHAT_SUGGEST_SOURCES, { prose: true });
   $("#update-reload").addEventListener("click", reloadUpdatedUi);
   $("#session-form").addEventListener("submit", openNewLink);
+  $("#github-signin-start").addEventListener("click", startGithubSignIn);
+  $("#github-signin-cancel").addEventListener("click", cancelGithubSignIn);
   $("#session-link").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   radioGroup($(".theme-switch"), (btn) => {
     localStorage.setItem(THEME_KEY, btn.dataset.themeChoice);

@@ -41,6 +41,7 @@ use crate::workiq::notice::Notifier;
 mod chat;
 mod connect;
 mod factory;
+mod github_sign_in;
 pub mod hosts;
 mod invites;
 mod models;
@@ -513,8 +514,13 @@ struct Shared {
     /// What squads learned about their members' checks from the evidence runs, for the
     /// Squads card (see [`CheckTimes`]).
     check_times: Mutex<CheckTimes>,
-    /// Host names the web UI also answers, as the profile last said (see [`hosts`]).
-    ui_hosts: Mutex<Vec<String>>,
+    /// Host names the web UI also answers and how tabs sign in at them, as the profile last
+    /// said (see [`hosts`]).
+    ui_hosts: Mutex<hosts::Settings>,
+    /// The tabs' sessions (see [`sessions`]).
+    auth: Arc<sessions::Auth>,
+    /// GitHub sign-ins that wait for their codes (see [`github_sign_in`]).
+    github_sign_ins: github_sign_in::SignIns,
 }
 
 #[derive(Clone)]
@@ -821,6 +827,8 @@ impl Shared {
             "shares": if self.info.serving { self.shares_json() } else { json!([]) },
             "ticket": ticket,
             "ui_hosts": self.ui_hosts(),
+            "ui_hosts_link_only": self.ui_hosts_link_only(),
+            "ui_github_app": self.ui_github_app(),
         })
     }
 
@@ -1181,8 +1189,13 @@ async fn start_inner(
         .max()
         .unwrap_or(0)
         + 1;
-    let saved = info.profile.reload().map(|profile| profile.config);
-    let ui_hosts = hosts::allowed(saved.as_ref().unwrap_or(&info.profile.config));
+    let ui_hosts = hosts::Settings::of(
+        &info
+            .profile
+            .reload()
+            .unwrap_or_else(|_| info.profile.clone()),
+    );
+    let auth = sessions::Auth::new(&info.profile);
     let shared = Arc::new(Shared {
         agent,
         trust_edits: Mutex::new(()),
@@ -1216,6 +1229,8 @@ async fn start_inner(
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
         ui_hosts: Mutex::new(ui_hosts),
+        auth,
+        github_sign_ins: github_sign_in::SignIns::default(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1499,7 +1514,6 @@ async fn start_inner(
         }
     });
 
-    let auth = sessions::Auth::new(&shared.info.profile, shared.token.clone());
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
@@ -1743,13 +1757,16 @@ async fn start_inner(
             get(factory::get_evaluation).delete(factory::cancel_evaluation),
         )
         .route_layer(middleware::from_fn_with_state(
-            auth.clone(),
+            shared.clone(),
             sessions::require_token,
         ))
-        .merge(
-            Router::new()
-                .route("/api/session", post(sessions::create))
-                .with_state(auth),
+        .route("/api/session", post(sessions::create))
+        // How a tab signs in here, and a GitHub sign-in at an allowed host.
+        .route("/api/sign-in", get(github_sign_in::method))
+        .route("/api/sign-in/github", post(github_sign_in::start))
+        .route(
+            "/api/sign-in/github/{flow}",
+            get(github_sign_in::poll).delete(github_sign_in::cancel),
         );
     // Other agents (MCP, A2A): their own token, never the web UI's, and only at this
     // computer's own addresses, never at a host allowed for the web UI.
@@ -1916,7 +1933,7 @@ async fn start_inner(
         shared.system(
             "warn",
             format!(
-                "The web UI also answers at {these}, besides this computer: {}. Each tab still needs this agent's link. Remove a host when you're done, under This agent › Web UI, or with: proofkin ui hosts remove <host> --profile {}",
+                "The web UI also answers at {these}, besides this computer: {}. A tab there signs in with GitHub as an account this profile allows, or with this agent's link at a host added with --no-github-sign-in. Remove a host when you're done, under This agent › Web UI, or with: proofkin ui hosts remove <host> --profile {}",
                 hosts.join(", "),
                 shared.info.profile.name
             ),
@@ -2159,7 +2176,12 @@ async fn create_preview(
 
 /// The request's `Host`, if it has one.
 fn host_of(req: &Request) -> &str {
-    req.headers()
+    host_in(req.headers())
+}
+
+/// The `Host` among `headers`, if there is one.
+fn host_in(headers: &axum::http::HeaderMap) -> &str {
+    headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")

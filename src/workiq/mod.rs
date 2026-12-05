@@ -81,13 +81,13 @@ impl Endpoints {
 }
 
 /// A test-only setting, by its full name (`P2PAGENTS_` works too, as for every setting).
-fn setting(var: &str) -> Option<String> {
+pub(crate) fn setting(var: &str) -> Option<String> {
     crate::profile::env_setting(var.strip_prefix("PROOFKIN_").unwrap_or(var))
 }
 
 /// `value` without a trailing `/` if it is the root of an `http(s)://` address on the loopback
 /// interface (`localhost` or a loopback IP), with no path, query or credentials.
-fn loopback_base(var: &str, value: &str) -> Result<String> {
+pub(crate) fn loopback_base(var: &str, value: &str) -> Result<String> {
     let refuse = || {
         anyhow::anyhow!(
             "{var} is only for tests and takes an address on this machine, such as \

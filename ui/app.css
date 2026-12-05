@@ -1136,6 +1136,8 @@ dialog form > .dialog-footer {
 .session-row { display: flex; gap: 8px; }
 .session-row input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
 .session-row [aria-invalid="true"] { border-color: var(--danger); }
+.github-user-code { font-size: 24px; font-weight: 600; letter-spacing: .12em; user-select: all; }
+.github-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .session-ended > [inert] { opacity: .4; }
 
 /* Responsive: from 1180 px down the panels move below and the page scrolls, so no
