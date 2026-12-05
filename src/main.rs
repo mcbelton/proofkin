@@ -2253,12 +2253,13 @@ examples:
   proofkin mcp add app adx --azure-data-explorer --cluster-uri https://mycluster.westeurope.kusto.windows.net --profile alice
   proofkin mcp add app devbox --tool devbox_resource --allow-arg devbox_resource:operation=read -- npx @microsoft/devbox-mcp
   proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop --deny-arg-prefix kusto_query:query=.set -- node kusto-server.js
+  proofkin mcp add app kusto --tool kusto_query --allow-arg kusto_query:cluster-uri=https://mycluster.kusto.windows.net --deny-arg kusto_query:cluster -- node kusto-server.js
   plan step:  check @alice:app mcp=browser Open http://localhost:3000 and report what the home page shows
 The server runs on this machine with your rights; commands, variables, headers and
 URLs stay here (peers learn only the names they may use, and descriptions you give).
 Tasks call only the tools you list (default: all), and tool results reach the model
-marked as untrusted content. --allow-arg and --deny-arg-prefix check a call's arguments
-before it reaches the server: a call that breaks a rule is refused, naming the rule.
+marked as untrusted content. --allow-arg, --deny-arg-prefix and --deny-arg check a call's
+arguments before it reaches the server: a call that breaks a rule is refused, naming the rule.
 Copilot and Claude tasks enforce them; a task that can't (Codex, or an outdated bridge:
 run `proofkin setup`) doesn't get the server. A plugin server's values not given with --set are
 taken from environment variables of the same name. A `workiq` server (--workiq) is
@@ -2371,7 +2372,7 @@ struct McpAddArgs {
     #[arg(long, conflicts_with_all = ["url", "command", "env", "plugin", "workiq"])]
     azure_data_explorer: bool,
     /// With --azure-data-explorer: the only cluster tasks may use (every tool that takes
-    /// cluster-uri must be given this URI).
+    /// cluster-uri must be given this URI, and no cluster or subscription).
     #[arg(long, value_name = "URI", requires = "azure_data_explorer")]
     cluster_uri: Option<String>,
     /// With --azure-data-explorer: the @azure/mcp version to run (default: 4.0.0-beta.11,
@@ -2390,6 +2391,10 @@ struct McpAddArgs {
     /// case), after blanks and lines that start with // (repeatable).
     #[arg(long = "deny-arg-prefix", value_name = "TOOL:ARG=PREFIX")]
     deny_arg_prefixes: Vec<String>,
+    /// Refuse a call of TOOL that has the argument ARG (its name in any case), whatever
+    /// its value (repeatable).
+    #[arg(long = "deny-arg", value_name = "TOOL:ARG")]
+    deny_args: Vec<String>,
     /// The least access a peer's task needs to use the server (default: full, or
     /// read-only for --workiq, which runs nothing here).
     #[arg(long, value_enum)]
@@ -6556,6 +6561,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                 tools,
                 allow_args,
                 deny_arg_prefixes,
+                deny_args,
                 access,
                 description,
                 profile,
@@ -6575,6 +6581,7 @@ fn run_mcp(command: McpCommand) -> Result<()> {
                         .iter()
                         .map(|def| ArgRule::parse_deny_prefix(def)),
                 )
+                .chain(deny_args.iter().map(|def| ArgRule::parse_deny(def)))
                 .collect::<Result<Vec<_>>>()?;
             let offer = McpOffer {
                 share: share.clone(),

@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 console.log = console.info = console.debug = (...args) => console.error(...args);
 
 /** What this bridge can do beyond running tasks; proofkin asks before relying on it. */
-export const FEATURES = ["mcp-arg-rules"];
+export const FEATURES = ["mcp-arg-rules", "mcp-arg-deny"];
 
 const READ = ["Read", "Glob", "Grep"];
 const WRITE = ["Edit", "Write", "NotebookEdit"];
@@ -209,18 +209,22 @@ function pastComments(value) {
 const readableRule = (rule) =>
   rule && typeof rule === "object" && typeof rule.tool === "string" && typeof rule.arg === "string" && rule.arg !== "" &&
   ((rule.rule === "allow" && Array.isArray(rule.values) && rule.values.length > 0) ||
-    (rule.rule === "deny_prefix" && typeof rule.prefix === "string" && rule.prefix !== ""));
+    (rule.rule === "deny_prefix" && typeof rule.prefix === "string" && rule.prefix !== "") ||
+    rule.rule === "deny");
 
-const describeRule = (rule) =>
-  rule.rule === "allow"
-    ? `--allow-arg ${rule.tool}:${rule.arg}=${rule.values.join(",")}`
-    : `--deny-arg-prefix ${rule.tool}:${rule.arg}=${rule.prefix}`;
+const describeRule = (rule) => {
+  if (rule.rule === "allow") return `--allow-arg ${rule.tool}:${rule.arg}=${rule.values.join(",")}`;
+  if (rule.rule === "deny") return `--deny-arg ${rule.tool}:${rule.arg}`;
+  return `--deny-arg-prefix ${rule.tool}:${rule.arg}=${rule.prefix}`;
+};
 
 /** Why `rule` refuses a call with the arguments object `args`, or null. */
 function ruleRefusal(rule, args) {
   const name = rule.arg;
   // Servers that match names regardless of case get no way around the rule.
-  const found = Object.keys(args).filter((key) => foldAscii(key) === foldAscii(name)).map((key) => args[key]);
+  const keys = Object.keys(args).filter((key) => foldAscii(key) === foldAscii(name));
+  if (rule.rule === "deny") return keys.length > 0 ? `the call has the argument ${quoted(keys[0])}` : null;
+  const found = keys.map((key) => args[key]);
   if (rule.rule === "allow") {
     if (found.length === 0) return `the call has no argument ${JSON.stringify(name)}`;
     for (const value of found) {

@@ -96,7 +96,7 @@ pub struct McpServer {
 }
 
 /// A rule on one argument of one of a server's tools, checked before a call reaches the
-/// server (`--allow-arg`, `--deny-arg-prefix`). A tool's rules must all hold.
+/// server (`--allow-arg`, `--deny-arg`, `--deny-arg-prefix`). A tool's rules must all hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 pub enum ArgRule {
@@ -114,6 +114,8 @@ pub enum ArgRule {
         arg: String,
         prefix: String,
     },
+    /// A call is refused when it has `arg`, whatever its value.
+    Deny { tool: String, arg: String },
 }
 
 /// Blank, for trimming argument values: Unicode white space and the byte order mark.
@@ -185,16 +187,37 @@ impl ArgRule {
         Ok(rule)
     }
 
+    /// Parses `--deny-arg TOOL:ARG`.
+    pub fn parse_deny(def: &str) -> Result<Self> {
+        let Some((tool, arg)) = def
+            .split_once(':')
+            .map(|(tool, arg)| (tool.trim(), arg.trim()))
+            .filter(|(tool, arg)| !tool.is_empty() && !arg.is_empty() && !arg.contains('='))
+        else {
+            bail!("--deny-arg {def:?} must look like TOOL:ARG");
+        };
+        let rule = ArgRule::Deny {
+            tool: tool.to_owned(),
+            arg: arg.to_owned(),
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
     /// The tool it applies to.
     pub fn tool(&self) -> &str {
         match self {
-            ArgRule::Allow { tool, .. } | ArgRule::DenyPrefix { tool, .. } => tool,
+            ArgRule::Allow { tool, .. }
+            | ArgRule::DenyPrefix { tool, .. }
+            | ArgRule::Deny { tool, .. } => tool,
         }
     }
 
     fn arg(&self) -> &str {
         match self {
-            ArgRule::Allow { arg, .. } | ArgRule::DenyPrefix { arg, .. } => arg,
+            ArgRule::Allow { arg, .. }
+            | ArgRule::DenyPrefix { arg, .. }
+            | ArgRule::Deny { arg, .. } => arg,
         }
     }
 
@@ -229,6 +252,7 @@ impl ArgRule {
                     bail!("the rule {self} needs a prefix that isn't empty");
                 }
             }
+            ArgRule::Deny { .. } => {}
         }
         Ok(())
     }
@@ -274,6 +298,10 @@ impl ArgRule {
                 }
                 None
             }
+            ArgRule::Deny { .. } => {
+                let key = args.keys().find(|key| key.eq_ignore_ascii_case(name))?;
+                refused(format!("the call has the argument {}", quoted(key)))
+            }
         }
     }
 }
@@ -288,6 +316,7 @@ impl std::fmt::Display for ArgRule {
             ArgRule::DenyPrefix { tool, arg, prefix } => {
                 write!(f, "--deny-arg-prefix {tool}:{arg}={prefix}")
             }
+            ArgRule::Deny { tool, arg } => write!(f, "--deny-arg {tool}:{arg}"),
         }
     }
 }
@@ -1751,6 +1780,68 @@ mod tests {
         let long = "x".repeat(500);
         let refusal = refused("devbox_resource", json!({ "operation": long })).unwrap();
         assert!(refusal.len() < 200, "the value is cut: {refusal}");
+    }
+
+    #[test]
+    fn a_deny_arg_rule_refuses_calls_that_have_the_argument_in_any_case_and_passes_the_rest() {
+        use serde_json::json;
+        let rule = ArgRule::parse_deny(" kusto_query : cluster ").unwrap();
+        assert_eq!(rule.to_string(), "--deny-arg kusto_query:cluster");
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            json!({"rule": "deny", "tool": "kusto_query", "arg": "cluster"})
+        );
+        for bad in [
+            "kusto_query",
+            "kusto_query:",
+            ":cluster",
+            "kusto_query:cluster=x",
+            "bad tool:cluster",
+            "kusto_query:a,b",
+        ] {
+            assert!(ArgRule::parse_deny(bad).is_err(), "{bad:?}");
+        }
+
+        let mut server = McpServer::local("node", vec!["kusto-server.js".into()]);
+        server.tools = vec!["kusto_query".into()];
+        server.add_rules(std::slice::from_ref(&rule));
+        server.validate("kusto").unwrap();
+        server.check_rules_on_allowed_tools("kusto").unwrap();
+        let refused = |tool: &str, args: serde_json::Value| server.arg_refusal(tool, &args);
+        for (tool, args) in [
+            (
+                "kusto_query",
+                json!({"cluster-uri": "https://a", "query": "T"}),
+            ),
+            ("kusto_query", json!({})),
+            ("kusto_query", serde_json::Value::Null),
+            ("other_tool", json!({"cluster": "other"})),
+        ] {
+            assert_eq!(refused(tool, args.clone()), None, "{tool} {args}");
+        }
+        for (args, key) in [
+            (json!({"cluster": "other"}), "cluster"),
+            (json!({"query": "T", "CLUSTER": null}), "CLUSTER"),
+            (json!({"Cluster": ""}), "Cluster"),
+        ] {
+            assert_eq!(
+                refused("kusto_query", args),
+                Some(format!(
+                    "refused by the rule --deny-arg kusto_query:cluster: the call has the \
+                     argument \"{key}\""
+                ))
+            );
+        }
+
+        // An MCP configuration file can carry it.
+        let config = json!({ "mcpServers": { "kusto": {
+            "command": "node",
+            "args": ["kusto-server.js"],
+            "tools": ["kusto_query"],
+            "argRules": [server.to_json()["argRules"][0].clone()]
+        }}});
+        let (found, notes) = parse_config(&config, &BTreeMap::new()).unwrap();
+        assert_eq!(found["kusto"].arg_rules, [rule], "{notes:?}");
     }
 
     #[test]

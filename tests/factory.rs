@@ -631,12 +631,15 @@ fn mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them() {
         "devbox_action:action= start , stop",
         "--deny-arg-prefix",
         "kusto_query:query=.drop",
+        "--deny-arg",
+        "kusto_query: cluster",
     ]);
     assert!(ran.ok, "{}", ran.out);
     let rules = [
         "rule: --allow-arg devbox_resource:operation=read",
         "rule: --allow-arg devbox_action:action=start,stop",
         "rule: --deny-arg-prefix kusto_query:query=.drop",
+        "rule: --deny-arg kusto_query:cluster",
     ];
     for rule in rules {
         assert!(ran.out.contains(rule), "{}", ran.out);
@@ -653,6 +656,10 @@ fn mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them() {
         json!({"rule": "allow", "tool": "devbox_action", "arg": "action",
                "values": ["start", "stop"]})
     );
+    assert_eq!(
+        saved["shares"][0]["mcp"]["devbox"]["arg_rules"][3],
+        json!({"rule": "deny", "tool": "kusto_query", "arg": "cluster"})
+    );
 
     // A rule on a tool the server doesn't offer, or one that can't be read, isn't saved.
     for (rule, error) in [
@@ -664,6 +671,11 @@ fn mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them() {
         (
             ["--deny-arg-prefix", "kusto_query:query="],
             "--deny-arg-prefix",
+        ),
+        (["--deny-arg", "kusto_query:cluster=x"], "--deny-arg"),
+        (
+            ["--deny-arg", "task_resource:name"],
+            "add --tool task_resource",
         ),
     ] {
         let ran = add(&rule);
@@ -683,6 +695,7 @@ fn mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them() {
         "argRules": [
             {"rule": "deny_prefix", "tool": "kusto_query", "arg": "query", "prefix": ".set"},
             {"rule": "allow_regex", "tool": "kusto_query", "arg": "query", "pattern": "^T"},
+            {"rule": "deny", "tool": "kusto_query", "arg": "subscription"},
         ],
     }}});
     std::fs::write(&file, config.to_string()).unwrap();
@@ -701,6 +714,10 @@ fn mcp_add_saves_argument_rules_and_mcp_list_and_import_show_them() {
     assert!(out.contains("allow_regex"), "{out}");
     assert!(
         out.contains("rule: --deny-arg-prefix kusto_query:query=.set"),
+        "{out}"
+    );
+    assert!(
+        out.contains("rule: --deny-arg kusto_query:subscription"),
         "{out}"
     );
 }
@@ -801,6 +818,8 @@ fn mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it() {
         "rule: --deny-arg-prefix kusto_query:query=.".to_owned(),
         format!("rule: --allow-arg kusto_table_list:{cluster}"),
         format!("rule: --allow-arg kusto_query:{cluster}"),
+        "rule: --deny-arg kusto_table_list:cluster".to_owned(),
+        "rule: --deny-arg kusto_query:subscription".to_owned(),
     ] {
         assert!(out.contains(&rule), "{rule}: {out}");
     }
@@ -812,7 +831,7 @@ fn mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it() {
         json!({"name": "azure-data-explorer", "version": "4.1.0",
                "cluster_uri": "https://help.kusto.windows.net"})
     );
-    assert_eq!(help["arg_rules"].as_array().unwrap().len(), 3);
+    assert_eq!(help["arg_rules"].as_array().unwrap().len(), 7);
 
     let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
     for line in [

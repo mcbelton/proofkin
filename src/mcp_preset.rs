@@ -46,6 +46,8 @@ const QUERY_ARG: &str = "query";
 /// KQL management commands start with a dot (`.drop`, `.set`, `.show`…).
 const MANAGEMENT_PREFIX: &str = ".";
 const CLUSTER_ARG: &str = "cluster-uri";
+/// The arguments its cluster tools also take to name a cluster, instead of `cluster-uri`.
+const OTHER_CLUSTER_ARGS: [&str; 2] = ["cluster", "subscription"];
 
 /// A built-in server an [`McpServer`] was made from, with the options it was given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +165,8 @@ impl McpPreset {
 
     /// The argument rules it needs when tasks may call `tools`: `kusto_query` refuses
     /// management commands, and with a cluster URI every tool that takes `cluster-uri`
-    /// must be given that URI (with or without a trailing slash).
+    /// must be given that URI (with or without a trailing slash) and can't name a cluster
+    /// another way (`cluster` and `subscription`).
     pub fn rules(&self, tools: &[String]) -> Vec<ArgRule> {
         let offered = |tool: &str| tools.iter().any(|t| t == tool);
         match self {
@@ -186,6 +189,12 @@ impl McpPreset {
                             arg: CLUSTER_ARG.to_owned(),
                             values: vec![uri.clone(), format!("{uri}/")],
                         });
+                        for arg in OTHER_CLUSTER_ARGS {
+                            rules.push(ArgRule::Deny {
+                                tool: tool.to_owned(),
+                                arg: arg.to_owned(),
+                            });
+                        }
                     }
                 }
                 rules
@@ -477,17 +486,13 @@ mod tests {
         assert_eq!(server.args[1], "@azure/mcp@4.1.0");
         let rules: Vec<String> = server.arg_rules.iter().map(ToString::to_string).collect();
         let cluster = "cluster-uri=https://help.kusto.windows.net,https://help.kusto.windows.net/";
-        assert_eq!(
-            rules,
-            [
-                "--deny-arg-prefix kusto_query:query=.".to_owned(),
-                format!("--allow-arg kusto_database_list:{cluster}"),
-                format!("--allow-arg kusto_table_list:{cluster}"),
-                format!("--allow-arg kusto_table_schema:{cluster}"),
-                format!("--allow-arg kusto_sample:{cluster}"),
-                format!("--allow-arg kusto_query:{cluster}"),
-            ]
-        );
+        let mut expected = vec!["--deny-arg-prefix kusto_query:query=.".to_owned()];
+        for tool in ADX_CLUSTER_TOOLS {
+            expected.push(format!("--allow-arg {tool}:{cluster}"));
+            expected.push(format!("--deny-arg {tool}:cluster"));
+            expected.push(format!("--deny-arg {tool}:subscription"));
+        }
+        assert_eq!(rules, expected);
         assert!(
             pinned
                 .to_string()
@@ -501,8 +506,8 @@ mod tests {
             .unwrap();
         narrow.validate("adx").unwrap();
         narrow.check_rules_on_allowed_tools("adx").unwrap();
-        assert_eq!(narrow.arg_rules.len(), 1);
-        assert_eq!(narrow.arg_rules[0].tool(), "kusto_sample");
+        assert_eq!(narrow.arg_rules.len(), 3);
+        assert!(narrow.arg_rules.iter().all(|r| r.tool() == "kusto_sample"));
         let err = preset
             .server(&strings(&["kusto_query", "kusto_table_drop"]))
             .unwrap_err()
@@ -585,7 +590,7 @@ mod tests {
             .unwrap();
         let edited = &shares.get("app").unwrap().mcp["adx"];
         assert_eq!(edited.arg_rules, preset.rules(&edited.tools));
-        assert_eq!(edited.arg_rules.len(), 2);
+        assert_eq!(edited.arg_rules.len(), 4);
         assert!(
             shares
                 .edit_mcp("app", "adx", |s| {
@@ -677,6 +682,86 @@ mod tests {
             any.arg_refusal("kusto_query", &json!({"query": ".drop table T"}))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_pinned_cluster_uri_refuses_calls_that_also_name_a_cluster_or_subscription() {
+        let uri = "https://help.kusto.windows.net";
+        let preset = McpPreset::azure_data_explorer(None, Some(uri)).unwrap();
+        let server = preset.server(&[]).unwrap();
+        for tool in ADX_CLUSTER_TOOLS {
+            let pinned = json!({"cluster-uri": uri, "database": "Samples", "table": "T",
+                                "query": "T | take 1"});
+            assert_eq!(server.arg_refusal(tool, &pinned), None, "{tool}");
+            for (arg, value) in [
+                ("cluster", "other"),
+                ("subscription", "sub"),
+                ("Cluster", ""),
+                ("SUBSCRIPTION", "sub"),
+            ] {
+                let mut args = pinned.clone();
+                args[arg] = json!(value);
+                let why = server.arg_refusal(tool, &args).unwrap_or_default();
+                let rule = format!("--deny-arg {tool}:{}", arg.to_ascii_lowercase());
+                assert_eq!(
+                    why,
+                    format!(
+                        "refused by the rule {rule}: the call has the argument {}",
+                        json!(arg)
+                    ),
+                    "{tool} {args}"
+                );
+            }
+        }
+        // Tools that don't take cluster-uri still name clusters their own way.
+        let list = json!({"subscription": "sub", "cluster": "other"});
+        assert_eq!(server.arg_refusal("kusto_cluster_get", &list), None);
+        // Without --cluster-uri, any cluster, named any way.
+        let any = McpPreset::azure_data_explorer(None, None)
+            .unwrap()
+            .server(&[])
+            .unwrap();
+        let other = json!({"subscription": "sub", "cluster": "other", "query": "T"});
+        assert_eq!(any.arg_refusal("kusto_query", &other), None);
+
+        // The server must keep them, and they come back with its tools.
+        let mut changed = server.clone();
+        changed
+            .arg_rules
+            .retain(|r| r.to_string() != "--deny-arg kusto_sample:subscription");
+        let err = changed.validate("adx").unwrap_err().to_string();
+        assert!(
+            err.contains("needs the rule --deny-arg kusto_sample:subscription"),
+            "{err}"
+        );
+        let mut more = server.clone();
+        more.add_rules(&[ArgRule::parse_deny("kusto_cluster_get:cluster").unwrap()]);
+        more.validate("adx").unwrap();
+
+        // A pinned server saved before these rules gets them when its folder is loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shares.json");
+        let mut shares = crate::shares::ShareStore::with_data(dir.path().join("data"));
+        shares
+            .add("app", dir.path(), crate::Access::ReadOnly)
+            .unwrap();
+        shares.add_mcp("app", "adx", server.clone()).unwrap();
+        shares
+            .shares
+            .iter_mut()
+            .find(|s| s.name == "app")
+            .unwrap()
+            .mcp
+            .get_mut("adx")
+            .unwrap()
+            .arg_rules
+            .retain(|r| !matches!(r, ArgRule::Deny { .. }));
+        shares.save(&file).unwrap();
+        let loaded = crate::shares::ShareStore::load(&file, dir.path().join("data")).unwrap();
+        let adx = &loaded.get("app").unwrap().mcp["adx"];
+        assert_eq!(adx.arg_rules.len(), server.arg_rules.len());
+        assert!(server.arg_rules.iter().all(|r| adx.arg_rules.contains(r)));
+        adx.validate("adx").unwrap();
     }
 
     #[test]

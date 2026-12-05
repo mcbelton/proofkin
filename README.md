@@ -5117,6 +5117,11 @@ proofkin mcp add app devbox --tool devbox_resource --tool devbox_action `
 # queries, but no KQL management commands that start with .drop or .set
 proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop `
   --deny-arg-prefix kusto_query:query=.set --profile alice -- node kusto-server.js
+# queries on one cluster only, which can't be named another way too
+proofkin mcp add app kusto --tool kusto_query `
+  --allow-arg kusto_query:cluster-uri=https://mycluster.kusto.windows.net `
+  --deny-arg kusto_query:cluster --deny-arg kusto_query:subscription `
+  --profile alice -- node kusto-server.js
 ```
 
 - `--allow-arg TOOL:ARG=VALUE[,VALUE…]` (repeatable): a call of `TOOL` is allowed only when
@@ -5125,24 +5130,28 @@ proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:quer
 - `--deny-arg-prefix TOOL:ARG=PREFIX` (repeatable): a call is refused when the value of `ARG`,
   past leading blanks, blank lines and lines that start with `//`, starts with `PREFIX`
   (compared ignoring ASCII case). A call without the argument is allowed.
+- `--deny-arg TOOL:ARG` (repeatable): a call that has the argument `ARG` is refused, whatever
+  its value (even `null` or empty). Use it where a tool takes another argument that could
+  get around an `--allow-arg`, such as a cluster's name next to its URI.
 - Every rule on a tool must hold. Argument names are matched ignoring ASCII case, and every
   matching argument is checked. A rule's tool must be one of the server's `--tool`s.
 - A refused call never reaches the server: the model is told `denied by proofkin: MCP server
   devbox: refused by the rule --allow-arg devbox_resource:operation=read: operation is
-  "delete"`. Calls that meet the rules go to the server unchanged.
+  "delete"` (or, for `--deny-arg`, `refused by the rule --deny-arg kusto_query:cluster: the
+  call has the argument "cluster"`). Calls that meet the rules go to the server unchanged.
 
 The rules are saved with the server in the folder's configuration and apply wherever its
 tools are offered: plan steps with `mcp=`, chat questions and stand-in topics.
 `proofkin mcp add` and `proofkin mcp list` print them (`rule: --allow-arg …`), and editing
 the server in the web UI keeps them. An MCP configuration file can carry them as `argRules`
 (`[{"rule": "allow", "tool": …, "arg": …, "values": […]}, {"rule": "deny_prefix", "tool": …,
-"arg": …, "prefix": …}]`); `proofkin mcp import` keeps the rules it can express and notes
-each one it leaves out.
+"arg": …, "prefix": …}, {"rule": "deny", "tool": …, "arg": …}]`); `proofkin mcp import` keeps
+the rules it can express and notes each one it leaves out.
 
 | | Who checks the rules |
 | --- | --- |
 | Copilot | The task's pre-tool hook denies a call that breaks a rule before it runs, and the permission handler checks the call's arguments again when its request carries them. |
-| Claude | The bridge's PreToolUse hook, the tool policy that confines paths and tools, denies it. A bridge from before the rules can't check them: a Claude task doesn't get a server with rules from it, and is told to run `proofkin setup`. |
+| Claude | The bridge's PreToolUse hook, the tool policy that confines paths and tools, denies it. A bridge from before the rules, or from before `--deny-arg` for a server that has such a rule, can't check them: a Claude task doesn't get the server from it, and is told to run `proofkin setup`. |
 | Codex | Can't check them (and can't use MCP servers here): a task that asks for a server with rules is refused. |
 
 #### Azure Data Explorer (`--azure-data-explorer`)
@@ -5171,8 +5180,12 @@ proofkin mcp add app adx --azure-data-explorer --cluster-uri https://mycluster.w
 - With `--cluster-uri`, every tool that takes `cluster-uri` (`kusto_database_list`,
   `kusto_table_list`, `kusto_table_schema`, `kusto_sample`, `kusto_query`) must be given that
   URI (with or without a trailing `/`), so a task stays on that cluster
-  (`--allow-arg <tool>:cluster-uri=…`). A call that names its cluster another way, or not at
-  all, is refused.
+  (`--allow-arg <tool>:cluster-uri=…`). These tools also take `cluster` and `subscription` to
+  name a cluster instead, so a call that gives either is refused, even next to the pinned URI
+  (`--deny-arg <tool>:cluster`, `--deny-arg <tool>:subscription`): the pin doesn't rest on
+  which one the server prefers. A call that names its cluster another way, or not at all, is
+  refused. A pinned server saved by an earlier version gets these rules when its folder is
+  next loaded.
 - These are [argument rules](#argument-rules-tools-allowed-only-for-some-argument-values), so
   Copilot and Claude tasks can use the server and Codex tasks can't. The server must stay
   what the preset makes: editing it can narrow its tools (their rules come with them) and

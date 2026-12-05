@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use proofkin::llm::Bridge;
-use proofkin::llm::bridge::ARG_RULES_FEATURE;
+use proofkin::llm::bridge::{ARG_DENY_FEATURE, ARG_RULES_FEATURE};
 use proofkin::mcp::{ArgRule, McpServer};
 use proofkin::{Access, LlmTask, Provider};
 use serde_json::{Value, json};
@@ -226,9 +226,32 @@ fn received(log: &Path) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// What became of each call (`{tool, denied}` or `{tool, ran}`) when a Claude task with
+/// `server` as `devbox` makes `calls` (`(tool, arguments)`, by the server's names) through
+/// bridge/index.mjs with a fake Claude Agent SDK (tests/fixtures/bridge_mcp_rules.mjs).
+fn claude_outcomes(server: &McpServer, calls: &[(&str, &Value)]) -> Vec<Value> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let calls: Vec<Value> = calls
+        .iter()
+        .map(|(tool, args)| json!([format!("mcp__devbox__{tool}"), args]))
+        .collect();
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_mcp_rules.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .env("RULED_MCP", server.to_json().to_string())
+        .env("CALLS", Value::from(calls).to_string())
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 #[test]
 fn claude_calls_that_break_argument_rules_never_reach_the_mcp_server() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls.jsonl");
     let server = ruled_server(&log);
@@ -289,26 +312,14 @@ fn claude_calls_that_break_argument_rules_never_reach_the_mcp_server() {
             "--deny-arg-prefix kusto_query:query=.set: query starts with \".set\"",
         ),
     ];
-    let call = |tool: &str, args: &Value| json!([format!("mcp__devbox__{tool}"), args]);
-    let calls: Vec<Value> = allowed
+    let unlisted = json!({"action": "listAll"});
+    let calls: Vec<(&str, &Value)> = allowed
         .iter()
-        .map(|(tool, args)| call(tool, args))
-        .chain(refused.iter().map(|(tool, args, _)| call(tool, args)))
-        .chain([call("schedule_resource", &json!({"action": "listAll"}))])
+        .map(|(tool, args)| (*tool, args))
+        .chain(refused.iter().map(|(tool, args, _)| (*tool, args)))
+        .chain([("schedule_resource", &unlisted)])
         .collect();
-    let out = std::process::Command::new("node")
-        .arg(root.join("tests/fixtures/bridge_mcp_rules.mjs"))
-        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
-        .env("RULED_MCP", server.to_json().to_string())
-        .env("CALLS", Value::from(calls).to_string())
-        .output()
-        .expect("node must be installed to run bridge tests");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let outcomes: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let outcomes = claude_outcomes(&server, &calls);
     assert_eq!(outcomes.len(), allowed.len() + refused.len() + 1);
     for (outcome, (tool, _)) in outcomes.iter().zip(&allowed) {
         let ran = outcome["ran"].as_str();
@@ -333,6 +344,119 @@ fn claude_calls_that_break_argument_rules_never_reach_the_mcp_server() {
         .map(|(tool, args)| (tool.to_string(), args.clone()))
         .collect();
     assert_eq!(received(&log), expected);
+}
+
+#[test]
+fn claude_calls_with_a_denied_argument_never_reach_the_mcp_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.jsonl");
+    let mut server = ruled_server(&log);
+    server.add_rules(&[
+        ArgRule::parse_deny("kusto_query:cluster").unwrap(),
+        ArgRule::parse_deny("kusto_query:subscription").unwrap(),
+    ]);
+    server.validate("devbox").unwrap();
+    let uri = "https://help.kusto.windows.net";
+    let allowed = [
+        (
+            "kusto_query",
+            json!({"cluster-uri": uri, "database": "Samples", "query": "T | take 1"}),
+        ),
+        ("kusto_query", json!({"query": "T | take 1"})),
+        // The rule is on kusto_query only.
+        (
+            "devbox_resource",
+            json!({"operation": "read", "cluster": "other"}),
+        ),
+    ];
+    let refused = [
+        (
+            "kusto_query",
+            json!({"cluster-uri": uri, "cluster": "other", "query": "T"}),
+            "--deny-arg kusto_query:cluster: the call has the argument \"cluster\"",
+        ),
+        (
+            "kusto_query",
+            json!({"cluster-uri": uri, "Subscription": "sub", "query": "T"}),
+            "--deny-arg kusto_query:subscription: the call has the argument \"Subscription\"",
+        ),
+        (
+            "kusto_query",
+            json!({"query": "T", "CLUSTER": null}),
+            "the call has the argument \"CLUSTER\"",
+        ),
+    ];
+    let calls: Vec<(&str, &Value)> = allowed
+        .iter()
+        .map(|(tool, args)| (*tool, args))
+        .chain(refused.iter().map(|(tool, args, _)| (*tool, args)))
+        .collect();
+    let outcomes = claude_outcomes(&server, &calls);
+    assert_eq!(outcomes.len(), allowed.len() + refused.len());
+    for (outcome, (tool, _)) in outcomes.iter().zip(&allowed) {
+        let ran = outcome["ran"].as_str();
+        assert!(
+            ran.is_some_and(|r| r.starts_with(&format!("ran {tool} "))),
+            "{outcome}"
+        );
+    }
+    for (outcome, (_, _, why)) in outcomes[allowed.len()..].iter().zip(&refused) {
+        let denied = outcome["denied"].as_str().unwrap_or_default();
+        assert!(
+            denied.starts_with("denied by proofkin: MCP server devbox: refused by the rule "),
+            "{outcome}"
+        );
+        assert!(denied.contains(why), "{denied} names {why}");
+    }
+    let expected: Vec<(String, Value)> = allowed
+        .iter()
+        .map(|(tool, args)| (tool.to_string(), args.clone()))
+        .collect();
+    assert_eq!(
+        received(&log),
+        expected,
+        "only the allowed calls, unchanged"
+    );
+}
+
+#[tokio::test]
+async fn a_bridge_that_cant_enforce_deny_arg_rules_never_gets_a_server_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ruled_server(&dir.path().join("log"));
+    server.add_rules(&[ArgRule::parse_deny("kusto_query:cluster").unwrap()]);
+    let mcp = BTreeMap::from([("devbox".to_owned(), server)]);
+    let task = LlmTask::new(Provider::Claude, "mcp");
+    let cwd = Path::new(".");
+
+    // A bridge that checks the other rules but not --deny-arg.
+    let older = bridge_with(Some(ARG_RULES_FEATURE));
+    let err = older
+        .run_with(&task, cwd, Access::ReadOnly, &mcp)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("MCP server 'devbox' has --deny-arg rules") && err.contains("proofkin setup"),
+        "{err}"
+    );
+    let err = bridge_with(Some(ARG_DENY_FEATURE))
+        .run_with(&task, cwd, Access::ReadOnly, &mcp)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("has argument rules"), "{err}");
+
+    let both = format!("{ARG_RULES_FEATURE} {ARG_DENY_FEATURE}");
+    let current = bridge_with(Some(both.as_str()));
+    let given = current
+        .run_with(&task, cwd, Access::ReadOnly, &mcp)
+        .await
+        .unwrap();
+    let given: Value = serde_json::from_str(&given.output).unwrap();
+    assert_eq!(
+        given["devbox"]["argRules"][5],
+        json!({"rule": "deny", "tool": "kusto_query", "arg": "cluster"})
+    );
 }
 
 fn bridge_with(features: Option<&str>) -> Bridge {
@@ -399,8 +523,7 @@ async fn the_bridge_says_it_checks_argument_rules() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("bridge/index.mjs");
     let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
     let features = bridge.features().await.unwrap();
-    assert!(
-        features.iter().any(|f| f == ARG_RULES_FEATURE),
-        "{features:?}"
-    );
+    for feature in [ARG_RULES_FEATURE, ARG_DENY_FEATURE] {
+        assert!(features.iter().any(|f| f == feature), "{features:?}");
+    }
 }

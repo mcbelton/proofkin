@@ -95,6 +95,15 @@ assert.match(refused("kusto_query", { QUERY: ".drop table T" }), /starts with/);
 assert.match(refused("kusto_query", { query: null }), /isn't a string/);
 assert.match(argRefusal("devbox", { argRules: [{ rule: "allow_regex" }] }, "x", {}), /can't be read/);
 assert.match(argRefusal("devbox", { argRules: "read only" }, "x", {}), /can't be read/);
+const denied = { tools: [], argRules: [{ rule: "deny", tool: "kusto_query", arg: "cluster" }] };
+const deniedBy = (input) => argRefusal("adx", denied, "kusto_query", input);
+assert.equal(deniedBy({ "cluster-uri": "https://a", query: "T" }), null);
+assert.equal(deniedBy({}), null);
+assert.equal(deniedBy(undefined), null);
+assert.equal(argRefusal("adx", denied, "kusto_sample", { cluster: "other" }), null);
+assert.equal(deniedBy({ cluster: "other" }), 'MCP server adx: refused by the rule --deny-arg kusto_query:cluster: the call has the argument "cluster"');
+assert.match(deniedBy({ query: "T", CLUSTER: null }), /the call has the argument "CLUSTER"/);
+assert.match(argRefusal("adx", { argRules: [{ rule: "deny", tool: "kusto_query", arg: "" }] }, "kusto_query", {}), /can't be read/);
 
 const mcp = process.env.RULED_MCP ? { devbox: JSON.parse(process.env.RULED_MCP) } : {};
 const calls = JSON.parse(process.env.CALLS ?? "[]");
