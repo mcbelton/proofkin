@@ -4447,6 +4447,11 @@ already checks who you are) and open the link that
 sign-in and which take the link alone; adding a host again with or without
 `--no-github-sign-in` switches it.
 
+The page's live updates open at once through the tunnel too: every live stream sends a first
+message as soon as it opens (the comment `: open` and `retry: 3000`), so the tunnel, which
+holds a response's headers until its first body chunk, passes them on without waiting for
+the first event.
+
 Use it safely:
 
 - **Keep the tunnel private**: sign in with `devtunnel user login -g` (or `devtunnel user
@@ -4538,7 +4543,8 @@ result as without streaming, and the stream closes; if `wait_seconds` runs out f
 response says the work is still running (call `get_task`). A confirmed `factory_evaluate` and
 `factory_status` stream the same way while an evaluation runs, with `3 of 8 runs done
 (running)` as each `message`. Every other request gets one JSON
-body, as before.
+body, as before. Each stream, here and in A2A below, starts with an SSE comment (`: open`)
+and `retry: 3000` before its first event, which SSE clients skip.
 
 **A2A 1.0:** `SendMessage` with the work as text (a plan if it parses as one, else a task
 for a peer; say where in the message's `metadata` or a data part: `peer`, `folder`,

@@ -9991,6 +9991,70 @@ async fn the_github_sign_in_settings_are_changed_and_listed_from_the_cli() {
     assert!(added.contains("no GitHub client ID yet"), "{added}");
 }
 
+/// The first chunk of a live stream's body, read within a second of asking for the stream.
+async fn first_chunk(port: u16, path: &str, token: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut events = ui_events(port, path, token).await;
+        let size = events.next_line().await.unwrap().expect("a first chunk");
+        let size = usize::from_str_radix(&size, 16).expect("a chunked body");
+        let mut chunk = String::new();
+        while chunk.len() < size {
+            chunk += &events.next_line().await.unwrap().expect("the whole chunk");
+            chunk.push('\n');
+        }
+        chunk
+    })
+    .await
+    .expect("the first chunk came within a second")
+}
+
+/// Each live stream sends its opening (a comment and the retry delay) as soon as it opens,
+/// before any event, so a proxy that holds the headers until the first body chunk, such as a
+/// Dev Tunnel, passes them on at once (#1000): with the link, and with a tab's session
+/// through the sign-in guard.
+#[tokio::test]
+async fn each_live_stream_sends_its_opening_within_a_second_with_no_event_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    for path in ["/api/events", "/api/private-chat/events"] {
+        for token in [&boss.token, &session] {
+            assert_eq!(
+                first_chunk(boss.port, path, token).await,
+                ": open\nretry: 3000\n\n",
+                "{path}"
+            );
+        }
+    }
+}
+
+/// A stream asked for with a session that has been signed out sends nothing: no opening,
+/// no event, only the refusal (#1000).
+#[tokio::test]
+async fn a_signed_out_sessions_stream_sends_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    assert_eq!(ui::sign_out_sessions(&profile).unwrap(), 1);
+    for path in ["/api/events", "/api/private-chat/events"] {
+        let path = format!("{path}?token={session}");
+        let denied = tokio::time::timeout(
+            wait(),
+            request(boss.port, "GET", &path, &boss.host, None, None),
+        )
+        .await
+        .expect("a signed-out session's stream closes at once");
+        assert_eq!(denied.status, 401, "{path}");
+        assert!(!denied.headers.contains("text/event-stream"), "{path}");
+        assert!(
+            !denied.body.contains(": open") && !denied.body.contains("data:"),
+            "{path}: {}",
+            denied.body
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not() {
     let fixture = TrackerFixture::new();
