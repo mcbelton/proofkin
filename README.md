@@ -5098,7 +5098,12 @@ Run the harness with:
 ```
 
 It fails when a gate fails, any claim has missing or failing evidence, or a test or live
-check proves no claim. Every claim needs evidence, and every test must prove a claim. When
+check proves no claim. Every claim needs evidence, and every test must prove a claim. Before
+it runs anything, it checks that every claim has an `id` of its own: two claims with the same
+id (as two pull requests can each add with the next free id, and git merges without a
+conflict) fail it with a `DUPLICATE CLAIM ID` line for each, naming the id and the start of
+the claim, and a claim with a missing or empty id fails it with `CLAIM WITHOUT ID`; renumber
+one and run it again. `python scripts/evidence.py --ids-only` runs only that check. When
 `cargo test` fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
 log), and `report.json` (`failed_tests`) and `report.md` list them too. CI

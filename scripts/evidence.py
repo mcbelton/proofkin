@@ -10,11 +10,13 @@ evidence/claims.json, and writes an evidence report to target/evidence/:
 
 Fails (exit 1) when a gate fails, a claim has missing or failing evidence, or a test or
 live check isn't tied to any claim. So every claim needs evidence, and every piece of
-evidence has to prove a claim.
+evidence has to prove a claim. Before anything runs, it fails when a claim has no id or
+shares its id with another claim, naming each such claim.
 
   python scripts/evidence.py           # fmt, clippy, tests (no credentials needed; used by CI)
   python scripts/evidence.py --live    # also the live internet test (real Copilot, gh sign-in)
   python scripts/evidence.py --no-gates  # skip fmt/clippy, e.g. while iterating
+  python scripts/evidence.py --ids-only  # only check the claim ids (--claims FILE: another file)
 
 With --live and PROOFKIN_LIVE_WORKIQ set (cli or hosted), it also runs the live Work IQ check
 (scripts/live_workiq.py) against your tenant. A claim's live entry is a check name (a trailing
@@ -143,6 +145,30 @@ def live_matches(pattern, name):
     return name.startswith(pattern[:-1]) if pattern.endswith("*") else name == pattern
 
 
+def claim_start(claim):
+    """The start of a claim's statement, to tell claims with the same id apart."""
+    text = " ".join(str(claim.get("claim", "") if isinstance(claim, dict) else claim).split())
+    return text if len(text) <= 70 else text[:70] + "..."
+
+
+def claim_id_problems(claims):
+    """Lines naming each claim whose `id` is missing, empty or shared with another claim."""
+    problems, by_id = [], {}
+    for number, claim in enumerate(claims, 1):
+        claim_id = claim.get("id") if isinstance(claim, dict) else None
+        if not isinstance(claim_id, str) or not claim_id.strip():
+            problems.append(f"  {'CLAIM WITHOUT ID':<22} claim {number}: {claim_start(claim)} "
+                            "(give it an id no other claim has)")
+        else:
+            by_id.setdefault(claim_id, []).append((number, claim))
+    for claim_id, same in by_id.items():
+        if len(same) > 1:
+            for number, claim in same:
+                problems.append(f"  {'DUPLICATE CLAIM ID':<22} {claim_id} (claim {number}): {claim_start(claim)} "
+                                "(give all but one of them a new id)")
+    return problems
+
+
 def git(*args):
     try:
         return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True).stdout.strip()
@@ -162,10 +188,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", action="store_true", help="also run scripts/live_test.py (internet, real Copilot)")
     parser.add_argument("--no-gates", action="store_true", help="skip cargo fmt --check and clippy")
+    parser.add_argument("--claims", metavar="FILE", help="the claims file (default: evidence/claims.json)")
+    parser.add_argument("--ids-only", action="store_true",
+                        help="only check that every claim has an id of its own, without running anything")
     args = parser.parse_args()
-    os.makedirs(LOGS, exist_ok=True)
-    with open(CLAIMS, encoding="utf-8") as f:
+    claims_name = args.claims or "evidence/claims.json"
+    with open(args.claims or CLAIMS, encoding="utf-8") as f:
         claims = json.load(f)["claims"]
+
+    # Claims merged from parallel branches can take the same next free id without a conflict.
+    problems = claim_id_problems(claims)
+    for line in problems:
+        print(line)
+    if problems:
+        print(f"\nFAIL: {len(problems)} claim id problem(s) in {claims_name}; nothing else was run.")
+        return 1
+    if args.ids_only:
+        print(f"PASS: {len(claims)} claims in {claims_name}, each with an id of its own.")
+        return 0
+    os.makedirs(LOGS, exist_ok=True)
 
     gates = []
     if not args.no_gates:
