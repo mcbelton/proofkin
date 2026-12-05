@@ -2755,6 +2755,17 @@
       ]
     },
     {
+      "id": "UI-14",
+      "area": "web ui",
+      "claim": "A request that came through a proxy is never this computer's (issue #993): one with a Forwarded, X-Forwarded-For, X-Forwarded-Host or X-Real-IP header isn't local whatever its Host says. Sent the headers a default Dev Tunnel forwards (Host and Origin rewritten to localhost or 127.0.0.1, with X-Forwarded-Host naming the tunnel, X-Forwarded-For, X-Real-IP, X-Forwarded-Proto, X-Forwarded-Port, X-Original-URI and X-Request-ID), the web UI answers 403: a page (its only style let in by its Content-Security-Policy's hash) saying \"This tunnel forwards the page as localhost\" with devtunnel port update <tunnel> -p PORT --host-header unchanged --origin-header unchanged, and for the API the same in JSON (\"This tunnel forwards the page as localhost. Run: ..., then reload.\"), even with the link's token; a forwarded request that names no forwarded host (X-Forwarded-Host or Forwarded host=) or forwarded hosts that disagree is refused the same way. The feed says it once per tunnel host, naming it and the fix and never the visitor's address. With the headers kept (Host is the forwarded host), the request goes on as at that host: the page loads, /api/sign-in says github true, /api/state is 401 without a sign-in and the link alone opens nothing (nor makes a session), while a host added with --no-github-sign-in still takes the link; a proxy forwarding for localhost itself gets 403 forbidden host. MCP, A2A and the agent card answer 403 forbidden host to every forwarded request, with the integration token too. A plain loopback request is local as before. proofkin ui hosts add prints, for a devtunnels.ms host, that the tunnel's port must keep the Host and Origin headers with the devtunnel port update command for its port.",
+      "tests": [
+        "ui::a_dev_tunnel_that_rewrites_host_to_localhost_is_refused_with_its_fix_and_never_local",
+        "lib::ui::proxy::a_forwarded_request_is_never_direct_and_is_refused_unless_its_host_is_the_forwarded_one",
+        "lib::ui::proxy::the_refusal_says_how_to_make_the_tunnel_keep_its_headers_on_a_page_its_policy_styles",
+        "lib::ui::hosts::a_dev_tunnel_host_gets_the_hint_to_keep_its_host_and_origin_headers"
+      ]
+    },
+    {
       "id": "SQD-5",
       "area": "squads",
       "claim": "A task on its own can go to a squad (the web UI's Run on lists squads with an online member serving the provider, /delegate <provider>@#squad, the MCP and A2A delegate with peer #squad): its least busy member that can run it, as a plan step on the squad would, moving to another member while one turns it down or goes away before running it; its card names the member and the squad. A squad that doesn't exist, or that no member can run the task for, is refused with the reason.",

@@ -4396,9 +4396,28 @@ First register a GitHub OAuth app for the sign-in, once per profile (or share on
 proofkin ui github-app Ov23liAbCdEf12345678 --profile boss   # the app's Client ID
 proofkin --name boss --ui --ui-port 7420     # a fixed port, so the tunnel's host stays the same
 devtunnel user login -g                      # sign in to Dev Tunnels with your GitHub account
-devtunnel host -p 7420                       # private: never add --allow-anonymous
-proofkin ui hosts add abc123-7420.usw2.devtunnels.ms --profile boss
-# open https://abc123-7420.usw2.devtunnels.ms/ on the other device and sign in with GitHub
+devtunnel create boss-ui                     # a named tunnel: its address stays the same across restarts
+devtunnel port create boss-ui -p 7420 --protocol http --host-header unchanged --origin-header unchanged
+devtunnel host boss-ui                       # private: never add --allow-anonymous
+proofkin ui hosts add boss-ui-7420.usw2.devtunnels.ms --profile boss   # the address devtunnel host prints
+# open https://boss-ui-7420.usw2.devtunnels.ms/ on the other device and sign in with GitHub
+```
+
+The port's protocol is `http`: the tunnel's edge is HTTPS, and the agent serves HTTP behind
+it. The port must keep the `Host` and `Origin` headers (`--host-header unchanged
+--origin-header unchanged`): by default a Dev Tunnel rewrites them to `localhost`, which
+would make every tab through it look like one on this computer. The web UI refuses such a
+request rather than skip the sign-in: a request that came through a proxy (it has a
+`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header) is never this
+computer's, and one whose `Host` isn't the host it was forwarded for (`X-Forwarded-Host` or
+`Forwarded: host=`), or that names no such host or several that disagree, gets `403` with
+a page (JSON `{"error": …}` for the API) saying "This tunnel forwards the page as localhost"
+and the command that fixes it. The feed says so once per host, naming the tunnel's host and
+never the visitor's address. `proofkin ui hosts add` prints the same command for a
+`devtunnels.ms` host. For a tunnel you already made, fix its port and reload the page:
+
+```powershell
+devtunnel port update boss-ui -p 7420 --host-header unchanged --origin-header unchanged
 ```
 
 The page explains why it asks, shows a code and a link to `github.com/login/device`: enter
@@ -4453,7 +4472,8 @@ Each host is one exact name, saved with the profile: no wildcards, IP addresses 
 and a port only if you give one (then only requests naming that port match). Case doesn't
 matter. A running agent picks up a change within seconds. Every other host is still
 refused. The UI still listens on `127.0.0.1` only, and every tab still needs its own
-sign-in. MCP, A2A and the agent card (see below) never answer at these hosts. While a
+sign-in. MCP, A2A and the agent card (see below) never answer at these hosts, nor to any
+request a proxy forwarded. While a
 host is allowed, **This agent** › **Web UI** shows it, and the feed says so when the agent
 starts. For `forbidden host` and the other refusals at a remote host, see
 [Reaching the web UI remotely](docs/troubleshooting.md#reaching-the-web-ui-remotely).
@@ -5084,6 +5104,10 @@ your page: nothing of the log goes to peers.
   an exact host the owner allowed with `proofkin ui hosts add` (for a private Dev Tunnel);
   everything else gets `403`. MCP, A2A and the agent card answer only at loopback (see
   [Reaching the web UI remotely](docs/troubleshooting.md#reaching-the-web-ui-remotely)).
+- A request with a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`,
+  `X-Real-IP`) came through a proxy and is never local, whatever its `Host`. Unless its
+  `Host` is the one host it was forwarded for, it gets `403` with how to make the tunnel keep
+  the `Host` and `Origin` headers; MCP, A2A and the agent card refuse every such request.
 - At an allowed host a tab needs a GitHub sign-in (OAuth device flow with the profile's own
   client ID, no scopes) by the profile's own github.com account or one the owner added; the
   link and its sessions open nothing there, unless the host was added with
@@ -5775,6 +5799,7 @@ install, sign-in and connection errors.
 | Windows Firewall prompt on first run | Allow it for direct (faster) connections; if blocked, agents still connect through the relays. |
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
+| Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |

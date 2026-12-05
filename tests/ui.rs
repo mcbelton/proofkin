@@ -83,7 +83,23 @@ async fn request(
     token: Option<&str>,
     body: Option<&str>,
 ) -> Response {
+    request_with(port, method, path, host, token, body, &[]).await
+}
+
+/// [`request`] with more headers, such as a proxy's.
+async fn request_with(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Response {
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        req += &format!("{name}: {value}\r\n");
+    }
     if let Some(token) = token {
         req += &format!("Authorization: Bearer {token}\r\n");
     }
@@ -9169,6 +9185,278 @@ async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_hos
     assert!(
         listed.contains("answers only at 127.0.0.1 and localhost"),
         "{listed}"
+    );
+    child.kill().await.unwrap();
+}
+
+/// What a default Dev Tunnel forwards to the agent's `port` (issue #993): `Host` and `Origin`
+/// rewritten to localhost, and its own `X-Forwarded-*` headers naming the tunnel's host.
+fn default_dev_tunnel(port: u16, tunnel: &str) -> Vec<(String, String)> {
+    [
+        ("Origin", format!("http://localhost:{port}")),
+        ("X-Forwarded-Host", tunnel.to_owned()),
+        ("X-Forwarded-For", "203.0.113.7".to_owned()),
+        ("X-Real-IP", "203.0.113.7".to_owned()),
+        ("X-Forwarded-Proto", "https".to_owned()),
+        ("X-Forwarded-Port", "443".to_owned()),
+        ("X-Original-URI", "/headers?x=1".to_owned()),
+        ("X-Request-ID", "4f1c2b".to_owned()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_dev_tunnel_that_rewrites_host_to_localhost_is_refused_with_its_fix_and_never_local() {
+    let fixture = TrackerFixture::new();
+    let cli = |args: &[&str]| {
+        let args = [args, &["--profile", "boss"]].concat();
+        let mut command = fixture.command(&args);
+        async move {
+            let out = tokio::time::timeout(wait(), command.output())
+                .await
+                .expect("the command finished")
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            (out.status.success(), stdout, stderr)
+        }
+    };
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+    let link_only = "box-7420.euw.devtunnels.ms";
+    let (ok, added, error) = cli(&["ui", "hosts", "add", tunnel]).await;
+    assert!(ok, "{error}");
+    assert!(
+        added.contains(
+            "devtunnel port update <tunnel> -p 7420 --host-header unchanged --origin-header \
+             unchanged"
+        ),
+        "{added}"
+    );
+    let (ok, added, error) = cli(&["ui", "hosts", "add", link_only, "--no-github-sign-in"]).await;
+    assert!(ok, "{error}");
+    assert!(added.contains("--host-header unchanged"), "{added}");
+    let (ok, _, error) = cli(&["ui", "github-app", "Ov23liFakeClient1234"]).await;
+    assert!(ok, "{error}");
+    let (ok, _, error) = cli(&["connect"]).await;
+    assert!(ok, "{error}");
+    let integration = fixture
+        .profile
+        .reload()
+        .unwrap()
+        .integration_token()
+        .unwrap()
+        .unwrap();
+    let (mut child, port, token) = fixture.start_ui("60").await;
+    let local = format!("127.0.0.1:{port}");
+    let localhost = format!("localhost:{port}");
+    let send = |method: &'static str,
+                path: &'static str,
+                host: String,
+                bearer: Option<String>,
+                headers: Vec<(String, String)>| async move {
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        request_with(port, method, path, &host, bearer.as_deref(), None, &headers).await
+    };
+    let fix = format!(
+        "devtunnel port update <tunnel> -p {port} --host-header unchanged --origin-header \
+         unchanged"
+    );
+    let explained = format!("This tunnel forwards the page as localhost. Run: {fix}, then reload.");
+
+    // A default tunnel: whether its Host says localhost or 127.0.0.1, the page, the API, MCP,
+    // A2A and the agent card all refuse it, the link's token and the integration token alike.
+    let rewritten = default_dev_tunnel(port, tunnel);
+    for host in [localhost.clone(), local.clone()] {
+        let page = send("GET", "/", host.clone(), None, rewritten.clone()).await;
+        assert_eq!(page.status, 403, "{host}");
+        assert!(page.headers.contains("content-type: text/html"), "{host}");
+        assert!(
+            page.headers
+                .contains("content-security-policy: default-src 'none'")
+        );
+        assert!(
+            page.body
+                .contains("<h1>This tunnel forwards the page as localhost.</h1>"),
+            "{}",
+            page.body
+        );
+        assert!(
+            page.body
+                .contains(&fix.replace('<', "&lt;").replace('>', "&gt;"))
+        );
+        let script = send("GET", "/app.js", host.clone(), None, rewritten.clone()).await;
+        assert_eq!(script.status, 403);
+        for (method, path) in [
+            ("GET", "/api/sign-in"),
+            ("GET", "/api/state"),
+            ("POST", "/api/session"),
+        ] {
+            let api = send(
+                method,
+                path,
+                host.clone(),
+                Some(token.clone()),
+                rewritten.clone(),
+            )
+            .await;
+            assert_eq!(api.status, 403, "{path}: {}", api.body);
+            assert_eq!(api.json()["error"], explained.as_str(), "{path}");
+        }
+        for (method, path) in [
+            ("POST", "/mcp"),
+            ("POST", "/a2a"),
+            ("GET", "/.well-known/agent-card.json"),
+        ] {
+            let other = send(
+                method,
+                path,
+                host.clone(),
+                Some(integration.clone()),
+                rewritten.clone(),
+            )
+            .await;
+            assert_eq!(
+                (other.status, other.body.as_str()),
+                (403, "forbidden host"),
+                "{path}"
+            );
+        }
+    }
+
+    // Forwarded without saying for which host, or for hosts that disagree: refused the same way.
+    let header = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    for headers in [
+        vec![header("X-Forwarded-For", "203.0.113.7")],
+        vec![header("X-Real-IP", "203.0.113.7")],
+        vec![header("Forwarded", "for=203.0.113.7;proto=https")],
+        vec![header(
+            "X-Forwarded-Host",
+            &format!("{tunnel}, evil.example"),
+        )],
+        vec![
+            header("X-Forwarded-Host", tunnel),
+            header("Forwarded", "host=evil.example"),
+        ],
+    ] {
+        for host in [localhost.clone(), tunnel.to_owned()] {
+            let api = send(
+                "GET",
+                "/api/state",
+                host.clone(),
+                Some(token.clone()),
+                headers.clone(),
+            )
+            .await;
+            assert_eq!(api.status, 403, "{host} {headers:?}: {}", api.body);
+            let error = api.json()["error"].as_str().unwrap().to_owned();
+            assert!(error.contains(&fix), "{error}");
+            let card = send(
+                "GET",
+                "/.well-known/agent-card.json",
+                host,
+                None,
+                headers.clone(),
+            )
+            .await;
+            assert_eq!(card.status, 403);
+        }
+    }
+    // Even a proxy that forwards for localhost itself is never this computer.
+    let to_itself = vec![header("X-Forwarded-Host", &localhost)];
+    let api = send(
+        "GET",
+        "/api/state",
+        localhost.clone(),
+        Some(token.clone()),
+        to_itself,
+    )
+    .await;
+    assert_eq!((api.status, api.body.as_str()), (403, "forbidden host"));
+
+    // The tunnel with its headers kept: the page loads and asks for the GitHub sign-in, and
+    // the link alone opens nothing; other agents' endpoints still refuse it.
+    let mut kept = default_dev_tunnel(port, tunnel);
+    kept[0] = header("Origin", &format!("https://{tunnel}"));
+    let at_tunnel = |method: &'static str, path: &'static str, bearer: Option<String>| {
+        send(method, path, tunnel.to_owned(), bearer, kept.clone())
+    };
+    assert_eq!(at_tunnel("GET", "/", None).await.status, 200);
+    assert_eq!(
+        at_tunnel("GET", "/api/sign-in", None).await.json(),
+        json!({ "github": true })
+    );
+    assert_eq!(at_tunnel("GET", "/api/state", None).await.status, 401);
+    let link = at_tunnel("GET", "/api/state", Some(token.clone())).await;
+    assert_eq!(link.status, 401);
+    assert!(
+        link.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("sign in with GitHub")
+    );
+    let session = at_tunnel("POST", "/api/session", Some(token.clone())).await;
+    assert_eq!(session.status, 401);
+    for (method, path) in [
+        ("POST", "/mcp"),
+        ("POST", "/a2a"),
+        ("GET", "/.well-known/agent-card.json"),
+    ] {
+        let other = at_tunnel(method, path, Some(integration.clone())).await;
+        assert_eq!(
+            (other.status, other.body.as_str()),
+            (403, "forbidden host"),
+            "{path}"
+        );
+    }
+    // At a host added with --no-github-sign-in, the link opens it, as without the tunnel.
+    let mut kept = default_dev_tunnel(port, link_only);
+    kept[0] = header("Origin", &format!("https://{link_only}"));
+    let state = send(
+        "GET",
+        "/api/state",
+        link_only.to_owned(),
+        Some(token.clone()),
+        kept,
+    )
+    .await;
+    assert_eq!(state.status, 200, "{}", state.body);
+
+    // A plain loopback request is this computer's, as before.
+    let state = request(port, "GET", "/api/state", &local, Some(&token), None).await;
+    assert_eq!(state.status, 200);
+    let method = request(port, "GET", "/api/sign-in", &localhost, None, None).await;
+    assert_eq!(method.json(), json!({ "github": false }));
+    let card = request(
+        port,
+        "GET",
+        "/.well-known/agent-card.json",
+        &local,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(card.status, 200);
+
+    // The feed said it once for the tunnel, naming its host and never the visitor's address.
+    let feed = state.json()["feed"].as_array().unwrap().clone();
+    let said: Vec<&str> = feed
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| text.contains("The web UI refused a tab forwarded for"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(tunnel), "{}", said[0]);
+    assert!(said[0].contains(&fix), "{}", said[0]);
+    assert!(
+        !serde_json::to_string(&feed)
+            .unwrap()
+            .contains("203.0.113.7"),
+        "the feed named the visitor's address"
     );
     child.kill().await.unwrap();
 }
