@@ -17,7 +17,11 @@
 //!   stakeholder in parallel, then a synthesis of actions and prepared answers;
 //! - `agent-factory`: an agent kept as code: its blueprint and evals proven by the
 //!   built-in `agent:*` checks, its evaluation's signed report, a red-team squad's review
-//!   and sign-offs, then a release from the folder's commit.
+//!   and sign-offs, then a release from the folder's commit;
+//! - `release`: a release of a repository the boss tracks: notes drafted from the list
+//!   `proofkin release notes` makes (saved as knowledge), the owner's sign-off on them and
+//!   the version, then the pull request bumping the version, merged once its CI passes;
+//!   `proofkin release publish` then tags and publishes the release.
 
 use std::collections::BTreeMap;
 
@@ -79,6 +83,11 @@ const PLAYBOOKS: &[(&str, &str, &str)] = &[
         "An agent kept as code: blueprint and evals proven by agent:* checks, its evaluation's report, a red-team squad, sign-offs, then a release from the folder's commit",
         include_str!("../playbooks/agent-factory.plan"),
     ),
+    (
+        "release",
+        "A release of a tracked repository: notes from what was merged since the last release, your sign-off on them and the version, then the version bump's pull request, merged once its CI passes",
+        include_str!("../playbooks/release.plan"),
+    ),
 ];
 
 /// Names and descriptions of the playbooks.
@@ -121,6 +130,7 @@ fn default(playbook: &str, var: &str) -> Option<&'static str> {
         "secscan" => "secscan",
         "licenses" => "licenses",
         "secrets" => "secrets",
+        "list" => RELEASE_LIST,
         _ => return None,
     })
 }
@@ -140,6 +150,8 @@ const PICKED_SPEC: &str = "PICKED-SPEC";
 /// The playbook that imports a Spec Kit or OpenSpec spec, or a spec document on SharePoint
 /// or OneDrive (see [`crate::spec_import`]).
 pub const SPEC_IMPORT: &str = "implement-speckit";
+/// The knowledge topic the `release` playbook reads the list of changes from by default.
+const RELEASE_LIST: &str = "release-changes";
 
 /// Describes playbook `name` step by step, before any value is filled in.
 pub fn outline(name: &str) -> Result<Outline> {
@@ -184,6 +196,7 @@ pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outl
     let (mut checks, mut squads, mut topics) = (Vec::new(), Vec::new(), Vec::new());
     let mut approvals = false;
     let mut builds_on = false;
+    let (mut pull_requests, mut auto_merge) = (false, false);
     for step in &plan.steps {
         let mut line = format!("**{}**", step.id);
         if !step.after.is_empty() {
@@ -198,6 +211,27 @@ pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outl
                 "signs off"
             };
             line += &format!(": {who} {verb}: {}", first_sentence(&step.prompt));
+        } else if step.pr {
+            pull_requests = true;
+            let folder = match step.share.as_deref() {
+                Some(PICKED_FOLDER) => "the folder you pick".to_owned(),
+                Some(f) => format!("its '{f}' folder"),
+                None => "its folder".to_owned(),
+            };
+            line += &format!(
+                ": {} opens the pull request of the work before it in {folder}",
+                who(&step.target)
+            );
+            let title = step.own_text().trim();
+            if !title.is_empty() {
+                line += &format!(", titled \"{title}\"");
+            }
+            if step.merge_owner {
+                line += ". You merge it.";
+            } else {
+                auto_merge = true;
+                line += ". The boss merges it once its CI passes, with automatic merges on.";
+            }
         } else {
             let folder = match step.share.as_deref() {
                 Some(PICKED_FOLDER) => " in the folder you pick".to_owned(),
@@ -318,10 +352,27 @@ pub fn outline_with(name: &str, given: &BTreeMap<String, String>) -> Result<Outl
         needs.push(format!("A squad of reviewers: {}", named.join(", ")));
     }
     if !topics.is_empty() {
+        let saved_by = if name == "release" {
+            "save what proofkin release notes prints with proofkin kb add TOPIC FILE"
+        } else {
+            "the discover playbook saves them"
+        };
         needs.push(format!(
-            "Knowledge topics {} (the discover playbook saves them)",
+            "Knowledge topics {} ({saved_by})",
             topics.join(", ")
         ));
+    }
+    if pull_requests {
+        needs.push(
+            "That folder linked to its GitHub repository and taking pull request steps (its owner runs proofkin share pull-requests FOLDER), with edit access for you"
+                .to_owned(),
+        );
+    }
+    if auto_merge {
+        needs.push(
+            "Automatic merges on (proofkin plans merge auto) for the boss to merge the pull request once its CI passes; else you merge it"
+                .to_owned(),
+        );
     }
     if approvals {
         needs.push("Someone to sign off: you, or a connected teammate".to_owned());
@@ -537,7 +588,7 @@ mod tests {
             }
             // Every model step follows a skill that exists.
             let skills = crate::skills::Skills::new(std::env::temp_dir().join("p2p-no-skills"));
-            for step in plan.steps.iter().filter(|s| !s.approve && !s.is_workiq()) {
+            for step in plan.steps.iter().filter(|s| s.runs_model()) {
                 assert!(
                     !step.skills.is_empty(),
                     "{name}: step {} has no skill",
@@ -840,5 +891,140 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("needs: change_id"), "the agent's name: {err}");
+    }
+
+    /// The release playbook and its skill are built in and listed; the playbook drafts the
+    /// notes from the list saved as knowledge, has them and the version signed off, bumps
+    /// the version under the folder's build check and opens that work's pull request, and
+    /// passes the plan check against a peer whose clone takes pull request steps.
+    #[test]
+    fn the_release_playbook_drafts_notes_signs_them_off_and_opens_the_version_bump() {
+        use crate::llm::{Access, Provider};
+        use crate::plan::Target;
+        assert!(list().iter().any(|(name, _)| *name == "release"));
+        let dir = tempfile::tempdir().unwrap();
+        let skills = crate::skills::Skills::new(dir.path().join("skills"));
+        assert!(
+            skills
+                .list()
+                .iter()
+                .any(|s| s.name == "release-notes" && s.source == "built-in")
+        );
+        let skill = skills.instructions(&["release-notes".into()]).unwrap();
+        assert!(
+            skill.contains("## <Title> (#<issue>, PR #<n>)")
+                && skill.contains("Breaking changes and required actions come first")
+                && skill.contains("a breaking change: the next major version"),
+            "{skill}"
+        );
+
+        let text = render("release", &vars(&[("peer", "alice"), ("folder", "repo")])).unwrap();
+        let plan = Plan::parse(&text).unwrap();
+        let ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["notes", "ok", "bump", "ship"]);
+        let (notes, ok, bump, ship) = (
+            &plan.steps[0],
+            &plan.steps[1],
+            &plan.steps[2],
+            &plan.steps[3],
+        );
+        assert_eq!(
+            notes.share, None,
+            "the draft isn't part of the pull request"
+        );
+        assert_eq!(
+            (notes.skills.clone(), notes.context.clone()),
+            (
+                vec!["release-notes".to_owned()],
+                vec![RELEASE_LIST.to_owned()]
+            )
+        );
+        assert!(ok.approve && ok.target == Target::Peer("me".into()));
+        assert_eq!(ok.claims, ["RELEASE-1", "RELEASE-2"]);
+        assert_eq!(bump.after, ["notes", "ok"]);
+        assert_eq!(
+            (bump.share.as_deref(), bump.checks.clone()),
+            (Some("repo"), vec!["build".to_owned()])
+        );
+        assert!(ship.pr && !ship.merge_owner && ship.after == ["bump"]);
+        assert_eq!(ship.share.as_deref(), Some("repo"));
+
+        let alice = crate::agent::PeerInfo {
+            name: "alice".into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![Provider::Copilot],
+            shares: vec![
+                crate::shares::ShareInfo {
+                    name: crate::shares::DATA_SHARE.into(),
+                    access: Access::WorkspaceWrite,
+                    ..Default::default()
+                },
+                crate::shares::ShareInfo {
+                    name: "repo".into(),
+                    access: Access::Full,
+                    checks: vec!["build".into()],
+                    worktrees: true,
+                    pull_requests: true,
+                    ..Default::default()
+                },
+            ],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+        };
+        let kb = crate::knowledge::KnowledgeBase::new(dir.path().join("kb"));
+        let check = |kb: &crate::knowledge::KnowledgeBase| {
+            crate::plan::preflight(
+                &plan,
+                std::slice::from_ref(&alice),
+                &crate::plan::SquadStore::default(),
+                kb,
+                &skills,
+                &crate::plan::Recipients::default(),
+            )
+        };
+        let missing = check(&kb);
+        assert!(
+            missing
+                .iter()
+                .any(|p| p.error && p.message.contains("no topic 'release-changes'")),
+            "the list must be saved first: {missing:?}"
+        );
+        kb.write("release-changes", "## Bug\n- Fix login (#7, PR #9)", "test")
+            .unwrap();
+        let problems = check(&kb);
+        assert!(problems.iter().all(|p| !p.error), "{problems:?}");
+
+        let outline = outline("release").unwrap();
+        let ship = outline.steps.last().unwrap();
+        assert!(
+            ship.contains("opens the pull request of the work before it in the folder you pick")
+                && ship.contains("once its CI passes"),
+            "{ship}"
+        );
+        assert!(
+            outline
+                .needs
+                .iter()
+                .any(|n| n.contains("proofkin share pull-requests"))
+                && outline
+                    .needs
+                    .iter()
+                    .any(|n| n.contains("proofkin plans merge auto"))
+                && outline
+                    .needs
+                    .iter()
+                    .any(|n| n.contains("release-changes") && n.contains("release notes")),
+            "{:?}",
+            outline.needs
+        );
     }
 }

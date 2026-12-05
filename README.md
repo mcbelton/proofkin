@@ -317,11 +317,29 @@ npm install
 
 ## Releasing
 
-Push a version tag; GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml))
-builds Windows, Linux and macOS binaries and publishes their archives, each Windows build's
+Proofkin releases itself with its own commands (see **Release notes** and **Publishing a
+release** below).
+`proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
+release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
+the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
+`Cargo.lock`'s lines for Proofkin) merges once its CI passes. Then `proofkin release
+publish` tags the bump's merge commit, and the tag starts GitHub Actions
+([.github/workflows/release.yml](.github/workflows/release.yml)), which builds Windows,
+Linux and macOS binaries and publishes their archives, each Windows build's
 `proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
 [stacks from a hung agent](#getting-a-stack-from-a-hung-agent); the install scripts and
-`--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all:
+`--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all.
+`release publish` waits for that build, checks every asset against `SHA256SUMS`, and sets
+the release's title (`Proofkin v0.52.0`), the accepted notes and **Latest**:
+
+```powershell
+proofkin release notes --repo mcbelton/proofkin --profile boss | proofkin kb add release-changes - --profile boss
+proofkin playbook show release --set peer=alice --set folder=proofkin > release.plan  # then /plan release.plan in the boss
+# once the bump merged with its CI green, with the accepted notes in notes.md:
+proofkin release publish v0.52.0 --notes notes.md --repo mcbelton/proofkin --profile boss
+```
+
+Pushing a version tag yourself starts the same build, without the checks or the notes:
 
 ```powershell
 # bump version in Cargo.toml first
@@ -2559,6 +2577,7 @@ proofkin playbook show sdlc --set peer=alice --set change="Add CSV export" --set
 proofkin playbook show learn --set peer=alice > learn.plan                           # learn from operations
 proofkin playbook show spec --set peer=alice --set change="Wishlist" --set change_id=wish > wish.plan  # spec first
 proofkin playbook show design --set peer=alice --set change="Wishlist" --set change_id=wish > design.plan  # then design and reviews
+proofkin playbook show release --set peer=alice --set folder=repo > release.plan    # release a tracked repository
 proofkin playbook explain sdlc --set reviewers=any                                   # what it does and needs
 ```
 
@@ -2583,6 +2602,7 @@ where, and the plan is filled in and checked.
 | `implement-speckit` | A Spec Kit feature, OpenSpec change or spec document on SharePoint or OneDrive built as specified: a claim per user story, requirement and success criterion, a test per claim (`test`), verified by a reviewer squad, then signed off ([Spec Kit and OpenSpec](#spec-kit-and-openspec)) |
 | `rehearse` | The feature's reviews rehearsed before they happen: agents play the tech lead, security and privacy champions, product owner, leadership and a customer in parallel, then a synthesis (`review:rehearsal`) of actions and prepared answers, and your decision. See [Rehearse the reviews first](#rehearse-the-reviews-first) |
 | `brief` | A one-page brief from Microsoft 365 meetings, email and files: gather sources, draft, review, revise and sign off. |
+| `release` | A release of a repository the boss tracks: release notes drafted with the `release-notes` skill from what `proofkin release notes` lists (see **Release notes** below), your sign-off on the notes and the version, then the version bump (its version lines only, the `build` check passing) in a pull request the boss merges once its CI passes; then `proofkin release publish` tags and publishes it (see **Publishing a release** below) |
 
 For `brief`, give `subject` and `audience`; `approver` defaults to `me`:
 
@@ -2620,6 +2640,7 @@ put in the step's prompt, so every peer and provider works the same way. Built-i
 | `write-spec`, `api-contract`, `prototype-ux`, `spec-to-claims` | Spec-driven development: a testable spec, a REST API contract, a self-contained UX prototype, and claims from acceptance criteria |
 | `architecture-design`, `adr`, `data-design`, `threat-modeling`, `test-strategy`, `operability-design` | The design package: architecture and diagrams, decision records, data dictionary and flows, STRIDE threat model, test plan, operations plan |
 | `review-technical`, `review-product`, `review-leadership`, `review-customer` | The review pack, each in its audience's tone: technical, product (PM), leadership (LT) decks and the customer feedback document |
+| `release-notes` | Release notes from what `proofkin release notes` lists: an intro, a section per change titled `Title (#issue, PR #n)` with what users see and must do, breaking changes first, nothing internal; and the version they call for (breaking: major, a feature: minor, fixes only: patch) |
 
 Add your team's own, or replace a built-in one with the same name:
 
@@ -2627,7 +2648,7 @@ Add your team's own, or replace a built-in one with the same name:
 proofkin skill list --profile boss
 proofkin skill show security-review --profile boss
 proofkin skill add security-review .\our-security-checklist.md --profile boss   # front matter: name, description
-proofkin skill import .\skills\release-notes --profile boss                      # a SKILL.md or its folder; named by its front matter
+proofkin skill import .\skills\changelog --profile boss                          # a SKILL.md or its folder; named by its front matter
 ```
 
 In the web UI, **Plugins & tools › Skills** adds a skill (pasted, or loaded from a
@@ -3331,6 +3352,72 @@ proofkin mcp add shop github --url https://api.githubcopilot.com/mcp/x/projects 
   --header "Authorization=Bearer <token with the project scope>" --description "GitHub Projects" --profile alice
 ```
 
+**Release notes.** `proofkin release notes` lists the pull requests merged into a
+repository's default branch since its last release: the latest published release's tag,
+or the tag `--since` names (an annotated tag counts from its commit). The repository is
+the one `tracker link` set, or the one `--repo` names. A pull request counts when GitHub
+merged it after the tag's commit was committed and it isn't that commit's own. Each shows
+its title, number and author, and under it the issues it closed with their titles and kind
+labels (`feature`, `enhancement`, `bug`, `documentation`, `task`). Pull requests are
+grouped by the first of those kinds their issues have (*Features*, *Enhancements*, *Bug
+fixes*, *Documentation*, *Tasks*), else under *Other*, in the order they were merged. It
+prints Markdown, or JSON with `--json` (`repo`, `branch`, `since`, `since_commit` and
+`groups`, each with its `kind`, `title` and `pull_requests`). It reads GitHub with the
+profile's GitHub sign-in, as the tracker does, and reads at most the 1,000 most recently
+updated merged pull requests, saying so when there are more.
+
+```powershell
+proofkin release notes --profile boss                                   # the tracked repository, since its latest release
+proofkin release notes --repo acme/shop --since v1.2.0 --profile boss
+proofkin release notes --json --profile boss > notes.json
+```
+
+The built-in `release` playbook turns that list into a release of the tracked repository.
+Save the list as knowledge first (the topic `release-changes`, or the one you give as
+`--set list=...`); then a peer drafts the notes with the built-in `release-notes` skill: an
+intro paragraph, then a section per change titled `Title (#issue, PR #n)` with what users
+see and must do, breaking changes and required actions first, nothing internal, and the
+version it calls for (a breaking change: major; a feature: minor; fixes only: patch). You
+sign off on the notes and the version (approve with a note to pick another), the peer
+bumps the version in its clone (`folder`, shared with `--worktrees` and taking pull
+request steps) changing only the version lines, its `build` check passing, and opens the
+pull request, which the boss merges once its CI passes with `proofkin plans merge auto`
+on (else you merge it).
+
+```powershell
+proofkin release notes --profile boss | proofkin kb add release-changes - --profile boss
+proofkin playbook show release --set peer=alice --set folder=shop > release.plan  # then /plan release.plan in the boss
+```
+
+**Publishing a release.** Once the bump's pull request merged with its CI green,
+`proofkin release publish vX.Y.Z --notes FILE` publishes the release of the tracked
+repository, or of the one `--repo` names, with the profile's GitHub sign-in. It tags the
+default branch's head (the bump's merge commit), or the commit `--sha` names, which must
+be on the default branch. First it refuses, saying why and tagging nothing, when the tag
+already exists or when the default branch's CI isn't green on that commit (GitHub's
+combined check status on it isn't a success: no checks ran, or it names the checks that
+failed or haven't finished). Then it:
+
+1. makes the annotated tag through GitHub's API as your GitHub account, so the tag starts
+   the workflows a pushed tag would;
+2. waits for them, at most `--wait` minutes (90 by default), printing each change in
+   their state, and stops if one doesn't pass;
+3. checks every asset of the release they made against the release's `SHA256SUMS`, when it
+   has one: an asset it doesn't list, a file it lists that the release lacks, or another
+   checksum stops it, leaving the release as the workflow made it (without one, it says
+   the assets weren't checked);
+4. sets the release's title (`<Repository name> vX.Y.Z`, the name capitalized), its notes
+   from FILE (`-` reads standard input), and makes it **Latest** (not a draft or
+   prerelease), then confirms GitHub shows it as the latest release.
+
+When something fails after the tag was made, it says so: the tag stays, and you finish the
+release on GitHub. [Releasing](#releasing) shows it with Proofkin's own releases.
+
+```powershell
+proofkin release publish v1.3.0 --notes notes.md --profile boss                  # the tracked repository's default branch head
+proofkin release publish v1.3.0 --notes notes.md --repo acme/shop --sha 1a2b3c4 --profile boss
+```
+
 **Knowledge base.** Each profile has a private knowledge base of Markdown topics.
 
 - A step with `save=topic` stores its result there. Only verified results are stored, with
@@ -3690,7 +3777,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -5640,7 +5727,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
-- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse and brief plan templates; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
+- [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory and release plan templates; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
 - [src/render.rs](src/render.rs): Markdown to self-contained HTML: Marp decks as slide shows, documents as pages, without raw HTML

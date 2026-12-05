@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: Reviews a release and writes its notes
-skills: [release-notes]
+skills: [changelog]
 mcp-servers: [echo]
 tools: Read
 ---

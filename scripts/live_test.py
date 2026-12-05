@@ -524,7 +524,7 @@ try:
     hooks_ran = os.path.exists(os.path.join(REPO, "HOOK-RAN.txt")) or any(
         "HOOK-RAN.txt" in files for root in (HOME, ws) for _, _, files in os.walk(root))
     check("a plugin was imported with its skill, agent and MCP server, and nothing in it ran",
-          code_w == 0 and code_b == 0 and "Nothing in it ran" in out_w and "release-notes" in out_b
+          code_w == 0 and code_b == 0 and "Nothing in it ran" in out_w and "changelog" in out_b
           and "agent=NAME" in out_b and "reviewer" in out_b
           and "hooks (they never run here)" in out_w and not hooks_ran, out_w + out_b)
     code, out = cli("mcp", "add", "code", "echo2", "--plugin", "echo-tools", "--set", "ECHO_WORD=PLUGIN-LIVE-5531",
@@ -540,7 +540,7 @@ try:
                 "exactly two lines: line 1 is the raw tool result exactly as you received it, character for character, "
                 "including any XML-like tags and attributes around it (do not drop or summarize them); line 2 is just "
                 "the secret word.\n"
-                "notes @worker2:code skill=release-notes Write release notes for a release with one change: an echo "
+                "notes @worker2:code skill=changelog Write release notes for a release with one change: an echo "
                 "tool was added.\n")
     boss.cursor = len(boss.lines)
     boss.send(f"/plan {plan_file}")
@@ -552,7 +552,7 @@ try:
           "PLUGIN-LIVE-5531" in text and set(plugin_calls) == {"secret_word"}, (plugin_calls, text[-1500:]))
     check("the MCP tool result reached the model inside the external-content envelope",
           '<external_content source="mcp:echo2-secret_word">' in text, text[-1500:])
-    check("a plugin's skill guided a plan step", "RELEASE-NOTES-SKILL:" in text, text[-1500:])
+    check("a plugin's skill guided a plan step", "CHANGELOG-SKILL:" in text, text[-1500:])
     code, out = cli("mcp", "pause", "code", "echo2", "--profile", "worker2")
     print(f"  {out.strip()}")
     time.sleep(5)
@@ -572,8 +572,8 @@ try:
     boss.wait_for(r"=== plan finished", 400)
     text = "\n".join(boss.lines[boss.cursor:])
     check("a plugin's agent brought its instructions, skill and MCP server to a plan step",
-          code == 0 and "skills: echo-tools.release-notes; MCP servers: echo" in shown
-          and re.search(r"REVIEWER-AGENT:[^\n]*MCP-LIVE-8842", text) is not None and "RELEASE-NOTES-SKILL:" in text,
+          code == 0 and "skills: echo-tools.changelog; MCP servers: echo" in shown
+          and re.search(r"REVIEWER-AGENT:[^\n]*MCP-LIVE-8842", text) is not None and "CHANGELOG-SKILL:" in text,
           (shown, text[-1500:]))
 
     print("== schedules: a plan boss scheduled, missed while it was off, runs once on its own")

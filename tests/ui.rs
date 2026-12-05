@@ -8203,6 +8203,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "rehearse",
             "brief",
             "agent-factory",
+            "release",
         ]
     );
     let discover = &books["playbooks"][1]["outline"];
@@ -10413,7 +10414,7 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     );
     let plugin = &review["plugin"];
     assert_eq!(plugin["name"], "echo-tools");
-    assert_eq!(plugin["skills"][0]["name"], "release-notes");
+    assert_eq!(plugin["skills"][0]["name"], "changelog");
     let inputs = &plugin["mcp"][0]["inputs"];
     assert!(
         inputs
@@ -10443,10 +10444,7 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     )
     .await;
     assert_eq!(installed.status, 200, "{}", installed.body);
-    assert_eq!(
-        installed.json()["plugin"]["skills"][0]["use"],
-        "release-notes"
-    );
+    assert_eq!(installed.json()["plugin"]["skills"][0]["use"], "changelog");
     let again = call(
         "POST",
         "/api/plugins".into(),
@@ -10466,7 +10464,7 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["name"] == "release-notes" && s["source"] == "plugin"),
+            .any(|s| s["name"] == "changelog" && s["source"] == "plugin"),
         "{skills}"
     );
 
@@ -10486,7 +10484,7 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     assert_eq!(
         (reviewer["skills"].clone(), reviewer["mcp"].clone()),
         (
-            serde_json::json!(["echo-tools.release-notes"]),
+            serde_json::json!(["echo-tools.changelog"]),
             serde_json::json!(["echo"])
         )
     );
@@ -10494,7 +10492,7 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     let added = call(
         "POST",
         "/api/agents".into(),
-        serde_json::json!({ "name": "", "text": "---\nname: editor\nskills: [release-notes]\n---\nEdit carefully." }),
+        serde_json::json!({ "name": "", "text": "---\nname: editor\nskills: [changelog]\n---\nEdit carefully." }),
     )
     .await;
     assert_eq!(added.status, 200, "{}", added.body);
@@ -10615,7 +10613,7 @@ async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     assert_eq!(off.status, 200, "{}", off.body);
     assert!(offered_to_peers().is_empty());
     let skills = call("GET", "/api/skills".into(), Value::Null).await.json();
-    assert!(!skills.to_string().contains("release-notes"));
+    assert!(!skills.to_string().contains("changelog"));
     call(
         "PATCH",
         "/api/plugins/echo-tools".into(),

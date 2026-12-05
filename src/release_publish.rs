@@ -1,0 +1,1046 @@
+//! Publishing a release (`proofkin release publish`): tags a commit of a repository's
+//! default branch, waits for the workflows the tag starts, checks the release they made
+//! against its `SHA256SUMS` and sets its title, notes and **Latest**.
+//!
+//! The commit is the default branch's head (the version bump's merge commit) unless one is
+//! named, and its CI must be green: GitHub's combined check status on it is a success.
+//! Nothing is tagged when the tag already exists or CI isn't green. The annotated tag is
+//! made through GitHub's API as the profile's GitHub account, so the workflows run as for
+//! a pushed tag. Everything is read and written with the profile's GitHub sign-in, as the
+//! tracker does ([`crate::tracker::GhApi`]).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::evidence::sha256_hex;
+use crate::profile::Profile;
+use crate::release_notes::failure;
+use crate::tracker::{Api, GhApi};
+
+/// How often the workflows the tag starts are read while waiting.
+pub const POLL: Duration = Duration::from_secs(30);
+/// How long one asset's download may take.
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(10 * 60);
+/// The checksum file a release may have, as `sha256sum` writes it.
+pub const SUMS: &str = "SHA256SUMS";
+
+/// The repository, its default branch's head and the tag, if it exists (through an
+/// annotated tag to its commit).
+const TARGET_QUERY: &str = "query ReleaseTarget($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { name nameWithOwner defaultBranchRef { name target { oid } } ref(qualifiedName: $tag) { target { oid ... on Tag { target { oid } } } } } }";
+
+/// A commit and its combined check status.
+const COMMIT_QUERY: &str = "query ReleaseCommit($owner: String!, $name: String!, $rev: String!) { repository(owner: $owner, name: $name) { object(expression: $rev) { oid ... on Commit { statusCheckRollup { state contexts(first: 100) { nodes { ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } }";
+
+/// GitHub's GraphQL and REST APIs (the GitHub CLI; a fake in tests).
+#[async_trait]
+pub trait GitHub: Api {
+    /// REST `endpoint` (`repos/owner/repo/...`) with `method` and a JSON `body`: GitHub's
+    /// JSON answer; an HTTP error fails with GitHub's message.
+    async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value>;
+    /// The bytes REST `endpoint` answers with (a release asset's).
+    async fn download(&self, endpoint: &str) -> Result<Vec<u8>>;
+}
+
+#[async_trait]
+impl GitHub for GhApi {
+    async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value> {
+        GhApi::rest(self, method, endpoint, body.as_ref()).await
+    }
+
+    async fn download(&self, endpoint: &str) -> Result<Vec<u8>> {
+        GhApi::download(self, endpoint, DOWNLOAD_WAIT).await
+    }
+}
+
+/// What to publish.
+#[derive(Debug, Clone)]
+pub struct Publish {
+    /// The version, which is the tag: `vX.Y.Z`.
+    pub version: String,
+    /// The release's notes (Markdown).
+    pub notes: String,
+    /// The commit to tag (its id, or the start of it); default: the default branch's head.
+    pub sha: Option<String>,
+    /// How long the workflows the tag starts may take.
+    pub wait: Duration,
+    /// How often they are read while waiting.
+    pub poll: Duration,
+}
+
+/// A published release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Published {
+    /// `owner/repo`.
+    pub repo: String,
+    pub tag: String,
+    /// The tagged commit.
+    pub commit: String,
+    /// `<Repository name> vX.Y.Z`.
+    pub title: String,
+    /// The release's page.
+    pub url: String,
+    /// The assets checked against `SHA256SUMS`; none when the release has no `SHA256SUMS`.
+    pub checked: Option<usize>,
+}
+
+/// [`publish`] in `repo` (else the tracked repository) with the profile's GitHub sign-in.
+pub async fn for_profile(
+    profile: &Profile,
+    repo: Option<&str>,
+    request: &Publish,
+    progress: &mut (dyn FnMut(String) + Send),
+) -> Result<Published> {
+    let (api, slug) = crate::release_notes::signed_in(profile, repo)?;
+    publish(&api, &slug, request, progress).await
+}
+
+/// Tags the commit `request` names in `slug`, waits for the workflows the tag starts,
+/// checks the release's assets against its `SHA256SUMS` and publishes it as the latest
+/// release, saying what it does through `progress`.
+pub async fn publish(
+    api: &dyn GitHub,
+    slug: &str,
+    request: &Publish,
+    progress: &mut (dyn FnMut(String) + Send),
+) -> Result<Published> {
+    let tag = version(&request.version)?;
+    if request.notes.trim().is_empty() {
+        bail!("the notes are empty: write the release's notes in the file --notes names");
+    }
+    let sha = request.sha.as_deref().map(commit_id).transpose()?;
+    let (owner, name) = slug
+        .split_once('/')
+        .with_context(|| format!("{slug:?} isn't owner/repo"))?;
+    let reply = api
+        .graphql(
+            TARGET_QUERY,
+            json!({ "owner": owner, "name": name, "tag": format!("refs/tags/{tag}") }),
+        )
+        .await?;
+    let repository = &reply.data["repository"];
+    if repository.is_null() {
+        return Err(failure(&reply, || {
+            format!("GitHub has no repository {slug}")
+        }));
+    }
+    let repo = repository["nameWithOwner"]
+        .as_str()
+        .unwrap_or(slug)
+        .to_owned();
+    let branch = repository["defaultBranchRef"]["name"]
+        .as_str()
+        .with_context(|| format!("{repo} has no default branch"))?
+        .to_owned();
+    let title = format!(
+        "{} {tag}",
+        capitalized(repository["name"].as_str().unwrap_or(name))
+    );
+    if !repository["ref"].is_null() {
+        let target = &repository["ref"]["target"];
+        let tagged = target["target"]["oid"]
+            .as_str()
+            .or(target["oid"].as_str())
+            .unwrap_or_default();
+        bail!(
+            "{repo} already has tag {tag} (on commit {}). Nothing was tagged: choose another \
+             version",
+            short(tagged)
+        );
+    }
+    let rev = match &sha {
+        Some(sha) => sha.clone(),
+        None => repository["defaultBranchRef"]["target"]["oid"]
+            .as_str()
+            .with_context(|| format!("GitHub didn't say which commit {branch} is at"))?
+            .to_owned(),
+    };
+
+    let reply = api
+        .graphql(
+            COMMIT_QUERY,
+            json!({ "owner": owner, "name": name, "rev": rev }),
+        )
+        .await?;
+    let object = &reply.data["repository"]["object"];
+    let Some(commit) = object["oid"].as_str().map(str::to_owned) else {
+        return Err(failure(&reply, || format!("{repo} has no commit {rev}")));
+    };
+    let Some(rollup) = object.get("statusCheckRollup") else {
+        bail!("{rev} isn't a commit of {repo}");
+    };
+    if sha.is_some() {
+        let compared = api
+            .rest(
+                "GET",
+                &format!("repos/{repo}/compare/{commit}...{branch}"),
+                None,
+            )
+            .await?;
+        let status = compared["status"].as_str().unwrap_or("unknown");
+        if !matches!(status, "ahead" | "identical") {
+            bail!(
+                "commit {} isn't on {branch}, {repo}'s default branch ({status}). Nothing was \
+                 tagged",
+                short(&commit)
+            );
+        }
+    }
+    ci_green(rollup, &branch, &commit)?;
+
+    let made = api
+        .rest(
+            "POST",
+            &format!("repos/{repo}/git/tags"),
+            Some(json!({ "tag": tag, "message": title, "object": commit, "type": "commit" })),
+        )
+        .await
+        .with_context(|| format!("making tag {tag}. Nothing was tagged"))?;
+    let object = made["sha"]
+        .as_str()
+        .with_context(|| format!("GitHub didn't say which tag object {tag} is"))?;
+    api.rest(
+        "POST",
+        &format!("repos/{repo}/git/refs"),
+        Some(json!({ "ref": format!("refs/tags/{tag}"), "sha": object })),
+    )
+    .await
+    .with_context(|| format!("making tag {tag}. Nothing was tagged"))?;
+    progress(format!(
+        "tagged commit {} of {branch} as {tag}",
+        short(&commit)
+    ));
+
+    let tagged = Tagged {
+        api,
+        repo: &repo,
+        tag: &tag,
+        commit: &commit,
+    };
+    let (url, checked) = tagged
+        .release(request, &title, progress)
+        .await
+        .with_context(|| {
+            format!(
+                "tag {tag} is on commit {} of {repo}, but its release isn't published",
+                short(&commit)
+            )
+        })?;
+    Ok(Published {
+        repo,
+        tag,
+        commit,
+        title,
+        url,
+        checked,
+    })
+}
+
+/// A tag just made.
+struct Tagged<'a> {
+    api: &'a dyn GitHub,
+    repo: &'a str,
+    tag: &'a str,
+    commit: &'a str,
+}
+
+impl Tagged<'_> {
+    /// Waits for the tag's workflows, checks the release they made and publishes it: the
+    /// release's page and the assets checked.
+    async fn release(
+        &self,
+        request: &Publish,
+        title: &str,
+        progress: &mut (dyn FnMut(String) + Send),
+    ) -> Result<(String, Option<usize>)> {
+        let (api, repo, tag) = (self.api, self.repo, self.tag);
+        self.wait_for_workflows(request, progress).await?;
+        let releases = api
+            .rest("GET", &format!("repos/{repo}/releases?per_page=30"), None)
+            .await?;
+        let release = releases
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["tag_name"].as_str() == Some(tag))
+            .with_context(|| format!("its workflows passed, but {repo} has no release {tag}"))?;
+        let id = release["id"]
+            .as_u64()
+            .with_context(|| format!("GitHub didn't identify release {tag}"))?;
+        let checked = self.check_assets(release, progress).await?;
+        let published = api
+            .rest(
+                "PATCH",
+                &format!("repos/{repo}/releases/{id}"),
+                Some(json!({
+                    "name": title,
+                    "body": request.notes,
+                    "draft": false,
+                    "prerelease": false,
+                    "make_latest": "true",
+                })),
+            )
+            .await?;
+        let url = published["html_url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let latest = api
+            .rest("GET", &format!("repos/{repo}/releases/latest"), None)
+            .await?;
+        if latest["tag_name"].as_str() != Some(tag) {
+            bail!("GitHub didn't make {tag} {repo}'s latest release: {url}");
+        }
+        progress(format!("published {title} as the latest release: {url}"));
+        Ok((url, checked))
+    }
+
+    /// Waits until the workflows the tag started all finished, at most `request.wait`; fails
+    /// when one didn't pass.
+    async fn wait_for_workflows(
+        &self,
+        request: &Publish,
+        progress: &mut (dyn FnMut(String) + Send),
+    ) -> Result<()> {
+        let (repo, tag) = (self.repo, self.tag);
+        let started = Instant::now();
+        let limit = request.wait.as_secs().div_ceil(60);
+        let mut said = String::new();
+        loop {
+            let answer = self
+                .api
+                .rest(
+                    "GET",
+                    &format!(
+                        "repos/{repo}/actions/runs?event=push&head_sha={}&per_page=100",
+                        self.commit
+                    ),
+                    None,
+                )
+                .await?;
+            // Runs on the same commit pushed to a branch aren't the tag's.
+            let runs: Vec<&Value> = answer["workflow_runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|run| run["head_branch"].as_str() == Some(tag))
+                .collect();
+            let state = if runs.is_empty() {
+                format!("waiting for the workflows tag {tag} starts")
+            } else {
+                runs.iter()
+                    .map(|run| format!("{}: {}", run_name(run), run_state(run)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if state != said {
+                let minutes = started.elapsed().as_secs() / 60;
+                progress(format!("{state} ({minutes} min)"));
+                said = state;
+            }
+            if !runs.is_empty() && runs.iter().all(|run| run["status"] == "completed") {
+                let failed: Vec<String> = runs
+                    .iter()
+                    .filter(|run| run["conclusion"] != "success")
+                    .map(|run| {
+                        format!(
+                            "{} ({}: {})",
+                            run_name(run),
+                            run_state(run),
+                            run["html_url"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                if failed.is_empty() {
+                    return Ok(());
+                }
+                bail!("the release workflow failed: {}", failed.join(", "));
+            }
+            if started.elapsed() >= request.wait {
+                if runs.is_empty() {
+                    bail!("no workflow started for tag {tag} within {limit} min");
+                }
+                let urls: Vec<&str> = runs
+                    .iter()
+                    .filter_map(|run| run["html_url"].as_str())
+                    .collect();
+                bail!(
+                    "the release workflow didn't finish within {limit} min: {}",
+                    urls.join(", ")
+                );
+            }
+            tokio::time::sleep(request.poll).await;
+        }
+    }
+
+    /// Checks every asset of `release` against its `SHA256SUMS`, when it has one: the number
+    /// of assets checked.
+    async fn check_assets(
+        &self,
+        release: &Value,
+        progress: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Option<usize>> {
+        let repo = self.repo;
+        let assets: Vec<(&str, u64)> = release["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| Some((a["name"].as_str()?, a["id"].as_u64()?)))
+            .collect();
+        let Some(&(_, sums_id)) = assets.iter().find(|(name, _)| *name == SUMS) else {
+            progress(format!(
+                "release {} has no {SUMS}: its assets weren't checked",
+                self.tag
+            ));
+            return Ok(None);
+        };
+        let sums = self
+            .api
+            .download(&format!("repos/{repo}/releases/assets/{sums_id}"))
+            .await?;
+        let sums = parse_sums(&sums)?;
+        let mut problems = Vec::new();
+        let mut checked = 0;
+        for &(name, id) in assets.iter().filter(|(name, _)| *name != SUMS) {
+            let Some(expected) = sums.get(name) else {
+                problems.push(format!("{name} isn't in {SUMS}"));
+                continue;
+            };
+            let bytes = self
+                .api
+                .download(&format!("repos/{repo}/releases/assets/{id}"))
+                .await?;
+            if sha256_hex(&bytes) == *expected {
+                checked += 1;
+                progress(format!("{name} matches {SUMS}"));
+            } else {
+                problems.push(format!("{name}'s checksum isn't the one in {SUMS}"));
+            }
+        }
+        for name in sums.keys() {
+            if !assets.iter().any(|(asset, _)| *asset == name.as_str()) {
+                problems.push(format!("{SUMS} lists {name}, which the release lacks"));
+            }
+        }
+        if !problems.is_empty() {
+            bail!(
+                "the release's assets don't match its {SUMS}: {}. The release was left as \
+                 its workflow made it",
+                problems.join("; ")
+            );
+        }
+        progress(format!("checked {checked} assets against {SUMS}"));
+        Ok(Some(checked))
+    }
+}
+
+/// `SHA256SUMS`' lines (`<sha256>  <file>`, or `<sha256> *<file>`): each file's checksum.
+fn parse_sums(sums: &[u8]) -> Result<BTreeMap<String, String>> {
+    let sums = std::str::from_utf8(sums).with_context(|| format!("{SUMS} isn't text"))?;
+    let mut files = BTreeMap::new();
+    for (n, line) in sums.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = line.split_once(' ').and_then(|(hash, file)| {
+            let file = file.trim_start_matches([' ', '*']);
+            let file = file.strip_prefix("./").unwrap_or(file);
+            (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !file.is_empty())
+                .then(|| (file.to_owned(), hash.to_ascii_lowercase()))
+        });
+        let Some((file, hash)) = parsed else {
+            bail!("line {} of {SUMS} isn't `<sha256>  <file>`", n + 1);
+        };
+        files.insert(file, hash);
+    }
+    Ok(files)
+}
+
+/// Fails, saying why, unless the commit's combined check status is a success.
+fn ci_green(rollup: &Value, branch: &str, commit: &str) -> Result<()> {
+    let why = match rollup["state"].as_str() {
+        Some("SUCCESS") => return Ok(()),
+        None => "no checks ran on it".to_owned(),
+        Some(state) => {
+            let said = match state {
+                "PENDING" | "EXPECTED" => "its checks haven't finished".to_owned(),
+                "FAILURE" | "ERROR" => "its checks failed".to_owned(),
+                other => format!("its checks are {}", other.to_lowercase()),
+            };
+            let checks: Vec<String> = rollup["contexts"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(not_green)
+                .collect();
+            if checks.is_empty() {
+                said
+            } else {
+                format!("{said} ({})", checks.join(", "))
+            }
+        }
+    };
+    bail!(
+        "{branch}'s CI isn't green on commit {}: {why}. Nothing was tagged",
+        short(commit)
+    )
+}
+
+/// `name: state` for a check that didn't pass.
+fn not_green(check: &Value) -> Option<String> {
+    let (name, state) = match check["status"].as_str() {
+        Some("COMPLETED") => (check["name"].as_str()?, check["conclusion"].as_str()?),
+        Some(status) => (check["name"].as_str()?, status),
+        None => (check["context"].as_str()?, check["state"].as_str()?),
+    };
+    if matches!(state, "SUCCESS" | "NEUTRAL" | "SKIPPED") {
+        return None;
+    }
+    Some(format!(
+        "{name}: {}",
+        state.to_lowercase().replace('_', " ")
+    ))
+}
+
+fn run_name(run: &Value) -> &str {
+    run["name"].as_str().unwrap_or("a workflow")
+}
+
+/// A workflow run's conclusion once it finished, else its status.
+fn run_state(run: &Value) -> String {
+    let state = if run["status"] == "completed" {
+        run["conclusion"].as_str().unwrap_or("completed")
+    } else {
+        run["status"].as_str().unwrap_or("queued")
+    };
+    state.replace('_', " ")
+}
+
+/// `version` if it is `vX.Y.Z`.
+fn version(version: &str) -> Result<String> {
+    let numbers: Vec<&str> = version
+        .strip_prefix('v')
+        .map(|rest| rest.split('.').collect())
+        .unwrap_or_default();
+    if numbers.len() != 3
+        || numbers
+            .iter()
+            .any(|n| n.is_empty() || n.len() > 9 || !n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("{version:?} isn't a version like v1.2.3");
+    }
+    Ok(version.to_owned())
+}
+
+/// `sha` if it is a commit id or the start of one.
+fn commit_id(sha: &str) -> Result<String> {
+    let sha = sha.trim();
+    if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{sha:?} isn't a commit id");
+    }
+    Ok(sha.to_ascii_lowercase())
+}
+
+/// A repository's name as a release title starts: `proofkin` is `Proofkin`.
+fn capitalized(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::anyhow;
+
+    use super::*;
+    use crate::tracker::Reply;
+
+    const HEAD: &str = "1234567890abcdef1234567890abcdef12345678";
+    const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    type Answer = Box<dyn Fn(&str, &Value) -> Value + Send + Sync>;
+
+    /// GitHub answering GraphQL queries with `graphql(query, variables)` and REST calls with
+    /// `rest("METHOD endpoint", body)`, with `files` to download; keeping the REST calls made.
+    struct Fake {
+        graphql: Answer,
+        rest: Answer,
+        files: HashMap<String, Vec<u8>>,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl Fake {
+        fn new(
+            graphql: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+            rest: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                graphql: Box::new(graphql),
+                rest: Box::new(rest),
+                files: HashMap::new(),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_file(mut self, id: u64, bytes: &[u8]) -> Self {
+            self.files.insert(
+                format!("repos/acme/shop/releases/assets/{id}"),
+                bytes.to_vec(),
+            );
+            self
+        }
+
+        fn calls(&self) -> Vec<String> {
+            let calls = self.calls.lock().unwrap();
+            calls.iter().map(|(call, _)| call.clone()).collect()
+        }
+
+        fn called(&self, call: &str) -> bool {
+            self.calls().iter().any(|c| c == call)
+        }
+
+        fn body(&self, call: &str) -> Value {
+            let calls = self.calls.lock().unwrap();
+            let found = calls.iter().find(|(c, _)| c == call);
+            found.map(|(_, body)| body.clone()).expect(call)
+        }
+    }
+
+    #[async_trait]
+    impl Api for Fake {
+        async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
+            Ok(Reply::from_value((self.graphql)(query, &variables)))
+        }
+    }
+
+    #[async_trait]
+    impl GitHub for Fake {
+        async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value> {
+            let call = format!("{method} {endpoint}");
+            let body = body.unwrap_or(Value::Null);
+            let answer = (self.rest)(&call, &body);
+            self.calls.lock().unwrap().push((call, body));
+            Ok(answer)
+        }
+
+        async fn download(&self, endpoint: &str) -> Result<Vec<u8>> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((format!("DOWNLOAD {endpoint}"), Value::Null));
+            self.files
+                .get(endpoint)
+                .cloned()
+                .ok_or_else(|| anyhow!("no {endpoint}"))
+        }
+    }
+
+    /// GitHub's answer for acme/shop, at HEAD, with tag `tag` (null when it doesn't exist).
+    fn target(tag: Value) -> Value {
+        json!({ "data": { "repository": {
+            "name": "shop",
+            "nameWithOwner": "acme/shop",
+            "defaultBranchRef": { "name": "main", "target": { "oid": HEAD } },
+            "ref": tag,
+        } } })
+    }
+
+    fn commit(oid: &str, rollup: Value) -> Value {
+        json!({ "data": { "repository": { "object": { "oid": oid, "statusCheckRollup": rollup } } } })
+    }
+
+    fn green() -> Value {
+        json!({ "state": "SUCCESS", "contexts": { "nodes": [
+            { "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" },
+        ] } })
+    }
+
+    /// GraphQL for an untagged HEAD with CI `rollup`.
+    fn untagged(rollup: Value) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        move |query, vars| {
+            if query.starts_with("query ReleaseTarget(") {
+                assert_eq!(vars["tag"], "refs/tags/v1.3.0");
+                target(Value::Null)
+            } else {
+                let rev = vars["rev"].as_str().unwrap();
+                commit(if rev == HEAD { HEAD } else { OTHER }, rollup.clone())
+            }
+        }
+    }
+
+    fn run(name: &str, branch: &str, status: &str, conclusion: Option<&str>) -> Value {
+        json!({
+            "name": name,
+            "head_branch": branch,
+            "status": status,
+            "conclusion": conclusion,
+            "html_url": format!("https://github.com/acme/shop/actions/runs/{name}"),
+        })
+    }
+
+    /// The tag's release workflow, finished with `conclusion` on the first poll.
+    fn finished(conclusion: &str) -> Vec<Value> {
+        let done = run("release", "v1.3.0", "completed", Some(conclusion));
+        vec![json!([done])]
+    }
+
+    fn release(assets: &[(u64, &str)]) -> Value {
+        let assets: Vec<Value> = assets
+            .iter()
+            .map(|(id, name)| json!({ "id": id, "name": name }))
+            .collect();
+        json!([
+            { "id": 6, "tag_name": "v1.2.0", "assets": [] },
+            { "id": 7, "tag_name": "v1.3.0", "draft": true, "assets": assets },
+        ])
+    }
+
+    fn request(sha: Option<&str>, wait: Duration) -> Publish {
+        Publish {
+            version: "v1.3.0".into(),
+            notes: "Shop 1.3 exports orders.".into(),
+            sha: sha.map(str::to_owned),
+            wait,
+            poll: Duration::ZERO,
+        }
+    }
+
+    fn runs_call() -> String {
+        format!("GET repos/acme/shop/actions/runs?event=push&head_sha={HEAD}&per_page=100")
+    }
+
+    /// REST answers for a tag whose workflow answers `runs` on each poll in turn (the last
+    /// one from then on), then a release with `assets`.
+    fn rest_after_tagging(
+        runs: Vec<Value>,
+        assets: &'static [(u64, &'static str)],
+    ) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        let polls = AtomicUsize::new(0);
+        let runs_call = runs_call();
+        move |call, _| match call {
+            "POST repos/acme/shop/git/tags" => json!({ "sha": "tagobject" }),
+            "POST repos/acme/shop/git/refs" => json!({ "ref": "refs/tags/v1.3.0" }),
+            "GET repos/acme/shop/releases?per_page=30" => release(assets),
+            "PATCH repos/acme/shop/releases/7" => {
+                json!({ "html_url": "https://github.com/acme/shop/releases/tag/v1.3.0" })
+            }
+            "GET repos/acme/shop/releases/latest" => json!({ "tag_name": "v1.3.0" }),
+            call if call == runs_call => {
+                let poll = polls.fetch_add(1, Ordering::SeqCst);
+                let answer = runs[poll.min(runs.len() - 1)].clone();
+                json!({ "workflow_runs": answer })
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    const ASSETS: &[(u64, &str)] = &[
+        (1, "SHA256SUMS"),
+        (2, "shop-linux.tar.gz"),
+        (3, "install.sh"),
+    ];
+
+    #[tokio::test]
+    async fn publish_tags_the_head_waits_for_the_release_workflow_checks_assets_and_publishes() {
+        let sums = format!(
+            "{}  shop-linux.tar.gz\n{} *install.sh\n",
+            sha256_hex(b"linux build"),
+            sha256_hex(b"#!/bin/sh").to_uppercase()
+        );
+        let github = Fake::new(
+            untagged(green()),
+            rest_after_tagging(
+                vec![
+                    json!([]),
+                    json!([
+                        run("release", "v1.3.0", "in_progress", None),
+                        // The same commit's push to main: not the tag's.
+                        run("ci", "main", "completed", Some("failure")),
+                    ]),
+                    json!([run("release", "v1.3.0", "completed", Some("success"))]),
+                ],
+                ASSETS,
+            ),
+        )
+        .with_file(1, sums.as_bytes())
+        .with_file(2, b"linux build")
+        .with_file(3, b"#!/bin/sh");
+        let mut said = Vec::new();
+
+        let published = publish(
+            &github,
+            "acme/shop",
+            &request(None, Duration::from_secs(3600)),
+            &mut |line| said.push(line),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            published,
+            Published {
+                repo: "acme/shop".into(),
+                tag: "v1.3.0".into(),
+                commit: HEAD.into(),
+                title: "Shop v1.3.0".into(),
+                url: "https://github.com/acme/shop/releases/tag/v1.3.0".into(),
+                checked: Some(2),
+            }
+        );
+        let runs = runs_call();
+        assert_eq!(
+            github.calls(),
+            [
+                "POST repos/acme/shop/git/tags",
+                "POST repos/acme/shop/git/refs",
+                runs.as_str(),
+                runs.as_str(),
+                runs.as_str(),
+                "GET repos/acme/shop/releases?per_page=30",
+                "DOWNLOAD repos/acme/shop/releases/assets/1",
+                "DOWNLOAD repos/acme/shop/releases/assets/2",
+                "DOWNLOAD repos/acme/shop/releases/assets/3",
+                "PATCH repos/acme/shop/releases/7",
+                "GET repos/acme/shop/releases/latest",
+            ]
+        );
+        assert_eq!(
+            github.body("POST repos/acme/shop/git/tags"),
+            json!({ "tag": "v1.3.0", "message": "Shop v1.3.0", "object": HEAD, "type": "commit" })
+        );
+        assert_eq!(
+            github.body("POST repos/acme/shop/git/refs"),
+            json!({ "ref": "refs/tags/v1.3.0", "sha": "tagobject" })
+        );
+        assert_eq!(
+            github.body("PATCH repos/acme/shop/releases/7"),
+            json!({
+                "name": "Shop v1.3.0",
+                "body": "Shop 1.3 exports orders.",
+                "draft": false,
+                "prerelease": false,
+                "make_latest": "true",
+            })
+        );
+        assert_eq!(
+            said,
+            [
+                "tagged commit 1234567 of main as v1.3.0",
+                "waiting for the workflows tag v1.3.0 starts (0 min)",
+                "release: in progress (0 min)",
+                "release: success (0 min)",
+                "shop-linux.tar.gz matches SHA256SUMS",
+                "install.sh matches SHA256SUMS",
+                "checked 2 assets against SHA256SUMS",
+                "published Shop v1.3.0 as the latest release: https://github.com/acme/shop/releases/tag/v1.3.0",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_refuses_an_existing_tag_or_a_commit_whose_ci_is_not_green_and_tags_nothing() {
+        async fn refused(github: Fake, request: Publish) -> String {
+            let err = publish(&github, "acme/shop", &request, &mut |_| {})
+                .await
+                .unwrap_err();
+            assert!(
+                !github.calls().iter().any(|c| c.starts_with("POST")),
+                "tagged: {:?}",
+                github.calls()
+            );
+            format!("{err:#}")
+        }
+        let never = |call: &str, _: &Value| -> Value { panic!("unexpected {call}") };
+        let wait = Duration::from_secs(60);
+
+        let tagged = Fake::new(
+            |_, _| target(json!({ "target": { "oid": "tagobject", "target": { "oid": HEAD } } })),
+            never,
+        );
+        assert_eq!(
+            refused(tagged, request(None, wait)).await,
+            "acme/shop already has tag v1.3.0 (on commit 1234567). Nothing was tagged: choose \
+             another version"
+        );
+
+        let failed = json!({ "state": "FAILURE", "contexts": { "nodes": [
+            { "name": "test", "status": "COMPLETED", "conclusion": "FAILURE" },
+            { "name": "fmt", "status": "COMPLETED", "conclusion": "SUCCESS" },
+            { "name": "clippy", "status": "IN_PROGRESS", "conclusion": null },
+            { "context": "ci/legacy", "state": "ERROR" },
+        ] } });
+        assert_eq!(
+            refused(Fake::new(untagged(failed), never), request(None, wait)).await,
+            "main's CI isn't green on commit 1234567: its checks failed (test: failure, \
+             clippy: in progress, ci/legacy: error). Nothing was tagged"
+        );
+        let pending = json!({ "state": "PENDING", "contexts": { "nodes": [
+            { "name": "test", "status": "QUEUED", "conclusion": null },
+        ] } });
+        assert_eq!(
+            refused(Fake::new(untagged(pending), never), request(None, wait)).await,
+            "main's CI isn't green on commit 1234567: its checks haven't finished (test: \
+             queued). Nothing was tagged"
+        );
+        assert_eq!(
+            refused(Fake::new(untagged(Value::Null), never), request(None, wait)).await,
+            "main's CI isn't green on commit 1234567: no checks ran on it. Nothing was tagged"
+        );
+
+        // A named commit must be on the default branch, and its CI green.
+        let compare = format!("GET repos/acme/shop/compare/{OTHER}...main");
+        let off_main = {
+            let compare = compare.clone();
+            move |call: &str, _: &Value| {
+                assert_eq!(call, compare);
+                json!({ "status": "diverged" })
+            }
+        };
+        assert_eq!(
+            refused(
+                Fake::new(untagged(green()), off_main),
+                request(Some("ABCDEF0"), wait)
+            )
+            .await,
+            "commit abcdef0 isn't on main, acme/shop's default branch (diverged). Nothing was \
+             tagged"
+        );
+        let on_main = |_: &str, _: &Value| json!({ "status": "ahead" });
+        let red_on_main = Fake::new(
+            untagged(json!({ "state": "FAILURE", "contexts": { "nodes": [] } })),
+            on_main,
+        );
+        assert_eq!(
+            refused(red_on_main, request(Some("abcdef0"), wait)).await,
+            "main's CI isn't green on commit abcdef0: its checks failed. Nothing was tagged"
+        );
+
+        let mut bad = request(None, wait);
+        bad.version = "1.3".into();
+        assert_eq!(
+            refused(Fake::new(untagged(green()), never), bad).await,
+            "\"1.3\" isn't a version like v1.2.3"
+        );
+        let mut empty = request(None, wait);
+        empty.notes = " \n".into();
+        assert_eq!(
+            refused(Fake::new(untagged(green()), never), empty).await,
+            "the notes are empty: write the release's notes in the file --notes names"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_stops_before_publishing_if_workflow_fails_or_times_out_or_assets_differ() {
+        async fn unpublished(github: &Fake, wait: Duration) -> String {
+            let err = publish(github, "acme/shop", &request(None, wait), &mut |_| {})
+                .await
+                .unwrap_err();
+            assert!(github.called("POST repos/acme/shop/git/refs"), "tagged");
+            assert!(
+                !github.calls().iter().any(|c| c.starts_with("PATCH")),
+                "published: {:?}",
+                github.calls()
+            );
+            format!("{err:#}")
+        }
+        let hour = Duration::from_secs(3600);
+        let prefix = "tag v1.3.0 is on commit 1234567 of acme/shop, but its release isn't \
+                      published: ";
+
+        let failed = Fake::new(
+            untagged(green()),
+            rest_after_tagging(finished("failure"), ASSETS),
+        );
+        assert_eq!(
+            unpublished(&failed, hour).await,
+            format!(
+                "{prefix}the release workflow failed: release (failure: \
+                 https://github.com/acme/shop/actions/runs/release)"
+            )
+        );
+
+        let slow = Fake::new(
+            untagged(green()),
+            rest_after_tagging(
+                vec![json!([run("release", "v1.3.0", "queued", None)])],
+                ASSETS,
+            ),
+        );
+        assert_eq!(
+            unpublished(&slow, Duration::ZERO).await,
+            format!(
+                "{prefix}the release workflow didn't finish within 0 min: \
+                 https://github.com/acme/shop/actions/runs/release"
+            )
+        );
+        let none = Fake::new(
+            untagged(green()),
+            rest_after_tagging(vec![json!([])], ASSETS),
+        );
+        assert_eq!(
+            unpublished(&none, Duration::ZERO).await,
+            format!("{prefix}no workflow started for tag v1.3.0 within 0 min")
+        );
+
+        let sums = format!(
+            "{}  shop-linux.tar.gz\n{}  shop-macos.tar.gz\n",
+            sha256_hex(b"another build"),
+            sha256_hex(b"mac build"),
+        );
+        let mismatched = Fake::new(
+            untagged(green()),
+            rest_after_tagging(finished("success"), ASSETS),
+        )
+        .with_file(1, sums.as_bytes())
+        .with_file(2, b"linux build")
+        .with_file(3, b"#!/bin/sh");
+        assert_eq!(
+            unpublished(&mismatched, hour).await,
+            format!(
+                "{prefix}the release's assets don't match its SHA256SUMS: shop-linux.tar.gz's \
+                 checksum isn't the one in SHA256SUMS; install.sh isn't in SHA256SUMS; \
+                 SHA256SUMS lists shop-macos.tar.gz, which the release lacks. The release was \
+                 left as its workflow made it"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_without_sha256sums_says_the_assets_were_not_checked() {
+        let github = Fake::new(
+            untagged(green()),
+            rest_after_tagging(finished("success"), &[(2, "shop-linux.tar.gz")]),
+        );
+        let mut said = Vec::new();
+
+        let published = publish(
+            &github,
+            "acme/shop",
+            &request(None, Duration::from_secs(3600)),
+            &mut |line| said.push(line),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(published.checked, None);
+        assert!(!github.calls().iter().any(|c| c.starts_with("DOWNLOAD")));
+        assert!(github.called("PATCH repos/acme/shop/releases/7"));
+        assert!(
+            said.contains(&"release v1.3.0 has no SHA256SUMS: its assets weren't checked".into()),
+            "{said:?}"
+        );
+    }
+}

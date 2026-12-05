@@ -563,6 +563,81 @@ impl GhApi {
         Ok(())
     }
 
+    /// Calls REST `endpoint` with `method` (and a JSON `body`) with the same account as
+    /// GraphQL and without retrying it, and returns GitHub's JSON answer (null when it has
+    /// none). An HTTP error fails with GitHub's message.
+    pub(crate) async fn rest(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let mut args = vec!["--method", method, endpoint];
+        let out = match body {
+            Some(body) => {
+                let body = serde_json::to_vec(body)?;
+                self.call_with_body(&args, &body).await?
+            }
+            None => {
+                args.extend(["--hostname", self.creds.host.as_str()]);
+                self.call_without_body(&args, CALL_TIMEOUT).await?
+            }
+        };
+        let answer: Option<Value> = serde_json::from_slice(&out.stdout).ok();
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let message = answer
+                .as_ref()
+                .and_then(|a| a["message"].as_str())
+                .map(|m| format!("{m} ({})", stderr.trim().trim_start_matches("gh: ")))
+                .unwrap_or_else(|| format!("the GitHub CLI failed: {}", stderr.trim()));
+            bail!("{method} {endpoint}: {message}");
+        }
+        Ok(answer.unwrap_or(Value::Null))
+    }
+
+    /// Downloads the bytes REST `endpoint` answers with (a release asset's), taking up to
+    /// `wait`.
+    pub(crate) async fn download(&self, endpoint: &str, wait: Duration) -> Result<Vec<u8>> {
+        let out = self
+            .call_without_body(
+                &[
+                    "--header",
+                    "Accept: application/octet-stream",
+                    endpoint,
+                    "--hostname",
+                    &self.creds.host,
+                ],
+                wait,
+            )
+            .await?;
+        if !out.status.success() {
+            bail!(
+                "downloading {endpoint}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    }
+
+    async fn call_without_body(
+        &self,
+        args: &[&str],
+        wait: Duration,
+    ) -> Result<std::process::Output> {
+        let mut cmd = self.creds.gh_command();
+        cmd.arg("api")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        tokio::time::timeout(wait, cmd.output())
+            .await
+            .map_err(|_| anyhow!("GitHub didn't answer within {}s", wait.as_secs()))?
+            .context("running the GitHub CLI (gh)")
+    }
+
     async fn call(&self, query: &str, variables: &Value) -> Result<Reply> {
         let body = serde_json::to_vec(&json!({ "query": query, "variables": variables }))?;
         let out = self.call_with_body(&["graphql"], &body).await?;

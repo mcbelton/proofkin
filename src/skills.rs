@@ -136,6 +136,7 @@ const BUILT_IN: &[(&str, &str)] = &[
         "feedback-synthesis",
         include_str!("../skills/feedback-synthesis.md"),
     ),
+    ("release-notes", include_str!("../skills/release-notes.md")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -878,7 +879,7 @@ mod tests {
         for (folder, text) in [
             (
                 "release",
-                "---\nname: release-notes\ndescription: Notes\n---\nWrite notes.",
+                "---\nname: changelog\ndescription: Notes\n---\nWrite notes.",
             ),
             (
                 "review",
@@ -900,12 +901,12 @@ mod tests {
             )
         };
         let skills = Skills::new(dir.path().join("skills")).with_plugins(vec![
-            skill("release-notes", "release"),
+            skill("changelog", "release"),
             skill("code-review", "review"),
         ]);
         let use_ = |name: &str| skills.instructions(&[name.to_owned()]).unwrap();
         assert!(
-            use_("release-notes").contains("Write notes."),
+            use_("changelog").contains("Write notes."),
             "by name when no other skill has it"
         );
         assert!(
@@ -920,21 +921,21 @@ mod tests {
         assert!(
             listed
                 .iter()
-                .any(|s| s.name == "release-notes" && s.plugin.as_deref() == Some("team"))
+                .any(|s| s.name == "changelog" && s.plugin.as_deref() == Some("team"))
         );
         assert!(
             listed
                 .iter()
                 .any(|s| s.name == "team.code-review" && s.source == "plugin")
         );
-        let err = skills.remove("release-notes").unwrap_err().to_string();
+        let err = skills.remove("changelog").unwrap_err().to_string();
         assert!(err.contains("comes with plugin 'team'"), "{err}");
 
         // Importing: a SKILL.md, the folder holding one, or a Markdown file.
         let (name, text) = read_skill_file(&root.join("release")).unwrap();
         assert_eq!(
             (name.as_str(), text.contains("Write notes.")),
-            ("release-notes", true)
+            ("changelog", true)
         );
         std::fs::write(dir.path().join("house-style.md"), "Write plainly.").unwrap();
         assert_eq!(

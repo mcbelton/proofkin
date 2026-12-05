@@ -3674,6 +3674,11 @@ const PLAYBOOK_VAR_HELP = {
     security_champion: "Who accepts the agent's capabilities and threats",
     approver: "Who evaluates and releases the agent: its owner",
   },
+  release: {
+    folder: "The peer's clone of the repository to release: shared with worktrees and taking pull request steps",
+    list: "The knowledge topic holding the list proofkin release notes printed (save it with proofkin kb add)",
+    approver: "Who accepts the release notes and the version",
+  },
 };
 
 /// The playbook picker's step: "pick" (the list and what each does) or "fill" (who and where).
