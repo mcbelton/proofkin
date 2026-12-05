@@ -11387,6 +11387,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory-share.js",
         "/connect.js",
         "/standin.js",
+        "/develop.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -11504,6 +11505,25 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the plan family tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The composer's Develop tab (ui/develop.js): after Plan in its radio group; a new session
+/// with This agent's providers (Codex not usable), Run task's models and the tracker's folder,
+/// Ask me first or Act on its own; the running turn's live status and Cancel turn; approval
+/// cards that approve, reject with a note (an error inline, keeping it) or, for a plan, open
+/// the plan editor, whose Run approves it; what the session made; and Delete session
+/// (tests/develop.test.cjs, run in node).
+#[test]
+fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop tab tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

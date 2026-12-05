@@ -438,6 +438,67 @@ textarea { resize: vertical; }
 .composer[data-mode="plan"] .input-row > .btn { align-self: flex-end; }
 .input-row .plan-problems { margin: 0; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); }
+/* The Develop tab (ui/develop.js): the lead's settings above, the conversation in the feed. */
+.develop-pane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.develop-pane[hidden], #develop-why:empty, #develop-error:empty, #develop-usage:empty, #develop-mode-now:empty,
+#plan-editor-develop-error:empty { display: none; }
+.develop-pane p { margin: 0; }
+.develop-sessions { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.develop-sessions select { max-width: min(480px, 100%); text-overflow: ellipsis; }
+.develop-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
+.develop-field > label { font-size: 13px; font-weight: 600; }
+.develop-field select { max-width: 100%; text-overflow: ellipsis; }
+.develop-field .model-name { width: 22ch; max-width: 100%; }
+.develop-group { min-width: 0; margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.develop-group[hidden] { display: none; }
+.develop-group legend { font-size: 13px; font-weight: 600; }
+.develop-fields { display: flex; flex-wrap: wrap; gap: 10px; }
+.develop-group > .muted { margin-top: 6px; }
+.develop-changes { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.develop-changes > p { flex-basis: 100%; }
+.develop-summary { color: var(--muted); overflow-wrap: anywhere; }
+.develop-made[hidden] { display: none; }
+.develop-made h3 { margin: 0 0 4px; font-size: 13px; }
+.develop-chips { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.develop-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 10px;
+  border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); font-size: 12.5px;
+}
+.develop-chip-title { max-width: 28ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.develop-turn-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.develop-turn-line:has(#develop-turn-status:empty) { display: none; }
+.develop-feed .msg.develop-msg { max-width: min(90%, 760px); }
+.develop-msg .msg-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.develop-msg .meta { margin-bottom: 0; }
+.develop-msg.self .develop-approval, .develop-msg.self .develop-tools { align-self: stretch; }
+.develop-tools { font-size: 12.5px; }
+.develop-tools summary { cursor: pointer; color: var(--muted); }
+.develop-tools ol { margin: 4px 0 0; padding-inline-start: 1.5rem; display: flex; flex-direction: column; gap: 6px; }
+.develop-args, .develop-result, .develop-plan {
+  margin: 4px 0 0; padding: 6px 8px; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text); font-size: 12px;
+}
+.develop-approval {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; color: var(--text);
+  border: 1px solid var(--border); border-inline-start: 4px solid var(--accent); border-radius: var(--radius-sm); background: var(--surface);
+}
+.develop-approval.approved { border-inline-start-color: var(--success); }
+.develop-approval.rejected { border-inline-start-color: var(--danger); }
+.develop-approval h3 { margin: 0; font-size: 14px; }
+.develop-approval p { margin: 0; }
+.develop-approval .plan-problems { margin: 0; }
+.develop-facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+.develop-facts dt { font-weight: 600; color: var(--muted); }
+.develop-facts dd { margin: 0; overflow-wrap: anywhere; }
+.develop-issue-body { max-height: 16rem; overflow: auto; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.develop-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.develop-reject { display: flex; flex-direction: column; gap: 4px; }
+.develop-reject[hidden] { display: none; }
+.develop-reject label { font-size: 13px; font-weight: 600; }
+.develop-reject textarea { width: 100%; }
+.editor-foot .plan-editor-develop { flex: 1 1 320px; min-width: 0; }
+.editor-foot .plan-editor-develop[hidden] { display: none; }
+.plan-editor-develop p { margin: 0; }
 
 /* Tasks panel */
 .tasks-panel { padding: 14px; }

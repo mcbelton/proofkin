@@ -21,6 +21,7 @@
   <script src="/resume.js?v={{version}}" defer></script>
   <script src="/task-clear.js?v={{version}}" defer></script>
   <script src="/plan-family.js?v={{version}}" defer></script>
+  <script src="/develop.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -280,6 +281,7 @@
       <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
 
       <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Microsoft 365 conversation" tabindex="0" hidden></div>
+      <div class="feed develop-feed" id="develop-feed" role="log" aria-live="polite" aria-label="Lead session" tabindex="0" hidden></div>
 
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer-top">
@@ -287,6 +289,8 @@
             <button type="button" role="radio" data-mode="chat" aria-checked="true">Chat<span id="chat-unread" hidden> (new)</span></button>
             <button type="button" role="radio" data-mode="task" aria-checked="false">Run task</button>
             <button type="button" role="radio" data-mode="plan" aria-checked="false">Plan</button>
+            <button type="button" role="radio" data-mode="develop" aria-checked="false"
+                    title="A lead reads a repository and your board, answers, and files issues and runs plans, asking you first">Develop<span id="develop-waiting" hidden> (needs you)</span></button>
           </div>
           <div class="task-opts" id="task-opts" hidden>
             <label class="field-inline">
@@ -348,6 +352,72 @@
                     title="Run this plan on its own at set times (e.g. weekdays 09:00)">Schedule…</button>
           </div>
         </div>
+        <section id="develop-pane" class="develop-pane" aria-labelledby="develop-h" hidden>
+          <h2 id="develop-h" class="visually-hidden">Develop</h2>
+          <div class="develop-sessions">
+            <div class="develop-field">
+              <label for="develop-session">Session</label>
+              <select id="develop-session" aria-describedby="develop-session-hint"></select>
+            </div>
+            <button type="button" class="btn small" id="develop-new">New session</button>
+            <button type="button" class="btn small danger" id="develop-delete" aria-haspopup="dialog" hidden>Delete session…</button>
+          </div>
+          <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, and files issues and runs plans for you. The latest 20 sessions are kept.</p>
+          <fieldset class="develop-group" id="develop-lead">
+            <legend>Lead</legend>
+            <div class="develop-fields">
+              <div class="develop-field">
+                <label for="develop-where">Runs on</label>
+                <select id="develop-where"><option value="local">This agent</option></select>
+              </div>
+              <div class="develop-field">
+                <label for="develop-provider">Provider</label>
+                <select id="develop-provider"></select>
+              </div>
+              <div class="develop-field">
+                <label for="develop-model">Model</label>
+                <select id="develop-model"></select>
+              </div>
+              <div class="develop-field" id="develop-model-name-field" hidden>
+                <label for="develop-model-name">Model name</label>
+                <input id="develop-model-name" type="text" class="mono model-name" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off" maxlength="100">
+              </div>
+              <div class="develop-field">
+                <label for="develop-effort">Reasoning</label>
+                <select id="develop-effort"></select>
+              </div>
+              <div class="develop-field">
+                <label for="develop-folder">Folder</label>
+                <select id="develop-folder" aria-describedby="develop-lead-hint"></select>
+              </div>
+            </div>
+            <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
+          </fieldset>
+          <p class="small develop-summary" id="develop-summary" hidden></p>
+          <fieldset class="develop-group develop-changes">
+            <legend>Changes</legend>
+            <label class="check"><input type="radio" name="develop-mode" value="ask_first" checked aria-describedby="develop-mode-hint"> Ask me first</label>
+            <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
+            <p class="muted small" id="develop-mode-hint">Filing issues, running plans and cancelling tasks. Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once; each change is in the activity and the audit log.</p>
+            <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
+          </fieldset>
+          <div class="develop-made" id="develop-made" hidden>
+            <h3 id="develop-made-h">What it made</h3>
+            <ul class="develop-chips" id="develop-made-list" aria-labelledby="develop-made-h"></ul>
+          </div>
+          <div class="develop-turn" id="develop-turn">
+            <p class="develop-turn-line">
+              <span class="spinner" id="develop-turn-spinner" aria-hidden="true" hidden></span>
+              <span id="develop-turn-status" role="status"></span>
+              <span class="muted small" id="develop-turn-since"></span>
+              <button type="button" class="btn small" id="develop-cancel" hidden>Cancel turn</button>
+            </p>
+            <div id="develop-turn-activity"></div>
+          </div>
+          <p class="muted small" id="develop-usage"></p>
+          <p class="muted small" id="develop-why" aria-live="polite"></p>
+          <p class="form-error" id="develop-error" role="alert"></p>
+        </section>
         <div id="chat-options" class="chat-options">
           <label for="chat-conversation">Conversation</label>
           <select id="chat-conversation">
@@ -387,6 +457,8 @@
         <div class="input-row">
           <label for="chat-input" class="visually-hidden" id="chat-label">Message</label>
           <textarea id="chat-input" rows="2" placeholder="Message all connected peers…" aria-describedby="chat-audience chat-lookup-preview chat-error"></textarea>
+          <label for="develop-input" class="visually-hidden" id="develop-label" hidden>Message to the lead</label>
+          <textarea id="develop-input" rows="2" placeholder="Ask about the code or the board, or say what to build…" aria-describedby="develop-why develop-error" hidden></textarea>
           <label for="composer-input" class="visually-hidden" id="composer-label">Task prompt</label>
           <textarea id="composer-input" rows="2" hidden></textarea>
           <p class="muted small plan-hint" id="composer-plan-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
@@ -841,6 +913,10 @@
           </label>
           <p class="muted small" id="plan-editor-models-mixed" hidden></p>
           <p class="muted small" id="plan-editor-models-note">Steps with their own <code>model=</code> or <code>effort=</code> keep their choices.</p>
+        </div>
+        <div class="plan-editor-develop" id="plan-editor-develop" hidden>
+          <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
+          <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
         </div>
         <button type="button" class="btn" id="plan-editor-schedule">Schedule…</button>
         <button type="button" class="btn primary" id="plan-editor-run">Run plan</button>

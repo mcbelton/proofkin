@@ -15,6 +15,7 @@ pub mod check_history;
 mod check_slots;
 pub mod checks_mcp;
 pub mod design;
+pub mod develop;
 pub mod docx;
 pub mod evidence;
 pub mod factory;

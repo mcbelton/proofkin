@@ -1,0 +1,769 @@
+// The composer's Develop tab (#968): lead sessions on this agent. The owner talks to a lead,
+// a model that reads a repository's code and the board through the lead tools, answers, and
+// files issues, runs plans and cancels tasks; while its session asks first, each change waits
+// for the owner's approval on a card in the conversation (Approve, Reject with a note, or
+// Edit a plan in the plan editor, whose Run approves it).
+// Loaded before app.js; it uses app.js's helpers ($, el, api, stamp, toast…) once the page
+// has started: initDevelop() is called from app.js's init().
+"use strict";
+
+const developState = {
+  sessions: [],
+  limits: null,
+  settings: null,
+  // The open session as the agent sends it (with its messages and running turn), or null:
+  // a new session, started by the first message.
+  open: null,
+  // The page chose the open session already (the latest one, at first).
+  chosen: false,
+  newMode: "ask_first",
+  // Drops answers to requests a later one overtook.
+  seq: 0,
+  picker: null,
+  leadKey: "",
+  deciding: null,
+  cancelling: false,
+  // A plan request's check, by request id: its result, or its error.
+  checks: new Map(),
+  // An issue's state on GitHub, by "owner/repo#N": true (open), false (closed) or null (asking).
+  issues: new Map(),
+  // The feed's messages as drawn: their keys, and what each was drawn from.
+  drawn: new Map(),
+  drawnSession: null,
+  // A plan request being edited in the plan editor: its id, its session, the composer's own
+  // text (back when the editor closes) and the button that opened it.
+  editing: null,
+};
+
+const DEVELOP_TOOLS = { file_issue: "File an issue", run_plan: "Run a plan", cancel_task: "Cancel a task" };
+const DEVELOP_ENDED = { failed: "Failed", cancelled: "Cancelled", timed_out: "Timed out" };
+const DEVELOP_NO_CODEX = "a lead reads through the lead tools, which Codex tasks can't use here";
+
+// ---------- what the page shows, worked out ----------
+
+/** The folders a lead may read: those this agent shares that are linked to a repository
+ * (GitHub › linked repositories), the tracker's repository first choice, else the first. */
+function developFolders(repos, trackerRepo) {
+  const folders = (repos ?? []).filter((r) => r?.name && r.slug).map((r) => ({ name: r.name, slug: r.slug }));
+  const wanted = trackerRepo?.toLowerCase();
+  const preferred = folders.find((f) => wanted && f.slug.toLowerCase() === wanted) ?? folders[0];
+  return { folders, preferred: preferred?.name ?? "" };
+}
+
+/** This agent's providers as a lead may use them: Codex can't (its tasks get no MCP servers). */
+function developProviders(providers) {
+  return (providers ?? []).map((p) => ({ value: p, usable: p !== "codex", why: p === "codex" ? DEVELOP_NO_CODEX : "" }));
+}
+
+/** A tool call's result as JSON: the change's own result (a made change's, or one made on
+ * the lead's own, `{done, result}`); its fields read one by one when the text was cut; null
+ * for a sentence (a request for approval). */
+function developResult(text) {
+  if (typeof text !== "string" || !text.trim().startsWith("{")) return null;
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === "object") {
+      return "done" in value && value.result && typeof value.result === "object" ? value.result : value;
+    }
+  } catch {
+    // Cut at its size limit: what it says, by its fields.
+  }
+  const field = (name, pattern) => new RegExp(`"${name}":\\s*${pattern}`).exec(text)?.[1];
+  const string = (name) => {
+    const found = field(name, '"((?:[^"\\\\]|\\\\.)*)"');
+    try {
+      return found === undefined ? undefined : JSON.parse(`"${found}"`);
+    } catch {
+      return undefined;
+    }
+  };
+  const number = (name) => {
+    const found = field(name, "(\\d+)");
+    return found === undefined ? undefined : Number(found);
+  };
+  return { repo: string("repo"), number: number("number"), url: string("url"), title: string("title"), plan: number("plan") };
+}
+
+/** What a session made: the issues it filed and the plans it ran, from its tool calls (its
+ * own, acting on its own, and the changes the owner approved), each once. */
+function developMade(messages) {
+  const issues = new Map();
+  const plans = new Map();
+  for (const m of messages ?? []) {
+    for (const call of m.tools ?? []) {
+      if (call.error) continue;
+      if (call.name !== "file_issue" && call.name !== "run_plan") continue;
+      const result = developResult(call.result);
+      if (!result) continue;
+      if (call.name === "file_issue" && Number.isInteger(result.number)) {
+        const key = `${result.repo ?? ""}#${result.number}`;
+        if (!issues.has(key)) {
+          issues.set(key, {
+            repo: result.repo ?? null, number: result.number, url: result.url ?? null,
+            title: result.title ?? call.arguments?.title ?? "",
+          });
+        }
+      } else if (call.name === "run_plan" && Number.isInteger(result.plan) && !plans.has(result.plan)) {
+        plans.set(result.plan, { plan: result.plan });
+      }
+    }
+  }
+  return { issues: [...issues.values()], plans: [...plans.values()] };
+}
+
+/** How plan `plan` stands, from its steps in Tasks: running, failed, cancelled or done; gone
+ * when Tasks no longer has it (cleared). */
+function developPlanStatus(plan, tasks) {
+  const steps = (tasks ?? []).filter((t) => t.plan === plan);
+  if (!steps.length) return "gone";
+  const any = (...statuses) => steps.some((t) => statuses.includes(t.status));
+  if (any("running", "waiting")) return "running";
+  if (any("failed")) return "failed";
+  if (any("cancelled")) return "cancelled";
+  return "done";
+}
+
+/** Why the owner can't send to the lead now, in plain words; "" when they can. */
+function developBlocked({ session, folders, providers }) {
+  if (session?.turn) return "The lead is answering. Wait for its reply, or cancel the turn.";
+  if (session?.waiting) return "The lead waits for your answer to its request: approve or reject it first.";
+  if (session) return "";
+  if (!providers.some((p) => p.usable)) {
+    return "To start a session, sign this agent in to Copilot or Claude: a lead runs on one of them.";
+  }
+  if (!folders.length) {
+    return "To start a session, link a repository to a folder this agent shares (GitHub › Link repository): a lead reads its code.";
+  }
+  return "";
+}
+
+/** A session in a line: who leads it and what it reads. */
+function developSessionWords(session) {
+  return [
+    `This agent · ${providerLabel(session.provider)}`,
+    session.model ?? "its default model",
+    session.effort ? `${session.effort} reasoning` : null,
+    `reads ${session.folder}`,
+  ].filter(Boolean).join(" · ");
+}
+
+/** A message's key in the feed: the same message keeps it as the session grows (or drops its
+ * oldest messages). */
+function developKeys(messages) {
+  const seen = new Map();
+  return messages.map((m) => {
+    const base = `${m.role}:${m.at_ms}:${m.approval?.id ?? m.answers ?? ""}`;
+    const n = (seen.get(base) ?? 0) + 1;
+    seen.set(base, n);
+    return n === 1 ? base : `${base}:${n}`;
+  });
+}
+
+// ---------- loading ----------
+
+/** Loads the sessions, the budgets and the open session (at first, the latest one). */
+async function loadDevelop() {
+  const seq = ++developState.seq;
+  try {
+    const [list, settings] = await Promise.all([api("/api/develop/sessions"), api("/api/develop/settings")]);
+    const wanted = developState.chosen ? developState.open?.id : list.sessions[0]?.id;
+    const listed = wanted && list.sessions.some((s) => s.id === wanted);
+    const open = listed ? await api(`/api/develop/sessions/${encodeURIComponent(wanted)}`) : null;
+    if (seq !== developState.seq) return;
+    developState.sessions = list.sessions;
+    developState.limits = list.limits;
+    developState.settings = settings;
+    developState.chosen = true;
+    developState.open = open;
+    renderDevelop();
+  } catch (err) {
+    if (seq === developState.seq && !authLost) $("#develop-error").textContent = err.message;
+  }
+}
+
+/** Opens session `id`, or a new one (null). */
+async function developOpen(id) {
+  const seq = ++developState.seq;
+  developState.chosen = true;
+  $("#develop-error").textContent = "";
+  if (!id) {
+    developState.open = null;
+    renderDevelop();
+    return;
+  }
+  try {
+    const open = await api(`/api/develop/sessions/${encodeURIComponent(id)}`);
+    if (seq !== developState.seq) return;
+    developState.open = open;
+    renderDevelop();
+  } catch (err) {
+    if (seq === developState.seq) $("#develop-error").textContent = err.message;
+  }
+}
+
+/** Shows `session` (as the agent answered with it) as the open session. */
+function developShow(session) {
+  developState.seq++;
+  developState.chosen = true;
+  developState.open = session;
+  const i = developState.sessions.findIndex((s) => s.id === session.id);
+  const summary = { ...session, messages: session.messages.length, waiting: Boolean(session.waiting), running: Boolean(session.turn) };
+  if (i < 0) developState.sessions.unshift(summary);
+  else developState.sessions[i] = summary;
+  renderDevelop();
+}
+
+/** A live update: a session changed (a message, a turn's start or end, an answer), a turn's
+ * status moved on, a session was deleted, or the budgets changed. */
+function onDevelopEvent(msg) {
+  if (msg.turn) {
+    if (developState.open?.id === msg.session && !msg.deleted) {
+      developState.open.turn = msg.turn;
+      renderDevelopTurn();
+    }
+    return;
+  }
+  loadDevelop();
+}
+
+// ---------- drawing ----------
+
+function renderDevelop() {
+  renderDevelopSessions();
+  renderDevelopLead();
+  renderDevelopMade();
+  renderDevelopTurn();
+  renderDevelopUsage();
+  renderDevelopFeed();
+  if (typeof updateComposer === "function") updateComposer();
+}
+
+function developSetText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function renderDevelopSessions() {
+  const select = $("#develop-session");
+  const open = developState.open;
+  const option = (s) => el("option", { value: s.id },
+    `${s.title || "Untitled"} · ${stamp(s.updated_ms)}${s.waiting ? " · needs your approval" : s.running ? " · answering" : ""}`);
+  const latest = [...developState.sessions].sort((a, b) => b.updated_ms - a.updated_ms);
+  select.replaceChildren(el("option", { value: "" }, "New session"), ...latest.map(option));
+  select.value = open?.id ?? "";
+  $("#develop-delete").hidden = !open;
+  $("#develop-waiting").hidden = !developState.sessions.some((s) => s.waiting);
+}
+
+/** The new session's lead (provider, model, reasoning, folder), or the open session's line. */
+function renderDevelopLead() {
+  const session = developState.open;
+  $("#develop-lead").hidden = Boolean(session);
+  const summary = $("#develop-summary");
+  summary.hidden = !session;
+  if (session) {
+    developSetText(summary, developSessionWords(session));
+  } else {
+    const providers = developProviders(state.me?.providers);
+    const { folders, preferred } = developFolders(github?.repos, tracker?.linked ? tracker.tracker?.repo : null);
+    const key = JSON.stringify([providers, folders, state.me?.model_lists?.listing ?? []]);
+    if (key !== developState.leadKey) {
+      developState.leadKey = key;
+      const sel = $("#develop-provider");
+      const before = sel.value;
+      sel.replaceChildren(...providers.map((p) => el("option", { value: p.value, disabled: !p.usable, title: p.why || undefined },
+        p.usable ? providerLabel(p.value) : `${providerLabel(p.value)} (${p.why})`)));
+      const pick = providers.find((p) => p.usable && p.value === before) ?? providers.find((p) => p.usable);
+      sel.value = pick?.value ?? "";
+      sel.disabled = !pick;
+      const folder = $("#develop-folder");
+      const was = folder.value;
+      folder.replaceChildren(...folders.map((f) => el("option", { value: f.name }, `${f.name} (${f.slug})`)));
+      folder.value = folders.some((f) => f.name === was) ? was : preferred;
+      folder.disabled = !folders.length;
+      developRenderModels();
+    }
+  }
+  const mode = session?.mode ?? developState.newMode;
+  for (const radio of document.querySelectorAll('input[name="develop-mode"]')) radio.checked = radio.value === mode;
+  developSetText($("#develop-mode-now"), session
+    ? `This session ${mode === "on_its_own" ? "acts on its own" : "asks you first"}; a change applies from the lead's next turn.`
+    : "");
+}
+
+function developRenderModels() {
+  const provider = $("#develop-provider").value;
+  developState.picker?.render(state.me ? [state.me] : [], provider, true, Boolean(state.me?.model_lists?.listing?.includes(provider)));
+}
+
+/** Chips for the issues the session filed (to GitHub, with their state) and the plans it ran
+ * (to their card in Tasks, with their status). */
+function renderDevelopMade() {
+  const made = developMade(developState.open?.messages);
+  const box = $("#develop-made");
+  box.hidden = !made.issues.length && !made.plans.length;
+  const issues = made.issues.map((issue) => {
+    const key = `${issue.repo ?? ""}#${issue.number}`;
+    if (!developState.issues.has(key) && issue.repo) developIssueState(issue.repo, issue.number);
+    const open = developState.issues.get(key);
+    const words = open === true ? "open" : open === false ? "closed" : "";
+    const label = `Issue #${issue.number}${issue.title ? `, ${issue.title}` : ""}, on GitHub`;
+    return el("li", { class: "develop-chip" },
+      issue.url ? externalLink(issue.url, `#${issue.number}`, label) : el("span", { text: `#${issue.number}` }),
+      issue.title ? el("span", { class: "develop-chip-title", text: issue.title }) : null,
+      words ? el("span", { class: `badge ${open ? "ok" : "neutral"}`, text: words }) : null);
+  });
+  const plans = made.plans.map(({ plan }) => {
+    const status = developPlanStatus(plan, state.tasks);
+    const gone = status === "gone";
+    return el("li", { class: "develop-chip" },
+      gone ? el("span", { text: `Plan ${plan}` }) : el("button", {
+        type: "button", class: "btn link", "aria-label": `Show plan ${plan} in Tasks`,
+        onclick: () => developShowPlan(plan),
+      }, `Plan ${plan}`),
+      el("span", { class: `status ${gone ? "skipped" : status}`, text: gone ? "cleared from Tasks" : STATUS_TEXT[status] ?? status }));
+  });
+  $("#develop-made-list").replaceChildren(...issues, ...plans);
+}
+
+/** Asks GitHub (through the tracker) whether issue `number` is open, once a page. */
+async function developIssueState(repo, number) {
+  const key = `${repo}#${number}`;
+  developState.issues.set(key, null);
+  try {
+    const res = await api(`/api/tracker/issues/${number}?repo=${encodeURIComponent(repo)}`);
+    if (!res.issue) return;
+    developState.issues.set(key, Boolean(res.issue.open));
+    renderDevelopMade();
+  } catch {
+    // Its state stays unsaid.
+  }
+}
+
+function developShowPlan(plan) {
+  const card = document.getElementById(`plan-${plan}`);
+  if (!card) {
+    toast(`Plan ${plan} isn't in Tasks any more`, "error");
+    return;
+  }
+  card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  card.focus();
+}
+
+/** The running turn: what the lead does now (polite, said once per change), since when, its
+ * activity and Cancel turn. */
+function renderDevelopTurn() {
+  const turn = developState.open?.turn;
+  developSetText($("#develop-turn-status"), turn ? `Lead: ${turn.status}` : "");
+  developSetText($("#develop-turn-since"), turn ? `since ${stamp(turn.started_ms)}` : "");
+  $("#develop-turn-spinner").hidden = !turn;
+  const cancel = $("#develop-cancel");
+  cancel.hidden = !turn;
+  cancel.disabled = developState.cancelling;
+  developSetText(cancel, developState.cancelling ? "Cancelling…" : "Cancel turn");
+  $("#develop-turn-activity").replaceChildren(...(turn?.activity ? taskActivityNode(turn.activity) : []));
+}
+
+/** What the session's turns used, and the lead's budgets. */
+function renderDevelopUsage() {
+  const used = usageText(developState.open?.usage);
+  const s = developState.settings;
+  const budget = s?.settings
+    ? `Turns today: ${s.turns_today} of ${s.settings.turns_per_day} · each turn at most ${s.settings.tool_calls} tool calls and ${s.settings.turn_minutes} minutes`
+    : "";
+  developSetText($("#develop-usage"), [used ? `This session used ${used}` : "", budget].filter(Boolean).join(" · "));
+}
+
+/** The conversation, drawn again only where it changed: a new message is added (and said by
+ * the screen reader, the feed being a log); a changed one is replaced in its place. */
+function renderDevelopFeed() {
+  const feed = $("#develop-feed");
+  const session = developState.open;
+  const messages = session?.messages ?? [];
+  if (developState.drawnSession !== (session?.id ?? null)) {
+    developState.drawnSession = session?.id ?? null;
+    developState.drawn.clear();
+    feed.replaceChildren();
+  }
+  if (!messages.length) {
+    developState.drawn.clear();
+    feed.replaceChildren(el("div", { class: "feed-empty" },
+      el("h2", { text: session ? "No messages yet" : "A new lead session" }),
+      el("p", { text: "Ask about the code, a pull request or the board, or say what to build: the lead reads the repository and your board, answers, and files issues and runs plans, asking you first unless you let it act on its own." })));
+    return;
+  }
+  const nearEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const keys = developKeys(messages);
+  const wanted = new Set(keys);
+  for (const child of [...feed.children]) {
+    const key = child.getAttribute("data-key");
+    if (!key || !wanted.has(key)) {
+      child.remove();
+      developState.drawn.delete(key);
+    }
+  }
+  const nodes = new Map([...feed.children].map((c) => [c.getAttribute("data-key"), c]));
+  let added = false;
+  messages.forEach((m, i) => {
+    const waiting = session.waiting?.id && m.approval?.id === session.waiting.id;
+    const drawnFrom = `${JSON.stringify(m)}|${waiting ? "waiting" : ""}`;
+    const node = nodes.get(keys[i]);
+    if (node && developState.drawn.get(keys[i]) === drawnFrom) return;
+    const fresh = developMessageNode(m, session);
+    fresh.setAttribute("data-key", keys[i]);
+    developState.drawn.set(keys[i], drawnFrom);
+    if (node) node.replaceWith(fresh);
+    else {
+      feed.append(fresh);
+      added = true;
+    }
+  });
+  if (added && nearEnd) feed.scrollTop = feed.scrollHeight;
+}
+
+function developMessageNode(m, session) {
+  const mine = m.role === "owner";
+  const meta = el("div", { class: "meta" }, mine ? "You" : "Lead", " · ", el("time", { text: stamp(m.at_ms) }),
+    m.model ? ` · ${m.model}` : null, m.usage ? ` · ${usageText(m.usage)}` : null);
+  return el("div", { class: `msg develop-msg${mine ? " self" : ""}` },
+    el("div", { class: "msg-body" },
+      meta,
+      m.ended ? el("span", { class: "badge danger", text: DEVELOP_ENDED[m.ended] ?? m.ended }) : null,
+      el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", chatRefs())),
+      m.tools?.length ? developToolsNode(m) : null,
+      m.approval ? developApprovalNode(m.approval, session) : null));
+}
+
+/** The lead tools a turn called (or, on the owner's answer, the change made), folded. */
+function developToolsNode(m) {
+  const label = m.answers ? "What was done" : `${m.tools.length} tool call${m.tools.length === 1 ? "" : "s"}`;
+  return el("details", { class: "develop-tools" },
+    el("summary", { text: label }),
+    el("ol", {}, ...m.tools.map((call) => el("li", {},
+      el("span", { class: "mono", text: call.name }),
+      call.error ? el("span", { class: "badge danger", text: "failed" }) : null,
+      Object.keys(call.arguments ?? {}).length
+        ? el("pre", { class: "develop-args mono", text: JSON.stringify(call.arguments, null, 2) }) : null,
+      el("pre", { class: "develop-result mono", text: call.result ?? "" })))));
+}
+
+/** A change the lead asks for: what it is, then Approve, Reject (with a note) and, for a
+ * plan, Edit; once answered, what was decided. */
+function developApprovalNode(approval, session) {
+  const id = approval.id;
+  const head = `develop-approval-${id}`;
+  const waiting = approval.state === "waiting" && session.waiting?.id === id;
+  const args = approval.arguments ?? {};
+  const what = [];
+  if (approval.tool === "file_issue") {
+    what.push(el("dl", { class: "develop-facts" },
+      el("dt", { text: "Title" }), el("dd", { text: args.title ?? "" }),
+      el("dt", { text: "Kind" }), el("dd", { text: args.kind ?? "" }),
+      args.parent != null ? [el("dt", { text: "Parent" }), el("dd", { text: `#${args.parent}` })] : null,
+      args.labels?.length ? [el("dt", { text: "Labels" }), el("dd", { text: args.labels.join(", ") })] : null));
+    what.push(el("div", { class: "develop-issue-body" }, markdownShown.note(args.body ?? "")));
+  } else if (approval.tool === "run_plan") {
+    what.push(el("pre", { class: "develop-plan mono", "aria-label": "The plan", tabindex: "0", text: args.plan ?? "" }));
+    if (waiting) {
+      const box = el("div", { class: "plan-problems", id: `${head}-check`, role: "status" });
+      developCheckNode(id, args.plan ?? "", box);
+      what.push(box);
+    }
+  } else if (approval.tool === "cancel_task") {
+    what.push(el("p", {}, `Cancel task ${args.task_id}`,
+      document.querySelector(`[data-task="${args.task_id}"]`)
+        ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(args.task_id) }, "Show it in Tasks")] : null));
+  }
+  const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
+    el("h3", { id: `${head}-h`, tabindex: "-1" },
+      waiting ? "Waiting for your approval: " : approval.state === "approved" ? "Approved: " : "Rejected: ",
+      DEVELOP_TOOLS[approval.tool] ?? approval.tool),
+    ...what);
+  if (!waiting) {
+    if (approval.state === "waiting") {
+      card.append(el("p", { class: "muted small", text: "No longer asked: the lead moved on." }));
+      return card;
+    }
+    card.append(el("p", { class: "small" },
+      approval.state === "approved" ? "You approved it" : "You rejected it",
+      approval.decided_ms ? [" · ", el("time", { text: stamp(approval.decided_ms) })] : null));
+    if (approval.note) card.append(el("p", { class: "small" }, el("strong", { text: "Your note: " }), approval.note));
+    if (approval.outcome) card.append(el("p", { class: "muted small", text: approval.outcome }));
+    return card;
+  }
+  const error = el("p", { class: "form-error", id: `${head}-error`, role: "alert" });
+  const approve = el("button", { type: "button", class: "btn small primary", "aria-describedby": `${head}-h` }, "Approve");
+  const reject = el("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reject` }, "Reject…");
+  const edit = approval.tool === "run_plan"
+    ? el("button", { type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
+  const note = el("textarea", { id: `${head}-note`, rows: "2", "aria-describedby": `${head}-note-hint` });
+  const cancelReject = el("button", { type: "button", class: "btn small" }, "Cancel");
+  const sendReject = el("button", { type: "button", class: "btn small primary" }, "Reject");
+  const rejectForm = el("div", { class: "develop-reject", id: `${head}-reject`, hidden: true },
+    el("label", { for: `${head}-note` }, "Note for the lead (optional)"),
+    note,
+    el("p", { class: "muted small", id: `${head}-note-hint`, text: "It goes to the lead as its next message: say what to change, or why not." }),
+    el("div", { class: "develop-actions" }, cancelReject, sendReject));
+  const buttons = [approve, reject, edit, cancelReject, sendReject].filter(Boolean);
+  const parts = { error, approve, sendReject, buttons };
+  approve.addEventListener("click", () => developDecide(approval, true, "", parts));
+  reject.addEventListener("click", () => {
+    rejectForm.hidden = false;
+    reject.setAttribute("aria-expanded", "true");
+    note.focus();
+  });
+  cancelReject.addEventListener("click", () => {
+    rejectForm.hidden = true;
+    reject.setAttribute("aria-expanded", "false");
+    reject.focus();
+  });
+  sendReject.addEventListener("click", () => developDecide(approval, false, note.value.trim(), parts));
+  edit?.addEventListener("click", () => developEdit(approval, edit));
+  card.append(rejectForm, error, el("div", { class: "develop-actions" }, reject, edit, approve));
+  return card;
+}
+
+/** Shows a plan request's check (Run plan's own) in `box`: asked once per request. */
+async function developCheckNode(id, plan, box) {
+  const draw = (checked) => {
+    if (checked.error) {
+      box.replaceChildren(el("p", { class: "bad", text: `Couldn't check the plan: ${checked.error}` }));
+    } else if (!checked.problems?.length) {
+      box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }));
+    } else {
+      box.replaceChildren(
+        el("p", { class: checked.ok ? "warn" : "bad", text: checked.ok ? "Its check found warnings:" : "Its check found errors: it can't run as it is." }),
+        el("ul", {}, ...checked.problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
+          el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message))));
+    }
+  };
+  const known = developState.checks.get(id);
+  if (known) {
+    draw(known);
+    return;
+  }
+  box.replaceChildren(el("p", { class: "muted", text: "Checking the plan…" }));
+  let checked;
+  try {
+    checked = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text: plan }) });
+  } catch (err) {
+    checked = { error: err.message };
+  }
+  developState.checks.set(id, checked);
+  draw(checked);
+}
+
+// ---------- doing ----------
+
+/** Sends the owner's message: to the open session, or to a new one with the lead chosen. */
+async function developSend(text) {
+  $("#develop-error").textContent = "";
+  let session = developState.open;
+  if (!session) {
+    session = await api("/api/develop/sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        folder: $("#develop-folder").value,
+        provider: $("#develop-provider").value,
+        ...developState.picker.selected(),
+        mode: developState.newMode,
+      }),
+    });
+    developShow(session);
+  }
+  const view = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages`, {
+    method: "POST", body: JSON.stringify({ text }),
+  });
+  developShow(view);
+}
+
+/** Answers the lead's request: approves it (the change is made now) or rejects it, with the
+ * owner's note. The answer is the lead's next turn. */
+async function developDecide(approval, approve, note, { error, approve: approveButton, sendReject, buttons }) {
+  if (developState.deciding) return;
+  developState.deciding = approval.id;
+  error.textContent = "";
+  for (const b of buttons) b.disabled = true;
+  const pressed = approve ? approveButton : sendReject;
+  pressed.textContent = approve ? "Approving…" : "Rejecting…";
+  try {
+    const res = await api(`/api/develop/approvals/${encodeURIComponent(approval.id)}`, {
+      method: "POST", body: JSON.stringify(approve ? { approve: true } : { approve: false, ...(note ? { note } : {}) }),
+    });
+    developState.deciding = null;
+    toast(approve ? "Approved: the lead is told what came of it" : "Rejected: the lead is told, with your note");
+    developShow(res.session);
+    if (res.next_turn) $("#develop-error").textContent = `The lead couldn't answer: ${res.next_turn}`;
+    $("#develop-input").focus();
+  } catch (err) {
+    developState.deciding = null;
+    error.textContent = err.message;
+    for (const b of buttons) b.disabled = false;
+    pressed.textContent = approve ? "Approve" : "Reject";
+    pressed.focus();
+  }
+}
+
+/** Opens a plan the lead asks to run in the plan editor: running it from there approves the
+ * request, with the owner's changes. */
+function developEdit(approval, opener) {
+  const composer = $("#composer-input");
+  developState.editing = { id: approval.id, session: developState.open?.id, saved: composer.value, opener };
+  composer.value = approval.arguments?.plan ?? "";
+  openPlanEditor();
+  $("#plan-editor-develop").hidden = false;
+  $("#plan-editor-develop-error").textContent = "";
+  $("#plan-editor-run").textContent = "Approve and run plan";
+  $("#plan-editor-schedule").hidden = true;
+}
+
+/** The plan editor's Run while it edits a lead's plan: runs the edited plan, which approves
+ * the request. An error shows in the editor, with the plan as it is. */
+async function developRunEdited() {
+  const editing = developState.editing;
+  if (!editing || editing.running) return;
+  const run = $("#plan-editor-run");
+  const error = $("#plan-editor-develop-error");
+  error.textContent = "";
+  editing.running = true;
+  run.disabled = true;
+  run.textContent = "Running…";
+  try {
+    const res = await api("/api/plans", {
+      method: "POST", body: JSON.stringify({ text: $("#plan-editor-text").value, develop_approval: editing.id }),
+    });
+    editing.done = true;
+    $("#plan-editor").close();
+    const n = Object.keys(res.steps ?? {}).length;
+    toast(`Plan ${res.plan} started: ${n} step${n === 1 ? "" : "s"}. The lead's request is approved.`);
+    if (res.develop) await developOpen(res.develop);
+    // Its card is answered: on to the lead's next reply.
+    $("#develop-input").focus();
+  } catch (err) {
+    error.textContent = err.message;
+    run.textContent = "Approve and run plan";
+  } finally {
+    editing.running = false;
+    run.disabled = false;
+  }
+}
+
+/** The plan editor closed (run or not): the composer gets its own text back, and the editor
+ * its own Run. */
+function developEditorClosed() {
+  const editing = developState.editing;
+  if (!editing) return;
+  developState.editing = null;
+  $("#composer-input").value = editing.saved;
+  $("#plan-editor-develop").hidden = true;
+  $("#plan-editor-run").textContent = "Run plan";
+  $("#plan-editor-schedule").hidden = false;
+  if (typeof renderPlanExplain === "function") renderPlanExplain();
+  const back = editing.opener?.isConnected ? editing.opener : $("#develop-input");
+  back.focus();
+}
+
+async function developCancel() {
+  const session = developState.open;
+  if (!session?.turn || developState.cancelling) return;
+  developState.cancelling = true;
+  renderDevelopTurn();
+  try {
+    developShow(await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/cancel`, { method: "POST" }));
+    $("#develop-input").focus();
+  } catch (err) {
+    $("#develop-error").textContent = err.message;
+  } finally {
+    developState.cancelling = false;
+    renderDevelopTurn();
+  }
+}
+
+async function developDelete() {
+  const session = developState.open;
+  if (!session) return;
+  if (!(await confirmDialog({
+    title: "Delete this session?",
+    body: `“${session.title || "Untitled"}” and its conversation are deleted from this agent, and a turn it runs stops. The issues it filed and the plans it ran stay.`,
+    confirm: "Delete session",
+    danger: true,
+  }))) return;
+  try {
+    await api(`/api/develop/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
+    developState.sessions = developState.sessions.filter((s) => s.id !== session.id);
+    await developOpen(null);
+    toast("Session deleted");
+    $("#develop-session").focus();
+  } catch (err) {
+    $("#develop-error").textContent = err.message;
+  }
+}
+
+/** Ask me first or Act on its own: for the new session, or saved at once for the open one. */
+async function developSetMode(mode) {
+  const session = developState.open;
+  $("#develop-error").textContent = "";
+  if (!session) {
+    developState.newMode = mode;
+    return;
+  }
+  try {
+    developShow(await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/mode`, {
+      method: "POST", body: JSON.stringify({ mode }),
+    }));
+  } catch (err) {
+    $("#develop-error").textContent = err.message;
+    renderDevelopLead();
+  }
+}
+
+// ---------- the composer ----------
+
+/** Shows the Develop pane, its conversation and its text box while the tab is chosen; returns
+ * why Send can't send now ("" when it can). Called by app.js's updateComposer. */
+function developComposer(developing) {
+  $("#develop-pane").hidden = !developing;
+  $("#develop-feed").hidden = !developing;
+  $("#develop-label").hidden = !developing;
+  const input = $("#develop-input");
+  mdPreview.boxOf(input).hidden = !developing;
+  input.readOnly = composerBusy;
+  if (!developing) return "";
+  // GitHub's linked folders and this agent's providers load on their own: the lead's choices follow.
+  if (!developState.open) renderDevelopLead();
+  const { folders } = developFolders(github?.repos, null);
+  const why = developBlocked({ session: developState.open, folders, providers: developProviders(state.me?.providers) });
+  developSetText($("#develop-why"), why);
+  return why;
+}
+
+/** The tab was chosen: draws it with what the page knows now, and loads it if it never did. */
+function developShown() {
+  developState.leadKey = "";
+  renderDevelop();
+  if (!developState.chosen) loadDevelop();
+}
+
+function initDevelop() {
+  developState.picker = modelPicker("develop-");
+  const input = $("#develop-input");
+  mdPreview.attach(input, { name: "your message to the lead", shown: "chat", refs: chatRefs, mentions: true });
+  input.hidden = false;
+  mdPreview.boxOf(input).hidden = true;
+  planSuggestions()?.on(input, true, CHAT_SUGGEST_SOURCES, { prose: true });
+  input.addEventListener("keydown", (press) => {
+    if (press.key === "Enter" && !press.isComposing && !press.shiftKey) submitComposer(press);
+  });
+  input.addEventListener("input", () => { $("#develop-error").textContent = ""; });
+  $("#develop-session").addEventListener("change", (e) => developOpen(e.target.value || null));
+  $("#develop-new").addEventListener("click", async () => {
+    await developOpen(null);
+    $("#develop-input").focus();
+  });
+  $("#develop-delete").addEventListener("click", developDelete);
+  $("#develop-cancel").addEventListener("click", developCancel);
+  $("#develop-provider").addEventListener("change", developRenderModels);
+  for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
+    radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
+  }
+  $("#plan-editor").addEventListener("close", developEditorClosed);
+}

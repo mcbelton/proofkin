@@ -40,6 +40,7 @@ use crate::workiq::notice::Notifier;
 
 mod chat;
 mod connect;
+mod develop;
 mod factory;
 mod github_sign_in;
 pub mod hosts;
@@ -81,6 +82,7 @@ const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
+const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const FEED_LIMIT: usize = 500;
@@ -405,7 +407,7 @@ impl StoredTask {
             evidence: known(self.evidence.as_deref(), &["verified", "unverified"]),
             preview: None,
             preview_label: None,
-            via: known(self.via.as_deref(), &["MCP", "A2A"]),
+            via: known(self.via.as_deref(), &["MCP", "A2A", develop::VIA]),
             run: self.run,
             progress: None,
             waiting_since_ms: None,
@@ -525,6 +527,8 @@ struct Shared {
     github_sign_ins: github_sign_in::SignIns,
     /// The forwarded hosts the feed said a rewritten request came for (see [`proxy`]).
     proxy_refusals: Mutex<HashSet<String>>,
+    /// Lead sessions' running turns and their tools (see [`develop`]).
+    develop: develop::Leads,
 }
 
 #[derive(Clone)]
@@ -1236,6 +1240,7 @@ async fn start_inner(
         auth,
         github_sign_ins: github_sign_in::SignIns::default(),
         proxy_refusals: Mutex::new(HashSet::new()),
+        develop: develop::Leads::default(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1767,6 +1772,22 @@ async fn start_inner(
             "/api/factory/evaluations/{id}",
             get(factory::get_evaluation).delete(factory::cancel_evaluation),
         )
+        .route(
+            "/api/develop/sessions",
+            get(develop::list).post(develop::create),
+        )
+        .route(
+            "/api/develop/sessions/{id}",
+            get(develop::get).delete(develop::delete),
+        )
+        .route("/api/develop/sessions/{id}/messages", post(develop::send))
+        .route("/api/develop/sessions/{id}/cancel", post(develop::cancel))
+        .route("/api/develop/sessions/{id}/mode", post(develop::set_mode))
+        .route("/api/develop/approvals/{id}", post(develop::approve))
+        .route(
+            "/api/develop/settings",
+            get(develop::settings).post(develop::set_settings),
+        )
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             sessions::require_token,
@@ -1892,6 +1913,10 @@ async fn start_inner(
         .route(
             "/standin.js",
             get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
+        )
+        .route(
+            "/develop.js",
+            get(|| async { asset("text/javascript; charset=utf-8", DEVELOP_JS) }),
         )
         .route(
             "/factory.js",
@@ -3008,6 +3033,9 @@ fn chosen_tasks(tasks: &[TaskView], chosen: &ClearTasksBody) -> Result<HashSet<u
 #[derive(Deserialize)]
 struct PlanBody {
     text: String,
+    /// A lead session's request to run a plan, which running this edited plan approves.
+    #[serde(default)]
+    develop_approval: Option<String>,
 }
 
 /// Runs a plan (see [`crate::plan`]); each step shows up as a task, updated live.
@@ -3016,6 +3044,14 @@ async fn create_plan(
     State(s): State<AppState>,
     Json(body): Json<PlanBody>,
 ) -> Result<Json<Value>, ApiError> {
+    if let Some(request) = body.develop_approval {
+        let decided = develop::decide(&s, &request, develop::Answer::Edited(body.text)).await?;
+        return Ok(Json(json!({
+            "plan": decided["result"]["plan"],
+            "steps": decided["result"]["steps"],
+            "develop": decided["session"]["id"],
+        })));
+    }
     s.agent.settle_peers().await;
     let started = start_plan(&s, body.text, None).map_err(bad_request)?;
     Ok(Json(
