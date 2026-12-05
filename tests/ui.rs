@@ -16145,6 +16145,12 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
     assert_eq!(inactive_ids(&state), ["no-topics"]);
     assert_eq!(state["away"]["from"], "setting");
     assert_eq!(state["away"]["away"], true);
+    let hosting = state["polls"]["hosting"].as_str().unwrap_or_default();
+    assert!(
+        hosting.contains("isn't running as a sign-in service"),
+        "{state}"
+    );
+    assert!(hosting.contains("proofkin service install"), "{state}");
     assert_eq!(state["label"]["text"], "Alice's helper (AI)");
     assert_eq!(state["label"]["set"], "Alice's helper");
     assert_eq!(state["label"]["ai_added"], true);
@@ -16184,6 +16190,8 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
     assert_eq!(state["agent"]["shown"], expected.describe_agent(&profile));
     assert_eq!(inactive_ids(&state), ["off", "not-away", "no-topics"]);
     assert_eq!(state["away"]["setting"], "off");
+    assert_eq!(state["polls"]["hosting"], Value::Null, "off: no warning");
+    assert_eq!(state["polls"]["overdue_ms"], Value::Null);
     assert_eq!(state["audience"]["shown"], "everyone but sam@fabrikam.com");
     assert_eq!(state["escalation"], Value::Null);
     assert_eq!(state["label"]["text"], "Alice's helper (AI)", "kept");
@@ -17065,7 +17073,9 @@ fn standin_away_read(profile: &Profile) {
 
 /// The web UI's Stand-in card shows whether the stand-in is on and would answer now, its away
 /// mode, whether the owner counts as away and until when (with when the automatic replies
-/// were last read and why reading them fails), the label and the topics, and turns it on and
+/// were last read and why reading them fails), when the agent last polled the Teams chats,
+/// the warning while the stand-in is on and the owner away but the agent isn't running as a
+/// sign-in service, the label and the topics, and turns it on and
 /// off. Its dialog changes every setting the `proofkin standin` commands change: away mode,
 /// the label (with a preview), the model and retention; topics, with the knowledge, skills and
 /// MCP tools picked from what the profile offers (not Work IQ) and their mode, added, changed

@@ -295,7 +295,9 @@ is still its own. The owner gets a digest, built from the log alone, without the
   it has only the counts and a pointer to the web UI.
 
 The digest shows every question, what it answered and from which sources, and what's waiting,
-and says when the stand-in's Work IQ budget was spent. The owner answers queued questions,
+and says when the stand-in's Work IQ budget was spent and when the agent wasn't running to
+answer (from the poll times, see
+[What `proofkin standin show` says](#what-proofkin-standin-show-says)). The owner answers queued questions,
 marks them done (`proofkin standin queue done <id>`, or **Done** in the web UI's **Stand-in**
 card), and can save an answer to the topic so
 the stand-in knows it next time ([#842](https://github.com/mcbelton/proofkin/issues/842), phase
@@ -472,7 +474,8 @@ for `queue done`, and the log, newest first and filterable by kind
 ## Components and data flow
 
 The owner's agent runs the stand-in as a background service on an always-on machine (for the
-first owner, the belton-devbox-office devbox, kept on; the hosting runbook is
+first owner, the belton-devbox-office devbox, kept on; see
+[Hosting an always-on stand-in](#hosting-an-always-on-stand-in),
 [#841](https://github.com/mcbelton/proofkin/issues/841)). The stand-in uses the owner's Work IQ
 sign-in.
 
@@ -705,6 +708,7 @@ Kept, on the owner's machine only:
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model and the time | Accountability for every decision, and the digest | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner | The owner answers them when back | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
 | A checkpoint per chat and channel: IDs and times only | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
+| The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, and when the agent wasn't running when polls were due; times only | Saying in `show`, the web UI and the digest when the stand-in last ran and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the times it wasn't running for the log's retention period (at most 100), also after the stand-in is turned off | The owner |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
 beyond the question, anything from chats that didn't ask the owner something (except their
@@ -745,6 +749,128 @@ A privacy review of these flows is done before replies to real chats go live: be
 | Answering after the owner is back | The owner turns off automatic replies, but the stand-in keeps answering. | The away rule comes first, and the away check runs every 15 minutes; after a failed read, the last state holds for at most an hour, then counts as not away. It stops posting when the owner is back; `proofkin standin off` stops it at once. | Unit tests ([#826](https://github.com/mcbelton/proofkin/issues/826), [#828](https://github.com/mcbelton/proofkin/issues/828)); away detection tests ([#835](https://github.com/mcbelton/proofkin/issues/835)) |
 | A topic's tools reaching beyond the topic | A topic's MCP server can search all of the owner's files. | A topic has only the skills and the read-only MCP tools the owner set for it, named one by one, from the profile's configured servers. The `workiq` server, which reads the owner's Microsoft 365, can't be one. | Unit tests ([#827](https://github.com/mcbelton/proofkin/issues/827), [#829](https://github.com/mcbelton/proofkin/issues/829)) |
 | Runaway Work IQ use | Polling every 2 minutes through a two-week absence. | Polling only while away: every 2 minutes in the owner's working hours and every 15 minutes outside them, at most 5 pages a poll, backing off on errors and HTTP 429. The stand-in's own daily budget (600 calls by default): when it is spent, polling pauses until midnight in the owner's time zone. | Watcher tests with a fake Work IQ ([#837](https://github.com/mcbelton/proofkin/issues/837)) |
+| Silently not answering | The owner's machine sleeps, or the agent stops, on the first evening of a two-week absence, and nobody notices. | The agent records each poll; `show` and the web UI say when it last polled, that a poll is overdue, and when it wasn't running when polls were due, and warn while the stand-in is on and the owner away but the agent isn't running as a sign-in service; the [hosting runbook](#hosting-an-always-on-stand-in) keeps it running. | Poll time and `show` tests with a fake Work IQ ([#841](https://github.com/mcbelton/proofkin/issues/841)) |
+
+## Hosting an always-on stand-in
+
+The stand-in answers only while the owner's agent runs
+([#824](https://github.com/mcbelton/proofkin/issues/824)): the agent reads the automatic
+replies, polls the Teams chats and decides on each question. While it isn't running, or its
+machine is asleep or off, nothing answers. At its next poll it picks up the questions asked
+meanwhile from its checkpoints (skipping those the owner has read), but late. So run it on a
+machine that stays on, as a sign-in service
+([#841](https://github.com/mcbelton/proofkin/issues/841)).
+
+1. **Run the agent as a sign-in service.** On the always-on machine, signed in as the owner,
+   install the profile's agent as a service with the web UI on a fixed port (see
+   [Running an agent unattended](../README.md#running-an-agent-unattended)):
+
+   ```powershell
+   proofkin service install --profile boss -- --ui --ui-port 7420
+   proofkin service status --profile boss
+   ```
+
+   Stop any copy of the agent you started yourself first, so the service takes over. The
+   service starts the agent when the owner signs in to the machine and restarts it after a
+   failure, but it runs only while the owner is signed in: after the machine restarts or
+   starts again, sign in once (on a Dev Box, connect to it). Disconnecting a remote desktop
+   session keeps the owner signed in; signing out stops the agent. On Linux,
+   `loginctl enable-linger` keeps it running without a sign-in, where the system allows it.
+   Its output goes to `service.log` in the profile folder.
+
+2. **Check the Microsoft Dev Box settings.** A dev box can stop or hibernate on its own. The
+   project's admin sets these in the dev box pool (in the Azure portal or Microsoft Dev Box
+   settings); their names vary by version, so check each one:
+   - **Auto-stop on a schedule**: the pool can stop every dev box at a set time each day. Ask
+     the admin to turn it off for the pool, or skip or delay it each day from the
+     [developer portal](https://devportal.microsoft.com) (the dev box's **Delay**/**Skip**
+     action), since a stopped dev box doesn't start again until someone starts it.
+   - **Hibernate or stop on disconnect**: the pool can hibernate or stop a dev box a while
+     after its remote session disconnects. It must be off for the stand-in's pool.
+   - **Hibernate or stop when never connected**: the pool can hibernate or stop a dev box that
+     nobody connects to after it starts. It must be off too, or connect after each start.
+   - Hibernation the owner chooses in the developer portal stops the stand-in the same way.
+
+   Keep the stand-in in a pool where these are off, and resume or start the dev box, then
+   connect once, after any stop.
+
+3. **Keep the machine awake.** `proofkin plans keep-awake always --profile boss` keeps the
+   machine awake, plugged in or on battery, but only while a plan or a peer's task is running
+   (see [Keeping the machine awake](../README.md#keeping-the-machine-awake)): the stand-in's
+   polling doesn't hold it awake. Set the machine's own power settings so it never sleeps or
+   hibernates while plugged in, and leave the display free to turn off:
+
+   ```powershell
+   powercfg /change standby-timeout-ac 0
+   powercfg /change hibernate-timeout-ac 0
+   ```
+
+   On a laptop, keep it plugged in. On macOS and Linux, use the system's energy settings.
+
+4. **Check it from another machine.** Reach the agent's web UI through a private Dev Tunnel
+   with the GitHub sign-in ([#942](https://github.com/mcbelton/proofkin/issues/942),
+   [#944](https://github.com/mcbelton/proofkin/issues/944); see
+   [Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)).
+   On the always-on machine, once:
+
+   ```powershell
+   proofkin ui github-app <CLIENT-ID> --profile boss   # the GitHub OAuth app's client ID
+   devtunnel user login -g
+   devtunnel create boss-standin
+   devtunnel port create boss-standin -p 7420 --protocol http --host-header unchanged --origin-header unchanged
+   devtunnel host boss-standin
+   ```
+
+   The agent serves HTTP locally; the tunnel's public URL is still HTTPS. Keeping `Host`
+   and `Origin` unchanged prevents remote requests from looking local to the agent.
+
+   Dev Tunnels generates the host name; don't build it from `boss-standin` and the port.
+   Copy just the host name from the `Connect via browser:` URL (or from
+   `devtunnel show boss-standin`) and add it in another terminal on the always-on machine:
+
+   ```powershell
+   proofkin ui hosts add <HOST> --profile boss
+   ```
+
+   Keep `devtunnel host boss-standin` running (private: never with `--allow-anonymous`);
+   the service doesn't run the tunnel. From the other machine, open
+   `https://<HOST>/` and sign in with GitHub as the profile's account, or one added with
+   `proofkin ui github-users add`. The **Stand-in** card says whether the stand-in is active,
+   when the agent last polled the Teams chats and whether it ran as the sign-in service, a
+   poll that is overdue, and when it wasn't running.
+
+   To check from the always-on machine without a browser, get a connect token with
+   `devtunnel token boss-standin --scopes connect`. Send `X-Tunnel-Authorization: tunnel <TOKEN>`
+   with each GET request to `https://<HOST>`, without a Proofkin session. `/api/sign-in`
+   should return `{"github":true}`, `/api/state` should return HTTP 401, and `/mcp` should
+   return HTTP 403.
+
+### What `proofkin standin show` says
+
+Each poll of the Teams chats, and each time the agent wasn't running when a poll was due, is
+recorded in the profile's `standin-polls.json`: times only. `proofkin standin show` and the
+**Stand-in** card read it:
+
+- **polls**: when the agent last polled, and whether it ran as the sign-in service or was one
+  the owner started; "none yet" before the first poll.
+- An overdue poll: while the stand-in is on and the owner away, a poll more than 5 minutes
+  past when it was due means the agent isn't running, or its machine is asleep or off.
+- **Not running when polls were due**: each time the agent was gone when a poll was due, from
+  that time to when it polled again, newest first (`show` lists the last 5, the card the last
+  3, with how many more). A poll is due by the poll rate, or at the end of a pause (such as a
+  spent Work IQ budget). The times are kept for the log's retention period, and stay after the
+  stand-in is turned off or the owner is back, so the digest
+  ([#840](https://github.com/mcbelton/proofkin/issues/840)) can say when the stand-in wasn't
+  running.
+- **The hosting warning**: while the stand-in is on and the owner away (with `away auto`, as
+  the last read of the automatic replies says, even when it is older than an hour), and the
+  agent isn't running as the profile's sign-in service, `show` and the card say so, and how
+  to fix it: `proofkin service install --profile <name> -- --ui` when no service is
+  installed, or `proofkin service status --profile <name>` when one is installed but isn't
+  running.
+
+Stopping the polls on purpose (`proofkin standin off`, the owner back, or `away off`) ends
+the time a poll was due, so it isn't counted as not running.
 
 ## Testing and evals
 
@@ -844,6 +970,18 @@ What the unit tests prove:
   across polls and restarts, through the rules and the model, and posts nothing
   ([#837](https://github.com/mcbelton/proofkin/issues/837); the claims STAND-13 and STAND-14
   in `evidence/claims.json` name these tests, in `src/standin/chats.rs`);
+- that the watcher records each poll and whether the agent ran as the sign-in service, and
+  each time it wasn't running when a poll was due, but not a stop on purpose, and that
+  `show` gives the last poll and warns while the stand-in is on and the owner away unless the
+  agent runs as a sign-in service ([#841](https://github.com/mcbelton/proofkin/issues/841); the
+  claim STAND-HOSTING in `evidence/claims.json` names these tests:
+  `a_poll_that_did_not_come_when_due_is_a_gap` in `src/standin/polls.rs`,
+  `it_records_each_poll_and_when_the_agent_was_not_running` in `src/standin/chats.rs` and
+  `show_gives_the_last_poll_and_warns_unless_the_agent_runs_as_a_service` in
+  `src/standin.rs`, and, for the web UI,
+  `the_standin_api_changes_each_setting_as_the_commands_do` and
+  `the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error` in
+  `tests/ui.rs`);
 - that the replier posts nothing until Teams replies are turned on, then posts only to the
   question's own chat or thread, once, logs a failed post without retrying it blindly, and
   turns replies off after HTTP 403 ([#838](https://github.com/mcbelton/proofkin/issues/838)),
@@ -926,6 +1064,10 @@ template's tests.
   Teams replies stay off until the owner turns them on.
 - The privacy review comes before the replier
   ([#838](https://github.com/mcbelton/proofkin/issues/838)) is turned on outside tests.
+- On the always-on machine, after following
+  [Hosting an always-on stand-in](#hosting-an-always-on-stand-in), the **Stand-in** card,
+  opened from another machine through the Dev Tunnel, shows a recent poll by the sign-in
+  service and no hosting warning, also after the machine was left alone overnight.
 
 ## Phase 4: a Teams agent people talk to (design spike)
 
