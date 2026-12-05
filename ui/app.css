@@ -1286,6 +1286,28 @@ dialog .tool-form .field-inline select { width: auto; }
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 
+/* Stand-in (ui/standin.js): each error sits under its field and takes no room while there is
+   none; the try-it reply reads as the asker would see it. */
+.field-error:empty { display: none; }
+#standin-dialog form { padding: 0; }
+#standin-dialog fieldset { min-width: 0; }
+.standin-form .check, .standin-mcp-server .field span { font-weight: 400; }
+.standin-mcp { display: flex; flex-direction: column; gap: 8px; }
+.standin-mcp-server { margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.standin-mcp-server legend { padding: 0 4px; font-weight: 600; }
+.list li.standin-topic { align-items: flex-start; }
+.standin-topic .who { gap: 2px; }
+.standin-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.standin-result { display: flex; flex-direction: column; gap: 6px; }
+.standin-result:empty { display: none; }
+.standin-result h4 { margin: 6px 0 0; font-size: 13px; }
+.standin-result p { margin: 0; }
+.standin-reply {
+  padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-2);
+  border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-sm);
+}
+#standin-dialog input::placeholder, #standin-dialog textarea::placeholder { color: var(--muted); opacity: 1; }
+
 @media (max-width: 760px) {
   .editor-shell { padding: 12px; }
   .editor-body { grid-template-columns: 1fr; grid-template-rows: minmax(200px, 1fr) auto; }

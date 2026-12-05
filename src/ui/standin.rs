@@ -1,0 +1,699 @@
+//! The web UI's stand-in (see [`crate::standin`] and docs/stand-in.md): its configuration as
+//! `proofkin standin show` gives it, whether it would be active now and why not, and the away
+//! state, with where it comes from and until when; changes to every setting the
+//! `proofkin standin` commands change, checked as they check them, saying which field is
+//! wrong; and trying a question as `proofkin standin ask` does, keeping nothing. Each handler
+//! reads the profile as it is now, and each change holds the configuration's lock.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use clap::ValueEnum;
+use serde_json::{Map, Value, json};
+
+use super::{ApiError, AppState, bad_request, internal};
+use crate::plan::timeout_text;
+use crate::profile::Profile;
+use crate::standin::away::{self, Absence, Replies};
+use crate::standin::{
+    Away, Inactive, StandIn, Topic, TopicMode, parse_asker, parse_cooldown, parse_mcp,
+    parse_retention,
+};
+
+/// Refuses a request because of its field `field`, in `error`'s words.
+fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": error.to_string(), "field": field })),
+    )
+}
+
+/// The stand-in's configuration, whether it would be active now and why not, the away state,
+/// and what topics can pick from.
+pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    Ok(Json(state_of(&profile, &standin)))
+}
+
+/// The state [`state`] answers, of `standin`, `profile`'s stand-in.
+fn state_of(profile: &Profile, standin: &StandIn) -> Value {
+    let absence = Absence::now(standin.away, profile);
+    let inactive: Vec<Value> = standin
+        .inactive_when(&absence)
+        .into_iter()
+        .map(|why| {
+            let id = match why {
+                Inactive::Off => "off",
+                Inactive::NotAway => "not-away",
+                Inactive::NoTopics => "no-topics",
+            };
+            json!({ "id": id, "reason": why.reason() })
+        })
+        .collect();
+    let label = standin.label(profile);
+    let kb = profile.knowledge();
+    let labels = standin.labels();
+    let topics: Vec<Value> = standin
+        .topics
+        .iter()
+        .map(|topic| {
+            json!({
+                "name": topic.name,
+                "description": topic.description,
+                "knowledge": topic.knowledge,
+                "skills": topic.skills,
+                "mcp": topic.mcp,
+                "mode": topic.mode,
+                "warning": topic.not_allowed(&kb, &labels).map(|why| why.describe()),
+                "shown": topic.describe(),
+            })
+        })
+        .collect();
+    let (uses, problem) = match standin.model_for(profile) {
+        Ok((provider, model)) => (
+            json!({ "provider": provider.to_string(), "model": model }),
+            None,
+        ),
+        Err(e) => (Value::Null, Some(format!("{e:#}"))),
+    };
+    let escalation = standin.escalation.as_ref().map(|contact| {
+        json!({
+            "name": contact.name,
+            "teams_user": contact.teams_user,
+            "shown": contact.describe(),
+        })
+    });
+    let limits = &standin.limits;
+    json!({
+        "profile": profile.name,
+        "enabled": standin.enabled,
+        "active": inactive.is_empty(),
+        "inactive": inactive,
+        "away": away_of(profile, standin.away, &absence),
+        "label": {
+            "text": label.text,
+            "set": standin.label,
+            "default": label.default,
+            "ai_added": label.ai_added,
+            "default_text": StandIn::default().label(profile).text,
+            "shown": label.describe(),
+        },
+        "audience": {
+            "everyone": standin.audience.everyone,
+            "allow": standin.audience.allow,
+            "deny": standin.audience.deny,
+            "shown": standin.audience.describe(),
+        },
+        "escalation": escalation,
+        "limits": {
+            "per_asker_per_day": limits.per_asker_per_day(),
+            "chat_cooldown": timeout_text(limits.cooldown_secs()),
+            "chat_cooldown_secs": limits.cooldown_secs(),
+            "shown": limits.describe(),
+        },
+        "labels": {
+            "labels": labels,
+            "default": standin.labels.is_none(),
+            "shown": standin.describe_labels(),
+        },
+        "model": {
+            "set": standin.model,
+            "shown": standin.describe_model(),
+            "uses": uses,
+            "problem": problem,
+        },
+        "agent": {
+            "set": standin.agent,
+            "shown": standin.describe_agent(profile),
+        },
+        "retention": {
+            "days": standin.retention(),
+            "default": standin.retention_days.is_none(),
+            "shown": standin.describe_retention(),
+        },
+        "never": {
+            "subjects": standin.never_subjects(),
+            "default": standin.never.is_none(),
+            "shown": standin.describe_never(),
+        },
+        "topics": topics,
+        "offer": offer(profile),
+        "shown": standin.describe(profile),
+    })
+}
+
+/// Seconds since the Unix epoch in milliseconds, as the page shows times.
+fn ms(secs: i64) -> i64 {
+    secs.saturating_mul(1000)
+}
+
+/// Whether the owner counts as away (`absence`, from `setting`), where that comes from (the
+/// setting, or with `auto` the Outlook automatic replies as the agent last read them), until
+/// when, and why reading them fails, if it does.
+fn away_of(profile: &Profile, setting: Away, absence: &Absence) -> Value {
+    let auto = setting == Away::Auto;
+    let state = auto
+        .then(|| away::State::load(&away::path(profile)).ok())
+        .flatten();
+    let read = state.and_then(|state| state.read);
+    let failing = state.and_then(|state| state.failing);
+    let until_ms = match read.map(|read| read.replies) {
+        Some(Replies::Scheduled { end, .. }) if auto && absence.away => Some(ms(end)),
+        _ => None,
+    };
+    let replies = |replies: Replies| match replies {
+        Replies::Disabled => json!({ "status": "disabled" }),
+        Replies::AlwaysEnabled => json!({ "status": "alwaysEnabled" }),
+        Replies::Scheduled { start, end } => json!({
+            "status": "scheduled",
+            "start_ms": ms(start),
+            "end_ms": ms(end),
+        }),
+    };
+    json!({
+        "setting": setting,
+        "setting_shown": setting.describe(),
+        "from": if auto { "automatic-replies" } else { "setting" },
+        "away": absence.away,
+        "until": absence.until,
+        "until_ms": until_ms,
+        "shown": absence.shown,
+        "read": read.map(|read| json!({ "at_ms": ms(read.at), "replies": replies(read.replies) })),
+        "failing": failing.map(|failing| json!({
+            "since_ms": ms(failing.since),
+            "why": failing.why.describe(),
+        })),
+    })
+}
+
+/// What a topic can pick from in `profile`: its knowledge base topics (with the sensitivity
+/// labels of those made from Microsoft 365 content), its skills, and its MCP servers but Work
+/// IQ, each with the tools it lets tasks call (none: all of its tools, to be named one by one).
+fn offer(profile: &Profile) -> Value {
+    let kb = profile.knowledge();
+    let marks: BTreeMap<String, Option<Vec<String>>> = kb
+        .list()
+        .into_iter()
+        .map(|topic| (topic.name, topic.workiq))
+        .collect();
+    let knowledge: Vec<Value> = kb
+        .names()
+        .into_iter()
+        .map(|name| {
+            let labels = marks.get(&name).cloned().flatten();
+            json!({ "name": name, "m365_labels": labels })
+        })
+        .collect();
+    let skills: Vec<Value> = profile
+        .skills()
+        .list()
+        .into_iter()
+        .map(|skill| {
+            json!({
+                "name": skill.name,
+                "description": skill.description,
+                "source": skill.source,
+            })
+        })
+        .collect();
+    let mut mcp: BTreeMap<String, Value> = BTreeMap::new();
+    if let Ok(shares) = profile.shares() {
+        for share in &shares.shares {
+            for (name, server) in &share.mcp {
+                if server.workiq || name.eq_ignore_ascii_case(crate::workiq::gateway::SERVER) {
+                    continue;
+                }
+                mcp.entry(name.clone()).or_insert_with(|| {
+                    json!({
+                        "name": name,
+                        "description": server.description,
+                        "tools": server.tools,
+                        "paused": server.paused || server.plugin_off,
+                    })
+                });
+            }
+        }
+    }
+    json!({
+        "knowledge": knowledge,
+        "skills": skills,
+        "mcp": mcp.into_values().collect::<Vec<_>>(),
+    })
+}
+
+/// Changes `profile`'s stand-in with `change`, holding its lock, and answers its state. When
+/// `change` fails, nothing is saved, and the request is refused for the field it last named
+/// in its second argument; a failure with no field named is the server's.
+fn save(
+    profile: &Profile,
+    change: impl FnOnce(&mut StandIn, &mut String) -> anyhow::Result<()>,
+) -> Result<Json<Value>, ApiError> {
+    let mut field = String::new();
+    let saved = StandIn::update(&profile.standin_path(), |standin| {
+        change(standin, &mut field)?;
+        field.clear();
+        Ok(())
+    });
+    match saved {
+        Ok(standin) => Ok(Json(state_of(profile, &standin))),
+        Err(e) if field.is_empty() => Err(internal(format!("{e:#}"))),
+        Err(e) => Err(refused(&field, format!("{e:#}"))),
+    }
+}
+
+/// A change to one of the stand-in's settings.
+enum Change {
+    Enabled(bool),
+    Away(Away),
+    Label(String),
+    Everyone,
+    Allow(Vec<String>),
+    Deny(Vec<String>),
+    Escalation(Option<(String, Option<String>)>),
+    PerAskerPerDay(u32),
+    ChatCooldown(u64),
+    Labels(Vec<String>),
+    Model(String),
+    Agent(String),
+    Retention(u32),
+}
+
+impl Change {
+    /// Makes the change to `standin`, `profile`'s stand-in, as the `proofkin standin` command
+    /// that makes it does.
+    fn apply(self, profile: &Profile, standin: &mut StandIn) -> anyhow::Result<()> {
+        match self {
+            Self::Enabled(on) => standin.enabled = on,
+            Self::Away(away) => standin.away = away,
+            Self::Label(text) => standin.set_label(&text)?,
+            Self::Everyone => standin.audience.set_everyone(),
+            Self::Allow(people) => standin.audience.set_allow(&people)?,
+            Self::Deny(people) => standin.audience.set_deny(&people)?,
+            Self::Escalation(None) => standin.escalation = None,
+            Self::Escalation(Some((name, teams_user))) => {
+                standin.set_escalation(&name, teams_user.as_deref())?;
+            }
+            Self::PerAskerPerDay(n) => standin.limits.set(Some(n), None)?,
+            Self::ChatCooldown(secs) => standin.limits.set(None, Some(secs))?,
+            Self::Labels(labels) => standin.set_labels(&labels)?,
+            Self::Model(model) => standin.set_model(&model)?,
+            Self::Agent(name) => {
+                standin.set_agent(profile, &name)?;
+            }
+            Self::Retention(days) => standin.set_retention(days)?,
+        }
+        Ok(())
+    }
+}
+
+/// `value`, the field `field`, as text.
+fn text(field: &str, value: &Value) -> Result<String, ApiError> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        _ => Err(refused(field, format!("{field} is text"))),
+    }
+}
+
+/// `value`, the field `field`, as a list: an array of texts, or a text with its entries
+/// separated by commas, as the `proofkin standin` commands take them.
+fn list(field: &str, value: &Value) -> Result<Vec<String>, ApiError> {
+    match value {
+        Value::String(text) => Ok(text.split(',').map(str::to_owned).collect()),
+        Value::Array(items) => items.iter().map(|item| text(field, item)).collect(),
+        _ => Err(refused(
+            field,
+            format!("{field} is a list: an array of texts, or a text separated by commas"),
+        )),
+    }
+}
+
+/// `value`, the field `field`, as an object.
+fn object<'a>(field: &str, value: &'a Value) -> Result<&'a Map<String, Value>, ApiError> {
+    value
+        .as_object()
+        .ok_or_else(|| refused(field, format!("{field} is an object")))
+}
+
+/// Refuses the keys of `object`, the field `field`, other than `known`.
+fn only(field: &str, object: &Map<String, Value>, known: &[&str]) -> Result<(), ApiError> {
+    match object.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(refused(
+            &format!("{field}.{key}"),
+            format!("{field} has no field '{key}' (it has {})", known.join(", ")),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The changes `body` asks for, each with the field it changes, in a fixed order: refused,
+/// naming the field, when a value isn't one the setting takes.
+fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
+    const SETTINGS: [&str; 11] = [
+        "enabled",
+        "away",
+        "label",
+        "audience",
+        "escalation",
+        "limits",
+        "labels",
+        "model",
+        "agent",
+        "retention",
+        "never",
+    ];
+    let body = body
+        .as_object()
+        .ok_or_else(|| bad_request("send the settings to change as a JSON object"))?;
+    if let Some(key) = body.keys().find(|key| !SETTINGS.contains(&key.as_str())) {
+        return Err(refused(key, format!("the stand-in has no setting '{key}'")));
+    }
+    if body.contains_key("never") {
+        return Err(refused(
+            "never",
+            "add a never-answer subject with POST /api/standin/never, and remove one with \
+             DELETE /api/standin/never/{subject}",
+        ));
+    }
+    let mut changes = Vec::new();
+    let mut add = |field: &str, change: Change| changes.push((field.to_owned(), change));
+    if let Some(value) = body.get("enabled") {
+        let on = value
+            .as_bool()
+            .ok_or_else(|| refused("enabled", "enabled is true or false"))?;
+        add("enabled", Change::Enabled(on));
+    }
+    if let Some(value) = body.get("away") {
+        let given = text("away", value)?;
+        let away = Away::from_str(given.trim(), true)
+            .map_err(|_| refused("away", format!("away is auto, on or off, not {given:?}")))?;
+        add("away", Change::Away(away));
+    }
+    if let Some(value) = body.get("label") {
+        add("label", Change::Label(text("label", value)?));
+    }
+    if let Some(value) = body.get("audience") {
+        let (field, change) = audience(value)?;
+        add(field, change);
+    }
+    if let Some(value) = body.get("escalation") {
+        let change = if value.is_null() {
+            Change::Escalation(None)
+        } else {
+            let contact = object("escalation", value)?;
+            only("escalation", contact, &["name", "teams_user"])?;
+            let name = match contact.get("name") {
+                Some(name) => text("escalation.name", name)?,
+                None => String::new(),
+            };
+            let teams_user = match contact.get("teams_user") {
+                None | Some(Value::Null) => None,
+                Some(user) => Some(text("escalation.teams_user", user)?)
+                    .filter(|user| !user.trim().is_empty()),
+            };
+            Change::Escalation(Some((name, teams_user)))
+        };
+        // The contact's name is checked first: the field is the Teams user's only when the
+        // name passes (see [`StandIn::set_escalation`]).
+        let field = match &change {
+            Change::Escalation(Some((name, Some(_))))
+                if !name.trim().is_empty() && !name.chars().any(char::is_control) =>
+            {
+                "escalation.teams_user"
+            }
+            Change::Escalation(Some(_)) => "escalation.name",
+            _ => "escalation",
+        };
+        add(field, change);
+    }
+    if let Some(value) = body.get("limits") {
+        let limits = object("limits", value)?;
+        only("limits", limits, &["per_asker_per_day", "chat_cooldown"])?;
+        let per_asker = limits.get("per_asker_per_day");
+        let cooldown = limits.get("chat_cooldown");
+        if per_asker.is_none() && cooldown.is_none() {
+            return Err(refused(
+                "limits",
+                "give --per-asker-per-day N, --chat-cooldown DURATION or both",
+            ));
+        }
+        if let Some(value) = per_asker {
+            let field = "limits.per_asker_per_day";
+            let n = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| refused(field, "replies per asker per day are a whole number"))?;
+            add(field, Change::PerAskerPerDay(n));
+        }
+        if let Some(value) = cooldown {
+            let field = "limits.chat_cooldown";
+            let secs = parse_cooldown(&text(field, value)?).map_err(|e| refused(field, e))?;
+            add(field, Change::ChatCooldown(secs));
+        }
+    }
+    if let Some(value) = body.get("labels") {
+        add("labels", Change::Labels(list("labels", value)?));
+    }
+    if let Some(value) = body.get("model") {
+        add("model", Change::Model(text("model", value)?));
+    }
+    if let Some(value) = body.get("agent") {
+        add("agent", Change::Agent(text("agent", value)?));
+    }
+    if let Some(value) = body.get("retention") {
+        let days =
+            parse_retention(&text("retention", value)?).map_err(|e| refused("retention", e))?;
+        add("retention", Change::Retention(days));
+    }
+    Ok(changes)
+}
+
+/// The change to who the stand-in answers `value` asks for, and the field it changes:
+/// `{"everyone": true}`, `{"allow": people}` or `{"deny": people}`.
+fn audience(value: &Value) -> Result<(&'static str, Change), ApiError> {
+    let audience = object("audience", value)?;
+    only("audience", audience, &["everyone", "allow", "deny"])?;
+    if audience.len() > 1 {
+        return Err(refused(
+            "audience",
+            "give everyone, allow or deny, only one of them",
+        ));
+    }
+    if let Some(everyone) = audience.get("everyone") {
+        return match everyone {
+            Value::Bool(true) => Ok(("audience.everyone", Change::Everyone)),
+            _ => Err(refused(
+                "audience.everyone",
+                "everyone is true: to answer only some people, give allow",
+            )),
+        };
+    }
+    if let Some(people) = audience.get("allow") {
+        let field = "audience.allow";
+        return Ok((field, Change::Allow(list(field, people)?)));
+    }
+    if let Some(people) = audience.get("deny") {
+        let field = "audience.deny";
+        return Ok((field, Change::Deny(list(field, people)?)));
+    }
+    Err(refused(
+        "audience",
+        "give everyone, --allow PEOPLE or --deny PEOPLE",
+    ))
+}
+
+/// Changes the settings the body names (see [`changes_in`]), all of them or, when one is
+/// refused, none.
+pub(super) async fn change(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let changes = changes_in(&body)?;
+    let profile = s.profile_now();
+    save(&profile, |standin, field| {
+        for (name, change) in changes {
+            *field = name;
+            change.apply(&profile, standin)?;
+        }
+        Ok(())
+    })
+}
+
+/// Adds the topic `name`, or replaces the topic of that name, as `proofkin standin topic add`
+/// does: `{"about", "knowledge", "skills", "mcp", "mode"}`, the MCP tools either as an object
+/// of each server's tools or as a list of `server=tool1,tool2`.
+pub(super) async fn put_topic(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("topic", &body)?;
+    only(
+        "topic",
+        body,
+        &["about", "knowledge", "skills", "mcp", "mode"],
+    )?;
+    let about = match body.get("about") {
+        Some(about) => text("about", about)?,
+        None => String::new(),
+    };
+    let names = |field: &str| match body.get(field) {
+        Some(value) => list(field, value),
+        None => Ok(Vec::new()),
+    };
+    let knowledge = names("knowledge")?;
+    let skills = names("skills")?;
+    let mcp: BTreeMap<String, Vec<String>> = match body.get("mcp") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(servers)) => servers
+            .iter()
+            .map(|(server, tools)| Ok((server.clone(), list(&format!("mcp.{server}"), tools)?)))
+            .collect::<Result<_, ApiError>>()?,
+        Some(specs) => {
+            // Each spec is `server=tool1,tool2`, so its commas don't separate specs.
+            let specs: Vec<String> = match specs {
+                Value::String(spec) => vec![spec.clone()],
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| text("mcp", item))
+                    .collect::<Result<_, _>>()?,
+                _ => {
+                    return Err(refused(
+                        "mcp",
+                        "mcp is an object of each server's tools, or a list of \
+                         server=tool1,tool2",
+                    ));
+                }
+            };
+            parse_mcp(&specs).map_err(|e| refused("mcp", format!("{e:#}")))?
+        }
+    };
+    let mode = match body.get("mode") {
+        None | Some(Value::Null) => TopicMode::default(),
+        Some(mode) => {
+            let given = text("mode", mode)?;
+            TopicMode::from_str(given.trim(), true).map_err(|_| {
+                refused(
+                    "mode",
+                    format!("a topic's mode is answer or take-message, not {given:?}"),
+                )
+            })?
+        }
+    };
+    let topic = Topic::of(&name, &about, &knowledge, &skills, mcp, mode);
+    let profile = s.profile_now();
+    topic
+        .check_fields(&profile)
+        .map_err(|(field, e)| refused(field, format!("{e:#}")))?;
+    save(&profile, |standin, field| {
+        // The checks passed: what can still fail is whether the askers may get the topic's
+        // knowledge (see [`StandIn::add_topic`]).
+        *field = "knowledge".to_owned();
+        standin.add_topic(&profile, topic)?;
+        Ok(())
+    })
+}
+
+/// Removes the topic `name`, as `proofkin standin topic remove` does.
+pub(super) async fn delete_topic(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    save(&profile, |standin, field| {
+        *field = "name".to_owned();
+        standin.remove_topic(&name)?;
+        Ok(())
+    })
+}
+
+/// Adds `{"subject"}` to the never-answer subjects, as `proofkin standin never add` does; a
+/// subject the list has already changes nothing.
+pub(super) async fn add_never(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("never", &body)?;
+    only("never", body, &["subject"])?;
+    let subject = match body.get("subject") {
+        Some(subject) => text("subject", subject)?,
+        None => String::new(),
+    };
+    let profile = s.profile_now();
+    save(&profile, |standin, field| {
+        *field = "subject".to_owned();
+        standin.add_never(&subject)?;
+        Ok(())
+    })
+}
+
+/// Removes the never-answer subject `subject` (whatever its case), as `proofkin standin never
+/// remove` does.
+pub(super) async fn remove_never(
+    State(s): State<AppState>,
+    Path(subject): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    save(&profile, |standin, field| {
+        *field = "subject".to_owned();
+        standin.remove_never(&subject)?;
+        Ok(())
+    })
+}
+
+/// Judges `{"asker", "question"}` as `proofkin standin ask` does: as if the stand-in were on
+/// and the owner away, with what answers for the stand-in (its model, or its stand-in agent
+/// release's), on the running agent's executor when it runs that provider (else one started
+/// for the question), keeping nothing and counting toward no limit. Answers the decision,
+/// why, and the reply as the asker would see it, as `proofkin standin ask --json` gives them,
+/// and as it prints them (`shown`).
+pub(super) async fn try_question(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("try", &body)?;
+    only("try", body, &["asker", "question"])?;
+    let asker = match body.get("asker") {
+        Some(asker) => text("asker", asker)?,
+        None => String::new(),
+    };
+    let asker = parse_asker(&asker).map_err(|e| refused("asker", e))?;
+    let question = match body.get("question") {
+        Some(question) => text("question", question)?,
+        None => String::new(),
+    };
+    if question.trim().is_empty() {
+        return Err(refused(
+            "question",
+            "give the question to ask, like \"When does the payments release ship?\"",
+        ));
+    }
+    let profile = s.profile_now();
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let ours = match (standin.answerer(&profile), &s.executor) {
+        (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
+            Some((executor.clone(), answerer))
+        }
+        _ => None,
+    };
+    let trial = match ours {
+        Some((executor, answerer)) => {
+            let asking = answerer.asking(executor.as_ref());
+            standin.ask(&profile, asker, &question, &asking).await
+        }
+        None => {
+            let bridge = crate::setup::resolve_bridge(
+                crate::profile::env_setting_os("BRIDGE").map(PathBuf::from),
+            );
+            standin
+                .ask_with_model(&profile, asker, &question, bridge)
+                .await
+        }
+    };
+    let mut answer = serde_json::to_value(&trial).map_err(internal)?;
+    answer["shown"] = json!(trial.describe());
+    Ok(Json(answer))
+}

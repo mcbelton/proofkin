@@ -6541,7 +6541,8 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
-    typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null]);
+    typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
+    typeof loadStandin === "function" ? loadStandin() : null]);
 }
 
 let events = null;
@@ -6887,7 +6888,7 @@ function init() {
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog"]) guardDialog($(id));
+    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog"]) guardDialog($(id));
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();

@@ -4321,6 +4321,48 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
 | `proofkin standin retention <duration> --profile P` | How long the log keeps a question: whole days, from `1d` to `90d` (`30d` by default). `show` says it |
 
+**The Stand-in card.** The web UI (`--ui`) has a **Stand-in** card. It shows whether the
+stand-in is on and answering now (or why not), its away mode, whether you count as away and
+until when (with when your automatic replies were last read, and why reading them fails),
+the label replies carry and the topics; **Turn on** and **Turn off** switch it. **Set up…**
+opens a dialog that changes everything the commands above change, in four tabs:
+
+- **General**: on or off, away mode, the label (with a preview of the label replies carry),
+  the model, the stand-in agent (empty for the built-in instructions; it says which release
+  answers) and the retention.
+- **Topics**: each topic with what it covers, its knowledge base topics, skills and MCP
+  tools, picked from what your profile has (Work IQ left out; a server whose tools are all
+  allowed takes tool names, comma-separated), and whether it answers or only takes
+  messages. **Change** fills the form with a topic; removing one asks first.
+- **Who and limits**: the never-answer subjects (added and removed one by one), the audience
+  (everyone, only some people, or everyone but some), the sensitivity labels, the escalation
+  contact (empty both fields to remove it) and the limits.
+- **Try it** (also **Try a question…** on the card): a name and a question, like `standin
+  ask`. It shows the decision, the rule, why, the topic and sources, and the reply as the
+  asker would get it, and keeps nothing.
+
+A change the stand-in refuses shows its message next to the field that is wrong, keeping
+what you typed, and saves nothing.
+
+The web UI's API for the stand-in, which its Stand-in card uses, does the same, with
+the page's access token: `GET /api/standin` gives what `show` gives (its text, as `shown`,
+and each setting with whether it is the default), the topics, whether the stand-in would be
+active now and why not, the away state (the setting, where it comes from, whether you count
+as away, until when, and why reading your automatic replies fails), and the knowledge base
+topics, skills and MCP servers a topic can pick from, Work IQ left out. `PUT /api/standin`
+changes the settings it names (`enabled`, `away`, `label`, `audience` as `{"everyone":
+true}`, `{"allow": people}` or `{"deny": people}`, `escalation` as `{"name",
+"teams_user"}` or `null`, `limits` as `{"per_asker_per_day", "chat_cooldown"}`, `labels`,
+`model`, `agent` (a factory agent's name, or `default`), `retention`) and keeps the others;
+`PUT` and `DELETE /api/standin/topics/{name}`
+add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode"}`, with `mcp` as
+`{"server": [tools]}`) and remove one; `POST /api/standin/never` with `{"subject"}` and
+`DELETE /api/standin/never/{subject}` change the never-answer list. Each answers the new
+state. A change the commands refuse is refused with their message and the field that is
+wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with `{"asker",
+"question"}` judges a question as `standin ask` does, keeping nothing, and gives what
+`ask --json` gives, with the text `ask` prints as `shown`.
+
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
   it was added.
@@ -5279,8 +5321,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [evidence/claims.json](evidence/claims.json), [scripts/evidence.py](scripts/evidence.py): claims and the evidence harness (see [Evidence-driven development](#evidence-driven-development))
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
-- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card and its dialog, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

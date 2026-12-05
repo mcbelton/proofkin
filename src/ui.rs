@@ -46,6 +46,7 @@ mod releases;
 mod retro;
 mod sessions;
 mod sharing;
+mod standin;
 mod tools;
 mod workers;
 mod workiq;
@@ -71,6 +72,7 @@ const AVATARS_JS: &str = include_str!("../ui/avatars.js");
 const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
+const STANDIN_JS: &str = include_str!("../ui/standin.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const FEED_LIMIT: usize = 500;
@@ -1642,6 +1644,17 @@ async fn start_inner(
         .route("/api/workiq/sign-in", post(workiq::sign_in))
         .route("/api/workiq/budget", put(workiq::budget))
         .route("/api/workiq/agents", get(workiq::agents))
+        .route("/api/standin", get(standin::state).put(standin::change))
+        .route(
+            "/api/standin/topics/{name}",
+            put(standin::put_topic).delete(standin::delete_topic),
+        )
+        .route("/api/standin/never", post(standin::add_never))
+        .route(
+            "/api/standin/never/{subject}",
+            delete(standin::remove_never),
+        )
+        .route("/api/standin/try", post(standin::try_question))
         .route(
             "/api/connect",
             get(connect::state)
@@ -1808,6 +1821,10 @@ async fn start_inner(
         .route(
             "/connect.js",
             get(|| async { asset("text/javascript; charset=utf-8", CONNECT_JS) }),
+        )
+        .route(
+            "/standin.js",
+            get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
         )
         .route(
             "/factory.js",

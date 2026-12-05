@@ -9831,6 +9831,11 @@ async fn the_page_follows_the_ux_guidelines() {
         "factory-catalog-dialog",
         "connect",
         "connect-toggle",
+        "standin",
+        "standin-toggle",
+        "standin-open",
+        "standin-try-open",
+        "standin-dialog",
         "check-options",
         "attempts",
         "run-download",
@@ -9921,6 +9926,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory.js",
         "/factory-share.js",
         "/connect.js",
+        "/standin.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -14042,5 +14048,951 @@ async fn the_factory_api_answers_as_its_contract_says() {
         404,
     )
     .await;
+    agent.shutdown().await;
+}
+/// The stand-in's model in the web UI's tests: topic routing picks the topic payments-release,
+/// and the answer comes from its knowledge, with a source. It keeps the prompts it gets.
+#[derive(Default)]
+struct StandinModel {
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Executor for StandinModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.prompts.lock().unwrap().push(task.prompt.clone());
+        let output = if task.prompt.contains("You route a question") {
+            "```json\n{\"topic\": \"payments-release\"}\n```"
+        } else {
+            "```json\n{\"answer\": \"The payments release ships on Friday.\", \"sources\": \
+             [{\"title\": \"Payments release plan\", \"section\": \"Dates\"}], \"covered\": \
+             true}\n```"
+        };
+        Ok(Ran::new(output.to_owned(), task.model.clone()))
+    }
+}
+
+/// Starts the web UI of alice, signed in to Copilot and to Work IQ as Alice Smith
+/// (alice@contoso.com, of contoso.com), running the stand-in's model with `model`. She has
+/// what topics answer from: the knowledge base topics payments-release and onboarding, the
+/// skill release-notes, and the shared folder app, whose MCP servers are team-wiki (with all
+/// of its tools), tickets (with only get_ticket and search_tickets) and workiq. Her profile,
+/// agent, port and access token.
+async fn standin_ui(
+    home: &std::path::Path,
+    model: Arc<StandinModel>,
+) -> (Profile, Agent, u16, String) {
+    use proofkin::mcp::McpServer;
+
+    let dir = home.join("alice");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = json!({
+        "copilot": {"source": "token", "host": "github.com"},
+        "workiq": {
+            "connection": {
+                "kind": "hosted", "tenant": "contoso.onmicrosoft.com", "client_id": "app"
+            },
+            "upn": "alice@contoso.com",
+            "display_name": "Alice Smith",
+            "tenant_id": "tenant",
+            "added": 0
+        }
+    });
+    std::fs::write(dir.join("profile.json"), config.to_string()).unwrap();
+    let profile = Profile::open_in(home, "alice").unwrap();
+    let kb = profile.knowledge();
+    let release = "The payments release ships on Friday.";
+    kb.write("payments-release", release, "").unwrap();
+    kb.write("onboarding", "How new people join the team.", "")
+        .unwrap();
+    let notes = "---\ndescription: Write release notes\n---\nKeep them short.\n";
+    profile.skills().add("release-notes", notes).unwrap();
+    let folder = home.join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    profile
+        .update_shares(|shares| {
+            shares.add("app", &folder, Access::ReadOnly)?;
+            let wiki = McpServer::remote("https://wiki.contoso.com/mcp", false);
+            shares.add_mcp("app", "team-wiki", wiki)?;
+            let mut tickets = McpServer::local("tickets-mcp", Vec::new());
+            tickets.tools = vec!["get_ticket".into(), "search_tickets".into()];
+            shares.add_mcp("app", "tickets", tickets)?;
+            shares.add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
+        })
+        .unwrap();
+    let mut config = AgentConfig::new("alice", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.to_path_buf(),
+        providers: vec![Provider::Copilot],
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        Some(model),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    (profile, agent, port.parse().unwrap(), token.into())
+}
+
+/// Asks alice's web UI at `port` with its access `token`, which must answer `status`: what it
+/// answers.
+async fn standin_call(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+    status: u16,
+) -> Value {
+    let response = call_ui(port, Some(token), method, path, body).await;
+    assert_eq!(
+        response.status, status,
+        "{method} {path}: {}",
+        response.body
+    );
+    response.json()
+}
+
+/// The ids of why the stand-in in `state` would not be active now.
+fn inactive_ids(state: &Value) -> Vec<&str> {
+    state["inactive"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|why| why["id"].as_str().unwrap())
+        .collect()
+}
+
+/// Every file and folder under `dir`, each file with what it holds, but the web UI's sessions.
+fn profile_files(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .is_some_and(|name| name == "ui-sessions.json")
+            {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// `GET /api/standin`, only with the access token, gives the stand-in's configuration as
+/// `proofkin standin show` gives it (its text, and each setting with its defaults), whether
+/// it would be active now and why not, what topics can pick from (Work IQ left out), and the
+/// away state: with away auto, from the Outlook automatic replies as the agent last read them,
+/// until when, and why reading them fails. Every stand-in route refuses a request without the
+/// token.
+#[tokio::test]
+async fn the_standin_api_shows_the_configuration_and_the_away_state_only_with_the_token() {
+    use proofkin::standin::away::{self, Absence, Failing, Failure, LastRead, Replies};
+    use proofkin::standin::{Away, StandIn};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let topic = json!({ "about": "Pay", "knowledge": ["payments-release"] });
+    let try_it = json!({ "asker": "adele@contoso.com", "question": "When?" });
+    for (method, path, body) in [
+        ("GET", "/api/standin", Value::Null),
+        ("PUT", "/api/standin", json!({ "enabled": true })),
+        ("PUT", "/api/standin/topics/pay", topic),
+        ("DELETE", "/api/standin/topics/pay", Value::Null),
+        ("POST", "/api/standin/never", json!({ "subject": "travel" })),
+        ("DELETE", "/api/standin/never/health", Value::Null),
+        ("POST", "/api/standin/try", try_it),
+    ] {
+        let anonymous = call_ui(port, None, method, path, body).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}: {}", anonymous.body);
+    }
+    assert!(!profile.standin_path().exists());
+
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    let standin = StandIn::default();
+    assert_eq!(state["shown"], standin.describe(&profile), "{state}");
+    assert_eq!(state["profile"], "alice");
+    assert_eq!(state["enabled"], false);
+    assert_eq!(state["active"], false);
+    assert_eq!(inactive_ids(&state), ["off", "not-away", "no-topics"]);
+    assert_eq!(state["inactive"][1]["reason"], "you are not away");
+    let away = &state["away"];
+    assert_eq!(away["setting"], "auto", "{state}");
+    assert_eq!(away["from"], "automatic-replies");
+    assert_eq!(away["away"], false);
+    assert_eq!(away["until"], Value::Null);
+    assert_eq!(away["read"], Value::Null);
+    assert_eq!(away["shown"], Absence::now(Away::Auto, &profile).shown);
+    assert_eq!(state["label"]["text"], "Alice Smith's stand-in (AI)");
+    assert_eq!(state["label"]["default"], true);
+    assert_eq!(state["audience"]["shown"], "everyone");
+    assert_eq!(state["escalation"], Value::Null);
+    assert_eq!(state["limits"]["per_asker_per_day"], 5);
+    assert_eq!(state["limits"]["chat_cooldown"], "10m");
+    assert_eq!(state["labels"]["labels"], json!(["General", "Public"]));
+    assert_eq!(state["retention"]["days"], 30);
+    let defaults = json!(proofkin::standin::DEFAULT_NEVER);
+    assert_eq!(state["never"]["subjects"], defaults);
+    assert_eq!(state["never"]["default"], true);
+    assert_eq!(state["model"]["problem"], Value::Null, "{state}");
+    assert_eq!(state["topics"], json!([]));
+    let offer = &state["offer"];
+    let names = |list: &Value| -> Vec<String> {
+        let list = list.as_array().unwrap().iter();
+        list.map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let knowledge = names(&offer["knowledge"]);
+    assert_eq!(knowledge, ["onboarding", "payments-release"]);
+    assert!(names(&offer["skills"]).contains(&"release-notes".to_owned()));
+    assert_eq!(names(&offer["mcp"]), ["team-wiki", "tickets"], "{offer}");
+    let tools = json!(["get_ticket", "search_tickets"]);
+    assert_eq!(offer["mcp"][1]["tools"], tools);
+
+    let now = Utc::now().timestamp();
+    let end = now + 2 * 86_400;
+    let read = away::State {
+        read: Some(LastRead {
+            at: now - 60,
+            replies: Replies::Scheduled {
+                start: now - 3600,
+                end,
+            },
+        }),
+        failing: Some(Failing {
+            since: now - 30,
+            why: Failure::SignIn,
+        }),
+    };
+    read.save(&away::path(&profile)).unwrap();
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    let absence = Absence::now(Away::Auto, &profile);
+    let away = &state["away"];
+    assert_eq!(away["away"], true, "{state}");
+    assert_eq!(away["from"], "automatic-replies");
+    assert_eq!(away["until"], json!(absence.until));
+    assert_eq!(away["until_ms"], end * 1000);
+    assert_eq!(away["shown"], absence.shown);
+    assert_eq!(away["read"]["at_ms"], (now - 60) * 1000);
+    assert_eq!(away["read"]["replies"]["status"], "scheduled");
+    assert_eq!(away["read"]["replies"]["end_ms"], end * 1000);
+    assert_eq!(away["failing"]["since_ms"], (now - 30) * 1000);
+    assert_eq!(away["failing"]["why"], "Work IQ needs you to sign in again");
+    assert_eq!(inactive_ids(&state), ["off", "no-topics"]);
+    assert_eq!(state["shown"], standin.describe(&profile));
+    assert!(
+        !profile.standin_path().exists(),
+        "reading wrote standin.json"
+    );
+    agent.shutdown().await;
+}
+
+/// `PUT /api/standin` changes every setting the `proofkin standin` commands change, as they
+/// change them (on and off, away, the label, the audience, escalation, the limits, the
+/// sensitivity labels, the model and the retention), keeping the settings it doesn't name,
+/// and answers the state, which `GET /api/standin` gives too.
+#[tokio::test]
+async fn the_standin_api_changes_each_setting_as_the_commands_do() {
+    use proofkin::standin::{Away, StandIn};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let change = json!({
+        "enabled": true,
+        "away": "on",
+        "label": "Alice's helper",
+        "audience": { "allow": "adele@contoso.com, megan@contoso.com" },
+        "escalation": { "name": "Megan Bowen", "teams_user": "megan@contoso.com" },
+        "limits": { "per_asker_per_day": 3, "chat_cooldown": "30m" },
+        "labels": ["General", "Public", "Confidential"],
+        "model": "planner-1",
+        "retention": "14d"
+    });
+    let state = standin_call(port, &token, "PUT", "/api/standin", change, 200).await;
+    let mut expected = StandIn {
+        enabled: true,
+        away: Away::On,
+        ..StandIn::default()
+    };
+    expected.set_label("Alice's helper").unwrap();
+    let people = [
+        "adele@contoso.com".to_owned(),
+        " megan@contoso.com".to_owned(),
+    ];
+    expected.audience.set_allow(&people).unwrap();
+    expected
+        .set_escalation("Megan Bowen", Some("megan@contoso.com"))
+        .unwrap();
+    expected.limits.set(Some(3), Some(1800)).unwrap();
+    let labels = ["General", "Public", "Confidential"].map(str::to_owned);
+    expected.set_labels(&labels).unwrap();
+    expected.set_model("planner-1").unwrap();
+    expected.set_retention(14).unwrap();
+    let file = profile.standin_path();
+    assert_eq!(StandIn::load(&file).unwrap(), expected);
+    assert_eq!(state["shown"], expected.describe(&profile), "{state}");
+    assert_eq!(state["enabled"], true);
+    assert_eq!(inactive_ids(&state), ["no-topics"]);
+    assert_eq!(state["away"]["from"], "setting");
+    assert_eq!(state["away"]["away"], true);
+    assert_eq!(state["label"]["text"], "Alice's helper (AI)");
+    assert_eq!(state["label"]["set"], "Alice's helper");
+    assert_eq!(state["label"]["ai_added"], true);
+    assert_eq!(
+        state["label"]["default_text"],
+        "Alice Smith's stand-in (AI)"
+    );
+    let only = "only adele@contoso.com, megan@contoso.com";
+    assert_eq!(state["audience"]["shown"], only);
+    let contact = "Megan Bowen (Teams user megan@contoso.com)";
+    assert_eq!(state["escalation"]["shown"], contact);
+    assert_eq!(state["limits"]["per_asker_per_day"], 3);
+    assert_eq!(state["limits"]["chat_cooldown"], "30m");
+    assert_eq!(state["model"]["set"], "planner-1");
+    assert_eq!(state["retention"]["days"], 14);
+    assert_eq!(state["retention"]["default"], false);
+    assert_eq!(state["labels"]["default"], false);
+
+    let change = json!({
+        "enabled": false,
+        "away": "OFF",
+        "audience": { "deny": ["sam@fabrikam.com"] },
+        "escalation": null,
+        "model": "default",
+        "agent": "default"
+    });
+    let state = standin_call(port, &token, "PUT", "/api/standin", change, 200).await;
+    expected.enabled = false;
+    expected.away = Away::Off;
+    let denied = ["sam@fabrikam.com".to_owned()];
+    expected.audience.set_deny(&denied).unwrap();
+    expected.escalation = None;
+    expected.set_model("default").unwrap();
+    expected.set_agent(&profile, "default").unwrap();
+    assert_eq!(StandIn::load(&file).unwrap(), expected);
+    assert_eq!(state["agent"]["set"], Value::Null);
+    assert_eq!(state["agent"]["shown"], expected.describe_agent(&profile));
+    assert_eq!(inactive_ids(&state), ["off", "not-away", "no-topics"]);
+    assert_eq!(state["away"]["setting"], "off");
+    assert_eq!(state["audience"]["shown"], "everyone but sam@fabrikam.com");
+    assert_eq!(state["escalation"], Value::Null);
+    assert_eq!(state["label"]["text"], "Alice's helper (AI)", "kept");
+
+    let everyone = json!({ "audience": { "everyone": true } });
+    let state = standin_call(port, &token, "PUT", "/api/standin", everyone, 200).await;
+    expected.audience.set_everyone();
+    assert_eq!(StandIn::load(&file).unwrap(), expected);
+    assert_eq!(state["audience"]["shown"], "everyone");
+    let shown = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    assert_eq!(shown, state);
+    agent.shutdown().await;
+}
+
+/// The stand-in API refuses a change the `proofkin standin` commands refuse, with the same
+/// message, naming the field that is wrong, and changes nothing, even of the settings the
+/// same request got right: a retention, a limit or a chat cooldown out of range, no limit, a
+/// person who isn't an email address or a Teams user ID, the labels `all`, an escalation
+/// contact without a name, a stand-in agent the factory doesn't have, a value of the wrong
+/// kind, a setting it doesn't have, and a topic
+/// with knowledge the profile doesn't have, Work IQ or a tool its MCP server doesn't allow, a
+/// reserved name, nothing it covers, a skill the profile doesn't have or an unknown mode;
+/// removing a topic or a never-answer subject it doesn't have, and an empty subject.
+#[tokio::test]
+async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_the_file() {
+    use proofkin::standin::{Audience, Limits, StandIn, Topic, TopicMode};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let label = json!({ "label": "Alice's helper" });
+    standin_call(port, &token, "PUT", "/api/standin", label, 200).await;
+    let file = profile.standin_path();
+    let before = std::fs::read(&file).unwrap();
+
+    let error = |e: anyhow::Error| format!("{e:#}");
+    let fresh = StandIn::default;
+    let refused_topic = |name: &str, about: &str, knowledge: &str, more: (&[&str], &[&str])| {
+        let list =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_string()).collect() };
+        let (skills, mcp) = more;
+        let knowledge = [knowledge.to_owned()];
+        let topic = Topic::new(
+            name,
+            about,
+            &knowledge,
+            &list(skills),
+            &list(mcp),
+            TopicMode::Answer,
+        )
+        .unwrap();
+        error(topic.check(&profile).unwrap_err())
+    };
+    let pay = "/api/standin/topics/payments-release";
+    let about = "The payments release";
+    let none: &[&str] = &[];
+    let cases = [
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "label": "Changed", "retention": "0d" }),
+            "retention",
+            proofkin::standin::parse_retention("0d").unwrap_err(),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "limits": { "per_asker_per_day": 0 } }),
+            "limits.per_asker_per_day",
+            error(Limits::default().set(Some(0), None).unwrap_err()),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "limits": { "chat_cooldown": "30s" } }),
+            "limits.chat_cooldown",
+            proofkin::standin::parse_cooldown("30s").unwrap_err(),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "limits": {} }),
+            "limits",
+            "give --per-asker-per-day N, --chat-cooldown DURATION or both".to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "enabled": true, "audience": { "allow": ["Adele Vance"] } }),
+            "audience.allow",
+            error(
+                Audience::default()
+                    .set_allow(&["Adele Vance".to_owned()])
+                    .unwrap_err(),
+            ),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "labels": "all" }),
+            "labels",
+            error(fresh().set_labels(&["all".to_owned()]).unwrap_err()),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "escalation": { "name": " " } }),
+            "escalation.name",
+            error(fresh().set_escalation(" ", None).unwrap_err()),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "escalation": { "name": "Megan Bowen", "teams_user": "Megan Bowen" } }),
+            "escalation.teams_user",
+            error(
+                fresh()
+                    .set_escalation("Megan Bowen", Some("Megan Bowen"))
+                    .unwrap_err(),
+            ),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "label": "two\nlines" }),
+            "label",
+            error(fresh().set_label("two\nlines").unwrap_err()),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "enabled": "yes" }),
+            "enabled",
+            "enabled is true or false".to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "away": "sometimes" }),
+            "away",
+            "away is auto, on or off, not \"sometimes\"".to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "label": "Changed", "agent": "no-such-agent" }),
+            "agent",
+            error(fresh().set_agent(&profile, "no-such-agent").unwrap_err()),
+        ),
+        (
+            "PUT",
+            "/api/standin",
+            json!({ "colour": "blue" }),
+            "colour",
+            "the stand-in has no setting 'colour'".to_owned(),
+        ),
+        (
+            "PUT",
+            pay,
+            json!({ "about": about, "knowledge": ["missing"] }),
+            "knowledge",
+            refused_topic("payments-release", about, "missing", (none, none)),
+        ),
+        (
+            "PUT",
+            pay,
+            json!({
+                "about": about,
+                "knowledge": ["payments-release"],
+                "mcp": { "workiq": ["search"] }
+            }),
+            "mcp",
+            refused_topic(
+                "payments-release",
+                about,
+                "payments-release",
+                (none, &["workiq=search"]),
+            ),
+        ),
+        (
+            "PUT",
+            pay,
+            json!({
+                "about": about,
+                "knowledge": ["payments-release"],
+                "mcp": ["tickets=delete_ticket"]
+            }),
+            "mcp",
+            refused_topic(
+                "payments-release",
+                about,
+                "payments-release",
+                (none, &["tickets=delete_ticket"]),
+            ),
+        ),
+        (
+            "PUT",
+            "/api/standin/topics/never",
+            json!({ "about": about, "knowledge": ["payments-release"] }),
+            "name",
+            refused_topic("never", about, "payments-release", (none, none)),
+        ),
+        (
+            "PUT",
+            pay,
+            json!({ "knowledge": ["payments-release"] }),
+            "about",
+            refused_topic("payments-release", "", "payments-release", (none, none)),
+        ),
+        (
+            "PUT",
+            pay,
+            json!({ "about": about, "knowledge": ["payments-release"], "skills": ["nope"] }),
+            "skills",
+            refused_topic(
+                "payments-release",
+                about,
+                "payments-release",
+                (&["nope"], none),
+            ),
+        ),
+        (
+            "PUT",
+            pay,
+            json!({ "about": about, "knowledge": ["payments-release"], "mode": "sometimes" }),
+            "mode",
+            "a topic's mode is answer or take-message, not \"sometimes\"".to_owned(),
+        ),
+        (
+            "DELETE",
+            "/api/standin/topics/nope",
+            Value::Null,
+            "name",
+            error(fresh().remove_topic("nope").unwrap_err()),
+        ),
+        (
+            "POST",
+            "/api/standin/never",
+            json!({ "subject": " " }),
+            "subject",
+            error(fresh().add_never(" ").unwrap_err()),
+        ),
+        (
+            "DELETE",
+            "/api/standin/never/travel%20plans",
+            Value::Null,
+            "subject",
+            error(fresh().remove_never("travel plans").unwrap_err()),
+        ),
+    ];
+    for (method, path, body, field, message) in cases {
+        let refused = standin_call(port, &token, method, path, body, 400).await;
+        let expected = json!({ "error": message, "field": field });
+        assert_eq!(refused, expected, "{method} {path}");
+    }
+    let after = std::fs::read(&file).unwrap();
+    assert_eq!(after, before, "a refused change was saved");
+    agent.shutdown().await;
+}
+
+/// The stand-in API adds a topic, picked from what the profile has (knowledge, skills and MCP
+/// tools, one by one) with its mode, as `proofkin standin topic add` does, replaces the topic
+/// of that name, and removes one whatever its case; it adds a never-answer subject once
+/// whatever its case, and removes one by its name in the path.
+#[tokio::test]
+async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
+    use proofkin::standin::{DEFAULT_NEVER, StandIn, Topic, TopicMode};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let file = profile.standin_path();
+    let pay = "/api/standin/topics/payments-release";
+    let added = json!({
+        "about": "The payments release",
+        "knowledge": "payments-release",
+        "skills": ["release-notes"],
+        "mcp": { "tickets": ["get_ticket", " get_ticket"] }
+    });
+    let state = standin_call(port, &token, "PUT", pay, added, 200).await;
+    let topic = Topic::new(
+        "payments-release",
+        "The payments release",
+        &["payments-release".to_owned()],
+        &["release-notes".to_owned()],
+        &["tickets=get_ticket".to_owned()],
+        TopicMode::Answer,
+    )
+    .unwrap();
+    let saved = StandIn::load(&file).unwrap().topics;
+    assert_eq!(saved, std::slice::from_ref(&topic));
+    let shown = json!([{
+        "name": "payments-release",
+        "description": "The payments release",
+        "knowledge": ["payments-release"],
+        "skills": ["release-notes"],
+        "mcp": { "tickets": ["get_ticket"] },
+        "mode": "answer",
+        "warning": null,
+        "shown": topic.describe()
+    }]);
+    assert_eq!(state["topics"], shown);
+    assert_eq!(inactive_ids(&state), ["off", "not-away"]);
+
+    let replaced = json!({
+        "about": "The payments release and its dates",
+        "knowledge": ["payments-release"],
+        "mcp": ["tickets=search_tickets,get_ticket"],
+        "mode": "take-message"
+    });
+    let state = standin_call(port, &token, "PUT", pay, replaced, 200).await;
+    let topics = StandIn::load(&file).unwrap().topics;
+    assert_eq!(topics.len(), 1, "{state}");
+    assert_eq!(topics[0].mode, TopicMode::TakeMessage);
+    assert_eq!(topics[0].skills, Vec::<String>::new());
+    let tools = json!({ "tickets": ["search_tickets", "get_ticket"] });
+    assert_eq!(state["topics"][0]["mcp"], tools);
+    assert_eq!(state["topics"][0]["mode"], "take-message");
+
+    let onboarding = json!({
+        "about": "Joining the team",
+        "knowledge": ["onboarding"],
+        "mcp": { "team-wiki": ["search_pages"] }
+    });
+    let path = "/api/standin/topics/onboarding";
+    let state = standin_call(port, &token, "PUT", path, onboarding, 200).await;
+    assert_eq!(state["topics"].as_array().unwrap().len(), 2);
+    let removed = "/api/standin/topics/ONBOARDING";
+    let state = standin_call(port, &token, "DELETE", removed, Value::Null, 200).await;
+    let topics = StandIn::load(&file).unwrap().topics;
+    let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
+    assert_eq!(names, ["payments-release"], "{state}");
+
+    let never = "/api/standin/never";
+    let travel = json!({ "subject": " travel plans " });
+    standin_call(port, &token, "POST", never, travel, 200).await;
+    let again = json!({ "subject": "Travel Plans" });
+    standin_call(port, &token, "POST", never, again, 200).await;
+    let hr = "/api/standin/never/hr%20MATTERS";
+    let state = standin_call(port, &token, "DELETE", hr, Value::Null, 200).await;
+    let mut subjects: Vec<String> = DEFAULT_NEVER
+        .iter()
+        .filter(|subject| **subject != "HR matters")
+        .map(|subject| subject.to_string())
+        .collect();
+    subjects.push("travel plans".to_owned());
+    assert_eq!(StandIn::load(&file).unwrap().never_subjects(), subjects);
+    assert_eq!(state["never"]["subjects"], json!(subjects));
+    assert_eq!(state["never"]["default"], false);
+    agent.shutdown().await;
+}
+
+/// `POST /api/standin/try` judges a name and a question as `proofkin standin ask` does: as
+/// if the stand-in were on and the owner away, with the agent's model, answering the
+/// decision, why and the reply as the asker would see it, and the trial as `ask` prints it.
+/// It keeps nothing and counts toward no limit: with a limit of one reply per asker a day, the
+/// same question gets the same answer again and again, the profile's files stay as they were,
+/// with no stand-in log, and the feed doesn't show the question. It refuses an asker without
+/// an email address and an empty question, as `ask` does, naming the field.
+#[tokio::test]
+async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
+    use proofkin::standin::{ASK_NOTE, StandIn, parse_asker};
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    let settings = json!({
+        "escalation": { "name": "Megan Bowen" },
+        "limits": { "per_asker_per_day": 1 }
+    });
+    standin_call(port, &token, "PUT", "/api/standin", settings, 200).await;
+    let before = profile_files(&profile.dir);
+
+    let try_path = "/api/standin/try";
+    let question = "When does the payments release ship?";
+    let asked = json!({ "asker": "Adele Vance <adele@contoso.com>", "question": question });
+    let reply = "Alice Smith's stand-in (AI)\n\nThe payments release ships on Friday.\n\n\
+                 Sources: payments-release: \"Payments release plan\" (Dates)\n\nAlice Smith \
+                 can confirm when they're back.";
+    let first = standin_call(port, &token, "POST", try_path, asked.clone(), 200).await;
+    assert_eq!(first["profile"], "alice");
+    assert_eq!(first["note"], ASK_NOTE);
+    assert_eq!(first["question"], question);
+    assert_eq!(first["asker"]["email"], "adele@contoso.com");
+    assert_eq!(first["decision"], "answer", "{first}");
+    assert_eq!(first["topic"], "payments-release");
+    let sources = json!([{ "title": "Payments release plan", "section": "Dates" }]);
+    assert_eq!(first["sources"], sources);
+    assert_eq!(first["reply"], reply);
+    let shown = first["shown"].as_str().unwrap();
+    let head = format!("profile 'alice': {ASK_NOTE}\n");
+    assert!(shown.starts_with(&head), "{shown}");
+    assert!(shown.contains("\n  decision  answer (rule "), "{shown}");
+    let routed = model
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|prompt| prompt.contains("You route a question") && prompt.contains(question));
+    assert!(routed, "the agent's model didn't route the question");
+    for _ in 0..2 {
+        let again = standin_call(port, &token, "POST", try_path, asked.clone(), 200).await;
+        assert_eq!(again["decision"], "answer", "{again}");
+        assert_eq!(again["reply"], reply);
+    }
+
+    let pay_question = "What's the compensation and pay policy?";
+    let pay_asked = json!({ "asker": "adele@contoso.com", "question": pay_question });
+    let never = standin_call(port, &token, "POST", try_path, pay_asked, 200).await;
+    assert_eq!(never["decision"], "take-message", "{never}");
+    assert_eq!(never["rule"], 5);
+    let why = "the question mentions \"compensation and pay\", a subject the stand-in never \
+               answers";
+    assert_eq!(never["reason"], why);
+    let taken = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
+                 them. For urgent issues, contact Megan Bowen.";
+    assert_eq!(never["reply"], taken);
+
+    let no_address = json!({ "asker": "Adele Vance", "question": question });
+    let refused = standin_call(port, &token, "POST", try_path, no_address, 400).await;
+    let why = parse_asker("Adele Vance").unwrap_err();
+    assert_eq!(refused, json!({ "error": why, "field": "asker" }));
+    let empty = json!({ "asker": "adele@contoso.com", "question": " " });
+    let refused = standin_call(port, &token, "POST", try_path, empty, 400).await;
+    let why = "give the question to ask, like \"When does the payments release ship?\"";
+    assert_eq!(refused, json!({ "error": why, "field": "question" }));
+
+    let after = profile_files(&profile.dir);
+    assert_eq!(
+        after, before,
+        "trying a question changed the profile's files"
+    );
+    assert!(!profile.dir.join("standin").exists());
+    assert!(!StandIn::load(&profile.standin_path()).unwrap().enabled);
+    let page = call_ui(port, Some(&token), "GET", "/api/state", Value::Null).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(!page.body.contains(question), "the feed shows the question");
+    assert!(
+        !page.body.contains(pay_question),
+        "the feed shows the question"
+    );
+    agent.shutdown().await;
+}
+
+/// Runs the `section` of the Stand-in card's cases (tests/standin.test.cjs) on the page's own
+/// scripts, against alice's web UI at `port` with its access `token`. tokio's process, so the
+/// web UI, on this test's runtime, answers the page while node runs.
+async fn standin_page(section: &str, port: u16, token: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(section)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(token)
+        .output()
+        .await
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{section}: {stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Saves alice's automatic replies as the agent last read them a minute ago: scheduled until
+/// two days from now, and reading them failing since 30 seconds ago for want of a sign-in.
+fn standin_away_read(profile: &Profile) {
+    use proofkin::standin::away::{self, Failing, Failure, LastRead, Replies};
+
+    let now = Utc::now().timestamp();
+    let read = away::State {
+        read: Some(LastRead {
+            at: now - 60,
+            replies: Replies::Scheduled {
+                start: now - 3600,
+                end: now + 2 * 86_400,
+            },
+        }),
+        failing: Some(Failing {
+            since: now - 30,
+            why: Failure::SignIn,
+        }),
+    };
+    read.save(&away::path(profile)).unwrap();
+}
+
+/// The web UI's Stand-in card shows whether the stand-in is on and would answer now, its away
+/// mode, whether the owner counts as away and until when (with when the automatic replies
+/// were last read and why reading them fails), the label and the topics, and turns it on and
+/// off. Its dialog changes every setting the `proofkin standin` commands change: away mode,
+/// the label (with a preview), the model and retention; topics, with the knowledge, skills and
+/// MCP tools picked from what the profile offers (not Work IQ) and their mode, added, changed
+/// and removed after a confirmation; never-answer subjects added and removed; the audience,
+/// sensitivity labels, escalation and limits. Each refused change shows the endpoint's own
+/// message next to the field it names, tied to it and focused, keeping what was typed, and
+/// saves nothing; an unchanged form sends nothing; each button says it is busy while it saves.
+#[tokio::test]
+async fn the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_away_read(&profile);
+
+    standin_page("card", port, &token).await;
+
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    assert_eq!(state["enabled"], true, "{state}");
+    assert_eq!(state["away"]["setting"], "on");
+    assert_eq!(state["label"]["set"], "Alice's helper");
+    assert_eq!(state["retention"]["days"], 45);
+    assert_eq!(state["audience"]["everyone"], true);
+    assert_eq!(state["audience"]["deny"], json!([]));
+    assert_eq!(state["limits"]["per_asker_per_day"], 3);
+    assert_eq!(state["limits"]["chat_cooldown_secs"], 900);
+    let mut labels: Vec<&str> = state["labels"]["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|label| label.as_str().unwrap())
+        .collect();
+    labels.sort_unstable();
+    assert_eq!(labels, ["Confidential", "General"]);
+    assert_eq!(state["escalation"], Value::Null);
+    let topics = &state["topics"];
+    assert_eq!(topics.as_array().unwrap().len(), 1, "{topics}");
+    assert_eq!(topics[0]["name"], "payments-release");
+    assert_eq!(topics[0]["mode"], "answer");
+    assert_eq!(topics[0]["knowledge"], json!(["payments-release"]));
+    assert_eq!(topics[0]["skills"], json!([]));
+    let tools = json!({ "tickets": ["get_ticket", "search_tickets"] });
+    assert_eq!(topics[0]["mcp"], tools);
+    let defaults = json!(proofkin::standin::DEFAULT_NEVER);
+    assert_eq!(state["never"]["subjects"], defaults);
+    assert_eq!(state["never"]["default"], false, "the list was changed");
+    agent.shutdown().await;
+}
+
+/// The Stand-in card's Try it box takes a name and a question and shows the decision, the
+/// rule, why, the topic and sources, and the reply as the asker would get it, for an answer,
+/// a never-answer subject and an asker outside the organization; it shows the endpoint's
+/// refusal of an asker without an address or an empty question next to that field. Trying
+/// keeps nothing: the profile's files stay as they were, the stand-in stays off, and the
+/// feed doesn't show the question.
+#[tokio::test]
+async fn the_standin_try_it_box_shows_the_decision_and_the_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    let before = profile_files(&profile.dir);
+
+    standin_page("try", port, &token).await;
+
+    assert_eq!(
+        profile_files(&profile.dir),
+        before,
+        "trying a question changed the profile's files"
+    );
+    let page = call_ui(port, Some(&token), "GET", "/api/state", Value::Null).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        !page.body.contains("When does the payments release ship?"),
+        "the feed shows the question"
+    );
+    agent.shutdown().await;
+}
+
+/// The Stand-in card and its dialog follow the accessibility guidelines on each tab: every
+/// control has a name, every text field and group is described by its error, lists are
+/// lists and groups have legends, nothing hidden is tabbable, the keyboard order follows the
+/// page, the tabs are one stop that the arrow keys, Home and End move between (wrapping),
+/// Escape gives focus back to the button that opened the dialog, Try it's result is
+/// announced, and text (errors and warnings too) meets WCAG AA contrast in the light and
+/// dark themes.
+#[tokio::test]
+async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_away_read(&profile);
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+
+    standin_page("accessibility", port, &token).await;
     agent.shutdown().await;
 }

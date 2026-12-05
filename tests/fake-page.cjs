@@ -1,0 +1,394 @@
+// A small fake page for the web UI's tests in node: the part of the DOM the page's scripts
+// use, with events that bubble as the browser's do, and mount() to put an element of
+// ui/index.html in it as the browser parses it. The same page tests/factory.test.cjs builds.
+const assert = require("node:assert");
+
+class Node {
+  constructor() {
+    this.parentNode = null;
+  }
+  remove() {
+    const parent = this.parentNode;
+    if (!parent) return;
+    parent.childNodes.splice(parent.childNodes.indexOf(this), 1);
+    this.parentNode = null;
+  }
+}
+
+class Text extends Node {
+  constructor(data) {
+    super();
+    this.data = String(data);
+  }
+  get textContent() {
+    return this.data;
+  }
+  set textContent(v) {
+    this.data = String(v);
+  }
+}
+
+const kebab = (s) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+
+class Element extends Node {
+  constructor(tag) {
+    super();
+    this.localName = tag.toLowerCase();
+    this.attrs = new Map();
+    this.childNodes = [];
+    this.listeners = {};
+    this.style = {};
+    this.dataset = new Proxy({}, {
+      get: (_, k) => (typeof k === "string" ? this.getAttribute(`data-${kebab(k)}`) ?? undefined : undefined),
+      set: (_, k, v) => {
+        this.setAttribute(`data-${kebab(k)}`, v);
+        return true;
+      },
+    });
+  }
+  getAttribute(k) {
+    return this.attrs.has(k) ? this.attrs.get(k) : null;
+  }
+  setAttribute(k, v) {
+    this.attrs.set(k, String(v));
+  }
+  removeAttribute(k) {
+    this.attrs.delete(k);
+  }
+  hasAttribute(k) {
+    return this.attrs.has(k);
+  }
+  get id() {
+    return this.getAttribute("id") ?? "";
+  }
+  set id(v) {
+    this.setAttribute("id", v);
+  }
+  get className() {
+    return this.getAttribute("class") ?? "";
+  }
+  set className(v) {
+    this.setAttribute("class", v);
+  }
+  get classList() {
+    return { toggle: (k, on) => {
+      const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+      if (on) classes.add(k);
+      else classes.delete(k);
+      this.className = [...classes].join(" ");
+    } };
+  }
+  set tabIndex(n) {
+    this.setAttribute("tabindex", n);
+  }
+  get children() {
+    return this.childNodes.filter((c) => c instanceof Element);
+  }
+  get nextElementSibling() {
+    const siblings = this.parentNode?.children ?? [];
+    return siblings[siblings.indexOf(this) + 1] ?? null;
+  }
+  get previousElementSibling() {
+    const siblings = this.parentNode?.children ?? [];
+    return siblings[siblings.indexOf(this) - 1] ?? null;
+  }
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.replaceChildren(...(v === "" || v == null ? [] : [String(v)]));
+  }
+  get isConnected() {
+    let top = this;
+    while (top.parentNode) top = top.parentNode;
+    return top === document;
+  }
+  get checked() {
+    return this._checked ?? this.hasAttribute("checked");
+  }
+  set checked(v) {
+    this._checked = Boolean(v);
+  }
+  get selected() {
+    return this._selected ?? this.hasAttribute("selected");
+  }
+  set selected(v) {
+    this._selected = Boolean(v);
+  }
+  get value() {
+    if (this.localName === "select") {
+      const options = this.querySelectorAll("option");
+      return (options.find((o) => o.selected) ?? options[0])?.value ?? "";
+    }
+    if (this.localName === "option") return this.getAttribute("value") ?? this.textContent;
+    if (this._value !== undefined) return this._value;
+    return this.getAttribute("value") ?? (this.getAttribute("type") === "checkbox" ? "on" : "");
+  }
+  set value(v) {
+    if (this.localName === "select") {
+      for (const o of this.querySelectorAll("option")) o.selected = o.value === String(v);
+    } else {
+      this._value = String(v);
+    }
+  }
+  append(...items) {
+    for (const item of items) {
+      // A browser would show null or undefined as text: a bug in the page.
+      if (item === null || item === undefined) throw new Error(`append(${item}): the page would show "${item}"`);
+      const node = typeof item === "string" ? new Text(item) : item;
+      node.remove();
+      node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+  replaceChildren(...items) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    this.append(...items);
+  }
+  replaceWith(...items) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const nodes = items.map((i) => (typeof i === "string" ? new Text(i) : i));
+    for (const n of nodes) if (n !== this) n.remove();
+    parent.childNodes.splice(parent.childNodes.indexOf(this), 1, ...nodes);
+    this.parentNode = null;
+    for (const n of nodes) n.parentNode = parent;
+  }
+  contains(node) {
+    for (let n = node; n; n = n.parentNode) if (n === this) return true;
+    return false;
+  }
+  matches(selector) {
+    return parseSelectors(selector).some((parts) => matchesComplex(this, parts));
+  }
+  closest(selector) {
+    for (let n = this; n instanceof Element; n = n.parentNode) if (n.matches(selector)) return n;
+    return null;
+  }
+  querySelectorAll(selector) {
+    const list = parseSelectors(selector);
+    const found = [];
+    const walk = (n) => {
+      for (const c of n.children) {
+        if (list.some((parts) => matchesComplex(c, parts))) found.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return found;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  addEventListener(type, fn, options) {
+    (this.listeners[type] ??= []).push({ fn, once: options?.once });
+  }
+  removeEventListener(type, fn) {
+    this.listeners[type] = (this.listeners[type] ??= []).filter((l) => l.fn !== fn);
+  }
+  // Calls the listeners as the page would (bubbling up); what they return is kept on the
+  // event, so a test can wait for an async handler to end.
+  dispatchEvent(event) {
+    event.target ??= this;
+    event.pending ??= [];
+    for (let n = this; n && !event.stopped; n = n.parentNode) {
+      event.currentTarget = n;
+      for (const { fn, once } of n.listeners?.[event.type] ?? []) {
+        if (once) n.removeEventListener(event.type, fn);
+        const result = fn.call(n, event);
+        if (result && typeof result.then === "function") event.pending.push(result);
+      }
+      if (!["click", "submit", "change", "input", "keydown"].includes(event.type)) break;
+    }
+    return !event.defaultPrevented;
+  }
+  focus() {
+    document.activeElement = this;
+  }
+  showModal() {
+    this.setAttribute("open", "");
+  }
+  close() {
+    this.removeAttribute("open");
+    this.dispatchEvent(newEvent("close"));
+  }
+}
+for (const k of ["hidden", "disabled", "open"]) {
+  Object.defineProperty(Element.prototype, k, {
+    get() {
+      return this.hasAttribute(k);
+    },
+    set(v) {
+      if (v) this.setAttribute(k, "");
+      else this.removeAttribute(k);
+    },
+  });
+}
+
+// Selectors: lists of compounds (tag, #id, .class, [attr], [attr=v], [attr="v"], :checked,
+// :not(...)) joined by descendant combinators.
+function splitTop(s, comma) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let part = "";
+  for (const ch of s) {
+    if (quote) {
+      part += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "[" || ch === "(") depth += 1;
+    else if (ch === "]" || ch === ")") depth -= 1;
+    if (depth === 0 && (comma ? ch === "," : /\s/.test(ch))) {
+      if (part.trim()) parts.push(part.trim());
+      part = "";
+      continue;
+    }
+    part += ch;
+  }
+  if (part.trim()) parts.push(part.trim());
+  return parts;
+}
+
+function parseCompound(s) {
+  const c = { tag: null, id: null, classes: [], attrs: [], checked: false, not: [] };
+  let i = s.startsWith("*") ? 1 : 0;
+  const name = () => {
+    const m = /^[\w-]+/.exec(s.slice(i));
+    if (!m) throw new Error(`the fake page can't read the selector ${s}`);
+    i += m[0].length;
+    return m[0];
+  };
+  while (i < s.length) {
+    if (s[i] === "#") {
+      i += 1;
+      c.id = name();
+    } else if (s[i] === ".") {
+      i += 1;
+      c.classes.push(name());
+    } else if (s[i] === "[") {
+      const end = s.indexOf("]", i);
+      const body = s.slice(i + 1, end);
+      const eq = body.indexOf("=");
+      c.attrs.push(eq < 0 ? [body.trim(), null] : [body.slice(0, eq).trim(), body.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/, "$2")]);
+      i = end + 1;
+    } else if (s.startsWith(":checked", i)) {
+      c.checked = true;
+      i += ":checked".length;
+    } else if (s.startsWith(":not(", i)) {
+      const end = s.indexOf(")", i);
+      c.not.push(parseCompound(s.slice(i + ":not(".length, end)));
+      i = end + 1;
+    } else {
+      c.tag = name().toLowerCase();
+    }
+  }
+  return c;
+}
+
+function parseSelectors(selector) {
+  return splitTop(selector, true).map((complex) => splitTop(complex, false).map((part) => {
+    if (part === ">" || part === "+" || part === "~") throw new Error(`the fake page can't read the selector ${selector}`);
+    return parseCompound(part);
+  }));
+}
+
+function matchesCompound(n, c) {
+  if (!(n instanceof Element)) return false;
+  if (c.tag && n.localName !== c.tag) return false;
+  if (c.id && n.getAttribute("id") !== c.id) return false;
+  const classes = n.className.split(/\s+/);
+  if (c.classes.some((k) => !classes.includes(k))) return false;
+  if (c.attrs.some(([k, v]) => !n.hasAttribute(k) || (v !== null && n.getAttribute(k) !== v))) return false;
+  if (c.checked && !n.checked) return false;
+  return !c.not.some((x) => matchesCompound(n, x));
+}
+
+function matchesComplex(n, parts) {
+  if (!matchesCompound(n, parts[parts.length - 1])) return false;
+  let i = parts.length - 2;
+  for (let up = n.parentNode; i >= 0 && up instanceof Element; up = up.parentNode) {
+    if (matchesCompound(up, parts[i])) i -= 1;
+  }
+  return i < 0;
+}
+
+function newEvent(type) {
+  return {
+    type,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {
+      this.stopped = true;
+    },
+  };
+}
+
+const html = new Element("html");
+const body = new Element("body");
+html.append(body);
+const document = {
+  documentElement: html,
+  body,
+  activeElement: body,
+  createElement: (tag) => new Element(tag),
+  createElementNS: (_, tag) => new Element(tag),
+  createTextNode: (data) => new Text(data),
+  querySelector: (s) => html.querySelector(s),
+  querySelectorAll: (s) => html.querySelectorAll(s),
+  getElementById(id) {
+    const walk = (n) => {
+      for (const c of n.children) {
+        if (c.getAttribute("id") === id) return c;
+        const found = walk(c);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(html);
+  },
+};
+html.parentNode = document;
+const $ = (s) => document.querySelector(s);
+
+/// Fires `type` on `node` and waits for its handlers to end.
+async function fire(node, type, attrs) {
+  const event = Object.assign(newEvent(type), attrs);
+  node.dispatchEvent(event);
+  await Promise.all(event.pending);
+  return event;
+}
+
+/// Mounts the first `<tag attr...>` of `index` (ui/index.html) in the page's body, with what
+/// it holds, as the browser parses it.
+function mount(index, tag, attr) {
+  const start = index.indexOf(`<${tag} ${attr}`);
+  const close = `</${tag}>`;
+  const end = index.indexOf(close, start);
+  assert.ok(start >= 0 && end > start, `missing ${tag} ${attr} in index.html`);
+  const parents = [body];
+  for (const part of index.slice(start, end + close.length).match(/<[^>]+>|[^<]+/g)) {
+    if (!part.startsWith("<")) {
+      parents.at(-1).append(part);
+      continue;
+    }
+    if (part.startsWith("<!")) continue;
+    if (part.startsWith("</")) {
+      assert.equal(parents.pop().localName, part.slice(2, -1));
+      continue;
+    }
+    const [, name, attrs] = /^<([a-z0-9-]+)(.*)>$/s.exec(part);
+    const node = new Element(name);
+    for (const [, key, value] of attrs.matchAll(/([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g)) node.setAttribute(key, value ?? "");
+    parents.at(-1).append(node);
+    if (!["br", "hr", "img", "input", "wbr"].includes(name) && !part.endsWith("/>")) parents.push(node);
+  }
+  assert.deepEqual(parents, [body]);
+}
+
+module.exports = { Node, Text, Element, document, body, $, fire, newEvent, mount };
