@@ -504,6 +504,21 @@ textarea { resize: vertical; }
 .list li.worker { align-items: flex-start; }
 .list li.factory-agent { align-items: flex-start; }
 .factory-agent .sub { margin-top: 2px; }
+/* The factory card: its actions on a row under its title, and each agent one button. */
+.factory-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#factory-list .factory-agent { padding: 0; }
+.factory-open {
+  display: flex; align-items: flex-start; gap: 10px; width: 100%; min-width: 0; padding: 7px 8px;
+  border: 0; border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit;
+  text-align: left; cursor: pointer;
+}
+.factory-open:focus-visible { outline-offset: -2px; }
+.factory-about { display: flex; flex-direction: column; min-width: 0; }
+.factory-agent .sub.attention { color: var(--text); }
+.list li.factory-retired { display: block; padding: 0; }
+.list li.factory-retired:hover { background: none; }
+.factory-retired summary { cursor: pointer; width: fit-content; padding: 4px 8px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.factory-retired .list { margin-top: 4px; }
 .factory-templates { display: grid; gap: 6px; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; padding: 2px; }
 .factory-template { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); font-weight: 400; cursor: pointer; }
 .factory-template:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
@@ -593,8 +608,9 @@ textarea { resize: vertical; }
 .factory-own-answer .result { margin-top: 6px; max-height: 260px; overflow: auto; overscroll-behavior: contain; }
 .factory-own-answer .form-error:empty { display: none; }
 .factory-diff { margin: 4px 0 0; padding-left: 18px; }
-/* Drift, Improve, Share and the catalog (factory-share.js). */
+/* Drift, Improve, Share and Agents from peers (factory-share.js). */
 #factory-agent-dialog .tabs { flex-wrap: wrap; }
+.factory-catalog-part h3 { margin: 14px 0 0; font-size: 13px; }
 .badge.danger { background: var(--danger-soft); color: var(--danger); }
 .factory-trend { list-style: none; margin: 4px 0 0; padding: 0; display: flex; align-items: flex-end; gap: 3px; height: 64px; border-bottom: 1px solid var(--border); }
 .factory-trend li { flex: 0 0 12px; height: 100%; display: flex; align-items: flex-end; }

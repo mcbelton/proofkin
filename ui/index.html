@@ -125,12 +125,12 @@
       <section class="card" aria-labelledby="factory-h">
         <div class="card-head">
           <h2 id="factory-h">Agent factory</h2>
-          <span class="head-actions">
-            <button type="button" class="btn small" id="factory-catalog-btn" aria-label="Catalog">Catalog <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
-            <button type="button" class="btn small" id="factory-new-btn">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
-            </button>
-          </span>
+        </div>
+        <div class="factory-head-actions">
+          <button type="button" class="btn small primary" id="factory-new-btn">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
+          </button>
+          <button type="button" class="btn small" id="factory-catalog-btn" aria-label="From peers">From peers <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
         </div>
         <ul class="list" role="list" id="factory-list"></ul>
       </section>
@@ -1312,11 +1312,19 @@
   <dialog id="factory-catalog-dialog" class="wide" aria-labelledby="factory-catalog-h">
     <div class="dialog-body">
       <div class="card-head">
-        <h2 id="factory-catalog-h">Catalog</h2>
+        <h2 id="factory-catalog-h">Agents from peers</h2>
         <button type="button" class="btn small" id="factory-catalog-close">Close</button>
       </div>
-      <p class="muted small">Agent releases your peers publish to you, as they say while connected: what each is for, the most access it asks for and how its evaluation went on its publisher's accounts. Importing one verifies it against its publisher's signature and runs nothing; it becomes active once it passes an evaluation on your accounts.</p>
-      <ul class="list" role="list" id="factory-catalog-list"></ul>
+      <section class="factory-catalog-part" aria-labelledby="factory-catalog-to-h">
+        <h3 id="factory-catalog-to-h">Published to you</h3>
+        <p class="muted small">Agent releases your peers publish to you, as they say while connected: what each is for, the most access it asks for and how its evaluation went on its publisher's accounts. Importing one verifies it against its publisher's signature and runs nothing; it becomes active once it passes an evaluation on your accounts.</p>
+        <ul class="list" role="list" id="factory-catalog-list"></ul>
+      </section>
+      <section class="factory-catalog-part" aria-labelledby="factory-catalog-shared-h">
+        <h3 id="factory-catalog-shared-h">Shared by you</h3>
+        <p class="muted small">Your agents' releases you publish to peers, and to whom: they see them under Agents from peers while you're connected.</p>
+        <ul class="list" role="list" id="factory-catalog-shared"></ul>
+      </section>
     </div>
   </dialog>
 

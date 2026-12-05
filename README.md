@@ -2811,7 +2811,7 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
 proofkin factory watch fin-analyst --when "daily 03:00" --fail-after 2 --profile alice   # its active release, evaluated on its deployment; --now once, --off pauses it
 proofkin factory improve fin-analyst --cases E2,E5 --note "Quote the sentence" --profile alice   # a new draft from what failed; --evaluate evaluates it next
 proofkin factory publish fin-analyst --to bob,dana --profile alice     # its active release (--versions 1.2.0,1.1.0); --off unpublishes it
-proofkin factory catalog --profile bob                                 # what peers publish to bob (the web UI's Catalog while his agent runs)
+proofkin factory catalog --profile bob                                 # what peers publish to bob (the web UI's From peers while his agent runs)
 proofkin factory import alice/fin-analyst@1.2.0 --profile bob          # verified, nothing runs; then evaluate it on bob's accounts
 proofkin factory evaluate fin-analyst --yes --profile bob              # once it passes, the import is active
 ```
@@ -2842,9 +2842,14 @@ proofkin factory evaluate fin-analyst --yes --profile bob              # once it
   `factory delete` removes it, with its bundles, while it isn't active.
 - Peers who only want the work delegate to your deployed agent like to any worker.
 
-In the web UI, the **Agent factory** card lists your agents and drafts with their active
-release, sign-offs waiting and deployments, and starts one from a template or your words. An
-agent's dialog has:
+In the web UI, the **Agent factory** card has **New agent**, which starts one from a template
+or your words, and **From peers** (with the number of releases peers publish to you that you
+haven't imported) on a row under its title. It lists your agents and drafts, each one button
+that opens it: its name, state, title and badges (sign-offs waiting, deployments), and a line
+that says only what needs your attention ("Evaluation failed: open it to see why", "2
+blueprint errors", an evaluation running) or, when all is well, its release and the model its
+evaluations recommend. Retired agents are collapsed under **Retired (N)**, after the others.
+An agent's dialog has:
 
 - **Overview**: what it asks for, its release and deployments, its problems, and its
   lifecycle (deprecate it in favor of another agent, reactivate or retire it) with its
@@ -2871,14 +2876,22 @@ agent's dialog has:
 - **Share**: publish it to peers and versions, or, for an import, where it came from and
   whether it is active.
 
-**Catalog** lists what peers publish to you while they are connected, each with its
-publisher's key, and imports one.
+**From peers** opens **Agents from peers**. **Published to you** lists what peers publish to
+you while they are connected: what each is for, the most access it asks for, how its
+evaluation went on its publisher's accounts and its publisher's key, with **Import**.
+**Shared by you** lists your agents you publish to peers, with their releases and to whom;
+**Change sharing** opens one at **Share**. When either is empty it says what to do: an agent
+shows under Published to you once a peer chooses **Share** on it and publishes it to you while
+you're both connected, and you share yours from its **Share** tab.
 
 Use the arrow keys to move between an agent's tabs and between Form and JSON; Escape
 closes a dialog and returns focus to its opener. If the opener is gone, focus goes to
-the factory card's main action or to Close in Catalog. Catalog starts at Close, then
-reaches each release's report choice before Import. The factory identifies lists and
-scrollable results for screen readers, and field examples stay visible as you type.
+the agent's row (opening **Retired** if it was retired meanwhile), the factory card's main
+action or Close in Agents from peers; when a list redraws, focus stays on the agent it was
+on. Agents from peers starts at Close, then reaches each release's report choice before
+Import, then each shared agent's Change sharing. The factory identifies lists and
+scrollable results for screen readers, its text meets WCAG AA contrast in the light and dark
+themes, and field examples stay visible as you type.
 
 A deployed agent's worker shows the release it runs under **Digital workers** (with **Open
 agent**), under **Connected peers** and in **Run task**'s **Run on** list; the plan editor's
@@ -3963,7 +3976,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   template or your words, edit and check its blueprint, evaluate it (the estimate first, then
   live progress) and read its evaluations (the gate, each model's results, the failing runs);
   release, deploy, roll back and retire it, watch it for drift, improve it and publish it.
-  **Catalog** lists what peers publish to you, to import.
+  Each agent is one button that opens it, with a line saying what needs your attention;
+  retired ones are under **Retired (N)**. **From peers** opens **Agents from peers**: what
+  peers publish to you, to import, and what you share, and with whom.
 - **Connect other agents**: let agents on this computer (VS Code, Claude Code, any MCP or
   A2A client) hand work to your peers: turn it on or off, copy the addresses and ready-made
   client setups, show or replace the token ([Connect other agents](#connect-other-agents-mcp-and-a2a)).

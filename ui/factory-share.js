@@ -1,8 +1,9 @@
 // Proofkin web UI: the agent factory at scale. An agent's drift watch (its active release
 // evaluated on its deployment on a schedule, with its trend and incidents), improvements its
 // owner's model proposes from what failed (a new draft version, shown as a diff next to the
-// active release and evaluated next), publishing its releases to peers, and the catalog of
-// what peers publish to this profile, with imports (verified, nothing run). Uses factory.js
+// active release and evaluated next), publishing its releases to peers, and Agents from
+// peers: what peers publish to this profile, with imports (verified, nothing run), and what
+// it shares. Uses factory.js
 // (factoryState, factoryField, factoryChips...) and app.js helpers ($, el, api, toast, stamp).
 "use strict";
 
@@ -156,7 +157,7 @@ function renderFactoryImprove() {
   if (!panel || !agent) return;
   const intro = el("p", { class: "muted small", text: "Your model proposes a better version from what failed: its failing cases with their answers (secrets redacted), its deployments' failed tasks (outcomes only, never their text) and your note. The proposal is a new draft version with regression cases, shown next to the active release and evaluated next on the model it runs on. It asks for nothing more, and only a release changes what runs." });
   const why = agent.state === "retired" ? "It is retired: it isn't improved."
-    : agent.imported ? `It is ${agent.imported.publisher}'s: only its publisher improves it. Tell them what failed, then import the version they publish next from your Catalog.` : null;
+    : agent.imported ? `It is ${agent.imported.publisher}'s: only its publisher improves it. Tell them what failed, then import the version they publish next under From peers.` : null;
   const list = el("div", { id: "factory-proposals-box" }, factoryProposalList(agent));
   if (why) {
     panel.replaceChildren(intro, el("p", { class: "muted", text: why }), el("h3", { text: "Proposals" }), list);
@@ -275,7 +276,7 @@ function renderFactoryShare() {
     panel.replaceChildren(factoryImportedBox(agent));
     return;
   }
-  const intro = el("p", { class: "muted small", text: "Peers you publish it to see it in their catalog: its name, version, purpose, the most access it asks for and how its evaluation went, never its knowledge, outputs or paths. They may import a release: it is verified, and runs nothing until it passes an evaluation on their own accounts. Peers can also just delegate to its deployment." });
+  const intro = el("p", { class: "muted small", text: "Peers you publish it to see it under Agents from peers while you're connected: its name, version, purpose, the most access it asks for and how its evaluation went, never its knowledge, outputs or paths. They may import a release: it is verified, and runs nothing until it passes an evaluation on their own accounts. Peers can also just delegate to its deployment." });
   const released = (agent.releases ?? []).filter((r) => r.state === "released").map((r) => r.version);
   const why = agent.state === "retired" ? "It is retired: it is published to no one."
     : !released.length ? "Release it first: only released versions are published." : null;
@@ -359,7 +360,7 @@ async function loadFactoryCatalog() {
   const count = $("#factory-catalog-count");
   count.textContent = String(fresh);
   count.hidden = !fresh;
-  $("#factory-catalog-btn").setAttribute("aria-label", fresh ? `Catalog, ${factoryPlural(fresh, "release", "releases")} you haven't imported` : "Catalog");
+  $("#factory-catalog-btn").setAttribute("aria-label", fresh ? `From peers, ${factoryPlural(fresh, "release", "releases")} you haven't imported` : "From peers");
   if ($("#factory-catalog-dialog").open) renderFactoryCatalog();
 }
 
@@ -368,17 +369,52 @@ function factoryCatalogControl(entry, tag) {
     ?? $("#factory-catalog-close");
 }
 
+/// Agents from peers: what peers publish to you, then what you share (redrawn as either
+/// changes, focus staying on the release or agent it was on).
 function renderFactoryCatalog() {
   const list = $("#factory-catalog-list");
   const active = document.activeElement;
   const focused = active?.closest?.("#factory-catalog-list [data-entry]")?.dataset.entry;
+  const sharedFocus = active?.closest?.("#factory-catalog-shared [data-shared]")?.dataset.shared;
   if (!factoryCatalog.entries.length) {
-    list.replaceChildren(el("li", { class: "empty" }, "No peer publishes an agent to you right now. A peer who publishes one (",
-      el("strong", { text: "Share" }), " on its agent) shows here while you're connected."));
+    list.replaceChildren(el("li", { class: "empty" }, "No peer publishes an agent to you right now. One shows here once a peer chooses ",
+      el("strong", { text: "Share" }), " on it and publishes it to you, while you're both connected."));
   } else {
     list.replaceChildren(...factoryCatalog.entries.map(factoryCatalogItem));
   }
+  renderFactoryShared();
   if (focused) factoryCatalogControl(focused, active.localName).focus();
+  else if (sharedFocus) {
+    (document.querySelector(`#factory-catalog-shared [data-shared="${CSS.escape(sharedFocus)}"] button`)
+      ?? $("#factory-catalog-close")).focus();
+  }
+}
+
+/// Your agents published to peers, as the factory's list has them.
+function renderFactoryShared() {
+  const shared = factoryState.agents.filter((a) => a.state !== "retired" && !a.imported && a.publication?.versions?.length);
+  $("#factory-catalog-shared").replaceChildren(...shared.length ? shared.map(factorySharedItem) : [
+    el("li", { class: "empty" }, "You share no agent yet. To share one, open it in the Agent factory, choose ",
+      el("strong", { text: "Share" }), " and publish a release to peers on your allowlist: they see it under Agents from peers while you're connected."),
+  ]);
+}
+
+function factorySharedItem(a) {
+  const { peers = [], versions } = a.publication;
+  const change = el("button", { type: "button", class: "btn small", "aria-label": `Change sharing of ${a.name}` }, "Change sharing");
+  const releases = `${versions.length === 1 ? "Release" : "Releases"} ${versions.join(", ")}`;
+  change.addEventListener("click", () => {
+    $("#factory-catalog-dialog").close();
+    return openFactoryAgent(a.name, $("#factory-catalog-btn"), "share");
+  });
+  return el("li", { class: "factory-agent", "data-shared": a.name },
+    factoryAvatar(a),
+    el("div", { class: "who" },
+      el("span", { class: "worker-head" }, el("span", { class: "name", text: a.name })),
+      a.title ? el("span", { class: "role", text: a.title }) : null,
+      el("span", { class: "sub", text: peers.length ? `${releases} to ${peers.join(", ")}`
+        : `${releases} to no peer: none on your allowlist has it now` }),
+      el("div", { class: "worker-actions" }, change)));
 }
 
 function factoryCatalogItem(e) {
@@ -440,7 +476,7 @@ async function importFactoryEntry(e, accept, button, error) {
 
 async function openFactoryCatalog() {
   try {
-    await loadFactoryCatalog();
+    await Promise.all([loadFactoryCatalog(), factoryState.loaded ? null : loadFactory()]);
   } catch (err) {
     toast(err.message, "error");
     return;

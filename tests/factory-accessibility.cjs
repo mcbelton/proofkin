@@ -120,7 +120,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   sandbox.state.approvals = [{ title: `Release agent ${NAME} 1.1.0?`, text: "The evaluation passed." }];
   sandbox.state.agents = [{ name: "replacement" }];
   const entries = [{ name: "catalog-agent", version: "1.0.0", publisher: "reviewer", publisher_id: "peer-reviewer", description: "Reads reports", access: "read-only" }];
-  const listed = [agent];
+  const listed = [agentWith({ name: "old-triage", state: "retired" }), agent];
   const answers = {
     "GET /api/factory/agents": { agents: listed },
     "GET /api/factory/templates": { templates: [{ name: "researcher", title: "Researcher", purpose: "Finds sources", access: "read-only", eval_cases: 3 }] },
@@ -133,8 +133,13 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   open(agent, draft, answers);
   await F.loadFactory();
   const card = $('[aria-labelledby="factory-h"]');
-  inOrder(card, "#factory-catalog-btn", "#factory-new-btn", "#factory-list button");
+  inOrder(card, "#factory-new-btn", "#factory-catalog-btn", "#factory-list button", ".factory-retired summary");
   audit(card);
+  const retired = $(".factory-retired details");
+  retired.open = true;
+  inOrder(card, ".factory-retired summary", '.factory-retired [data-agent="old-triage"] button');
+  audit(card);
+  retired.open = false;
 
   const newAgent = $("#factory-new-btn");
   const newDialog = $("#factory-new-dialog");
@@ -160,7 +165,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   await fire(catalogBtn, "click");
   const catalogClose = $("#factory-catalog-close");
   focusIs(catalogClose);
-  inOrder(catalog, "#factory-catalog-close", "#factory-catalog-list input", "#factory-catalog-list button");
+  inOrder(catalog, "#factory-catalog-close", "#factory-catalog-list input", "#factory-catalog-list button", "#factory-catalog-shared button");
   audit(catalog);
   const importBtn = $("#factory-catalog-list button");
   $("#factory-catalog-list input").checked = true;

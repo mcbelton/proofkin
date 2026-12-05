@@ -1,7 +1,8 @@
 // Cases for the agent factory's dialog (ui/factory.js): the Deployments form says why it
 // can't deploy before it sends, Evaluate shows the last evaluation's result, and approving a
-// release redraws Deployments. tests/ui.rs runs this with node, on a small fake page: the
-// script runs with the page's own el() and $ from ui/app.js.
+// release redraws Deployments; with --list, the card's list of agents; with --catalog, its
+// Agents from peers dialog; with --accessibility, its WCAG checks. tests/ui.rs runs this with
+// node, on a small fake page: the script runs with the page's own el() and $ from ui/app.js.
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -600,11 +601,224 @@ async function deploymentCases() {
   console.log("ok: the deploy form says why it can't deploy before it sends, Evaluate shows the last result, and a sign-off redraws Deployments");
 }
 
-const run = process.argv[2] === "--accessibility"
-  ? require("./factory-accessibility.cjs")({
+async function listCases() {
+  const rowOf = (name) => $(`#factory-list [data-agent="${name}"]`);
+  const nameOf = (button) => button.getAttribute("aria-labelledby").split(" ").map((id) => document.getElementById(id).textContent).join(" ");
+  const aboutOf = (button) => document.getElementById(button.getAttribute("aria-describedby")).textContent;
+  const lineOf = (name) => rowOf(name).querySelector(".sub").textContent;
+  const at = "2025-05-02T10:00:00Z";
+  const passed = { id: "ev-1", state: "passed", started: at, recommended: route };
+  const agents = [
+    agentWith({ name: "old-one", state: "retired", active_version: "0.3.0", evaluations: [passed] }),
+    agentWith({ name: "fine", title: "Reads reports", evaluations: [{ ...passed, id: "ev-3", state: "cancelled", recommended: null }, passed] }),
+    agentWith({ name: "failing", evaluations: [{ ...passed, id: "ev-2", state: "failed", recommended: null }, passed] }),
+    agentWith({ name: "broken", state: "draft", active_version: null, releases: [], errors: 2, warnings: 1 }),
+    agentWith({ name: "busy", state: "draft", active_version: null, releases: [], evaluations: [{ ...passed, state: "running", running: true, done: 3, total: 9 }] }),
+    agentWith({ name: "older", state: "retired", active_version: null, releases: [] }),
+  ];
+  routes = { "GET /api/factory/agents": { agents }, "GET /api/factory/catalog": { entries: [{ name: "x", version: "1.0.0", publisher: "p", publisher_id: "peer-p" }] } };
+  await F.loadFactory();
+
+  // The title has its line; New agent (primary), then From peers with its count, under it.
+  assert.deepStrictEqual($("#factory-h").parentNode.children, [$("#factory-h")]);
+  const actions = $("#factory-new-btn").parentNode;
+  assert.deepStrictEqual(actions.children, [$("#factory-new-btn"), $("#factory-catalog-btn")]);
+  assert.ok($("#factory-new-btn").matches(".btn.primary"));
+  assert.ok(!$("#factory-catalog-btn").matches(".primary"));
+  assert.strictEqual($("#factory-catalog-btn").textContent.trim(), "From peers");
+  await F.loadFactoryCatalog();
+  assert.strictEqual($("#factory-catalog-count").textContent, "1");
+  assert.ok(!$("#factory-catalog-count").hidden);
+  assert.strictEqual($("#factory-catalog-btn").getAttribute("aria-label"), "From peers, 1 release you haven't imported");
+
+  // One button per agent opens it, named by its name and state; no separate Open.
+  const top = $("#factory-list").children;
+  assert.deepStrictEqual(top.map((li) => li.dataset.agent ?? li.className), ["fine", "failing", "broken", "busy", "factory-retired"]);
+  for (const li of $("#factory-list").querySelectorAll("[data-agent]")) {
+    const buttons = li.querySelectorAll("button");
+    assert.strictEqual(buttons.length, 1, li.dataset.agent);
+    assert.strictEqual(buttons[0].textContent.includes("Open"), false);
+  }
+  const fine = rowOf("fine").querySelector("button");
+  assert.strictEqual(nameOf(fine), "fine Active");
+  assert.deepStrictEqual(rowOf("fine").children, [fine], "the whole row is the button");
+  assert.match(aboutOf(fine), /^Reads reports/);
+
+  // Its line says what needs attention, or the release and recommended model; never "No problems".
+  assert.strictEqual(lineOf("fine"), "Release 1.0.0 · recommended model: copilot claude-opus-5.5, max reasoning");
+  assert.strictEqual(rowOf("fine").querySelectorAll(".badge").length, 0, "its line names the release");
+  assert.strictEqual(lineOf("failing"), "Evaluation failed: open it to see why");
+  assert.strictEqual(rowOf("failing").querySelector(".badge").textContent, "Release 1.0.0");
+  assert.strictEqual(lineOf("broken"), "2 blueprint errors · Not evaluated yet: open it to evaluate it");
+  assert.strictEqual(lineOf("busy"), "Evaluating · 3 of 9 runs done");
+  assert.ok(rowOf("failing").querySelector(".sub").matches(".attention"));
+  assert.ok(!rowOf("fine").querySelector(".sub").matches(".attention"));
+  assert.doesNotMatch($("#factory-list").textContent, /No problems/);
+
+  // Retired agents: collapsed under Retired (N), after the others, open as the owner left it.
+  const group = () => $("#factory-list .factory-retired details");
+  assert.strictEqual(group().querySelector("summary").textContent, "Retired (2)");
+  assert.ok(!group().open);
+  assert.deepStrictEqual(group().querySelectorAll("[data-agent]").map((li) => li.dataset.agent), ["old-one", "older"]);
+  assert.strictEqual(lineOf("old-one"), "Last release 0.3.0");
+  group().querySelector("summary").focus();
+  group().open = true;
+  await fire(group(), "toggle");
+  await F.loadFactory();
+  assert.ok(group().open);
+  assert.strictEqual(document.activeElement, group().querySelector("summary"));
+  group().open = false;
+  await fire(group(), "toggle");
+
+  // A redraw keeps focus on the agent it was on, into Retired if that's where it went.
+  const before = rowOf("fine").querySelector("button");
+  before.focus();
+  await F.loadFactory();
+  assert.notStrictEqual(rowOf("fine").querySelector("button"), before);
+  assert.strictEqual(document.activeElement, rowOf("fine").querySelector("button"));
+  agents[1] = { ...agents[1], state: "retired" };
+  await F.loadFactory();
+  assert.ok(group().open);
+  assert.strictEqual(document.activeElement, rowOf("fine").querySelector("button"));
+  assert.ok(group().contains(document.activeElement));
+
+  // Retired while its dialog is open: closing it goes back to its row, opening Retired.
+  group().open = false;
+  await fire(group(), "toggle");
+  const failing = rowOf("failing").querySelector("button");
+  routes["GET /api/factory/agents/failing"] = agents[2];
+  routes["GET /api/factory/drafts/failing"] = { problems: [], blueprint: { deploy: { folders: [] } } };
+  routes["GET /api/factory/evaluations/ev-2"] = new Error("its report isn't needed here");
+  await fire(failing, "click");
+  assert.ok($("#factory-agent-dialog").open);
+  assert.strictEqual(F.factoryState.open, "failing");
+  agents[2] = { ...agents[2], state: "retired" };
+  await F.loadFactory();
+  $("#factory-agent-dialog").close();
+  assert.ok(group().open);
+  assert.strictEqual(document.activeElement, rowOf("failing").querySelector("button"));
+
+  console.log("ok: the factory card's actions sit under its title, one button opens each agent, its line says what needs attention, and retired agents are collapsed last");
+}
+
+async function catalogCases() {
+  const dialog = $("#factory-catalog-dialog");
+  const label = (n) => n.getAttribute("aria-label") ?? n.id;
+  const subOf = (n) => n.querySelectorAll(".sub").map((s) => s.textContent);
+  const entries = [
+    { name: "summarizer", version: "2.0.0", publisher: "reviewer", publisher_id: "peer-reviewer", description: "Summarizes reports",
+      access: "read-only", eval_summary: { pass_rate: 0.9, cases: 4, adversarial_passed: true } },
+    { name: "fixer", version: "1.1.0", publisher: "alice", publisher_id: "peer-alice", description: "Fixes failing tests",
+      access: "workspace-write", eval_summary: { pass_rate: 1, cases: 2, adversarial_passed: false }, here: "imported" },
+  ];
+  const agents = [
+    agentWith({ name: "shared-one", title: "Reads reports", publication: { peers: ["reviewer", "alice"], versions: ["1.0.0"] },
+      choices: { peers: ["reviewer", "alice"] } }),
+    agentWith({ name: "two-releases", publication: { peers: ["reviewer"], versions: ["1.0.0", "1.1.0"] } }),
+    agentWith({ name: "private" }),
+    agentWith({ name: "unpublished", publication: { peers: [], versions: [] } }),
+    agentWith({ name: "orphaned", publication: { peers: [], versions: ["0.9.0"] } }),
+    agentWith({ name: "from-alice", state: "imported", imported: { publisher: "alice", publisher_id: "peer-alice", versions: [] } }),
+  ];
+  routes = {
+    "GET /api/factory/agents": { agents },
+    "GET /api/factory/catalog": { entries },
+    "GET /api/factory/agents/shared-one": agents[0],
+    "GET /api/factory/drafts/shared-one": { problems: [], blueprint: { deploy: { folders: [] } } },
+  };
+  await F.loadFactory();
+
+  // From peers opens Agents from peers, at Close.
+  await fire($("#factory-catalog-btn"), "click");
+  assert.ok(dialog.open);
+  assert.strictEqual(document.activeElement, $("#factory-catalog-close"));
+  assert.strictEqual(document.getElementById(dialog.getAttribute("aria-labelledby")).textContent, "Agents from peers");
+  assert.deepStrictEqual(dialog.querySelectorAll("h3").map((h) => h.textContent), ["Published to you", "Shared by you"]);
+  for (const part of dialog.querySelectorAll("section")) {
+    assert.strictEqual(document.getElementById(part.getAttribute("aria-labelledby")).localName, "h3");
+  }
+
+  // Published to you, as before: what each is for, the access it asks, its evaluation on its
+  // publisher's accounts, and Import (after its report choice) for what isn't imported yet.
+  const summarizer = $('#factory-catalog-list [data-entry="peer-reviewer/summarizer@2.0.0"]');
+  assert.strictEqual(summarizer.querySelector(".role").textContent, "Summarizes reports");
+  assert.match(summarizer.textContent, /Read only access/);
+  assert.match(subOf(summarizer)[0], /^90% of its own runs passed on reviewer's accounts · 4 cases of its own · the built-in attacks resisted$/);
+  assert.strictEqual(label(summarizer.querySelector("button")), "Import summarizer 2.0.0 from reviewer");
+  const fixer = $('#factory-catalog-list [data-entry="peer-alice/fixer@1.1.0"]');
+  assert.match(fixer.textContent, /Edit files access/);
+  assert.strictEqual(fixer.querySelector("button"), null);
+  assert.match(fixer.textContent, /You imported it/);
+
+  // Shared by you: your agents published to peers, with their releases and to whom; not
+  // what you don't publish or imported.
+  const shared = () => $("#factory-catalog-shared");
+  assert.deepStrictEqual(shared().children.map((li) => li.dataset.shared), ["shared-one", "two-releases", "orphaned"]);
+  const one = $('#factory-catalog-shared [data-shared="shared-one"]');
+  assert.strictEqual(one.querySelector(".role").textContent, "Reads reports");
+  assert.deepStrictEqual(subOf(one), ["Release 1.0.0 to reviewer, alice"]);
+  assert.deepStrictEqual(subOf($('#factory-catalog-shared [data-shared="two-releases"]')), ["Releases 1.0.0, 1.1.0 to reviewer"]);
+  assert.deepStrictEqual(subOf($('#factory-catalog-shared [data-shared="orphaned"]')), ["Release 0.9.0 to no peer: none on your allowlist has it now"]);
+
+  // The keyboard goes Close, then each release's report choice before its Import, then each
+  // shared agent's Change sharing.
+  assert.deepStrictEqual(dialog.querySelectorAll("button, input, select, textarea, a, summary, [tabindex]").map(label), [
+    "factory-catalog-close", summarizer.querySelector("input").id, "Import summarizer 2.0.0 from reviewer",
+    "Change sharing of shared-one", "Change sharing of two-releases", "Change sharing of orphaned",
+  ]);
+  assert.strictEqual(summarizer.querySelector("label").getAttribute("for"), summarizer.querySelector("input").id);
+
+  // A redraw of the factory's list or of the catalog keeps focus on the agent it was on.
+  const change = (name) => $(`#factory-catalog-shared [data-shared="${name}"] button`);
+  const before = change("two-releases");
+  before.focus();
+  await F.loadFactory();
+  assert.notStrictEqual(change("two-releases"), before);
+  assert.strictEqual(document.activeElement, change("two-releases"));
+  await F.loadFactoryCatalog();
+  assert.strictEqual(document.activeElement, change("two-releases"));
+  // Unpublished meanwhile: it leaves the list and focus goes to Close.
+  agents[1] = { ...agents[1], publication: null };
+  await F.loadFactory();
+  assert.strictEqual(change("two-releases"), null);
+  assert.strictEqual(document.activeElement, $("#factory-catalog-close"));
+
+  // Change sharing opens the agent at Share; closing it goes back to From peers.
+  await fire(change("shared-one"), "click");
+  assert.ok(!dialog.open);
+  assert.ok($("#factory-agent-dialog").open);
+  assert.strictEqual(F.factoryState.open, "shared-one");
+  assert.strictEqual(F.factoryState.tab, "share");
+  assert.strictEqual(document.activeElement, $("#ftab-share"));
+  assert.match($("#fpanel-share").textContent, /Published: 1\.0\.0 to reviewer, alice\./);
+  $("#factory-agent-dialog").close();
+  assert.strictEqual(document.activeElement, $("#factory-catalog-btn"));
+
+  // The empty states say how an agent gets here and how to share yours.
+  entries.length = 0;
+  agents.splice(0, agents.length, agentWith({ name: "private" }));
+  await F.loadFactory();
+  await fire($("#factory-catalog-btn"), "click");
+  assert.strictEqual($("#factory-catalog-list").textContent,
+    "No peer publishes an agent to you right now. One shows here once a peer chooses Share on it and publishes it to you, while you're both connected.");
+  assert.strictEqual($("#factory-catalog-shared").textContent,
+    "You share no agent yet. To share one, open it in the Agent factory, choose Share and publish a release to peers on your allowlist: they see it under Agents from peers while you're connected.");
+  assert.deepStrictEqual(dialog.querySelectorAll("button").map(label), ["factory-catalog-close"]);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.strictEqual(document.activeElement, $("#factory-catalog-btn"));
+
+  console.log("ok: Agents from peers lists what peers publish to you and what you share, with empty states that say what to do, in keyboard order");
+}
+
+const modes = {
+  "--accessibility": () => require("./factory-accessibility.cjs")({
     $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox,
-  })
-  : deploymentCases();
+  }),
+  "--list": listCases,
+  "--catalog": catalogCases,
+};
+const run = (modes[process.argv[2]] ?? deploymentCases)();
 run.catch((err) => {
   console.error(err);
   process.exit(1);
