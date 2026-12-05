@@ -650,30 +650,33 @@ function peerFolderChoices() {
 }
 
 function planItNamesTheIssueOrItsOpenSubIssues() {
-  const plan = (item, all = []) => {
+  const planTree = vm.runInNewContext(`${fs.readFileSync(path.join(__dirname, "..", "ui", "plan-tree.js"), "utf8")}\n;planTree`, {});
+  const plan = (item, all = [], peers = []) => {
     const composer = { value: "", dispatchEvent() {}, focus() {} };
-    vm.runInNewContext(codeBetween("function kindOfLabels(", "/** Opens Describe with issue")
+    vm.runInNewContext(codeBetween("function kindOfLabels(", "/** The issue Draft with a model… was opened on")
       + "planFromItem(item, all, 'acme/app');", {
-      planText, item, all, state: { peers: [], playbook: "release" },
+      planText, planTree, item, all, state: { peers, playbook: "release" },
       $: (id) => id === "#composer-input" ? composer : { close() {} },
       document: { querySelector: () => null }, Event: class {}, toast() {},
     });
     return composer.value;
   };
   const item = { number: 7, title: "Crash on start", labels: ["P1", "Bug"] };
-  assert.equal(plan(item), "kind: bug\ndo @peer:folder issue=#7 Crash on start");
+  assert.equal(plan(item), "// 1 wave: #7\nkind: bug\ndo #any issue=#7 Crash on start");
   assert.equal(plan({ ...item, labels: ["documentation"] }),
-    "kind: docs\ndo @peer:folder issue=#7 Crash on start");
-  assert.equal(plan({ ...item, labels: ["question"] }), "do @peer:folder issue=#7 Crash on start");
+    "// 1 wave: #7\nkind: docs\ndo #any issue=#7 Crash on start");
+  assert.equal(plan({ ...item, labels: ["question"] }), "// 1 wave: #7\ndo #any issue=#7 Crash on start");
   assert.equal(plan({ ...item, labels: ["task"], parent: 3 }),
-    "tracker: acme/app\ntrack: #3\nkind: task\ndo @peer:folder issue=#7 Crash on start");
+    "// 1 wave: #7\ntracker: acme/app\ntrack: #3\nkind: task\ndo #any issue=#7 Crash on start");
 
-  const closed = { kind: "issue", number: 8, title: "Record the crash", open: false, parent: 7 };
-  const open = { kind: "issue", number: 9, title: "Fix the crash", open: true, parent: 7 };
-  assert.equal(plan({ ...item, parent: 3 }, [closed]),
-    "track: #3\nkind: bug\ndo @peer:folder issue=#7 Crash on start");
-  assert.equal(plan({ ...item, parent: 3 }, [closed, open]),
-    "track: #7\nkind: bug\ni9 @peer:folder issue=#9 Fix the crash");
+  // Its open sub-issues, on #any in the first folder a worker shares.
+  const worker = { name: "w1", capabilities: ["copilot"], shares: [{ name: "data" }, { name: "app" }] };
+  const closed = { number: 8, title: "Record the crash", state: "closed", children: [] };
+  const open = { number: 9, title: "Fix the crash", state: "open", children: [] };
+  assert.equal(plan({ ...item, parent: 3, children: [closed] }, [], [worker]),
+    "// 1 wave: #7\ntrack: #3\nkind: bug\ndo #any:app issue=#7 Crash on start");
+  assert.equal(plan({ ...item, parent: 3, children: [closed, open] }, [], [worker]),
+    "// 1 wave: #9\ntrack: #7\nkind: bug\ni9 #any:app issue=#9 Fix the crash");
 }
 
 peerFolderChoices();

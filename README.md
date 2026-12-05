@@ -3208,17 +3208,59 @@ the run on GitHub: issue #M, which continues #12 (full), …*. A later run with
 when a run passes. An issue GitHub refuses to make is left out, and the run's tracking
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
-tracker, and **Board items** lists what is open by status; **Plan it** starts a plan on an
+tracker, and **Board items** lists what is open by status. Under each issue is its tree:
+its sub-issues and theirs, three levels down, as indented lists. Each sub-issue links to
+GitHub (in a new tab) with its status on the board (else *open*, or *closed*, shown
+dimmed) and what it needs, when it is on the board too (*needs #836*, a done one with its
+state: *#12 (closed)*). The tree says how many sub-issues it doesn't show, and the item's
+own line what it needs. Tab walks the tree in order, and screen readers hear each list's
+level; text and dimmed titles use the theme's colors, AA in both themes, as
+[docs/ux-guidelines.md](docs/ux-guidelines.md) asks. **Plan it** and **Draft with a
+model…** stay on the item's own line. **Plan it** starts a plan on an
 item, of the kind its labels say (`bug`, `feature`, `enhancement`, `documentation` or
-`task`). With open sub-issues, the run is tracked on the item with a step per open
-sub-issue. Otherwise the step names the item with `issue=#N`, and `track:` names its
-parent if it has one. **Plan it** keeps the plan in the item's repository even for a
-task plan. **Draft with a model…** has your profile's model draft the plan from the
-issue's text (**Plan › From an issue…** opens the same list).
+`task`). With open sub-issues, the run is tracked on the item. It gets a step for each open
+issue at the bottom of the item's open sub-issue tree, each with `issue=` on `#any:<folder>`
+(the first folder a worker shares with you, else `#any`). An issue with open sub-issues is
+worked through them, and closed issues are left out with everything under them.
+Otherwise the step names the item with `issue=#N`, and `track:` names its parent if it has
+one. A step runs `after` the steps for the issues it needs, or that an issue above it
+needs (see *What an item holds and needs* below). Needing an issue with open sub-issues
+waits for all of them. Steps that need nothing of each other run in parallel. The plan
+starts with a comment that gives its waves and any needs outside the plan that are still
+open:
+
+```text
+// 3 waves: #836, #837 → #838 → #839, #840
+// Still open outside the plan: #12, needed by #838
+```
+
+What its issues need must not go round in a cycle. **Plan it** refuses one, naming its
+issues (*#836 needs #837 and #837 needs #836*), in the item's row. It reads three levels of
+sub-issues and makes at most 20 steps, the ones that run first. The comment says what it
+left out. **Plan it** keeps the plan in the item's repository even for a task plan.
+**Draft with a model…** has your profile's model draft the plan from the issue's text. It
+also gets the item's tree and needs as **Plan it** reads them, with what **Plan it** would
+make of them, as external content of at most 12,000 characters (**Plan › From an
+issue…** opens the same list). The cycle message is plain text in an alert in the item's
+row, and the buttons are labelled and reachable from the keyboard, as in
+[docs/ux-guidelines.md](docs/ux-guidelines.md).
 **Add existing issues** (`tracker add`) puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already
 set stay). Tracked steps link their issue, and a plan its run's.
+
+**What an item holds and needs.** `tracker items` and the web UI's list of board items
+(`GET /api/tracker/items`) read, for each issue, its sub-issues three levels down (number,
+title, state, status on the board when it is on it, and repository when it isn't the
+tracker's) and the issues it needs done first. Those are GitHub's *blocked by*
+relationship, then each issue that a line saying `Needs #N` names in the issue's text
+(`Needs owner/repo#N` for another repository; `needs`, `Needs:` and lists such as
+`Needs #3, #4 and acme/lib#5` count, code doesn't). Needs that are not on the board are
+looked up for their title and state. `tracker items` shows them as *needs #4, acme/lib#5*.
+To keep GitHub's rate limit, it lists 50 sub-issues of an issue and counts the rest. It
+reads the sub-issues of at most 200 issues at each level, and lists at most 20 needs per
+item (100 looked up in all). Where GitHub has no *blocked by* relationship (an older GitHub
+Enterprise Server), needs come only from `Needs #N` lines, and the list says so once.
 
 GitHub sometimes answers a batch of board adds with an error after carrying out some or
 all of them (an HTTP 502), and a board whose **Auto-add sub-issues** workflow is on puts
