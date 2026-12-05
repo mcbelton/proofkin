@@ -29,6 +29,7 @@ const { taskNode: card, planNode } = vm.runInNewContext(`${declarations.join(eol
   state: { runs: [] },
   openPlans: new Map(),
   resumeOffer: () => ({}), resumeCardLine: () => null,
+  planResumeParts: () => ({ actions: [], line: null }),
   icon: () => null, ICONS: {},
   document: {
     createElement: (tag) => new Node(tag),

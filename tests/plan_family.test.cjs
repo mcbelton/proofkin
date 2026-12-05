@@ -1,0 +1,275 @@
+// Cases for a plan and the runs that resume it, shown as one family in Tasks (ui/plan-family.js),
+// run by tests/ui.rs: the pure helpers, then the cards as the page draws them (app.js's own
+// renderTasks, planNode and taskNode, resume.js's resumeOffer and Resume…, on the small fake
+// page of tests/fake-page.cjs), with the agent's answers to POST /api/runs/ID/resume played by
+// a fake fetch. Clearing by family is in tests/task_clear.test.cjs.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+
+const ui = path.join(__dirname, "..", "ui");
+const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+const take = (name) => {
+  const found = new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?\\r?\\n\\}\\r?\\n`, "m").exec(app);
+  assert.ok(found, `app.js defines ${name}`);
+  return found[0];
+};
+const dollar = /^const \$ = .*$/m.exec(app);
+assert.ok(dollar, "app.js defines $");
+const helpers = [dollar[0], ...["el", "api", "shownStatus", "waitKind", "taskWait", "stepRetryChoice",
+  "stepRetryKey", "stepRetryNode", "taskNode", "planNode", "renderTasks"].map(take)];
+
+// ---------- the page ----------
+const toasts = [];
+const requests = [];
+let answer = () => assert.fail("no request was expected");
+let gate = Promise.resolve();
+const sandbox = {
+  document, Node, HTMLElement: Element,
+  signIn: Promise.resolve(), authLost: false, token: "token",
+  SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  fetch: async (p, options = {}) => {
+    const request = { method: options.method ?? "GET", path: p, body: options.body };
+    requests.push(request);
+    await gate;
+    const { status = 200, body } = answer(request);
+    return { ok: status < 400, status, statusText: "", json: async () => body };
+  },
+  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+  state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [] },
+  autoResumeEnabled: true,
+  openPlans: new Map(), openResults: new Map(),
+  stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
+  promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
+  statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
+  icon: () => null, ICONS: {}, openRun: () => {}, cancelTask: () => {},
+  stepRetryRequests: new Set(), stepRetryErrors: new Map(),
+  renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
+};
+vm.createContext(sandbox);
+vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
+for (const file of ["resume.js", "plan-family.js", "task-clear.js"]) {
+  vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
+}
+const F = vm.runInContext(`({ planFamilies, planFamilyMembers, planFamilyNewest, planFamilyTitle,
+  planFamilySummary, planFamilyResume, planFamilyStatus })`, sandbox);
+mount(index, "section", 'aria-labelledby="tasks-h"');
+
+// ---------- a plan, the run that resumed it, and the run that resumed that one ----------
+const going = (status) => status === "running" || status === "waiting";
+const step = (id, plan, name, status, more = {}) => ({
+  id, plan, step: name, status, provider: "copilot", target: "local", prompt: `step ${name}`,
+  started_ms: 1000 + id, finished_ms: going(status) ? undefined : 2000 + id, ...more,
+});
+// Plan 10 stopped with b failed; the boss resumed it as plan 20 (try 1 of 2), which stopped
+// too; the owner resumed that as plan 30, still running b.
+const first = () => [step(11, 10, "a", "done", { run: "r10" }), step(12, 10, "b", "failed", { run: "r10" })];
+const second = (b = "failed") => [
+  step(21, 20, "a", "done", { run: "r20", resumes: "r10" }), step(22, 20, "b", b, { run: "r20", resumes: "r10" })];
+const third = (b = "running") => [
+  step(31, 30, "a", "done", { resumes: "r20", ...(going(b) ? {} : { run: "r30" }) }),
+  step(32, 30, "b", b, { resumes: "r20", ...(going(b) ? {} : { run: "r30" }) })];
+const automatic = { try_number: 1, tries: 2 };
+const oneResume = {
+  tasks: [...first(), ...second()],
+  runs: [{ id: "r20", resumes: "r10" }, { id: "r10", resumed_by: ["r20"] }],
+  runLinks: [{ id: "r20", resumes: "r10", automatic }, { id: "r10", resumed_by: ["r20"] }],
+};
+const twoResumes = {
+  tasks: [...first(), ...second(), ...third()],
+  runs: [{ id: "r20", resumes: "r10" }, { id: "r10", resumed_by: ["r20"] },
+    { id: "r30", resumes: "r20", plan: 30, step_outcomes: {} }],
+  runLinks: [{ id: "r30", resumes: "r20" }, { id: "r20", resumes: "r10", resumed_by: ["r30"], automatic },
+    { id: "r10", resumed_by: ["r20"] }],
+};
+const pending = { run: "r20", due_unix: 1700, try_number: 2, tries: 2, reason: "b stopped on worker: the provider is unavailable" };
+
+// ---------- the helpers ----------
+function helperCases() {
+  const plans = F.planFamilies(twoResumes.tasks, twoResumes.runLinks);
+  const shape = (id) => {
+    const p = plans.get(id);
+    return JSON.parse(JSON.stringify({ run: p.run, resumes: p.resumes, parent: p.parent, children: p.children, root: p.root, how: p.how }));
+  };
+  assert.deepEqual(shape(10), { run: "r10", resumes: null, parent: null, children: [20], root: 10, how: null });
+  assert.deepEqual(shape(20), { run: "r20", resumes: "r10", parent: 10, children: [30], root: 10, how: "automatic" });
+  // Still going, it has no saved run on its steps: its link names the run it resumes.
+  assert.deepEqual(shape(30), { run: null, resumes: "r20", parent: 20, children: [], root: 10, how: "manual" });
+  assert.deepEqual([...F.planFamilyMembers(plans, 10)], [10, 20, 30]);
+  assert.equal(F.planFamilyNewest(plans, 10).id, 30);
+  assert.equal(F.planFamilyTitle(plans.get(20)), "Resumed automatically · try 1 of 2 · plan 20");
+  assert.equal(F.planFamilyTitle(plans.get(30)), "Resumed manually · plan 30");
+  assert.equal(F.planFamilyTitle({ ...plans.get(30), how: null }), "Resumed · plan 30");
+  assert.equal(F.planFamilySummary(plans, 10), "1 of 2 steps done · b running in plan 30");
+  // A failed step a later run took up shows resumed; the newest run's own failure doesn't.
+  assert.equal(F.planFamilyStatus(plans.get(10).steps[1], plans.get(10)), "resumed");
+  assert.equal(F.planFamilyStatus(plans.get(10).steps[0], plans.get(10)), "done");
+  const ended = F.planFamilies([...first(), ...second()]);
+  assert.equal(F.planFamilyStatus(ended.get(20).steps[1], ended.get(20)), "failed");
+  // A resume whose plan was cleared starts its own family.
+  const alone = F.planFamilies(second(), oneResume.runLinks);
+  assert.equal(alone.get(20).root, 20);
+  assert.equal(alone.get(20).parent, null);
+
+  // Resume…: disabled on an earlier run, with why; offered on the newest once it stopped,
+  // with its pending automatic resume.
+  const offer = (runId, more = {}) => ({ runId, offer: true, ...more });
+  const st = (p, o, waiting = [], on = true) => JSON.parse(JSON.stringify(F.planFamilyResume(p, plans, o, waiting, on)));
+  assert.deepEqual(st(plans.get(20), offer("r20", { offer: false })),
+    { disabled: "Resuming in plan 30", offer: false, pending: null, autoOff: false });
+  assert.equal(st(plans.get(10), offer("r10", { offer: false })).disabled, "Resumed in plan 20");
+  const newest = F.planFamilies(oneResume.tasks, oneResume.runLinks).get(20);
+  assert.deepEqual(st(newest, offer("r20"), [pending]), { disabled: null, offer: true, pending, autoOff: false });
+  assert.deepEqual(st(newest, offer("r20"), [], false), { disabled: null, offer: true, pending: null, autoOff: true });
+  // Still going: nothing to say yet.
+  assert.deepEqual(st(plans.get(30), offer(null, { offer: false })), { disabled: null, offer: false, pending: null, autoOff: false });
+}
+
+// ---------- the cards ----------
+const list = $("#task-list");
+const card = (plan) => list.querySelector(`[data-plan="${plan}"]`);
+const head = (plan) => card(plan).children.find((c) => c.className === "plan-head");
+const title = (plan) => head(plan).querySelector(".task-title").textContent;
+const line = (plan) => card(plan).children.find((c) => c.localName === "p" && c.className === "task-meta").textContent;
+const resumeButtons = (plan) => head(plan).querySelectorAll("button").filter((b) => b.textContent === "Resume…");
+const chip = (plan, name) => card(plan).querySelector(".plan-graph").querySelectorAll("button")
+  .find((b) => b.getAttribute("aria-label").startsWith(`Step ${name}: `));
+const why = (button) => document.getElementById(button.getAttribute("aria-describedby")).textContent;
+
+function show(fixture, more = {}) {
+  Object.assign(sandbox.state, { autoResumes: [], ...fixture, ...more });
+  sandbox.renderTasks();
+}
+
+async function cardCases() {
+  // One plan that stopped: its card as before, offering Resume….
+  show({ tasks: first(), runs: [{ id: "r10" }], runLinks: [] });
+  assert.equal(list.children.length, 1);
+  assert.equal(line(10), "1 of 2 steps done · 1 failed");
+  assert.equal(resumeButtons(10).length, 1);
+  assert.ok(!resumeButtons(10)[0].disabled);
+
+  // One resume: inside its plan's card, titled with how it started.
+  show(oneResume);
+  assert.deepEqual(list.children.map((c) => c.getAttribute("data-plan")), ["10"], "one card for the family");
+  const children = card(10).children.at(-1);
+  assert.equal(children.localName, "ol");
+  assert.equal(children.className, "plan-children");
+  assert.ok(children.getAttribute("aria-label"));
+  assert.equal(children.children[0], card(20));
+  assert.equal(title(20), "Resumed automatically · try 1 of 2 · plan 20");
+  // The outer card sums up the newest run; its own bar is the newest run's.
+  assert.equal(line(10), "1 of 2 steps done · b failed in plan 20");
+  const bar = card(10).querySelector(".plan-bar");
+  assert.equal(bar.getAttribute("aria-valuetext"), "1 of 2 steps done · b failed in plan 20");
+  assert.equal(card(20).querySelector(".plan-bar"), null, "a resume has its words, not a second bar");
+  assert.equal(line(20), "1 of 2 steps done · 1 failed");
+  // The earlier run's failed step shows resumed, linking to the run that took it up.
+  assert.match(chip(10, "b").className, /\bresumed\b/);
+  assert.doesNotMatch(chip(10, "b").className, /\bfailed\b/);
+  assert.equal(chip(10, "b").getAttribute("aria-label"), "Step b: Resumed in plan 20 on local. Show it");
+  const stepCard = card(10).querySelector('[data-task="12"]');
+  assert.equal(stepCard.querySelector(".status").className, "status resumed");
+  const link = stepCard.querySelector('a[href="#plan-20"]');
+  assert.equal(link.textContent, "plan 20");
+  assert.equal(link.parentNode.textContent, "Resumed in plan 20");
+  // Resume… on the earlier run is disabled, saying why; the newest, stopped, offers it.
+  const [earlier] = resumeButtons(10);
+  assert.ok(earlier.disabled);
+  assert.equal(why(earlier), "Resumed in plan 20");
+  assert.equal(resumeButtons(20).length, 1);
+  assert.ok(!resumeButtons(20)[0].disabled);
+  assert.equal(resumeButtons(20)[0].getAttribute("aria-label"), "Resume evidence run r20");
+  // Automatic resumes off: the stopped card says so; on, with none pending, it says nothing.
+  assert.equal(card(20).querySelector(".plan-auto"), null);
+  sandbox.autoResumeEnabled = false;
+  show(oneResume);
+  assert.match(card(20).textContent, /Automatic resumes are turned off/);
+  assert.doesNotMatch(card(10).children.filter((c) => c.className !== "plan-children").map((c) => c.textContent).join(""),
+    /turned off/, "only the newest run says it");
+  sandbox.autoResumeEnabled = true;
+
+  // A pending automatic resume: when, which try and why, with Resume now.
+  show(oneResume, { autoResumes: [pending] });
+  const auto = card(20).querySelector(".plan-auto");
+  assert.equal(auto.querySelector("p").textContent,
+    "Resumes automatically at T1700000 (try 2 of 2): b stopped on worker: the provider is unavailable");
+  const now = () => card(20).querySelector(".plan-auto button");
+  assert.equal(now().textContent, "Resume now");
+  assert.equal(now().getAttribute("type"), "button");
+  assert.equal(document.getElementById(now().getAttribute("aria-describedby")), auto.querySelector("p"));
+  assert.equal(auto.querySelector(".form-error").getAttribute("role"), "alert");
+  assert.equal(card(10).querySelector(".plan-children").children.length, 1);
+
+  // Two quick clicks make one request; meanwhile the button says so and is disabled.
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  answer = (r) => {
+    assert.equal(r.method, "POST");
+    assert.equal(r.path, "/api/runs/r20/resume");
+    assert.deepEqual(JSON.parse(r.body), {});
+    return { body: { plan: 30, run: "r30", steps: {} } };
+  };
+  const clicked = now();
+  const firstClick = fire(clicked, "click");
+  assert.equal(now().textContent, "Resuming…");
+  assert.ok(now().disabled);
+  const again = [fire(clicked, "click"), fire(now(), "click")];
+  open();
+  await Promise.all([firstClick, ...again]);
+  gate = Promise.resolve();
+  assert.equal(requests.length, 1, "one resume");
+  assert.match(toasts.at(-1), /^Resuming run r20 now in plan 30/);
+  // The new run shows inside the family, as the agent's events say.
+  show(twoResumes);
+  assert.equal(card(20).querySelector(".plan-auto"), null);
+
+  // A refusal shows by the button in the agent's words; it can be pressed again.
+  show(oneResume, { autoResumes: [pending] });
+  const refusal = "run r20 was already resumed in run r30";
+  answer = () => ({ status: 409, body: { error: refusal } });
+  await fire(now(), "click");
+  assert.equal(requests.length, 2);
+  assert.equal(card(20).querySelector(".plan-auto .form-error").textContent, refusal);
+  assert.equal(now().textContent, "Resume now");
+  assert.ok(!now().disabled);
+  assert.equal(document.activeElement, now(), "focus stays on the button");
+
+  // Two resumes: the second inside the first.
+  show(twoResumes);
+  assert.deepEqual(list.children.map((c) => c.getAttribute("data-plan")), ["10"]);
+  assert.ok(list.querySelector('[data-plan="10"] .plan-children [data-plan="20"] .plan-children [data-plan="30"]'));
+  assert.equal(title(30), "Resumed manually · plan 30");
+  assert.equal(line(10), "1 of 2 steps done · b running in plan 30");
+  // The Tab order follows the nesting: a run's own controls, then its resumes'.
+  const buttons = list.querySelectorAll("button");
+  const evidence = (plan) => buttons.indexOf(head(plan).querySelector('button[aria-label="Open the plan\'s evidence run"]'));
+  assert.ok(evidence(10) < evidence(20), "the first run's controls come before its resume's");
+  // While the second resume goes, the run it resumes says so; none offers Resume….
+  assert.ok(resumeButtons(20)[0].disabled);
+  assert.equal(why(resumeButtons(20)[0]), "Resuming in plan 30");
+  assert.equal(why(resumeButtons(10)[0]), "Resumed in plan 20");
+  assert.equal(resumeButtons(30).length, 0);
+  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…" && !b.disabled).length, 0);
+  assert.match(chip(20, "b").className, /\bresumed\b/);
+
+  // The newest run finished: the family says so; nothing is left to resume.
+  show({ ...twoResumes, tasks: [...first(), ...second(), ...third("done")],
+    runs: [{ id: "r30", resumes: "r20" }, ...twoResumes.runs.slice(0, 2)] });
+  assert.equal(line(10), "2 of 2 steps done in plan 30");
+  assert.equal(why(resumeButtons(20)[0]), "Resumed in plan 30");
+  assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…" && !b.disabled).length, 0);
+}
+
+(async () => {
+  helperCases();
+  await cardCases();
+  console.log("ok: a plan's resumes nest in its card, the family sums up its newest run, Resume… shows only where it can do something, and Resume now makes one resume");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -68,10 +68,10 @@ async function cases() {
   assert.equal(resumed.kind, "resumed");
   assert.equal(resumed.outcome, null);
   const line = stepRetryNode(failed, resumed);
-  assert.equal(line.children[0], "Resumed in run ");
+  assert.equal(line.children[0], "Resumed in ");
   assert.equal(line.children[1].tag, "a");
   assert.equal(line.children[1].attrs.href, "#plan-2");
-  assert.equal(line.children[1].children[0], "new");
+  assert.equal(line.children[1].children[0], "plan 2");
   assert.ok(line.children.every((part) => part?.tag !== "button"));
 
   const saved = [{ ...old, resumed_by: ["new"] }, { id: "new", step_outcomes: { ship: "pull request #646 merged" } }];
@@ -82,6 +82,7 @@ async function cases() {
     });
     const line = stepRetryNode(failed, ended);
     assert.equal(line.children[1].attrs.href, "#run-new");
+    assert.equal(line.children[1].children[0], "run new");
     assert.equal(line.children[2], " · pull request #646 merged");
   }
   console.log("ok: step retry choices, loading and resumed links follow the run's state");

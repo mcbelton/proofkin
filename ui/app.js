@@ -1868,14 +1868,13 @@ function stepRetryNode(t, choice) {
     const plan = choice.plan ?? state.tasks.find((s) => s.run === choice.run)?.plan;
     const link = el("a", {
       href: plan == null ? `#run-${choice.run}` : `#plan-${plan}`,
-      "aria-label": `Open run ${choice.run}`,
       onclick: (event) => {
         if (plan != null && document.getElementById(`plan-${plan}`)) return;
         event.preventDefault();
         openRun(choice.run);
       },
-    }, choice.run);
-    return el("p", { class: "task-meta", role: "status" }, "Resumed in run ", link,
+    }, plan == null ? `run ${choice.run}` : `plan ${plan}`);
+    return el("p", { class: "task-meta", role: "status" }, "Resumed in ", link,
       choice.outcome ? ` · ${choice.outcome}` : null);
   }
   if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
@@ -2172,27 +2171,37 @@ function showStep(id) {
 }
 
 /** A plan run (here, or a team run this agent leads for a peer): how far it is, its
- * steps in the order they can run, then each step. */
-function planNode(planId, steps) {
+ * steps in the order they can run, then each step. In a family (`plans`, see planFamilies)
+ * the runs that resume it show inside its card, and the outer card sums up the newest run. */
+function planNode(planId, steps, plans = null) {
+  const fam = plans?.get(planId) ?? null;
+  const child = fam?.parent != null;
   // Running steps that only wait for something outside their peers count as waiting.
-  const count = (status) => steps.filter((s) => shownStatus(s) === status).length;
+  const statusOf = (s) => (fam ? planFamilyStatus(s, fam, shownStatus) : shownStatus(s));
+  const count = (status) => steps.filter((s) => statusOf(s) === status).length;
   const [done, running, waiting] = [count("done"), count("running"), count("waiting")];
   const ended = !running && !waiting;
   const lead = steps.find((s) => s.for_peer)?.for_peer;
   const words = [
     `${done} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`,
     running ? `${running} running` : "", waiting ? `${waiting} waiting` : "",
-    ...["failed", "skipped", "cancelled"].map((s) => (count(s) ? `${count(s)} ${s}` : "")),
+    ...["failed", "skipped", "cancelled", "resumed"].map((s) => (count(s) ? `${count(s)} ${s}` : "")),
   ].filter(Boolean).join(" · ");
-  const bar = el("div", {
+  // A family's outer card shows its newest run's state; its resumes, their own words.
+  const newest = fam && !child && fam.children.length ? planFamilyNewest(plans, planId) : null;
+  const barSteps = newest?.steps ?? steps;
+  const barCount = (status) => barSteps.filter((s) => (newest ? planFamilyStatus(s, newest, shownStatus) : statusOf(s)) === status).length;
+  const summary = newest ? planFamilySummary(plans, planId, shownStatus) : words;
+  const bar = child ? null : el("div", {
     class: "plan-bar", role: "progressbar", "aria-label": lead ? `Team run for ${lead}` : "Plan progress",
-    "aria-valuemin": "0", "aria-valuemax": String(steps.length), "aria-valuenow": String(steps.length - running - waiting),
-    "aria-valuetext": words,
+    "aria-valuemin": "0", "aria-valuemax": String(barSteps.length),
+    "aria-valuenow": String(barSteps.length - barCount("running") - barCount("waiting")),
+    "aria-valuetext": summary,
   });
   for (const status of ["done", "failed", "skipped", "cancelled", "running", "waiting"]) {
-    if (!count(status)) continue;
+    if (!bar || !barCount(status)) continue;
     const seg = el("span", { class: `seg ${status}` });
-    seg.style.flexGrow = String(count(status));
+    seg.style.flexGrow = String(barCount(status));
     bar.append(seg);
   }
   // Columns by how long each step waits: those in a column can run side by side.
@@ -2212,14 +2221,15 @@ function planNode(planId, steps) {
   const graph = el("ol", { class: "plan-graph", "aria-label": "Its steps in the order they can run: each column waits for the one before" },
     ...columns.map((col) => el("li", { class: "plan-col" },
       ...col.map((s) => {
-        const status = taskStatusText(s);
+        const resumedIn = statusOf(s) === "resumed" ? fam.children.at(-1) : null;
+        const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
         const chipText = s.approval_wait ? [status, review].filter(Boolean).join(" · ") : review;
         const target = s.approval_wait ? "" : ` on ${s.target}`;
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const detail = [review, redo?.note, s.status === "running" ? s.progress?.text : null].filter(Boolean).join(" · ");
         return el("button", {
-          type: "button", class: `step-chip ${shownStatus(s)}${chipText ? " has-review" : ""}`,
+          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
           "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
@@ -2232,13 +2242,18 @@ function planNode(planId, steps) {
   const runId = steps.find((s) => s.run)?.run;
   const planIssue = steps.find((s) => s.plan_issue)?.plan_issue;
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
+  // In a family, only the newest run offers Resume…: an earlier one says why it can't.
   const resume = resumeOffer(steps, state.tasks, state.runs);
+  const resumeParts = planResumeParts(fam ?? { id: planId, steps, children: [] }, plans, resume);
   const head = el("div", { class: "plan-head" },
-    el("span", { class: "task-title", text: lead ? `Team run for ${lead}'s team step` : `Plan · started ${stamp(steps[0].started_ms)}` }),
+    el("span", {
+      class: "task-title",
+      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step` : `Plan · started ${stamp(steps[0].started_ms)}`,
+    }),
     el("span", { class: "head-actions" },
       planIssue ? externalLink(planIssue.url, `Issue #${planIssue.number}`, `The plan's issue, #${planIssue.number}, on GitHub`, { class: "btn small" }) : null,
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
-      resume.offer ? resumeButton(runId) : null,
+      ...resumeParts.actions,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
@@ -2247,11 +2262,16 @@ function planNode(planId, steps) {
     el("summary", { text: `Steps (${steps.length})` }),
     el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended))));
   details.addEventListener("toggle", () => openPlans.set(planId, details.open));
+  // Its resumes, inside it: a second resume inside the first.
+  const children = fam?.children.length ? el("ol", {
+    class: "plan-children", "aria-label": `Runs that resume ${child ? `plan ${planId}` : "this plan"}`,
+  }, ...fam.children.map((id) => planNode(id, plans.get(id).steps, plans))) : null;
   return el("li", {
-    class: `plan-group${ended ? " ended" : ""}`, "data-plan": planId, id: `plan-${planId}`, tabindex: "-1",
+    class: `plan-group${ended ? " ended" : ""}${child ? " plan-child" : ""}`, "data-plan": planId, id: `plan-${planId}`,
+    tabindex: "-1",
   },
-    head, el("p", { class: "task-meta", text: lead ? `${words}. Your team runs it; ${lead} sees each step as it goes.` : words }),
-    resumeCardLine(resume), bar, graph, details);
+    head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
 }
 
 function renderTasks() {
@@ -2260,18 +2280,22 @@ function renderTasks() {
   const focusedPick = taskClearFocused(list);
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
-  $("#clear-tasks-btn").hidden = !state.tasks.some((t) => !["running", "waiting"].includes(t.status));
+  $("#clear-tasks-btn").hidden = !taskClearItems(state.tasks).length;
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
   }
-  // Newest first; a plan's steps together, where its newest step is.
+  // Newest first; a plan's steps together, and the runs that resume it inside its card, where
+  // the family's newest step is (ui/plan-family.js).
+  const plans = planFamilies(state.tasks, state.runLinks ?? []);
   const shown = new Set();
   for (const t of [...state.tasks].reverse()) {
     if (t.plan == null) list.append(taskNode(t));
-    else if (!shown.has(t.plan)) {
-      shown.add(t.plan);
-      list.append(planNode(t.plan, state.tasks.filter((s) => s.plan === t.plan)));
+    else {
+      const root = plans.get(t.plan).root;
+      if (shown.has(root)) continue;
+      shown.add(root);
+      list.append(planNode(root, plans.get(root).steps, plans));
     }
   }
   // Finished plans and tasks can be picked to clear (ui/task-clear.js).
@@ -2286,7 +2310,7 @@ function renderTasks() {
 async function clearTasks() {
   const ok = await confirmDialog({
     title: "Clear finished tasks?",
-    body: "Done, failed, cancelled and skipped tasks leave this list (a plan's steps once the whole plan has ended). Running tasks stay, and so do evidence runs.",
+    body: "Done, failed, cancelled and skipped tasks leave this list (a plan's steps once the whole plan has ended, and a plan with the runs that resume it once the newest of them has). Running tasks stay, and so do evidence runs.",
     confirm: "Clear finished",
     danger: true,
   });
@@ -2805,8 +2829,12 @@ async function loadRuns() {
   const list = $("#runs-list");
   // Keep active resumptions for their step links, but only list saved evidence runs here.
   const runs = [...res.runs, ...(res.resuming ?? [])];
-  const changed = JSON.stringify(runs) !== JSON.stringify(state.runs);
-  state.runs = runs;
+  // How runs resume each other, and the automatic resumes still to come: the plan cards show them.
+  const links = res.run_links ?? [];
+  const pending = res.auto_resumes ?? [];
+  const changed = JSON.stringify([runs, links, pending])
+    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? []]);
+  Object.assign(state, { runs, runLinks: links, autoResumes: pending });
   if (changed) renderTasks();
   $("#runs-count").textContent = res.runs.length;
   list.replaceChildren();
@@ -2842,6 +2870,7 @@ function renderAutoResume() {
 }
 
 async function loadAutoResume() {
+  const before = autoResumeEnabled;
   try {
     const { enabled } = await api("/api/plans/auto-resume");
     if (!savingAutoResume) autoResumeEnabled = enabled;
@@ -2850,6 +2879,8 @@ async function loadAutoResume() {
     $("#plan-auto-resume-error").textContent = err.message;
   }
   renderAutoResume();
+  // A stopped plan's card says when automatic resumes are off.
+  if (autoResumeEnabled !== before) renderTasks();
 }
 
 async function changeAutoResume() {
@@ -2861,6 +2892,7 @@ async function changeAutoResume() {
       method: "PUT", body: JSON.stringify({ enabled: !autoResumeEnabled }),
     });
     autoResumeEnabled = enabled;
+    renderTasks();
   } catch (err) {
     $("#plan-auto-resume-error").textContent = err.message;
   } finally {
@@ -7096,6 +7128,7 @@ async function loadState() {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
     ignored: s.ignored,
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
+    runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
   });
   renderMe();
   renderPlanDraftModels();
@@ -7132,6 +7165,8 @@ function connectEvents() {
     else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
     else if (msg.type === "plan-settings") {
       loadAutoResume();
+      // Pending automatic resumes follow the owner's setting.
+      loadRuns().catch((err) => toast(err.message, "error"));
       loadDelegateSetting();
       loadMergeSetting();
       loadUpgradeSettings();
