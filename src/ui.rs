@@ -516,6 +516,9 @@ struct Shared {
     /// What squads learned about their members' checks from the evidence runs, for the
     /// Squads card (see [`CheckTimes`]).
     check_times: Mutex<CheckTimes>,
+    /// The run links and pending automatic resumes `GET /api/state` and `GET /api/runs`
+    /// answer, kept until runs or the automatic resumes' tickets change (see [`RunLists`]).
+    run_lists: RunLists,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -566,6 +569,63 @@ impl CheckTimes {
             self.read = Some(std::time::Instant::now());
         }
         &self.history
+    }
+}
+
+/// Each run that resumes another or is resumed (see [`run_links`]) and the automatic resumes
+/// the boss still means to make (see [`crate::resume::automatic::waiting`]), as
+/// `GET /api/state` and `GET /api/runs` answer them. Read from the runs once and kept, they
+/// are read again only after [`Shared::runs_changed`] or a ticket made or cleared says they
+/// changed: a request reads no run record when nothing changed.
+#[derive(Default)]
+struct RunLists {
+    kept: Mutex<KeptRunLists>,
+    /// How many times the lists were read from the runs.
+    reads: AtomicU64,
+}
+
+#[derive(Default)]
+struct KeptRunLists {
+    /// Counts the changes, so lists read while one happened aren't kept.
+    changes: u64,
+    lists: Option<Arc<ReadRunLists>>,
+}
+
+struct ReadRunLists {
+    links: Vec<crate::runs::RunLinks>,
+    /// With automatic resumes on: the owner's setting is read on each answer.
+    auto_resumes: Vec<crate::resume::automatic::PendingResume>,
+}
+
+impl RunLists {
+    /// The lists kept, or read from `profile`'s runs if a change came since.
+    fn now(&self, profile: &Profile) -> Arc<ReadRunLists> {
+        let changes = {
+            let kept = self.kept.lock().unwrap();
+            if let Some(lists) = &kept.lists {
+                return lists.clone();
+            }
+            kept.changes
+        };
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let links = run_links(profile);
+        let auto_resumes = crate::resume::automatic::waiting_if_on(profile, &links);
+        let lists = Arc::new(ReadRunLists {
+            links,
+            auto_resumes,
+        });
+        let mut kept = self.kept.lock().unwrap();
+        if kept.changes == changes {
+            kept.lists = Some(lists.clone());
+        }
+        lists
+    }
+
+    /// Runs or tickets changed: the next answer reads the lists again.
+    fn changed(&self) {
+        let mut kept = self.kept.lock().unwrap();
+        kept.changes += 1;
+        kept.lists = None;
     }
 }
 
@@ -765,9 +825,22 @@ impl Shared {
     /// An evidence run was saved: pages list it, and the Squads card says again how long
     /// the members' checks take.
     fn runs_changed(&self) {
+        self.run_lists.changed();
         self.check_times.lock().unwrap().read = None;
         self.send(json!({ "type": "runs" }));
         self.broadcast_peers();
+    }
+
+    /// The run links and the pending automatic resumes (see [`RunLists`]), as `profile`'s
+    /// settings now leave them.
+    fn run_lists(&self, profile: &Profile) -> (Value, Value) {
+        let lists = self.run_lists.now(profile);
+        let auto_resumes = if profile.config.auto_resume_off {
+            json!([])
+        } else {
+            json!(lists.auto_resumes)
+        };
+        (json!(lists.links), auto_resumes)
     }
 
     fn publish_peers(&self, changed_only: bool) {
@@ -1232,6 +1305,7 @@ async fn start_inner(
         auto_resumes: std::sync::OnceLock::new(),
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
+        run_lists: RunLists::default(),
         ui_hosts: Mutex::new(ui_hosts),
         auth,
         github_sign_ins: github_sign_in::SignIns::default(),
@@ -2250,9 +2324,9 @@ async fn state(State(s): State<AppState>) -> Json<Value> {
     v["tasks"] = json!(s.tasks.lock().unwrap().clone());
     v["approvals"] = approvals_json(&s);
     let profile = s.profile_now();
-    let links = run_links(&profile);
-    v["auto_resumes"] = json!(crate::resume::automatic::waiting(&profile, &links));
-    v["run_links"] = json!(links);
+    let (links, auto_resumes) = s.run_lists(&profile);
+    v["auto_resumes"] = auto_resumes;
+    v["run_links"] = links;
     v["builtin_checks"] = crate::spec::BUILT_IN_CHECKS
         .iter()
         .map(|name| json!({ "name": name, "about": crate::spec::about(name) }))
@@ -3622,6 +3696,7 @@ async fn change_merge_setting(
 
 fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
     let (launch, warn) = (Arc::downgrade(shared), Arc::downgrade(shared));
+    let changed = Arc::downgrade(shared);
     crate::resume::automatic::Retrier::new(
         shared.agent.clone(),
         shared.info.profile.clone(),
@@ -3638,6 +3713,11 @@ fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
             }
         },
     )
+    .on_tickets_changed(move || {
+        if let Some(s) = changed.upgrade() {
+            s.run_lists.changed();
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -6153,8 +6233,7 @@ async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
     // With the links and the pending automatic resumes `GET /api/state` has, so the page
     // keeps them as runs change.
-    let links = run_links(profile);
-    let auto_resumes = crate::resume::automatic::waiting(&s.profile_now(), &links);
+    let (links, auto_resumes) = s.run_lists(&s.profile_now());
     Ok(Json(json!({
         "runs": runs,
         "resuming": resuming,
@@ -7097,6 +7176,103 @@ mod tests {
             reply.add_permits(1);
         }
         assert!(mail.try_recv().is_err());
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Cancels plan step `task` once a sign-off is open; the id of the run saved.
+    async fn cancel_at_signoff(s: &AppState, task: &Value) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let task = task.as_u64().unwrap();
+        let Json(cancelled) = cancel_task(State(s.clone()), Path(task)).await.unwrap();
+        cancelled["run"].as_str().unwrap().to_owned()
+    }
+
+    /// `GET /api/state` keeps the run links and pending automatic resumes (#1003): two calls
+    /// with no run change between them read the runs once, and a run resumed, then saved,
+    /// between calls is in the next call's links, which `GET /api/runs` answers too.
+    #[tokio::test]
+    async fn the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved() {
+        use crate::agent::AgentConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let reads = || s.run_lists.reads.load(Ordering::Relaxed);
+        let lists = || {
+            let s = s.clone();
+            async move {
+                let Json(state) = state(State(s)).await;
+                (state["run_links"].clone(), state["auto_resumes"].clone())
+            }
+        };
+
+        let text = "retro: off\nwork approve @me Do it".to_owned();
+        let Json(plan) = create_plan(State(s.clone()), Json(PlanBody { text }))
+            .await
+            .unwrap();
+        let first = cancel_at_signoff(&s, &plan["steps"]["work"]).await;
+        let before = reads();
+        assert_eq!(lists().await, (json!([]), json!([])));
+        assert_eq!(lists().await, (json!([]), json!([])));
+        assert_eq!(reads(), before + 1, "the second call reads no run");
+
+        let Json(resumed) = resume_run(
+            State(s.clone()),
+            Path(first.clone()),
+            Json(crate::resume::Ask::default()),
+        )
+        .await
+        .unwrap();
+        let next = resumed["run"].as_str().unwrap().to_owned();
+        let links = json!([
+            { "id": next, "resumes": first },
+            { "id": first, "resumed_by": [next] },
+        ]);
+        assert_eq!(lists().await, (links.clone(), json!([])), "resumed");
+        assert_eq!(reads(), before + 2);
+
+        assert_eq!(cancel_at_signoff(&s, &resumed["steps"]["work"]).await, next);
+        let going = std::fs::read_dir(profile.runs_in_progress_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .count();
+        assert_eq!(going, 0, "the links come from the saved run");
+        assert_eq!(lists().await, (links.clone(), json!([])), "saved");
+        let Json(runs) = list_runs(State(s.clone())).await.unwrap();
+        assert_eq!(runs["run_links"], links);
+        assert_eq!(runs["auto_resumes"], json!([]));
+        assert_eq!(reads(), before + 3);
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

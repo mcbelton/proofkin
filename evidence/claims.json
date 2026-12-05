@@ -1203,6 +1203,16 @@
       ]
     },
     {
+      "id": "PLAN-RESUME-STATE-KEPT",
+      "area": "plans",
+      "claim": "The agent keeps the run links and pending automatic resumes that GET /api/state and GET /api/runs answer, and reads them from the runs again only when runs change (a run starts, is saved or ends) or a pending resume's ticket is made, taken over or given up: two GET /api/state calls with no run change between them read the run records once, a run resumed or saved between calls is in the next call's lists, and the owner's automatic-resume setting is read on each call.",
+      "tests": [
+        "lib::ui::the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved",
+        "ui::a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists",
+        "ui::the_state_and_the_runs_list_name_each_automatic_try_and_the_next_one"
+      ]
+    },
+    {
       "id": "PLAN-RESUME-FAMILY",
       "area": "web ui",
       "claim": "A plan and the runs that resume it are one card in Tasks: each resuming run shows inside the card of the run it resumes, a second resume inside the first, titled with how it started (\"Resumed automatically · try 1 of 2 · plan 71\" or \"Resumed manually · plan 72\"), in tab order and as a labelled list screen readers announce as the card's group. The outer card's bar and line show the newest run's state; an earlier run's failed step shows resumed, linking to the plan that took it up. Resume… is offered only by the newest run once it stopped: on an earlier run it is disabled, saying \"Resumed in plan N\", and while a resume goes on it says \"Resuming in plan N\". A run with a pending automatic resume says when it is due, which try of how many and why the run stopped, with Resume now, which takes the pending resume over; two quick clicks send one request, and a refusal shows inline in the server's words. With automatic resumes turned off the card says so. /api/runs names, for each automatic resume, which try it was, with the pending tries as /api/state has them. Clear finished and Clear selected take a family together, from one checkbox on its outer card, only once its newest run finished; the agent keeps a plan while a resume of it goes on.",
