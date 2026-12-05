@@ -19,12 +19,13 @@
 //! (see [`peers`]). The log keeps each question from Teams or a peer that the stand-in decided,
 //! and the queue the taken messages waiting for the owner, for the retention period the owner
 //! sets (see [`log`]). Nothing answers in Teams yet: the
-//! Teams side comes with later items. Fields this version doesn't know (`channels`,
-//! `status_message`, and those inside `topics`, `audience`, `escalation` and `limits`) are kept
+//! agent polls the owner's Teams chats for questions to them while they are away, and decides
+//! on each as a dry run without posting a reply (see [`chats`]). Fields this version doesn't
+//! know (`channels` and those inside `topics`, `audience`, `escalation` and `limits`) are kept
 //! as they are when the file changes. With `away auto`, the owner counts as away while their
-//! Outlook automatic replies are on, as the agent reads them (see [`away`]). While the owner is
-//! away, the agent polls their Teams chats for the questions to them, as a dry run that
-//! decides and posts nothing yet (see [`chats`]).
+//! Outlook automatic replies are on, as the agent reads them (see [`away`]). With
+//! `status-message on`, the agent sets the owner's Teams status message while they are away,
+//! and clears it when they are back if it is still its own (see [`status`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -51,6 +52,7 @@ pub mod away;
 pub mod chats;
 pub mod log;
 pub mod peers;
+pub mod status;
 
 /// The configuration's file in the profile's folder.
 pub const FILE: &str = "standin.json";
@@ -141,6 +143,10 @@ pub struct StandIn {
     /// [`StandIn::retention`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
+    /// Whether the agent sets the owner's Teams status message while they are away, as the
+    /// owner set it with `proofkin standin status-message`; off by default. See [`status`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_message: bool,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1169,6 +1175,34 @@ impl StandIn {
         )
     }
 
+    /// The `status-message` setting in words, and when the stand-in set its Teams status
+    /// message, if it did and it may still be there.
+    pub fn describe_status_message(&self, profile: &Profile) -> String {
+        if !self.status_message {
+            return format!(
+                "off: your Teams status message is left as it is; to set it while you are \
+                 away: proofkin standin status-message on --profile {}",
+                profile.name
+            );
+        }
+        let text = format!(
+            "on: while you are away, it sets your Teams status message to \"{}\" (just \"Out.\" \
+             when the end isn't known), only when you have none, and clears it when you are \
+             back if it is still its own",
+            status::text(Some("<date>"))
+        );
+        match status::Kept::load(&status::path(profile)) {
+            Ok(status::Kept { set: Some(set), .. }) => {
+                format!(
+                    "{text}; it set it {}",
+                    away::time_in(set.at, &chrono::Local)
+                )
+            }
+            Ok(_) => text,
+            Err(e) => format!("{text}; {e:#}"),
+        }
+    }
+
     /// The provider and the model the stand-in routes questions and answers them with: the
     /// first provider `profile` is signed in to (Copilot, Claude, then Codex), with the model
     /// `proofkin standin model` set, or else the profile's default model for that provider
@@ -1362,6 +1396,7 @@ impl StandIn {
         };
         for (field, value) in [
             ("away", absence.shown.clone()),
+            ("status", self.describe_status_message(profile)),
             ("label", self.label(profile).describe()),
             ("audience", self.audience.describe()),
             ("escalation", escalation),
@@ -3252,10 +3287,10 @@ mod tests {
     }
 
     /// Saving and loading keeps the fields this version doesn't know, at the top (channels,
-    /// status_message, ...) and inside topics, audience, escalation and limits, and keeps the
-    /// topics and the never-answer subjects as they are; a change through `update` keeps them
-    /// too. The file is written through a temporary file renamed into place, owner-only, with
-    /// nothing left behind.
+    /// ...) and inside topics, audience, escalation and limits, and keeps the topics, the
+    /// never-answer subjects and the status_message setting as they are; a change through
+    /// `update` keeps them too. The file is written through a temporary file renamed into
+    /// place, owner-only, with nothing left behind.
     #[test]
     fn a_round_trip_keeps_fields_it_does_not_know() {
         let dir = tempfile::tempdir().unwrap();
@@ -3299,6 +3334,7 @@ mod tests {
         let never = ["HR", "legal", "personal matters"];
         assert_eq!(standin.never, Some(strings(&never)));
         assert_eq!(standin.other["channels"][0]["team"], json!("Payments"));
+        assert!(standin.status_message);
         assert_eq!(standin.audience.other["groups"], json!(["payments"]));
         assert_eq!(standin.topics[0].other["saved_answers"], json!(3));
         standin.save(&path).unwrap();

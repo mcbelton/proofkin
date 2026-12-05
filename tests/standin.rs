@@ -442,9 +442,9 @@ fn label_and_show_report_when_the_ai_marker_is_added() {
 }
 
 /// Commands keep what they don't change in standin.json, including the fields this version
-/// doesn't know (channels, status_message, and ones inside topics, audience, escalation and
-/// limits), the topics and the never-answer subjects. With topics, on and away on, the
-/// stand-in would be active now.
+/// doesn't know (channels, and ones inside topics, audience, escalation and limits), the
+/// status_message setting, the topics and the never-answer subjects. With topics, on and away
+/// on, the stand-in would be active now.
 #[test]
 fn commands_keep_the_fields_they_do_not_know() {
     let home = tempfile::tempdir().unwrap();
@@ -1636,4 +1636,43 @@ fn retention_sets_how_long_the_log_keeps_questions_and_older_ones_are_removed() 
     assert!(kept[0].contains(&waiting.id), "{file}");
     assert!(kept[1].contains(&new.id), "{file}");
     assert_eq!(proofkin::standin::log::prune_now(&profile).unwrap(), 0);
+}
+
+/// `status-message on|off` turns setting the Teams status message while away on or off in
+/// standin.json (off by default, and then left out of the file), and `show` says what it does
+/// and how to turn it on; any other value is refused.
+#[test]
+fn status_message_on_and_off_change_standin_json_and_show_says_it() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    signed_in_as(home, "Alice Smith");
+    let off = "off: your Teams status message is left as it is; to set it while you are away: \
+               proofkin standin status-message on --profile alice\n";
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("status", off)), "{shown}");
+
+    let on = "on: while you are away, it sets your Teams status message to \"Out until <date>. \
+              My AI stand-in answers what it can.\" (just \"Out.\" when the end isn't known), \
+              only when you have none, and clears it when you are back if it is still its own\n";
+    let said = standin(home, &["status-message", "on"]);
+    assert_eq!(said, format!("profile 'alice': status-message is {on}"));
+    assert_eq!(config(home)["status_message"], json!(true));
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("status", on)), "{shown}");
+
+    let said = standin(home, &["status-message", "off"]);
+    let clears = "while it runs, the agent clears the status message it set within a minute, if \
+                  it is still its own\n";
+    assert_eq!(
+        said,
+        format!("profile 'alice': status-message is {off}{clears}")
+    );
+    assert_eq!(config(home).get("status_message"), None);
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("status", off)), "{shown}");
+
+    let error = refused(home, &["status-message", "auto"]);
+    assert!(error.contains("'auto'"), "{error}");
+    assert!(error.contains("possible values: on, off"), "{error}");
+    assert_eq!(config(home).get("status_message"), None);
 }
