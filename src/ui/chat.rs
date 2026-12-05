@@ -15,7 +15,10 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
-use super::{ApiError, AppState, TaskBody, bad_request, now_ms, standalone_task, start_task_with};
+use super::{
+    ApiError, AppState, TaskBody, bad_request, live_stream, now_ms, standalone_task,
+    start_task_with,
+};
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
 use crate::llm::Provider;
@@ -92,7 +95,7 @@ fn live_updates(
             Err(_) => Event::default().event("refresh").data("history"),
         })
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    live_stream(stream).keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]
@@ -374,6 +377,7 @@ mod tests {
         }
         drop(tx);
         let sent = sent_until_it_ends(live_updates(rx)).await;
+        let sent = sent.strip_prefix(": open\nretry: 3000\n\n").unwrap();
         let (refresh, update) = sent.split_once("\n\n").unwrap();
         assert_eq!(refresh, "event: refresh\ndata: history");
         let update = update.strip_prefix("data: ").unwrap();

@@ -2260,7 +2260,22 @@ fn live_events(
     let stream = BroadcastStream::new(rx)
         .filter_map(|msg| msg.ok())
         .map(|msg| Ok(SseEvent::default().data(msg)));
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    live_stream(stream).keep_alive(KeepAlive::default())
+}
+
+/// How long a page waits before it opens a live stream again once it drops.
+const STREAM_RETRY: Duration = Duration::from_secs(3);
+
+/// Every live stream (`text/event-stream`): an opening message, then `events`. The opening
+/// (the comment `: open` and `retry: 3000`) goes out as soon as the stream opens, before any
+/// event, so a proxy that holds a response's headers until its first body chunk, such as a
+/// Dev Tunnel, passes them on at once rather than with the first event (#1000).
+fn live_stream<S>(events: S) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+{
+    let opening = SseEvent::default().comment("open").retry(STREAM_RETRY);
+    Sse::new(tokio_stream::once(Ok(opening)).chain(events))
 }
 
 #[derive(Deserialize)]
@@ -7098,7 +7113,7 @@ mod tests {
         drop(tx);
         assert_eq!(
             sent_until_it_ends(live_events(rx)).await,
-            "data: two\n\ndata: three\n\n"
+            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\n"
         );
     }
 
