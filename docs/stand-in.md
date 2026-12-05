@@ -816,17 +816,34 @@ machine that stays on, as a sign-in service
    ```powershell
    proofkin ui github-app <CLIENT-ID> --profile boss   # the GitHub OAuth app's client ID
    devtunnel user login -g
-   devtunnel create boss-standin                        # a named tunnel keeps its host name
-   devtunnel port create boss-standin -p 7420
-   proofkin ui hosts add boss-standin-7420.usw2.devtunnels.ms --profile boss
+   devtunnel create boss-standin
+   devtunnel port create boss-standin -p 7420 --protocol http --host-header unchanged --origin-header unchanged
+   devtunnel host boss-standin
    ```
 
-   Then keep `devtunnel host boss-standin` running on it (private: never with
-   `--allow-anonymous`); the service doesn't run the tunnel. From the other machine, open
+   The agent serves HTTP locally; the tunnel's public URL is still HTTPS. Keeping `Host`
+   and `Origin` unchanged prevents remote requests from looking local to the agent.
+
+   Dev Tunnels generates the host name; don't build it from `boss-standin` and the port.
+   Copy just the host name from the `Connect via browser:` URL (or from
+   `devtunnel show boss-standin`) and add it in another terminal on the always-on machine:
+
+   ```powershell
+   proofkin ui hosts add <HOST> --profile boss
+   ```
+
+   Keep `devtunnel host boss-standin` running (private: never with `--allow-anonymous`);
+   the service doesn't run the tunnel. From the other machine, open
    `https://<HOST>/` and sign in with GitHub as the profile's account, or one added with
    `proofkin ui github-users add`. The **Stand-in** card says whether the stand-in is active,
    when the agent last polled the Teams chats and whether it ran as the sign-in service, a
    poll that is overdue, and when it wasn't running.
+
+   To check from the always-on machine without a browser, get a connect token with
+   `devtunnel token boss-standin --scopes connect`. Send `X-Tunnel-Authorization: tunnel <TOKEN>`
+   with each GET request to `https://<HOST>`, without a Proofkin session. `/api/sign-in`
+   should return `{"github":true}`, `/api/state` should return HTTP 401, and `/mcp` should
+   return HTTP 403.
 
 ### What `proofkin standin show` says
 
