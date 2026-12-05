@@ -11,11 +11,13 @@
 //! [`StandIn::judge`]); then the model routes it to a topic and answers from that topic alone,
 //! with its sources, or the stand-in takes a message (see [`StandIn::respond`]). Every reply
 //! carries the label (see [`StandIn::reply`]), and `proofkin standin ask` tries a question
-//! (see [`StandIn::ask_with_model`]). Nothing answers in Teams yet: the Teams side and the log
-//! come with later items. Fields this version doesn't know (`channels`, `status_message`, and
-//! those inside `topics`, `audience`, `escalation` and `limits`) are kept as they are when the
-//! file changes. With `away auto`, the owner counts as away while their Outlook automatic
-//! replies are on, as the agent reads them (see [`away`]).
+//! (see [`StandIn::ask_with_model`]), keeping nothing. The log keeps each question from Teams
+//! or a peer that the stand-in decided, and the queue the taken messages waiting for the owner,
+//! for the retention period the owner sets (see [`log`]). Nothing answers in Teams yet: the
+//! Teams side comes with later items. Fields this version doesn't know (`channels`,
+//! `status_message`, and those inside `topics`, `audience`, `escalation` and `limits`) are kept
+//! as they are when the file changes. With `away auto`, the owner counts as away while their
+//! Outlook automatic replies are on, as the agent reads them (see [`away`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,6 +41,7 @@ use crate::trust::{M365Grant, M365GrantError};
 use crate::workiq::content::UNKNOWN;
 
 pub mod away;
+pub mod log;
 
 /// The configuration's file in the profile's folder.
 pub const FILE: &str = "standin.json";
@@ -52,6 +55,11 @@ pub const DEFAULT_CHAT_COOLDOWN_SECS: u64 = 600;
 pub const MIN_CHAT_COOLDOWN_SECS: u64 = 60;
 /// The longest chat cooldown a profile may set: a day.
 pub const MAX_CHAT_COOLDOWN_SECS: u64 = 86_400;
+/// How long the stand-in's log keeps a question, in days, when the profile sets no retention.
+pub const DEFAULT_RETENTION_DAYS: u32 = 30;
+/// The longest retention a profile may set, in days: as long as a taken message may wait in
+/// the queue (see [`log::QUEUE_DAYS`]).
+pub const MAX_RETENTION_DAYS: u32 = log::QUEUE_DAYS;
 /// Suffix added to labels that don't already end with `(AI)`.
 pub const AI_SUFFIX: &str = " (AI)";
 /// Names no topic may have: topic routing sends a question to `never` (a never-answer
@@ -73,7 +81,7 @@ pub const DEFAULT_NEVER: [&str; 6] = [
 
 /// A profile's stand-in configuration, as in `standin.json`. Without the file, the defaults
 /// apply: off, away `auto`, the default label, no topics, the default never-answer subjects,
-/// everyone, no escalation contact, and the default limits and sensitivity labels.
+/// everyone, no escalation contact, and the default limits, sensitivity labels and retention.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandIn {
     /// Whether the stand-in is on.
@@ -113,6 +121,11 @@ pub struct StandIn {
     /// [`StandIn::model_for`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How long the log keeps a question, in days, as the owner set it with
+    /// `proofkin standin retention`; none: [`DEFAULT_RETENTION_DAYS`]. See
+    /// [`StandIn::retention`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -370,6 +383,38 @@ pub fn parse_cooldown(text: &str) -> std::result::Result<u64, String> {
                  10m, not {text:?}"
             )
         })
+}
+
+/// The retention `text` gives, in days, as `proofkin standin retention` takes it: a number and
+/// a unit (s, m, h or d) that make whole days, like 30d, from 1d to [`MAX_RETENTION_DAYS`].
+pub fn parse_retention(text: &str) -> std::result::Result<u32, String> {
+    duration_secs(text)
+        .filter(|secs| secs % DAY_SECS == 0)
+        .and_then(|secs| u32::try_from(secs / DAY_SECS).ok())
+        .filter(|days| (1..=MAX_RETENTION_DAYS).contains(days))
+        .ok_or_else(|| {
+            format!(
+                "a retention is whole days from 1d to {MAX_RETENTION_DAYS}d, like 30d, not \
+                 {text:?}"
+            )
+        })
+}
+
+/// The seconds `text` gives, trimmed: a number and a unit (s, m, h or d), like 2d; none when it
+/// is something else, or no time at all.
+fn duration_secs(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => DAY_SECS,
+        _ => return None,
+    };
+    let number: u64 = number.parse().ok()?;
+    number.checked_mul(unit).filter(|&secs| secs > 0)
 }
 
 /// A topic the stand-in answers from: what it covers, the topics of the profile's knowledge
@@ -939,6 +984,47 @@ impl StandIn {
         }
     }
 
+    /// How long the log keeps a question, in days: what the owner set, from 1 to
+    /// [`MAX_RETENTION_DAYS`] (a hand-edited value outside that is taken as the nearest), or
+    /// else [`DEFAULT_RETENTION_DAYS`].
+    pub fn retention(&self) -> u32 {
+        self.retention_days
+            .unwrap_or(DEFAULT_RETENTION_DAYS)
+            .clamp(1, MAX_RETENTION_DAYS)
+    }
+
+    /// [`StandIn::retention`] in seconds.
+    pub fn retention_secs(&self) -> u64 {
+        u64::from(self.retention()) * DAY_SECS
+    }
+
+    /// Sets how long the log keeps a question: `days`, from 1 to [`MAX_RETENTION_DAYS`].
+    pub fn set_retention(&mut self, days: u32) -> Result<()> {
+        ensure!(
+            (1..=MAX_RETENTION_DAYS).contains(&days),
+            "a retention is 1 to {MAX_RETENTION_DAYS} days, not {days}"
+        );
+        self.retention_days = Some(days);
+        Ok(())
+    }
+
+    /// The retention in words: "30 days, the default", then that a taken message stays in the
+    /// queue until the owner marks it done, for at most [`log::QUEUE_DAYS`] days.
+    pub fn describe_retention(&self) -> String {
+        let days = self.retention();
+        let unit = if days == 1 { "day" } else { "days" };
+        let default = if self.retention_days.is_none() {
+            ", the default"
+        } else {
+            ""
+        };
+        format!(
+            "{days} {unit}{default}: a taken message stays in the queue until you mark it \
+             done, for at most {} days",
+            log::QUEUE_DAYS
+        )
+    }
+
     /// The provider and the model the stand-in routes questions and answers them with: the
     /// first provider `profile` is signed in to (Copilot, Claude, then Codex), with the model
     /// `proofkin standin model` set, or else the profile's default model for that provider
@@ -1111,6 +1197,7 @@ impl StandIn {
             ("escalation", escalation),
             ("limits", self.limits.describe()),
             ("model", self.describe_model()),
+            ("retention", self.describe_retention()),
             ("labels", self.describe_labels()),
             ("never", self.describe_never()),
         ] {
@@ -1486,7 +1573,7 @@ pub struct Posted {
 /// What becomes of a question: what the fixed answer rules decide (see [`StandIn::judge`]),
 /// then, for an answer candidate, what topic routing and the model answer decide (see
 /// [`StandIn::respond`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Decision {
     /// No reply: the asker sees nothing.
@@ -1553,6 +1640,10 @@ pub struct Judgment {
     /// The reply the asker gets: the answer or the take-a-message reply, or none for a skip
     /// and for an answer candidate the model hasn't decided yet.
     pub reply: Option<Reply>,
+    /// The provider and the model it was asked of, when the model was asked (see
+    /// [`Asking::describe`]), for the stand-in's log; `standin ask` doesn't show it.
+    #[serde(skip)]
+    pub model: Option<String>,
 }
 
 impl Judgment {
@@ -1752,6 +1843,7 @@ impl StandIn {
             answer: None,
             sources: Vec::new(),
             reply,
+            model: None,
         }
     }
 
@@ -1942,6 +2034,7 @@ impl StandIn {
         if judged.decision != Decision::AnswerCandidate {
             return judged;
         }
+        judged.model = Some(asking.describe());
         let prompt = self.routing_prompt(owner, &question.text);
         let routing = asking.run(ROUTING, prompt, BTreeMap::new()).await;
         let topic = match routing.and_then(|output| self.routed(&output)) {
@@ -2281,6 +2374,7 @@ impl Trial {
             answer,
             sources,
             reply,
+            model: _,
         } = &self.judgment;
         let asker = match &self.asker.email {
             Some(email) if *email != self.asker.name => format!("{} <{email}>", self.asker.name),
@@ -2361,6 +2455,16 @@ pub struct Asking<'a> {
 }
 
 impl Asking<'_> {
+    /// The provider and the model it asks, as the stand-in's log keeps them: the provider
+    /// alone for its default model, like `copilot`, or else both, like `claude
+    /// claude-sonnet-4.5`.
+    pub fn describe(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{} {model}", self.provider),
+            None => self.provider.to_string(),
+        }
+    }
+
     /// The model's answer to `prompt`, for the step `step`, with the MCP servers `mcp` and
     /// nothing else: as a question, so without the profile's role and without built-in
     /// tools (no file, shell or write tools), in an empty folder of its own, read-only. A
@@ -5050,7 +5154,8 @@ mod tests {
     /// A question the chosen topic's knowledge covers gets an answer: topic routing picks the
     /// topic, the model answers from its knowledge with its sources, and the reply is the
     /// label, the answer, "Sources: …" and "*Name* can confirm when they're back.". The
-    /// judgment keeps the topic, the answer, the sources and each step's reason.
+    /// judgment keeps the topic, the answer, the sources and each step's reason, and the model
+    /// it asked for the stand-in's log, which its JSON leaves out.
     #[tokio::test]
     async fn a_covered_question_gets_an_answer_with_its_sources() {
         let dir = tempfile::tempdir().unwrap();
@@ -5071,12 +5176,14 @@ mod tests {
         assert_eq!(judged.sources, its_sources());
         assert_eq!(text_of(&judged), SHIPS);
         assert_eq!(model.asked().len(), 2);
+        assert_eq!(judged.model.as_deref(), Some("copilot"), "for the log");
 
         let json = serde_json::to_value(&judged).unwrap();
         assert_eq!(json["decision"], json!("answer"));
         let section = json!({"title": "What the team knows", "section": "payments-release"});
         assert_eq!(json["sources"][1], section);
         assert_eq!(json["reply"], json!(SHIPS));
+        assert_eq!(json.get("model"), None, "{json}");
     }
 
     #[tokio::test]
@@ -5487,6 +5594,7 @@ mod tests {
         assert_judged(&judged, Decision::TakeMessage, 5, never);
         assert_eq!(text_of(&judged), TAKEN);
         assert!(model.asked().is_empty(), "the model never sees it");
+        assert_eq!(judged.model, None, "no model to log");
     }
 
     /// Only the question, the chosen topic's knowledge, its skills and its named MCP tools
@@ -5536,6 +5644,8 @@ mod tests {
             .await;
         let why = "the answer: the model answered from the topic 'onboarding', with 1 source";
         assert_judged(&judged, Decision::Answer, 8, why);
+        let model_name = judged.model.as_deref();
+        assert_eq!(model_name, Some("copilot claude-sonnet-5"), "for the log");
 
         let asked = model.asked();
         assert_eq!(asked.len(), 2);
@@ -5774,6 +5884,61 @@ mod tests {
         let shown = standin.describe(&alice);
         let row = "\n  model       the profile's default model\n";
         assert!(shown.contains(row), "{shown}");
+    }
+
+    /// The log keeps a question 30 days unless `proofkin standin retention` sets 1 to 90 days,
+    /// which it takes as whole days (`parse_retention`); a hand-edited value outside them is
+    /// taken as the nearest. standin.json keeps the retention only when one is set, and `show`
+    /// names it, with the queue's limit: a taken message stays until done, at most 90 days.
+    #[test]
+    fn the_retention_is_30_days_unless_set_from_1_to_90_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = profile(dir.path(), Some("Alice Smith"));
+        let mut standin = StandIn::default();
+        assert_eq!(standin.retention(), 30);
+        assert_eq!(standin.retention_secs(), 30 * DAY_SECS);
+        let queue = "a taken message stays in the queue until you mark it done, for at most 90 \
+                     days";
+        let default = format!("30 days, the default: {queue}");
+        assert_eq!(standin.describe_retention(), default);
+        let json = serde_json::to_value(&standin).unwrap();
+        assert_eq!(json.get("retention_days"), None, "{json}");
+        let shown = standin.describe(&alice);
+        let row = format!("\n  retention   {default}\n");
+        assert!(shown.contains(&row), "{shown}");
+
+        standin.set_retention(7).unwrap();
+        assert_eq!(standin.retention(), 7);
+        assert_eq!(standin.retention_secs(), 7 * DAY_SECS);
+        assert_eq!(standin.describe_retention(), format!("7 days: {queue}"));
+        let json = serde_json::to_value(&standin).unwrap();
+        assert_eq!(json["retention_days"], json!(7));
+        let shown = standin.describe(&alice);
+        let row = format!("\n  retention   7 days: {queue}\n");
+        assert!(shown.contains(&row), "{shown}");
+        standin.set_retention(1).unwrap();
+        assert_eq!(standin.describe_retention(), format!("1 day: {queue}"));
+        standin.set_retention(90).unwrap();
+        assert_eq!(standin.retention(), 90);
+        for days in [0, 91] {
+            let error = standin.set_retention(days).unwrap_err().to_string();
+            assert_eq!(error, format!("a retention is 1 to 90 days, not {days}"));
+            assert_eq!(standin.retention(), 90);
+        }
+        for (days, taken) in [(0, 1), (12, 12), (365, 90)] {
+            let edited = json!({ "retention_days": days });
+            let edited: StandIn = serde_json::from_value(edited).unwrap();
+            assert_eq!(edited.retention(), taken, "{days}");
+        }
+
+        for (text, days) in [("30d", 30), (" 7d ", 7), ("48h", 2), ("1d", 1), ("90d", 90)] {
+            assert_eq!(parse_retention(text), Ok(days), "{text}");
+        }
+        let whole_days = "a retention is whole days from 1d to 90d, like 30d";
+        for text in ["", "30", "0d", "91d", "12h", "1.5d", "2w", "-1d", "1 d"] {
+            let error = parse_retention(text).unwrap_err();
+            assert_eq!(error, format!("{whole_days}, not {text:?}"));
+        }
     }
 
     /// `standin ask` shows what the model decided: each step's reason, one a line, the topic,

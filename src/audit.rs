@@ -325,12 +325,21 @@ pub struct ControlRecord {
     pub origin: Option<crate::protocol::ControlOrigin>,
 }
 
+/// That the stand-in decided a question, with the kind of decision only: who asked, what, and
+/// the reply stay in the stand-in's owner-only log (see [`crate::standin::log`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct StandInRecord {
+    pub ts_ms: u64,
+    pub standin: crate::standin::Decision,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AuditRecord {
     Task(Box<AuditEntry>),
     Pause(PauseRecord),
     Control(ControlRecord),
+    StandIn(StandInRecord),
 }
 
 impl AuditLog {
@@ -380,6 +389,17 @@ impl AuditLog {
             state,
             status,
             origin,
+        });
+    }
+
+    /// Notes that the stand-in decided a question, and the kind of decision: nothing else
+    /// about it (see [`StandInRecord`]).
+    pub(crate) fn record_standin(&self, decision: crate::standin::Decision) {
+        self.append(&StandInRecord {
+            ts_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            standin: decision,
         });
     }
 

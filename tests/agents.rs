@@ -10492,7 +10492,7 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
         .into_iter()
         .filter_map(|record| match record {
             AuditRecord::Pause(record) => Some(record.event),
-            AuditRecord::Task(_) | AuditRecord::Control(_) => None,
+            AuditRecord::Task(_) | AuditRecord::Control(_) | AuditRecord::StandIn(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);

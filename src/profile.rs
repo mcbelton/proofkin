@@ -1086,6 +1086,11 @@ impl Profile {
         self.dir.join(crate::standin::FILE)
     }
 
+    /// The stand-in's log and queue, owner-only (see [`crate::standin::log`]).
+    pub fn standin_log_path(&self) -> PathBuf {
+        self.dir.join("standin").join("log.jsonl")
+    }
+
     /// Saved evidence runs (plan runs with their reports).
     pub fn runs_dir(&self) -> PathBuf {
         self.dir.join("runs")

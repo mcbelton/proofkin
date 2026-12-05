@@ -1009,7 +1009,9 @@ decision, and note. If a blocked or unreadable reply leaves the sign-off for you
 records why instead. Its review prompt is not stored. The web UI's audit log folds the note
 under **What the model said**. An automatic merge of a plan's pull request is recorded as a
 merge, not a task: the web UI's audit log and `proofkin audit` say what was merged, with
-its run, head and GitHub account.
+its run, head and GitHub account. When the [stand-in](#stand-in) decides a question from
+Teams or a peer, the log notes only that it did, when, and the kind of decision (`skip`,
+`take-message` or `answer`): who asked, what, and the reply stay in the stand-in's own log.
 
 ```text
 > proofkin audit --profile worker
@@ -4231,12 +4233,14 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 ## Stand-in
 
-Preview: settings, topics, the answer rules and the model answer. Your stand-in is an AI that
-will answer for you in Teams while you are away, from topics you choose, and always say it is
-an AI. For now, Proofkin keeps its settings and topics, shows whether it would be active, and
-tries a question (`standin ask`): its fixed answer rules, then the model, which answers from
-one topic, with sources, or takes a message; nothing answers in Teams yet. The design, and
-what comes next, is in [docs/stand-in.md](docs/stand-in.md) (tracked in
+Preview: settings, topics, the answer rules, the model answer, and the log and queue. Your
+stand-in is an AI that will answer for you in Teams while you are away, from topics you
+choose, and always say it is an AI. For now, Proofkin keeps its settings and topics, shows
+whether it would be active, and tries a question (`standin ask`): its fixed answer rules,
+then the model, which answers from one topic, with sources, or takes a message; nothing
+answers in Teams yet. Its log of the questions from Teams and peers, and the queue of the
+messages it takes for you, stay empty until it does. The design, and what comes next, is in
+[docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
 
 Its settings are the profile's `standin.json`, changed with `proofkin standin`:
@@ -4261,6 +4265,10 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
+| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question and the reply |
+| `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question the stand-in didn't take a message for |
+| `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
+| `proofkin standin retention <duration> --profile P` | How long the log keeps a question: whole days, from `1d` to `90d` (`30d` by default). `show` says it |
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -4377,11 +4385,26 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   only route it to one of your topics, which keeps its own mode and labels; it gets only that
   topic's knowledge and tools; an answer without sources still takes a message; and every
   reply still starts with the label.
+- **The log and the queue.** Each question from Teams or a peer that the stand-in decides goes
+  into the profile's `standin/log.jsonl`, one entry a question: when it was asked, the
+  asker's ID and name, where, the question, the decision and why, the reply, the sources and
+  the model, and later whether the reply was posted. Secrets are redacted from them before
+  they are kept, as elsewhere in Proofkin. The file is the owner's only (0600, in a 0700
+  folder, on Unix). It stays on your machine: it is never sent to peers and never goes into
+  evidence runs or the audit log, which only notes that the stand-in decided a question, with
+  the kind of decision (`skip`, `take-message` or `answer`). `standin ask` keeps nothing in
+  it. The queue is every question the stand-in took a message for that you haven't marked
+  done.
+- **Retention.** The log keeps a question 30 days, or as long as `standin retention` says (1
+  to 90 days). A taken message stays in the queue until you mark it done, even past that, for
+  at most 90 days. The agent removes older questions from the log when it starts and once a
+  day, and `log` and `queue` never list them.
 - **Defaults**: without a `standin.json`, the stand-in is off, away is `auto`, it answers
   everyone, has no escalation contact and no topics, never answers the subjects above,
   replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, its
-  askers may only get Microsoft 365 content labeled `General` or `Public`, and it uses the
-  profile's default model. `show` and `never list` don't write the file.
+  askers may only get Microsoft 365 content labeled `General` or `Public`, it uses the
+  profile's default model, and its log keeps a question 30 days. `show` and `never list`
+  don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
   the fields this version doesn't know (like `channels` and `status_message`), so a later
   version's settings survive.
@@ -5037,7 +5060,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
-- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, sensitivity labels, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
+- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, sensitivity labels, retention, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
+- [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

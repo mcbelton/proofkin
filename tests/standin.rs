@@ -2,7 +2,9 @@
 //! commands that change it and show it, and `standin ask`, which tries a question on the
 //! answer rules and then the model, run as the binary against a profiles home of their own.
 //! The profiles here are signed in to no provider, so no model is ever reached: a question
-//! the rules leave to the model takes a message, saying why. Nothing answers in Teams yet.
+//! the rules leave to the model takes a message, saying why. Nothing answers in Teams yet, so
+//! the questions in the stand-in's log, for `log`, `queue` and `retention`, are logged here
+//! as the stand-in will log those from Teams and peers.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -205,6 +207,31 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         }
     }
     found
+}
+
+/// A day, in seconds.
+const DAY: u64 = 86_400;
+
+/// Logs the question `text` from `asker` ("Name <email>"), asked in the chat
+/// 19:chat@thread.v2 `age` seconds ago, in alice's stand-in log, as the stand-in logs the
+/// questions it gets from Teams and from peers: decided by the answer rules, with the stand-in
+/// on and alice away. Signed in as Alice Smith (alice@contoso.com), her own question skips, and
+/// one from outside contoso.com takes a message. The entry as logged.
+fn logged(home: &Path, asker: &str, text: &str, age: u64) -> proofkin::standin::log::Entry {
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "alice").unwrap();
+    let question = proofkin::standin::Question {
+        id: format!("message-{age}"),
+        text: text.to_owned(),
+        asker: proofkin::standin::parse_asker(asker).unwrap(),
+        chat: "19:chat@thread.v2".to_owned(),
+        at: proofkin::runs::unix_now() - age,
+    };
+    let mut stand_in = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
+    stand_in.enabled = true;
+    stand_in.away = proofkin::standin::Away::On;
+    let owner = proofkin::standin::Owner::of(&profile);
+    let judged = stand_in.judge(&owner, &question, &[], &profile.knowledge());
+    proofkin::standin::log::record(&profile, &question, &judged).unwrap()
 }
 
 /// Without a standin.json, `show` prints the defaults (off, away auto, the label with the
@@ -1235,7 +1262,8 @@ fn ask_json_gives_the_decision_as_json() {
 /// `standin ask` keeps nothing and counts toward no limit: with a daily limit of one reply
 /// per asker, the same asker gets the same decision for the same question again and again,
 /// with no reply per question, chat cooldown or daily limit stopping it, and for other
-/// questions too. The profiles home stays as it was, the stand-in off and away auto.
+/// questions too. The profiles home stays as it was, with no stand-in log, the stand-in off
+/// and away auto.
 #[test]
 fn ask_keeps_nothing_and_counts_toward_no_limit() {
     let home = tempfile::tempdir().unwrap();
@@ -1263,6 +1291,7 @@ fn ask_keeps_nothing_and_counts_toward_no_limit() {
     assert!(other.contains(candidate), "{other}");
 
     assert_eq!(files(home), before, "standin ask changed the profiles home");
+    assert!(!profile_dir(home).join("standin").exists());
     assert_eq!(config(home)["enabled"], json!(false));
     assert_eq!(config(home)["away"], json!("auto"));
 }
@@ -1356,4 +1385,188 @@ fn model_sets_the_model_and_default_goes_back_to_the_profiles() {
         shown.contains(&row("model", &format!("{default}\n"))),
         "{shown}"
     );
+}
+
+/// `queue` lists the questions the stand-in took a message for that wait for alice, oldest
+/// first, with who asked, where, the question, the decision and the reply, and how to mark one
+/// done; it leaves out skipped questions and taken messages 90 days old. `queue done <id>`
+/// marks one done: it leaves the queue but stays in the log. `queue done` refuses an ID the
+/// log doesn't have, a question the stand-in didn't take a message for, and a missing ID.
+#[test]
+fn queue_lists_taken_messages_until_queue_done_marks_them() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    signed_in_as(home, "Alice Smith");
+    let none = "profile 'alice': no questions wait for you\n";
+    assert_eq!(standin(home, &["queue"]), none);
+    let sam = "Sam Smith <sam@fabrikam.com>";
+    let alice = "Alice Smith <alice@contoso.com>";
+    let older = logged(home, sam, "When is the offsite?", 3 * DAY);
+    let newer = logged(home, sam, "Who approves the budget?", DAY);
+    let skipped = logged(home, alice, "Note to self: book the room", 60);
+    let expired = logged(home, sam, "Is the old plan still on?", 90 * DAY);
+
+    let waiting = standin(home, &["queue"]);
+    let head = "profile 'alice': 2 questions wait for you\n";
+    assert!(waiting.starts_with(head), "{waiting}");
+    let at = |id: &str| waiting.find(id).unwrap();
+    assert!(at(&older.id) < at(&newer.id), "{waiting}");
+    assert!(!waiting.contains(&skipped.id), "{waiting}");
+    assert!(!waiting.contains(&expired.id), "{waiting}");
+    for part in [
+        "  asker     Sam Smith (sam@fabrikam.com)\n",
+        "  where     19:chat@thread.v2\n",
+        "  question  \"When is the offsite?\"\n",
+        "  decision  take-message (rule 6)\n",
+        "Alice Smith is out. I've saved your question for them.\n",
+        "\nOnce you have answered one: proofkin standin queue done <id> --profile alice\n",
+    ] {
+        assert!(waiting.contains(part), "{part:?} isn't in:\n{waiting}");
+    }
+    let listed = standin(home, &["queue", "--json"]);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed[0]["id"], json!(older.id));
+    assert_eq!(listed[0]["decision"], json!("take-message"));
+    assert_eq!(listed[1]["question"], json!("Who approves the budget?"));
+
+    let id = older.id.as_str();
+    let done = standin(home, &["queue", "done", id]);
+    let said = format!("the question {id} from Sam Smith is done: it left the queue\n");
+    assert_eq!(done, format!("profile 'alice': {said}"));
+    let waiting = standin(home, &["queue"]);
+    let head = "profile 'alice': 1 question waits for you\n";
+    assert!(waiting.starts_with(head), "{waiting}");
+    assert!(waiting.contains(&newer.id), "{waiting}");
+    assert!(!waiting.contains(id), "{waiting}");
+    let log = standin(home, &["log"]);
+    assert!(log.contains(&format!("\n{id}  ")), "{log}");
+    assert!(log.contains("\n  done      "), "{log}");
+
+    let error = refused(home, &["queue", "done", "nope"]);
+    let why = "the stand-in's log has no question \"nope\"";
+    assert!(error.contains(why), "{error}");
+    let id = skipped.id.as_str();
+    let error = refused(home, &["queue", "done", id]);
+    let why = format!("the question {id} isn't in the queue: the stand-in decided skip");
+    assert!(error.contains(&why), "{error}");
+    let error = refused(home, &["queue", "done"]);
+    assert!(error.contains("<ID>"), "{error}");
+}
+
+/// `log` lists the questions in the stand-in's log, oldest first: each with its ID and when
+/// it was asked, who asked, where, the question with its secrets redacted, the decision, its
+/// rule and why, and the reply, or that a skip has none; `--json` prints them as JSON. The log
+/// file holds no secret either. `--since` lists only the questions asked within it, and
+/// refuses a time in a unit it doesn't know.
+#[test]
+fn log_lists_the_questions_with_secrets_redacted_and_since_filters_them() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    signed_in_as(home, "Alice Smith");
+    let none = "profile 'alice': no questions in the stand-in's log\n";
+    assert_eq!(standin(home, &["log"]), none);
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let asked = format!("Is {token} still our deploy token?");
+    let old = logged(home, "Sam Smith <sam@fabrikam.com>", &asked, 3 * DAY);
+    let new = logged(
+        home,
+        "Alice Smith <alice@contoso.com>",
+        "Note to self",
+        3600,
+    );
+
+    let log = standin(home, &["log"]);
+    let head = "profile 'alice': 2 questions in the stand-in's log\n";
+    assert!(log.starts_with(head), "{log}");
+    let at = |id: &str| log.find(id).unwrap();
+    assert!(at(&old.id) < at(&new.id), "{log}");
+    assert!(!log.contains(&token), "{log}");
+    for part in [
+        "  asker     Sam Smith (sam@fabrikam.com)\n",
+        "  where     19:chat@thread.v2\n",
+        "  question  \"Is [REDACTED:github-token] still our deploy token?\"\n",
+        "  decision  take-message (rule 6)\n",
+        "  asker     Alice Smith (alice@contoso.com)\n",
+        "  decision  skip (rule 2)\n  reason    the asker is you\n",
+        "  reply     none: the asker sees nothing\n",
+    ] {
+        assert!(log.contains(part), "{part:?} isn't in:\n{log}");
+    }
+    let file = std::fs::read_to_string(profile_dir(home).join("standin/log.jsonl")).unwrap();
+    assert!(!file.contains(&token), "{file}");
+
+    let recent = standin(home, &["log", "--since", "2d"]);
+    let head = "profile 'alice': 1 question in the stand-in's log from the last 2d\n";
+    assert!(recent.starts_with(head), "{recent}");
+    assert!(recent.contains(&new.id), "{recent}");
+    assert!(!recent.contains(&old.id), "{recent}");
+    let listed = standin(home, &["log", "--since", "4d", "--json"]);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    let sam = json!({"id": "sam@fabrikam.com", "name": "Sam Smith"});
+    assert_eq!(listed[0]["asker"], sam);
+    assert_eq!(listed[0]["where"], json!("19:chat@thread.v2"));
+    let question = "Is [REDACTED:github-token] still our deploy token?";
+    assert_eq!(listed[0]["question"], json!(question));
+    assert_eq!(listed[1]["decision"], json!("skip"));
+
+    let error = refused(home, &["log", "--since", "2w"]);
+    let why = "--since is a number and a unit (s, m, h or d), like 2d, not \"2w\"";
+    assert!(error.contains(why), "{error}");
+}
+
+/// `retention <duration>` sets how long the stand-in's log keeps a question, in whole days
+/// from 1 to 90, in standin.json, and `show` says so (30 days by default), with how long a
+/// taken message waits in the queue; it refuses any other time, changing nothing. `log` leaves
+/// out the questions older than that, but for the taken messages still waiting in the queue,
+/// and the agent's pruning removes them from the log file.
+#[test]
+fn retention_sets_how_long_the_log_keeps_questions_and_older_ones_are_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    signed_in_as(home, "Alice Smith");
+    let waits = "a taken message stays in the queue until you mark it done, for at most 90 days";
+    let shown = standin(home, &["show"]);
+    let default = format!("30 days, the default: {waits}\n");
+    assert!(shown.contains(&row("retention", &default)), "{shown}");
+
+    let said = standin(home, &["retention", "7d"]);
+    let keeps = "profile 'alice': the stand-in's log keeps a question 7 days: ";
+    let removes = "the agent removes older questions when it starts and once a day\n";
+    assert_eq!(said, format!("{keeps}{waits}\n{removes}"));
+    assert_eq!(config(home)["retention_days"], json!(7));
+    let shown = standin(home, &["show"]);
+    let set = format!("7 days: {waits}\n");
+    assert!(shown.contains(&row("retention", &set)), "{shown}");
+    let before = files(home);
+    for bad in ["0d", "91d", "12h", "36h", "7", "a week"] {
+        let error = refused(home, &["retention", bad]);
+        let why = format!("a retention is whole days from 1d to 90d, like 30d, not {bad:?}");
+        assert!(error.contains(&why), "{error}");
+    }
+    assert_eq!(files(home), before, "a refused retention changed something");
+
+    let sam = "Sam Smith <sam@fabrikam.com>";
+    let alice = "Alice Smith <alice@contoso.com>";
+    let old = logged(home, alice, "Note to self", 8 * DAY);
+    let waiting = logged(home, sam, "When is the offsite?", 8 * DAY);
+    let answered = logged(home, sam, "Who approves the budget?", 8 * DAY);
+    let new = logged(home, alice, "Another note to self", DAY);
+    standin(home, &["queue", "done", answered.id.as_str()]);
+    let log = standin(home, &["log"]);
+    let head = "profile 'alice': 2 questions in the stand-in's log\n";
+    assert!(log.starts_with(head), "{log}");
+    assert!(log.contains(&waiting.id), "{log}");
+    assert!(log.contains(&new.id), "{log}");
+    assert!(!log.contains(&old.id), "{log}");
+
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "alice").unwrap();
+    assert_eq!(proofkin::standin::log::prune_now(&profile).unwrap(), 2);
+    let file = std::fs::read_to_string(profile.standin_log_path()).unwrap();
+    let kept: Vec<&str> = file.lines().collect();
+    assert_eq!(kept.len(), 2, "{file}");
+    assert!(kept[0].contains(&waiting.id), "{file}");
+    assert!(kept[1].contains(&new.id), "{file}");
+    assert_eq!(proofkin::standin::log::prune_now(&profile).unwrap(), 0);
 }

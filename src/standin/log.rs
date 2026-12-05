@@ -1,0 +1,878 @@
+//! The stand-in's log: `standin/log.jsonl` in the owner's profile, owner-only (see
+//! docs/stand-in.md). It has an entry for each question from Teams or a peer that the stand-in
+//! decided: when it was asked, who asked it (their ID and name), where, the question, the
+//! decision and why, the reply, the sources, the model, and later whether the reply was posted.
+//! Secrets are redacted from them before they are kept, as elsewhere in Proofkin (see
+//! [`crate::redact`]).
+//!
+//! The queue is every taken message the owner hasn't marked done: `proofkin standin queue`
+//! lists it, and `proofkin standin queue done <id>` marks one done. The log keeps a question for
+//! the retention period the owner sets (see [`StandIn::retention`]), and a taken message while
+//! it waits in the queue, for at most [`QUEUE_DAYS`] days. The agent removes the rest when it
+//! starts and once a day (see [`keep_pruned`]).
+//!
+//! The log stays on the owner's machine: it is never sent to peers, and never goes into
+//! evidence runs or the audit log, which only notes that the stand-in decided a question, with
+//! the kind of decision (see [`crate::audit::StandInRecord`]). `proofkin standin ask` keeps
+//! nothing here.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use super::{DAY_SECS, Decision, Judgment, Question, Source, StandIn, duration_secs, indented};
+use crate::audit::AuditLog;
+use crate::plan::timeout_text;
+use crate::profile::Profile;
+use crate::redact::redact;
+use crate::store::{FileLock, write_atomic_private};
+
+/// How long a taken message may wait in the queue for the owner to mark it done, in days,
+/// even past the log's retention period.
+pub const QUEUE_DAYS: u32 = 90;
+
+/// [`QUEUE_DAYS`] in seconds.
+const QUEUE_SECS: u64 = QUEUE_DAYS as u64 * DAY_SECS;
+
+/// Who asked a question, as the log keeps them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Who {
+    /// Their ID: an email address, a Teams user ID, or a peer's name.
+    pub id: String,
+    /// Their name, as they showed.
+    pub name: String,
+}
+
+/// Whether the stand-in's reply was posted, added to the question's entry later (see
+/// [`record_posting`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
+pub enum Posting {
+    /// The reply was posted.
+    Posted {
+        /// When, in seconds since the Unix epoch.
+        at: u64,
+        /// The posted message's ID.
+        id: String,
+    },
+    /// Posting the reply failed.
+    Failed {
+        /// When, in seconds since the Unix epoch.
+        at: u64,
+        /// What went wrong.
+        error: String,
+    },
+}
+
+impl Posting {
+    /// The result in words: "posted *time* (message *id*)" or "failed *time*: *error*".
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Posted { at, id } => format!("posted {} (message {id})", time(*at)),
+            Self::Failed { at, error } => format!("failed {}: {error}", time(*at)),
+        }
+    }
+
+    /// The result with secrets redacted.
+    fn redacted(self) -> Self {
+        match self {
+            Self::Posted { at, id } => Self::Posted {
+                at,
+                id: redacted(&id),
+            },
+            Self::Failed { at, error } => Self::Failed {
+                at,
+                error: redacted(&error),
+            },
+        }
+    }
+}
+
+/// A question in the stand-in's log, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Its ID in the log, for `proofkin standin queue done`: 8 hexadecimal digits.
+    pub id: String,
+    /// When it was asked, in seconds since the Unix epoch.
+    pub at: u64,
+    /// Who asked it.
+    pub asker: Who,
+    /// Where it was asked: the chat's ID, or the peer's.
+    #[serde(rename = "where")]
+    pub chat: String,
+    /// The question.
+    pub question: String,
+    /// What the stand-in decided.
+    pub decision: Decision,
+    /// The rule that decided it, 1 to 8 (see [`Judgment::rule`]).
+    pub rule: u8,
+    /// Why, in words: the last of its reasons.
+    pub reason: String,
+    /// Every reason, in order (see [`Judgment::reasons`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// The topic the model routed the question to, if it routed it to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// The reply the asker gets, the label first: none for a skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    /// The sources of an answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
+    /// The provider and the model the stand-in asked, if it asked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the reply was posted, once that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting: Option<Posting>,
+    /// When the owner marked a taken message done, in seconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<u64>,
+}
+
+impl Entry {
+    /// The entry `id` for `question`, decided as `judged`, with secrets redacted from its text.
+    fn of(id: String, question: &Question, judged: &Judgment) -> Self {
+        Self {
+            id,
+            at: question.at,
+            asker: Who {
+                id: redacted(&question.asker.id),
+                name: redacted(&question.asker.name),
+            },
+            chat: redacted(&question.chat),
+            question: redacted(&question.text),
+            decision: judged.decision,
+            rule: judged.rule,
+            reason: redacted(&judged.reason),
+            reasons: all_redacted(&judged.reasons),
+            topic: judged.topic.as_deref().map(redacted),
+            reply: judged.reply.as_ref().map(|reply| redacted(reply.text())),
+            sources: judged.sources.iter().map(redacted_source).collect(),
+            model: judged.model.clone(),
+            posting: None,
+            done: None,
+        }
+    }
+
+    /// Whether it waits in the queue at `now`: a taken message the owner hasn't marked done,
+    /// asked less than [`QUEUE_DAYS`] days before.
+    pub fn waits(&self, now: u64) -> bool {
+        self.decision == Decision::TakeMessage
+            && self.done.is_none()
+            && now.saturating_sub(self.at) < QUEUE_SECS
+    }
+
+    /// Whether the log keeps it at `now`, with a retention period of `retention_secs`: when it
+    /// was asked less than that before, or waits in the queue.
+    pub fn kept(&self, now: u64, retention_secs: u64) -> bool {
+        now.saturating_sub(self.at) < retention_secs || self.waits(now)
+    }
+
+    /// The entry as `proofkin standin log` and `queue` print it: its ID and when it was asked,
+    /// then who asked, where, the question, the decision and its rule, why, the topic, the
+    /// sources, the model, the reply, whether it was posted, and when it was marked done.
+    pub fn describe(&self) -> String {
+        let mut rows = vec![
+            ("asker", format!("{} ({})", self.asker.name, self.asker.id)),
+            ("where", self.chat.clone()),
+            ("question", format!("{:?}", self.question)),
+            (
+                "decision",
+                format!("{} (rule {})", self.decision.name(), self.rule),
+            ),
+        ];
+        if self.reasons.len() > 1 {
+            rows.push(("reasons", self.reasons.join("\n")));
+        } else {
+            rows.push(("reason", self.reason.clone()));
+        }
+        if let Some(topic) = &self.topic {
+            rows.push(("topic", topic.clone()));
+        }
+        if !self.sources.is_empty() {
+            let topic = self.topic.as_deref().unwrap_or_default();
+            let sources: Vec<String> = self
+                .sources
+                .iter()
+                .map(|source| source.describe(topic))
+                .collect();
+            rows.push(("sources", sources.join("\n")));
+        }
+        if let Some(model) = &self.model {
+            rows.push(("model", model.clone()));
+        }
+        let reply = match &self.reply {
+            Some(reply) => reply.clone(),
+            None => "none: the asker sees nothing".to_owned(),
+        };
+        rows.push(("reply", reply));
+        if let Some(posting) = &self.posting {
+            rows.push(("posting", posting.describe()));
+        }
+        if let Some(done) = self.done {
+            rows.push(("done", time(done)));
+        }
+        let mut text = format!("{}  {}\n", self.id, time(self.at));
+        for (field, value) in rows {
+            text.push_str(&format!("  {field:<9} {}\n", indented(&value)));
+        }
+        text
+    }
+}
+
+/// `text` with its secrets redacted (see [`crate::redact::redact`]).
+fn redacted(text: &str) -> String {
+    redact(text).0
+}
+
+/// `texts`, each with its secrets redacted.
+fn all_redacted(texts: &[String]) -> Vec<String> {
+    texts.iter().map(String::as_str).map(redacted).collect()
+}
+
+/// `source` with secrets redacted from its title, link and section.
+fn redacted_source(source: &Source) -> Source {
+    Source {
+        title: redacted(&source.title),
+        link: source.link.as_deref().map(redacted),
+        section: source.section.as_deref().map(redacted),
+    }
+}
+
+/// `at`, in seconds since the Unix epoch, as the log shows times: "2025-01-02 09:30 UTC".
+fn time(at: u64) -> String {
+    i64::try_from(at)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map_or_else(
+            || at.to_string(),
+            |time| time.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+}
+
+/// The entries in the log at `path`, oldest first as written: none when there is no log yet.
+/// A line that isn't an entry (cut off by a crash) is skipped.
+fn read(path: &Path) -> Result<Vec<Entry>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect())
+}
+
+/// Writes `entries` to the log at `path` atomically, one JSON line each, owner-only.
+fn write(path: &Path, entries: &[Entry]) -> Result<()> {
+    let mut text = String::new();
+    for entry in entries {
+        text.push_str(&serde_json::to_string(entry)?);
+        text.push('\n');
+    }
+    write_atomic_private(path, text.as_bytes())
+}
+
+/// Takes the lock on the log at `path`, making its folder first, owner-only (0700 on Unix), so
+/// that changes from separate processes never overwrite each other.
+fn lock(path: &Path) -> Result<FileLock> {
+    let dir = path.parent().context("the stand-in's log has no folder")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} owner-only", dir.display()))?;
+    }
+    FileLock::acquire(path)
+}
+
+/// A new entry ID: 8 hexadecimal digits that no entry in `entries` has.
+fn new_id(entries: &[Entry]) -> String {
+    loop {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
+        if !entries.iter().any(|entry| entry.id == id) {
+            return id;
+        }
+    }
+}
+
+/// Logs `question`, decided as `judged`, in `profile`'s stand-in log, with secrets redacted,
+/// and notes in the audit log that the stand-in decided a question, with the kind of decision
+/// only. For the questions the stand-in gets from Teams and from peers: `proofkin standin ask`
+/// keeps nothing. Returns the entry as logged, whose ID [`record_posting`] takes. Fails for an
+/// answer candidate, which the model hasn't decided yet.
+pub fn record(profile: &Profile, question: &Question, judged: &Judgment) -> Result<Entry> {
+    if judged.decision == Decision::AnswerCandidate {
+        bail!("the model hasn't decided the question yet: log it once it has");
+    }
+    let path = profile.standin_log_path();
+    let entry = {
+        let _lock = lock(&path)?;
+        let mut entries = read(&path)?;
+        let entry = Entry::of(new_id(&entries), question, judged);
+        entries.push(entry.clone());
+        write(&path, &entries)?;
+        entry
+    };
+    AuditLog::new(profile.audit_path()).record_standin(entry.decision);
+    Ok(entry)
+}
+
+/// Adds `posting`, whether the reply to the question `id` was posted, to its entry in
+/// `profile`'s stand-in log, with secrets redacted. Returns the entry as changed.
+pub fn record_posting(profile: &Profile, id: &str, posting: Posting) -> Result<Entry> {
+    change(profile, id, |entry| {
+        entry.posting = Some(posting.redacted());
+        Ok(())
+    })
+}
+
+/// Marks the taken message `id` in `profile`'s stand-in log done at `now`, so it leaves the
+/// queue; one already done keeps the time it was first marked. Fails for a question the
+/// stand-in didn't take a message for. Returns the entry as changed.
+pub fn mark_done(profile: &Profile, id: &str, now: u64) -> Result<Entry> {
+    change(profile, id, |entry| {
+        if entry.decision != Decision::TakeMessage {
+            bail!(
+                "the question {} isn't in the queue: the stand-in decided {} for it, and only \
+                 taken messages wait for you",
+                entry.id,
+                entry.decision.name()
+            );
+        }
+        entry.done.get_or_insert(now);
+        Ok(())
+    })
+}
+
+/// Changes the entry `id` (trimmed) in `profile`'s stand-in log with `edit`, holding the log's
+/// lock. Returns it as changed; when `edit` fails, nothing is saved.
+fn change(
+    profile: &Profile,
+    id: &str,
+    edit: impl FnOnce(&mut Entry) -> Result<()>,
+) -> Result<Entry> {
+    let id = id.trim();
+    let path = profile.standin_log_path();
+    let missing = || anyhow::anyhow!("the stand-in's log has no question {id:?}");
+    if !path.exists() {
+        return Err(missing());
+    }
+    let _lock = lock(&path)?;
+    let mut entries = read(&path)?;
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.id == id)
+        .ok_or_else(missing)?;
+    edit(entry)?;
+    let entry = entry.clone();
+    write(&path, &entries)?;
+    Ok(entry)
+}
+
+/// The questions waiting in `profile`'s queue at `now` (see [`Entry::waits`]), oldest first.
+pub fn queue(profile: &Profile, now: u64) -> Result<Vec<Entry>> {
+    let mut entries = read(&profile.standin_log_path())?;
+    entries.retain(|entry| entry.waits(now));
+    entries.sort_by_key(|entry| entry.at);
+    Ok(entries)
+}
+
+/// The questions in `profile`'s stand-in log at `now`, with a retention period of
+/// `retention_secs` (see [`Entry::kept`]), oldest first: with `since`, only those asked at
+/// most that many seconds before.
+pub fn entries(
+    profile: &Profile,
+    now: u64,
+    retention_secs: u64,
+    since: Option<u64>,
+) -> Result<Vec<Entry>> {
+    let mut entries = read(&profile.standin_log_path())?;
+    entries.retain(|entry| {
+        let age = now.saturating_sub(entry.at);
+        entry.kept(now, retention_secs) && since.is_none_or(|since| age <= since)
+    });
+    entries.sort_by_key(|entry| entry.at);
+    Ok(entries)
+}
+
+/// Removes from `profile`'s stand-in log at `now` the questions older than its retention
+/// period of `retention_secs`, but for the taken messages still waiting in the queue (see
+/// [`Entry::kept`]). Returns how many it removed; with no log, it makes none.
+pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> {
+    let path = profile.standin_log_path();
+    if !path.exists() {
+        return Ok(0);
+    }
+    let _lock = lock(&path)?;
+    let mut entries = read(&path)?;
+    let before = entries.len();
+    entries.retain(|entry| entry.kept(now, retention_secs));
+    let removed = before - entries.len();
+    if removed > 0 {
+        write(&path, &entries)?;
+    }
+    Ok(removed)
+}
+
+/// [`prune`] now, with the retention period `profile`'s stand-in configuration sets.
+pub fn prune_now(profile: &Profile) -> Result<usize> {
+    let standin = StandIn::load(&profile.standin_path())?;
+    prune(profile, crate::runs::unix_now(), standin.retention_secs())
+}
+
+/// Prunes `profile`'s stand-in log now and then once a day, for as long as the agent runs
+/// (see [`prune_now`]). A failure is reported, and the next day's try goes ahead.
+pub async fn keep_pruned(profile: Profile) {
+    loop {
+        match prune_now(&profile) {
+            Ok(0) => {}
+            Ok(removed) => println!(
+                "stand-in: removed {removed} question{} older than the retention period from \
+                 the log",
+                if removed == 1 { "" } else { "s" }
+            ),
+            Err(e) => eprintln!("warning: could not prune the stand-in's log: {e:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(DAY_SECS)).await;
+    }
+}
+
+/// The time `text` gives for `proofkin standin log --since`, in seconds: a number and a unit
+/// (s, m, h or d), like 2d.
+pub fn parse_since(text: &str) -> std::result::Result<u64, String> {
+    duration_secs(text).ok_or_else(|| {
+        format!("--since is a number and a unit (s, m, h or d), like 2d, not {text:?}")
+    })
+}
+
+/// What `proofkin standin log` prints for the profile `profile`: how many questions `entries`
+/// has, from the last `since` seconds if given, then each of them.
+pub fn describe_log(profile: &str, entries: &[Entry], since: Option<u64>) -> String {
+    let within = since
+        .map(|since| format!(" from the last {}", timeout_text(since)))
+        .unwrap_or_default();
+    let mut text = match entries.len() {
+        0 => format!("profile '{profile}': no questions in the stand-in's log{within}\n"),
+        1 => format!("profile '{profile}': 1 question in the stand-in's log{within}\n"),
+        n => format!("profile '{profile}': {n} questions in the stand-in's log{within}\n"),
+    };
+    for entry in entries {
+        text.push('\n');
+        text.push_str(&entry.describe());
+    }
+    text
+}
+
+/// What `proofkin standin queue` prints for the profile `profile`: how many questions wait
+/// for the owner, each of them, and how to mark one done.
+pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
+    let mut text = match entries.len() {
+        0 => return format!("profile '{profile}': no questions wait for you\n"),
+        1 => format!("profile '{profile}': 1 question waits for you\n"),
+        n => format!("profile '{profile}': {n} questions wait for you\n"),
+    };
+    for entry in entries {
+        text.push('\n');
+        text.push_str(&entry.describe());
+    }
+    text.push_str(&format!(
+        "\nOnce you have answered one: proofkin standin queue done <id> --profile {profile}\n"
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::AuditRecord;
+    use crate::standin::{Asker, Reply};
+
+    /// A fixed time to log questions at, in seconds since the Unix epoch.
+    const NOW: u64 = 1_800_000_000;
+
+    /// A profile in `dir`, where nothing is made until something is written.
+    fn profile(dir: &tempfile::TempDir) -> Profile {
+        Profile::open_in(dir.path(), "alice").unwrap()
+    }
+
+    /// `text`, asked by Adele Vance in a Teams chat `age` seconds before `now`.
+    fn question(text: &str, now: u64, age: u64) -> Question {
+        Question {
+            id: format!("message-{age}"),
+            text: text.to_owned(),
+            asker: Asker {
+                id: "adele@contoso.com".to_owned(),
+                name: "Adele Vance".to_owned(),
+                email: Some("adele@contoso.com".to_owned()),
+                bot: false,
+                organization: Some("contoso.com".to_owned()),
+            },
+            chat: "19:chat@thread.v2".to_owned(),
+            at: now - age,
+        }
+    }
+
+    /// The judgment `decision`, with a reply unless it is a skip.
+    fn judged(decision: Decision) -> Judgment {
+        let rule = match decision {
+            Decision::Skip => 2,
+            Decision::TakeMessage => 6,
+            Decision::AnswerCandidate | Decision::Answer => 8,
+        };
+        let reason = format!("decided {}", decision.name());
+        let reply = (decision != Decision::Skip)
+            .then(|| Reply(format!("Alice's stand-in (AI): {}", decision.name())));
+        Judgment {
+            decision,
+            rule,
+            reason: reason.clone(),
+            reasons: vec![reason],
+            topic: None,
+            answer: None,
+            sources: Vec::new(),
+            reply,
+            model: None,
+        }
+    }
+
+    /// Logs a question in `profile`, asked `age` seconds before `now` and decided `decision`.
+    fn logged(profile: &Profile, decision: Decision, now: u64, age: u64) -> Entry {
+        let question = question("When is the offsite?", now, age);
+        record(profile, &question, &judged(decision)).unwrap()
+    }
+
+    /// The IDs of `entries`, in order.
+    fn ids(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.id.as_str()).collect()
+    }
+
+    /// Asserts that `text` has `part` in it.
+    #[track_caller]
+    fn shows(text: impl std::fmt::Display, part: &str) {
+        let text = text.to_string();
+        assert!(text.contains(part), "{part:?} isn't in:\n{text}");
+    }
+
+    /// A question from Teams is logged with when it was asked, the asker's ID and name only,
+    /// where, the question, the decision and its reasons, the topic, the reply, the sources
+    /// and the model, with secrets redacted from each of them, in `standin/log.jsonl`: a file
+    /// only the owner may read, in a folder only the owner may open.
+    #[test]
+    fn a_decision_is_logged_with_its_secrets_redacted_in_an_owner_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let sig = "c3D4".repeat(9);
+        let link = format!("https://contoso.sharepoint.com/leave.docx?sig={sig}");
+        let question = question(&format!("Is {token} still our deploy token?"), NOW, 60);
+        let judgment = Judgment {
+            decision: Decision::Answer,
+            rule: 8,
+            reason: format!("answered from leave, quoting {token}"),
+            reasons: vec![
+                "no fixed rule stopped it".to_owned(),
+                "routed to leave".to_owned(),
+                format!("answered from leave, quoting {token}"),
+            ],
+            topic: Some("leave".to_owned()),
+            answer: Some(format!("It is {token}.")),
+            sources: vec![Source {
+                title: "Leave policy".to_owned(),
+                link: Some(link),
+                section: None,
+            }],
+            reply: Some(Reply(format!("Alice's stand-in (AI): It is {token}."))),
+            model: Some("copilot claude-sonnet-5".to_owned()),
+        };
+
+        let entry = record(&profile, &question, &judgment).unwrap();
+
+        let path = profile.standin_log_path();
+        assert_eq!(path, profile.dir.join("standin").join("log.jsonl"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&token) && !text.contains(&sig), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let json: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(json["id"].as_str().unwrap().len(), 8, "{json}");
+        assert_eq!(json["at"], NOW - 60);
+        assert_eq!(
+            json["asker"],
+            serde_json::json!({"id": "adele@contoso.com", "name": "Adele Vance"})
+        );
+        assert_eq!(json["where"], "19:chat@thread.v2");
+        assert_eq!(
+            json["question"],
+            "Is [REDACTED:github-token] still our deploy token?"
+        );
+        assert_eq!(json["decision"], "answer");
+        assert_eq!(json["rule"], 8);
+        let reason = "answered from leave, quoting [REDACTED:github-token]";
+        assert_eq!(json["reason"], reason);
+        assert_eq!(json["reasons"][2], reason);
+        assert_eq!(json["topic"], "leave");
+        assert_eq!(
+            json["reply"],
+            "Alice's stand-in (AI): It is [REDACTED:github-token]."
+        );
+        assert_eq!(
+            json["sources"][0]["link"],
+            "https://contoso.sharepoint.com/leave.docx?sig=[REDACTED:azure-sas]"
+        );
+        assert_eq!(json["model"], "copilot claude-sonnet-5");
+        assert!(json.get("posting").is_none() && json.get("done").is_none());
+        assert_eq!(read(&path).unwrap(), vec![entry.clone()]);
+        shows(entry.describe(), "  model     copilot claude-sonnet-5\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode(&path) & 0o777, 0o600);
+            assert_eq!(mode(path.parent().unwrap()) & 0o777, 0o700);
+        }
+    }
+
+    /// Logging a decision notes in the audit log that the stand-in decided a question, with
+    /// the kind of decision and the time only: nothing of who asked, where, what, or the reply.
+    #[test]
+    fn the_audit_log_notes_only_that_the_stand_in_decided_and_the_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        for decision in [Decision::Skip, Decision::TakeMessage, Decision::Answer] {
+            logged(&profile, decision, NOW, 60);
+        }
+
+        let text = std::fs::read_to_string(profile.audit_path()).unwrap();
+        for private in ["Adele", "contoso", "19:chat", "offsite", "(AI)"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        let mut kinds = Vec::new();
+        for line in text.lines() {
+            let json: serde_json::Value = serde_json::from_str(line).unwrap();
+            let object = json.as_object().unwrap();
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["standin", "ts_ms"], "{line}");
+            kinds.push(json["standin"].clone());
+        }
+        assert_eq!(kinds, ["skip", "take-message", "answer"]);
+        let records = AuditLog::read_records(&profile.audit_path(), 10).unwrap();
+        let decisions: Vec<Decision> = records
+            .iter()
+            .map(|record| match record {
+                AuditRecord::StandIn(record) => record.standin,
+                _ => panic!("not a stand-in record: {record:?}"),
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [Decision::Skip, Decision::TakeMessage, Decision::Answer]
+        );
+    }
+
+    /// An answer candidate isn't decided yet, so it isn't logged, nor noted in the audit log.
+    #[test]
+    fn an_undecided_answer_candidate_is_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        let question = question("When is the offsite?", NOW, 60);
+
+        let error = record(&profile, &question, &judged(Decision::AnswerCandidate)).unwrap_err();
+
+        assert!(error.to_string().contains("hasn't decided"), "{error}");
+        assert!(!profile.standin_log_path().exists());
+        assert!(!profile.audit_path().exists());
+    }
+
+    /// The queue lists the taken messages, oldest first, until the owner marks them done, and
+    /// for at most 90 days; not the skipped or answered questions. Marking one done again
+    /// keeps when it was first marked, and it stays in the log. A question that isn't a taken
+    /// message, or isn't in the log, can't be marked done.
+    #[test]
+    fn the_queue_lists_taken_messages_until_marked_done_for_at_most_90_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        assert!(queue(&profile, NOW).unwrap().is_empty());
+        assert!(mark_done(&profile, "0123abcd", NOW).is_err());
+        assert!(!profile.dir.exists());
+        let recent = logged(&profile, Decision::TakeMessage, NOW, 60);
+        let old = logged(&profile, Decision::TakeMessage, NOW, 89 * DAY_SECS);
+        logged(&profile, Decision::TakeMessage, NOW, 90 * DAY_SECS);
+        let skipped = logged(&profile, Decision::Skip, NOW, 30);
+        logged(&profile, Decision::Answer, NOW, 30);
+
+        let waiting = queue(&profile, NOW).unwrap();
+        assert_eq!(ids(&waiting), [old.id.as_str(), recent.id.as_str()]);
+        let text = describe_queue("alice", &waiting);
+        let header = "profile 'alice': 2 questions wait for you\n\n";
+        assert!(text.starts_with(header), "{text}");
+        shows(&text, "  decision  take-message (rule 6)\n");
+        assert!(text.ends_with("proofkin standin queue done <id> --profile alice\n"));
+
+        let done = mark_done(&profile, &format!(" {} ", recent.id), NOW).unwrap();
+        assert_eq!(done.done, Some(NOW));
+        assert_eq!(ids(&queue(&profile, NOW).unwrap()), [old.id.as_str()]);
+        let again = mark_done(&profile, &recent.id, NOW + 60).unwrap();
+        assert_eq!(again.done, Some(NOW));
+        let in_log = entries(&profile, NOW, 30 * DAY_SECS, None).unwrap();
+        assert!(in_log.contains(&again), "{in_log:?}");
+        shows(again.describe(), "  done      2027-01-15 08:00 UTC\n");
+        assert!(queue(&profile, NOW + DAY_SECS).unwrap().is_empty());
+        assert_eq!(
+            describe_queue("alice", &[]),
+            "profile 'alice': no questions wait for you\n"
+        );
+
+        let error = mark_done(&profile, &skipped.id, NOW).unwrap_err();
+        shows(error, "isn't in the queue: the stand-in decided skip");
+        let error = mark_done(&profile, "nope", NOW).unwrap_err();
+        shows(error, "has no question \"nope\"");
+    }
+
+    /// `--since` lists only the questions asked within the time it gives, like 2d, oldest
+    /// first; without it, the log lists every question it keeps, and none past the retention
+    /// period.
+    #[test]
+    fn since_lists_only_the_questions_asked_within_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        let hour = logged(&profile, Decision::Skip, NOW, 3600);
+        let three_days = logged(&profile, Decision::TakeMessage, NOW, 3 * DAY_SECS);
+        let two_days = logged(&profile, Decision::Answer, NOW, 2 * DAY_SECS);
+        logged(&profile, Decision::Skip, NOW, 31 * DAY_SECS);
+
+        let since = parse_since("2d").unwrap();
+        assert_eq!(since, 2 * DAY_SECS);
+        let recent = entries(&profile, NOW, 30 * DAY_SECS, Some(since)).unwrap();
+        assert_eq!(ids(&recent), [two_days.id.as_str(), hour.id.as_str()]);
+        let all = entries(&profile, NOW, 30 * DAY_SECS, None).unwrap();
+        let expected = [&three_days, &two_days, &hour].map(|entry| entry.id.as_str());
+        assert_eq!(ids(&all), expected);
+
+        let text = describe_log("alice", &recent, Some(since));
+        let header = "profile 'alice': 2 questions in the stand-in's log from the last 2d\n";
+        assert!(text.starts_with(header), "{text}");
+        shows(&text, &format!("\n{}  2027-01-15 07:00 UTC\n", hour.id));
+        shows(&text, "  asker     Adele Vance (adele@contoso.com)\n");
+        shows(&text, "  where     19:chat@thread.v2\n");
+        shows(&text, "  question  \"When is the offsite?\"\n");
+        shows(&text, "  reply     none: the asker sees nothing\n");
+        assert_eq!(
+            describe_log("alice", &[], None),
+            "profile 'alice': no questions in the stand-in's log\n"
+        );
+
+        assert_eq!(parse_since(" 36h "), Ok(36 * 3600));
+        for bad in ["2", "d", "0d", "2 d", "-1d", "2w", "1.5d"] {
+            let error = parse_since(bad).unwrap_err();
+            shows(error, "--since is a number and a unit");
+        }
+    }
+
+    /// Whether the reply was posted is added to the question's entry later, with secrets
+    /// redacted from a failure's error. A question not in the log gets none.
+    #[test]
+    fn a_posting_result_is_added_to_its_entry_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        let answered = logged(&profile, Decision::Answer, NOW, 60);
+        let taken = logged(&profile, Decision::TakeMessage, NOW, 30);
+        assert_eq!(answered.posting, None);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+
+        let posted = Posting::Posted {
+            at: NOW,
+            id: "1700000000000".to_owned(),
+        };
+        let entry = record_posting(&profile, &answered.id, posted.clone()).unwrap();
+        assert_eq!(entry.posting, Some(posted));
+        let failed = Posting::Failed {
+            at: NOW + 5,
+            error: format!("Teams refused the token {token}"),
+        };
+        let entry = record_posting(&profile, &taken.id, failed).unwrap();
+        let redacted = Posting::Failed {
+            at: NOW + 5,
+            error: "Teams refused the token [REDACTED:github-token]".to_owned(),
+        };
+        assert_eq!(entry.posting, Some(redacted));
+
+        let path = profile.standin_log_path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&token), "{text}");
+        let first = text.lines().next().unwrap();
+        let first: serde_json::Value = serde_json::from_str(first).unwrap();
+        let expected = serde_json::json!({"result": "posted", "at": NOW, "id": "1700000000000"});
+        assert_eq!(first["posting"], expected);
+        assert_eq!(read(&path).unwrap()[1], entry);
+        let row = "  posting   failed 2027-01-15 08:00 UTC: Teams refused the token [REDACTED:";
+        shows(entry.describe(), row);
+
+        let again = Posting::Posted {
+            at: NOW,
+            id: "1".to_owned(),
+        };
+        let error = record_posting(&profile, "nope", again).unwrap_err();
+        shows(error, "the stand-in's log has no question \"nope\"");
+    }
+
+    /// Retention removes the questions asked longer ago than the retention period, but for the
+    /// taken messages still waiting in the queue: they stay until the owner marks them done,
+    /// for at most 90 days. With no log, it makes none.
+    #[test]
+    fn retention_removes_old_questions_but_keeps_taken_messages_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        assert_eq!(prune(&profile, NOW, 30 * DAY_SECS).unwrap(), 0);
+        assert!(!profile.dir.exists());
+        let recent = logged(&profile, Decision::Answer, NOW, 10 * DAY_SECS);
+        logged(&profile, Decision::Skip, NOW, 30 * DAY_SECS);
+        let waiting = logged(&profile, Decision::TakeMessage, NOW, 60 * DAY_SECS);
+        let done = logged(&profile, Decision::TakeMessage, NOW, 40 * DAY_SECS);
+        mark_done(&profile, &done.id, NOW).unwrap();
+        logged(&profile, Decision::TakeMessage, NOW, 90 * DAY_SECS);
+        let in_log = || read(&profile.standin_log_path()).unwrap();
+
+        assert_eq!(prune(&profile, NOW, 30 * DAY_SECS).unwrap(), 3);
+        assert_eq!(ids(&in_log()), [recent.id.as_str(), waiting.id.as_str()]);
+        assert_eq!(prune(&profile, NOW, 30 * DAY_SECS).unwrap(), 0);
+
+        assert_eq!(prune(&profile, NOW, 7 * DAY_SECS).unwrap(), 1);
+        assert_eq!(ids(&in_log()), [waiting.id.as_str()]);
+        mark_done(&profile, &waiting.id, NOW).unwrap();
+        assert_eq!(prune(&profile, NOW, 7 * DAY_SECS).unwrap(), 1);
+        assert!(in_log().is_empty());
+    }
+
+    /// The agent prunes the log with the profile's retention period when it starts, then once
+    /// a day while it runs.
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_prunes_the_log_when_it_starts_and_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        StandIn::update(&profile.standin_path(), |s| s.set_retention(7)).unwrap();
+        let now = crate::runs::unix_now();
+        let recent = logged(&profile, Decision::Answer, now, DAY_SECS);
+        logged(&profile, Decision::Skip, now, 10 * DAY_SECS);
+        let in_log = || read(&profile.standin_log_path()).unwrap();
+
+        let agent = tokio::spawn(keep_pruned(profile.clone()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ids(&in_log()), [recent.id.as_str()]);
+
+        let old = logged(&profile, Decision::Skip, now, 8 * DAY_SECS);
+        tokio::time::sleep(Duration::from_secs(DAY_SECS - 2)).await;
+        assert_eq!(ids(&in_log()), [recent.id.as_str(), old.id.as_str()]);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(ids(&in_log()), [recent.id.as_str()]);
+        agent.abort();
+    }
+}

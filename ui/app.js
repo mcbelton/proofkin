@@ -5679,6 +5679,13 @@ async function loadAudit() {
     list.append(el("li", { class: "empty", text: "No peer has run a task on this agent yet." }));
   }
   for (const e of res.entries) {
+    // The stand-in decided a question: the audit log notes only the kind of decision.
+    if (e.standin) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: `Stand-in decision: ${e.standin}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
