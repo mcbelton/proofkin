@@ -3696,6 +3696,47 @@
         "standin::retention_sets_how_long_the_log_keeps_questions_and_older_ones_are_removed",
         "standin::ask_keeps_nothing_and_counts_toward_no_limit"
       ]
+    },
+    {
+      "id": "PLAN-EDIT-1",
+      "area": "web ui",
+      "claim": "The plan editor reads plan text as the plan parser does, part by part, for its colors and its suggestions as you type (issue #884). ui/plan-text.js tokenize splits each line into parts with where each starts and ends, in order and never overlapping: comments (// lines), headers (claim:, tracker:, track:, retro:, resume:, delegate:, model:, effort:, kind:, about:) and their values, a claim line's id, a step's name (marked when the parser refuses it, such as a reserved name), after and the steps it names, step kinds (approve, team, pr, online, pause, offline, and now after offline @peer), targets (@peer, @peer:folder, @me, @workiq, #squad, #squad:folder), using and its provider, options (key=value; the steps apply= names, the claims claims= names) and issue references (#N and owner/repo#N in text, issue=#N, track: #N). A key=value whose key the parser doesn't take is marked unknown, and what to do starts there, as the parser reads it; words after what to do starts are text, and lines indented under a step or about: continue its text: they are never steps or headers. Its headers, option keys, step kinds and reserved step names are the ones the parser takes, no more and no fewer, checked against the parser itself. typingAt says what is typed at the caret and which part a suggestion replaces: a target after @ or # in a step's who-runs-it place (with the step's kind), an issue in issue= or after # in track:, the value of a known option after = (one of a list option's comma-separated values, with the others), or a step name in after or apply= (with the step's own name); anywhere else, nothing.",
+      "tests": [
+        "ui::the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_the_caret",
+        "lib::plan::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes",
+        "lib::plan::the_format_reference_names_every_step_kind_and_option_the_parser_takes"
+      ]
+    },
+    {
+      "id": "PLAN-EDIT-2",
+      "area": "web ui",
+      "claim": "Plans are colored as they are typed, in the composer's Plan mode and the plan editor's Text view (issue #884), with the tokenizer of PLAN-EDIT-1 (ui/plan-colors.js). The text box stays the browser's own textarea, so undo, IME input, selection, spell check and screen readers keep working; a layer behind it (aria-hidden) shows the same text with each part in its color: headers, claim ids and the claims a step names, step names and the steps after or apply= names, after and using, step kinds, targets, option keys (an unknown key and its value underlined), issue references and comments. The layer takes the box's place, size, font, padding, borders and wrapping (a scrollbar's width too), scrolls and resizes with it, follows its text however it changes and hides with it; in the composer it is on only in Plan mode. Each problem the plan check reports is underlined on its line (its step's, its claim's, its parse error's, followed to where that line is now, or its header's), as are a step name or claim id the parser refuses; what is wrong at the caret is said under the box (which describes the box) while it has the focus, and under the pointer in the box's tooltip. The colors are the theme's variables and meet WCAG AA (4.5:1) on the text box in the light, dark and system dark themes, as do the caret, the placeholder and what is said at the caret; underlines meet 3:1, an error's (wavy) unlike a warning's (dotted), so color never says anything alone, and no color changes a letter's width. Without the script or the tokenizer, or when the layer fails to draw or be placed, the box shows its own text and takes typing as before: only the script's class makes its text transparent, and forced colors get the plain box.",
+      "tests": [
+        "ui::plan_text_boxes_color_each_part_behind_the_text_box_and_underline_the_checks_problems",
+        "ui::plan_colors_come_from_the_theme_and_meet_wcag_aa_contrast_in_light_and_dark",
+        "ui::a_plan_text_box_stays_plain_and_works_without_the_plan_colors"
+      ]
+    },
+    {
+      "id": "PLAN-EDIT-3",
+      "area": "web ui",
+      "claim": "Plans suggest who runs a step as they are typed, in the composer's Plan mode and the plan editor's Text view (issue #884), with the caret helper of PLAN-EDIT-1 (ui/plan-suggest.js). After @ where a step's target goes, the list offers the peers (connected and online ones first, then the others on your allowlist), the folders the connected ones share with you (@peer:folder), @workiq and @me; after # there, the squads (#any also in each folder a peer shares, as the plan builder offers them); each says in words whether it is online (a squad, how many of its members are). Only the targets the step's kind takes are offered: a task's peers, folders, squads and @workiq, a sign-off's @me and peers, a pull request's folders, a team step's folders and squads, and online, pause and offline steps' peers; what is typed narrows them, case aside, those that start with it first. The list takes other kinds of suggestions from the page by what is typed (issues, option values, step names). It follows the ARIA combobox pattern: the text box is the combobox (aria-autocomplete list, aria-expanded, aria-controls), the list its listbox of options, the active one its aria-activedescendant, and their number is said in a status message. Up and Down move (around the ends), Enter or Tab inserts the active choice in place of the part being typed, with a space after it, and while the list is open neither runs the plan, starts a line nor moves the focus; Esc closes the list without closing the plan editor; a click picks one and leaves the focus in the box. The choice is typed with the browser's own editing, so the text box's undo takes it back. Keys are left alone while an IME composes. The list sits under the line being typed (above it near the window's bottom), and closes when the caret leaves the part or the box loses the focus; in the composer it is on only in Plan mode. Its colors are the theme's and meet WCAG AA in the light and dark themes, and the active choice is marked by a bar and, with forced colors, an outline, not color alone. Without the script or the tokenizer, or when the list fails, the text box takes its keys as before.",
+      "tests": [
+        "ui::typing_a_target_in_a_plan_suggests_the_peers_their_folders_and_the_squads",
+        "ui::plan_suggestions_take_up_down_enter_tab_and_esc_as_a_combobox_and_keep_undo",
+        "ui::plan_suggestions_come_from_the_page_and_leave_a_plain_text_box_without_them"
+      ]
+    },
+    {
+      "id": "PLAN-EDIT-4",
+      "area": "web ui",
+      "claim": "Plans also suggest issues, option values and step names as they are typed, in the same list as PLAN-EDIT-3 and with its keys (issue #884). After # in issue= or track:, the list offers the issues the web UI knows, those of the plans in Tasks, the newest plan first (its issue, then its steps'), each with its title: as Track on GitHub looked it up, else as the tracker titles it (the run's title for a plan's issue, the step's text, 'Sign-off: …' or 'Pull request' for a step's), and 'closed' when GitHub said so; an issue in the repository the plan tracks in is #N, another owner/repo#N; the number, the repository or (with a non-digit) words of its title narrow them. After a known option key's =, its values for the step's target (@peer:folder or #squad:folder): verify= the checks and mcp= the MCP servers (with what each is for) of the folder the step runs in, as the plan builder finds it; skill= and skills= your skills; model= the models the target's peers let it pick for the step's provider; effort= the levels they allow that the step's model= (else the plan's model:) supports, all of them while its peers are unknown, none for @workiq or @me; a list's values already written are left out. After after and each of its commas, the plan's other steps not listed yet; after apply=, the steps with work to start from (not a sign-off, a pull request or an availability step) that the step runs after, or for a @workiq step the earlier ones that can propose changes, as the plan check takes them; each says who runs it and what it does. A list option's value is inserted without a space so a comma may follow, others with one, and undo takes it back. The page wires these from what it already has (the plans in Tasks and their runs, Track on GitHub's lookups, your skills, the peers' models and shared folders).",
+      "tests": [
+        "ui::typing_an_issue_in_a_plan_suggests_the_issues_of_the_plans_in_tasks_with_their_titles",
+        "ui::typing_an_option_value_in_a_plan_suggests_the_folders_checks_skills_models_and_efforts",
+        "ui::typing_after_or_apply_in_a_plan_suggests_the_plans_step_names",
+        "ui::plan_suggestions_come_from_the_page_and_leave_a_plain_text_box_without_them"
+      ]
     }
   ]
 }

@@ -994,7 +994,7 @@ const planBuilder = (() => {
   }
 
   return {
-    init, load, ready, checked, reset, active,
+    init, load, ready, checked, reset, active, folderOf,
     view: () => (localStorage.getItem(VIEW_KEY) === "text" ? "text" : "builder"),
     setView,
   };

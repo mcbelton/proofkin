@@ -3859,6 +3859,36 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   The plan is checked as you go, and problems with a clear fix come with a button that
   makes it (in the builder, on the card they are about).
+  As you type a plan, in Plan mode and in the editor's Text view, each part has its color:
+  settings such as `track:` and `kind:`, step names and the steps `after` names, claim ids,
+  `approve`, `pr` and the other step kinds, who runs it (`@peer:folder`, `#squad`), option
+  keys (`verify=`), issues (`#12`) and `// comments`. The colors are the theme's, readable in
+  the light and dark themes, and never say anything alone: an option key a step doesn't take
+  (where the step's text starts), a step name or claim id the plan can't use, and each
+  problem the check reports are underlined on their line (wavy for an error, dotted for a
+  warning), and what is wrong is said under the plan where the cursor is, and in a tooltip
+  when you point at it. The text box is still the browser's own, so undo, typing in any
+  language, spell check and screen readers work as always; without JavaScript, or if the
+  colors fail, it is the plain text box.
+  As you type who runs a step, the same boxes suggest: after `@`, the peers (online ones
+  first) and the folders they share with you (`@belton-devbox:proofkin`), `@workiq` and
+  `@me`; after `#`, the squads (`#any`, `#dev`, `#any:proofkin`). Each says whether it is
+  online (a squad, how many of its members are), and only those the step can use are
+  offered: `@me` for a sign-off (`approve @me`), a folder for a pull request step, a peer
+  for `online`, `pause` and `offline`. After `#` in `issue=` or `track:`, they suggest the
+  issues of the plans in Tasks with their titles (`#N` in the repository the plan tracks
+  in, `owner/repo#N` in another; typing words of a title finds it too). After an option's
+  `=`, its values for the step's `@peer:folder` or `#squad:folder`: `verify=` the folder's
+  checks, `mcp=` its MCP servers, `skill=` your skills, `model=` the models its peers let
+  the step pick and `effort=` the levels that model supports. After `after` (and each
+  comma) and `apply=`, the plan's step names, each with who runs it and what it does;
+  `apply=` offers only the steps it runs after that have work to start from. Typing more
+  narrows the list. **Up** and **Down** choose, **Enter** or **Tab** inserts (with the
+  list open they don't run the plan, start a line or leave the box), **Esc** closes it,
+  and a click picks one. A value in a list (`after`, `verify=`, `skills=`) is inserted
+  without a space, so you can type a comma and the next. **Ctrl+Z** takes an inserted
+  choice back. Screen readers announce the list and each choice, and keys typed while an
+  input method composes stay with it.
   Beside **Run plan** in Plan mode and the editor, **Model** and **Reasoning** choose
   defaults for the whole plan. The choices write `model:` and `effort:` into the plan
   before its claims and steps; choosing a peer default removes the corresponding line.
