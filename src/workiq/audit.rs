@@ -6,7 +6,8 @@
 //! warns. The query is not stored, only its SHA-256 and length.
 //!
 //! The log is also where usage comes from: a call counts for the day it was made (the local
-//! date) and for its run. A call over a budget is refused before it is sent.
+//! date) and for its run. A call over a budget is refused before it is sent. The stand-in's
+//! calls (purpose `stand-in`) count toward its own daily budget instead of the profile's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
@@ -29,6 +30,11 @@ pub const FILE: &str = "workiq-audit.jsonl";
 
 const LOCAL: &str = "local";
 const REFUSED: &str = "refused";
+const STAND_IN: &str = "stand-in";
+
+/// The stand-in's daily Work IQ budget, in calls (docs/stand-in.md): its own, apart from the
+/// profile's budget for plans.
+pub const DEFAULT_STANDIN_CALLS_PER_DAY: u32 = 600;
 
 /// Appends are serialized across clients of the same process.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -70,6 +76,9 @@ pub enum Purpose {
         run: Option<String>,
         step: Option<String>,
     },
+    /// The stand-in's reads (docs/stand-in.md): its own daily budget counts them, not the
+    /// profile's.
+    StandIn,
 }
 
 impl Purpose {
@@ -83,6 +92,7 @@ impl Purpose {
             Purpose::ChatAsk => "chat-ask",
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
+            Purpose::StandIn => STAND_IN,
         }
     }
 
@@ -142,7 +152,8 @@ pub struct Entry {
     /// Unix time in milliseconds when the call began.
     pub ts_ms: i64,
     pub tool: String,
-    /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`, `command` or `notice`.
+    /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`, `command`,
+    /// `notice` or `stand-in`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +304,8 @@ impl Report {
 struct InFlight {
     total: u32,
     per_run: HashMap<String, u32>,
+    /// The stand-in's calls, which its own budget counts.
+    stand_in: u32,
 }
 
 /// A profile's Work IQ audit log and budgets.
@@ -300,6 +313,8 @@ pub struct Audit {
     path: PathBuf,
     profile: String,
     budget: WorkIqBudget,
+    /// The stand-in's daily budget, in calls.
+    stand_in_per_day: u32,
     clock: Arc<dyn Clock>,
     in_flight: Mutex<InFlight>,
 }
@@ -310,6 +325,7 @@ impl Audit {
             path,
             profile: profile.to_owned(),
             budget,
+            stand_in_per_day: DEFAULT_STANDIN_CALLS_PER_DAY,
             clock: Arc::new(SystemClock),
             in_flight: Mutex::new(InFlight::default()),
         }
@@ -329,6 +345,13 @@ impl Audit {
         self
     }
 
+    /// Sets the stand-in's daily budget to `calls_per_day` calls (by default
+    /// [`DEFAULT_STANDIN_CALLS_PER_DAY`]).
+    pub fn with_standin_budget(mut self, calls_per_day: u32) -> Self {
+        self.stand_in_per_day = calls_per_day;
+        self
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -337,18 +360,20 @@ impl Audit {
         &self.budget
     }
 
-    /// The calls made today, and by `run`.
+    /// The calls made today, and by `run`, without the stand-in's: its own budget counts them.
     pub fn usage(&self, run: Option<&str>) -> Usage {
-        self.usage_on(self.clock.now().date_naive(), run)
+        self.usage_on(self.clock.now().date_naive(), run, false)
     }
 
-    fn usage_on(&self, day: NaiveDate, run: Option<&str>) -> Usage {
+    /// The calls made on `day`, and by `run`: the stand-in's when `stand_in`, else the others.
+    fn usage_on(&self, day: NaiveDate, run: Option<&str>, stand_in: bool) -> Usage {
         let mut usage = Usage {
             day,
             today: 0,
             run: run.map(|_| 0),
         };
-        for entry in self.entries().iter().filter(|e| e.outcome != REFUSED) {
+        let counted = |e: &&Entry| e.outcome != REFUSED && (e.purpose == STAND_IN) == stand_in;
+        for entry in self.entries().iter().filter(counted) {
             if entry_day(entry) == Some(day) {
                 usage.today += 1;
             }
@@ -359,7 +384,8 @@ impl Audit {
         usage
     }
 
-    /// Today's use against the budgets, for `proofkin workiq usage`.
+    /// Today's use against the budgets, for `proofkin workiq usage`, without the stand-in's
+    /// calls: its own budget counts them.
     pub fn report(&self) -> Result<Report> {
         let day = self.clock.now().date_naive();
         let mut report = Report {
@@ -368,7 +394,8 @@ impl Audit {
             runs: BTreeMap::new(),
             budget: self.budget.clone(),
         };
-        for entry in read(&self.path)?.iter().filter(|e| e.outcome != REFUSED) {
+        let counted = |e: &&Entry| e.outcome != REFUSED && e.purpose != STAND_IN;
+        for entry in read(&self.path)?.iter().filter(counted) {
             if entry_day(entry) == Some(day) {
                 report.today += 1;
                 if let Some(run) = &entry.run {
@@ -402,14 +429,23 @@ impl Audit {
         let now = self.clock.now();
         let mut entry = Entry::new(now, tool, context, &query_of(arguments));
         let run = context.purpose.run();
+        let stand_in = context.purpose == Purpose::StandIn;
         let refusal = {
             let mut held = self
                 .in_flight
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let usage = self.usage_on(now.date_naive(), run);
+            let usage = self.usage_on(now.date_naive(), run, stand_in);
             let run_held = run.map_or(0, |r| held.per_run.get(r).copied().unwrap_or(0));
-            let refusal = if usage.today + held.total >= self.budget.per_day() {
+            let refusal = if stand_in {
+                (usage.today + held.stand_in >= self.stand_in_per_day).then(|| {
+                    format!(
+                        "the stand-in's daily Work IQ budget of {} calls is used up for {}, so \
+                         the call was not sent",
+                        self.stand_in_per_day, usage.day
+                    )
+                })
+            } else if usage.today + held.total >= self.budget.per_day() {
                 Some(format!(
                     "the daily Work IQ budget of {} calls is used up for {}, so the call was not \
                      sent; raise it with `proofkin workiq budget --per-day <calls> --profile {}`",
@@ -430,7 +466,11 @@ impl Audit {
                 None
             };
             if refusal.is_none() {
-                held.total += 1;
+                if stand_in {
+                    held.stand_in += 1;
+                } else {
+                    held.total += 1;
+                }
                 if let Some(run) = run {
                     *held.per_run.entry(run.to_owned()).or_default() += 1;
                 }
@@ -452,16 +492,21 @@ impl Audit {
             entry,
             audience: context.audience.clone(),
             run: run.map(str::to_owned),
+            stand_in,
             started: Instant::now(),
         })
     }
 
-    fn release(&self, run: Option<&str>) {
+    fn release(&self, run: Option<&str>, stand_in: bool) {
         let mut held = self
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        held.total = held.total.saturating_sub(1);
+        if stand_in {
+            held.stand_in = held.stand_in.saturating_sub(1);
+        } else {
+            held.total = held.total.saturating_sub(1);
+        }
         if let Some(count) = run.and_then(|run| held.per_run.get_mut(run)) {
             *count = count.saturating_sub(1);
         }
@@ -505,6 +550,8 @@ pub struct Pending<'a> {
     entry: Entry,
     audience: Audience,
     run: Option<String>,
+    /// Whether the stand-in's budget holds its place.
+    stand_in: bool,
     started: Instant,
 }
 
@@ -551,7 +598,7 @@ impl Drop for Pending<'_> {
             self.entry.outcome = "cancelled".to_owned();
         }
         self.entry.duration_ms = self.started.elapsed().as_millis() as u64;
-        self.audit.release(self.run.as_deref());
+        self.audit.release(self.run.as_deref(), self.stand_in);
         self.audit.append(&self.entry);
     }
 }
@@ -633,5 +680,73 @@ mod tests {
 
         assert!(set_budget(&mut profile, Some(0), None).is_err());
         assert!(set_budget(&mut profile, None, None).is_err());
+    }
+
+    /// The stand-in's calls count toward its own daily budget, not the profile's: over it, a
+    /// stand-in call is refused, saying which budget is used up, and recorded as refused, while
+    /// the profile's calls go on until their own budget is used up. `usage` and `report`
+    /// (`proofkin workiq usage`) leave the stand-in's calls out.
+    #[test]
+    fn the_stand_in_has_its_own_daily_work_iq_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = WorkIqBudget {
+            calls_per_day: Some(1),
+            calls_per_run: None,
+        };
+        let audit = Audit::new(root.path().join(FILE), "alice", budget).with_standin_budget(2);
+        let call = |purpose: Purpose| -> std::result::Result<(), Box<WorkIqError>> {
+            let result = ToolResult {
+                content: Vec::new(),
+                structured_content: Some(json!({"results": [{"statusCode": 200, "data": {}}]})),
+                is_error: false,
+                ids: RequestIds::default(),
+            };
+            let arguments = json!({"entityUrls": ["/me/mailboxSettings"]});
+            audit
+                .begin(&CallContext::local(purpose), "fetch", &arguments)
+                .map_err(Box::new)?
+                .finish(&Ok(result));
+            Ok(())
+        };
+
+        call(Purpose::StandIn).unwrap();
+        call(Purpose::StandIn).unwrap();
+        let refused = call(Purpose::StandIn).unwrap_err();
+        assert_eq!(refused.class, Class::OverBudget);
+        let day = audit.usage(None).day;
+        assert_eq!(
+            refused.message,
+            format!(
+                "the stand-in's daily Work IQ budget of 2 calls is used up for {day}, so the call \
+                 was not sent"
+            )
+        );
+        call(Purpose::Command).unwrap();
+        let refused = call(Purpose::Command).unwrap_err();
+        assert_eq!(refused.class, Class::OverBudget);
+        assert!(
+            refused
+                .message
+                .starts_with("the daily Work IQ budget of 1 calls is used up"),
+            "{}",
+            refused.message
+        );
+
+        assert_eq!(audit.usage(None).today, 1);
+        assert_eq!(audit.report().unwrap().today, 1);
+        let entries: Vec<(String, String)> = read(audit.path())
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.purpose, entry.outcome))
+            .collect();
+        let expected = [
+            ("stand-in", "ok"),
+            ("stand-in", "ok"),
+            ("stand-in", "refused"),
+            ("command", "ok"),
+            ("command", "refused"),
+        ]
+        .map(|(purpose, outcome)| (purpose.to_owned(), outcome.to_owned()));
+        assert_eq!(entries, expected);
     }
 }

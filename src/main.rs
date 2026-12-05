@@ -395,8 +395,8 @@ enum NoticeTarget {
 #[derive(Subcommand)]
 enum StandinCommand {
     /// Print the stand-in's settings (the sensitivity labels its askers may get and the
-    /// subjects it never answers included) and topics, and whether it would be active now and,
-    /// if not, why.
+    /// subjects it never answers included) and topics, whether you count as away, why and until
+    /// when, and whether it would be active now and, if not, why.
     Show {
         #[command(flatten)]
         profile: ProfileArg,
@@ -412,7 +412,8 @@ enum StandinCommand {
         profile: ProfileArg,
     },
     /// Say whether you are away: on, off, or auto (the default), which follows your Outlook
-    /// automatic replies once Proofkin reads them, and counts as not away until then.
+    /// automatic replies: the agent reads them when it starts and every 15 minutes while the
+    /// stand-in is on.
     #[command(after_help = "\
 examples:
   proofkin standin away on --profile alice
@@ -2953,7 +2954,7 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
                 Ok(())
             })?;
             println!("profile '{}': the stand-in is on", profile.name);
-            println!("the stand-in {}", standin.activity());
+            println!("the stand-in {}", standin.activity_in(&profile));
         }
         StandinCommand::Off { profile } => {
             let (profile, _) = change_standin(&profile, |standin| {
@@ -2971,7 +2972,7 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
                 Ok(())
             })?;
             println!("profile '{}': away is {}", profile.name, state.describe());
-            println!("the stand-in {}", standin.activity());
+            println!("the stand-in {}", standin.activity_in(&profile));
         }
         StandinCommand::Label { text, profile } => {
             let (profile, standin) = change_standin(&profile, |standin| standin.set_label(&text))?;
@@ -3172,7 +3173,7 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
                 profile.name
             );
             print!("{shown}");
-            println!("the stand-in {}", standin.activity());
+            println!("the stand-in {}", standin.activity_in(&profile));
         }
         StandinTopicCommand::Remove { name, profile } => {
             let mut removed = String::new();
@@ -3184,7 +3185,7 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
                 "profile '{}': removed the stand-in topic '{removed}'",
                 profile.name
             );
-            println!("the stand-in {}", standin.activity());
+            println!("the stand-in {}", standin.activity_in(&profile));
         }
         StandinTopicCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -7040,6 +7041,7 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         &agent,
         executor.clone().map(|e| e as Arc<dyn Executor>),
     )?;
+    proofkin::standin::away::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
 
     for peer in &args.peers {
         let result = match Ticket::parse(peer) {
