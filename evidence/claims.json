@@ -3196,6 +3196,36 @@
       ]
     },
     {
+      "id": "REL-1",
+      "area": "tracking",
+      "claim": "proofkin release notes [--repo owner/repo] [--since TAG] [--json] --profile P lists the pull requests merged into a repository's default branch since its last release: the latest published release's tag unless --since names one (an annotated tag is followed to its commit), in the repository the profile's tracker uses unless --repo names one. A pull request counts when it was merged after the tag's commit was committed (timestamps compared as instants, whatever their offset) and isn't that commit's own; reading stops at the first pull request last updated before that commit. Each comes with its title, number and author, and the issues it closed with their titles and kind labels (feature, enhancement, bug, documentation, task, any case). Pull requests are grouped under the first kind their issues have, in that order, else under Other, in the order they were merged; as Markdown by default and JSON with --json. A missing release, tag or repository, or a profile that tracks none, is said in plain words. It reads GitHub with the profile's GitHub sign-in through the tracker's GraphQL API.",
+      "tests": [
+        "lib::release_notes::notes_list_pull_requests_merged_since_the_latest_release_grouped_by_issue_kind",
+        "lib::release_notes::notes_since_a_named_tag_start_at_its_commit_through_an_annotated_tag",
+        "lib::release_notes::notes_say_what_is_missing_a_release_a_tag_or_the_repository",
+        "lib::release_notes::release_notes_default_to_the_repository_the_profile_tracks"
+      ]
+    },
+    {
+      "id": "REL-2",
+      "area": "tracking",
+      "claim": "The built-in skill release-notes and the built-in playbook release turn the list proofkin release notes prints into a release: the skill says how to write the notes (one intro paragraph, then a section per change titled Title (#issue, PR #n) with what users see and must do, breaking changes and required actions first, nothing internal) and how to choose the version (breaking: major; a feature: minor; fixes only: patch). Both are built in and listed. The playbook has a model draft the notes with the skill from the list saved as knowledge, the owner sign off on the notes and the version, then the same peer bump the version in its clone of the repository (its version lines only) under the folder's build check, and opens that work's pull request, which the boss merges once its CI passes with automatic merges on. It passes the plan check against a peer whose clone takes pull request steps, once the list is saved.",
+      "tests": [
+        "lib::playbooks::the_release_playbook_drafts_notes_signs_them_off_and_opens_the_version_bump"
+      ]
+    },
+    {
+      "id": "REL-3",
+      "area": "tracking",
+      "claim": "proofkin release publish vX.Y.Z --notes FILE [--repo owner/repo] [--sha SHA] [--wait MINUTES] --profile P publishes a release with the profile's GitHub sign-in. It refuses, saying why and tagging nothing, a version that isn't vX.Y.Z, empty notes, a tag that already exists, a named commit that isn't on the default branch, and a commit whose combined check status isn't a success (no checks, failed or unfinished checks, each named). Otherwise it makes the annotated tag on the default branch's head (or the named commit) through GitHub's API, waits for the workflows the tag starts (not the same commit's branch runs) within the time limit, printing each change in their state, and stops if one fails or the limit passes. It checks every asset of the release they made against the release's SHA256SUMS when it has one (an unlisted asset, a listed file the release lacks or another checksum stops it before publishing; without one it says the assets weren't checked), then sets the release's title (<Repository name> vX.Y.Z), notes, not draft or prerelease and Latest, and confirms GitHub's latest release is it. A failure after tagging says the tag was made and the release isn't published.",
+      "tests": [
+        "lib::release_publish::publish_tags_the_head_waits_for_the_release_workflow_checks_assets_and_publishes",
+        "lib::release_publish::publish_refuses_an_existing_tag_or_a_commit_whose_ci_is_not_green_and_tags_nothing",
+        "lib::release_publish::publish_stops_before_publishing_if_workflow_fails_or_times_out_or_assets_differ",
+        "lib::release_publish::publish_without_sha256sums_says_the_assets_were_not_checked"
+      ]
+    },
+    {
       "id": "MDL-7",
       "area": "models",
       "claim": "A profile's owner chooses the reasoning efforts tasks may ask a provider for (proofkin models allow <provider> --efforts <levels>|any, with or without models; the web UI's Models dialog), kept least to most in profile.json (all six is any, and left out). The default effort must be one of them, and the list keep it. A task asking for another is refused before it runs, naming the allowed ones; one asking for none works at the default, else the least allowed. Peers learn the list from the hello (a hello without one reads as any), cleaned of names that aren't efforts; a squad step with effort= goes first to members that allow it, and the plan check warns when every peer the step may go to says it doesn't.",

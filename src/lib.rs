@@ -38,6 +38,8 @@ pub mod profile;
 pub mod protocol;
 pub mod pulls;
 pub mod redact;
+pub mod release_notes;
+pub mod release_publish;
 pub mod render;
 pub mod resume;
 pub mod retro;

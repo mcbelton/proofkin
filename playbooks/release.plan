@@ -1,0 +1,16 @@
+// A release of a repository the boss tracks: release notes drafted from the changes merged
+// since the last release, the owner's sign-off on the notes and the version, then the pull
+// request that bumps the version (its version lines only), merged once its CI passes (with
+// automatic merges on: proofkin plans merge auto). Save the list first, as knowledge:
+//   proofkin release notes --profile P | proofkin kb add release-changes - --profile P
+// Once the bump merged with its CI green, publish the release with the accepted notes:
+//   proofkin release publish vX.Y.Z --notes notes.md --profile P
+// Vars: peer, folder (the peer's clone of the repository, taking pull request steps),
+//       list (the knowledge topic with the list), build, approver
+claim: RELEASE-1 The release notes say what each change since the last release brings users and what they must do, breaking changes and required actions first, with nothing internal
+claim: RELEASE-2 The version follows the changes: major for a breaking change, minor for a feature, patch for fixes only
+claim: RELEASE-3 The version is bumped to the accepted one and the folder's build passes
+notes @{{peer}} skill=release-notes context={{list}} Write the release notes and choose the version, from the list of the changes merged since the last release (knowledge {{list}}).
+ok after notes approve @{{approver}} claims=RELEASE-1,RELEASE-2 Accept the release notes and the version above. Approve with a note if the version should be another, reject them, or ask for changes.
+bump after notes,ok @{{peer}}:{{folder}} skill=release-notes verify={{build}} attempts=3 claims=RELEASE-3 Bump the project's version to the one accepted above, changing only the lines that hold it.
+ship after bump pr @{{peer}}:{{folder}} Bump the version for the release
