@@ -213,6 +213,7 @@ impl Agent {
         // Serialize the read and broadcast with other Load updates, including on connect.
         let slots = self.inner.slots.lock().unwrap();
         let config = profile.reload()?.config;
+        self.inner.apply_limits(config.limits);
         let paused = config.paused || config.standby;
         *requester = config.availability_requester;
         // begin_serving uses this lock too: the announcement goes out before a refusal.

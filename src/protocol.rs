@@ -231,6 +231,23 @@ pub enum Message {
     ControlAvailability {
         availability: PeerAvailability,
     },
+    /// Asks a peer that lets the sender control it to change its resource limits: the
+    /// limits set here replace its own, the rest stay; `reset` first clears them all.
+    LimitsRequest {
+        request_id: u64,
+        #[serde(default)]
+        limits: ResourceLimits,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+    },
+    /// A peer's answer to a [`Message::LimitsRequest`]: its limits now, or why it refused.
+    LimitsStatus {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<ResourceLimits>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
     /// The connection is closing deliberately, not waiting on a network recovery.
     Goodbye,
     /// A message type from a newer version; ignored so mixed versions keep working.
@@ -334,6 +351,174 @@ pub struct MachineInfo {
     pub tasks_running: u32,
     pub checks_running: u32,
     pub checks_waiting: u32,
+    /// What the machine has left. Older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<MachineResources>,
+    /// The tasks the agents on this machine may run at once, all together, when a budget is
+    /// set (`PROOFKIN_MACHINE_TASKS` or `proofkin agent limits --machine-tasks`). Without
+    /// one, it is the sum of the agents' slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_budget: Option<u32>,
+    /// The machine's check slots. Older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_slots: Option<u32>,
+    /// The sending agent's own floors and ceiling (`proofkin agent limits`); those left out
+    /// are the defaults.
+    #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
+    pub limits: ResourceLimits,
+}
+
+/// Free and total space on a volume, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpace {
+    pub free: u64,
+    pub total: u64,
+}
+
+/// A machine's processors, memory and disk space: numbers only, never paths or host names.
+/// A field is left out when the machine can't read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineResources {
+    /// Logical processors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processors: Option<u32>,
+    /// Processor use over the last minute, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u32>,
+    /// Bytes of memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_available: Option<u64>,
+    /// The volume of the Proofkin home.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_disk: Option<DiskSpace>,
+    /// The other volumes holding the shared folders' worktrees.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worktree_disks: Vec<DiskSpace>,
+    /// Bytes in the agent's worktrees, with their build caches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktrees_size: Option<u64>,
+}
+
+/// An agent's own limits on starting work (`proofkin agent limits`); each one left out
+/// keeps its default (see [`crate::resources`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceLimits {
+    /// Bytes of available memory under which work waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_floor: Option<u64>,
+    /// Bytes of free disk space under which work waits and build caches are removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_floor: Option<u64>,
+    /// Percent of processor time over a minute above which checks wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ceiling: Option<u32>,
+    /// Tasks the agents on this machine run at once, all together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_tasks: Option<u32>,
+}
+
+impl ResourceLimits {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// These limits with those set in `change` replacing them.
+    pub fn with(&self, change: &Self) -> Self {
+        Self {
+            memory_floor: change.memory_floor.or(self.memory_floor),
+            disk_floor: change.disk_floor.or(self.disk_floor),
+            cpu_ceiling: change.cpu_ceiling.or(self.cpu_ceiling),
+            machine_tasks: change.machine_tasks.or(self.machine_tasks),
+        }
+    }
+
+    /// Refuses a processor ceiling outside 1 to 100 percent and a budget of no tasks.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ceiling) = self.cpu_ceiling {
+            anyhow::ensure!(
+                (1..=100).contains(&ceiling),
+                "the processor ceiling must be a percentage from 1 to 100, not {ceiling}"
+            );
+        }
+        if self.machine_tasks == Some(0) {
+            anyhow::bail!("the machine's task budget must be at least 1");
+        }
+        Ok(())
+    }
+
+    /// In words, with the defaults of those left out: "memory floor: 4 GiB; disk floor:
+    /// the larger of 10% and 10 GiB; processor ceiling: 90%; tasks on this machine: the
+    /// agents' slots".
+    pub fn summary(&self) -> String {
+        use crate::resources::gib;
+        let memory = self
+            .memory_floor
+            .map_or_else(|| "the larger of 10% and 2 GiB".to_owned(), gib);
+        let disk = self
+            .disk_floor
+            .map_or_else(|| "the larger of 10% and 10 GiB".to_owned(), gib);
+        let ceiling = self.cpu_ceiling.unwrap_or(crate::resources::CPU_CEILING);
+        let tasks = self.machine_tasks.map_or_else(
+            || {
+                std::env::var(crate::check_slots::MACHINE_TASKS_ENV)
+                    .map(|budget| format!("{} (from the environment)", budget.trim()))
+                    .unwrap_or_else(|_| "the agents' own slots".to_owned())
+            },
+            |budget| budget.to_string(),
+        );
+        format!(
+            "memory floor: {memory}; disk floor: {disk}; processor ceiling: {ceiling}%; tasks on this machine: {tasks}"
+        )
+    }
+}
+
+impl MachineResources {
+    /// In words: "8 processors, 35% busy over the last minute; memory: 6 GiB of 16 GiB
+    /// available; disk: 400 GiB of 500 GiB free; worktrees: 7 GiB".
+    pub fn summary(&self) -> String {
+        use crate::resources::gib;
+        let mut parts = Vec::new();
+        match (self.processors, self.cpu_percent) {
+            (Some(count), Some(cpu)) => parts.push(format!(
+                "{count} processor{}, {cpu}% busy over the last minute",
+                if count == 1 { "" } else { "s" }
+            )),
+            (Some(count), None) => parts.push(format!(
+                "{count} processor{}",
+                if count == 1 { "" } else { "s" }
+            )),
+            (None, Some(cpu)) => parts.push(format!("processors {cpu}% busy over the last minute")),
+            (None, None) => {}
+        }
+        if let (Some(total), Some(available)) = (self.memory_total, self.memory_available) {
+            parts.push(format!(
+                "memory: {} of {} available",
+                gib(available),
+                gib(total)
+            ));
+        }
+        let disks: Vec<String> = self
+            .home_disk
+            .iter()
+            .chain(&self.worktree_disks)
+            .map(|disk| format!("{} of {} free", gib(disk.free), gib(disk.total)))
+            .collect();
+        if !disks.is_empty() {
+            parts.push(format!("disk: {}", disks.join(", ")));
+        }
+        if let Some(size) = self.worktrees_size {
+            parts.push(format!("worktrees: {}", gib(size)));
+        }
+        if parts.is_empty() {
+            "resources not reported".to_owned()
+        } else {
+            parts.join("; ")
+        }
+    }
 }
 
 impl MachineInfo {
@@ -353,6 +538,67 @@ impl MachineInfo {
             plural(running),
             plural(waiting)
         )
+    }
+
+    /// The machine's resources in words, or that it reported none (older agents).
+    pub fn resources_summary(&self) -> String {
+        self.resources.clone().unwrap_or_default().summary()
+    }
+
+    /// Why its agent holds tasks back, by what it reported: available memory or free space
+    /// on one of its volumes under the agent's floor, as "6 GiB free disk, under its 10 GiB
+    /// floor". None while it is above them, or reported no resources.
+    pub(crate) fn under_floor(&self) -> Option<String> {
+        use crate::resources::{disk_floor, gib, gib_up, memory_floor};
+        let resources = self.resources.as_ref()?;
+        if let (Some(total), Some(available)) = (resources.memory_total, resources.memory_available)
+        {
+            let floor = memory_floor(total, &self.limits);
+            if total > 0 && available < floor {
+                return Some(format!(
+                    "{} available memory, under its {} floor",
+                    gib(available),
+                    gib_up(floor)
+                ));
+            }
+        }
+        resources
+            .home_disk
+            .iter()
+            .chain(&resources.worktree_disks)
+            .find_map(|disk| {
+                let floor = disk_floor(disk.total, &self.limits);
+                (disk.total > 0 && disk.free < floor).then(|| {
+                    format!(
+                        "{} free disk, under its {} floor",
+                        gib(disk.free),
+                        gib_up(floor)
+                    )
+                })
+            })
+    }
+
+    /// How much room the machine has left, in thousandths: the least of its available
+    /// memory, the free space on its fullest volume and its idle processor time, each as a
+    /// share of the whole. None when it reported none of them.
+    pub(crate) fn headroom(&self) -> Option<u64> {
+        let resources = self.resources.as_ref()?;
+        let share = |part: u64, whole: u64| {
+            (whole > 0).then(|| (u128::from(part.min(whole)) * 1000 / u128::from(whole)) as u64)
+        };
+        let memory = resources
+            .memory_total
+            .zip(resources.memory_available)
+            .and_then(|(total, available)| share(available, total));
+        let disks = resources
+            .home_disk
+            .iter()
+            .chain(&resources.worktree_disks)
+            .filter_map(|disk| share(disk.free, disk.total));
+        let idle = resources
+            .cpu_percent
+            .map(|cpu| u64::from(100 - cpu.min(100)) * 10);
+        memory.into_iter().chain(disks).chain(idle).min()
     }
 }
 
@@ -736,6 +982,138 @@ mod tests {
         let json = serde_json::to_string(&plain).unwrap();
         assert_eq!(json, r#"{"state":"installed"}"#);
         assert_eq!(serde_json::from_str::<UpgradeStatus>(&json).unwrap(), plain);
+    }
+
+    /// The machine report's resources are new: older agents read a report with them, a report
+    /// without them still reads, and the boss says an agent reported none.
+    #[test]
+    fn machine_resources_keep_older_agents_working() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct OlderMachineInfo {
+            id: String,
+            tasks_running: u32,
+            checks_running: u32,
+            checks_waiting: u32,
+        }
+
+        let gib = 1u64 << 30;
+        let machine = MachineInfo {
+            id: "m1".into(),
+            tasks_running: 1,
+            checks_running: 0,
+            checks_waiting: 2,
+            resources: Some(MachineResources {
+                processors: Some(8),
+                cpu_percent: Some(35),
+                memory_total: Some(16 * gib),
+                memory_available: Some(6 * gib),
+                home_disk: Some(DiskSpace {
+                    free: 400 * gib,
+                    total: 500 * gib,
+                }),
+                worktree_disks: vec![DiskSpace {
+                    free: 30 * gib,
+                    total: 100 * gib,
+                }],
+                worktrees_size: Some(7 * gib),
+            }),
+            task_budget: Some(3),
+            check_slots: Some(2),
+            limits: ResourceLimits {
+                disk_floor: Some(20 * gib),
+                ..ResourceLimits::default()
+            },
+        };
+        let json = serde_json::to_value(&machine).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MachineInfo>(json.clone()).unwrap(),
+            machine
+        );
+        let older: OlderMachineInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(older.id, "m1");
+        assert_eq!(
+            (
+                older.tasks_running,
+                older.checks_running,
+                older.checks_waiting
+            ),
+            (1, 0, 2)
+        );
+        assert_eq!(
+            machine.resources_summary(),
+            "8 processors, 35% busy over the last minute; memory: 6 GiB of 16 GiB available; \
+             disk: 400 GiB of 500 GiB free, 30 GiB of 100 GiB free; worktrees: 7 GiB"
+        );
+
+        let old: MachineInfo = serde_json::from_value(serde_json::json!({
+            "id": "m1", "tasks_running": 1, "checks_running": 0, "checks_waiting": 2
+        }))
+        .unwrap();
+        assert_eq!(old.resources, None);
+        assert_eq!(old.resources_summary(), "resources not reported");
+        let partial: MachineResources =
+            serde_json::from_value(serde_json::json!({ "processors": 4 })).unwrap();
+        assert_eq!(partial.summary(), "4 processors");
+    }
+
+    /// The boss reads from a machine report whether its agent holds tasks back (memory or a
+    /// volume under the agent's floor, its own or the default) and how much room the machine
+    /// has left: its scarcest resource, as a share of the whole.
+    #[test]
+    fn a_machine_report_says_when_it_is_under_a_floor_and_its_headroom() {
+        let gib = 1u64 << 30;
+        let mut machine = MachineInfo {
+            id: "m1".into(),
+            tasks_running: 0,
+            checks_running: 0,
+            checks_waiting: 0,
+            resources: Some(MachineResources {
+                processors: Some(8),
+                cpu_percent: Some(35),
+                memory_total: Some(16 * gib),
+                memory_available: Some(6 * gib),
+                home_disk: Some(DiskSpace {
+                    free: 400 * gib,
+                    total: 500 * gib,
+                }),
+                worktree_disks: vec![DiskSpace {
+                    free: 30 * gib,
+                    total: 100 * gib,
+                }],
+                worktrees_size: None,
+            }),
+            task_budget: None,
+            check_slots: None,
+            limits: ResourceLimits::default(),
+        };
+        assert_eq!(machine.under_floor(), None);
+        // The worktrees' volume, 30% free, is scarcer than memory (37.5%) or processors (65%).
+        assert_eq!(machine.headroom(), Some(300));
+
+        machine.limits.disk_floor = Some(40 * gib);
+        assert_eq!(
+            machine.under_floor().as_deref(),
+            Some("30 GiB free disk, under its 40 GiB floor")
+        );
+        machine.limits = ResourceLimits::default();
+        let resources = machine.resources.as_mut().unwrap();
+        resources.worktree_disks[0].free = 6 * gib;
+        assert_eq!(
+            machine.under_floor().as_deref(),
+            Some("6 GiB free disk, under its 10 GiB floor")
+        );
+        let resources = machine.resources.as_mut().unwrap();
+        resources.memory_available = Some(3 * gib / 2);
+        assert_eq!(
+            machine.under_floor().as_deref(),
+            Some("1.5 GiB available memory, under its 2 GiB floor"),
+            "memory is said first"
+        );
+        assert_eq!(machine.headroom(), Some(60));
+
+        // An older agent's report says neither.
+        machine.resources = None;
+        assert_eq!((machine.under_floor(), machine.headroom()), (None, None));
     }
 
     #[test]

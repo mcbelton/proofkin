@@ -18,7 +18,7 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::check_slots::CheckSlots;
+use crate::check_slots::{CheckSlots, SlotWait};
 use crate::factory::routing::Fallback;
 use crate::llm::Provider;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -654,7 +654,10 @@ pub async fn run_check(name: &str, command: &str, dir: &Path, timeout: Duration)
 }
 
 pub(crate) enum CheckProgress {
+    /// Waiting for a check slot, with this many checks running.
     Waiting(usize),
+    /// Waiting for the machine's resources, saying why.
+    Held(String),
     Starting,
     CargoLock(String),
 }
@@ -729,7 +732,12 @@ async fn run_check_with_output(
         } else {
             Some(
                 slots
-                    .acquire(|n| progress(CheckProgress::Waiting(n)))
+                    .acquire_for(Some(dir), |wait| {
+                        progress(match wait {
+                            SlotWait::Queue(running) => CheckProgress::Waiting(running),
+                            SlotWait::Resources(why) => CheckProgress::Held(why),
+                        })
+                    })
                     .await?,
             )
         };

@@ -4221,6 +4221,55 @@
         "ui::ctrl_k_makes_the_selection_a_markdown_link",
         "ui::pasting_a_url_over_selected_text_makes_a_link"
       ]
+    },
+    {
+      "id": "MACHINE-RESOURCES-1",
+      "area": "squads",
+      "claim": "A worker's machine report adds its resources as numbers only, never paths or host names, measured at most every 30 seconds: logical processors, processor use averaged over a minute, total and available memory, free and total space on the volume of the Proofkin home and on each other volume holding the agent's worktrees, and the size of its worktrees with their build caches (measured at most every 10 minutes). The fields are optional: an older agent parses a report with them, and a report without them parses and shows as 'resources not reported' in the web UI's Peers list and /peers. A peer's task doesn't start while available memory is under the memory floor (the larger of 10% of total and 2 GiB) or free disk under the disk floor (the larger of 10% and 10 GiB); a check that needs a check slot waits for the same floors and while the processors are over 90% busy over a minute. Each waits next in line saying why in its live progress ('waiting for memory: 1.4 GiB available, the floor is 2 GiB'), and starts when that clears. Waits that hold no slot (pull request steps waiting for GitHub, sign-offs, team waits) are not held back (issue #977).",
+      "tests": [
+        "lib::resources::the_report_gives_processors_memory_disks_and_worktree_size_as_numbers_only",
+        "lib::resources::readings_are_taken_at_most_every_30_seconds_and_sizes_every_10_minutes",
+        "lib::resources::processor_use_is_a_one_minute_average_once_a_minute_is_measured",
+        "lib::resources::memory_under_its_floor_holds_tasks_and_checks_until_it_clears",
+        "lib::resources::free_disk_under_its_floor_holds_tasks_and_checks_until_it_clears",
+        "lib::resources::busy_processors_hold_checks_but_not_tasks_until_the_minute_clears",
+        "lib::protocol::machine_resources_keep_older_agents_working",
+        "lib::check_slots::the_machine_report_carries_its_resources_and_holds_tasks_when_short",
+        "lib::check_slots::a_check_waits_for_resources_saying_why_and_starts_when_they_clear",
+        "lib::agent::a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears",
+        "lib::agent::waits_outside_a_slot_are_not_held_back_by_resources",
+        "ui::peer_cards_show_machine_resources_or_that_none_are_reported"
+      ]
+    },
+    {
+      "id": "MACHINE-BUDGET-1",
+      "area": "squads",
+      "claim": "PROOFKIN_MACHINE_TASKS (or an agent's --machine-tasks limit) caps the tasks the agents using one Proofkin home run at once, all together, through file locks in that home as check slots do; without it each agent runs as many as its own slots allow. A task past the budget waits next in line saying 'waiting for a free slot on this machine: 3 of 3 in use', and starts when a task on any agent there ends. `proofkin agent limits [--memory-floor 4GiB] [--disk-floor 20GiB] [--cpu-ceiling 85] [--machine-tasks 3] [--reset]` keeps an agent's floors, processor ceiling and budget in its profile (sizes in binary or decimal units; a ceiling outside 1 to 100% or a budget of 0 is refused and changes nothing), and a running agent applies them to its tasks and checks. `proofkin peers limits PEER ...` asks a connected peer that grants control to set or show its limits: the peer keeps them in its own profile and answers with what it applied, or refuses a peer without control permission on the wire. The web UI's Machine limits… on a controlled peer's card does the same through POST /api/peers/{id}/limits: the dialog shows the limits the peer reports, sends them with each empty field at its default and names a wrong field before sending, and the API refuses a size it can't read, a ceiling outside 1 to 100% or a peer off the allowlist, saying why, leaving the peer's limits as they were. Under the disk floor, an agent removes the build caches of its idle numbered worktrees, the least recently used first and never one a task works in, until the floor plus 5 GiB is free, and says so in its log and feed; `proofkin worktrees` lists the worktrees with their state, size and last use (issue #977).",
+      "tests": [
+        "lib::check_slots::agents_on_one_machine_share_its_task_budget",
+        "lib::agent::a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent",
+        "lib::profile::agent_limits_are_kept_in_the_profile_merged_reset_and_validated",
+        "lib::resources::an_agents_limits_set_the_floors_and_ceiling_in_place_of_the_defaults",
+        "lib::resources::sizes_are_read_in_binary_and_decimal_units",
+        "control::a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profile",
+        "control::a_limits_request_without_control_permission_is_refused_on_the_wire",
+        "lib::check_slots::under_the_disk_floor_idle_worktrees_lose_their_build_caches_oldest_first",
+        "ui::the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not",
+        "ui::the_machine_limits_dialog_shows_and_sends_a_peers_limits_and_names_a_wrong_field"
+      ]
+    },
+    {
+      "id": "MACHINE-PLACEMENT-1",
+      "area": "squads",
+      "claim": "After how busy members are and their check history, a squad or #any step prefers the member whose machine has clearly more headroom (the scarcest of available memory, free disk and idle processors, by at least 10 points) and says so in its progress; it skips a member whose machine is under its memory or disk floor while another member can run it, saying why ('belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor'), and never picks an agent on the boss's own machine (the same machine ID) while another member can run it. A squad step its worker has held back for 30 minutes for memory, disk, the processors or a free task slot on its machine moves to another member that can run it, as a turned-down step moves ('it waited 30 minutes for its machine: ...'). The plan check warns when more steps can run at once on one machine's agents than that machine's task budget (the budget its agents report, else the sum of their slots). The web UI's Peers list groups peers by machine, older agents last, each machine showing its CPU, memory available out of total, disk free, tasks out of its budget, checks out of its check slots and a warning chip for each floor or ceiling crossed (issue #977).",
+      "tests": [
+        "lib::protocol::a_machine_report_says_when_it_is_under_a_floor_and_its_headroom",
+        "lib::plan::squad_steps_prefer_machines_with_more_room_and_skip_those_under_a_floor",
+        "lib::plan::squad_steps_avoid_the_boss_machine_while_another_member_can_run_them",
+        "lib::plan::a_squad_step_held_back_on_its_machine_for_long_moves_to_another_member",
+        "lib::plan::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
+        "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings"
+      ]
     }
   ]
 }

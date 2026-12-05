@@ -11327,8 +11327,10 @@ async fn squad_steps_go_to_the_member_least_busy_with_everyones_tasks() {
 async fn a_squad_step_prefers_the_less_loaded_machine_and_says_why() {
     let local = tempfile::tempdir().unwrap();
     let remote = tempfile::tempdir().unwrap();
+    // The boss is on a machine of its own: a squad step avoids the boss's machine.
+    let own = tempfile::tempdir().unwrap();
     let mut boss = Node::new("boss");
-    boss.machine_home = Some(local.path().to_path_buf());
+    boss.machine_home = Some(own.path().to_path_buf());
     let mut workers = Vec::new();
     for (name, home) in [
         ("local-a", &local),
