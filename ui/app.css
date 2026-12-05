@@ -773,6 +773,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .run-verdict { margin: 0; font-weight: 700; }
 .run-verdict[data-pass="true"] { color: var(--success); }
 .run-verdict[data-pass="false"] { color: var(--danger); }
+#run-delete-error:empty { display: none; }
 .signature-list { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
 .signature-list .ok strong { color: var(--success); }
 .signature-list .bad strong { color: var(--danger); }
@@ -895,6 +896,8 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .kb-list .run-open { flex-direction: column; align-items: flex-start; gap: 2px; }
 .kb-list .kb-facts { justify-content: flex-start; text-align: left; }
 .kb-origin { overflow-wrap: anywhere; }
+/* A Microsoft 365 topic its import cut to stay within the size kept. */
+.badge.cut { background: var(--warn-soft); color: var(--warn); }
 .incident-log { margin-top: 6px; font-size: 12.5px; }
 .incident-log .incident.resolved strong, .incident-log .incident.learned strong { color: var(--success); }
 .incident-log .incident.opened strong, .incident-log .incident.escalated strong { color: var(--danger); }

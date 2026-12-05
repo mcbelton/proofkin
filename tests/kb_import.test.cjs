@@ -1,0 +1,205 @@
+// Cases for the Import from Microsoft 365 dialog's sizes and the knowledge list's "cut", run
+// by tests/ui.rs against a web UI whose Work IQ finds two General files: a long one first
+// (3,000 characters) and a short one. The Knowledge section and the import dialog of
+// ui/index.html on a small fake page (tests/fake-page.cjs), with the page's own code from
+// ui/app.js (openKbImport, submitKbImport, loadOps, api...) and the wiring it does when the
+// page starts, calling the real endpoints.
+//
+//   node tests/kb_import.test.cjs http://127.0.0.1:PORT TOKEN
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+
+const [base, token] = process.argv.slice(2);
+assert.ok(base && token, "usage: kb_import.test.cjs BASE_URL TOKEN");
+
+const ui = path.join(__dirname, "..", "ui");
+const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+const found = (re) => {
+  const match = re.exec(app);
+  assert.ok(match, `app.js has ${re}`);
+  return match[0];
+};
+const code = [/^const \$ = .*$/m, /^function el\(tag[\s\S]*?\r?\n\}\r?\n/m, /^let kbImported = false;$/m,
+  /^const KB_IMPORT_FIELDS = .*$/m].map(found);
+const named = ["api", "guardDialog", "loadOps", "focusLost", "renderKbImportSources", "onKbImportSource",
+  "openKbImport", "kbImportNotes", "submitKbImport"];
+for (const name of named) code.push(found(new RegExp(`^(async )?function ${name}\\([\\s\\S]*?^}`, "m")));
+// What app.js wires up for the dialog when the page starts.
+code.push(found(/^ {2}renderKbImportSources\(\);\r?\n[\s\S]*?^ {2}for \(const id of KB_IMPORT_FIELDS\) \{[\s\S]*?^ {2}\}$/m));
+
+const toasts = [];
+const sandbox = {
+  document,
+  Node,
+  HTMLElement: Element,
+  signIn: Promise.resolve(),
+  authLost: false,
+  token,
+  SESSION_ENDED: "The session ended",
+  UNREACHABLE: "The agent can't be reached",
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  fetch: (p, options) => fetch(base + p, options),
+  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+  state: {},
+  openTopic: () => assert.fail("no topic is opened here"),
+  stamp: (ms) => new Date(ms).toISOString(),
+  console,
+  Intl,
+};
+mount(index, "section", 'class="runs-panel" aria-labelledby="health-h"');
+mount(index, "section", 'class="runs-panel" aria-labelledby="kb-h"');
+mount(index, "dialog", 'id="kb-import-dialog"');
+// The fake page has no form reset: the browser's sets each field back to its value in the page.
+$("#kb-import-form").reset = function reset() {
+  for (const field of this.querySelectorAll("input, textarea")) {
+    delete field._value;
+    delete field._checked;
+  }
+};
+vm.createContext(sandbox);
+for (const file of ["plan-text.js", "m365.js"]) {
+  vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
+}
+vm.runInContext(`"use strict";\n${code.join("\n")}`, sandbox, { filename: "app.js" });
+const page = vm.runInContext("({ loadOps })", sandbox);
+sandbox.guardDialog($("#kb-import-dialog"));
+
+const dialog = $("#kb-import-dialog");
+const error = $("#kb-import-error");
+const result = $("#kb-import-result");
+const chars = $("#kb-import-chars");
+const results = $("#kb-import-results");
+const submit = $("#kb-import-submit");
+const lines = () => $("#kb-list").querySelectorAll("button");
+const line = (name) => lines().find((b) => b.querySelector(".task-title")?.textContent === name);
+
+async function raw(method, p) {
+  const res = await fetch(base + p, { method, headers: { Authorization: `Bearer ${token}` } });
+  return { status: res.status, body: await res.json() };
+}
+
+/// Opens the dialog from the Knowledge section's button and fills it in: the topic, what to
+/// look for, and the sizes (`null`: as the dialog has them).
+async function fill(topic, keep, most) {
+  await fire($("#kb-import-btn"), "click");
+  assert.ok(dialog.open, "Import opens the dialog");
+  assert.equal(document.activeElement, $("#kb-import-topic"));
+  for (const [input, value] of [[$("#kb-import-topic"), topic], [$("#kb-import-query"), "the launch"],
+    [chars, keep], [results, most]]) {
+    if (value === null) continue;
+    input.value = value;
+    await fire(input, "input");
+  }
+}
+
+/// Submits the dialog; the request's button is disabled and says so while it runs.
+async function importing() {
+  const done = fire($("#kb-import-form"), "submit");
+  if (submit.disabled) assert.equal(submit.textContent, "Importing…");
+  await done;
+  assert.ok(!submit.disabled);
+  assert.equal(submit.textContent, "Import topic");
+}
+
+/// Submits a size the dialog refuses: it says so inline, marks the field and focuses it,
+/// and imports nothing; typing again clears the mark.
+async function refused(input, says) {
+  await importing();
+  assert.equal(error.textContent, says);
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.equal(input.getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, input);
+  assert.equal((await raw("GET", "/api/kb/cut-one")).status, 404, "nothing was imported");
+  await fire(input, "input");
+  assert.equal(input.getAttribute("aria-invalid"), null);
+}
+
+async function run() {
+  await page.loadOps();
+  assert.equal(lines().length, 0);
+
+  // The sizes sit under Where to look, labelled above, with their hints below.
+  assert.equal(chars.value, "16000");
+  assert.equal(chars.getAttribute("type"), "number");
+  assert.equal(chars.getAttribute("aria-describedby"), "kb-import-chars-hint");
+  assert.ok($("#kb-import-chars-hint").textContent.startsWith("From 1,000 to 64,000 (16,000 by default)."));
+  assert.equal(results.value, "");
+  assert.equal(results.getAttribute("placeholder"), "All");
+
+  // Out-of-range sizes are refused before anything is asked of Microsoft 365.
+  await fill("cut-one", "500", null);
+  await refused(chars, "Keep from 1,000 to 64,000 characters (16,000 by default).");
+  chars.value = "64001";
+  await refused(chars, "Keep from 1,000 to 64,000 characters (16,000 by default).");
+  chars.value = "1000";
+  results.value = "0";
+  await refused(results, "Ask for at least 1 result, or leave it empty to keep all that fit.");
+  results.value = "";
+
+  // Keeping 1,000 characters cuts the long result and leaves the short one out: the dialog
+  // says where and about how much wasn't kept, and the list shows "cut" next to the size.
+  await importing();
+  assert.equal(error.textContent, "");
+  const said = result.textContent;
+  assert.ok(said.startsWith("Imported cut-one: 1 result kept"), said);
+  const cut = "Cut at 1,000 characters: the first result stops at \"[… cut here]\", and 1 more result was left out. "
+    + "About 2,000 more characters were not kept. Import again keeping more characters (up to 64,000), or asking for fewer results.";
+  assert.ok(said.endsWith(`Plan steps use it with context=cut-one. ${cut}`), said);
+  assert.equal($("#kb-import-cancel").textContent, "Close");
+  const topic = (await raw("GET", "/api/kb/cut-one")).body;
+  assert.ok(topic.text.trimEnd().endsWith(`[${cut.slice(0, cut.indexOf(" Import again"))}]`), topic.text);
+  const shown = line("cut-one");
+  assert.ok(shown, "the list redraws with the topic");
+  const badge = shown.querySelector(".badge.cut");
+  assert.ok(badge, "the list says it was cut");
+  assert.equal(badge.textContent, "cut");
+  assert.ok(badge.getAttribute("title").startsWith("Cut at import to stay within the size kept"));
+  assert.equal(badge.previousElementSibling.textContent, `${topic.chars} chars`, "next to the size");
+  const label = shown.getAttribute("aria-label");
+  assert.ok(label.startsWith("Open knowledge topic cut-one (") && label.endsWith(", cut to fit the size kept"), label);
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open, "Escape closes it");
+  assert.equal(document.activeElement, $("#kb-import-btn"));
+
+  // Opened again, it starts over with the default size. Keeping 64,000 characters keeps
+  // both results whole, and the topic isn't cut.
+  await fill("whole", null, null);
+  assert.equal(chars.value, "16000", "the sizes start over");
+  assert.equal(chars.getAttribute("aria-invalid"), null);
+  assert.equal($("#kb-import-topic").value, "whole");
+  chars.value = "64000";
+  await importing();
+  assert.ok(result.textContent.endsWith("Plan steps use it with context=whole."), result.textContent);
+  assert.ok(!result.textContent.includes("Cut at"));
+  assert.ok(!line("whole").querySelector(".badge.cut"), "a whole topic isn't marked");
+  assert.ok(!line("whole").getAttribute("aria-label").includes("cut"));
+  assert.ok(line("cut-one").querySelector(".badge.cut"), "the cut one still is");
+  await fire($("#kb-import-cancel"), "click");
+
+  // Asking for 1 result keeps the most relevant one, and says the rest were left out.
+  await fill("first", null, "1");
+  await importing();
+  const fewer = result.textContent;
+  assert.ok(fewer.startsWith("Imported first: 1 result kept"), fewer);
+  assert.ok(fewer.endsWith("context=first. 1 less relevant result was left out, as you asked."), fewer);
+  assert.ok(!line("first").querySelector(".badge.cut"));
+
+  // Closed while it runs, the toast says it all.
+  await fill("toasted", "1000", "");
+  const done = fire($("#kb-import-form"), "submit");
+  dialog.close();
+  await done;
+  assert.ok(toasts.at(-1).startsWith("Imported toasted from Microsoft 365: 1 result kept"), toasts.at(-1));
+  assert.ok(toasts.at(-1).endsWith(`none withheld. ${cut}`), toasts.at(-1));
+  assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
+  console.log("ok: the import dialog keeps more or fewer results, says where it cut, and the list shows cut");
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

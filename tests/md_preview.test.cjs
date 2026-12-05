@@ -200,7 +200,8 @@ function page({ approvals = [] } = {}) {
         h("textarea", { id: "plan-draft-goal", "aria-describedby": "plan-draft-goal-hint" }))),
     h("section", { id: "approvals-panel" }, h("span", { id: "approvals-count" }), h("ul", { id: "approvals-list" })),
     h("div", { id: "panel-skills" }),
-    h("dialog", { id: "run-dialog" }, h("div", { id: "run-report" }), h("button", { id: "run-close" })));
+    h("dialog", { id: "run-dialog" }, h("div", { id: "run-report" }), h("button", { id: "run-delete-topic", hidden: "" }),
+      h("button", { id: "run-close" })));
   const $ = (selector) => find(document.body, (n) => n instanceof Element && `#${n.id}` === selector) ?? null;
   let served = null;
   const context = vm.createContext({
@@ -216,7 +217,7 @@ function page({ approvals = [] } = {}) {
   vm.runInContext(read("markdown.js"), context, { filename: "markdown.js" });
   vm.runInContext(read("md-preview.js"), context, { filename: "md-preview.js" });
   vm.runInContext([
-    fn(app, "el"), "const openAuditNotes = new Set();", "const expandedPrompts = new Set();",
+    fn(app, "el"), "const openAuditNotes = new Set();", "const expandedPrompts = new Set();", "let shownTopic = null;",
     /const PROMPT_LINES = \d+;/.exec(app)[0], fn(app, "promptNode"), fn(app, "auditNote"),
     fn(app, "openSkill"), fn(app, "openTopic"), fn(app, "delegationErrorText"), fn(app, "renderApprovals"),
     fn(app, "markdownBoxes"), fn(app, "showPlanHint"), slice(tools, "let fieldSeq = 0;", "async function loadTools("), fn(tools, "buildSkillsPanel"),

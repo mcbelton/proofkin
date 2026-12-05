@@ -1343,9 +1343,11 @@
         <span class="head-actions">
           <button type="button" class="btn small" id="run-download" hidden
                   title="Save its run.json: anyone can check its signatures with proofkin runs verify --file">Download</button>
+          <button type="button" class="btn small danger" id="run-delete-topic" hidden>Delete topic</button>
           <button type="button" class="btn small" id="run-close">Close</button>
         </span>
       </div>
+      <p class="form-error" id="run-delete-error" role="alert"></p>
       <p id="run-verdict" class="run-verdict"></p>
       <p id="run-tracked" class="small" hidden></p>
       <p id="run-resume" class="run-resume" hidden></p>
@@ -1534,6 +1536,16 @@
         <legend>Where to look</legend>
         <div id="kb-import-sources" class="kb-import-sources"></div>
       </fieldset>
+      <label class="field">
+        <span>Characters to keep</span>
+        <input id="kb-import-chars" type="number" min="1000" max="64000" step="1000" value="16000" inputmode="numeric" aria-describedby="kb-import-chars-hint">
+        <span class="muted small" id="kb-import-chars-hint">From 1,000 to 64,000 (16,000 by default). Text past it is cut, and the topic ends with a line saying so. A plan step's <span class="mono">context=</span> takes at most 24,000 characters of knowledge.</span>
+      </label>
+      <label class="field">
+        <span>Results to keep</span>
+        <input id="kb-import-results" type="number" min="1" step="1" inputmode="numeric" placeholder="All" aria-describedby="kb-import-results-hint">
+        <span class="muted small" id="kb-import-results-hint">The most relevant ones. Leave it empty to keep all that fit.</span>
+      </label>
       <label class="check">
         <input id="kb-import-replace" type="checkbox">
         <span>Replace the topic if it exists</span>

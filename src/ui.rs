@@ -1554,7 +1554,7 @@ async fn start_inner(
         .route("/api/playbooks", get(list_playbooks))
         .route("/api/playbooks/{name}", post(render_playbook))
         .route("/api/kb/import/workiq", post(import_workiq))
-        .route("/api/kb/{topic}", get(kb_topic))
+        .route("/api/kb/{topic}", get(kb_topic).delete(delete_topic))
         .route("/api/kb/plan-lessons/{id}", delete(retro::delete_lesson))
         .route("/api/plans/check", post(check_plan))
         .route(
@@ -5819,6 +5819,12 @@ struct ImportWorkiq {
     from: Option<String>,
     #[serde(default)]
     replace: bool,
+    /// Characters of result text to keep (none: the default, 16,000).
+    #[serde(default)]
+    max_chars: Option<usize>,
+    /// Results to keep, the most relevant ones (none: all).
+    #[serde(default)]
+    max_results: Option<usize>,
 }
 
 /// Imports what Work IQ cites for a query as a marked topic (`kb import workiq`).
@@ -5831,6 +5837,13 @@ async fn import_workiq(
         .as_deref()
         .map(str::trim)
         .filter(|f| !f.is_empty());
+    let keep = crate::workiq::import::Keep {
+        chars: body
+            .max_chars
+            .unwrap_or(crate::workiq::content::DEFAULT_CAP),
+        results: body.max_results,
+    };
+    keep.check().map_err(|e| bad_request(format!("{e:#}")))?;
     let work: Arc<dyn crate::workiq::context::WorkContext> = match &s.work {
         Some(work) => work.clone(),
         None => Arc::new(
@@ -5838,13 +5851,14 @@ async fn import_workiq(
                 .map_err(|e| bad_request(format!("{e:#}")))?,
         ),
     };
-    let done = crate::workiq::import::import_knowledge(
+    let done = crate::workiq::import::import_knowledge_keeping(
         work.as_ref(),
         &s.info.profile.knowledge(),
         body.topic.trim(),
         &body.query,
         from,
         body.replace,
+        keep,
     )
     .await
     .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -5859,9 +5873,17 @@ async fn import_workiq(
     if let Some(note) = done.fallback_note {
         result["fallback_note"] = json!(note);
     }
+    if let Some(cut) = done.cut {
+        result["cut"] = json!(cut);
+    }
+    if done.not_asked > 0 {
+        result["not_asked"] = json!(done.not_asked);
+    }
     Ok(Json(result))
 }
 
+/// A knowledge base topic: its text, its size in characters, and the stand-in topics that
+/// answer from it (see [`add_standin_users`]); plan-lessons also gets its lessons.
 async fn kb_topic(
     State(s): State<AppState>,
     Path(topic): Path<String>,
@@ -5872,7 +5894,59 @@ async fn kb_topic(
             Json(json!({ "error": format!("{e:#}") })),
         )
     })?;
-    Ok(Json(retro::topic_json(&topic, &text)))
+    let mut result = retro::topic_json(&topic, &text);
+    result["chars"] = json!(text.chars().count());
+    add_standin_users(&mut result, &s.info.profile, &topic);
+    Ok(Json(result))
+}
+
+/// Deletes the knowledge base topic `topic`, as `proofkin kb remove` does, and answers the
+/// stand-in topics that answered from it (see [`add_standin_users`]).
+async fn delete_topic(
+    State(s): State<AppState>,
+    Path(topic): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = s
+        .info
+        .profile
+        .knowledge()
+        .remove(&topic)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("There is no topic '{topic}' any more.") })),
+        ));
+    }
+    // The knowledge list is part of the ops view.
+    s.send(json!({ "type": "ops" }));
+    let mut result = json!({ "removed": topic });
+    add_standin_users(&mut result, &s.info.profile, &topic);
+    Ok(Json(result))
+}
+
+/// Adds to `answer` the stand-in topics that answer from the knowledge base topic `topic`
+/// (`standin`: each one's `name`, and `takes_messages`, whether it only takes messages
+/// without the topic, until it is changed), or why the stand-in's settings couldn't be read
+/// (`standin_error`).
+fn add_standin_users(answer: &mut Value, profile: &Profile, topic: &str) {
+    let kb = profile.knowledge();
+    match crate::standin::StandIn::load(&profile.standin_path()) {
+        Ok(standin) => {
+            let users: Vec<Value> = standin
+                .topics_answering_from(topic, &kb)
+                .into_iter()
+                .map(|(used, takes_messages)| {
+                    json!({ "name": used.name, "takes_messages": takes_messages })
+                })
+                .collect();
+            answer["standin"] = json!(users);
+        }
+        Err(e) => {
+            answer["standin"] = json!([]);
+            answer["standin_error"] = json!(format!("{e:#}"));
+        }
+    }
 }
 
 #[derive(Deserialize)]

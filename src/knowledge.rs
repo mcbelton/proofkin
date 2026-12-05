@@ -58,6 +58,10 @@ pub struct Topic {
     /// For topics made from Microsoft 365 content: its sensitivity labels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workiq: Option<Vec<String>>,
+    /// For topics made from Microsoft 365 content: whether the import cut it to stay within
+    /// the size it kept (the topic ends with a line saying so).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// A troubleshooting guide's machine-readable part.
@@ -315,12 +319,14 @@ impl KnowledgeBase {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
+            let workiq = parse_mark(&text);
             topics.push(Topic {
                 name: name.to_owned(),
                 chars: text.chars().count(),
                 modified_unix,
                 tsg: parse_tsg(name, &text),
-                workiq: parse_mark(&text),
+                cut: workiq.is_some() && crate::workiq::content::is_cut(&text),
+                workiq,
             });
         }
         topics.sort_by(|a, b| a.name.cmp(&b.name));

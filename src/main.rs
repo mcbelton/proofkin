@@ -941,6 +941,13 @@ enum KbImportCommand {
         /// Overwrite the topic if it exists.
         #[arg(long)]
         replace: bool,
+        /// Characters of result text to keep, from 1000 to 64000 (default 16000). Text
+        /// past it is cut, and the topic ends with a line saying so.
+        #[arg(long, default_value_t = proofkin::workiq::content::DEFAULT_CAP)]
+        max_chars: usize,
+        /// Keep at most this many results, the most relevant ones (default: all).
+        #[arg(long)]
+        max_results: Option<usize>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -3885,17 +3892,24 @@ async fn run_kb(command: KbCommand) -> Result<()> {
             query,
             from,
             replace,
+            max_chars,
+            max_results,
             profile,
         }) => {
             let profile = Profile::open(&profile.name)?;
             let work = proofkin::workiq::context::ClientWork::for_profile(&profile)?;
-            let done = proofkin::workiq::import::import_knowledge(
+            let keep = proofkin::workiq::import::Keep {
+                chars: max_chars,
+                results: max_results,
+            };
+            let done = proofkin::workiq::import::import_knowledge_keeping(
                 &work,
                 &profile.knowledge(),
                 &topic,
                 &query,
                 from.as_deref(),
                 replace,
+                keep,
             )
             .await?;
             if let Some(note) = done.fallback_note {
@@ -3909,6 +3923,16 @@ async fn run_kb(command: KbCommand) -> Result<()> {
                 done.labels.join(", "),
                 done.withheld
             );
+            if done.not_asked > 0 {
+                println!(
+                    "{} less relevant result(s) left out: you asked for {}",
+                    done.not_asked,
+                    max_results.unwrap_or_default()
+                );
+            }
+            if let Some(cut) = done.cut {
+                println!("{cut}");
+            }
         }
         KbCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -3930,6 +3954,7 @@ async fn run_kb(command: KbCommand) -> Result<()> {
                             .map(|m| format!(", monitor {m}"))
                             .unwrap_or_default()
                     ),
+                    None if t.cut => format!("{} chars, cut", t.chars),
                     None => format!("{} chars", t.chars),
                 };
                 println!("  {:<28} {kind}", t.name);

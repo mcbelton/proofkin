@@ -757,6 +757,30 @@
       "live": ["boss saved the verified result as knowledge"]
     },
     {
+      "id": "KB-2",
+      "area": "knowledge",
+      "claim": "A knowledge topic's dialog in the web UI has Delete topic, doing what proofkin kb remove does through DELETE /api/kb/{topic} (only with the access token; a topic already gone is refused with 404 in plain words, an invalid name with 400): its confirmation names the topic, its size and the stand-in topics answering from it, saying which then only take messages until changed; the knowledge list redraws without it, and plan-lessons keeps Delete lesson per lesson besides Delete topic.",
+      "tests": [
+        "ui::deleting_a_knowledge_topic_needs_the_token_and_names_the_stand_in_topics_using_it",
+        "ui::delete_topic_confirms_with_the_stand_in_topics_and_redraws_the_knowledge_list"
+      ]
+    },
+    {
+      "id": "KB-3",
+      "area": "knowledge",
+      "claim": "Knowledge imported from Microsoft 365 reads as text: JSON-escaped characters decoded, <Person> markup turned into the name, people objects (an organizer, attendees) into \"Name <email>\", other objects into their fields, Markdown escapes undone and empty fields left out, while labels, sources, redaction and the external-content envelope stay as they are. A cut is said: text past the size kept (16,000 characters by default) ends with a line saying where it was cut and about how much wasn't kept, the import's answer says so with what to do, and the knowledge list (web UI and kb list) shows cut next to the size. The Import from Microsoft 365 dialog and kb import workiq keep from 1,000 to 64,000 characters (--max-chars), or fewer results (--max-results), refusing other sizes in plain words.",
+      "tests": [
+        "lib::workiq::readable::text_without_raw_fields_stays_as_it_is",
+        "lib::workiq::readable::escaped_people_and_organizer_objects_read_as_names_and_addresses",
+        "lib::workiq::readable::json_escaped_text_is_decoded_and_markdown_escapes_undone",
+        "lib::workiq::readable::a_result_given_as_an_object_reads_as_its_fields",
+        "lib::workiq::content::a_meeting_with_escaped_people_and_an_organizer_object_is_kept_readable",
+        "lib::workiq::content::a_cut_ends_the_text_with_a_line_saying_where_and_about_how_much_was_not_kept",
+        "ui::importing_from_microsoft_365_says_where_it_cut_and_keeps_more_or_fewer_when_asked",
+        "ui::the_import_dialog_keeps_more_or_fewer_results_and_the_list_says_cut"
+      ]
+    },
+    {
       "id": "PB-1",
       "area": "knowledge",
       "claim": "Ready-made playbooks cover the lifecycle: bootstrap a fresh project, reverse-engineer an existing one into knowledge, take a change through design, independent verification, security, privacy and compliance gates, and learn from operations. Each renders into a valid plan where every claim is proven only by runtime checks or a sign-off, and explains itself before use (each step in plain words, what it proves, what you need).",

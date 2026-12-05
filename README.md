@@ -1456,7 +1456,8 @@ Add `retro: off` to a plan to skip that run's retrospective, or use
 `proofkin plans retro off --profile P` to stop writing lessons for that profile (`on`
 to start again). A profile with no model signed in skips retrospectives and says so once.
 Existing lessons remain. To remove an individual lesson, open `plan-lessons` in
-**Knowledge** and choose **Delete lesson**, or find its id after `lesson:` in
+**Knowledge** and choose **Delete lesson** (**Delete topic** there deletes every lesson), or
+find its id after `lesson:` in
 `proofkin kb show plan-lessons --profile P` and run
 `proofkin kb remove plan-lessons --lesson ID --profile P`. Removing a lesson doesn't
 rewrite the report of the run that added it.
@@ -3278,9 +3279,25 @@ proofkin kb import workiq invoice-retention --query "invoice retention decisions
 - An existing topic is only overwritten with `--replace`. If every result was withheld
   (blocked, or without a protection status), nothing is written and the error says how many
   were withheld and why.
+- The topic reads as text. Work IQ passes some fields on raw; the import decodes
+  JSON-escaped characters (`\u003C`), turns `<Person>Name</Person>` into the name and people
+  objects (an organizer, attendees) into `Name <email>`, writes other objects as their
+  fields, undoes Markdown escapes such as `\[...\]` and leaves out empty fields. Code blocks,
+  titles, labels, sources, redaction and the `<external_content>` envelope stay as they are.
+- It keeps 16,000 characters of result text, the most relevant results first.
+  `--max-chars N` keeps from 1,000 to 64,000 instead, and `--max-results N` keeps only the
+  N most relevant results. When text doesn't fit, it is cut, and the cut is said: the first
+  result stops at `[… cut here]` if it alone is too long, and the topic ends with a line
+  such as `[Cut at 16,000 characters: the first result stops at "[… cut here]", and 2 more
+  results were left out. About 35,700 more characters were not kept.]`. The import prints
+  that line with what to do, and `proofkin kb list` shows `cut` next to the topic's size. A
+  plan step's `context=` takes at most 24,000 characters of knowledge, so a larger topic is
+  left out of it.
 - The search counts in the [audit file and budgets](#work-iq-audit-file-and-budgets) as a
   knowledge import. In the web UI, **Import from Microsoft 365** under **Knowledge** does
-  the same, through `POST /api/kb/import/workiq` (`topic`, `query`, `from`, `replace`).
+  the same, through `POST /api/kb/import/workiq` (`topic`, `query`, `from`, `replace`,
+  `max_chars`, `max_results`; the answer has `cut` when it cut, and `not_asked` when results
+  were left out as asked).
 
 **Operations.** On the machine where a service runs, its owner adds monitors: in the web
 UI (**Health → Add monitor**, which offers the folders' checks) or in a terminal. A monitor
@@ -3968,12 +3985,25 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Knowledge**: the knowledge base's topics and TSGs. **Import from Microsoft 365** does
   what `proofkin kb import workiq` does: you name the topic, say what to look for and where
   (all of your Microsoft 365, or your mail, meetings, files, Teams messages, people or
-  connectors) and whether to replace a topic of that name, and the dialog says how many
-  results were kept, with their labels, and how many were withheld, or why nothing was
-  imported. The topic keeps where it came from, so it goes only to peers whose Microsoft
+  connectors) and whether to replace a topic of that name, and, under them, how many
+  characters to keep (1,000 to 64,000; 16,000 by default) and how many results (empty: all
+  that fit). The dialog checks those on the field, saying what's wrong next to the buttons,
+  and says how many results were kept, with their labels, and how many were withheld, or
+  why nothing was imported; when it cut the text, where and about how much wasn't kept, and
+  when you asked for fewer results, how many were left out. A cut topic shows a **cut**
+  badge next to its size in the list (and its button says so to a screen reader). The
+  dialog follows [the UX guidelines](docs/ux-guidelines.md): labels above the fields, hints
+  below, keyboard and focus as in the other dialogs, and the badge's colors meet WCAG AA in
+  both themes. The topic keeps where it came from, so it goes only to peers whose Microsoft
   365 grant covers its labels: its line in the list shows them (*Microsoft 365 · General*),
   and says so when hovered. The page says *no label information* where the label is
-  `unknown`; such a topic goes to no peer.
+  `unknown`; such a topic goes to no peer. Open a topic and choose **Delete topic** to do
+  what `proofkin kb remove <topic>` does (`DELETE /api/kb/{topic}`, with the page's access
+  token). The confirmation names the topic and its size, and the
+  [stand-in](#stand-in) topics that answer from it: one with no other knowledge and no MCP
+  tools then only takes messages until you change it, and the toast says so again. The
+  list redraws without the topic. `plan-lessons` keeps **Delete lesson** for each lesson
+  and also has **Delete topic**, which deletes them all.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
   a link to the evidence run), and Run now, Pause/Resume, Edit and Delete.
 - **Plugins & tools**: import [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together)
@@ -4246,7 +4276,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 | A step that starts from what Microsoft 365 has on its subject | `workiq=all` or `workiq=email,files,...` on the step | [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq) |
 | A step answered by Microsoft 365 Copilot or one of your organization's agents | `@workiq` as the step's target, `agent=<id>` from `proofkin workiq agents` | [Asking Microsoft 365 in a step](#asking-microsoft-365-in-a-step-workiq) |
 | A model that searches Microsoft 365 while it works | `mcp=workiq` on a step for your own worker, whose folder offers it (`proofkin mcp add <folder> workiq --workiq`) | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
-| Cited results kept as a knowledge topic for `context=` | `proofkin kb import workiq <topic> --query <text> [--from SOURCES]` | **Importing from Microsoft 365** under the knowledge base, and [the design](docs/work-iq.md#5-work-context-in-plans) |
+| Cited results kept as a knowledge topic for `context=` | `proofkin kb import workiq <topic> --query <text> [--from SOURCES] [--max-chars N] [--max-results N]` | **Importing from Microsoft 365** under the knowledge base, and [the design](docs/work-iq.md#5-work-context-in-plans) |
 | A peer that may receive some of it | `proofkin peers allow <peer> --profile me --m365 General,Public,unlabeled` | [Security model](#security-model) |
 | Changes in Microsoft 365 a plan makes once you sign them off | `proofkin workiq changes on`, then `@workiq apply=STEP` after an `approve @me` step | [Making Microsoft 365 changes in a plan](#making-microsoft-365-changes-in-a-plan-workiq-apply) |
 | Changes in Microsoft 365 your digital worker's task makes, each once you sign it off | `proofkin workiq changes on [--wait 5m]`, and `proofkin mcp add <folder> workiq --workiq --changes` | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |

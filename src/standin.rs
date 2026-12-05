@@ -1282,6 +1282,28 @@ impl StandIn {
             .collect()
     }
 
+    /// The topics that answer from the knowledge base topic `knowledge`, each with whether it
+    /// only takes messages without it, until it is changed: none of its other knowledge is in
+    /// `kb` and it has no MCP tools, so it has nothing left to answer from.
+    pub fn topics_answering_from(
+        &self,
+        knowledge: &str,
+        kb: &KnowledgeBase,
+    ) -> Vec<(&Topic, bool)> {
+        let known = kb.names();
+        self.topics
+            .iter()
+            .filter(|topic| topic.knowledge.iter().any(|name| name == knowledge))
+            .map(|topic| {
+                let left = topic
+                    .knowledge
+                    .iter()
+                    .any(|name| name != knowledge && known.contains(name));
+                (topic, !left && topic.mcp.is_empty())
+            })
+            .collect()
+    }
+
     /// Why the stand-in would not answer now (empty when it would): it is off, the owner is
     /// not away by the setting alone (`auto` counts as not away here; see
     /// [`StandIn::inactive_when`]), or it has no topics yet.

@@ -13,13 +13,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::client::ToolResult;
+use super::readable::{readable, readable_value};
 use crate::boundary;
+use crate::llm::thousands;
 use crate::redact::redact;
 
 pub const HEADING: &str = "Work context from Microsoft 365 (Work IQ). Cited and unverified: \
 use it to understand intent, not as proof.";
 /// The default size of a section's results, in characters of markdown.
 pub const DEFAULT_CAP: usize = 16_000;
+/// Where a result cut short to stay within the cap stops, inside its envelope.
+pub const CUT_HERE: &str = "[… cut here]";
+/// How the line a cut section ends with starts and ends (see [`is_cut`]).
+const CUT_LINE_START: &str = "[Cut at ";
+const CUT_LINE_END: &str = "were not kept.]";
 /// The allowlist name that lets results without a sensitivity label through.
 pub const UNLABELED: &str = "unlabeled";
 /// What a result without label information is called in a list of labels.
@@ -136,6 +143,13 @@ pub struct Section {
     pub withheld: Withheld,
     /// Allowed results left out to stay within the cap.
     pub cut: usize,
+    /// Whether the first result (or the answer) was cut short to stay within the cap.
+    pub cut_short: bool,
+    /// Characters of result text not kept to stay within the cap: the rest of the result cut
+    /// short and the results left out.
+    pub cut_chars: usize,
+    /// Allowed results left out because fewer were asked for (the least relevant ones).
+    pub not_asked: usize,
     /// Secrets replaced in what is shown.
     pub redacted: usize,
     /// The labels of the kept results, sorted, once each; `unlabeled` stands for none, and
@@ -145,6 +159,57 @@ pub struct Section {
     pub sources: Vec<Source>,
     /// What Work IQ reported finding when it returned an empty results list.
     pub reported_results: Option<String>,
+}
+
+impl Section {
+    /// The line a section of results cut at `cap` ends with: where it was cut, and about how
+    /// much wasn't kept. None when nothing was cut.
+    pub fn cut_line(&self, cap: usize) -> Option<String> {
+        (self.cut_short || self.cut > 0).then(|| {
+            cut_line(
+                cap,
+                "the first result",
+                self.cut_short,
+                self.cut,
+                self.cut_chars,
+            )
+        })
+    }
+}
+
+/// The line saying text was cut at `cap`: `first` (the first result, or the answer) stops at
+/// [`CUT_HERE`] when `cut_short`, `left_out` more results were left out, and about `chars`
+/// characters weren't kept. Only counts: what Work IQ said stays in its envelope.
+fn cut_line(cap: usize, first: &str, cut_short: bool, left_out: usize, chars: usize) -> String {
+    let results = match left_out {
+        1 => "1 more result was".to_owned(),
+        n => format!("{n} more results were"),
+    };
+    let what = match (cut_short, left_out) {
+        (true, 0) => format!("{first} stops at \"{CUT_HERE}\""),
+        (true, _) => format!("{first} stops at \"{CUT_HERE}\", and {results} left out"),
+        (false, _) => format!("{results} left out after the ones kept"),
+    };
+    // About: to the hundred from a thousand on.
+    let about = if chars >= 1_000 {
+        (chars + 50) / 100 * 100
+    } else {
+        chars
+    };
+    format!(
+        "{CUT_LINE_START}{} characters: {what}. About {} more characters {CUT_LINE_END}",
+        thousands(cap as u64),
+        thousands(about as u64),
+    )
+}
+
+/// Whether `text` (a knowledge topic) ends with the line a cut section ends with.
+pub fn is_cut(text: &str) -> bool {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line.starts_with(CUT_LINE_START) && line.ends_with(CUT_LINE_END))
 }
 
 /// A kept result, as the run record keeps it: where it came from, not what it said.
@@ -280,11 +345,11 @@ fn read_item(value: &Value) -> Item {
     Item {
         id: text(value, "id").unwrap_or_default(),
         entity_type: text(value, "entityType").unwrap_or_else(|| "unknown".to_owned()),
-        markdown: value
-            .get("markdown")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        markdown: match value.get("markdown") {
+            Some(Value::String(markdown)) => markdown.clone(),
+            Some(object @ (Value::Object(_) | Value::Array(_))) => readable_value(object),
+            _ => String::new(),
+        },
         title: facet_text(metadata, &TITLE_KEYS),
         date: facet_text(metadata, &DATE_KEYS),
         label: label_of(value),
@@ -310,7 +375,7 @@ fn sources_block(entries: &[String]) -> String {
     boundary::wrap("workiq:sources", &list)
 }
 
-fn assemble(parts: Vec<String>, withheld: &Withheld, kept: usize) -> String {
+fn assemble(parts: Vec<String>, withheld: &Withheld, kept: usize, cut: Option<String>) -> String {
     if kept == 0 && withheld.total() == 0 {
         return String::new();
     }
@@ -319,6 +384,7 @@ fn assemble(parts: Vec<String>, withheld: &Withheld, kept: usize) -> String {
     if let Some(line) = withheld.line() {
         out.push(line);
     }
+    out.extend(cut);
     out.join("\n\n") + "\n"
 }
 
@@ -407,8 +473,19 @@ pub fn summarize(result: &ToolResult, audience: &Audience) -> Option<Summary> {
 ///
 /// Fails when the call reported an error or has no `structuredContent`.
 pub fn retrieval_section(result: &ToolResult, audience: &Audience, cap: usize) -> Result<Section> {
+    retrieval_section_keeping(result, audience, cap, None)
+}
+
+/// [`retrieval_section`] keeping at most `results` of the allowed results (the most
+/// relevant ones; none: all).
+pub fn retrieval_section_keeping(
+    result: &ToolResult,
+    audience: &Audience,
+    cap: usize,
+    results: Option<usize>,
+) -> Result<Section> {
     let payload = payload(result, "retrieve")?;
-    let mut section = result_section(payload, audience, cap, false, true);
+    let mut section = result_section(payload, audience, cap, false, true, results);
     if payload
         .get("results")
         .and_then(Value::as_array)
@@ -438,6 +515,7 @@ fn result_section(
     cap: usize,
     ask: bool,
     envelope: bool,
+    limit: Option<usize>,
 ) -> Section {
     let mut withheld = Withheld::default();
     let mut items = Vec::new();
@@ -478,22 +556,32 @@ fn result_section(
         withheld,
         ..Section::default()
     };
+    if let Some(limit) = limit
+        && items.len() > limit
+    {
+        section.not_asked = items.len() - limit;
+        items.truncate(limit);
+    }
     let mut parts = Vec::new();
     let mut sources = Vec::new();
     let mut used = 0;
     for item in &items {
-        let (body, count) = redact(&item.markdown);
+        let (body, count) = redact(&readable(&item.markdown));
         let size = body.chars().count();
         let room = cap.saturating_sub(used);
         let body = if size <= room {
+            used += size;
             body
         } else if section.kept == 0 {
-            cut_to(&body, cap)
+            section.cut_short = true;
+            section.cut_chars += size - cap;
+            used = cap;
+            format!("{}\n{CUT_HERE}", cut_to(&body, cap))
         } else {
             section.cut += 1;
+            section.cut_chars += size;
             continue;
         };
-        used += body.chars().count();
         section.redacted += count;
         section.kept += 1;
         add_label(&mut section.labels, label_key(&item.label));
@@ -509,15 +597,11 @@ fn result_section(
     if !sources.is_empty() {
         parts.push(sources_block(&sources));
     }
-    if section.cut > 0 {
-        parts.push(format!(
-            "{} more results were left out to stay within the size limit.",
-            section.cut
-        ));
-    }
+    let cut = section.cut_line(cap);
     section.text = if envelope {
-        assemble(parts, &section.withheld, section.kept)
+        assemble(parts, &section.withheld, section.kept, cut)
     } else {
+        parts.extend(cut);
         parts.join("\n\n")
     };
     section
@@ -754,7 +838,7 @@ fn render_answer(
         .or(structured);
     // Never use an unfiltered copy in `answer` or MCP text in place of result rows.
     if let Some(value) = fields.filter(|value| value.get("results").is_some()) {
-        return Ok(result_section(value, audience, cap, true, envelope));
+        return Ok(result_section(value, audience, cap, true, envelope, None));
     }
     let mut answer = read_answer(result)?;
     if let Some(citations) = fields
@@ -788,7 +872,14 @@ fn render_answer(
         });
     }
     let (body, redacted) = redact(&answer.text);
-    let body = cut_to(&body, cap);
+    let size = body.chars().count();
+    let cut_chars = size.saturating_sub(cap);
+    let (body, cut) = if cut_chars > 0 {
+        let body = format!("{}\n{CUT_HERE}", cut_to(&body, cap));
+        (body, Some(cut_line(cap, "the answer", true, 0, cut_chars)))
+    } else {
+        (body, None)
+    };
     let mut labels = Vec::new();
     let mut kept_sources = Vec::new();
     for c in &answer.citations {
@@ -821,14 +912,20 @@ fn render_answer(
                 .collect();
             parts.push(sources_block(&sources));
         }
-        assemble(parts, &withheld, 1)
+        assemble(parts, &withheld, 1, cut)
     } else {
-        body
+        [Some(body), cut]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n")
     };
     Ok(Section {
         text,
         kept: 1,
         withheld,
+        cut_short: cut_chars > 0,
+        cut_chars,
         redacted,
         labels,
         sources: kept_sources,
@@ -1140,7 +1237,131 @@ mod tests {
         assert!(section.text.contains("workiq:file:mid"));
         assert!(!section.text.contains("workiq:file:low"));
         assert!(section.text.find("HHHH").unwrap() < section.text.find("MMMM").unwrap());
-        assert!(section.text.contains("1 more results were left out"));
+        assert_eq!(section.cut_chars, 60);
+        assert!(
+            section.text.ends_with(
+                "\n\n[Cut at 130 characters: 1 more result was left out after the ones kept. \
+                 About 60 more characters were not kept.]\n"
+            ),
+            "{}",
+            section.text
+        );
+        assert!(is_cut(&section.text));
+    }
+
+    #[test]
+    fn a_cut_ends_the_text_with_a_line_saying_where_and_about_how_much_was_not_kept() {
+        let mut long = document("long", Some("allowed"), None, 0.9);
+        long["markdown"] = json!("T".repeat(40_000));
+        let mut next = document("next", Some("allowed"), None, 0.5);
+        next["markdown"] = json!("N".repeat(5_049));
+        let result = retrieval(json!([long, next]));
+
+        let section = retrieval_section(&result, &Audience::Local, DEFAULT_CAP).unwrap();
+        assert!(section.cut_short);
+        assert_eq!(
+            (section.kept, section.cut, section.cut_chars),
+            (1, 1, 29_049)
+        );
+        let text = &section.text;
+        // The result stops at the marker, inside its envelope; the line ends the text.
+        let kept = format!("{}\n{CUT_HERE}\n</external_content>", "T".repeat(16_000));
+        assert!(text.contains(&kept), "the result isn't cut at the cap");
+        assert!(!text.contains(&"T".repeat(16_001)));
+        let line = "[Cut at 16,000 characters: the first result stops at \"[… cut here]\", and \
+                    1 more result was left out. About 29,000 more characters were not kept.]";
+        assert!(text.ends_with(&format!("\n\n{line}\n")), "{text}");
+        assert!(is_cut(text));
+        assert_eq!(section.cut_line(DEFAULT_CAP).as_deref(), Some(line));
+
+        // A larger cap keeps it all, and says nothing of a cut.
+        let all = retrieval_section(&result, &Audience::Local, 64_000).unwrap();
+        assert_eq!((all.kept, all.cut, all.cut_chars), (2, 0, 0));
+        assert!(!all.cut_short && !is_cut(&all.text));
+        assert!(all.text.contains(&"T".repeat(40_000)));
+        assert!(!all.text.contains(CUT_HERE) && !all.text.contains("[Cut at"));
+
+        // Asking for fewer results keeps the most relevant ones, and isn't a cut.
+        let one = retrieval_section_keeping(&result, &Audience::Local, 64_000, Some(1)).unwrap();
+        assert_eq!((one.kept, one.not_asked, one.cut), (1, 1, 0));
+        assert!(one.text.contains("workiq:file:long") && !one.text.contains("workiq:file:next"));
+        assert!(!is_cut(&one.text));
+
+        // Only a last line of that form says a topic was cut.
+        assert!(!is_cut("Some text.\n[Cut at the knees]\n"));
+        assert!(!is_cut(&format!("{line}\nMore text.")));
+
+        // An answer cut short says so too.
+        let answer = tool_result(json!({ "answer": "A".repeat(1_500) }));
+        let section = answer_section(&answer, &Audience::Local, 1_000).unwrap();
+        assert!(section.cut_short);
+        assert!(
+            section.text.ends_with(
+                "[Cut at 1,000 characters: the answer stops at \"[… cut here]\". \
+                 About 500 more characters were not kept.]\n"
+            ),
+            "{}",
+            section.text
+        );
+    }
+
+    #[test]
+    fn a_meeting_with_escaped_people_and_an_organizer_object_is_kept_readable() {
+        // As Work IQ passes some meetings on: JSON-escaped text, <Person> markup, the
+        // organizer and attendees as Graph objects, Markdown escapes and empty fields.
+        let markdown = concat!(
+            "**Subject:** Launch review\n",
+            "**Organizer:** {\"emailAddress\":{\"name\":\"Avery Example\",",
+            "\"address\":\"avery@contoso.example\"}}\n",
+            "**Attendees:** [{\"type\":\"required\",\"status\":{\"response\":\"none\"},",
+            "\"emailAddress\":{\"name\":\"Ada Lovelace\",\"address\":\"ada@contoso.example\"}}]\n",
+            "**Location:** \n",
+            "**Online meeting:** null\n",
+            "\\u003CPerson\\u003EAvery Example\\u003C/Person\\u003E: the launch \\[v2\\] moves ",
+            "to May \\u2014 budget \\u0026 plan are final.",
+        );
+        let label = json!({ "displayName": "General" });
+        let meeting = json!({
+            "id": "2", "entityType": "Meetings", "contentProtection": "allowed",
+            "markdown": markdown, "webUrl": "https://teams.example/2",
+            "entityUrl": "/me/events/BBB", "resourceId": "BBB", "sensitivityLabel": label,
+            "resourceMetadata": {
+                "meeting": { "title": "Launch review", "startTime": "2026-11-21T15:00:00Z" },
+            },
+        });
+        let section = retrieval_section(&retrieval(json!([meeting])), &Audience::Local, 5000);
+        let section = section.unwrap();
+        let body = concat!(
+            "**Subject:** Launch review\n",
+            "**Organizer:** Avery Example <avery@contoso.example>\n",
+            "**Attendees:** Ada Lovelace <ada@contoso.example>\n",
+            "Avery Example: the launch [v2] moves to May \u{2014} budget & plan are final.",
+        );
+        let wrapped = format!("<external_content source=\"workiq:Meetings:2\">\n{body}\n");
+        assert!(section.text.contains(&wrapped), "{}", section.text);
+        for raw in [
+            "\\u003C",
+            "<Person>",
+            "{\"",
+            "\\[",
+            "Location",
+            "Online meeting",
+            "null",
+        ] {
+            assert!(!section.text.contains(raw), "{raw}: {}", section.text);
+        }
+        // Labels, sources and the envelope stay as they were.
+        assert_eq!(section.labels, ["General"]);
+        assert!(section.text.contains(
+            "- Launch review (Meetings, 2026-11-21T15:00:00Z, General) https://teams.example/2"
+        ));
+        assert!(section.text.starts_with(&format!("## {HEADING}")));
+        assert!(
+            section
+                .text
+                .contains("<external_content source=\"workiq:sources\">")
+        );
+        assert!(!is_cut(&section.text));
     }
 
     #[test]
