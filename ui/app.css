@@ -228,6 +228,8 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .facts-models { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.ui-hosts li { display: flex; align-items: center; gap: 8px; }
+.ui-hosts .mono { min-width: 0; overflow-wrap: anywhere; }
 
 /* Connect other agents: addresses, the token and client setups to copy. */
 .connect-row { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) auto; gap: 6px; align-items: center; margin: 6px 0; }

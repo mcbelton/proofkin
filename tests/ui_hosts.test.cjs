@@ -1,0 +1,111 @@
+// The web UI's "This agent" card says how the UI is protected and, while the profile allows
+// other host names (proofkin ui hosts add), shows each with Remove (ui/app.js renderMe).
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const app = fs.readFileSync(process.argv[2], "utf8");
+const section = (start, end) => {
+  const first = app.indexOf(`function ${start}(`);
+  const last = app.indexOf(`function ${end}(`, first);
+  assert(first >= 0 && last > first, start);
+  return app.slice(first, last);
+};
+const element = () => ({
+  children: [], dataset: {},
+  append(...children) { this.children.push(...children); },
+  replaceChildren() { this.children = []; },
+  setAttribute() {},
+  querySelector() { return element(); },
+});
+const selectors = new Map();
+const $ = (name) => {
+  if (!selectors.has(name)) selectors.set(name, element());
+  return selectors.get(name);
+};
+const tunnel = "abc123-7420.usw2.devtunnels.ms";
+const state = { me: { profile: "boss", name: "boss", providers: [], ui_hosts: [] } };
+const calls = { api: [], toasts: [], confirms: [] };
+let confirmAnswer = true;
+let apiReply = null;
+const context = {
+  $, state, document: {}, encodeURIComponent,
+  el: (tag, attrs, ...children) => ({ tag, attrs: attrs ?? {}, children: children.flat().filter(Boolean) }),
+  renderMeAvatar() {}, providerLabel: (p) => p, savingPause: false, changeAgentPause() {},
+  confirmDialog: async (options) => { calls.confirms.push(options); return confirmAnswer; },
+  api: (path, options) => { calls.api.push({ path, method: options?.method }); return apiReply; },
+  toast: (text, kind) => calls.toasts.push({ text, kind }),
+  focusLost: () => false,
+};
+const { renderMe } = vm.runInNewContext(
+  `${section("renderMe", "availabilityNotice")};({ renderMe })`, context);
+const text = (node) => typeof node === "string" ? node
+  : [node.attrs?.text, ...(node.children ?? []).map(text)].filter(Boolean).join(" ");
+const nodes = (node, found = []) => {
+  if (node && typeof node === "object") {
+    found.push(node);
+    for (const child of node.children ?? []) nodes(child, found);
+  }
+  return found;
+};
+const removeButton = () => nodes($("#facts")).find((n) => n.tag === "button"
+  && n.attrs["aria-label"] === `Remove host ${tunnel}`);
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+// Without other hosts: this computer only, nothing to remove.
+renderMe();
+assert.match(text($("#facts")), /Web UI Only on this computer \(127\.0\.0\.1\); each tab needs this agent's link/);
+assert.equal(removeButton(), undefined);
+
+// An allowed host shows where the card says how the UI is protected, with Remove.
+state.me.ui_hosts = [tunnel];
+renderMe();
+const facts = text($("#facts"));
+assert.match(facts, /also at these host names; each tab still needs this agent's link/);
+assert(facts.includes(tunnel), facts);
+assert.match(facts, /Keep a tunnel to it private, and remove its host when you're done/);
+let button = removeButton();
+assert.equal(button.attrs.type, "button");
+assert.match(button.attrs.class, /\bdanger\b/);
+assert.equal(button.attrs.disabled, false);
+assert.deepEqual(button.children, ["Remove"]);
+
+(async () => {
+  // Cancelled: nothing is removed.
+  confirmAnswer = false;
+  await button.attrs.onclick();
+  assert.equal(calls.confirms.length, 1);
+  assert.equal(calls.confirms[0].title, `Remove host ${tunnel}?`);
+  assert.equal(calls.confirms[0].confirm, "Remove host");
+  assert.equal(calls.confirms[0].danger, true);
+  assert.equal(calls.api.length, 0);
+
+  // A request that fails says so and keeps the host, with Remove again.
+  confirmAnswer = true;
+  apiReply = Promise.reject(new Error("could not save profile.json"));
+  apiReply.catch(() => {});
+  await removeButton().attrs.onclick();
+  assert.deepEqual(calls.api, [{ path: `/api/ui-hosts/${encodeURIComponent(tunnel)}`, method: "DELETE" }]);
+  assert.deepEqual(calls.toasts, [{ text: "could not save profile.json", kind: "error" }]);
+  assert.deepEqual(state.me.ui_hosts, [tunnel]);
+  assert.equal(removeButton().attrs.disabled, false);
+
+  // While the request runs, the button says so and is disabled; then the host is gone.
+  let answer;
+  apiReply = new Promise((resolve) => { answer = resolve; });
+  const removing = removeButton().attrs.onclick();
+  await tick();
+  button = removeButton();
+  assert.equal(button.attrs.disabled, true);
+  assert.deepEqual(button.children, ["Removing…"]);
+  answer({ ui_hosts: [] });
+  await removing;
+  assert.deepEqual(state.me.ui_hosts, []);
+  assert.equal(calls.toasts.at(-1).text, `The web UI no longer answers at ${tunnel}`);
+  assert.equal(removeButton(), undefined);
+  assert.match(text($("#facts")), /Only on this computer \(127\.0\.0\.1\)/);
+  console.log("ok: This agent shows the host names the web UI answers, each with Remove");
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

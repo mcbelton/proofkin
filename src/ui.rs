@@ -41,6 +41,7 @@ use crate::workiq::notice::Notifier;
 mod chat;
 mod connect;
 mod factory;
+pub mod hosts;
 mod invites;
 mod models;
 mod releases;
@@ -512,6 +513,8 @@ struct Shared {
     /// What squads learned about their members' checks from the evidence runs, for the
     /// Squads card (see [`CheckTimes`]).
     check_times: Mutex<CheckTimes>,
+    /// Host names the web UI also answers, as the profile last said (see [`hosts`]).
+    ui_hosts: Mutex<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -817,6 +820,7 @@ impl Shared {
             "model_lists": model_lists,
             "shares": if self.info.serving { self.shares_json() } else { json!([]) },
             "ticket": ticket,
+            "ui_hosts": self.ui_hosts(),
         })
     }
 
@@ -1177,6 +1181,8 @@ async fn start_inner(
         .max()
         .unwrap_or(0)
         + 1;
+    let saved = info.profile.reload().map(|profile| profile.config);
+    let ui_hosts = hosts::allowed(saved.as_ref().unwrap_or(&info.profile.config));
     let shared = Arc::new(Shared {
         agent,
         trust_edits: Mutex::new(()),
@@ -1209,6 +1215,7 @@ async fn start_inner(
         auto_resumes: std::sync::OnceLock::new(),
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
+        ui_hosts: Mutex::new(ui_hosts),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1271,6 +1278,7 @@ async fn start_inner(
                 }
                 _ = peer_settings.tick() => {
                     pump.publish_peers(true);
+                    pump.refresh_ui_hosts();
                     continue;
                 }
             };
@@ -1668,6 +1676,7 @@ async fn start_inner(
                 .post(connect::turn_on)
                 .delete(connect::turn_off),
         )
+        .route("/api/ui-hosts/{host}", delete(hosts::remove))
         .route("/api/trust", post(allow_peer))
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
         .route("/api/trust/{id}/ignore", post(ignore_peer))
@@ -1742,7 +1751,8 @@ async fn start_inner(
                 .route("/api/session", post(sessions::create))
                 .with_state(auth),
         );
-    // Other agents (MCP, A2A): their own token, never the web UI's.
+    // Other agents (MCP, A2A): their own token, never the web UI's, and only at this
+    // computer's own addresses, never at a host allowed for the web UI.
     let integrations = Router::new()
         .route(
             "/mcp",
@@ -1754,6 +1764,12 @@ async fn start_inner(
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             connect::require_integration_token,
+        ))
+        // The A2A agent card is public (to this machine), like any agent's.
+        .route("/.well-known/agent-card.json", get(connect::agent_card))
+        .route_layer(middleware::from_fn_with_state(
+            shared.clone(),
+            require_local_host,
         ));
     let app = Router::new()
         .route("/", get(ui_page))
@@ -1853,8 +1869,6 @@ async fn start_inner(
             "/factory-share.js",
             get(|| async { asset("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
         )
-        // The A2A agent card is public (to this machine), like any agent's.
-        .route("/.well-known/agent-card.json", get(connect::agent_card))
         // Outside the token check: the unguessable capability in the path is the
         // authorization, and the content runs in a CSP sandbox (see crate::preview).
         .route("/preview/{cap}", get(preview_root))
@@ -1864,7 +1878,7 @@ async fn start_inner(
         .merge(integrations)
         .layer(middleware::from_fn_with_state(
             shared.clone(),
-            require_local_host,
+            require_ui_host,
         ))
         .with_state(shared.clone());
 
@@ -1892,6 +1906,22 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
+    let hosts = shared.ui_hosts();
+    if !hosts.is_empty() {
+        let these = if hosts.len() == 1 {
+            "this host"
+        } else {
+            "these hosts"
+        };
+        shared.system(
+            "warn",
+            format!(
+                "The web UI also answers at {these}, besides this computer: {}. Each tab still needs this agent's link. Remove a host when you're done, under This agent › Web UI, or with: proofkin ui hosts remove <host> --profile {}",
+                hosts.join(", "),
+                shared.info.profile.name
+            ),
+        );
+    }
     Ok(UiServer {
         url,
         task,
@@ -2127,15 +2157,34 @@ async fn create_preview(
     Ok(Json(json!({ "url": format!("/preview/{cap}/") })))
 }
 
-/// Rejects requests whose Host isn't this loopback server (DNS-rebinding defense).
-async fn require_local_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
-    let port = s.port.load(Ordering::Relaxed);
-    let host = req
-        .headers()
+/// The request's `Host`, if it has one.
+fn host_of(req: &Request) -> &str {
+    req.headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    if host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}") {
+        .unwrap_or("")
+}
+
+/// Whether `host` is this loopback server's own address.
+fn is_local_host(s: &Shared, host: &str) -> bool {
+    let port = s.port.load(Ordering::Relaxed);
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+/// Rejects requests whose Host isn't this loopback server (DNS-rebinding defense).
+async fn require_local_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if is_local_host(&s, host_of(&req)) {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "forbidden host").into_response()
+    }
+}
+
+/// Rejects requests whose Host isn't this loopback server or a host the profile allows for
+/// the web UI (DNS-rebinding defense; see [`hosts`]).
+async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let host = host_of(&req);
+    if is_local_host(&s, host) || s.ui_host_allowed(host) {
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, "forbidden host").into_response()

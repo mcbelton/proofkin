@@ -211,7 +211,14 @@ enum Command {
         /// Forget every tab's sign-in without opening a browser.
         #[arg(long, conflicts_with = "print")]
         sign_out: bool,
+        /// The link through a host the web UI also answers (proofkin ui hosts), as
+        /// https://HOST/#t=…, e.g. a private Dev Tunnel's.
+        #[arg(long, conflicts_with = "sign_out")]
+        host: Option<String>,
     },
+    /// The web UI: the host names it also answers, e.g. a private Microsoft Dev Tunnel's.
+    #[command(subcommand)]
+    Ui(UiCommand),
     /// Let other agents (VS Code, Claude Code, any MCP or A2A client on this computer)
     /// hand work to this profile's peers: turns it on and shows the token and how to
     /// set up clients. They run tasks and plans on peers, never on this computer.
@@ -270,6 +277,95 @@ enum ProfileCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+}
+
+#[derive(Subcommand)]
+enum UiCommand {
+    /// Host names the web UI also answers besides 127.0.0.1 and localhost: exact names
+    /// (no wildcards, IP addresses or ranges), saved with the profile.
+    #[command(subcommand)]
+    Hosts(UiHostsCommand),
+}
+
+#[derive(Subcommand)]
+enum UiHostsCommand {
+    /// Let the web UI answer requests for HOST too (a running agent within seconds). It
+    /// still listens on 127.0.0.1 only, and every tab still needs its link to sign in.
+    #[command(after_help = "\
+examples (a private Microsoft Dev Tunnel to an agent started with --ui --ui-port 7420):
+  devtunnel host -p 7420
+  proofkin ui hosts add abc123-7420.usw2.devtunnels.ms --profile boss
+  proofkin open --print --host abc123-7420.usw2.devtunnels.ms --profile boss
+Keep the tunnel private, so only your Microsoft or GitHub account can open it: never
+--allow-anonymous. The link's token changes when the agent restarts; proofkin open
+--sign-out signs out every tab. Remove the host when you're done.")]
+    Add {
+        /// The host name, with a port only if requests name one (abc123-7420.usw2.devtunnels.ms).
+        host: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop the web UI answering requests for HOST.
+    Remove {
+        host: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the host names the web UI answers besides 127.0.0.1 and localhost.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+fn run_ui(command: UiCommand) -> Result<()> {
+    let UiCommand::Hosts(command) = command;
+    match command {
+        UiHostsCommand::Add { host, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let name = &profile.name;
+            let (host, added) = profile.add_ui_host(&host)?;
+            if added {
+                println!(
+                    "profile '{name}': the web UI also answers at {host} (a running agent within seconds); \
+                     each tab still needs its link: proofkin open --print --host {host} --profile {name}"
+                );
+                println!(
+                    "Keep a tunnel to it private (never --allow-anonymous), and remove the host when you're done: \
+                     proofkin ui hosts remove {host} --profile {name}"
+                );
+            } else {
+                println!("profile '{name}': the web UI already answers at {host}.");
+            }
+        }
+        UiHostsCommand::Remove { host, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let name = &profile.name;
+            let host = host.trim().to_ascii_lowercase();
+            if !profile.remove_ui_host(&host)? {
+                bail!(
+                    "the web UI of profile '{name}' doesn't answer at {host}; list its hosts with: proofkin ui hosts list --profile {name}"
+                );
+            }
+            println!(
+                "profile '{name}': the web UI no longer answers at {host} (a running agent within seconds)."
+            );
+        }
+        UiHostsCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let hosts = proofkin::ui::hosts::allowed(&profile.config);
+            if hosts.is_empty() {
+                println!(
+                    "profile '{}': the web UI answers only at 127.0.0.1 and localhost.",
+                    profile.name
+                );
+            }
+            for host in hosts {
+                println!("{host}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -2521,7 +2617,7 @@ fn saved_ui_port(path: &std::path::Path) -> u16 {
     port
 }
 
-async fn run_open(name: &str, print: bool, sign_out: bool) -> Result<()> {
+async fn run_open(name: &str, print: bool, sign_out: bool, host: Option<String>) -> Result<()> {
     let profile = Profile::open(name)?;
     if sign_out {
         let count = proofkin::ui::sign_out_sessions(&profile)?;
@@ -2529,10 +2625,25 @@ async fn run_open(name: &str, print: bool, sign_out: bool) -> Result<()> {
         println!("profile '{name}': signed out {count} {tabs}.");
         return Ok(());
     }
-    let Some(link) = proofkin::ui::running_link(&profile).await? else {
+    let host = match host {
+        Some(host) => {
+            let host = proofkin::ui::hosts::parse(&host)?;
+            if !proofkin::ui::hosts::allowed(&profile.config).contains(&host) {
+                bail!(
+                    "the web UI of profile '{name}' doesn't answer at {host}; allow it first with: proofkin ui hosts add {host} --profile {name}"
+                );
+            }
+            Some(host)
+        }
+        None => None,
+    };
+    let Some(mut link) = proofkin::ui::running_link(&profile).await? else {
         let start = format!("proofkin --name {name} --ui");
         bail!("no agent for profile '{name}' is running with --ui; start one with: {start}");
     };
+    if let Some(host) = &host {
+        link = proofkin::ui::hosts::link_through(&link, host).context("invalid web UI link")?;
+    }
     if print {
         println!("{link}");
     } else {
@@ -2610,7 +2721,9 @@ async fn main() -> Result<ExitCode> {
             profile,
             print,
             sign_out,
-        }) => run_open(&profile, print, sign_out).await,
+            host,
+        }) => run_open(&profile, print, sign_out, host).await,
+        Some(Command::Ui(command)) => run_ui(command),
         Some(Command::Connect { profile, new, off }) => run_connect(&profile.name, new, off),
         Some(Command::Profile(ProfileCommand::Delete { profile })) => {
             let profile = Profile::open(&profile.name)?;
