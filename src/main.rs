@@ -568,6 +568,65 @@ saying why."#)]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// List the questions waiting for you, oldest first: those the stand-in took a message for
+    /// that you haven't marked done, for at most 90 days. queue done <ID> marks one done, so it
+    /// leaves the queue; it stays in the log.
+    #[command(after_help = "\
+examples:
+  proofkin standin queue --profile alice
+  proofkin standin queue done 3f2a9c1e --profile alice
+  proofkin standin queue --json --profile alice
+A taken message stays in the queue until you mark it done, even past the log's retention
+period, for at most 90 days.")]
+    Queue {
+        /// done, to mark the question <ID> done.
+        #[arg(value_enum, requires = "id")]
+        action: Option<QueueAction>,
+        /// The question's ID, as the queue lists it.
+        #[arg(requires = "action")]
+        id: Option<String>,
+        /// Print the questions, or the question marked done, as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Print the stand-in's log, oldest first: each question from Teams or a peer it decided,
+    /// with when it was asked, who asked, where, the question, the decision and why, the reply,
+    /// the sources, the model and whether the reply was posted.
+    #[command(after_help = "\
+examples:
+  proofkin standin log --profile alice
+  proofkin standin log --since 2d --profile alice
+  proofkin standin log --since 12h --json --profile alice
+The log stays on your machine, readable by you only, with secrets redacted, and is never sent
+to peers. It keeps a question for the retention period (proofkin standin retention), and a
+taken message while it waits in the queue. proofkin standin ask keeps nothing in it.")]
+    Log {
+        /// Only the questions asked within this time: a number and a unit (s, m, h or d),
+        /// like 2d.
+        #[arg(long, value_name = "DURATION", value_parser = proofkin::standin::log::parse_since)]
+        since: Option<u64>,
+        /// Print the questions as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set how long the stand-in's log keeps a question: whole days, from 1d to 90d (30d by
+    /// default). A taken message stays in the queue until you mark it done, even past it, for
+    /// at most 90 days. The agent removes older questions when it starts and once a day.
+    #[command(after_help = "\
+examples:
+  proofkin standin retention 7d --profile alice
+  proofkin standin retention 30d --profile alice     (as long as the default)")]
+    Retention {
+        /// How long: whole days, like 30d, from 1d to 90d.
+        #[arg(value_name = "DURATION", value_parser = proofkin::standin::parse_retention)]
+        days: u32,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Add, remove or list the topics the stand-in answers from.
     #[command(subcommand)]
     Topic(StandinTopicCommand),
@@ -582,6 +641,13 @@ saying why."#)]
 enum AudienceAll {
     /// Answer everyone (the default).
     Everyone,
+}
+
+/// What `proofkin standin queue` does to a question.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum QueueAction {
+    /// Mark the question done: it leaves the queue.
+    Done,
 }
 
 #[derive(Subcommand)]
@@ -2681,6 +2747,15 @@ fn run_audit(profile: &str, limit: usize, json: bool) -> Result<()> {
                 );
                 continue;
             }
+            AuditRecord::StandIn(record) => {
+                // Only the kind: the question itself stays in the stand-in's log.
+                println!(
+                    "{:<20} The stand-in decided a question: {}",
+                    timestamp(record.ts_ms),
+                    record.standin.name()
+                );
+                continue;
+            }
         };
         if e.is_automatic_merge() {
             // Not a task: the boss merged a plan's pull request.
@@ -3099,8 +3174,82 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
                 print!("{}", trial.describe());
             }
         }
+        StandinCommand::Queue {
+            action,
+            id,
+            json,
+            profile,
+        } => run_standin_queue(action, id, json, &profile)?,
+        StandinCommand::Log {
+            since,
+            json,
+            profile,
+        } => run_standin_log(since, json, &profile)?,
+        StandinCommand::Retention { days, profile } => {
+            let (profile, standin) =
+                change_standin(&profile, |standin| standin.set_retention(days))?;
+            println!(
+                "profile '{}': the stand-in's log keeps a question {}",
+                profile.name,
+                standin.describe_retention()
+            );
+            println!("the agent removes older questions when it starts and once a day");
+        }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
         StandinCommand::Never(command) => run_standin_never(command)?,
+    }
+    Ok(())
+}
+
+/// Lists the questions waiting in the queue of the profile `profile` names, or with `done` and
+/// `id`, marks that one done.
+fn run_standin_queue(
+    action: Option<QueueAction>,
+    id: Option<String>,
+    json: bool,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::log;
+    let profile = Profile::open(&profile.name)?;
+    let now = proofkin::runs::unix_now();
+    match (action, id) {
+        (Some(QueueAction::Done), Some(id)) => {
+            let entry = log::mark_done(&profile, &id, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                let (id, asker) = (&entry.id, &entry.asker.name);
+                println!(
+                    "profile '{}': the question {id} from {asker} is done: it left the queue",
+                    profile.name
+                );
+            }
+        }
+        (None, None) => {
+            let queue = log::queue(&profile, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&queue)?);
+            } else {
+                print!("{}", log::describe_queue(&profile.name, &queue));
+            }
+        }
+        _ => bail!("give done and the question's ID: proofkin standin queue done <id>"),
+    }
+    Ok(())
+}
+
+/// Prints the stand-in's log of the profile `profile` names, with `since` (in seconds) only
+/// the questions asked within it.
+fn run_standin_log(since: Option<u64>, json: bool, profile: &ProfileArg) -> Result<()> {
+    use proofkin::standin::log;
+    let profile = Profile::open(&profile.name)?;
+    let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+    let now = proofkin::runs::unix_now();
+    let entries = log::entries(&profile, now, standin.retention_secs(), since)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print!("{}", log::describe_log(&profile.name, &entries, since));
     }
     Ok(())
 }
@@ -7042,6 +7191,9 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         executor.clone().map(|e| e as Arc<dyn Executor>),
     )?;
     proofkin::standin::away::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // The stand-in's log keeps questions for its retention period only: pruned now, then
+    // once a day while the agent runs.
+    tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));
 
     for peer in &args.peers {
         let result = match Ticket::parse(peer) {

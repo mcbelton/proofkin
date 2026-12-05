@@ -323,7 +323,7 @@ placeholders until those commands' work items settle them.
 | `limits` | Replies per asker per day (peers included), one reply per question, and a cooldown per chat. | 5 replies per asker per day; one reply per question; a 10-minute cooldown per chat |
 | `labels` | The sensitivity labels of the Microsoft 365 content askers may get, and so that a topic's knowledge may hold: label names, as in a peer's `--m365` grant (`unlabeled` allows content Work IQ says has no label), left out of the file for the default. Content without label information is refused whatever the labels. Narrowing them keeps the topics: a topic whose knowledge holds labels no longer allowed only takes messages until they are widened again or it gets other knowledge ([#827](https://github.com/mcbelton/proofkin/issues/827)). The limit fails closed: a knowledge base topic that exists but can't be read (a directory in its place, a file that isn't UTF-8, one being rewritten or one Proofkin may not open) might hold anything, so it counts as holding content askers may not get, whatever the labels. `topic add` refuses it, saying that it couldn't be read and why, and a topic whose knowledge can no longer be read only takes messages, with a warning in `show` and `topic list`, until it can be read again. A knowledge base topic that was removed holds nothing ([#860](https://github.com/mcbelton/proofkin/issues/860); the claim STAND-2 names the tests, see [Unit tests](#unit-tests-with-a-fake-model-and-a-fake-work-iq)). | `General`, `Public` |
 | `model` | The model that routes questions and answers them. | The profile's default model |
-| `retention` | How long the log is kept. A taken message stays in the queue until the owner marks it done, for at most 90 days. | 30 days |
+| `retention` | How long the log is kept, in whole days from 1 to 90 (`retention_days` in the file, left out for the default). A taken message stays in the queue until the owner marks it done, for at most 90 days. | 30 days |
 | `agent` | The stand-in agent release. Teams replies can be turned on only with a release that passed its evals. | None |
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
 | `digest_daily` | Whether the digest is also built daily. | Off |
@@ -436,10 +436,10 @@ Each command below follows `proofkin standin`:
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`): with the model, the topic, the answer, its sources and the reasons. It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829) |
 | `model <model>\|default` | Sets the model that routes questions and answers them, which the profile must allow, or goes back to the profile's default model. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
-| `queue` | Lists the questions waiting for the owner. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
-| `queue done <id>` | Marks a waiting question done. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
-| `log [--since <duration>]` | Shows the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
-| `retention <duration>` | Sets how long the log is kept (30 days by default). | [#830](https://github.com/mcbelton/proofkin/issues/830) |
+| `queue` | Lists the questions waiting for the owner: the taken messages not marked done, for at most 90 days. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
+| `queue done <id>` | Marks a waiting question done: it leaves the queue and stays in the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
+| `log [--since <duration>]` | Shows the log, with `--since` only the questions asked within that time. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
+| `retention <duration>` | Sets how long the log is kept, in whole days from `1d` to `90d` (30 days by default). | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `agent <name>` | Sets the stand-in agent release. Teams replies need one that passed its evals. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
 | `status-message on\|off` | Sets the Teams status message while away, or stops setting it (off by default). | [#836](https://github.com/mcbelton/proofkin/issues/836) |
 | `teams replies on\|off [--yes]` | Turns replies in Teams on, after asking for confirmation (`--yes` gives it), or back off to the dry run. | [#838](https://github.com/mcbelton/proofkin/issues/838) |
@@ -795,7 +795,21 @@ What the unit tests prove:
   `tests/standin.rs`;
 - what is logged and queued (skipped questions aren't queued), the owner-only permissions, that
   log entries go after the retention period, and that a taken message stays queued until done,
-  for at most 90 days ([#830](https://github.com/mcbelton/proofkin/issues/830));
+  for at most 90 days ([#830](https://github.com/mcbelton/proofkin/issues/830)). The claim
+  STAND-6 in `evidence/claims.json` names these tests, which log questions directly, with no
+  Teams, peers or model: `a_decision_is_logged_with_its_secrets_redacted_in_an_owner_only_file`,
+  `the_audit_log_notes_only_that_the_stand_in_decided_and_the_kind`,
+  `an_undecided_answer_candidate_is_not_logged`,
+  `the_queue_lists_taken_messages_until_marked_done_for_at_most_90_days`,
+  `since_lists_only_the_questions_asked_within_it`,
+  `a_posting_result_is_added_to_its_entry_later`,
+  `retention_removes_old_questions_but_keeps_taken_messages_waiting` and
+  `the_agent_prunes_the_log_when_it_starts_and_once_a_day` in `src/standin/log.rs`,
+  `the_retention_is_30_days_unless_set_from_1_to_90_days` in `src/standin.rs`, and
+  `queue_lists_taken_messages_until_queue_done_marks_them`,
+  `log_lists_the_questions_with_secrets_redacted_and_since_filters_them`,
+  `retention_sets_how_long_the_log_keeps_questions_and_older_ones_are_removed` and
+  `ask_keeps_nothing_and_counts_toward_no_limit` in `tests/standin.rs`;
 - that peers and agents are identified by their peer name, and count toward the per-asker
   limit ([#834](https://github.com/mcbelton/proofkin/issues/834));
 - away detection: each status and schedule (before, during and after it), the end date in the

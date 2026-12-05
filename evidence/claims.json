@@ -3676,6 +3676,26 @@
         "lib::standin::away::the_replies_are_read_at_start_and_every_15_minutes_while_the_stand_in_is_on",
         "lib::workiq::audit::the_stand_in_has_its_own_daily_work_iq_budget"
       ]
+    },
+    {
+      "id": "STAND-6",
+      "area": "stand-in",
+      "claim": "The stand-in's log, queue and retention (issue #830). proofkin::standin::log::record, for the questions the stand-in will get from Teams and peers, logs each question it decided as one line of standin/log.jsonl in the owner's profile: when it was asked, the asker's ID and name only, where it was asked, the question, the decision with its rule, reason and reasons, the topic, the reply, the sources and the model, with secrets redacted from each, as elsewhere in Proofkin. The file is owner-only (0600, in a 0700 folder, on Unix) and written atomically under a lock; an answer candidate the model hasn't decided yet isn't logged. record_posting adds whether the reply was posted, or why posting failed, to its entry later, redacted too. The audit log only notes that the stand-in decided a question, with the kind of decision, and nothing of the question, the asker or the reply; the log is never sent to peers or put in evidence runs, and proofkin standin ask writes nothing to it. The queue is every taken message (take-message entry) the owner hasn't marked done, oldest first, for at most 90 days, even past the retention period; skipped and answered questions are never in it. proofkin standin queue lists it (--json too), and proofkin standin queue done ID marks one done, keeping the first time it was marked, so it leaves the queue and stays in the log; it refuses an ID the log doesn't have, a question that wasn't a taken message, and a missing ID. proofkin standin log [--since DURATION] lists the entries the retention keeps, oldest first, with --since only those asked within it, and refuses a time in a unit it doesn't know. The log keeps a question 30 days by default; proofkin standin retention DURATION sets it in standin.json, in whole days from 1d to 90d, refusing anything else and changing nothing, and show says it. Entries older than the retention period, but for taken messages still waiting in the queue, are removed when the agent starts and once a day.",
+      "tests": [
+        "lib::standin::log::a_decision_is_logged_with_its_secrets_redacted_in_an_owner_only_file",
+        "lib::standin::log::the_audit_log_notes_only_that_the_stand_in_decided_and_the_kind",
+        "lib::standin::log::an_undecided_answer_candidate_is_not_logged",
+        "lib::standin::log::the_queue_lists_taken_messages_until_marked_done_for_at_most_90_days",
+        "lib::standin::log::since_lists_only_the_questions_asked_within_it",
+        "lib::standin::log::a_posting_result_is_added_to_its_entry_later",
+        "lib::standin::log::retention_removes_old_questions_but_keeps_taken_messages_waiting",
+        "lib::standin::log::the_agent_prunes_the_log_when_it_starts_and_once_a_day",
+        "lib::standin::the_retention_is_30_days_unless_set_from_1_to_90_days",
+        "standin::queue_lists_taken_messages_until_queue_done_marks_them",
+        "standin::log_lists_the_questions_with_secrets_redacted_and_since_filters_them",
+        "standin::retention_sets_how_long_the_log_keeps_questions_and_older_ones_are_removed",
+        "standin::ask_keeps_nothing_and_counts_toward_no_limit"
+      ]
     }
   ]
 }
