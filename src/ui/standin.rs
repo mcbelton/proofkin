@@ -5,7 +5,8 @@
 //! setting the
 //! `proofkin standin` commands change, checked as they check them, saying which field is
 //! wrong; trying a question as `proofkin standin ask` does, keeping nothing; and the queue and
-//! the log, as `proofkin standin queue` and `log` give them, with marking a taken message done.
+//! the log, as `proofkin standin queue` and `log` give them, with marking a taken message done
+//! and answering it, as `proofkin standin queue answer` does.
 //! Each handler reads the profile as it is now, and each change holds the configuration's (or
 //! the log's) lock. The log serves only the owner's web UI: nothing of it goes to peers.
 
@@ -21,6 +22,7 @@ use serde_json::{Map, Value, json};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::plan::timeout_text;
 use crate::profile::Profile;
+use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
 use crate::standin::digest;
 use crate::standin::log::{self, Entry};
@@ -748,12 +750,17 @@ pub(super) async fn try_question(
 
 /// `entry` as the page shows it: as `proofkin standin log --json` gives it, with when it was
 /// asked (`at_ms`) and marked done (`done_ms`) in milliseconds, and whether it waits in the
-/// queue at `now` (`waits`).
+/// queue at `now` (`waits`); each of the owner's answers with when it was written (`at_ms`).
 fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
     value["at_ms"] = json!(entry.at.saturating_mul(1000));
     value["done_ms"] = json!(entry.done.map(|done| done.saturating_mul(1000)));
     value["waits"] = json!(entry.waits(now));
+    if let Some(answers) = value.get_mut("answers").and_then(Value::as_array_mut) {
+        for (shown, answer) in answers.iter_mut().zip(&entry.answers) {
+            shown["at_ms"] = json!(answer.at.saturating_mul(1000));
+        }
+    }
     value
 }
 
@@ -784,6 +791,60 @@ pub(super) async fn queue_done(
     let entry = log::mark_done(&profile, &id, now).map_err(|e| refused("id", format!("{e:#}")))?;
     Ok(Json(json!({
         "done": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// Answers the question `id` waiting in the queue with `{"text", "send", "topic"}`, as
+/// `proofkin standin queue answer <id>` does: `send` posts the answer in the asker's Teams
+/// chat as the owner, quoting the question, and `topic` (a stand-in topic's name, or null)
+/// saves it there as an FAQ entry; either marks the question done. Refuses what can't be done
+/// as asked, in its words, naming the field (`id`, `text`, `send` or `topic`), changing
+/// nothing; a send that fails is logged and answered 502, naming `send`. Answers the entry as
+/// changed (`answered`) and the queue now.
+pub(super) async fn queue_answer(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("answer", &body)?;
+    only("answer", body, &["text", "send", "topic"])?;
+    let text = match body.get("text") {
+        Some(given) => self::text("text", given)?,
+        None => String::new(),
+    };
+    let send = match body.get("send") {
+        Some(Value::Bool(send)) => *send,
+        None | Some(Value::Null) => false,
+        Some(_) => return Err(refused("send", "send is true or false")),
+    };
+    let save_to = match body.get("topic") {
+        None | Some(Value::Null) => None,
+        Some(topic) => {
+            let topic = self::text("topic", topic)?;
+            (!topic.trim().is_empty()).then_some(topic)
+        }
+    };
+    let answer = Answer {
+        text,
+        send,
+        save_to,
+    };
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let connect = || answers::connect(&profile);
+    let entry = answers::answer(&profile, &id, &answer, connect, now)
+        .await
+        .map_err(|e| match e.downcast_ref::<Refused>() {
+            Some(refusal) if refusal.sent => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": refusal.reason, "field": refusal.field })),
+            ),
+            Some(refusal) => refused(refusal.field, &refusal.reason),
+            None => internal(format!("{e:#}")),
+        })?;
+    Ok(Json(json!({
+        "answered": entry_of(&entry, now),
         "queue": queue_of(&profile, now)?,
     })))
 }

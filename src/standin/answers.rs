@@ -1,0 +1,879 @@
+//! The owner's answers to the questions waiting in the stand-in's queue (see
+//! docs/stand-in.md): `proofkin standin queue answer` and the queue's Answer in the web UI.
+//!
+//! The owner writes an answer to a question in the queue, then sends it to the asker, saves
+//! it to one of the stand-in's topics, or both. Sending posts it in the question's Teams chat
+//! as the owner, quoting the question, with Work IQ's `replyWithQuote` (see
+//! [`chats::post_owner_answer`]): it is the owner's own words, so it carries no label. Saving
+//! appends the question and the answer to the first knowledge base topic the stand-in topic
+//! answers from, as an FAQ entry with a heading of its own ("Answered by *Name* on *date*."),
+//! which the stand-in's next answers from that topic recall. Either marks the question done.
+//!
+//! Everything is checked before anything is sent or saved. A send that fails is logged, and
+//! then nothing is saved and the question still waits. Every answer is logged in the
+//! question's entry in the stand-in's log, with whether it was sent and where it was saved
+//! (see [`log::record_answer`]), and the Work IQ call in the profile's audit file.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use super::away::Failure;
+use super::chats::{self, NotPosted};
+use super::log::{self, Entry, OwnerAnswer, Posting, Saved};
+use super::{StandIn, cut, one_line, owner_name};
+use crate::profile::Profile;
+use crate::workiq::audit::Audit;
+use crate::workiq::client::Client;
+use crate::workiq::notice::check_chat_id;
+
+/// The longest answer the owner may write, in characters.
+pub const MAX_ANSWER: usize = 4000;
+
+/// The longest question an FAQ entry's heading keeps, in characters.
+const MAX_HEADING: usize = 200;
+
+/// The owner's answer to a question in the queue, and what to do with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// The answer, in the owner's words.
+    pub text: String,
+    /// Whether to send it to the asker, in the question's Teams chat.
+    pub send: bool,
+    /// The stand-in topic to save it to as an FAQ entry, if any.
+    pub save_to: Option<String>,
+}
+
+/// Why an answer wasn't taken: what is wrong with it, naming the field (`id`, `text`, `send`
+/// or `topic`), or that sending it failed (`sent` is then true, and the failure logged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub field: &'static str,
+    pub reason: String,
+    pub sent: bool,
+}
+
+impl Refused {
+    fn error(field: &'static str, reason: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            field,
+            reason: reason.into(),
+            sent: false,
+        })
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The Work IQ client of `profile`'s account, recording its calls in the profile's audit file,
+/// where the profile's own budget counts them: the owner's answers are their commands.
+pub fn connect(profile: &Profile) -> Result<Client> {
+    let audit = Arc::new(Audit::for_profile(profile));
+    Ok(crate::workiq::connect(profile)?.with_audit(audit))
+}
+
+/// Answers the question `id` waiting in `profile`'s queue at `now` with `answer`: sends it to
+/// the asker, connecting to Work IQ with `connect`, saves it to a topic, or both (see the
+/// module's documentation), then marks the question done. Fails with a [`Refused`] for an
+/// answer that can't be taken as given, changing nothing, and for a send that failed, which is
+/// logged. Returns the question's entry as changed.
+pub async fn answer(
+    profile: &Profile,
+    id: &str,
+    answer: &Answer,
+    connect: impl FnOnce() -> Result<Client>,
+    now: u64,
+) -> Result<Entry> {
+    let entry =
+        log::waiting(profile, id, now).map_err(|e| Refused::error("id", format!("{e:#}")))?;
+    let text = answer.text.trim();
+    if text.is_empty() {
+        return Err(Refused::error("text", "write your answer first"));
+    }
+    if text.chars().count() > MAX_ANSWER {
+        return Err(Refused::error(
+            "text",
+            format!("the answer is longer than {MAX_ANSWER} characters: shorten it"),
+        ));
+    }
+    if !answer.send && answer.save_to.is_none() {
+        return Err(Refused::error(
+            "send",
+            "choose what to do with your answer: send it to the asker, save it to a topic, or \
+             both",
+        ));
+    }
+    let message = if answer.send {
+        Some(teams_message(&entry)?)
+    } else {
+        None
+    };
+    let target = match &answer.save_to {
+        Some(name) => Some(save_target(profile, name)?),
+        None => None,
+    };
+
+    let mut sent = None;
+    if let Some(message) = message {
+        let client = connect();
+        let posted = chats::post_owner_answer(client.as_ref().ok(), &entry.chat, message, text);
+        match posted.await {
+            Ok(id) => sent = Some(Posting::Posted { at: now, id }),
+            Err(not_posted) => {
+                let error = not_sent(not_posted);
+                let failed = OwnerAnswer {
+                    at: now,
+                    text: text.to_owned(),
+                    sent: Some(Posting::Failed {
+                        at: now,
+                        error: error.clone(),
+                    }),
+                    saved: None,
+                };
+                log::record_answer(profile, &entry.id, failed)?;
+                return Err(anyhow::Error::new(Refused {
+                    field: "send",
+                    reason: format!(
+                        "your answer wasn't sent: {error}. Nothing was saved, and the question \
+                         still waits for you"
+                    ),
+                    sent: true,
+                }));
+            }
+        }
+    }
+
+    let saved = match target {
+        Some(saved) => {
+            let faq = faq_entry(&entry.question, text, &owner_name(profile), now);
+            let added = save(profile, &saved.knowledge, &faq);
+            if let Err(e) = added {
+                if sent.is_some() {
+                    let answered = OwnerAnswer {
+                        at: now,
+                        text: text.to_owned(),
+                        sent,
+                        saved: None,
+                    };
+                    log::record_answer(profile, &entry.id, answered)?;
+                    anyhow::bail!(
+                        "your answer was sent and the question marked done, but saving it to \
+                         the topic {} failed: {e:#}",
+                        saved.topic
+                    );
+                }
+                return Err(e);
+            }
+            Some(saved)
+        }
+        None => None,
+    };
+    let answered = OwnerAnswer {
+        at: now,
+        text: text.to_owned(),
+        sent,
+        saved,
+    };
+    log::record_answer(profile, &entry.id, answered)
+}
+
+/// The Teams message of the question of `entry`, which the answer quotes: refused for a
+/// question that wasn't asked in a Teams chat (a peer's or an agent's), or without its
+/// message's ID.
+fn teams_message(entry: &Entry) -> Result<&str> {
+    let in_teams = entry.chat.starts_with("19:") && check_chat_id(&entry.chat).is_ok();
+    match entry.question_id.as_deref() {
+        Some(message) if in_teams && !message.trim().is_empty() => Ok(message),
+        _ if !in_teams => Err(Refused::error(
+            "send",
+            format!(
+                "the question wasn't asked in a Teams chat but in {}, so your answer can't be \
+                 sent there: answer them there yourself, or only save it to a topic",
+                entry.chat
+            ),
+        )),
+        _ => Err(Refused::error(
+            "send",
+            "the log doesn't have the question's Teams message to quote, so your answer can't \
+             be sent: answer them in Teams yourself, or only save it to a topic",
+        )),
+    }
+}
+
+/// Where saving to the stand-in topic `name` (in any case) of `profile` adds the FAQ entry:
+/// refused when the stand-in has no such topic, or its first knowledge base topic is gone.
+fn save_target(profile: &Profile, name: &str) -> Result<Saved> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Refused::error(
+            "topic",
+            "choose the topic to save your answer to",
+        ));
+    }
+    let standin = StandIn::load(&profile.standin_path())?;
+    let Some(topic) = standin
+        .topics
+        .iter()
+        .find(|topic| topic.name.eq_ignore_ascii_case(name))
+    else {
+        let names: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        let has = if names.is_empty() {
+            "it has none yet".to_owned()
+        } else {
+            format!("it has {}", names.join(", "))
+        };
+        return Err(Refused::error(
+            "topic",
+            format!("the stand-in has no topic '{name}' ({has})"),
+        ));
+    };
+    let Some(knowledge) = topic.knowledge.first() else {
+        return Err(Refused::error(
+            "topic",
+            format!(
+                "the topic '{}' answers from no knowledge base topic to save to",
+                topic.name
+            ),
+        ));
+    };
+    if !profile.knowledge().names().contains(knowledge) {
+        return Err(Refused::error(
+            "topic",
+            format!(
+                "the knowledge base has no topic '{knowledge}' anymore, which the topic '{}' \
+                 answers from: add it again, or change the topic",
+                topic.name
+            ),
+        ));
+    }
+    Ok(Saved {
+        topic: topic.name.clone(),
+        knowledge: knowledge.clone(),
+    })
+}
+
+/// The FAQ entry for `question`, answered `answer` by `by` at `at` (in seconds since the Unix
+/// epoch): a heading of its own, so that recall finds it on its own, the answer, and who
+/// answered it on which day (UTC).
+pub fn faq_entry(question: &str, answer: &str, by: &str, at: u64) -> String {
+    let day = i64::try_from(at)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map_or_else(
+            || at.to_string(),
+            |time| time.format("%Y-%m-%d").to_string(),
+        );
+    format!(
+        "## FAQ: {}\n\n{}\n\nAnswered by {by} on {day}.\n",
+        cut(&one_line(question), MAX_HEADING),
+        answer.trim()
+    )
+}
+
+/// Appends `faq` to the knowledge base topic `knowledge` of `profile`, after what it has.
+fn save(profile: &Profile, knowledge: &str, faq: &str) -> Result<()> {
+    profile.knowledge().edit(knowledge, |text| {
+        let Some(text) = text else {
+            anyhow::bail!("the knowledge base has no topic '{knowledge}' anymore");
+        };
+        let text = text.trim_end();
+        let text = if text.is_empty() {
+            faq.to_owned()
+        } else {
+            format!("{text}\n\n{faq}")
+        };
+        Ok((Some(text), ()))
+    })
+}
+
+/// Why the answer wasn't sent, in words: never what Work IQ said.
+fn not_sent(not_posted: NotPosted) -> String {
+    let mut why = if not_posted.failure == Failure::Budget {
+        NO_BUDGET.to_owned()
+    } else {
+        not_posted.failure.describe()
+    };
+    if not_posted.uncertain {
+        why.push_str(", so it may or may not have been posted");
+    }
+    why
+}
+
+/// Why an answer wasn't sent when the profile's daily Work IQ budget, which the owner's
+/// answers count toward, is used up.
+const NO_BUDGET: &str =
+    "the profile's daily Work IQ budget is used up (proofkin workiq budget raises it)";
+
+/// What `proofkin standin queue answer` prints once the owner's answer to `entry`, its last,
+/// was taken: where it was sent, where it was saved, and that the question is done.
+pub fn describe_answered(entry: &Entry) -> String {
+    let mut text = String::new();
+    let Some(answer) = entry.answers.last() else {
+        return text;
+    };
+    let mut it = "your answer";
+    if let Some(Posting::Posted { id, .. }) = &answer.sent {
+        text.push_str(&format!(
+            "Sent your answer to {} in {}, quoting their question (message {id}).\n",
+            entry.asker.name, entry.chat
+        ));
+        it = "it";
+    }
+    if let Some(saved) = &answer.saved {
+        text.push_str(&format!(
+            "Saved {it} to the topic {} as an FAQ entry, in the knowledge base topic {}: the \
+             stand-in answers from it from now on.\n",
+            saved.topic, saved.knowledge
+        ));
+    }
+    text.push_str(&format!(
+        "The question {} is done: it no longer waits for you.\n",
+        entry.id
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::llm::{Executor, LlmTask, Provider, Ran, TaskContext};
+    use crate::profile::{WorkIqAccount, WorkIqConnection};
+    use crate::standin::{
+        Asker, Asking, Away, Decision, INSTRUCTIONS, Judgment, MODEL_TIMEOUT, Owner, Question,
+        Reply, Topic, TopicMode,
+    };
+    use crate::workiq::changes::ACTION_TOOL;
+    use crate::workiq::client::{
+        FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport, WorkIqError,
+    };
+
+    /// A fixed time to answer at, in seconds since the Unix epoch: 2027-01-15 08:00 UTC.
+    const NOW: u64 = 1_800_000_000;
+    /// Megan's question's Teams chat, and its message there.
+    const CHAT: &str = "19:design@thread.v2";
+    const MESSAGE: &str = "1700000000002";
+    const QUESTION: &str = "Who approves the payments release?";
+    const ANSWER: &str = "Dana approves it, by the Wednesday before.";
+
+    /// Alice Smith (alice@contoso.com) in `dir`, with the knowledge base topics
+    /// payments-release and onboarding, and a stand-in that is on, with her away, answering
+    /// from the topic payments-release.
+    fn alice(dir: &tempfile::TempDir) -> Profile {
+        let mut profile = Profile::open_in(dir.path(), "alice").unwrap();
+        profile.config.workiq = Some(WorkIqAccount {
+            connection: WorkIqConnection::Hosted {
+                tenant: "contoso.onmicrosoft.com".into(),
+                client_id: "client".into(),
+            },
+            upn: "alice@contoso.com".into(),
+            display_name: "Alice Smith".into(),
+            tenant_id: "tenant".into(),
+            added: 0,
+        });
+        let kb = profile.knowledge();
+        kb.write(
+            "payments-release",
+            "The payments release ships on Friday.",
+            "",
+        )
+        .unwrap();
+        kb.write("onboarding", "How new people join the team.", "")
+            .unwrap();
+        let knowledge = vec!["payments-release".to_owned()];
+        let about = "The payments release";
+        let topic = Topic::new(
+            "payments-release",
+            about,
+            &knowledge,
+            &[],
+            &[],
+            TopicMode::Answer,
+        );
+        let standin = StandIn {
+            enabled: true,
+            away: Away::On,
+            topics: vec![topic.unwrap()],
+            ..StandIn::default()
+        };
+        standin.save(&profile.standin_path()).unwrap();
+        profile
+    }
+
+    /// Adele Vance (adele@contoso.com), as the rules see her.
+    fn adele() -> Asker {
+        Asker {
+            id: "adele@contoso.com".to_owned(),
+            name: "Adele Vance".to_owned(),
+            email: Some("adele@contoso.com".to_owned()),
+            bot: false,
+            organization: Some("contoso.com".to_owned()),
+        }
+    }
+
+    /// Logs [`QUESTION`], asked by Megan Bowen an hour before [`NOW`] in `chat` as its message
+    /// `message`, and taken as a message: its entry.
+    fn taken(profile: &Profile, chat: &str, message: &str) -> Entry {
+        logged(profile, chat, message, Decision::TakeMessage)
+    }
+
+    /// Logs [`QUESTION`] as [`taken`] does, decided `decision`: its entry.
+    fn logged(profile: &Profile, chat: &str, message: &str, decision: Decision) -> Entry {
+        let question = Question {
+            id: message.to_owned(),
+            text: QUESTION.to_owned(),
+            asker: Asker {
+                id: "megan@contoso.com".to_owned(),
+                name: "Megan Bowen".to_owned(),
+                ..adele()
+            },
+            chat: chat.to_owned(),
+            at: NOW - 3600,
+        };
+        let reason = "no topic answers it".to_owned();
+        let judged = Judgment {
+            decision,
+            rule: 7,
+            reason: reason.clone(),
+            reasons: vec![reason],
+            topic: None,
+            answer: None,
+            sources: Vec::new(),
+            reply: Some(Reply(
+                "Alice Smith's stand-in (AI): Alice Smith is out.".into(),
+            )),
+            model: None,
+        };
+        log::record(profile, &question, &judged).unwrap()
+    }
+
+    /// Work IQ that answers each `do_action` with `answer`, recording its arguments.
+    struct FakeWorkIq {
+        answer: Value,
+        posts: Mutex<Vec<Value>>,
+    }
+
+    impl FakeWorkIq {
+        /// Work IQ that posts each message, with the ID reply-1.
+        fn posting() -> Arc<Self> {
+            let posted = json!({ "results": [{ "statusCode": 201, "data": { "id": "reply-1" } }] });
+            Self::answering(posted)
+        }
+
+        fn answering(answer: Value) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                posts: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// A client of this Work IQ, as [`connect`] gives one.
+        fn connect(self: &Arc<Self>) -> impl FnOnce() -> Result<Client> {
+            let work_iq = self.clone();
+            move || {
+                let tokens = Arc::new(FixedToken("token".to_owned()));
+                Ok(Client::with_transport(work_iq, tokens).with_sleeper(Arc::new(NoWait)))
+            }
+        }
+
+        fn posts(&self) -> Vec<Value> {
+            self.posts.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for FakeWorkIq {
+        async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
+            let message = &outgoing.message;
+            let result = match message["method"].as_str().unwrap() {
+                "initialize" | "notifications/initialized" => json!({}),
+                "tools/list" => json!({ "tools": [{ "name": ACTION_TOOL }] }),
+                "tools/call" => {
+                    assert_eq!(message["params"]["name"], ACTION_TOOL);
+                    let arguments = message["params"]["arguments"].clone();
+                    self.posts.lock().unwrap().push(arguments);
+                    json!({
+                        "content": [{ "type": "text", "text": self.answer.to_string() }],
+                        "structuredContent": self.answer,
+                        "isError": false,
+                    })
+                }
+                method => panic!("unexpected method: {method}"),
+            };
+            let body = outgoing
+                .expect_id
+                .map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            Ok(Incoming {
+                body,
+                session_id: None,
+                ids: RequestIds::default(),
+            })
+        }
+    }
+
+    struct NoWait;
+
+    #[async_trait::async_trait]
+    impl Sleeper for NoWait {
+        async fn sleep(&self, _: Duration) {}
+    }
+
+    /// A connection that must not be made: nothing is sent.
+    fn no_connection() -> Result<Client> {
+        panic!("nothing is sent to Work IQ")
+    }
+
+    /// What the knowledge base topic payments-release of `profile` says.
+    fn knowledge(profile: &Profile) -> String {
+        let kb = profile.knowledge();
+        kb.read_if_exists("payments-release").unwrap().unwrap()
+    }
+
+    /// The Refused `error` is, as its field and reason.
+    #[track_caller]
+    fn refusal(error: &anyhow::Error) -> (&'static str, String) {
+        let refused = error.downcast_ref::<Refused>().expect("a refusal");
+        (refused.field, refused.reason.clone())
+    }
+
+    /// Send to asker posts the owner's answer in the question's own Teams chat, quoting the
+    /// question's message, in plain text and without the stand-in's label: their own words.
+    /// The question leaves the queue, marked done, and the log keeps the answer and the
+    /// posted message's ID; nothing goes to the knowledge base.
+    #[tokio::test]
+    async fn send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = taken(&profile, CHAT, MESSAGE);
+        let other = taken(&profile, "19:other@thread.v2", "1700000000009");
+        let work_iq = FakeWorkIq::posting();
+        let sending = Answer {
+            text: format!("  {ANSWER}\n"),
+            send: true,
+            save_to: None,
+        };
+
+        let answered = answer(&profile, &entry.id, &sending, work_iq.connect(), NOW)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            work_iq.posts(),
+            [json!({
+                "actionUrl": format!("/chats/{CHAT}/messages/replyWithQuote"),
+                "jsonBody": {
+                    "messageIds": [MESSAGE],
+                    "replyMessage": { "body": { "contentType": "text", "content": ANSWER } },
+                },
+            })]
+        );
+        assert_eq!(answered.done, Some(NOW));
+        let sent = Posting::Posted {
+            at: NOW,
+            id: "reply-1".to_owned(),
+        };
+        let logged = OwnerAnswer {
+            at: NOW,
+            text: ANSWER.to_owned(),
+            sent: Some(sent),
+            saved: None,
+        };
+        assert_eq!(answered.answers, [logged]);
+        let queue = log::queue(&profile, NOW).unwrap();
+        let ids: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, [other.id.as_str()], "only the answered question left");
+        let shown = answered.describe();
+        assert!(
+            shown.contains("answered  2027-01-15 08:00 UTC \"Dana approves it"),
+            "{shown}"
+        );
+        assert!(shown.contains("sent to the asker 2027-01-15 08:00 UTC (message reply-1)"));
+        assert_eq!(
+            describe_answered(&answered),
+            format!(
+                "Sent your answer to Megan Bowen in {CHAT}, quoting their question (message \
+                 reply-1).\nThe question {} is done: it no longer waits for you.\n",
+                entry.id
+            )
+        );
+        assert_eq!(
+            knowledge(&profile),
+            "The payments release ships on Friday.\n"
+        );
+    }
+
+    /// Save to topic appends the question and the answer to the topic's knowledge as an FAQ
+    /// entry, "Answered by Alice Smith on 2027-01-15.", and marks the question done, sending
+    /// nothing. The stand-in's next answer from that topic gets the entry in its prompt, and
+    /// answers from it.
+    #[tokio::test]
+    async fn a_saved_answer_is_used_by_the_next_answer_from_its_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = taken(&profile, CHAT, MESSAGE);
+        let saving = Answer {
+            text: ANSWER.to_owned(),
+            send: false,
+            save_to: Some("Payments-Release".to_owned()),
+        };
+
+        let answered = answer(&profile, &entry.id, &saving, no_connection, NOW)
+            .await
+            .unwrap();
+
+        let faq =
+            format!("## FAQ: {QUESTION}\n\n{ANSWER}\n\nAnswered by Alice Smith on 2027-01-15.\n");
+        assert_eq!(
+            knowledge(&profile),
+            format!("The payments release ships on Friday.\n\n{faq}")
+        );
+        assert_eq!(answered.done, Some(NOW));
+        let saved = Saved {
+            topic: "payments-release".to_owned(),
+            knowledge: "payments-release".to_owned(),
+        };
+        assert_eq!(answered.answers[0].saved.as_ref(), Some(&saved));
+        assert_eq!(answered.answers[0].sent, None);
+        assert!(describe_answered(&answered).starts_with(
+            "Saved your answer to the topic payments-release as an FAQ entry, in the knowledge \
+             base topic payments-release"
+        ));
+
+        let model = FakeModel::default();
+        let standin = StandIn::load(&profile.standin_path()).unwrap();
+        let owner = Owner::of(&profile);
+        let question = Question {
+            id: "m2".to_owned(),
+            text: "Who approves the payments release this time?".to_owned(),
+            asker: adele(),
+            chat: "19:adele@unq.gbl.spaces".to_owned(),
+            at: NOW + 60,
+        };
+        let judged = standin.judge(&owner, &question, &[], &profile.knowledge());
+        let asking = Asking {
+            executor: &model,
+            provider: Provider::Copilot,
+            model: None,
+            effort: None,
+            instructions: &INSTRUCTIONS,
+            agent: None,
+            timeout: MODEL_TIMEOUT,
+        };
+        let judged = standin
+            .respond(&profile, &owner, &question, judged, &asking)
+            .await;
+
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "routing, then the answer");
+        assert!(prompts[1].contains(faq.trim_end()), "{}", prompts[1]);
+        assert_eq!(judged.decision, Decision::Answer, "{:?}", judged.reasons);
+        assert_eq!(judged.answer.as_deref(), Some(ANSWER));
+    }
+
+    /// The stand-in's model in [`a_saved_answer_is_used_by_the_next_answer_from_its_topic`]:
+    /// routing picks payments-release, and the answer is the one saved, from its FAQ entry.
+    #[derive(Default)]
+    struct FakeModel {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for FakeModel {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            self.prompts.lock().unwrap().push(task.prompt.clone());
+            let output = if task.prompt.contains("You route a question") {
+                json!({ "topic": "payments-release" })
+            } else {
+                json!({
+                    "answer": ANSWER,
+                    "sources": [{ "title": "FAQ", "section": "payments-release" }],
+                    "covered": true,
+                })
+            };
+            Ok(Ran::new(format!("```json\n{output}\n```"), None))
+        }
+    }
+
+    /// An answer is refused, naming the field, and nothing is sent, saved or logged: an ID the
+    /// log doesn't have, a question that doesn't wait (answered by the stand-in, or done), an
+    /// empty or too long answer, neither send nor save, a send for a question not asked in a
+    /// Teams chat (a peer's) or without its message's ID, and a topic the stand-in doesn't
+    /// have or whose knowledge is gone.
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_sent_or_saved_as_asked_is_refused_changing_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = taken(&profile, CHAT, MESSAGE);
+        let peer = taken(&profile, "peer:bob", "ask-1");
+        let no_message = taken(&profile, "19:old@thread.v2", " ");
+        let done = taken(&profile, CHAT, "1700000000003");
+        log::mark_done(&profile, &done.id, NOW - 60).unwrap();
+        let answered = logged(&profile, CHAT, "1700000000004", Decision::Answer);
+        profile.knowledge().remove("onboarding").unwrap();
+        StandIn::update(&profile.standin_path(), |standin| {
+            let knowledge = vec!["onboarding".to_owned()];
+            let topic = Topic::new(
+                "onboarding",
+                "Joining",
+                &knowledge,
+                &[],
+                &[],
+                TopicMode::Answer,
+            );
+            standin.topics.push(topic?);
+            Ok(())
+        })
+        .unwrap();
+        let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+        let kb_before = knowledge(&profile);
+        let send = |text: &str| Answer {
+            text: text.to_owned(),
+            send: true,
+            save_to: None,
+        };
+        let save = |topic: &str| Answer {
+            text: ANSWER.to_owned(),
+            send: false,
+            save_to: Some(topic.to_owned()),
+        };
+        let neither = Answer {
+            text: ANSWER.to_owned(),
+            ..Answer::default()
+        };
+        let long = "a".repeat(MAX_ANSWER + 1);
+        let cases: Vec<(&str, Answer, &str, &str)> = vec![
+            (
+                "nope",
+                send(ANSWER),
+                "id",
+                "the stand-in's log has no question \"nope\"",
+            ),
+            (
+                &answered.id,
+                send(ANSWER),
+                "id",
+                "isn't in the queue: the stand-in decided answer",
+            ),
+            (
+                &done.id,
+                send(ANSWER),
+                "id",
+                "no longer waits for you: it was marked done",
+            ),
+            (&entry.id, send(" \n "), "text", "write your answer first"),
+            (
+                &entry.id,
+                send(&long),
+                "text",
+                "longer than 4000 characters",
+            ),
+            (
+                &entry.id,
+                neither,
+                "send",
+                "send it to the asker, save it to a topic, or both",
+            ),
+            (
+                &peer.id,
+                send(ANSWER),
+                "send",
+                "wasn't asked in a Teams chat but in peer:bob",
+            ),
+            (
+                &no_message.id,
+                send(ANSWER),
+                "send",
+                "doesn't have the question's Teams message",
+            ),
+            (
+                &entry.id,
+                save("billing"),
+                "topic",
+                "no topic 'billing' (it has payments-release",
+            ),
+            (
+                &entry.id,
+                save("onboarding"),
+                "topic",
+                "no topic 'onboarding' anymore",
+            ),
+        ];
+        for (id, given, field, why) in cases {
+            let error = answer(&profile, id, &given, no_connection, NOW)
+                .await
+                .unwrap_err();
+            let (named, reason) = refusal(&error);
+            assert_eq!(named, field, "{reason}");
+            assert!(reason.contains(why), "{why:?} isn't in {reason:?}");
+        }
+        assert_eq!(
+            std::fs::read(profile.standin_log_path()).unwrap(),
+            log_before
+        );
+        assert_eq!(knowledge(&profile), kb_before);
+    }
+
+    /// A send that fails is logged with why, in words and never Work IQ's, and then nothing is
+    /// saved, even when saving was asked for too, and the question still waits.
+    #[tokio::test]
+    async fn a_failed_send_is_logged_saves_nothing_and_the_question_still_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = taken(&profile, CHAT, MESSAGE);
+        let refused = json!({ "results": [{ "statusCode": 403, "data": { "error": {
+            "message": "PRIVATE-TEXT",
+        }}}]});
+        let work_iq = FakeWorkIq::answering(refused);
+        let both = Answer {
+            text: ANSWER.to_owned(),
+            send: true,
+            save_to: Some("payments-release".to_owned()),
+        };
+
+        let error = answer(&profile, &entry.id, &both, work_iq.connect(), NOW)
+            .await
+            .unwrap_err();
+
+        let refused = error.downcast_ref::<Refused>().unwrap();
+        assert_eq!(refused.field, "send");
+        assert!(refused.sent);
+        assert_eq!(
+            refused.reason,
+            "your answer wasn't sent: Work IQ answered 403. Nothing was saved, and the question \
+             still waits for you"
+        );
+        assert_eq!(work_iq.posts().len(), 1);
+        assert_eq!(
+            knowledge(&profile),
+            "The payments release ships on Friday.\n"
+        );
+        let waiting = log::waiting(&profile, &entry.id, NOW).unwrap();
+        let failed = Posting::Failed {
+            at: NOW,
+            error: "Work IQ answered 403".to_owned(),
+        };
+        assert_eq!(waiting.answers[0].sent, Some(failed));
+        assert_eq!(waiting.answers[0].saved, None);
+        let log = std::fs::read_to_string(profile.standin_log_path()).unwrap();
+        assert!(!log.contains("PRIVATE-TEXT"), "{log}");
+        assert!(
+            waiting
+                .describe()
+                .contains("not sent 2027-01-15 08:00 UTC: Work IQ answered 403")
+        );
+    }
+}

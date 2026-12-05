@@ -146,6 +146,67 @@ pub struct Entry {
     /// When the owner marked a taken message done, in seconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<u64>,
+    /// The answers the owner wrote to it from the queue, oldest first, each with whether it
+    /// was sent to the asker and the topic it was saved to (see [`record_answer`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<OwnerAnswer>,
+}
+
+/// An answer the owner wrote to a question in the queue (see [`super::answers`]), and what
+/// became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerAnswer {
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// The answer, as the owner wrote it.
+    pub text: String,
+    /// Whether it was posted in the asker's chat, or failed to; none when it wasn't to be sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Posting>,
+    /// Where it was saved as an FAQ entry; none when it wasn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Saved>,
+}
+
+/// Where the owner's answer was saved as an FAQ entry: the stand-in topic, and the knowledge
+/// base topic it answers from that the entry was added to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub topic: String,
+    pub knowledge: String,
+}
+
+impl OwnerAnswer {
+    /// The answer in words: when, what it said, whether it was sent and where it was saved.
+    pub fn describe(&self) -> String {
+        let mut text = format!("{} {:?}", time(self.at), self.text);
+        match &self.sent {
+            Some(Posting::Posted { at, id }) => {
+                text.push_str(&format!("\nsent to the asker {} (message {id})", time(*at)))
+            }
+            Some(Posting::Failed { at, error }) => {
+                text.push_str(&format!("\nnot sent {}: {error}", time(*at)));
+            }
+            Some(Posting::DryRun) | None => {}
+        }
+        if let Some(saved) = &self.saved {
+            text.push_str(&format!(
+                "\nsaved to the topic {} (knowledge base topic {}) as an FAQ entry",
+                saved.topic, saved.knowledge
+            ));
+        }
+        text
+    }
+
+    /// The answer with secrets redacted.
+    fn redacted(self) -> Self {
+        Self {
+            at: self.at,
+            text: redacted(&self.text),
+            sent: self.sent.map(Posting::redacted),
+            saved: self.saved,
+        }
+    }
 }
 
 impl Entry {
@@ -171,6 +232,7 @@ impl Entry {
             model: judged.model.clone(),
             posting: None,
             done: None,
+            answers: Vec::new(),
         }
     }
 
@@ -195,7 +257,8 @@ impl Entry {
 
     /// The entry as `proofkin standin log` and `queue` print it: its ID and when it was asked,
     /// then who asked, where, the question, the decision and its rule, why, the topic, the
-    /// sources, the model, the reply, whether it was posted, and when it was marked done.
+    /// sources, the model, the reply, whether it was posted, when it was marked done, and the
+    /// owner's answers.
     pub fn describe(&self) -> String {
         let mut rows = vec![
             ("asker", format!("{} ({})", self.asker.name, self.asker.id)),
@@ -236,6 +299,9 @@ impl Entry {
         }
         if let Some(done) = self.done {
             rows.push(("done", time(done)));
+        }
+        for answer in &self.answers {
+            rows.push(("answered", answer.describe()));
         }
         let mut text = format!("{}  {}\n", self.id, time(self.at));
         for (field, value) in rows {
@@ -381,14 +447,63 @@ pub fn record_posting(profile: &Profile, id: &str, posting: Posting) -> Result<E
 pub fn mark_done(profile: &Profile, id: &str, now: u64) -> Result<Entry> {
     change(profile, id, |entry| {
         if !entry.queued() {
-            bail!(
-                "the question {} isn't in the queue: the stand-in decided {} for it, and only \
-                 taken messages and replies that failed to post wait for you",
-                entry.id,
-                entry.decision.name()
-            );
+            return Err(not_queued(entry));
         }
         entry.done.get_or_insert(now);
+        Ok(())
+    })
+}
+
+/// Why the question of `entry`, which the stand-in didn't take a message for, isn't in the
+/// queue.
+fn not_queued(entry: &Entry) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the question {} isn't in the queue: the stand-in decided {} for it, and only taken \
+         messages and replies that failed to post wait for you",
+        entry.id,
+        entry.decision.name()
+    )
+}
+
+/// The question `id` (trimmed) waiting in `profile`'s queue at `now` (see [`Entry::waits`]).
+/// Fails, saying why, for an ID the log doesn't have and for a question that doesn't wait.
+pub fn waiting(profile: &Profile, id: &str, now: u64) -> Result<Entry> {
+    let id = id.trim();
+    let entry = read(&profile.standin_log_path())?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .with_context(|| format!("the stand-in's log has no question {id:?}"))?;
+    if !entry.queued() {
+        return Err(not_queued(&entry));
+    }
+    if let Some(done) = entry.done {
+        bail!(
+            "the question {id} no longer waits for you: it was marked done {}",
+            time(done)
+        );
+    }
+    if !entry.waits(now) {
+        bail!(
+            "the question {id} no longer waits for you: it left the queue after {QUEUE_DAYS} \
+             days"
+        );
+    }
+    Ok(entry)
+}
+
+/// Adds `answer`, the owner's answer to the question `id` in `profile`'s queue, to its entry,
+/// with secrets redacted, and marks the question done when the answer was (sending it didn't
+/// fail); one already done keeps the time it was first marked. Fails for a question that
+/// doesn't go into the queue. Returns the entry as changed.
+pub fn record_answer(profile: &Profile, id: &str, answer: OwnerAnswer) -> Result<Entry> {
+    change(profile, id, |entry| {
+        if !entry.queued() {
+            return Err(not_queued(entry));
+        }
+        if !matches!(answer.sent, Some(Posting::Failed { .. })) {
+            entry.done.get_or_insert(answer.at);
+        }
+        entry.answers.push(answer.redacted());
         Ok(())
     })
 }
@@ -541,7 +656,7 @@ pub fn describe_log(profile: &str, entries: &[Entry], since: Option<u64>) -> Str
 }
 
 /// What `proofkin standin queue` prints for the profile `profile`: how many questions wait
-/// for the owner, each of them, and how to mark one done.
+/// for the owner, each of them, how to answer one, and how to mark one done.
 pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
     let mut text = match entries.len() {
         0 => return format!("profile '{profile}': no questions wait for you\n"),
@@ -553,7 +668,10 @@ pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
         text.push_str(&entry.describe());
     }
     text.push_str(&format!(
-        "\nOnce you have answered one: proofkin standin queue done <id> --profile {profile}\n"
+        "\nTo answer one, sending your answer to the asker, saving it to a topic, or both: \
+         proofkin standin queue answer <id> --text TEXT [--send] [--save-to TOPIC] --profile \
+         {profile}\nOnce you have answered one yourself: proofkin standin queue done <id> \
+         --profile {profile}\n"
     ));
     text
 }

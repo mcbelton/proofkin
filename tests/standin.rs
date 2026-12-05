@@ -1487,7 +1487,7 @@ fn queue_lists_taken_messages_until_queue_done_marks_them() {
         "  question  \"When is the offsite?\"\n",
         "  decision  take-message (rule 6)\n",
         "Alice Smith is out. I've saved your question for them.\n",
-        "\nOnce you have answered one: proofkin standin queue done <id> --profile alice\n",
+        "\nOnce you have answered one yourself: proofkin standin queue done <id> --profile alice\n",
     ] {
         assert!(waiting.contains(part), "{part:?} isn't in:\n{waiting}");
     }
@@ -1520,6 +1520,99 @@ fn queue_lists_taken_messages_until_queue_done_marks_them() {
     assert!(error.contains(&why), "{error}");
     let error = refused(home, &["queue", "done"]);
     assert!(error.contains("<ID>"), "{error}");
+}
+
+/// `queue answer <id> --text TEXT --save-to TOPIC` adds the question and alice's answer to
+/// the knowledge of the stand-in topic as an FAQ entry, answered by Alice Smith on the day,
+/// marks the question done (it leaves the queue) and logs the answer with where it was saved.
+/// It refuses an answer without --text, one with neither --send nor --save-to, a topic the
+/// stand-in doesn't have and a question that no longer waits, changing nothing.
+#[test]
+fn queue_answer_saves_the_answer_to_a_topic_as_an_faq_entry_and_marks_it_done() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let sam = "Sam Smith <sam@fabrikam.com>";
+    let first = logged(home, sam, "Who approves the payments release?", DAY);
+    let second = logged(home, sam, "When is the offsite?", 2 * DAY);
+    let profile = proofkin::Profile::open_in(&home.join("profiles"), "alice").unwrap();
+    let knowledge = || {
+        let kb = profile.knowledge();
+        kb.read_if_exists("payments-release").unwrap().unwrap()
+    };
+    let log_path = profile.standin_log_path();
+    let (log_before, kb_before) = (std::fs::read(&log_path).unwrap(), knowledge());
+    let id = second.id.as_str();
+    for (args, why) in [
+        (vec!["queue", "answer", id], "give your answer with --text"),
+        (
+            vec!["queue", "answer", id, "--text", "Dana does."],
+            "send it to the asker, save it to a topic, or both",
+        ),
+        (
+            vec![
+                "queue",
+                "answer",
+                id,
+                "--text",
+                "Dana does.",
+                "--save-to",
+                "billing",
+            ],
+            "the stand-in has no topic 'billing' (it has payments-release)",
+        ),
+    ] {
+        let error = refused(home, &args);
+        assert!(error.contains(why), "{args:?}: {error}");
+    }
+    assert_eq!(std::fs::read(&log_path).unwrap(), log_before);
+    assert_eq!(knowledge(), kb_before);
+
+    let id = first.id.as_str();
+    let answer = "Dana approves it, by the Wednesday before.";
+    let args = [
+        "queue",
+        "answer",
+        id,
+        "--text",
+        answer,
+        "--save-to",
+        "Payments-Release",
+    ];
+    let day_before = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let said = standin(home, &args);
+    assert_eq!(
+        said,
+        format!(
+            "Saved your answer to the topic payments-release as an FAQ entry, in the knowledge \
+             base topic payments-release: the stand-in answers from it from now on.\nThe \
+             question {id} is done: it no longer waits for you.\n"
+        )
+    );
+    let saved = knowledge();
+    let faq = |day: &str| {
+        format!(
+            "{}\n\n## FAQ: Who approves the payments release?\n\n{answer}\n\nAnswered by Alice \
+             Smith on {day}.\n",
+            kb_before.trim_end()
+        )
+    };
+    let day_after = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    assert!(
+        saved == faq(&day_before) || saved == faq(&day_after),
+        "{saved}"
+    );
+    let waiting = standin(home, &["queue"]);
+    assert!(!waiting.contains(id), "{waiting}");
+    assert!(waiting.contains(&second.id), "{waiting}");
+    let log = standin(home, &["log"]);
+    let in_log = "saved to the topic payments-release (knowledge base topic payments-release) \
+                  as an FAQ entry";
+    assert!(log.contains(in_log), "{log}");
+    assert!(log.contains(&format!("\"{answer}\"")), "{log}");
+
+    let error = refused(home, &args);
+    assert!(error.contains("no longer waits for you"), "{error}");
 }
 
 /// `log` lists the questions in the stand-in's log, oldest first: each with its ID and when

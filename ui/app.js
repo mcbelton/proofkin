@@ -7821,7 +7821,8 @@ function init() {
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog",
-    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog"]) guardDialog($(id));
+    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
+    "#standin-answer-dialog"]) guardDialog($(id));
   initDevelop();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();

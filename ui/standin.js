@@ -1,7 +1,8 @@
 // Proofkin web UI: the Stand-in card (docs/stand-in.md). It shows whether the stand-in is on,
 // when you count as away and whether you are now, and the label its replies carry; the
-// questions it took a message for, which wait for you until you mark them done, with their
-// count by the card's title; and its log, newest first, by the kind of decision. Its dialog
+// questions it took a message for, which wait for you until you answer them (sending your
+// answer to the asker, saving it to a topic as an FAQ entry, or both) or mark them done, with
+// their count by the card's title; and its log, newest first, by the kind of decision. Its dialog
 // changes every setting `proofkin standin` changes, through /api/standin, with each error
 // next to the field the server names, and tries a question as `proofkin standin ask` does,
 // keeping nothing. Uses app.js helpers: $, el, api, toast, stamp, confirmDialog and
@@ -206,9 +207,10 @@ function standinClearErrors(form) {
 }
 
 /// Shows `err` next to the field it names, in the server's words, and moves focus there;
-/// an error that names no field of `form` shows in `formError`.
-function standinShowError(form, err, formError) {
-  const id = standinFieldId(err.body?.field);
+/// an error that names no field of `form` shows in `formError`. `fields` maps the server's
+/// field names to the form's controls, when they aren't the settings' (STANDIN_FIELDS).
+function standinShowError(form, err, formError, fields = null) {
+  const id = fields ? fields[err.body?.field] ?? null : standinFieldId(err.body?.field);
   const target = id ? document.getElementById(id) : null;
   if (!target || !form.contains(target)) {
     $(formError).textContent = err.message;
@@ -716,10 +718,12 @@ async function loadStandinLog() {
     read("/api/standin/log", "#standin-log-error", "log"),
   ]);
   if (queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue)) {
-    const focused = document.activeElement?.closest?.("#standin-queue li")?.dataset.id;
+    const active = document.activeElement;
+    const focused = active?.closest?.("#standin-queue li")?.dataset.id;
+    const which = active?.matches?.(".standin-answer") ? ".standin-answer" : ".standin-done";
     standinState.queue = queue.queue;
     renderStandinQueue();
-    if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] button`)?.focus();
+    if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] ${which}`)?.focus();
   }
   if (digest && JSON.stringify(digest) !== JSON.stringify(standinState.digest)) {
     standinState.digest = digest;
@@ -754,9 +758,16 @@ function renderStandinQueue() {
   const queue = standinState.queue ?? [];
   const items = queue.map((entry) => {
     const asked = stamp(entry.at_ms);
+    const who = entry.asker.name || entry.asker.id;
+    const answer = el("button", {
+      type: "button", class: "btn small standin-answer",
+      "aria-label": `Answer ${who}'s question, asked ${asked}`,
+      text: "Answer…",
+    });
+    answer.addEventListener("click", () => openStandinAnswer(entry, answer));
     const done = el("button", {
-      type: "button", class: "btn small",
-      "aria-label": `Done: ${entry.asker.name || entry.asker.id}'s question, asked ${asked}`,
+      type: "button", class: "btn small standin-done",
+      "aria-label": `Done: ${who}'s question, asked ${asked}`,
       text: "Done",
     });
     done.addEventListener("click", () => standinDone(entry, done));
@@ -767,11 +778,12 @@ function renderStandinQueue() {
       entry.posting?.result === "failed"
         ? el("p", { class: "muted small", text: `The stand-in's reply wasn't posted, and isn't retried: ${entry.posting.error}` })
         : null,
-      done);
+      standinAnswers(entry),
+      el("div", { class: "standin-entry-actions" }, answer, done));
   });
   $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
     class: "empty muted small",
-    text: "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you mark it done.",
+    text: "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you answer it or mark it done.",
   })]));
   renderStandinCount();
 }
@@ -904,7 +916,27 @@ function standinLogItem(entry, data) {
       ? el("div", { class: "small" }, el("p", { class: "muted", text: "Why:" }),
         el("ol", { class: "plain-list" }, ...reasons.map((reason) => el("li", { text: reason }))))
       : el("p", { class: "small" }, el("span", { class: "muted", text: "Why: " }), reasons[0]),
+    standinAnswers(entry),
     standinStatus(entry, data));
+}
+
+/// The answers the owner wrote to `entry` from the queue, oldest first: each as written, when,
+/// whether it was sent to the asker and the topic it was saved to. None when there are none.
+function standinAnswers(entry) {
+  const answers = entry.answers ?? [];
+  if (!answers.length) return null;
+  return el("div", { class: "standin-answers small" },
+    el("p", { class: "muted", text: answers.length > 1 ? "Your answers:" : "Your answer:" }),
+    ...answers.flatMap((answer) => {
+      const notes = [`Written ${stamp(answer.at_ms)}`];
+      if (answer.sent?.result === "posted") notes.push(`sent to the asker ${stamp(answer.sent.at * 1000)}`);
+      if (answer.sent?.result === "failed") notes.push(`not sent ${stamp(answer.sent.at * 1000)}: ${answer.sent.error}`);
+      if (answer.saved) notes.push(`saved to the topic ${answer.saved.topic} as an FAQ entry`);
+      return [
+        el("p", { class: "standin-reply", text: answer.text }),
+        el("p", { class: "muted", text: `${notes.join(", ")}.` }),
+      ];
+    }));
 }
 
 function renderStandinLog() {
@@ -926,7 +958,7 @@ function renderStandinLog() {
 /// says when. Focus goes to the next question's Done button, or to the queue once it is empty.
 async function standinDone(entry, button) {
   $("#standin-queue-error").textContent = "";
-  const at = [...document.querySelectorAll("#standin-queue button")].indexOf(button);
+  const at = [...document.querySelectorAll("#standin-queue .standin-done")].indexOf(button);
   let answer;
   try {
     answer = await standinBusy(button, "Marking done…", () =>
@@ -937,15 +969,126 @@ async function standinDone(entry, button) {
     return;
   }
   standinState.queue = answer.queue;
-  if (standinState.log) {
-    const log = standinState.log.log.map((e) => (e.id === answer.done.id ? answer.done : e));
-    standinState.log = { ...standinState.log, log };
-  }
+  standinLogReplace(answer.done);
   renderStandinQueue();
   renderStandinLog();
-  const left = [...document.querySelectorAll("#standin-queue button")];
+  const left = [...document.querySelectorAll("#standin-queue .standin-done")];
   (left[Math.min(at, left.length - 1)] ?? $("#standin-queue")).focus();
   toast(`Marked done: ${standinAsker(entry)}'s question`);
+}
+
+/// Puts `changed` in the log in place of the entry with its ID.
+function standinLogReplace(changed) {
+  if (!standinState.log) return;
+  const log = standinState.log.log.map((e) => (e.id === changed.id ? changed : e));
+  standinState.log = { ...standinState.log, log };
+}
+
+// ---------- answering a question from the queue ----------
+
+// The control each field the server names in an answer's error belongs to.
+const STANDIN_ANSWER_FIELDS = {
+  text: "standin-answer-text",
+  send: "standin-answer-send",
+  topic: "standin-answer-topic",
+};
+
+// The question the answer dialog answers, the button that opened it, and where focus goes
+// once the dialog closes after answering.
+const standinAnswering = { entry: null, opener: null, after: null };
+
+/// Whether `entry` was asked in a Teams chat the log can quote the question in, so the
+/// owner's answer can be sent there (the server decides; this only says so up front).
+function standinSendable(entry) {
+  return entry.where.startsWith("19:") && Boolean(entry.question_id);
+}
+
+/// Opens the answer dialog for `entry`, from `opener`: the question quoted, Send to asker
+/// ticked when it can be sent, and the topics to save to, the question's own topic first.
+function openStandinAnswer(entry, opener) {
+  standinAnswering.entry = entry;
+  standinAnswering.opener = opener;
+  standinAnswering.after = null;
+  const form = $("#standin-answer-form");
+  standinClearErrors(form);
+  $("#standin-answer-error").textContent = "";
+  $("#standin-answer-h").textContent = `Answer ${entry.asker.name || entry.asker.id}`;
+  $("#standin-answer-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${entry.where}:`;
+  $("#standin-answer-question").textContent = entry.question;
+  $("#standin-answer-text").value = "";
+  const send = $("#standin-answer-send");
+  const sendable = standinSendable(entry);
+  send.checked = sendable;
+  send.disabled = !sendable;
+  $("#standin-answer-send-hint").textContent = sendable
+    ? "Posts your answer in their Teams chat as you, quoting their question, without the stand-in's AI label."
+    : `It was asked in ${entry.where}, not in a Teams chat the stand-in can quote it in, so it can't be sent from here: answer them there yourself, or save it to a topic.`;
+  const topics = (standinState.info?.topics ?? []).map((t) => t.name);
+  const save = $("#standin-answer-save");
+  save.checked = false;
+  save.disabled = !topics.length;
+  $("#standin-answer-save-hint").textContent = topics.length
+    ? "Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time."
+    : "The stand-in has no topics yet: add one in Set up…, under Topics, to save answers to it.";
+  const first = topics.includes(entry.topic) ? entry.topic : topics[0];
+  $("#standin-answer-topic").replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
+  if (first) $("#standin-answer-topic").value = first;
+  standinAnswerShow();
+  $("#standin-answer-dialog").showModal();
+  $("#standin-answer-text").focus();
+}
+
+/// Shows the topic picker only while Save to topic is ticked, and names the primary button
+/// for what it does.
+function standinAnswerShow() {
+  const send = $("#standin-answer-send").checked;
+  const save = $("#standin-answer-save").checked;
+  $("#standin-answer-topic-field").hidden = !save;
+  $("#standin-answer-submit").textContent = send && save ? "Send and save" : save ? "Save to topic" : "Send to asker";
+}
+
+/// Sends the answer to the asker, saves it to the topic, or both, as ticked. Errors show by
+/// the field the server names, keeping what was typed; a send that failed is in the log too.
+async function standinAnswer() {
+  const entry = standinAnswering.entry;
+  if (!entry) return;
+  const form = $("#standin-answer-form");
+  standinClearErrors(form);
+  $("#standin-answer-error").textContent = "";
+  const send = $("#standin-answer-send").checked;
+  const save = $("#standin-answer-save").checked;
+  const body = { text: $("#standin-answer-text").value, send, topic: save ? $("#standin-answer-topic").value : null };
+  let answer;
+  try {
+    answer = await standinBusy($("#standin-answer-submit"), send ? "Sending…" : "Saving…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/answer`, { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    standinShowError(form, err, "#standin-answer-error", STANDIN_ANSWER_FIELDS);
+    // A send that failed is logged, with the answer, and the question still waits.
+    if (err.body?.field === "send") loadStandinLog();
+    return;
+  }
+  const at = [...document.querySelectorAll("#standin-queue .standin-answer")].indexOf(standinAnswerOpener());
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.answered);
+  renderStandinQueue();
+  renderStandinLog();
+  const left = [...document.querySelectorAll("#standin-queue .standin-answer")];
+  standinAnswering.after = left[Math.min(at, left.length - 1)] ?? $("#standin-queue");
+  $("#standin-answer-dialog").close();
+  const who = entry.asker.name || entry.asker.id;
+  const topic = body.topic ? `the topic ${body.topic}` : "";
+  toast(send && save ? `Sent your answer to ${who} and saved it to ${topic}`
+    : send ? `Sent your answer to ${who}` : `Saved your answer to ${topic}`);
+}
+
+/// The Answer… button of the question being answered: the one that opened the dialog, or
+/// the same question's once the queue was shown again.
+function standinAnswerOpener() {
+  const { entry, opener } = standinAnswering;
+  if (opener?.isConnected) return opener;
+  if (!entry) return null;
+  return document.querySelector(`#standin-queue li[data-id="${CSS.escape(entry.id)}"] .standin-answer`);
 }
 
 // ---------- the card's toggle ----------
@@ -1016,5 +1159,16 @@ async function standinToggle() {
     standinState.logShown += STANDIN_LOG_PAGE;
     renderStandinLog();
     if ($("#standin-log-more").hidden) $("#standin-log").focus();
+  });
+  const answering = $("#standin-answer-dialog");
+  $("#standin-answer-cancel").addEventListener("click", () => $("#standin-answer-dialog").close());
+  $("#standin-answer-send").addEventListener("change", standinAnswerShow);
+  $("#standin-answer-save").addEventListener("change", standinAnswerShow);
+  submit("#standin-answer-form", standinAnswer);
+  answering.addEventListener("close", () => {
+    (standinAnswering.after ?? standinAnswerOpener() ?? $("#standin-queue")).focus();
+    standinAnswering.entry = null;
+    standinAnswering.opener = null;
+    standinAnswering.after = null;
   });
 })();

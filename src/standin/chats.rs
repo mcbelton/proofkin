@@ -21,8 +21,10 @@
 //! that posts nothing (see [`log::record_dry_run`]). Once the owner turns them on (`proofkin
 //! standin teams replies on`), each answer or take-a-message reply is logged first, so the
 //! limits count it across restarts, then posted once with [`post_reply`], the only code that
-//! posts, quoting the question in its chat, and the result logged (see
-//! [`log::record_posting`]). Nothing is posted once the stand-in is off or the owner is back,
+//! posts the stand-in's replies, quoting the question in its chat, and the result logged (see
+//! [`log::record_posting`]). The owner's own answers from the queue are posted the same way,
+//! without the label, by [`super::answers`]. Nothing is posted once the stand-in is off or the
+//! owner is back,
 //! or without a stand-in agent release that passed its evals or a known owner tenant. Replies
 //! to outside askers also need Outlook automatic replies set to allow everyone. A reply that
 //! wasn't posted is never retried: it waits in the owner's queue. A post the tenant refuses
@@ -463,28 +465,63 @@ impl NotPosted {
 /// a chat, quoting the question, with Work IQ's `do_action`
 /// `/chats/{chatId}/messages/replyWithQuote`; in a watched channel, in the question's thread,
 /// with `create_entity` `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`
-/// (see [`channels::reply_in_thread`]). The only code that posts in Teams, and only a
-/// [`Reply`], which carries the label (see [`StandIn::reply`]), in plain text, where the
-/// question was asked. It is sent once and never retried. Returns the posted message's ID;
-/// Work IQ's answer is never kept otherwise.
+/// (see [`channels::reply_in_thread`]). The only code that posts the stand-in's replies in
+/// Teams, and only a [`Reply`], which carries the label (see [`StandIn::reply`]), in plain
+/// text, where the question was asked. It is sent once and never retried. Returns the posted
+/// message's ID; Work IQ's answer is never kept otherwise.
 pub async fn post_reply(
     client: Option<&Client>,
     asked: &Asked,
     reply: &Reply,
 ) -> Result<String, NotPosted> {
-    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
-    let change = match &asked.thread {
-        Some(thread) => channels::reply_in_thread(&asked.chat, thread, reply.text())
-            .ok_or(NotPosted::of(Failure::Failed))?,
-        None => {
-            check_chat_id(&asked.chat).map_err(|_| NotPosted::of(Failure::Failed))?;
-            reply_with_quote(asked, reply)
-        }
-    };
-    changes::check(&change).map_err(|_| NotPosted::of(Failure::Failed))?;
     let context = CallContext::local(Purpose::StandIn);
+    let Some(thread) = &asked.thread else {
+        return post_quoting(client, &context, &asked.chat, &asked.id, reply.text()).await;
+    };
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let change = channels::reply_in_thread(&asked.chat, thread, reply.text())
+        .ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, &context, &change).await
+}
+
+/// Posts the owner's own answer `text` in the chat `chat`, quoting the question `message`
+/// there, as [`post_reply`] posts a reply, but as a command the owner gives (on the profile's
+/// budget) and without the stand-in's label: these are the owner's words (see
+/// [`super::answers`]). Returns the posted message's ID.
+pub(super) async fn post_owner_answer(
+    client: Option<&Client>,
+    chat: &str,
+    message: &str,
+    text: &str,
+) -> Result<String, NotPosted> {
+    post_quoting(client, &CallContext::command(), chat, message, text).await
+}
+
+/// Posts `text` in the chat `chat`, quoting its message `message`, with Work IQ's `do_action`
+/// `/chats/{chatId}/messages/replyWithQuote` through `client`, in `context`. It is sent once
+/// and never retried. Returns the posted message's ID.
+async fn post_quoting(
+    client: Option<&Client>,
+    context: &CallContext,
+    chat: &str,
+    message: &str,
+    text: &str,
+) -> Result<String, NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    check_chat_id(chat).map_err(|_| NotPosted::of(Failure::Failed))?;
+    let change = reply_with_quote(chat, message, text);
+    post_change(client, context, &change).await
+}
+
+/// Validates and sends a reply change once, returning the posted message's ID.
+async fn post_change(
+    client: &Client,
+    context: &CallContext,
+    change: &Change,
+) -> Result<String, NotPosted> {
+    changes::check(change).map_err(|_| NotPosted::of(Failure::Failed))?;
     let result = client
-        .call_tool_in(&context, &change.tool, change.arguments())
+        .call_tool_in(context, &change.tool, change.arguments())
         .await
         .map_err(|e| {
             let uncertain = e
@@ -511,15 +548,15 @@ pub async fn post_reply(
     Ok(id.map_or_else(|| NO_ID.to_owned(), str::to_owned))
 }
 
-/// The `do_action` call that posts `reply` in the chat of the question `asked`, quoting it,
+/// The `do_action` call that posts `text` in the chat `chat`, quoting its message `message`,
 /// in plain text.
-fn reply_with_quote(asked: &Asked, reply: &Reply) -> Change {
+fn reply_with_quote(chat: &str, message: &str, text: &str) -> Change {
     Change {
         tool: changes::ACTION_TOOL.to_owned(),
-        path: format!("/chats/{}/messages/replyWithQuote", asked.chat),
+        path: format!("/chats/{chat}/messages/replyWithQuote"),
         body: Some(json!({
-            "messageIds": [asked.id],
-            "replyMessage": { "body": { "contentType": "text", "content": reply.text() } },
+            "messageIds": [message],
+            "replyMessage": { "body": { "contentType": "text", "content": text } },
         })),
         if_match: None,
     }

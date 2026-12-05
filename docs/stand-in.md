@@ -294,15 +294,6 @@ is still its own. The owner gets a digest, built from the log alone, without the
   owner's own address, it has the full detail. In a Teams chat, which may have other members,
   it has only the counts and a pointer to the web UI.
 
-The digest shows every question, what it answered and from which sources, and what's waiting,
-and says when the stand-in's Work IQ budget was spent and when the agent wasn't running to
-answer (from the poll times, see
-[What `proofkin standin show` says](#what-proofkin-standin-show-says)). The owner answers queued questions,
-marks them done (`proofkin standin queue done <id>`, or **Done** in the web UI's **Stand-in**
-card), and can save an answer to the topic so
-the stand-in knows it next time ([#842](https://github.com/mcbelton/proofkin/issues/842), phase
-3). Optionally (`proofkin standin digest daily on`), the digest is also built daily.
-
 The agent watches for the end of an away period once a minute while it runs
 ([#840](https://github.com/mcbelton/proofkin/issues/840)). An away period starts when the
 stand-in is on and the owner away (with `away auto`, at the start of the automatic replies'
@@ -317,7 +308,8 @@ the machine slept. The digest of the period holds:
 - each taken message from the period that still waits in the queue;
 - the replies whose post failed (never retried);
 - the times the agent wasn't running when polls were due (its machine off or asleep), from the
-  poll times, and a poll overdue now;
+  poll times (see [What `proofkin standin show` says](#what-proofkin-standin-show-says)),
+  and a poll overdue now;
 - the days the stand-in's Work IQ budget was spent (from the audit file's refused stand-in
   calls).
 
@@ -325,13 +317,49 @@ It is sent at most once through the sign-off notice setting, as the profile is s
 mail's subject has only the counts. The agent saves the attempt before sending; if that save
 fails, it logs the error and doesn't send. An interrupted or failed delivery is shown and not
 retried; a failed send records only its kind (never what Work IQ said). The agent logs where
-each digest went, never a question. With `digest daily on`, it also sends one each morning, at
-the start of the owner's working hours on a working day (read with `fetch /me/mailboxSettings`
-once a day; Monday to Friday from 08:00 while they can't be read), while the owner is away: it
-covers the time since the last one, and lists every taken message of the period that still
-waits. `proofkin standin digest` and the web
-UI's **Stand-in** card show the period in progress so far, else the last one (`--since` for
-another time), and where the last digest went.
+each digest went, never a question. With `proofkin standin digest daily on`, it also sends one
+each morning, at the start of the owner's working hours on a working day (read with `fetch
+/me/mailboxSettings` once a day; Monday to Friday from 08:00 while they can't be read), while
+the owner is away: it covers the time since the last one, and lists every taken message of
+the period that still waits. `proofkin standin digest` and the web UI's **Stand-in** card show
+the period in progress so far, else the last one (`--since` for another time), and where the
+last digest went.
+
+### Answering from the queue
+
+The owner can mark a queued question done (`proofkin standin queue done <id>`, or **Done** in
+the web UI's **Stand-in** card), or answer it
+([#842](https://github.com/mcbelton/proofkin/issues/842)) with `proofkin standin queue answer
+<id> --text "<answer>"` and `--send`, `--save-to <topic>` or both, or **Answer…** on the card:
+
+- **Send to asker** posts the owner's answer in the question's own Teams chat as the owner,
+  through the same Work IQ action as the stand-in's replies
+  ([#838](https://github.com/mcbelton/proofkin/issues/838)): `do_action
+  /chats/{chatId}/messages/replyWithQuote`, quoting the question's message, in plain text.
+  It is the owner's own words, so it carries no AI label, and it is sent whether Teams
+  replies are on or off, through the owner's Work IQ account and its daily budget, not the
+  stand-in's. A question asked by a peer, or one logged without its Teams message, can't be
+  sent: the owner answers it there, or only saves it.
+- **Save to topic** appends the question and answer to the first knowledge base topic of the
+  chosen stand-in topic as an FAQ entry, which the stand-in answers from from then on:
+
+  ```markdown
+  ## FAQ: When does the payments release ship?
+
+  On Friday, after the review.
+
+  Answered by Alice Smith on 2027-01-15.
+  ```
+
+  The name is the owner's Work IQ display name (or the profile's name), and the entry goes
+  through the knowledge base like any edit, so it is redacted the same way.
+
+Either one marks the question done. Every answer goes into the question's log entry: when, the
+text, whether it was posted (with the message's ID) or failed and why, and the topic it was
+saved to; `proofkin standin log` shows it. Nothing changes when the answer is refused (a
+question not in the queue, an empty answer, neither send nor save, a send that can't go to a
+Teams chat, or a topic the stand-in doesn't have). A send that fails saves nothing and leaves
+the question waiting, with the failure in the log, so the owner can try again.
 
 ## Configuration
 
@@ -489,6 +517,7 @@ Each command below follows `proofkin standin`:
 | `model <model>\|default` | Sets the model that routes questions and answers them, which the profile must allow, or goes back to the profile's default model. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
 | `queue` | Lists the questions waiting for the owner: the taken messages not marked done, for at most 90 days. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `queue done <id>` | Marks a waiting question done: it leaves the queue and stays in the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
+| `queue answer <id> --text "<answer>" [--send] [--save-to <topic>]` | Answers a waiting question: `--send` posts the answer in the asker's Teams chat as the owner, quoting the question, with no label; `--save-to` adds it to the topic's knowledge as an FAQ entry. Either marks it done. See [Answering from the queue](#answering-from-the-queue). | [#842](https://github.com/mcbelton/proofkin/issues/842) |
 | `log [--since <duration>]` | Shows the log, with `--since` only the questions asked within that time. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `retention <duration>` | Sets how long the log is kept, in whole days from `1d` to `90d` (30 days by default). | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `agent <name>` | Sets the stand-in agent, whose active release must have passed the stand-in template's evals; `default` goes back to the built-in instructions. `show` names the agent and its release. Teams replies need one. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
@@ -506,7 +535,9 @@ Peers and agents ask the stand-in with the MCP tool `ask_standin`, an A2A skill,
 identified by their peer name. The web UI's **Stand-in** card sets the same fields, and its
 try-it box judges a question like `standin ask`
 ([#832](https://github.com/mcbelton/proofkin/issues/832)); it shows the queue, with **Done**
-for `queue done`, and the log, newest first and filterable by kind
+for `queue done` and **Answer…** for `queue answer`
+([#842](https://github.com/mcbelton/proofkin/issues/842)), and the log, newest first and
+filterable by kind
 ([#833](https://github.com/mcbelton/proofkin/issues/833)).
 
 ## Components and data flow
@@ -1007,6 +1038,20 @@ What the unit tests prove:
   `log_lists_the_questions_with_secrets_redacted_and_since_filters_them`,
   `retention_sets_how_long_the_log_keeps_questions_and_older_ones_are_removed` and
   `ask_keeps_nothing_and_counts_toward_no_limit` in `tests/standin.rs`;
+- that the owner's answer from the queue is posted in the asker's Teams chat, quoting the
+  question and with no label, and that a saved FAQ entry is used by the next answer from its
+  topic ([#842](https://github.com/mcbelton/proofkin/issues/842)), with a fake Work IQ and a
+  fake model. The claim STAND-ANSWER names these tests:
+  `send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label`,
+  `a_saved_answer_is_used_by_the_next_answer_from_its_topic`,
+  `an_answer_that_cannot_be_sent_or_saved_as_asked_is_refused_changing_nothing` and
+  `a_failed_send_is_logged_saves_nothing_and_the_question_still_waits` in
+  `src/standin/answers.rs`,
+  `queue_answer_saves_the_answer_to_a_topic_as_an_faq_entry_and_marks_it_done` in
+  `tests/standin.rs`, and
+  `the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_saving_it` and
+  `the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it` in
+  `tests/ui.rs` (the fake Work IQ CLI);
 - that peers and agents are identified by their peer name, and count toward the per-asker
   limit ([#834](https://github.com/mcbelton/proofkin/issues/834));
 - away detection: each status and schedule (before, during and after it), the end date in the
