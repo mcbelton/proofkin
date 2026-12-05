@@ -7844,6 +7844,19 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         executor.clone().map(|e| e as Arc<dyn Executor>),
     )?;
     proofkin::standin::away::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // The Teams chat watcher's dry run: it decides on each question it finds and logs it in
+    // the stand-in's log, posting nothing; the agent's log never shows a question's text.
+    let standin_log: proofkin::standin::away::Log = Arc::new(|line: &str| println!("{line}"));
+    proofkin::standin::chats::spawn(
+        &profile,
+        standin_log.clone(),
+        Arc::new(proofkin::standin::chats::Decider::new(
+            &profile,
+            executor.clone().map(|e| e as Arc<dyn Executor>),
+            args.bridge.path(),
+            standin_log,
+        )),
+    );
     // The stand-in's log keeps questions for its retention period only: pruned now, then
     // once a day while the agent runs.
     tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));

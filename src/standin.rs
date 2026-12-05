@@ -22,7 +22,9 @@
 //! Teams side comes with later items. Fields this version doesn't know (`channels`,
 //! `status_message`, and those inside `topics`, `audience`, `escalation` and `limits`) are kept
 //! as they are when the file changes. With `away auto`, the owner counts as away while their
-//! Outlook automatic replies are on, as the agent reads them (see [`away`]).
+//! Outlook automatic replies are on, as the agent reads them (see [`away`]). While the owner is
+//! away, the agent polls their Teams chats for the questions to them, as a dry run that
+//! decides and posts nothing yet (see [`chats`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +48,7 @@ use crate::trust::{M365Grant, M365GrantError};
 use crate::workiq::content::UNKNOWN;
 
 pub mod away;
+pub mod chats;
 pub mod log;
 pub mod peers;
 
@@ -975,12 +978,16 @@ impl StandIn {
 
     /// Loads the configuration at `path`, changes it with `change` and saves it, holding its
     /// lock, so changes from separate processes never overwrite each other. Returns it as
-    /// saved; when `change` fails, nothing is saved.
+    /// saved; when `change` fails, nothing is saved. A change that leaves the stand-in off
+    /// deletes the Teams chat watcher's checkpoints (see [`chats`]).
     pub fn update(path: &Path, change: impl FnOnce(&mut StandIn) -> Result<()>) -> Result<Self> {
         let _lock = crate::store::FileLock::acquire(path)?;
         let mut standin = Self::load(path)?;
         change(&mut standin)?;
         standin.save(path)?;
+        if !standin.enabled {
+            chats::forget(&path.with_file_name(chats::FILE))?;
+        }
         Ok(standin)
     }
 
@@ -1785,7 +1792,8 @@ pub struct Judgment {
     /// The decision.
     pub decision: Decision,
     /// The rule that decided it, 1 to 8, as docs/stand-in.md numbers them: 8 too for what
-    /// the model decides, after rule 8 left the question to it.
+    /// the model decides, after rule 8 left the question to it; 0 for a Teams message the
+    /// owner had read, which the stand-in skips before the rules.
     pub rule: u8,
     /// Why, in words: the last of its reasons.
     pub reason: String,

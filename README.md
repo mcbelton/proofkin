@@ -4683,6 +4683,38 @@ your page: nothing of the log goes to peers.
   and `show` says whether you count as away, why and until when. These reads count toward the
   stand-in's own daily Work IQ budget (600 calls), not the profile's. `away on` and
   `away off` override the automatic replies, and nothing is read then.
+- **Teams chats (a dry run for now).** While the stand-in is on and you are away, the agent
+  polls your Teams chats through Work IQ for questions to you and decides on each, but posts
+  nothing yet: it logs how many it found ("stand-in: found 3 new questions to you in your
+  Teams chats ... (a dry run: nothing is posted)"), never what they say. It fetches
+  `/me/chats?$expand=lastMessagePreview` every 2 minutes in your working hours (from your
+  Outlook settings, in the machine's time zone) and every 15 minutes outside them; the chats
+  whose last message is newer than the agent's checkpoint for them (the start of your
+  absence at first) and that you haven't read have their messages fetched in one batched
+  fetch. A question is a new message from someone else: any in a 1:1 chat, and in a group or
+  meeting chat only one that @mentions you; never yours, a bot's, a deleted one, a system
+  event or a stand-in's (one starting with a label that says it is an AI), and never one
+  you have read. A poll makes at most 5 fetches, following further pages, and logs what it
+  left for later. The calls count toward the stand-in's own daily Work IQ budget; when it is
+  used up, polling pauses until midnight. A failed or throttled (HTTP 429) poll is logged as
+  skipped ("stand-in: skipped polling your Teams chats: ...; the next poll is at ...") and
+  the next one waits longer, up to an hour, and at least as long as Work IQ asks. The
+  checkpoints, in the profile's owner-only `standin-chats.json`, keep only chat IDs and
+  times: no message, sender or name. They are deleted when you are back and by
+  `proofkin standin off`.
+  Each question goes through the same rules and model answer as any other (see "A question
+  arrives" in docs/stand-in.md), and its decision goes into the stand-in's log
+  (`proofkin standin log`) with the message's ID; a reply shows there as "dry run: would
+  reply, nothing was posted", and counts toward the limits as a posted one would. A
+  question you had already read is logged as a skip (rule 0) without the model being asked.
+  The asker is the sender's Teams user ID, in their tenant; your organization is your Work IQ
+  account's tenant, so a guest from another tenant gets the take-a-message reply, and the
+  message waits in `proofkin standin queue`. Allow and deny lists match Teams senders by
+  their Teams user ID, not their address. The agent's log shows only the decision ("stand-in:
+  decided on a question to you in a Teams chat: answer (rule 8); dry run: would reply,
+  nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
+  is decided once, across polls and agent restarts: if the agent stops part-way, the next
+  poll reads the messages again and decides only those the log doesn't have yet.
 - **When a read fails** (Work IQ can't be reached, refuses the call, or answers something
   Proofkin can't read), what was last read still holds, for up to an hour after that read:
   `show` says since when reads fail, why, and until when it holds, and the agent logs it. After

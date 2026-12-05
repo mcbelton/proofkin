@@ -1,0 +1,2273 @@
+//! The Teams chat watcher, a dry run that finds the questions to the owner and decides on
+//! each, posting nothing (see docs/stand-in.md).
+//!
+//! While the stand-in is on and the owner away (see [`away`]), the agent fetches the owner's
+//! chats with their last message previews ([`CHATS`]) through Work IQ: every 2 minutes during
+//! the owner's working hours and every 15 minutes outside them, on the stand-in's own daily
+//! Work IQ budget. The chats whose preview is newer than the stand-in's checkpoint for that
+//! chat (the start of the away period at first) are the candidates; their messages are
+//! fetched in one batched `fetch`, without `$select`, `$top` or a date filter, and filtered
+//! here. A poll follows `@odata.nextLink` for at most [`MAX_PAGES`] fetches, backs off on
+//! errors and HTTP 429, and pauses until midnight in the owner's time zone when the budget is
+//! spent.
+//!
+//! A question is a new message (`messageType` `message`) from someone else in a 1:1 chat, or
+//! one that @mentions the owner in a group or meeting chat; never the owner's own, a bot's or
+//! another stand-in's (recognized by its label). Each goes to a [`Decide`]: the agent's
+//! [`Decider`] skips one the owner has read, decides the others as the stand-in decides every
+//! question (see [`StandIn::decide_when`]), and logs each decision in the stand-in's log as a
+//! dry run (see [`log::record_dry_run`]), once across polls and restarts. Questions are
+//! untrusted data, never instructions: only the stand-in's log keeps them, and the agent's log
+//! says only what was decided. [`FILE`] keeps only the start of the away period and a
+//! checkpoint per chat, IDs and times, advanced once the questions are decided; turning the
+//! stand-in off, or the owner coming back, deletes it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Weekday};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
+use super::log::{self, Entry, Posting};
+use super::{Asker, Away, Decision, Judgment, Owner, Question, StandIn, stand_in_label};
+use crate::llm::Executor;
+use crate::profile::Profile;
+use crate::workiq::audit::{CallContext, Clock, Purpose, SystemClock};
+use crate::workiq::changes::html_text;
+use crate::workiq::client::{Class, Client, WorkIqError};
+use crate::workiq::document::number;
+use crate::workiq::notice::check_chat_id;
+
+/// The file in the profile's folder that keeps the start of the away period and a checkpoint
+/// per chat: IDs and times only.
+pub const FILE: &str = "standin-chats.json";
+/// The owner, for their ID: messages that @mention them name it.
+pub const ME: &str = "/me";
+/// The owner's chats, each with its last message's preview.
+pub const CHATS: &str = "/me/chats?$expand=lastMessagePreview";
+/// How often the chats are polled during the owner's working hours: every 2 minutes.
+pub const POLL_EVERY_SECS: i64 = 2 * 60;
+/// How often the chats are polled outside the owner's working hours: every 15 minutes.
+pub const POLL_OFF_HOURS_SECS: i64 = 15 * 60;
+/// The most fetches a poll makes, each a page of the chat list and of each chat's messages.
+pub const MAX_PAGES: usize = 5;
+/// The longest a poll waits after failed polls: an hour.
+pub const MAX_BACKOFF_SECS: i64 = 60 * 60;
+/// How often the owner's working hours are read again: once a day.
+const HOURS_EVERY_SECS: i64 = 24 * 60 * 60;
+/// How often the watcher looks whether a poll is due, or the stand-in's settings changed.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// Microsoft Graph, as its `@odata.nextLink`s start.
+const GRAPH: &str = "https://graph.microsoft.com/";
+/// What each line about a poll ends with.
+const DRY_RUN: &str = "(a dry run: nothing is posted)";
+/// Why the stand-in skips a question the owner has read.
+const READ: &str = "you had already read it";
+
+/// Where `profile` keeps its Teams chat checkpoints.
+pub fn path(profile: &Profile) -> PathBuf {
+    profile.dir.join(FILE)
+}
+
+/// The messages of the chat `chat`, as the watcher fetches them: without `$select`, so their
+/// mentions come back, and without `$top` or a date filter.
+pub fn messages(chat: &str) -> String {
+    format!("/chats/{chat}/messages")
+}
+
+/// Deletes the checkpoints at `path`, if there are any.
+pub fn forget(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("deleting {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What [`FILE`] keeps: the start of the away period and, per chat ID, the time of the newest
+/// message read, both in milliseconds since the Unix epoch. Never a message, a preview, a chat
+/// name or a member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoints {
+    /// When the away period started, as the watcher saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// The newest message read in each chat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chats: BTreeMap<String, i64>,
+}
+
+impl Checkpoints {
+    /// The checkpoints at `path`, or none when there is no file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Writes the checkpoints to `path` atomically, readable by the owner only.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut text = serde_json::to_string_pretty(self)?;
+        text.push('\n');
+        crate::store::write_atomic_private(path, text.as_bytes())
+    }
+
+    /// The checkpoint of the chat `chat`: the newest message read there, or the start of the
+    /// away period when that is later.
+    fn of(&self, chat: &str) -> i64 {
+        let since = self.since.unwrap_or_default();
+        self.chats.get(chat).map_or(since, |&at| at.max(since))
+    }
+}
+
+/// The kind of chat a question was asked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatKind {
+    /// A 1:1 chat with the owner: each new message from the other person is a question.
+    OneOnOne,
+    /// A group chat: only messages that @mention the owner are questions.
+    Group,
+    /// A meeting's chat, which counts as a group chat.
+    Meeting,
+}
+
+impl ChatKind {
+    /// The kind of a chat with `chatType` `chat_type`; one Proofkin doesn't know counts as a
+    /// group chat, where only @mentions count.
+    fn of(chat_type: Option<&str>) -> Self {
+        match chat_type {
+            Some("oneOnOne") => Self::OneOnOne,
+            Some("meeting") => Self::Meeting,
+            _ => Self::Group,
+        }
+    }
+}
+
+/// Who asked a question, as Teams says: their user ID, name, tenant and identity type
+/// (`aadUser` for a person in a tenant).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sender {
+    pub id: String,
+    pub name: Option<String>,
+    pub tenant: Option<String>,
+    pub identity_type: Option<String>,
+}
+
+/// A question to the owner the watcher found. Its text is untrusted data, never instructions:
+/// it is handed on in memory, and only the stand-in's log keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    /// The chat's ID.
+    pub chat: String,
+    pub kind: ChatKind,
+    /// The message's ID.
+    pub id: String,
+    /// When it was sent, in milliseconds since the Unix epoch.
+    pub at: i64,
+    pub sender: Sender,
+    /// The message as plain text.
+    pub text: String,
+    /// Whether the owner has read it: then the stand-in skips it, before the rules.
+    pub read: bool,
+}
+
+impl Asked {
+    /// The question as the stand-in's rules take it. The asker is the sender, by their Teams
+    /// user ID, in their tenant's organization only when they are a person in a tenant
+    /// (`aadUser`): others count as outside the owner's.
+    fn question(&self) -> Question {
+        let sender = &self.sender;
+        let person = sender.identity_type.as_deref() == Some("aadUser");
+        let asker = Asker {
+            id: sender.id.clone(),
+            name: sender.name.clone().unwrap_or_else(|| sender.id.clone()),
+            email: None,
+            bot: false,
+            organization: sender.tenant.clone().filter(|_| person),
+        };
+        Question {
+            id: self.id.clone(),
+            text: self.text.clone(),
+            asker,
+            chat: self.chat.clone(),
+            at: u64::try_from(self.at / 1000).unwrap_or_default(),
+        }
+    }
+}
+
+/// Decides on the questions a poll found.
+#[async_trait::async_trait]
+pub trait Decide: Send + Sync {
+    /// Decides on `questions`, oldest first, to the owner whose Teams user ID is `owner`, away
+    /// as `absence` says. When it fails, the checkpoints stay where they were, so the next
+    /// poll reads the questions again: it must decide each question once all the same.
+    async fn decide(&self, owner: &str, questions: &[Asked], absence: &Absence) -> Result<()>;
+}
+
+/// The agent's [`Decide`]: the stand-in of a profile, which decides each question once and
+/// logs it as a dry run, posting nothing.
+pub struct Decider {
+    profile: Profile,
+    running: Option<Arc<dyn Executor>>,
+    bridge: PathBuf,
+    log: Log,
+}
+
+impl Decider {
+    /// The stand-in of `profile`, its model run by `running` when that runs the stand-in's
+    /// provider, or else started with the Node bridge `bridge` (see
+    /// [`StandIn::decide_when`]), logging what it decides to `log`.
+    pub fn new(
+        profile: &Profile,
+        running: Option<Arc<dyn Executor>>,
+        bridge: PathBuf,
+        log: Log,
+    ) -> Self {
+        Self {
+            profile: profile.clone(),
+            running,
+            bridge,
+            log,
+        }
+    }
+
+    /// Decides on `asked`, unless the stand-in's log has it already, and logs it as a dry run.
+    async fn one(
+        &self,
+        profile: &Profile,
+        owner: &Owner,
+        asked: &Asked,
+        absence: &Absence,
+    ) -> Result<()> {
+        // One question at a time, with the questions from peers and agents: the limits count
+        // the replies in the log.
+        let _one_at_a_time = super::peers::ASKING.lock().await;
+        if log::decided(profile, &asked.chat, &asked.id)? {
+            return Ok(());
+        }
+        let question = asked.question();
+        let judged = if asked.read {
+            Judgment {
+                decision: Decision::Skip,
+                rule: 0,
+                reason: READ.to_owned(),
+                reasons: vec![READ.to_owned()],
+                topic: None,
+                answer: None,
+                sources: Vec::new(),
+                reply: None,
+                model: None,
+            }
+        } else {
+            let standin = StandIn::load(&profile.standin_path())?;
+            let posted = log::replies(profile)?;
+            let running = self.running.as_deref();
+            let bridge = self.bridge.clone();
+            standin
+                .decide_when(profile, owner, &question, &posted, absence, running, bridge)
+                .await
+        };
+        let entry = log::record_dry_run(profile, &question, &judged)?;
+        (self.log)(&decided(&entry));
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Decide for Decider {
+    async fn decide(&self, owner: &str, questions: &[Asked], absence: &Absence) -> Result<()> {
+        let profile = self.profile.reload()?;
+        let owner = owner_in_teams(&profile, owner);
+        for asked in questions {
+            self.one(&profile, &owner, asked, absence).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The owner of `profile` (see [`Owner::of`]) as Teams knows them: their Teams user ID `id`
+/// is theirs too, and their organization is their Work IQ account's tenant, which senders in
+/// Teams must be in. Without a tenant, it isn't known, and no sender counts as in it.
+fn owner_in_teams(profile: &Profile, id: &str) -> Owner {
+    let mut owner = Owner::of(profile);
+    owner.ids.push(id.to_owned());
+    owner.organization = profile
+        .config
+        .workiq
+        .as_ref()
+        .map(|account| account.tenant_id.trim())
+        .filter(|tenant| !tenant.is_empty())
+        .map(str::to_owned);
+    owner
+}
+
+/// What the agent logs about a decision logged as `entry`: the kind of decision, its rule,
+/// whether it would reply, and the entry's ID, never the question, the asker or why.
+fn decided(entry: &Entry) -> String {
+    let reply = match entry.posting {
+        Some(Posting::DryRun) => log::DRY_RUN,
+        _ => "no reply",
+    };
+    format!(
+        "stand-in: decided on a question to you in a Teams chat: {} (rule {}); {reply} (log \
+         entry {})",
+        entry.decision.name(),
+        entry.rule,
+        entry.id
+    )
+}
+
+/// The owner's working hours, from their mailbox settings, in the owner's time zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hours {
+    days: Vec<Weekday>,
+    start: NaiveTime,
+    end: NaiveTime,
+}
+
+impl Hours {
+    /// The working hours in Microsoft Graph's mailbox settings `settings`, if they have days,
+    /// a start and an end Proofkin can read.
+    fn of(settings: &Value) -> Option<Self> {
+        let hours = settings.get("workingHours")?;
+        let days: Vec<Weekday> = hours
+            .get("daysOfWeek")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|day| day.trim().parse().ok())
+            .collect();
+        let time = |key: &str| -> Option<NaiveTime> {
+            let text = hours.get(key)?.as_str()?.trim();
+            NaiveTime::parse_from_str(text, "%H:%M:%S%.f").ok()
+        };
+        let (start, end) = (time("startTime")?, time("endTime")?);
+        (!days.is_empty()).then_some(Self { days, start, end })
+    }
+
+    /// Whether `at` is within them; hours that end before they start end the next day.
+    fn contain(&self, at: NaiveDateTime) -> bool {
+        let (day, time) = (at.weekday(), at.time());
+        if self.start <= self.end {
+            self.days.contains(&day) && self.start <= time && time < self.end
+        } else {
+            (self.days.contains(&day) && self.start <= time)
+                || (self.days.contains(&day.pred()) && time < self.end)
+        }
+    }
+}
+
+/// Something a poll fetches.
+enum Page {
+    /// The owner, for their ID.
+    Me,
+    /// The owner's mailbox settings, for their working hours.
+    Mailbox,
+    /// A page of the chat list.
+    Chats(String),
+    /// A page of a chat's messages.
+    Messages { chat: String, url: String },
+}
+
+impl Page {
+    fn url(&self) -> &str {
+        match self {
+            Self::Me => ME,
+            Self::Mailbox => away::MAILBOX_SETTINGS,
+            Self::Chats(url) | Self::Messages { url, .. } => url.as_str(),
+        }
+    }
+}
+
+/// A chat whose preview is newer than its checkpoint.
+struct Candidate {
+    kind: ChatKind,
+    preview: i64,
+    /// Until when the owner has read the chat.
+    read: Option<i64>,
+    checkpoint: i64,
+    /// The newest message read in it.
+    newest: i64,
+    /// The pages of its messages read.
+    pages: usize,
+}
+
+/// What a poll found.
+#[derive(Default)]
+struct Polled {
+    /// The questions found, those the owner has read included.
+    questions: Vec<Asked>,
+    /// The questions the owner has read, which the stand-in skips.
+    read: usize,
+    /// Chats whose messages Work IQ wouldn't give.
+    unreadable: usize,
+    /// Chats with older new messages left unread after the last page a poll reads.
+    cut: usize,
+    /// Chats whose messages wait for the next poll.
+    waiting: usize,
+    /// Whether the rest of the chat list waits for the next poll.
+    more_chats: bool,
+}
+
+/// Why a poll was skipped, and how long Work IQ asked to wait, in seconds.
+struct Skip {
+    why: Failure,
+    wait: i64,
+}
+
+impl From<Failure> for Skip {
+    fn from(why: Failure) -> Self {
+        Self { why, wait: 0 }
+    }
+}
+
+impl Skip {
+    fn of(error: &anyhow::Error) -> Self {
+        let wait = match error.downcast_ref::<WorkIqError>().map(|e| &e.class) {
+            Some(Class::Throttled(Some(delay))) => i64::try_from(delay.as_secs()).unwrap_or(0),
+            _ => 0,
+        };
+        Self {
+            why: Failure::of(error),
+            wait,
+        }
+    }
+}
+
+/// Polls the owner's Teams chats while the stand-in is on and the owner away (see the module
+/// documentation), keeping its checkpoints in [`FILE`] and handing the questions it finds to
+/// a [`Decide`]. It logs counts, times and why a poll was skipped, never a message.
+pub struct Watcher<Tz: TimeZone> {
+    standin_path: PathBuf,
+    away_path: PathBuf,
+    path: PathBuf,
+    connect: Connect,
+    clock: Arc<dyn Clock>,
+    tz: Tz,
+    log: Log,
+    decide: Arc<dyn Decide>,
+    checkpoints: Checkpoints,
+    client: Option<Client>,
+    /// The owner's user ID, once read.
+    owner: Option<String>,
+    hours: Option<Hours>,
+    /// When the working hours were last read, whether that succeeded or not.
+    hours_read: Option<i64>,
+    /// When the next poll is due, in seconds since the Unix epoch.
+    next_poll: Option<i64>,
+    /// Until when polling pauses because the budget is spent.
+    paused_until: Option<i64>,
+    /// The polls that failed in a row.
+    failures: u32,
+    /// Whether it polls: the owner is away, with the stand-in on.
+    polling: bool,
+    /// The last error it logged about its files.
+    last_error: Option<String>,
+}
+
+impl<Tz: TimeZone> Watcher<Tz> {
+    /// A watcher for `profile`'s owner that connects with `connect`, goes by `clock`, takes
+    /// `tz` as the owner's time zone, logs to `log` and hands questions to `decide`.
+    pub fn new(
+        profile: &Profile,
+        connect: Connect,
+        clock: Arc<dyn Clock>,
+        tz: Tz,
+        log: Log,
+        decide: Arc<dyn Decide>,
+    ) -> Self {
+        Self {
+            standin_path: profile.standin_path(),
+            away_path: away::path(profile),
+            path: path(profile),
+            connect,
+            clock,
+            tz,
+            log,
+            decide,
+            checkpoints: Checkpoints::default(),
+            client: None,
+            owner: None,
+            hours: None,
+            hours_read: None,
+            next_poll: None,
+            paused_until: None,
+            failures: 0,
+            polling: false,
+            last_error: None,
+        }
+    }
+
+    /// Polls the chats if a poll is due. Nothing is polled while the stand-in is off or the
+    /// owner isn't away, and the checkpoints are deleted then.
+    pub async fn tick(&mut self) {
+        let now = self.clock.now().timestamp();
+        let standin = match StandIn::load(&self.standin_path) {
+            Ok(standin) => standin,
+            Err(e) => {
+                self.error(format!(
+                    "stand-in: {e:#}, so your Teams chats aren't polled"
+                ));
+                return;
+            }
+        };
+        self.checkpoints = match Checkpoints::load(&self.path) {
+            Ok(checkpoints) => checkpoints,
+            Err(e) => {
+                self.error(format!(
+                    "stand-in: {e:#}; your Teams chat checkpoints start over"
+                ));
+                Checkpoints::default()
+            }
+        };
+        self.last_error = None;
+        if !standin.enabled {
+            self.stop("the stand-in is off");
+            return;
+        }
+        let state = match standin.away {
+            Away::Auto => away::State::load(&self.away_path).unwrap_or_default(),
+            _ => away::State::default(),
+        };
+        let absence = Absence::at(standin.away, &state, now, &self.tz);
+        if !absence.away {
+            self.stop("you are back");
+            return;
+        }
+        if self.checkpoints.since.is_none() {
+            let since = away_since(standin.away, &state, now);
+            self.checkpoints = Checkpoints {
+                since: Some(since * 1000),
+                chats: BTreeMap::new(),
+            };
+            self.reset();
+            if !self.store() {
+                return;
+            }
+        }
+        if !self.polling {
+            self.polling = true;
+            let since = self.checkpoints.since.unwrap_or_default() / 1000;
+            (self.log)(&format!(
+                "stand-in: you are away, so the agent polls your Teams chats for questions to \
+                 you sent since {}: every 2 minutes in your working hours and every 15 minutes \
+                 outside them {DRY_RUN}",
+                time_in(since, &self.tz)
+            ));
+        }
+        if self.paused_until.is_some_and(|until| now < until) {
+            return;
+        }
+        self.paused_until = None;
+        if self.next_poll.is_some_and(|at| now < at) {
+            return;
+        }
+        match self.poll(now).await {
+            Ok(polled) => {
+                self.failures = 0;
+                self.next_poll = Some(now + self.rate(now));
+                if let Some(line) = report(&polled) {
+                    (self.log)(&line);
+                }
+                if !polled.questions.is_empty() {
+                    let owner = self.owner.clone().unwrap_or_default();
+                    let decided = self.decide.decide(&owner, &polled.questions, &absence);
+                    if let Err(e) = decided.await {
+                        (self.log)(&format!(
+                            "stand-in: {e:#}; the new messages in your Teams chats are read \
+                             again at the next poll"
+                        ));
+                        return;
+                    }
+                }
+                self.store();
+            }
+            Err(Skip {
+                why: Failure::Budget,
+                ..
+            }) => {
+                let until = next_midnight(now, &self.tz);
+                self.paused_until = Some(until);
+                (self.log)(&format!(
+                    "stand-in: polling your Teams chats pauses until {}: {}",
+                    time_in(until, &self.tz),
+                    Failure::Budget.describe()
+                ));
+            }
+            Err(skip) => {
+                self.failures += 1;
+                let backoff = (self.rate(now) << self.failures.min(10))
+                    .min(MAX_BACKOFF_SECS)
+                    .max(skip.wait);
+                let at = now + backoff;
+                self.next_poll = Some(at);
+                (self.log)(&format!(
+                    "stand-in: skipped polling your Teams chats: {}; the next poll is at {}",
+                    skip.why.describe(),
+                    time_in(at, &self.tz)
+                ));
+            }
+        }
+    }
+
+    /// Stops polling, `why`, deleting the checkpoints.
+    fn stop(&mut self, why: &str) {
+        self.checkpoints = Checkpoints::default();
+        self.reset();
+        if let Err(e) = forget(&self.path) {
+            self.error(format!("stand-in: {e:#}"));
+            return;
+        }
+        if std::mem::take(&mut self.polling) {
+            (self.log)(&format!(
+                "stand-in: {why}, so your Teams chats aren't polled; their checkpoints are deleted"
+            ));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next_poll = None;
+        self.paused_until = None;
+        self.failures = 0;
+    }
+
+    /// Logs `line`, unless it is the last error logged.
+    fn error(&mut self, line: String) {
+        if self.last_error.as_deref() != Some(line.as_str()) {
+            (self.log)(&line);
+            self.last_error = Some(line);
+        }
+    }
+
+    /// Saves the checkpoints, holding the stand-in's lock, if the stand-in is still on;
+    /// otherwise forgets them. Whether they were saved.
+    fn store(&mut self) -> bool {
+        match self.save() {
+            Ok(true) => true,
+            Ok(false) => {
+                self.checkpoints = Checkpoints::default();
+                self.reset();
+                false
+            }
+            Err(e) => {
+                (self.log)(&format!("stand-in: {e:#}"));
+                false
+            }
+        }
+    }
+
+    fn save(&self) -> Result<bool> {
+        let _lock = crate::store::FileLock::acquire(&self.standin_path)?;
+        if !StandIn::load(&self.standin_path)?.enabled {
+            forget(&self.path)?;
+            return Ok(false);
+        }
+        self.checkpoints.save(&self.path)?;
+        Ok(true)
+    }
+
+    /// How often the chats are polled at `now`: every 15 minutes outside the owner's working
+    /// hours, when they are known, else every 2 minutes.
+    fn rate(&self, now: i64) -> i64 {
+        let outside = match (&self.hours, local(now, &self.tz)) {
+            (Some(hours), Some(at)) => !hours.contain(at),
+            _ => false,
+        };
+        if outside {
+            POLL_OFF_HOURS_SECS
+        } else {
+            POLL_EVERY_SECS
+        }
+    }
+
+    /// Polls once. It keeps its Work IQ client while polls succeed; after a failure, the next
+    /// poll connects again.
+    async fn poll(&mut self, now: i64) -> Result<Polled, Skip> {
+        let client = match self.client.take() {
+            Some(client) => client,
+            None => (self.connect)().map_err(|_| Failure::Connect)?,
+        };
+        let polled = self.read(&client, now).await;
+        if polled.is_ok() {
+            self.client = Some(client);
+        }
+        polled
+    }
+
+    /// Reads the chats with new messages, and their new messages, at most [`MAX_PAGES`]
+    /// fetches, advancing the checkpoints of the chats it read.
+    async fn read(&mut self, client: &Client, now: i64) -> Result<Polled, Skip> {
+        let mut queue = Vec::new();
+        if self.owner.is_none() {
+            queue.push(Page::Me);
+        }
+        if self
+            .hours_read
+            .is_none_or(|at| now < at || now - at >= HOURS_EVERY_SECS)
+        {
+            queue.push(Page::Mailbox);
+        }
+        queue.push(Page::Chats(CHATS.to_owned()));
+        let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
+        let mut polled = Polled::default();
+        let mut seen = HashSet::new();
+        let mut fetches = 0;
+        while !queue.is_empty() && fetches < MAX_PAGES {
+            fetches += 1;
+            let pages = std::mem::take(&mut queue);
+            let urls: Vec<&str> = pages.iter().map(Page::url).collect();
+            let context = CallContext::local(Purpose::StandIn);
+            let result = client
+                .fetch_in(&context, &urls)
+                .await
+                .map_err(|e| Skip::of(&e))?;
+            let (answer, _) = result.answer_with_status();
+            let entities = entities(&answer, &urls).ok_or(Failure::Unreadable)?;
+            for (page, entity) in pages.iter().zip(entities) {
+                let status = number(entity.get("statusCode")).ok_or(Failure::Unreadable)?;
+                let failed = Failure::Status(u16::try_from(status).unwrap_or(u16::MAX));
+                match status {
+                    429 => return Err(Failure::Throttled.into()),
+                    500.. => return Err(failed.into()),
+                    _ => {}
+                }
+                let ok = status == 200;
+                let data = entity.get("data").unwrap_or(&Value::Null);
+                match page {
+                    Page::Me => {
+                        if !ok {
+                            return Err(failed.into());
+                        }
+                        let id = str_of(data, "id").filter(|id| !id.is_empty());
+                        self.owner = Some(id.ok_or(Failure::Unreadable)?.to_owned());
+                    }
+                    Page::Mailbox => {
+                        self.hours_read = Some(now);
+                        self.hours = if ok { Hours::of(data) } else { None };
+                    }
+                    Page::Chats(url) => {
+                        if !ok {
+                            return Err(failed.into());
+                        }
+                        for chat in values(data)? {
+                            let Some((id, candidate)) = self.candidate(chat) else {
+                                continue;
+                            };
+                            if candidates.contains_key(&id) {
+                                continue;
+                            }
+                            // The owner has read up to its last message: nothing to fetch.
+                            if candidate.read.is_none_or(|read| read < candidate.preview) {
+                                let url = messages(&id);
+                                queue.push(Page::Messages {
+                                    chat: id.clone(),
+                                    url,
+                                });
+                            }
+                            candidates.insert(id, candidate);
+                        }
+                        if let Some(next) = next_link(data, url) {
+                            queue.push(Page::Chats(next));
+                        }
+                    }
+                    Page::Messages { chat, url } => {
+                        let Some(candidate) = candidates.get_mut(chat) else {
+                            continue;
+                        };
+                        candidate.pages += 1;
+                        if !ok {
+                            polled.unreadable += 1;
+                            continue;
+                        }
+                        let owner = self.owner.as_deref().ok_or(Failure::Unreadable)?;
+                        let mut reached = false;
+                        for message in values(data)? {
+                            let Some(at) = time_of(message.get("createdDateTime")) else {
+                                continue;
+                            };
+                            if at <= candidate.checkpoint {
+                                reached = true;
+                                continue;
+                            }
+                            candidate.newest = candidate.newest.max(at);
+                            let Some(asked) = question(message, chat, candidate.kind, owner, at)
+                            else {
+                                continue;
+                            };
+                            if seen.insert(asked.id.clone()) {
+                                let read = candidate.read.is_some_and(|read| at <= read);
+                                polled.read += usize::from(read);
+                                polled.questions.push(Asked { read, ..asked });
+                            }
+                        }
+                        let next = if reached { None } else { next_link(data, url) };
+                        if let Some(next) = next {
+                            queue.push(Page::Messages {
+                                chat: chat.clone(),
+                                url: next,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // What is left after the last page a poll reads.
+        let mut waiting = HashSet::new();
+        for page in &queue {
+            match page {
+                Page::Messages { chat, .. } => match candidates.get(chat) {
+                    Some(candidate) if candidate.pages == 0 => {
+                        waiting.insert(chat.clone());
+                    }
+                    _ => polled.cut += 1,
+                },
+                Page::Chats(_) => polled.more_chats = true,
+                Page::Me | Page::Mailbox => {}
+            }
+        }
+        polled.waiting = waiting.len();
+        for (id, candidate) in candidates {
+            if !waiting.contains(&id) {
+                let at = candidate.preview.max(candidate.newest);
+                self.checkpoints.chats.insert(id, at);
+            }
+        }
+        polled.questions.sort_by_key(|asked| asked.at);
+        Ok(polled)
+    }
+
+    /// The chat `chat` of the chat list, if its preview is newer than its checkpoint.
+    fn candidate(&self, chat: &Value) -> Option<(String, Candidate)> {
+        let id = chat.get("id")?.as_str()?;
+        check_chat_id(id).ok()?;
+        let preview = time_of(chat.pointer("/lastMessagePreview/createdDateTime"))?;
+        let checkpoint = self.checkpoints.of(id);
+        if preview <= checkpoint {
+            return None;
+        }
+        let candidate = Candidate {
+            kind: ChatKind::of(chat.get("chatType").and_then(Value::as_str)),
+            preview,
+            read: time_of(chat.pointer("/viewpoint/lastMessageReadDateTime")),
+            checkpoint,
+            newest: checkpoint,
+            pages: 0,
+        };
+        Some((id.to_owned(), candidate))
+    }
+}
+
+/// When the away period started, in seconds since the Unix epoch, as far as the watcher
+/// knows at `now`: when the automatic replies' schedule started, with `away auto`, else now.
+fn away_since(setting: Away, state: &away::State, now: i64) -> i64 {
+    match state.read.map(|read| read.replies) {
+        Some(Replies::Scheduled { start, .. }) if setting == Away::Auto && start <= now => start,
+        _ => now,
+    }
+}
+
+/// Midnight after `now` in `tz`, in seconds since the Unix epoch.
+fn next_midnight<Tz: TimeZone>(now: i64, tz: &Tz) -> i64 {
+    local(now, tz)
+        .and_then(|today| today.date().succ_opt())
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .and_then(|midnight| tz.from_local_datetime(&midnight).earliest())
+        .map_or(now + MAX_BACKOFF_SECS, |midnight| midnight.timestamp())
+}
+
+/// A Microsoft Graph time, in milliseconds since the Unix epoch.
+fn time_of(value: Option<&Value>) -> Option<i64> {
+    let text = value?.as_str()?.trim();
+    Some(DateTime::parse_from_rfc3339(text).ok()?.timestamp_millis())
+}
+
+/// The items of a Microsoft Graph collection.
+fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
+    data.get("value")
+        .and_then(Value::as_array)
+        .ok_or(Failure::Unreadable)
+}
+
+/// The entity `fetch` gave for each of `urls`: by its `entityUrl` when it names one, else in
+/// the order asked.
+fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a Value>> {
+    let results = answer.get("results")?.as_array()?;
+    if results.len() != urls.len() {
+        return None;
+    }
+    urls.iter()
+        .zip(results)
+        .map(|(&url, entity)| match str_of(entity, "entityUrl") {
+            Some(given) if given != url => results
+                .iter()
+                .find(|&e| str_of(e, "entityUrl") == Some(url)),
+            _ => Some(entity),
+        })
+        .collect()
+}
+
+/// The text at `key` of `value`, trimmed.
+fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str).map(str::trim)
+}
+
+/// The `@odata.nextLink` of `data` as a path to fetch, if it is Microsoft Graph's and names
+/// the same collection as `requested`.
+fn next_link(data: &Value, requested: &str) -> Option<String> {
+    let link = data.get("@odata.nextLink")?.as_str()?.trim();
+    let (version, rest) = link.strip_prefix(GRAPH)?.split_once('/')?;
+    if !matches!(version, "v1.0" | "beta") {
+        return None;
+    }
+    let path = format!("/{rest}");
+    let same = collection(&path)?.eq_ignore_ascii_case(&collection(requested)?);
+    same.then_some(path)
+}
+
+/// The collection `path` names, without its query, its decoded segments joined by `/`, with
+/// `/me` or `/users/{id}` left out.
+fn collection(path: &str) -> Option<String> {
+    let path = path.split(['?', '#']).next()?.strip_prefix('/')?;
+    let segments = path
+        .split('/')
+        .map(percent_decoded)
+        .collect::<Option<Vec<_>>>()?;
+    let unsafe_segment = |segment: &String| {
+        segment.is_empty() || segment == "." || segment == ".." || segment.contains(['/', '\\'])
+    };
+    if segments.iter().any(unsafe_segment) {
+        return None;
+    }
+    let rest = match segments.as_slice() {
+        [me, rest @ ..] if me.eq_ignore_ascii_case("me") => rest,
+        [users, _, rest @ ..] if users.eq_ignore_ascii_case("users") => rest,
+        rest => rest,
+    };
+    Some(rest.join("/"))
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The message `message`, sent at `at` in the chat `chat` of kind `kind`, as a question to
+/// the owner, whose user ID is `owner`, if it is one: a message (not a system event), not
+/// deleted, from a user other than the owner (not a bot), @mentioning the owner unless the
+/// chat is 1:1, and not another stand-in's reply.
+fn question(message: &Value, chat: &str, kind: ChatKind, owner: &str, at: i64) -> Option<Asked> {
+    if str_of(message, "messageType") != Some("message") {
+        return None;
+    }
+    if message.get("deletedDateTime").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let from = message.get("from").filter(|from| !from.is_null())?;
+    if from.get("application").is_some_and(|app| !app.is_null()) {
+        return None;
+    }
+    let user = from.get("user").filter(|user| !user.is_null())?;
+    let sender = str_of(user, "id").filter(|id| !id.is_empty())?;
+    if sender.eq_ignore_ascii_case(owner) {
+        return None;
+    }
+    if kind != ChatKind::OneOnOne && !mentions_owner(message, owner) {
+        return None;
+    }
+    let body = message.get("body")?;
+    let content = body.get("content")?.as_str()?;
+    let html = str_of(body, "contentType").is_some_and(|t| t.eq_ignore_ascii_case("html"));
+    let plain = if html {
+        html_text(content)
+    } else {
+        content.to_owned()
+    };
+    let plain = plain.trim();
+    if plain.is_empty() || stand_in_label(plain).is_some() {
+        return None;
+    }
+    let owned = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
+    Some(Asked {
+        chat: chat.to_owned(),
+        kind,
+        id: str_of(message, "id")
+            .filter(|id| !id.is_empty())?
+            .to_owned(),
+        at,
+        sender: Sender {
+            id: sender.to_owned(),
+            name: owned(str_of(user, "displayName")),
+            tenant: owned(str_of(user, "tenantId")),
+            identity_type: owned(str_of(user, "userIdentityType")),
+        },
+        text: plain.to_owned(),
+        read: false,
+    })
+}
+
+/// Whether `message` @mentions the user `owner`.
+fn mentions_owner(message: &Value, owner: &str) -> bool {
+    message
+        .get("mentions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|mention| mention.pointer("/mentioned/user/id")?.as_str())
+        .any(|id| id.trim().eq_ignore_ascii_case(owner))
+}
+
+/// "1 *one*" or "*n* *many*".
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// What the watcher logs about a poll, if there is anything to say: counts only, never a
+/// message.
+fn report(polled: &Polled) -> Option<String> {
+    let mut parts = Vec::new();
+    if polled.read > 0 {
+        parts.push(format!(
+            "skipped {} you have read",
+            count(polled.read, "question", "questions")
+        ));
+    }
+    if polled.unreadable > 0 {
+        parts.push(format!(
+            "Work IQ didn't give the messages of {}",
+            count(polled.unreadable, "chat", "chats")
+        ));
+    }
+    if polled.cut > 0 {
+        parts.push(format!(
+            "read the most pages a poll reads ({MAX_PAGES}), so older new messages in {} were \
+             skipped",
+            count(polled.cut, "chat", "chats")
+        ));
+    }
+    if polled.waiting > 0 {
+        parts.push(format!(
+            "{} with new messages wait for the next poll",
+            count(polled.waiting, "chat", "chats")
+        ));
+    }
+    if polled.more_chats {
+        parts.push(format!(
+            "your chat list has more than {MAX_PAGES} pages; the rest isn't read"
+        ));
+    }
+    if polled.questions.is_empty() && parts.is_empty() {
+        return None;
+    }
+    let found = match polled.questions.len() - polled.read {
+        0 => "found no new questions".to_owned(),
+        n => format!("found {}", count(n, "new question", "new questions")),
+    };
+    parts.insert(0, format!("{found} to you in your Teams chats"));
+    Some(format!("stand-in: {} {DRY_RUN}", parts.join("; ")))
+}
+
+/// Polls the Teams chats of `profile`'s owner in the background (see [`Watcher`]), by the
+/// machine's clock and in its time zone, logging to `log` and handing the questions it finds
+/// to `decide`. Each connection to Work IQ uses the profile as saved then, and records its
+/// calls in the profile's audit file, where the stand-in's own budget counts them.
+pub fn spawn(profile: &Profile, log: Log, decide: Arc<dyn Decide>) {
+    let connect = away::connect(profile);
+    let clock = Arc::new(SystemClock);
+    let mut watcher = Watcher::new(profile, connect, clock, Local, log, decide);
+    tokio::spawn(async move {
+        loop {
+            watcher.tick().await;
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    use chrono::FixedOffset;
+    use serde_json::json;
+
+    use super::*;
+    use crate::llm::{LlmTask, Provider, Ran, TaskContext};
+    use crate::standin::{Topic, TopicMode};
+    use crate::workiq::audit::{Audit, DEFAULT_STANDIN_CALLS_PER_DAY};
+    use crate::workiq::client::{
+        FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport, WorkIqErrorKind,
+    };
+
+    /// Text no file or log may keep: the other messages, previews, chat names, the automatic
+    /// replies and the owner's profile.
+    const PRIVATE: &str = "PRIVATE-TEXT";
+    /// The questions' texts, which are handed on, and kept only in the stand-in's log.
+    const QUESTION: &str = "QUESTION-TEXT";
+    const OWNER: &str = "a11ce000-0000-4000-8000-00000000a11c";
+    const ADELE: &str = "ade1e000-0000-4000-8000-00000000ade1";
+    const MEGAN: &str = "3e6a0000-0000-4000-8000-000000003e6a";
+    const BOB: &str = "b0b00000-0000-4000-8000-00000000b0b0";
+    const TENANT: &str = "c0de0000-0000-4000-8000-00000000c0de";
+    const ONE: &str = "19:adele_alice@unq.gbl.spaces";
+    const GROUP: &str = "19:release@thread.v2";
+    const MEETING: &str = "19:meeting_standup@thread.v2";
+    const QUIET: &str = "19:quiet@thread.v2";
+    const SEEN: &str = "19:megan_alice@unq.gbl.spaces";
+
+    /// "2026-12-15 09:00" or "2026-12-15 09:00:59", in UTC, in seconds since the Unix epoch.
+    fn utc(time: &str) -> i64 {
+        let time = if time.len() == 16 {
+            format!("{time}:00")
+        } else {
+            time.to_owned()
+        };
+        NaiveDateTime::parse_from_str(&time, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    /// [`utc`] in milliseconds.
+    fn ms(time: &str) -> i64 {
+        utc(time) * 1000
+    }
+
+    /// [`utc`] as Microsoft Graph gives times.
+    fn iso(time: &str) -> String {
+        let time = DateTime::from_timestamp(utc(time), 0).unwrap();
+        time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    }
+
+    /// The owner's time zone in these tests: UTC+1.
+    fn plus_one() -> FixedOffset {
+        FixedOffset::east_opt(3_600).unwrap()
+    }
+
+    fn ok(data: Value) -> Value {
+        json!({ "statusCode": 200, "data": data })
+    }
+
+    /// A page of a Microsoft Graph collection, with a link to the next one if `next`.
+    fn list(items: Vec<Value>, next: Option<&str>) -> Value {
+        let mut data = json!({ "value": items });
+        if let Some(next) = next {
+            data["@odata.nextLink"] = json!(next);
+        }
+        ok(data)
+    }
+
+    fn user(id: &str, name: &str) -> Value {
+        json!({ "application": null, "device": null, "user": {
+            "id": id,
+            "displayName": name,
+            "userIdentityType": "aadUser",
+            "tenantId": TENANT,
+        }})
+    }
+
+    fn adele() -> Value {
+        user(ADELE, "Adele Vance")
+    }
+
+    fn megan() -> Value {
+        user(MEGAN, "Megan Bowen")
+    }
+
+    /// A chat of the chat list, with its last message's preview at `preview`, read by the
+    /// owner until `read`.
+    fn chat(id: &str, kind: &str, preview: &str, read: Option<&str>) -> Value {
+        json!({
+            "id": id,
+            "topic": format!("{PRIVATE} chat name"),
+            "chatType": kind,
+            "viewpoint": { "isHidden": false, "lastMessageReadDateTime": read.map(iso) },
+            "lastMessagePreview": {
+                "id": "preview",
+                "createdDateTime": iso(preview),
+                "messageType": "message",
+                "body": { "contentType": "text", "content": format!("{PRIVATE} preview") },
+                "from": adele(),
+            },
+        })
+    }
+
+    /// A message from `from` at `at`, in HTML, @mentioning `mentions`.
+    fn message(id: &str, from: Value, at: &str, html: &str, mentions: &[&str]) -> Value {
+        let mentions: Vec<Value> = mentions
+            .iter()
+            .enumerate()
+            .map(|(n, id)| {
+                json!({ "id": n, "mentionText": "someone", "mentioned": { "user": {
+                    "id": id, "displayName": "someone", "userIdentityType": "aadUser",
+                }}})
+            })
+            .collect();
+        json!({
+            "id": id,
+            "messageType": "message",
+            "createdDateTime": iso(at),
+            "lastModifiedDateTime": iso(at),
+            "deletedDateTime": null,
+            "from": from,
+            "body": { "contentType": "html", "content": html },
+            "mentions": mentions,
+        })
+    }
+
+    /// The `@odata.nextLink` to page `page` of the messages of `chat`.
+    fn next_page(chat: &str, page: usize) -> String {
+        format!("https://graph.microsoft.com/v1.0/chats/{chat}/messages?$skiptoken={page}")
+    }
+
+    /// What Work IQ's `fetch` gives for `url`, until told otherwise.
+    fn served(url: &str) -> Option<Value> {
+        match url {
+            ME => Some(ok(json!({
+                "id": OWNER,
+                "displayName": "Alice Smith",
+                "mobilePhone": PRIVATE,
+            }))),
+            away::MAILBOX_SETTINGS => Some(ok(json!({
+                "automaticRepliesSetting": {
+                    "status": "alwaysEnabled",
+                    "internalReplyMessage": PRIVATE,
+                    "externalReplyMessage": PRIVATE,
+                },
+                "workingHours": {
+                    "daysOfWeek": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                    "startTime": "08:00:00.0000000",
+                    "endTime": "17:00:00.0000000",
+                    "timeZone": { "name": "W. Europe Standard Time" },
+                },
+            }))),
+            CHATS => Some(list(Vec::new(), None)),
+            _ => None,
+        }
+    }
+
+    /// Work IQ that answers each `fetch` with what it serves for each URL (404 for one it
+    /// doesn't), or fails with `error`, recording each fetch's URLs.
+    struct FakeWorkIq {
+        pages: Mutex<HashMap<String, Value>>,
+        error: Mutex<Option<WorkIqError>>,
+        batches: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for FakeWorkIq {
+        async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
+            let message = &outgoing.message;
+            let result = match message["method"].as_str().unwrap() {
+                "initialize" | "notifications/initialized" => json!({}),
+                "tools/list" => json!({ "tools": [{ "name": "fetch" }] }),
+                "tools/call" => {
+                    assert_eq!(message["params"]["name"], "fetch");
+                    let urls = &message["params"]["arguments"]["entityUrls"];
+                    let urls: Vec<String> = serde_json::from_value(urls.clone()).unwrap();
+                    self.batches.lock().unwrap().push(urls.clone());
+                    if let Some(error) = self.error.lock().unwrap().clone() {
+                        return Err(error);
+                    }
+                    let pages = self.pages.lock().unwrap();
+                    let missing = json!({ "statusCode": 404, "data": { "error": {
+                        "code": "NotFound", "message": PRIVATE,
+                    }}});
+                    let results: Vec<Value> = urls
+                        .iter()
+                        .map(|url| pages.get(url).cloned().unwrap_or_else(|| missing.clone()))
+                        .collect();
+                    let answer = json!({ "results": results });
+                    json!({
+                        "content": [{ "type": "text", "text": answer.to_string() }],
+                        "structuredContent": answer,
+                        "isError": false,
+                    })
+                }
+                method => panic!("unexpected method: {method}"),
+            };
+            let body = outgoing
+                .expect_id
+                .map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            Ok(Incoming {
+                body,
+                session_id: None,
+                ids: RequestIds::default(),
+            })
+        }
+    }
+
+    struct NoWait;
+
+    #[async_trait::async_trait]
+    impl Sleeper for NoWait {
+        async fn sleep(&self, _: Duration) {}
+    }
+
+    struct FakeClock(AtomicI64);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> DateTime<Local> {
+            let now = self.0.load(Ordering::SeqCst);
+            DateTime::from_timestamp(now, 0)
+                .unwrap()
+                .with_timezone(&Local)
+        }
+    }
+
+    /// Alice's model: it routes every question to the topic payments-release and answers it
+    /// from that topic, with a source, counting the times it is asked.
+    #[derive(Default)]
+    struct Model(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Executor for Model {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let output = if task.prompt.contains("You route a question") {
+                json!({ "topic": "payments-release" })
+            } else {
+                json!({
+                    "answer": "The payments release ships on 4 June.",
+                    "sources": [{ "title": "What the team knows", "section": "payments-release" }],
+                    "covered": true,
+                })
+            };
+            Ok(Ran::new(format!("```json\n{output}\n```"), None))
+        }
+    }
+
+    /// The agent's [`Decider`], recording the questions each poll hands it, and failing
+    /// after deciding on the first `fails_after` of them, while that is set.
+    struct Recorder {
+        decider: Decider,
+        found: Mutex<Vec<Vec<Asked>>>,
+        fails_after: Mutex<Option<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Decide for Recorder {
+        async fn decide(&self, owner: &str, questions: &[Asked], absence: &Absence) -> Result<()> {
+            self.found.lock().unwrap().push(questions.to_vec());
+            let fails_after = *self.fails_after.lock().unwrap();
+            let decided = fails_after.map_or(questions, |n| &questions[..n.min(questions.len())]);
+            self.decider.decide(owner, decided, absence).await?;
+            anyhow::ensure!(fails_after.is_none(), "the agent stopped");
+            Ok(())
+        }
+    }
+
+    /// Alice's profile, signed in to Copilot and to Work IQ in [`TENANT`], with her stand-in
+    /// on, `away on` and the topic payments-release, and a watcher that polls her Teams chats
+    /// in fake Work IQ by a fake clock, in the time zone `Tz`, and decides with a fake model.
+    struct Alice<Tz: TimeZone> {
+        _root: tempfile::TempDir,
+        profile: Profile,
+        work_iq: Arc<FakeWorkIq>,
+        clock: Arc<FakeClock>,
+        tz: Tz,
+        budget: u32,
+        lines: Arc<Mutex<Vec<String>>>,
+        decisions: Arc<Mutex<Vec<String>>>,
+        model: Arc<Model>,
+        recorder: Arc<Recorder>,
+        watcher: Watcher<Tz>,
+    }
+
+    impl Alice<FixedOffset> {
+        fn new() -> Self {
+            Self::with(plus_one(), DEFAULT_STANDIN_CALLS_PER_DAY)
+        }
+    }
+
+    impl<Tz: TimeZone> Alice<Tz> {
+        /// Alice in the time zone `tz`, with a stand-in budget of `budget` calls a day.
+        fn with(tz: Tz, budget: u32) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("alice");
+            std::fs::create_dir_all(&dir).unwrap();
+            let settings = json!({
+                "copilot": { "source": "token", "host": "github.com" },
+                "workiq": {
+                    "connection": {
+                        "kind": "hosted", "tenant": "contoso.onmicrosoft.com", "client_id": "app",
+                    },
+                    "upn": "alice@contoso.com",
+                    "display_name": "Alice Smith",
+                    "tenant_id": TENANT,
+                    "added": 0,
+                },
+            });
+            std::fs::write(dir.join("profile.json"), settings.to_string()).unwrap();
+            let profile = Profile::open_in(root.path(), "alice").unwrap();
+            let knows = "What the team knows about payments-release.";
+            let knowledge = profile.knowledge();
+            knowledge.write("payments-release", knows, "").unwrap();
+            let work_iq = Arc::new(FakeWorkIq {
+                pages: Mutex::new(HashMap::new()),
+                error: Mutex::new(None),
+                batches: Mutex::new(Vec::new()),
+            });
+            let clock = Arc::new(FakeClock(AtomicI64::new(0)));
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let decisions = Arc::new(Mutex::new(Vec::new()));
+            let model = Arc::new(Model::default());
+            let log: Log = {
+                let decisions = decisions.clone();
+                Arc::new(move |line: &str| decisions.lock().unwrap().push(line.to_owned()))
+            };
+            let running = Some(model.clone() as Arc<dyn Executor>);
+            // The model runs on the provider the stand-in asks: the bridge is never started.
+            let bridge = root.path().join("no-bridge");
+            let recorder = Arc::new(Recorder {
+                decider: Decider::new(&profile, running, bridge, log),
+                found: Mutex::new(Vec::new()),
+                fails_after: Mutex::new(None),
+            });
+            let watcher =
+                Self::watcher_of(&profile, &work_iq, &clock, &tz, budget, &lines, &recorder);
+            let alice = Self {
+                _root: root,
+                profile,
+                work_iq,
+                clock,
+                tz,
+                budget,
+                lines,
+                decisions,
+                model,
+                recorder,
+                watcher,
+            };
+            for url in [ME, away::MAILBOX_SETTINGS, CHATS] {
+                alice.serve(url, served(url).unwrap());
+            }
+            alice.set(true, Away::On);
+            alice
+        }
+
+        /// A watcher for `profile` that connects to `work_iq` on a stand-in budget of `budget`
+        /// calls a day, goes by `clock` in `tz`, logs to `lines` and hands the questions to
+        /// `recorder`.
+        fn watcher_of(
+            profile: &Profile,
+            work_iq: &Arc<FakeWorkIq>,
+            clock: &Arc<FakeClock>,
+            tz: &Tz,
+            budget: u32,
+            lines: &Arc<Mutex<Vec<String>>>,
+            recorder: &Arc<Recorder>,
+        ) -> Watcher<Tz> {
+            let connect: Connect = {
+                let profile = profile.clone();
+                let work_iq = work_iq.clone();
+                let clock = clock.clone();
+                Box::new(move || {
+                    let audit = Audit::for_profile(&profile)
+                        .with_clock(clock.clone())
+                        .with_standin_budget(budget);
+                    let tokens = Arc::new(FixedToken("token".to_owned()));
+                    let client = Client::with_transport(work_iq.clone(), tokens)
+                        .with_audit(Arc::new(audit))
+                        .with_sleeper(Arc::new(NoWait));
+                    Ok(client)
+                })
+            };
+            let log: Log = {
+                let lines = lines.clone();
+                Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()))
+            };
+            let clock = clock.clone() as Arc<dyn Clock>;
+            let decide = recorder.clone() as Arc<dyn Decide>;
+            Watcher::new(profile, connect, clock, tz.clone(), log, decide)
+        }
+
+        /// The agent restarting: a new watcher, which knows only what is in Alice's profile.
+        fn restart(&mut self) {
+            self.watcher = Self::watcher_of(
+                &self.profile,
+                &self.work_iq,
+                &self.clock,
+                &self.tz,
+                self.budget,
+                &self.lines,
+                &self.recorder,
+            );
+        }
+
+        fn set(&self, enabled: bool, away: Away) {
+            let (name, about) = ("payments-release", "The payments release");
+            let knowledge = [name.to_owned()];
+            let topic = Topic::new(name, about, &knowledge, &[], &[], TopicMode::Answer);
+            let standin = StandIn {
+                enabled,
+                away,
+                topics: vec![topic.unwrap()],
+                ..StandIn::default()
+            };
+            standin.save(&self.profile.standin_path()).unwrap();
+        }
+
+        fn serve(&self, url: &str, entity: Value) {
+            let mut pages = self.work_iq.pages.lock().unwrap();
+            pages.insert(url.to_owned(), entity);
+        }
+
+        fn fails(&self, error: Option<WorkIqError>) {
+            *self.work_iq.error.lock().unwrap() = error;
+        }
+
+        /// The watcher's tick at `time` (see [`utc`]).
+        async fn at(&mut self, time: &str) {
+            self.at_unix(utc(time)).await;
+        }
+
+        async fn at_unix(&mut self, now: i64) {
+            self.clock.0.store(now, Ordering::SeqCst);
+            self.watcher.tick().await;
+        }
+
+        /// The URLs of each fetch so far.
+        fn batches(&self) -> Vec<Vec<String>> {
+            self.work_iq.batches.lock().unwrap().clone()
+        }
+
+        fn fetches(&self) -> usize {
+            self.work_iq.batches.lock().unwrap().len()
+        }
+
+        /// The lines logged since the last call.
+        fn logged(&self) -> Vec<String> {
+            std::mem::take(&mut *self.lines.lock().unwrap())
+        }
+
+        /// The questions handed on since the last call, a list for each poll.
+        fn found(&self) -> Vec<Vec<Asked>> {
+            std::mem::take(&mut *self.recorder.found.lock().unwrap())
+        }
+
+        /// The lines the decider logged since the last call.
+        fn decided(&self) -> Vec<String> {
+            std::mem::take(&mut *self.decisions.lock().unwrap())
+        }
+
+        /// How many times the model was asked.
+        fn asked(&self) -> usize {
+            self.model.0.load(Ordering::SeqCst)
+        }
+
+        /// The stand-in's log, oldest question first.
+        fn entries(&self) -> Vec<Entry> {
+            log::entries(&self.profile, 0, u64::MAX, None).unwrap()
+        }
+
+        /// What the checkpoint file keeps, if there is one.
+        fn kept(&self) -> Option<Value> {
+            let text = std::fs::read_to_string(path(&self.profile)).ok()?;
+            Some(serde_json::from_str(&text).unwrap())
+        }
+
+        fn audit(&self) -> String {
+            let audit = self.profile.dir.join(crate::workiq::audit::FILE);
+            std::fs::read_to_string(audit).unwrap_or_default()
+        }
+    }
+
+    /// Alice's chats at 09:02, after she went away at 09:00: a 1:1 chat with Adele, a group
+    /// chat, a meeting chat, a chat with nothing new and a 1:1 chat she has read.
+    fn busy<Tz: TimeZone>(alice: &Alice<Tz>) {
+        let chats = vec![
+            chat(
+                ONE,
+                "oneOnOne",
+                "2026-12-15 09:01:40",
+                Some("2026-12-15 09:00:30"),
+            ),
+            chat(GROUP, "group", "2026-12-15 09:01:50", None),
+            chat(QUIET, "group", "2026-12-15 08:30", None),
+            chat(MEETING, "meeting", "2026-12-15 09:01:55", None),
+            chat(
+                SEEN,
+                "oneOnOne",
+                "2026-12-15 09:01",
+                Some("2026-12-15 09:01:30"),
+            ),
+        ];
+        alice.serve(CHATS, list(chats, None));
+        let private = format!("<p>{PRIVATE}</p>");
+        let mut system = message("one-3", Value::Null, "2026-12-15 09:01:10", &private, &[]);
+        system["messageType"] = json!("systemEventMessage");
+        let mut deleted = message("one-d", adele(), "2026-12-15 09:00:50", &private, &[]);
+        deleted["deletedDateTime"] = json!(iso("2026-12-15 09:00:55"));
+        let label = format!("<p>Bob Lee's stand-in (AI): Bob is out. {PRIVATE}</p>");
+        let bot = json!({ "user": null, "application": {
+            "id": "bot", "displayName": "Build bot", "applicationIdentityType": "bot",
+        }});
+        let ask = format!("<p>{QUESTION} When does the payments release ship?</p>");
+        let read = format!("<p>{QUESTION} Did you see this?</p>");
+        let one = vec![
+            message("one-6", adele(), "2026-12-15 09:01:40", &label, &[]),
+            message("one-5", bot, "2026-12-15 09:01:30", &private, &[]),
+            message(
+                "one-4",
+                user(OWNER, "Alice"),
+                "2026-12-15 09:01:20",
+                &private,
+                &[],
+            ),
+            system,
+            message("one-2", adele(), "2026-12-15 09:01", &ask, &[]),
+            deleted,
+            message("one-1", adele(), "2026-12-15 09:00:20", &read, &[]),
+            message("one-0", adele(), "2026-12-15 08:59", &private, &[]),
+        ];
+        // It reached the checkpoint: the next page isn't read (it would be a 404).
+        alice.serve(&messages(ONE), list(one, Some(&next_page(ONE, 2))));
+        let owner = OWNER.to_uppercase();
+        let build =
+            format!("<p>Hi <at id=\"0\">Alice Smith</at>, {QUESTION} is the build green?</p>");
+        let group = vec![
+            message("group-3", megan(), "2026-12-15 09:01:50", &private, &[]),
+            message("group-2", megan(), "2026-12-15 09:01:45", &private, &[BOB]),
+            message(
+                "group-1",
+                megan(),
+                "2026-12-15 09:01:05",
+                &build,
+                &[owner.as_str()],
+            ),
+            message("group-0", megan(), "2026-12-15 08:50", &private, &[OWNER]),
+        ];
+        alice.serve(&messages(GROUP), list(group, None));
+        let mut deck = message("meeting-2", megan(), "2026-12-15 09:01:55", "", &[OWNER]);
+        deck["body"] = json!({
+            "contentType": "text",
+            "content": format!(" {QUESTION} Can you share the deck? "),
+        });
+        let meeting = vec![
+            deck,
+            message("meeting-1", adele(), "2026-12-15 09:01:15", &private, &[]),
+        ];
+        alice.serve(&messages(MEETING), list(meeting, None));
+    }
+
+    const AWAY: &str = "stand-in: you are away, so the agent polls your Teams chats for \
+                        questions to you sent since Tue 2026-12-15 10:00: every 2 minutes in \
+                        your working hours and every 15 minutes outside them (a dry run: \
+                        nothing is posted)";
+
+    #[tokio::test]
+    async fn the_watcher_finds_exactly_the_questions_to_the_owner_and_skips_what_they_read() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // The owner, her working hours and the chat list in one fetch; then the messages of
+        // the chats with new messages she hasn't read, in one batched fetch.
+        assert_eq!(
+            alice.batches(),
+            [
+                vec![ME, away::MAILBOX_SETTINGS, CHATS],
+                vec![CHATS],
+                vec![
+                    "/chats/19:adele_alice@unq.gbl.spaces/messages",
+                    "/chats/19:release@thread.v2/messages",
+                    "/chats/19:meeting_standup@thread.v2/messages",
+                ],
+            ]
+        );
+        let found = alice.found();
+        assert_eq!(found.len(), 1);
+        let ids: Vec<&str> = found[0].iter().map(|asked| asked.id.as_str()).collect();
+        assert_eq!(ids, ["one-1", "one-2", "group-1", "meeting-2"]);
+        let read: Vec<bool> = found[0].iter().map(|asked| asked.read).collect();
+        assert_eq!(read, [true, false, false, false]);
+        let sender = Sender {
+            id: MEGAN.to_owned(),
+            name: Some("Megan Bowen".to_owned()),
+            tenant: Some(TENANT.to_owned()),
+            identity_type: Some("aadUser".to_owned()),
+        };
+        assert_eq!(
+            found[0][2],
+            Asked {
+                chat: GROUP.to_owned(),
+                kind: ChatKind::Group,
+                id: "group-1".to_owned(),
+                at: ms("2026-12-15 09:01:05"),
+                sender,
+                text: "Hi Alice Smith, QUESTION-TEXT is the build green?".to_owned(),
+                read: false,
+            }
+        );
+        let one = &found[0][1];
+        assert_eq!((one.chat.as_str(), one.kind), (ONE, ChatKind::OneOnOne));
+        assert_eq!(one.sender.id, ADELE);
+        assert_eq!(
+            one.text,
+            "QUESTION-TEXT When does the payments release ship?"
+        );
+        let deck = &found[0][3];
+        assert_eq!(
+            (deck.kind, deck.sender.id.as_str()),
+            (ChatKind::Meeting, MEGAN)
+        );
+        assert_eq!(deck.text, "QUESTION-TEXT Can you share the deck?");
+        assert_eq!(
+            alice.logged(),
+            [
+                AWAY,
+                "stand-in: found 3 new questions to you in your Teams chats; skipped 1 question \
+                 you have read (a dry run: nothing is posted)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn it_keeps_only_ids_and_times_and_never_a_message() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.found().concat().len(), 4);
+        let chats = BTreeMap::from([
+            (ONE, ms("2026-12-15 09:01:40")),
+            (GROUP, ms("2026-12-15 09:01:50")),
+            (MEETING, ms("2026-12-15 09:01:55")),
+            (SEEN, ms("2026-12-15 09:01")),
+        ]);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            alice.kept(),
+            Some(json!({ "since": since, "chats": chats }))
+        );
+
+        // Nothing new: only the chat list is read, and nothing is found again.
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.batches().last().unwrap(), &[CHATS]);
+        assert!(alice.found().is_empty());
+
+        // A new message is found once.
+        let read = Some("2026-12-15 09:00:30");
+        let one = chat(ONE, "oneOnOne", "2026-12-15 09:05", read);
+        alice.serve(CHATS, list(vec![one], None));
+        let again = format!("<p>{QUESTION} Any news?</p>");
+        let ask = format!("<p>{QUESTION} When does the payments release ship?</p>");
+        let messages_now = vec![
+            message("one-7", adele(), "2026-12-15 09:05", &again, &[]),
+            message("one-2", adele(), "2026-12-15 09:01", &ask, &[]),
+        ];
+        alice.serve(&messages(ONE), list(messages_now, None));
+        alice.at("2026-12-15 09:06").await;
+        let found = alice.found().concat();
+        let ids: Vec<&str> = found.iter().map(|asked| asked.id.as_str()).collect();
+        assert_eq!(ids, ["one-7"]);
+        alice.at("2026-12-15 09:08").await;
+        assert!(alice.found().is_empty());
+        let chats = BTreeMap::from([
+            (ONE, ms("2026-12-15 09:05")),
+            (GROUP, ms("2026-12-15 09:01:50")),
+            (MEETING, ms("2026-12-15 09:01:55")),
+            (SEEN, ms("2026-12-15 09:01")),
+        ]);
+        assert_eq!(
+            alice.kept(),
+            Some(json!({ "since": since, "chats": chats }))
+        );
+
+        let kept = std::fs::read_to_string(path(&alice.profile)).unwrap();
+        let logged = alice.logged().join("\n");
+        assert!(logged.contains("found 1 new question to you"), "{logged}");
+        let decided = alice.decided().join("\n");
+        assert!(decided.contains("decided on a question"), "{decided}");
+        let audit = alice.audit();
+        assert!(audit.contains("stand-in"), "{audit}");
+        let agent_audit = std::fs::read_to_string(alice.profile.audit_path()).unwrap();
+        for text in [&kept, &logged, &decided, &audit, &agent_audit] {
+            for marker in [
+                PRIVATE,
+                QUESTION,
+                "payments",
+                "Adele",
+                "Megan",
+                "Alice Smith",
+            ] {
+                assert!(!text.contains(marker), "{marker:?} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn it_polls_every_2_minutes_in_working_hours_and_every_15_outside_only_while_away() {
+        let mut alice = Alice::new();
+        alice.set(true, Away::Off);
+        alice.at("2026-12-15 09:00").await;
+        alice.set(false, Away::On);
+        alice.at("2026-12-15 09:01").await;
+        assert_eq!(alice.fetches(), 0);
+        assert_eq!(alice.kept(), None);
+
+        // Tuesday 10:00 in UTC+1, within her working hours (Monday to Friday, 8 to 17).
+        alice.set(true, Away::On);
+        alice.at("2026-12-15 09:00").await;
+        assert_eq!(alice.fetches(), 1);
+        alice.at("2026-12-15 09:01:59").await;
+        assert_eq!(alice.fetches(), 1);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.fetches(), 2);
+
+        // 17:00 in UTC+1: outside them.
+        alice.at("2026-12-15 16:00").await;
+        assert_eq!(alice.fetches(), 3);
+        alice.at("2026-12-15 16:14:59").await;
+        assert_eq!(alice.fetches(), 3);
+        alice.at("2026-12-15 16:15").await;
+        assert_eq!(alice.fetches(), 4);
+
+        // Saturday, then Monday 08:00 in UTC+1. The working hours are read again each day.
+        alice.at("2026-12-19 10:00").await;
+        alice.at("2026-12-19 10:14").await;
+        assert_eq!(alice.fetches(), 5);
+        alice.at("2026-12-19 10:15").await;
+        assert_eq!(alice.fetches(), 6);
+        alice.at("2026-12-21 07:00").await;
+        alice.at("2026-12-21 07:02").await;
+        assert_eq!(alice.fetches(), 8);
+        let batches = alice.batches();
+        assert_eq!(batches[4], [away::MAILBOX_SETTINGS, CHATS]);
+        assert_eq!(batches[5], [CHATS]);
+
+        // Back: no more polls.
+        alice.set(true, Away::Off);
+        alice.at("2026-12-21 07:30").await;
+        assert_eq!(alice.fetches(), 8);
+
+        // Recorded in the audit file, on the stand-in's own budget.
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let entries = crate::workiq::audit::read(&audit).unwrap();
+        assert_eq!(entries.len(), 8);
+        for entry in &entries {
+            let call = (entry.tool.as_str(), entry.purpose.as_str());
+            assert_eq!(
+                (call, entry.outcome.as_str()),
+                (("fetch", "stand-in"), "ok")
+            );
+        }
+        let audit = Audit::for_profile(&alice.profile).with_clock(alice.clock.clone());
+        assert_eq!(audit.usage(None).today, 0);
+    }
+
+    #[tokio::test]
+    async fn it_reads_at_most_5_pages_a_poll() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        let two = "19:adele_bob@unq.gbl.spaces";
+        let rest = "/me/chats?$expand=lastMessagePreview&$skiptoken=2";
+        let first = vec![chat(ONE, "oneOnOne", "2026-12-15 09:01:50", None)];
+        let next = format!("https://graph.microsoft.com/v1.0{rest}");
+        alice.serve(CHATS, list(first, Some(&next)));
+        let second = vec![chat(two, "oneOnOne", "2026-12-15 09:01:50", None)];
+        alice.serve(rest, list(second, None));
+        // Each page of the 1:1 chat with Adele has one new question, and a next page.
+        for page in 1..=6 {
+            let url = match page {
+                1 => messages(ONE),
+                _ => format!("/chats/{ONE}/messages?$skiptoken={page}"),
+            };
+            let at = format!("2026-12-15 09:01:{}", 50 - page);
+            let text = format!("<p>{QUESTION} {page}</p>");
+            let asked = message(&format!("one-{page}"), adele(), &at, &text, &[]);
+            alice.serve(&url, list(vec![asked], Some(&next_page(ONE, page + 1))));
+        }
+        // A link to another chat's messages isn't followed.
+        let text = format!("<p>{QUESTION} two</p>");
+        let asked = message("two-1", adele(), "2026-12-15 09:01:40", &text, &[]);
+        let elsewhere = next_page("19:other@thread.v2", 2);
+        alice.serve(&messages(two), list(vec![asked], Some(&elsewhere)));
+
+        alice.at("2026-12-15 09:02").await;
+        let batches = alice.batches();
+        assert_eq!(batches.len(), 6);
+        assert_eq!(batches[1], [CHATS]);
+        assert_eq!(batches[2], [messages(ONE), rest.to_owned()]);
+        let page = |n: usize| format!("/chats/{ONE}/messages?$skiptoken={n}");
+        assert_eq!(batches[3], [page(2), messages(two)]);
+        assert_eq!(batches[4], [page(3)]);
+        assert_eq!(batches[5], [page(4)]);
+        let found = alice.found().concat();
+        let ids: Vec<&str> = found.iter().map(|asked| asked.id.as_str()).collect();
+        assert_eq!(ids, ["two-1", "one-4", "one-3", "one-2", "one-1"]);
+        assert_eq!(
+            alice.logged(),
+            [
+                AWAY,
+                "stand-in: found 5 new questions to you in your Teams chats; read the most \
+                 pages a poll reads (5), so older new messages in 1 chat were skipped (a dry \
+                 run: nothing is posted)",
+            ]
+        );
+        let chats = BTreeMap::from([
+            (ONE, ms("2026-12-15 09:01:50")),
+            (two, ms("2026-12-15 09:01:50")),
+        ]);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            alice.kept(),
+            Some(json!({ "since": since, "chats": chats }))
+        );
+    }
+
+    /// Work IQ throttling calls for 5 minutes, quoting `text`.
+    fn throttled(text: &str) -> WorkIqError {
+        WorkIqError::new(
+            WorkIqErrorKind::Http(429),
+            Class::Throttled(Some(Duration::from_secs(300))),
+            format!("the server answered 429 Too Many Requests: {text}"),
+            RequestIds::default(),
+        )
+    }
+
+    /// Work IQ refusing the call by policy, quoting `text`.
+    fn refused(text: &str) -> WorkIqError {
+        WorkIqError::new(
+            WorkIqErrorKind::Http(403),
+            Class::DeniedByPolicy,
+            format!("the server answered 403 Forbidden: {text}"),
+            RequestIds::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn it_backs_off_on_errors_and_http_429_and_logs_the_skipped_poll() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        assert_eq!(alice.fetches(), 1);
+
+        // HTTP 429 asking for 5 minutes: more than the 4 minutes of backing off.
+        alice.fails(Some(throttled(PRIVATE)));
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.fetches(), 2);
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(alice.fetches(), 2);
+
+        // Refused: 8 minutes.
+        alice.fails(Some(refused(PRIVATE)));
+        alice.at("2026-12-15 09:07").await;
+        assert_eq!(alice.fetches(), 3);
+        alice.at("2026-12-15 09:14").await;
+        assert_eq!(alice.fetches(), 3);
+
+        // Microsoft Graph's 429 for the chat list: 16 minutes.
+        alice.fails(None);
+        let slow_down = json!({ "statusCode": 429, "data": { "error": { "message": PRIVATE } } });
+        alice.serve(CHATS, slow_down);
+        alice.at("2026-12-15 09:15").await;
+        assert_eq!(alice.fetches(), 4);
+        alice.at("2026-12-15 09:30").await;
+        assert_eq!(alice.fetches(), 4);
+
+        // A poll that succeeds goes back to every 2 minutes.
+        alice.serve(CHATS, list(Vec::new(), None));
+        alice.at("2026-12-15 09:31").await;
+        assert_eq!(alice.fetches(), 5);
+        alice.at("2026-12-15 09:32:59").await;
+        assert_eq!(alice.fetches(), 5);
+        alice.at("2026-12-15 09:33").await;
+        assert_eq!(alice.fetches(), 6);
+
+        assert_eq!(
+            alice.logged(),
+            [
+                AWAY,
+                "stand-in: skipped polling your Teams chats: Work IQ is throttling calls; the \
+                 next poll is at Tue 2026-12-15 10:07",
+                "stand-in: skipped polling your Teams chats: a policy denies the call; the next \
+                 poll is at Tue 2026-12-15 10:15",
+                "stand-in: skipped polling your Teams chats: Work IQ is throttling calls; the \
+                 next poll is at Tue 2026-12-15 10:31",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_pauses_until_midnight_when_its_budget_is_spent() {
+        // The audit counts the budget by the machine's day, so this runs in its time zone.
+        let local = |time: &str| {
+            let time = NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M").unwrap();
+            Local
+                .from_local_datetime(&time)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        let mut alice = Alice::with(Local, 3);
+        alice.at_unix(local("2026-12-15 10:00")).await;
+        alice.at_unix(local("2026-12-15 10:02")).await;
+        alice.at_unix(local("2026-12-15 10:04")).await;
+        assert_eq!(alice.fetches(), 3);
+        alice.at_unix(local("2026-12-15 10:06")).await;
+        alice.at_unix(local("2026-12-15 10:08")).await;
+        alice.at_unix(local("2026-12-15 23:59")).await;
+        assert_eq!(alice.fetches(), 3);
+        let logged = alice.logged();
+        assert_eq!(
+            logged.last().unwrap(),
+            "stand-in: polling your Teams chats pauses until Wed 2026-12-16 00:00: the \
+             stand-in's daily Work IQ budget is used up"
+        );
+        assert_eq!(logged.len(), 2);
+
+        alice.at_unix(local("2026-12-16 00:00")).await;
+        assert_eq!(alice.fetches(), 4);
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let outcomes: Vec<String> = crate::workiq::audit::read(&audit)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.outcome)
+            .collect();
+        assert_eq!(outcomes, ["ok", "ok", "ok", "refused", "ok"]);
+    }
+
+    #[tokio::test]
+    async fn turning_the_stand_in_off_deletes_its_checkpoints() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.found().concat().len(), 4);
+        let file = path(&alice.profile);
+        assert!(file.exists());
+
+        let standin_path = alice.profile.standin_path();
+        let turn = |enabled: bool| {
+            StandIn::update(&standin_path, |standin| {
+                standin.enabled = enabled;
+                Ok(())
+            })
+            .unwrap();
+        };
+        turn(false);
+        assert!(!file.exists());
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.fetches(), 2);
+        // Checkpoints left behind while it is off are deleted too.
+        let left = Checkpoints {
+            since: Some(1),
+            chats: BTreeMap::from([(ONE.to_owned(), 2)]),
+        };
+        left.save(&file).unwrap();
+        alice.at("2026-12-15 09:05").await;
+        assert!(!file.exists());
+        assert_eq!(alice.fetches(), 2);
+
+        // On again, it starts over from then, so nothing before is found again.
+        turn(true);
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(alice.fetches(), 3);
+        assert!(alice.found().is_empty());
+        let since = ms("2026-12-15 09:06");
+        assert_eq!(alice.kept(), Some(json!({ "since": since })));
+
+        // Back: they are deleted too.
+        StandIn::update(&standin_path, |standin| {
+            standin.away = Away::Off;
+            Ok(())
+        })
+        .unwrap();
+        alice.at("2026-12-15 09:08").await;
+        assert_eq!(alice.kept(), None);
+        assert_eq!(alice.fetches(), 3);
+        let deleted = "so your Teams chats aren't polled; their checkpoints are deleted";
+        assert_eq!(
+            alice.logged(),
+            [
+                AWAY.to_owned(),
+                "stand-in: found 3 new questions to you in your Teams chats; skipped 1 question \
+                 you have read (a dry run: nothing is posted)"
+                    .to_owned(),
+                format!("stand-in: the stand-in is off, {deleted}"),
+                AWAY.replace("10:00", "10:06"),
+                format!("stand-in: you are back, {deleted}"),
+            ]
+        );
+    }
+
+    /// Each question in the stand-in's log `entries`: its ID, the decision, the rule, and
+    /// whether it is a reply the dry run didn't post.
+    fn decisions(entries: &[Entry]) -> Vec<(&str, Decision, u8, bool)> {
+        entries
+            .iter()
+            .map(|entry| {
+                let id = entry.question_id.as_deref().unwrap_or_default();
+                let dry_run = entry.posting == Some(Posting::DryRun);
+                (id, entry.decision, entry.rule, dry_run)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_question_is_decided_as_a_dry_run_that_would_reply_and_posts_nothing() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // The question she read is skipped before the rules. The model routes the others to
+        // payments-release and answers them: replies the dry run doesn't post.
+        let entries = alice.entries();
+        assert_eq!(
+            decisions(&entries),
+            [
+                ("one-1", Decision::Skip, 0, false),
+                ("one-2", Decision::Answer, 8, true),
+                ("group-1", Decision::Answer, 8, true),
+                ("meeting-2", Decision::Answer, 8, true),
+            ]
+        );
+        assert_eq!(alice.asked(), 6);
+        let read = &entries[0];
+        assert_eq!((read.reason.as_str(), read.reply.as_ref()), (READ, None));
+        let answered = &entries[1];
+        let asker = log::Who {
+            id: ADELE.to_owned(),
+            name: "Adele Vance".to_owned(),
+        };
+        assert_eq!((&answered.asker, answered.chat.as_str()), (&asker, ONE));
+        assert_eq!(answered.at, utc("2026-12-15 09:01") as u64);
+        assert_eq!(
+            answered.question,
+            "QUESTION-TEXT When does the payments release ship?"
+        );
+        assert_eq!(answered.topic.as_deref(), Some("payments-release"));
+        let reply = answered.reply.as_deref().unwrap();
+        assert!(reply.starts_with("Alice Smith's stand-in (AI)"), "{reply}");
+        assert!(reply.contains("4 June"), "{reply}");
+        let shown = answered.describe();
+        assert!(
+            shown.contains("posting   dry run: would reply, nothing was posted"),
+            "{shown}"
+        );
+
+        // A guest from another tenant gets the take-a-message reply from the rules alone.
+        let guest_chat = "19:guest_alice@unq.gbl.spaces";
+        let guest_chats = vec![chat(guest_chat, "oneOnOne", "2026-12-15 09:03", None)];
+        alice.serve(CHATS, list(guest_chats, None));
+        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
+        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
+        let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
+        let contract = message("guest-1", guest, "2026-12-15 09:03", &text, &[]);
+        alice.serve(&messages(guest_chat), list(vec![contract], None));
+        alice.at("2026-12-15 09:04").await;
+        let entries = alice.entries();
+        let taken = ("guest-1", Decision::TakeMessage, 6, true);
+        assert_eq!(decisions(&entries)[4], taken);
+        assert_eq!(alice.asked(), 6);
+        let now = utc("2026-12-15 09:04") as u64;
+        let queue = log::queue(&alice.profile, now).unwrap();
+        let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(queued, [entries[4].id.as_str()]);
+
+        // The agent's log says what was decided, never the question, the asker or why.
+        let decided = |n: usize, what: &str| {
+            format!(
+                "stand-in: decided on a question to you in a Teams chat: {what} (log entry {})",
+                entries[n].id
+            )
+        };
+        let would = "dry run: would reply, nothing was posted";
+        assert_eq!(
+            alice.decided(),
+            [
+                decided(0, "skip (rule 0); no reply"),
+                decided(1, &format!("answer (rule 8); {would}")),
+                decided(2, &format!("answer (rule 8); {would}")),
+                decided(3, &format!("answer (rule 8); {would}")),
+                decided(4, &format!("take-message (rule 6); {would}")),
+            ]
+        );
+
+        // Nothing is posted: every Work IQ call was a fetch, which only reads.
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let calls = crate::workiq::audit::read(&audit).unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|call| call.tool == "fetch"));
+    }
+
+    /// The IDs of the questions in the stand-in's log `entries`.
+    fn question_ids(entries: &[Entry]) -> Vec<String> {
+        let id = |entry: &Entry| entry.question_id.clone().unwrap_or_default();
+        entries.iter().map(id).collect()
+    }
+
+    #[tokio::test]
+    async fn each_question_is_decided_once_across_polls_and_restarts() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+
+        // The agent stops after deciding on two questions, before saving the checkpoints.
+        *alice.recorder.fails_after.lock().unwrap() = Some(2);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(question_ids(&alice.entries()), ["one-1", "one-2"]);
+        assert_eq!(alice.asked(), 2);
+        assert_eq!(alice.decided().len(), 2);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(alice.kept(), Some(json!({ "since": since })));
+        assert_eq!(
+            alice.logged().last().unwrap(),
+            "stand-in: the agent stopped; the new messages in your Teams chats are read again \
+             at the next poll"
+        );
+        assert_eq!(alice.found().concat().len(), 4);
+
+        // Started again, it reads the same questions, but decides only on the two it hadn't.
+        *alice.recorder.fails_after.lock().unwrap() = None;
+        alice.restart();
+        alice.at("2026-12-15 09:04").await;
+        assert_eq!(alice.found().concat().len(), 4);
+        let all = ["one-1", "one-2", "group-1", "meeting-2"];
+        assert_eq!(question_ids(&alice.entries()), all);
+        assert_eq!(alice.asked(), 6);
+        assert_eq!(alice.decided().len(), 2);
+        assert!(alice.kept().unwrap()["chats"].get(ONE).is_some());
+
+        // Later polls, and another restart, decide on none of them again.
+        alice.at("2026-12-15 09:06").await;
+        alice.restart();
+        alice.at("2026-12-15 09:08").await;
+        assert!(alice.found().is_empty());
+        assert_eq!(question_ids(&alice.entries()), all);
+        assert_eq!(alice.asked(), 6);
+        assert!(alice.decided().is_empty());
+    }
+}

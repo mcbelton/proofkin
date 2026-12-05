@@ -3954,6 +3954,29 @@
       ]
     },
     {
+      "id": "STAND-13",
+      "area": "stand-in",
+      "claim": "The stand-in's Teams chat watcher polls for the questions sent to the owner (issue #837, part 1: the polling, in a dry run that posts nothing), run against a fake Work IQ. Only while the stand-in is on and the owner away, it fetches /me/chats?$expand=lastMessagePreview every 2 minutes in the owner's working hours and every 15 minutes outside them; the candidates are the chats whose preview is newer than the chat's checkpoint (the start of the away period at first) and that the owner hasn't read, and their messages come in one batched fetch of /chats/{chatId}/messages, with no $select, $top or date filter. A question is a new message from someone else: any in a 1:1 chat, and in a group or meeting chat only one whose mentions name the owner's ID; never the owner's own, a bot's, a deleted one, a system event or a stand-in's (its label). It follows @odata.nextLink of the same collection for at most 5 fetches a poll, saying what it left. Every call goes through the stand-in's own daily Work IQ budget, logged as the stand-in's; a failed or throttled (HTTP 429) poll is logged as skipped and the next one backs off, at least as long as Retry-After asks; a spent budget pauses polling until midnight. The checkpoints in standin-chats.json keep only chat IDs and times: no message text, sender or name is kept or logged, nor in the audit; they are deleted when the owner is back and when the stand-in is turned off.",
+      "tests": [
+        "lib::standin::chats::the_watcher_finds_exactly_the_questions_to_the_owner_and_skips_what_they_read",
+        "lib::standin::chats::it_keeps_only_ids_and_times_and_never_a_message",
+        "lib::standin::chats::it_polls_every_2_minutes_in_working_hours_and_every_15_outside_only_while_away",
+        "lib::standin::chats::it_reads_at_most_5_pages_a_poll",
+        "lib::standin::chats::it_backs_off_on_errors_and_http_429_and_logs_the_skipped_poll",
+        "lib::standin::chats::polling_pauses_until_midnight_when_its_budget_is_spent",
+        "lib::standin::chats::turning_the_stand_in_off_deletes_its_checkpoints"
+      ]
+    },
+    {
+      "id": "STAND-14",
+      "area": "stand-in",
+      "claim": "The stand-in decides on each question its Teams chat watcher finds and posts nothing (issue #837, part 2: a dry run), run against a fake Work IQ and a fake model. A question the owner had read is logged as a skip (rule 0) before the rules; every other one goes through the stand-in's decision pipeline, as the questions from peers do: the fixed rules with the owner away as the watcher saw it, counting the logged replies toward the limits; then, for an answer candidate, topic routing and the model's answer; then the end of the absence in a take-a-message reply. The asker is the sender's Teams user ID, in their tenant's organization (only for a person in a tenant), and the owner's organization is their Work IQ account's tenant, so a guest from another tenant gets the take-a-message reply from the rules alone and the model isn't asked. Each decision goes into the stand-in's log with the message's ID, and a reply as 'dry run: would reply, nothing was posted', which the limits count as a reply; a taken message waits in the queue. Every Work IQ call is a fetch: nothing is posted. The agent's log says only the decision, its rule, whether it would reply and the log entry's ID, never the question, the asker or why. Each question is decided once across polls and agent restarts: when deciding fails part-way the checkpoints stay where they were and the next poll reads the questions again, but only those the stand-in's log doesn't have yet are decided.",
+      "tests": [
+        "lib::standin::chats::each_question_is_decided_as_a_dry_run_that_would_reply_and_posts_nothing",
+        "lib::standin::chats::each_question_is_decided_once_across_polls_and_restarts"
+      ]
+    },
+    {
       "id": "PLAN-EDIT-1",
       "area": "web ui",
       "claim": "The plan editor reads plan text as the plan parser does, part by part, for its colors and its suggestions as you type (issue #884). ui/plan-text.js tokenize splits each line into parts with where each starts and ends, in order and never overlapping: comments (// lines), headers (claim:, tracker:, track:, retro:, resume:, delegate:, model:, effort:, kind:, about:) and their values, a claim line's id, a step's name (marked when the parser refuses it, such as a reserved name), after and the steps it names, step kinds (approve, team, pr, online, pause, offline, and now after offline @peer), targets (@peer, @peer:folder, @me, @workiq, #squad, #squad:folder), using and its provider, options (key=value; the steps apply= names, the claims claims= names) and issue references (#N and owner/repo#N in text, issue=#N, track: #N). A key=value whose key the parser doesn't take is marked unknown, and what to do starts there, as the parser reads it; words after what to do starts are text, and lines indented under a step or about: continue its text: they are never steps or headers. Its headers, option keys, step kinds and reserved step names are the ones the parser takes, no more and no fewer, checked against the parser itself. typingAt says what is typed at the caret and which part a suggestion replaces: a target after @ or # in a step's who-runs-it place (with the step's kind), an issue in issue= or after # in track:, the value of a known option after = (one of a list option's comma-separated values, with the others), or a step name in after or apply= (with the step's own name); anywhere else, nothing.",

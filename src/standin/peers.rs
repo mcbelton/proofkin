@@ -22,8 +22,8 @@ use crate::profile::Profile;
 pub const MAX_QUESTION_CHARS: usize = 4000;
 
 /// One question at a time: the limits count the replies in the log, so a question is judged
-/// and logged before the next one is judged.
-static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// and logged before the next one is judged, whether a peer, an agent or Teams asked it.
+pub(super) static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The peer chat command that asks the stand-in: `/ask-standin <question>`.
 pub const COMMAND: &str = "/ask-standin";
@@ -199,30 +199,11 @@ pub async fn ask(
         at: crate::runs::unix_now(),
     };
     let absence = away::Absence::now(standin.away, profile);
-    let judged = standin.judge_when(&owner, &question, &posted, &profile.knowledge(), &absence);
-    let judged = if judged.decision != Decision::AnswerCandidate {
-        judged
-    } else {
-        // What answers for the stand-in, as for every other question: a stand-in agent
-        // release's instructions and model, or the built-in instructions on the profile's
-        // model (see [`StandIn::answerer`]).
-        match (running, standin.answerer(profile).ok()) {
-            (Some(executor), Some(answerer))
-                if executor.providers().contains(&answerer.provider) =>
-            {
-                let asking = answerer.asking(executor);
-                standin
-                    .respond(profile, &owner, &question, judged, &asking)
-                    .await
-            }
-            _ => {
-                standin
-                    .respond_with_model(profile, &owner, &question, judged, bridge)
-                    .await
-            }
-        }
-    };
-    let judged = standin.dated(&owner, judged, &absence);
+    let judged = standin
+        .decide_when(
+            profile, &owner, &question, &posted, &absence, running, bridge,
+        )
+        .await;
     log::record(profile, &question, &judged)?;
     Ok(Asked::of(&judged))
 }
