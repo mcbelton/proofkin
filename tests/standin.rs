@@ -443,9 +443,9 @@ fn label_and_show_report_when_the_ai_marker_is_added() {
 }
 
 /// Commands keep what they don't change in standin.json, including the fields this version
-/// doesn't know (channels, and ones inside topics, audience, escalation and limits), the
-/// status_message setting, the topics and the never-answer subjects. With topics, on and away
-/// on, the stand-in would be active now.
+/// doesn't know (ones inside topics, audience, escalation and limits), a watched channel
+/// written by name only, the status_message setting, the topics and the never-answer subjects.
+/// With topics, on and away on, the stand-in would be active now.
 #[test]
 fn commands_keep_the_fields_they_do_not_know() {
     let home = tempfile::tempdir().unwrap();
@@ -1714,6 +1714,86 @@ fn teams_replies_on_refuses_without_an_agent_release_and_off_goes_back_to_the_dr
     assert_eq!(config(home).get("teams_replies"), None);
     let shown = standin(home, &["show"]);
     assert!(shown.contains(&row("teams", off)), "{shown}");
+}
+
+/// `channel list` and `show` give the watched channels: with their IDs, or saying which
+/// weren't looked up yet, and that the agent reads those looked up while the owner is away.
+/// `channel remove` stops watching one by its names (whatever their case) or IDs, keeping the
+/// other and its fields, and refuses one the stand-in doesn't watch, changing nothing.
+#[test]
+fn channel_list_and_remove_change_standin_json_and_show_lists_the_channels() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let none = "profile 'alice': the stand-in watches no Teams channels; to add one: proofkin \
+                standin channel add <team> <channel> --profile alice\n";
+    assert_eq!(standin(home, &["channel", "list"]), none);
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("channels", "none\n")), "{shown}");
+
+    let team = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    let releases = "19:releases0a1b2c@thread.tacv2";
+    let file = json!({
+        "enabled": true,
+        "channels": [
+            {"team": "Payments", "team_id": team, "channel": "Releases", "channel_id": releases},
+            {"team": "Platform", "channel": "General", "note": "written by hand"}
+        ]
+    });
+    std::fs::create_dir_all(profile_dir(home)).unwrap();
+    let text = serde_json::to_string_pretty(&file).unwrap();
+    std::fs::write(profile_dir(home).join("standin.json"), text).unwrap();
+
+    let listed = [
+        "profile 'alice': the stand-in watches 2 Teams channels for @mentions of you; the agent \
+         reads those looked up while you are away\n"
+            .to_owned(),
+        format!("  Payments / Releases: team {team}, channel {releases}\n"),
+        "  Platform / General: not looked up yet; to look it up: proofkin standin channel add \
+         \"Platform\" \"General\" --profile alice\n"
+            .to_owned(),
+    ]
+    .concat();
+    assert_eq!(standin(home, &["channel", "list"]), listed);
+    let shown = standin(home, &["show"]);
+    let channels = "Payments / Releases, Platform / General (not looked up yet); the agent \
+                    reads those looked up while you are away\n";
+    assert!(shown.contains(&row("channels", channels)), "{shown}");
+
+    let out = standin(home, &["channel", "remove", "payments", "RELEASES"]);
+    assert_eq!(
+        out,
+        "profile 'alice': the stand-in no longer watches Payments / Releases\n"
+    );
+    let mut expected = file;
+    let kept = expected["channels"][1].clone();
+    expected["channels"] = json!([kept]);
+    assert_eq!(config(home), expected);
+
+    let error = refused(home, &["channel", "remove", "Payments", "Releases"]);
+    let gone = "the stand-in watches no channel \"Releases\" of the team \"Payments\" (see \
+                proofkin standin channel list)";
+    assert!(error.contains(gone), "{error}");
+    assert_eq!(config(home), expected);
+
+    standin(home, &["channel", "remove", "Platform", "General"]);
+    assert_eq!(config(home).get("channels"), None);
+    assert_eq!(standin(home, &["channel", "list"]), none);
+}
+
+/// `channel add` looks the channel up through Work IQ, so without a Work IQ sign-in it
+/// refuses, saying how to sign in, and changes nothing.
+#[test]
+fn channel_add_needs_a_work_iq_sign_in_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let error = refused(home, &["channel", "add", "Payments", "Releases"]);
+    let sign_in = "Work IQ is not signed in for profile 'alice'; run: proofkin auth login workiq \
+                   --profile alice";
+    assert!(error.contains(sign_in), "{error}");
+    assert!(
+        !profile_dir(home).join("standin.json").exists(),
+        "channel add wrote standin.json"
+    );
 }
 
 /// `digest` prints the digest of alice's time away: with none yet, that there is none and how

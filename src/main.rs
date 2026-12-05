@@ -1024,6 +1024,9 @@ examples:
     /// it takes a message for you instead.
     #[command(subcommand)]
     Never(StandinNeverCommand),
+    /// Add, remove or list the Teams channels the stand-in watches for @mentions of you.
+    #[command(subcommand)]
+    Channel(StandinChannelCommand),
 }
 
 /// The stand-in's audience that is everyone.
@@ -1158,6 +1161,46 @@ already changes nothing."#)]
         profile: ProfileArg,
     },
     /// List the subjects the stand-in never answers.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum StandinChannelCommand {
+    /// Watch a Teams channel for @mentions of you, or look up again one it watches: Proofkin
+    /// looks up the team among the teams you are a member of, then the channel among its
+    /// channels, through Work IQ on the stand-in's own daily budget, and keeps their names and
+    /// IDs. While you are away, the agent reads the channels it watches for @mentions of you
+    /// and replies in their threads, as it does in your chats.
+    #[command(after_help = r#"examples:
+  proofkin standin channel add Payments Releases --profile alice
+  proofkin standin channel add "Payments team" "Release planning" --profile alice
+  proofkin standin channel add 8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f Releases --profile alice
+Give the names as Teams shows them (their case doesn't matter), or the IDs. When two of your
+teams or channels have the same name, it lists their IDs: give the one you mean. It needs Work
+IQ signed in (proofkin auth login workiq)."#)]
+    Add {
+        /// The team's name, or its ID.
+        team: String,
+        /// The channel's name, or its ID.
+        channel: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop watching a Teams channel.
+    #[command(after_help = r#"examples:
+  proofkin standin channel remove Payments Releases --profile alice"#)]
+    Remove {
+        /// The team's name (its case doesn't matter), or its ID.
+        team: String,
+        /// The channel's name (its case doesn't matter), or its ID.
+        channel: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List the Teams channels the stand-in watches, with their IDs.
     List {
         #[command(flatten)]
         profile: ProfileArg,
@@ -3914,6 +3957,59 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
         }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
         StandinCommand::Never(command) => run_standin_never(command)?,
+        StandinCommand::Channel(command) => run_standin_channel(command).await?,
+    }
+    Ok(())
+}
+
+/// Watches a Teams channel, looked up through Work IQ, stops watching one, or lists them.
+async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
+    use proofkin::standin::{StandIn, channels};
+    match command {
+        StandinChannelCommand::Add {
+            team,
+            channel,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let client = channels::connect(&profile)?;
+            let found = channels::resolve(&client, &team, &channel).await?;
+            let shown = found.describe(&profile.name);
+            let replaced = StandIn::update_channels(&profile.standin_path(), |standin| {
+                Ok(standin.add_channel(found))
+            })?;
+            let done = if replaced {
+                "still watches"
+            } else {
+                "now watches"
+            };
+            println!(
+                "profile '{}': the stand-in {done} this Teams channel for @mentions of you; the \
+                 agent reads it while you are away",
+                profile.name
+            );
+            println!("  {shown}");
+        }
+        StandinChannelCommand::Remove {
+            team,
+            channel,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let removed = StandIn::update_channels(&profile.standin_path(), |standin| {
+                standin.remove_channel(&team, &channel)
+            })?;
+            println!(
+                "profile '{}': the stand-in no longer watches {}",
+                profile.name,
+                removed.name()
+            );
+        }
+        StandinChannelCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_channel_list(&profile));
+        }
     }
     Ok(())
 }
