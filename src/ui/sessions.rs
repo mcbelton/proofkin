@@ -309,18 +309,10 @@ async fn check(auth: Arc<Auth>, hash: String, record: bool, kind: Kind) -> Resul
 }
 
 fn guard_stream(res: Response, s: AppState, host: String, hash: String) -> Response {
-    if !res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|value| value == "text/event-stream")
-    {
-        return res;
-    }
-    // Recheck before each event or keepalive so a signed-out tab's open streams end too, as
-    // do a GitHub sign-in's when it ends or its account or host is no longer allowed.
-    // Sending data to a tab isn't a use of its sign-in.
-    let (parts, body) = res.into_parts();
-    let stream = body.into_data_stream().take_while(move |_| {
+    // Recheck before each chunk (the opening, an event or a keepalive) so a signed-out tab's
+    // open streams end too, as do a GitHub sign-in's when it ends or its account or host is
+    // no longer allowed. Sending data to a tab isn't a use of its sign-in.
+    while_signed_in(res, move || {
         let (s, host, hash) = (s.clone(), host.clone(), hash.clone());
         async move {
             let Ok(kind) = kind_at(&s, &host) else {
@@ -330,12 +322,35 @@ fn guard_stream(res: Response, s: AppState, host: String, hash: String) -> Respo
                 .await
                 .unwrap_or(false)
         }
-    });
+    })
+}
+
+/// A live stream's chunks while `signed_in` says so, asked before each one, the first
+/// included: a stream whose sign-in has ended sends nothing more, not even its opening.
+/// Any other response as it is.
+fn while_signed_in<F, Fut>(res: Response, signed_in: F) -> Response
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    if !res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value == "text/event-stream")
+    {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let stream = body.into_data_stream().take_while(move |_| signed_in());
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use axum::response::sse::Event;
+
     use super::*;
 
     fn github(login: &str, host: &str) -> Option<GithubSession> {
@@ -390,5 +405,33 @@ mod tests {
         saved[1].created_ns = now - Duration::from_secs(12 * 3600 + 1).as_nanos();
         write_atomic_private(&auth.path, &serde_json::to_vec(&saved).unwrap()).unwrap();
         assert!(!opens(&alice, &at_tunnel(&["alice"])), "12 hours old");
+    }
+
+    /// The first chunk of `res`'s body, or `None` if it ends first; within a second.
+    async fn first_chunk(res: Response) -> Option<String> {
+        let mut body = res.into_body().into_data_stream();
+        let chunk = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("the stream sent a chunk or ended within a second");
+        chunk.map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
+    }
+
+    /// The guard checks the sign-in before a live stream's first chunk too: a tab still
+    /// signed in gets the opening at once, with no event sent; a stream whose session has
+    /// ended sends nothing, not even the opening (#1000).
+    #[tokio::test]
+    async fn a_stream_whose_session_has_ended_sends_nothing_not_even_its_opening() {
+        let stream = || {
+            let no_events = futures_util::stream::pending::<Result<Event, Infallible>>();
+            super::super::live_stream(no_events).into_response()
+        };
+        assert_eq!(
+            first_chunk(while_signed_in(stream(), || async { true })).await,
+            Some(": open\nretry: 3000\n\n".to_owned())
+        );
+        assert_eq!(
+            first_chunk(while_signed_in(stream(), || async { false })).await,
+            None
+        );
     }
 }

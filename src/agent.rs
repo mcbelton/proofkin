@@ -17,7 +17,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 
 use crate::audit::{AuditEntry, AuditLog, Outcome, QuestionFailure};
 use crate::chat_context as context;
-use crate::check_slots::{Machine, RunningTask, machine_id};
+use crate::check_slots::{MACHINE_FULL, Machine, RunningTask, machine_id};
 use crate::evidence::{
     CHECK_TIMEOUT, CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence,
     EvidenceKind, GitCommit, MAX_ATTEMPTS, WORKER_CHECK_GUIDANCE, retry_prompt_with_ci,
@@ -27,7 +27,8 @@ use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{
-    ALPN, MachineInfo, Message, Origin, Phase, Progress, WaitCounts, Waiting, write_message,
+    ALPN, MachineInfo, Message, Origin, Phase, Progress, ResourceLimits, WaitCounts, Waiting,
+    write_message,
 };
 use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait, failed_checks};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewAnswer, ReviewThread};
@@ -123,15 +124,13 @@ impl CheckBaseline<'_> {
             let root = worktrees_dir.join(&self.share.name);
             let wt = Worktree::for_check(&self.share.path, &root, commit).await?;
             let dir = wt.path.join(prefix);
-            let report = |state| {
-                if let CheckProgress::Waiting(n) = state {
-                    checking(format!(
-                        "{comparison}; {}",
-                        crate::check_slots::waiting_text(n)
-                    ));
-                } else {
-                    checking(comparison.clone());
-                }
+            let report = |state| match state {
+                CheckProgress::Waiting(n) => checking(format!(
+                    "{comparison}; {}",
+                    crate::check_slots::waiting_text(n)
+                )),
+                CheckProgress::Held(why) => checking(format!("{comparison}; {why}")),
+                _ => checking(comparison.clone()),
             };
             Ok::<_, anyhow::Error>(run_check_baseline(name, command, &dir, timeout, report).await)
         }
@@ -274,6 +273,8 @@ impl PullStatuses<'_> {
 pub const MAX_CONCURRENT_TASKS: usize = 2;
 /// Check slots and other profiles' running tasks can change between our own tasks.
 const MACHINE_LOAD_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the agent looks whether its disk is short enough to remove build caches.
+const CACHE_CLEAN_INTERVAL: Duration = Duration::from_secs(30);
 const HOUR: Duration = Duration::from_secs(3600);
 /// How long a dropped peer may take to reconnect before `PeerDisconnected` is reported.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
@@ -470,6 +471,11 @@ pub enum Event {
     },
     PeerControl {
         warn: bool,
+        text: String,
+    },
+    /// What this agent did to its machine, such as removing idle worktrees' build caches
+    /// while its disk was short. It is already in the agent's log.
+    MachineNotice {
         text: String,
     },
     /// A request, decision or result in either direction.
@@ -1266,6 +1272,8 @@ struct Slots {
     waiting: HashMap<TaskId, WaitKind>,
     machine: Option<MachineInfo>,
     machine_load_failed: bool,
+    /// Why the next task waits with a slot free: the machine is short of resources.
+    held: Option<String>,
 }
 
 impl Slots {
@@ -1281,6 +1289,7 @@ impl Slots {
     }
 
     fn fill(&mut self, shares: &ShareStore, machine: Option<&Machine>) {
+        self.held = None;
         while self.holding.len() < MAX_CONCURRENT_TASKS {
             // Take the oldest runnable task without reserving a slot for a blocked folder.
             let Some(index) = self
@@ -1290,15 +1299,26 @@ impl Slots {
             else {
                 break;
             };
+            if let Some(why) = machine.and_then(Machine::hold_task) {
+                self.held = Some(why);
+                break;
+            }
+            let running = match machine.map(Machine::start_task) {
+                None => None,
+                Some(Ok(Some(running))) => Some(running),
+                Some(Ok(None)) => {
+                    // Another agent on this machine took the last task of its budget.
+                    let why = machine.and_then(Machine::hold_task);
+                    self.held = why.or_else(|| Some(MACHINE_FULL.to_owned()));
+                    break;
+                }
+                Some(Err(error)) => {
+                    eprintln!("could not track a task's machine load: {error:#}");
+                    None
+                }
+            };
             let task = self.queue.remove(index).expect("index in the queue");
             if task.ready.send(()).is_ok() {
-                let running = machine.and_then(|m| match m.start_task() {
-                    Ok(running) => Some(running),
-                    Err(error) => {
-                        eprintln!("could not track a task's machine load: {error:#}");
-                        None
-                    }
-                });
                 self.holding.insert(
                     task.id,
                     HeldTask {
@@ -1331,6 +1351,13 @@ impl Slots {
         changed
     }
 
+    /// Whether a task held back for resources can start now, or waits for another reason.
+    fn hold_changed(&self, machine: Option<&Machine>) -> bool {
+        !self.queue.is_empty()
+            && self.held.is_some()
+            && machine.and_then(Machine::hold_task) != self.held
+    }
+
     fn queue_reports(&self, shares: &ShareStore, agent: &str) -> Vec<(TaskId, String)> {
         let mut agent_ahead = 0;
         let mut folder_ahead = HashMap::new();
@@ -1343,7 +1370,9 @@ impl Slots {
                         folder_ahead.entry(folder).or_insert(0),
                     ),
                     None => (
-                        format!("waiting for a free slot on {agent}"),
+                        self.held
+                            .clone()
+                            .unwrap_or_else(|| format!("waiting for a free slot on {agent}")),
                         &mut agent_ahead,
                     ),
                 };
@@ -1630,7 +1659,7 @@ impl Agent {
             .machine_home
             .as_deref()
             .and_then(|home| match Machine::open(home) {
-                Ok(machine) => Some(machine),
+                Ok(machine) => Some(machine.with_worktrees(config.worktrees_dir.clone())),
                 Err(error) => {
                     eprintln!("could not set up machine load reports: {error:#}");
                     None
@@ -1845,6 +1874,14 @@ impl Agent {
                 }
             }
         });
+    }
+
+    /// The ID of the machine this agent runs on (see [`MachineInfo`]), if it reports one.
+    pub fn machine_id(&self) -> Option<String> {
+        self.inner
+            .machine
+            .as_ref()
+            .map(|machine| machine.id().to_owned())
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
@@ -7626,14 +7663,55 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         }
     }
 
+    /// Makes this agent's tasks and checks wait by `limits` (`proofkin agent limits`).
+    fn apply_limits(&self, limits: ResourceLimits) {
+        if let Some(machine) = &self.machine {
+            machine.set_limits(limits);
+        }
+        // Checks wait for resources only in the program (see hold_work_for_resources).
+        if crate::resources::admission().is_some() {
+            crate::resources::set_check_limits(limits);
+        }
+    }
+
     async fn watch_machine(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
+        let cleaning = Arc::new(AtomicBool::new(false));
+        let mut cleaned: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 _ = shutdown.wait_for(|stopping| *stopping) => return,
                 () = tokio::time::sleep(MACHINE_LOAD_INTERVAL) => {}
             }
+            if cleaned.is_none_or(|at| at.elapsed() >= CACHE_CLEAN_INTERVAL)
+                && !cleaning.swap(true, Ordering::AcqRel)
+            {
+                cleaned = Some(tokio::time::Instant::now());
+                let (inner, cleaning) = (self.clone(), cleaning.clone());
+                tokio::task::spawn_blocking(move || {
+                    let notes = inner
+                        .machine
+                        .as_ref()
+                        .map(Machine::clean_caches)
+                        .unwrap_or_default();
+                    for text in notes {
+                        eprintln!("{text}");
+                        let _ = inner.events.send(Event::MachineNotice { text });
+                    }
+                    cleaning.store(false, Ordering::Release);
+                });
+            }
             if self.peers.lock().unwrap().is_empty() {
+                continue;
+            }
+            let held = {
+                let slots = self.slots.lock().unwrap();
+                slots.hold_changed(self.machine.as_ref())
+            };
+            if held {
+                // Start the tasks held for resources the machine has again, or tell their
+                // requesters the new reason they wait.
+                self.update_slots(|_| {});
                 continue;
             }
             let mut slots = self.slots.lock().unwrap();
@@ -7831,6 +7909,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             let report = |state| {
                 let text = match state {
                     CheckProgress::Waiting(n) => crate::check_slots::waiting_text(n),
+                    CheckProgress::Held(why) => why,
                     CheckProgress::Starting => text.clone(),
                     CheckProgress::CargoLock(changes) => changes,
                 };
@@ -9171,6 +9250,12 @@ async fn run_connection(
                 Message::ControlAvailability { availability } => {
                     inner.control_availability(peer_id, conn_id, availability);
                 }
+                Message::LimitsRequest { request_id, limits, reset } => {
+                    inner.receive_limits(peer_id, conn_id, request_id, limits, reset);
+                }
+                Message::LimitsStatus { request_id, limits, refused } => {
+                    inner.limits_status(peer_id, request_id, limits, refused);
+                }
                 Message::TaskRequest {
                     task_id,
                     task,
@@ -9558,9 +9643,12 @@ mod tests {
             home: home.path().to_path_buf(),
             limit: std::num::NonZeroUsize::MIN,
             quick_secs: 0,
+            gauge: None,
         };
         let check = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
-        let mut waiting = Box::pin(slots.acquire(|count| assert_eq!(count, 1)));
+        let mut waiting = Box::pin(slots.acquire(|wait| {
+            assert_eq!(wait, crate::check_slots::SlotWait::Queue(1));
+        }));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         wait_for(1, 1).await;
         drop(waiting);
@@ -9569,6 +9657,127 @@ mod tests {
         wait_for(0, 0).await;
         boss.shutdown().await;
         worker.shutdown().await;
+    }
+
+    /// A machine whose memory is under its floor: 1.4 GiB of 16 GiB available.
+    fn short_of_memory(home: &Path) -> (crate::resources::fake::Fake, Machine) {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| r.memory = (16 * GIB, tenths(14)));
+        (fake, Machine::open(home).unwrap().with_gauge(gauge))
+    }
+
+    fn queued(slots: &mut Slots, id: TaskId) -> oneshot::Receiver<()> {
+        let (ready, started) = oneshot::channel();
+        slots.queue.push_back(WaitingTask {
+            id,
+            folder: None,
+            ready,
+        });
+        started
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, machine) = short_of_memory(home.path());
+        let shares = ShareStore::default();
+        let mut slots = Slots::default();
+        let id = (SecretKey::generate().public(), 1);
+        let mut started = queued(&mut slots, id);
+
+        slots.fill(&shares, Some(&machine));
+        assert!(slots.holding.is_empty());
+        assert!(started.try_recv().is_err());
+        assert_eq!(
+            slots.queue_reports(&shares, "worker"),
+            [(
+                id,
+                "waiting for memory: 1.4 GiB available, the floor is 2 GiB (next in line)"
+                    .to_owned()
+            )]
+        );
+        assert!(!slots.hold_changed(Some(&machine)));
+
+        fake.set(|r| r.memory.1 = 8 << 30);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(slots.hold_changed(Some(&machine)), "the agent looks again");
+        slots.fill(&shares, Some(&machine));
+        assert!(slots.holding.contains_key(&id));
+        assert!(started.try_recv().is_ok());
+        assert_eq!(slots.held, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_outside_a_slot_are_not_held_back_by_resources() {
+        let home = tempfile::tempdir().unwrap();
+        let (_fake, machine) = short_of_memory(home.path());
+        let shares = ShareStore::default();
+        let mut slots = Slots::default();
+        let peer = SecretKey::generate().public();
+        // A pull request step waiting for GitHub, a sign-off and a team's wait.
+        slots.waiting.insert((peer, 1), WaitKind::Github);
+        slots.waiting.insert((peer, 2), WaitKind::Owner);
+        slots.waiting.insert((peer, 3), WaitKind::Team);
+        slots.fill(&shares, Some(&machine));
+        assert_eq!(
+            slots.held, None,
+            "they hold no slot, so nothing holds them back"
+        );
+        assert!(!slots.hold_changed(Some(&machine)));
+
+        // A task that needs a slot waits; the waits outside keep waiting only for their own.
+        let mut started = queued(&mut slots, (peer, 4));
+        slots.fill(&shares, Some(&machine));
+        assert!(started.try_recv().is_err());
+        assert!(slots.held.is_some());
+        let Message::Load { waiting, .. } = slots.load_for(&peer, true, false) else {
+            panic!("a load report");
+        };
+        assert_eq!((waiting.github, waiting.owner, waiting.team), (1, 1, 1));
+        assert_eq!(slots.queue_reports(&shares, "worker").len(), 1);
+    }
+
+    #[test]
+    fn a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let budget = ResourceLimits {
+            machine_tasks: Some(3),
+            ..ResourceLimits::default()
+        };
+        let (mine, other) = (
+            Machine::open(home.path()).unwrap(),
+            Machine::open(home.path()).unwrap(),
+        );
+        mine.set_limits(budget);
+        other.set_limits(budget);
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let (mut a, mut b) = (Slots::default(), Slots::default());
+        let mut started_on_a: Vec<_> = (1..=2).map(|n| queued(&mut a, (peer, n))).collect();
+        a.fill(&shares, Some(&mine));
+        assert!(started_on_a.iter_mut().all(|task| task.try_recv().is_ok()));
+
+        let mut third = queued(&mut b, (peer, 3));
+        let mut fourth = queued(&mut b, (peer, 4));
+        b.fill(&shares, Some(&other));
+        assert!(third.try_recv().is_ok());
+        assert!(fourth.try_recv().is_err(), "this agent has a slot free");
+        assert_eq!(
+            b.queue_reports(&shares, "worker"),
+            [(
+                (peer, 4),
+                "waiting for a free slot on this machine: 3 of 3 in use (next in line)".to_owned()
+            )]
+        );
+        assert!(!b.hold_changed(Some(&other)));
+
+        // A task finishes on the other agent.
+        a.holding.remove(&(peer, 1));
+        assert!(b.hold_changed(Some(&other)), "the agent looks again");
+        b.fill(&shares, Some(&other));
+        assert!(fourth.try_recv().is_ok());
+        assert_eq!(b.held, None);
     }
 
     async fn assert_context_revocation(

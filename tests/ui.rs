@@ -321,11 +321,18 @@ async fn peers_api_shows_which_peers_share_a_machine_and_its_load() {
     assert_eq!(peers[0]["name"], "alice");
     assert_eq!(peers[1]["name"], "bob");
     let machine = &peers[0]["machine"];
-    assert_eq!(machine, &peers[1]["machine"]);
+    // Each agent reports its own worktrees, so only the machine's id is the same.
+    assert_eq!(machine["id"], peers[1]["machine"]["id"]);
     assert!(machine["id"].as_str().is_some_and(|id| id.len() == 36));
     assert_eq!(machine["tasks_running"], 0);
     assert_eq!(machine["checks_running"], 0);
     assert_eq!(machine["checks_waiting"], 0);
+    assert!(
+        machine["resources"]["processors"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{machine}"
+    );
 }
 
 const OLD_RELEASE: &str = "0.34.0";
@@ -6063,6 +6070,81 @@ async fn the_feed_reports_an_offline_drain_without_an_owner_pause() {
     worker.shutdown().await;
 }
 
+/// Machine limits… in the web UI asks a peer that lets this agent control it to keep its
+/// floors, ceiling and budget, sizes read as `proofkin agent limits` reads them: the peer
+/// saves them in its own profile and the answer is what it applied. A size that can't be
+/// read, a ceiling over 100% and a peer off the allowlist are refused, saying why, and the
+/// peer's limits stay as they were.
+#[tokio::test]
+async fn the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not() {
+    use proofkin::protocol::ResourceLimits;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let worker_profile = Profile::open_in(home.path(), "worker").unwrap();
+    let (page, server) = signoff_page(profile, None).await;
+    let mut config = AgentConfig::new("worker", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut grant = signoff_peer("boss", page.agent.id());
+    grant.can_control = true;
+    config.trust.allow(grant);
+    config.trust.save(&worker_profile.trust_path()).unwrap();
+    config.pause_profile = Some(worker_profile.clone());
+    let (worker, _events) = Agent::bind(config).await.unwrap();
+    page.agent.allow(signoff_peer("worker", worker.id()));
+    page.agent.connect(worker.addr()).await.unwrap();
+    wait_until("control permission", || {
+        page.agent.peers().iter().any(|peer| peer.can_control)
+    })
+    .await;
+
+    let path = format!("/api/peers/{}/limits", worker.id());
+    let body = json!({ "memory_floor": "4GiB", "cpu_ceiling": 85, "reset": true });
+    let answer = page.call("POST", &path, Some(body)).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let applied = ResourceLimits {
+        memory_floor: Some(4 << 30),
+        cpu_ceiling: Some(85),
+        ..ResourceLimits::default()
+    };
+    assert_eq!(
+        serde_json::from_value::<ResourceLimits>(answer.json()).unwrap(),
+        applied
+    );
+    assert_eq!(worker_profile.reload().unwrap().config.limits, applied);
+
+    for (body, error) in [
+        (json!({ "disk_floor": "lots" }), "disk floor: "),
+        (
+            json!({ "cpu_ceiling": 101 }),
+            "the processor ceiling must be a percentage from 1 to 100, not 101",
+        ),
+    ] {
+        let answer = page.call("POST", &path, Some(body)).await;
+        assert_eq!(answer.status, 400, "{}", answer.body);
+        let said = answer.json()["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(said.starts_with(error), "{said}");
+    }
+    assert_eq!(worker_profile.reload().unwrap().config.limits, applied);
+    let stranger = SecretKey::generate().public();
+    let answer = page
+        .call(
+            "POST",
+            &format!("/api/peers/{stranger}/limits"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(answer.status, 400, "{}", answer.body);
+    assert_eq!(answer.json()["error"], "that peer is not on the allowlist");
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
 #[tokio::test]
 async fn taking_a_peer_offline_now_stops_its_step_and_auto_resumes_after_online() {
     use proofkin::protocol::ControlStatus;
@@ -9991,6 +10073,70 @@ async fn the_github_sign_in_settings_are_changed_and_listed_from_the_cli() {
     assert!(added.contains("no GitHub client ID yet"), "{added}");
 }
 
+/// The first chunk of a live stream's body, read within a second of asking for the stream.
+async fn first_chunk(port: u16, path: &str, token: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut events = ui_events(port, path, token).await;
+        let size = events.next_line().await.unwrap().expect("a first chunk");
+        let size = usize::from_str_radix(&size, 16).expect("a chunked body");
+        let mut chunk = String::new();
+        while chunk.len() < size {
+            chunk += &events.next_line().await.unwrap().expect("the whole chunk");
+            chunk.push('\n');
+        }
+        chunk
+    })
+    .await
+    .expect("the first chunk came within a second")
+}
+
+/// Each live stream sends its opening (a comment and the retry delay) as soon as it opens,
+/// before any event, so a proxy that holds the headers until the first body chunk, such as a
+/// Dev Tunnel, passes them on at once (#1000): with the link, and with a tab's session
+/// through the sign-in guard.
+#[tokio::test]
+async fn each_live_stream_sends_its_opening_within_a_second_with_no_event_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    for path in ["/api/events", "/api/private-chat/events"] {
+        for token in [&boss.token, &session] {
+            assert_eq!(
+                first_chunk(boss.port, path, token).await,
+                ": open\nretry: 3000\n\n",
+                "{path}"
+            );
+        }
+    }
+}
+
+/// A stream asked for with a session that has been signed out sends nothing: no opening,
+/// no event, only the refusal (#1000).
+#[tokio::test]
+async fn a_signed_out_sessions_stream_sends_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    assert_eq!(ui::sign_out_sessions(&profile).unwrap(), 1);
+    for path in ["/api/events", "/api/private-chat/events"] {
+        let path = format!("{path}?token={session}");
+        let denied = tokio::time::timeout(
+            wait(),
+            request(boss.port, "GET", &path, &boss.host, None, None),
+        )
+        .await
+        .expect("a signed-out session's stream closes at once");
+        assert_eq!(denied.status, 401, "{path}");
+        assert!(!denied.headers.contains("text/event-stream"), "{path}");
+        assert!(
+            !denied.body.contains(": open") && !denied.body.contains("data:"),
+            "{path}: {}",
+            denied.body
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_ui_session_reconnects_after_restart_at_the_same_address_but_the_old_link_does_not() {
     let fixture = TrackerFixture::new();
@@ -12447,6 +12593,64 @@ fn peer_badges_show_work_waiting_outside_task_slots() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the peer badge tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A peer card's machine line shows the processors, memory and disk space its agent
+/// reports, every number in its tooltip, and says when an older agent reported none.
+#[test]
+fn peer_cards_show_machine_resources_or_that_none_are_reported() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("machine-resources.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the machine resources tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The connected peers list groups peers by machine, older agents last: each machine shows
+/// its CPU, memory available out of total, disk free, tasks out of its budget (the one its
+/// agents report, or the sum of their slots), checks out of its check slots, and a warning
+/// chip for each floor or ceiling it crosses (tests/machine-groups.test.cjs, run in node).
+#[test]
+fn peers_are_grouped_by_machine_with_its_resources_budget_and_warnings() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("machine-groups.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the machine group tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Machine limits dialog shows the limits a controlled peer reports exactly, sends them
+/// back with each empty field at its default, and names a field that is wrong (a ceiling
+/// outside 1 to 100%, a budget under one task) without sending anything
+/// (tests/peer-limits.test.cjs, run in node).
+#[test]
+fn the_machine_limits_dialog_shows_and_sends_a_peers_limits_and_names_a_wrong_field() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-limits.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the machine limits dialog tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

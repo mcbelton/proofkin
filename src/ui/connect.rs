@@ -22,7 +22,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::sse::{Event as SseEvent, KeepAlive};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,8 +31,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    ApiError, AppState, Shared, TaskBody, TaskView, cancel_running, internal, now_ms, plan_check,
-    run_details, start_plan, start_task,
+    ApiError, AppState, Shared, TaskBody, TaskView, cancel_running, internal, live_stream, now_ms,
+    plan_check, run_details, start_plan, start_task,
 };
 use crate::llm::Provider;
 use crate::plan::ANY_SQUAD;
@@ -541,7 +541,7 @@ fn progress_stream(
     let events = ReceiverStream::new(rx)
         .map(|event: Value| Ok::<_, Infallible>(SseEvent::default().data(event.to_string())));
     Some(
-        Sse::new(events)
+        live_stream(events)
             .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
             .into_response(),
     )
@@ -1034,7 +1034,7 @@ async fn factory_stream(
     let events = ReceiverStream::new(rx)
         .map(|event: Value| Ok::<_, Infallible>(SseEvent::default().data(event.to_string())));
     Some(
-        Sse::new(events)
+        live_stream(events)
             .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
             .into_response(),
     )
@@ -1971,7 +1971,7 @@ fn stream_job(s: &AppState, id: Value, job: Job) -> Response {
     tokio::spawn(async move { follow(&shared, &id, &job, tx).await });
     let events = ReceiverStream::new(rx)
         .map(|event: Value| Ok::<_, Infallible>(SseEvent::default().data(event.to_string())));
-    Sse::new(events)
+    live_stream(events)
         .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
         .into_response()
 }

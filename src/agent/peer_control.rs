@@ -16,7 +16,7 @@ use crate::audit::AuditLog;
 use crate::profile::AvailabilityChoice;
 use crate::protocol::{
     ControlOrigin, ControlState, ControlStatus, Message, PeerAvailability, PeerPauseReport,
-    UpgradeStatus,
+    ResourceLimits, UpgradeStatus,
 };
 use crate::trust::TrustStore;
 use crate::workers::Supervisor;
@@ -68,6 +68,16 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
         }
         | Message::ControlPermission { allowed: _ }
         | Message::ControlAvailability { availability: _ }
+        | Message::LimitsRequest {
+            request_id: _,
+            limits: _,
+            reset: _,
+        }
+        | Message::LimitsStatus {
+            request_id: _,
+            limits: _,
+            refused: _,
+        }
         | Message::Load {
             running: _,
             queued: _,
@@ -94,9 +104,13 @@ pub(super) struct Controls {
     worker_stopping: watch::Sender<bool>,
     drain: Mutex<Option<Drain>>,
     asked: Mutex<HashMap<(EndpointId, u64), Asked>>,
+    /// Limits requests waiting for their peer's answer.
+    limits_asked: Mutex<HashMap<(EndpointId, u64), LimitsReply>>,
     reports: Mutex<HashMap<EndpointId, (u64, ControlStatus)>>,
     workers: Mutex<Weak<Supervisor>>,
 }
+
+type LimitsReply = oneshot::Sender<std::result::Result<ResourceLimits, String>>;
 
 struct Request {
     peer: EndpointId,
@@ -154,6 +168,7 @@ impl Controls {
             worker_stopping: watch::Sender::new(false),
             drain: Mutex::default(),
             asked: Mutex::default(),
+            limits_asked: Mutex::default(),
             reports: Mutex::default(),
             workers: Mutex::default(),
         }
@@ -306,6 +321,55 @@ impl Agent {
         match status {
             ControlStatus::Refused { reason } => bail!("{reason}"),
             status => Ok(status),
+        }
+    }
+
+    /// Asks `peer`, which lets this agent control it, to set the resource limits in
+    /// `change` (after clearing them all with `reset`), and returns its limits as it
+    /// applied them. The peer keeps them in its own profile and may refuse.
+    pub async fn request_peer_limits(
+        &self,
+        peer: &str,
+        change: ResourceLimits,
+        reset: bool,
+    ) -> Result<ResourceLimits> {
+        change.validate()?;
+        let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
+        let (tx, reply) = oneshot::channel();
+        let (id, name) = {
+            let peers = self.inner.peers.lock().unwrap();
+            let (&id, handle) = peers
+                .iter()
+                .find(|(id, p)| p.name == peer || id.to_string() == peer)
+                .with_context(|| format!("{peer} is not connected"))?;
+            ensure!(
+                handle.can_control,
+                "{} does not allow control from this agent",
+                handle.name
+            );
+            let mut asked = self.inner.controls.limits_asked.lock().unwrap();
+            asked.insert((id, request_id), tx);
+            let sent = handle.tx.send(Message::LimitsRequest {
+                request_id,
+                limits: change,
+                reset,
+            });
+            if sent.is_err() {
+                asked.remove(&(id, request_id));
+                bail!("connection to {} closed", handle.name);
+            }
+            (id, handle.name.clone())
+        };
+        let answer = tokio::time::timeout(CONTROL_ANSWER_WAIT, reply).await;
+        self.inner
+            .controls
+            .limits_asked
+            .lock()
+            .unwrap()
+            .remove(&(id, request_id));
+        match answer {
+            Ok(Ok(result)) => result.map_err(anyhow::Error::msg),
+            _ => bail!("{name} did not answer (an older release doesn't take limits requests)"),
         }
     }
 }
@@ -756,6 +820,109 @@ impl Inner {
         if request.owner && request.state == ControlState::Offline && !self.service {
             self.controls.worker_stopping.send_replace(true);
         }
+    }
+
+    /// Applies a controller's [`Message::LimitsRequest`] to this agent's profile, or
+    /// refuses it, and answers with the limits this agent now has.
+    pub(super) fn receive_limits(
+        &self,
+        peer: EndpointId,
+        conn_id: u64,
+        request_id: u64,
+        change: ResourceLimits,
+        reset: bool,
+    ) {
+        let Some((name, tx)) = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .filter(|handle| handle.conn_id == conn_id)
+            .map(|handle| (handle.name.clone(), handle.tx.clone()))
+        else {
+            return;
+        };
+        let asks_only = change.is_empty() && !reset;
+        let applied = (|| -> Result<ResourceLimits> {
+            ensure!(
+                self.allows_peer_control(&peer),
+                "this agent does not allow control from {name}"
+            );
+            let profile = self
+                .controls
+                .profile
+                .as_ref()
+                .context("this agent has no profile to keep its limits in")?;
+            if asks_only {
+                return Ok(profile.reload()?.config.limits);
+            }
+            let limits = profile.update_limits(&change, reset)?;
+            self.apply_limits(limits);
+            Ok(limits)
+        })();
+        let (warn, text, answer) = match applied {
+            Ok(limits) => (
+                false,
+                format!(
+                    "{name} {} this agent's limits: {}",
+                    if asks_only { "read" } else { "set" },
+                    limits.summary()
+                ),
+                Message::LimitsStatus {
+                    request_id,
+                    limits: Some(limits),
+                    refused: None,
+                },
+            ),
+            Err(error) => {
+                let reason = crate::redact::redact(&format!("{error:#}")).0;
+                (
+                    true,
+                    format!("{name} asked to change this agent's limits; refused: {reason}"),
+                    Message::LimitsStatus {
+                        request_id,
+                        limits: None,
+                        refused: Some(reason),
+                    },
+                )
+            }
+        };
+        let _ = self.events.send(Event::PeerControl { warn, text });
+        let _ = tx.send(answer);
+    }
+
+    /// A peer's answer to this agent's limits request.
+    pub(super) fn limits_status(
+        &self,
+        peer: EndpointId,
+        request_id: u64,
+        limits: Option<ResourceLimits>,
+        refused: Option<String>,
+    ) {
+        let Some(reply) = self
+            .controls
+            .limits_asked
+            .lock()
+            .unwrap()
+            .remove(&(peer, request_id))
+        else {
+            return;
+        };
+        let name = self.peers.lock().unwrap().get(&peer).map_or_else(
+            || peer.fmt_short().to_string(),
+            |handle| handle.name.clone(),
+        );
+        let result = match (limits, refused) {
+            (_, Some(reason)) => Err(crate::redact::redact(&clean_label(&reason)).0),
+            (Some(limits), None) => Ok(limits),
+            (None, None) => Err(format!("{name} answered without its limits")),
+        };
+        let (warn, text) = match &result {
+            Ok(limits) => (false, format!("{name}'s limits: {}", limits.summary())),
+            Err(reason) => (true, format!("{name} refused the limits: {reason}")),
+        };
+        let _ = self.events.send(Event::PeerControl { warn, text });
+        let _ = reply.send(result);
     }
 
     fn advance_drain(self: &Arc<Self>, drain: &mut Option<Drain>) {

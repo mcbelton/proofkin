@@ -639,7 +639,7 @@ async function logCases() {
   await fire($('#standin-queue li[data-id="b2b2b2b2"] button'), "click");
   assert.equal(requests.length - sent, 1);
   assert.deepEqual(await queueNow(), []);
-  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, the question shows here until you mark it done.");
+  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you mark it done.");
   assert.equal(count.childNodes.length, 0, "no count when nothing waits");
   assert.equal(count.getAttribute("title"), null);
   assert.equal(document.activeElement, $("#standin-queue"));

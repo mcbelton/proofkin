@@ -1539,6 +1539,38 @@
     </form>
   </dialog>
 
+  <dialog id="peer-limits-dialog" aria-labelledby="peer-limits-h">
+    <form method="dialog" id="peer-limits-form" novalidate>
+      <h2 id="peer-limits-h">Machine limits</h2>
+      <p class="muted small" id="peer-limits-about">The peer holds work back on its machine past these limits. It keeps them in its own profile and may refuse.</p>
+      <label class="field narrow">
+        <span>Memory floor</span>
+        <input id="peer-limits-memory" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-limits-memory-hint">
+        <span class="muted small" id="peer-limits-memory-hint">Tasks and checks wait while less memory is available, for example 4GiB. Empty: the larger of 10% and 2 GiB.</span>
+      </label>
+      <label class="field narrow">
+        <span>Disk floor</span>
+        <input id="peer-limits-disk" type="text" autocomplete="off" spellcheck="false" aria-describedby="peer-limits-disk-hint">
+        <span class="muted small" id="peer-limits-disk-hint">Tasks and checks wait, and idle worktrees lose their build caches, while less disk is free, for example 20GiB. Empty: the larger of 10% and 10 GiB.</span>
+      </label>
+      <label class="field narrow">
+        <span>Processor ceiling (%)</span>
+        <input id="peer-limits-cpu" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="peer-limits-cpu-hint">
+        <span class="muted small" id="peer-limits-cpu-hint">Checks wait while the processors are busier over a minute. Empty: 90.</span>
+      </label>
+      <label class="field narrow">
+        <span>Tasks on its machine</span>
+        <input id="peer-limits-tasks" type="number" min="1" step="1" inputmode="numeric" aria-describedby="peer-limits-tasks-hint">
+        <span class="muted small" id="peer-limits-tasks-hint">The most tasks all the agents on its machine run at once. Empty: the sum of their own slots.</span>
+      </label>
+      <p class="form-error" id="peer-limits-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="peer-limits-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="peer-limits-submit">Save limits</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="kb-import-dialog" aria-labelledby="kb-import-h">
     <form method="dialog" id="kb-import-form" novalidate>
       <h2 id="kb-import-h">Import from Microsoft 365</h2>

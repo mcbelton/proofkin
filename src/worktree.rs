@@ -224,7 +224,14 @@ fn tracks_cache(listing: &str, name: &str) -> bool {
 /// across agents sharing the same paths or a change to the folder's repository.
 struct Slot {
     cache: PathBuf,
-    _lock: File,
+    /// Its modification time says when a task last used the slot.
+    lock: File,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _ = self.lock.set_modified(std::time::SystemTime::now());
+    }
 }
 
 impl Slot {
@@ -275,11 +282,12 @@ impl Slot {
             let path = peer.join(&name);
             match clear_slot(&path) {
                 Ok(true) => {
+                    let _ = lock.set_modified(std::time::SystemTime::now());
                     return Ok((
                         path,
                         Self {
                             cache: cache.join(name),
-                            _lock: lock,
+                            lock,
                         },
                     ));
                 }
@@ -323,6 +331,130 @@ fn clear_slot(path: &Path) -> Result<bool> {
     }
     fs::remove_dir_all(path)?;
     Ok(true)
+}
+
+/// A numbered worktree in an agent's worktrees folder (`<folder>/<peer>/<n>`), with the
+/// build caches it keeps between tasks (`<folder>/<peer>/.cache/<n>`).
+#[derive(Debug, Clone)]
+pub struct NumberedWorktree {
+    /// `folder/peer/n`.
+    pub name: String,
+    /// The shared folder's worktrees.
+    pub folder: PathBuf,
+    pub checkout: PathBuf,
+    pub caches: PathBuf,
+    lock: PathBuf,
+    /// When a task last took it or left it.
+    pub used: Option<std::time::SystemTime>,
+}
+
+impl NumberedWorktree {
+    /// Whether a task works in it now.
+    pub fn in_use(&self) -> bool {
+        self.try_lock().is_none()
+    }
+
+    /// Its slot's lock, unless a task holds it.
+    fn try_lock(&self) -> Option<File> {
+        let lock = OpenOptions::new().write(true).open(&self.lock).ok()?;
+        lock.try_lock().ok()?;
+        Some(lock)
+    }
+
+    /// Bytes in its checkout and its build caches.
+    pub fn size(&self) -> u64 {
+        crate::resources::folder_size(&self.checkout)
+            .saturating_add(crate::resources::folder_size(&self.caches))
+    }
+}
+
+fn subfolders(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The numbered worktrees in an agent's worktrees folder `dir`, by folder, peer and number.
+pub fn numbered_worktrees(dir: &Path) -> Vec<NumberedWorktree> {
+    let mut found = Vec::new();
+    for (folder_name, folder) in subfolders(dir) {
+        let mut peers = Vec::new();
+        for (name, peer) in subfolders(&folder) {
+            if name == ".other" {
+                // Worktrees on branches that aren't a peer's task's.
+                for (branch, path) in subfolders(&peer) {
+                    peers.push((format!(".other/{branch}"), path));
+                }
+            } else if !name.starts_with('.') {
+                peers.push((name, peer));
+            }
+        }
+        for (peer_name, peer) in peers {
+            let cache = peer.join(".cache");
+            let mut numbers = Vec::new();
+            for entry in fs::read_dir(&cache).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let Some(number) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".lock"))
+                    .and_then(|number| number.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let used = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+                numbers.push((number, entry.path(), used));
+            }
+            numbers.sort_by_key(|(number, _, _)| *number);
+            for (number, lock, used) in numbers {
+                found.push(NumberedWorktree {
+                    name: format!("{folder_name}/{peer_name}/{number}"),
+                    folder: folder.clone(),
+                    checkout: peer.join(number.to_string()),
+                    caches: cache.join(number.to_string()),
+                    lock,
+                    used,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Removes the build caches of the idle worktrees among `worktrees`, the least recently
+/// used first, until `enough` says enough space is free. Returns the names of the worktrees
+/// whose caches it removed.
+pub(crate) fn remove_idle_caches(
+    mut worktrees: Vec<NumberedWorktree>,
+    mut enough: impl FnMut() -> bool,
+) -> Vec<String> {
+    worktrees.sort_by_key(|worktree| worktree.used);
+    let mut removed = Vec::new();
+    for worktree in worktrees {
+        if enough() {
+            break;
+        }
+        if !worktree.caches.is_dir() {
+            continue;
+        }
+        // Holding the slot's lock keeps a task from taking it while its caches go.
+        let Some(_lock) = worktree.try_lock() else {
+            continue;
+        };
+        match fs::remove_dir_all(&worktree.caches) {
+            Ok(()) => removed.push(worktree.name),
+            Err(error) => eprintln!(
+                "could not remove the build caches of worktree {}: {error}",
+                worktree.name
+            ),
+        }
+    }
+    removed
 }
 
 /// The part of new file `path` that is a build or tool cache: its cache folder

@@ -1214,6 +1214,16 @@
       ]
     },
     {
+      "id": "PLAN-RESUME-STATE-KEPT",
+      "area": "plans",
+      "claim": "The agent keeps the run links and pending automatic resumes that GET /api/state and GET /api/runs answer, and reads them from the runs again only when runs change (a run starts, is saved or ends) or a pending resume's ticket is made, taken over or given up: two GET /api/state calls with no run change between them read the run records once, a run resumed or saved between calls is in the next call's lists, and the owner's automatic-resume setting is read on each call.",
+      "tests": [
+        "lib::ui::the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved",
+        "ui::a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists",
+        "ui::the_state_and_the_runs_list_name_each_automatic_try_and_the_next_one"
+      ]
+    },
+    {
       "id": "PLAN-RESUME-FAMILY",
       "area": "web ui",
       "claim": "A plan and the runs that resume it are one card in Tasks: each resuming run shows inside the card of the run it resumes, a second resume inside the first, titled with how it started (\"Resumed automatically · try 1 of 2 · plan 71\" or \"Resumed manually · plan 72\"), in tab order and as a labelled list screen readers announce as the card's group. The outer card's bar and line show the newest run's state; an earlier run's failed step shows resumed, linking to the plan that took it up. Resume… is offered only by the newest run once it stopped: on an earlier run it is disabled, saying \"Resumed in plan N\", and while a resume goes on it says \"Resuming in plan N\". A run with a pending automatic resume says when it is due, which try of how many and why the run stopped, with Resume now, which takes the pending resume over; two quick clicks send one request, and a refusal shows inline in the server's words. With automatic resumes turned off the card says so. /api/runs names, for each automatic resume, which try it was, with the pending tries as /api/state has them. Clear finished and Clear selected take a family together, from one checkbox on its outer card, only once its newest run finished; the agent keeps a plan while a resume of it goes on.",
@@ -2768,6 +2778,19 @@
     {
       "id": "UI-14",
       "area": "web ui",
+      "claim": "Every live stream (text/event-stream: the page's /api/events, the private chat's /api/private-chat/events, and the MCP progress and A2A task streams) sends a first message as soon as it opens, before any event: the comment ': open' and 'retry: 3000', in one chunk, then its events with the keep-alive as before; so a proxy that holds a response's headers until its first body chunk, such as a Dev Tunnel, passes them on at once and a remote page opens at once rather than staying on Connecting... until the first event (issue #1000). The sign-in guard on a session's streams checks before every chunk, the opening included: a stream whose session has ended sends nothing, not even the opening, and one asked for with a signed-out session is refused with 401 and nothing streamed.",
+      "tests": [
+        "ui::each_live_stream_sends_its_opening_within_a_second_with_no_event_sent",
+        "ui::a_signed_out_sessions_stream_sends_nothing",
+        "lib::ui::sessions::a_stream_whose_session_has_ended_sends_nothing_not_even_its_opening",
+        "lib::ui::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
+        "connect::mcp_clients_follow_a_task_with_progress_notifications",
+        "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a"
+      ]
+    },
+    {
+      "id": "UI-15",
+      "area": "web ui",
       "claim": "A request that came through a proxy is never this computer's (issue #993): one with a Forwarded, X-Forwarded-For, X-Forwarded-Host or X-Real-IP header isn't local whatever its Host says. Sent the headers a default Dev Tunnel forwards (Host and Origin rewritten to localhost or 127.0.0.1, with X-Forwarded-Host naming the tunnel, X-Forwarded-For, X-Real-IP, X-Forwarded-Proto, X-Forwarded-Port, X-Original-URI and X-Request-ID), the web UI answers 403: a page (its only style let in by its Content-Security-Policy's hash) saying \"This tunnel forwards the page as localhost\" with devtunnel port update <tunnel> -p PORT --host-header unchanged --origin-header unchanged, and for the API the same in JSON (\"This tunnel forwards the page as localhost. Run: ..., then reload.\"), even with the link's token; a forwarded request that names no forwarded host (X-Forwarded-Host or Forwarded host=) or forwarded hosts that disagree is refused the same way. The feed says it once per tunnel host, naming it and the fix and never the visitor's address. With the headers kept (Host is the forwarded host), the request goes on as at that host: the page loads, /api/sign-in says github true, /api/state is 401 without a sign-in and the link alone opens nothing (nor makes a session), while a host added with --no-github-sign-in still takes the link; a proxy forwarding for localhost itself gets 403 forbidden host. MCP, A2A and the agent card answer 403 forbidden host to every forwarded request, with the integration token too. A plain loopback request is local as before. proofkin ui hosts add prints, for a devtunnels.ms host, that the tunnel's port must keep the Host and Origin headers with the devtunnel port update command for its port.",
       "tests": [
         "ui::a_dev_tunnel_that_rewrites_host_to_localhost_is_refused_with_its_fix_and_never_local",
@@ -4057,6 +4080,22 @@
       ]
     },
     {
+      "id": "STAND-15",
+      "area": "stand-in",
+      "claim": "The stand-in posts its replies in Teams chats once its owner turns Teams replies on (issue #838), run against a fake Work IQ and a fake model. proofkin standin teams replies on|off sets teams_replies in standin.json, off by default (a dry run that decides and posts nothing) and then left out of the file; on refuses, changing nothing, without a stand-in agent release that passed its evals, prints the rules that can't be turned off and asks for confirmation, which --yes gives and which fails without a terminal; off goes back to the dry run; show says which. While they are on, each answer or take-a-message reply is logged first, so it counts toward the limits across restarts, then, if allowed, posted once with do_action /chats/{chatId}/messages/replyWithQuote, quoting the question in its own chat, in plain text with the label, through the stand-in's own daily Work IQ budget, and the result (posted, with the message's ID, or failed and why in words, never Work IQ's text) is added to its log entry; a skip posts nothing, and the chat cooldown and the per-asker limit hold. Nothing is posted while replies are off, once the owner is back or the stand-in is off, or if the owner's tenant is unknown. An asker outside that tenant only gets a Teams reply when Outlook automatic replies explicitly allow everyone outside the organization (externalAudience: all); the chat poll refreshes that setting every 15 minutes while Teams replies are on. A held reply is logged as not posted. A failed post is logged, waits in the queue until marked done, doesn't count toward the limits and is never retried, even when the question is seen again; one the tenant refuses (HTTP 403) also turns Teams replies off, and show says when and what the admin must allow. The agent's log says only the decision and the result, never the question, the reply or the asker.",
+      "tests": [
+        "lib::standin::chats::replies_are_posted_quoting_the_question_with_the_label_once_within_the_limits",
+        "lib::standin::chats::external_teams_replies_require_outlook_permission_and_a_known_tenant",
+        "lib::standin::chats::external_teams_replies_use_the_refreshed_outlook_setting",
+        "lib::standin::chats::nothing_is_posted_while_replies_are_off_or_once_the_owner_is_back",
+        "lib::standin::chats::a_failed_post_is_logged_and_queued_and_never_retried",
+        "lib::standin::chats::a_refused_post_turns_teams_replies_off_and_show_says_what_to_allow",
+        "lib::standin::teams_replies_turn_on_only_with_a_stand_in_agent_release_that_passed_its_evals",
+        "lib::standin::turning_teams_replies_on_shows_the_rules_and_asks_for_confirmation",
+        "standin::teams_replies_on_refuses_without_an_agent_release_and_off_goes_back_to_the_dry_run"
+      ]
+    },
+    {
       "id": "STAND-HOSTING",
       "area": "stand-in",
       "claim": "The stand-in says when its agent last polled the owner's Teams chats and when it wasn't running, and warns when it isn't hosted to keep answering (issue #841), run against a fake Work IQ. The Teams chat watcher records each poll in the profile's owner-only standin-polls.json, times only: when it polled, whether the agent ran as the profile's sign-in service, and when the next poll is due (by the poll rate, or the end of a pause); a poll that comes more than 5 minutes after the one due, as after the agent was stopped, is kept as a time the agent wasn't running, from when the poll was due to when it came, but a stop on purpose (the stand-in turned off, or the owner back) ends the due poll and is not; these times are kept for the stand-in's retention period, at most 100, and stay after the stand-in is off for the digest. proofkin standin show (and the web UI's Stand-in card) gives the last poll and by what kind of agent, 'none yet' before any, a poll overdue while the stand-in is on and the owner away, and the times the agent wasn't running, newest first; and while the stand-in is on and the owner away, unless the agent runs as the profile's sign-in service, it says that the stand-in then answers only while an agent the owner started runs, with the command that installs the service (proofkin service install --profile <name> -- --ui) or, once it is installed, checks it; with the service running, there is no such warning. The web UI's stand-in API gives the same warning while the stand-in is on and the owner away, and none once it is off, and the Stand-in card shows the last poll ('None yet' before any) and the warning.",
@@ -4192,6 +4231,55 @@
         "ui::ctrl_i_wraps_the_selection_in_italic_marks_in_every_markdown_box",
         "ui::ctrl_k_makes_the_selection_a_markdown_link",
         "ui::pasting_a_url_over_selected_text_makes_a_link"
+      ]
+    },
+    {
+      "id": "MACHINE-RESOURCES-1",
+      "area": "squads",
+      "claim": "A worker's machine report adds its resources as numbers only, never paths or host names, measured at most every 30 seconds: logical processors, processor use averaged over a minute, total and available memory, free and total space on the volume of the Proofkin home and on each other volume holding the agent's worktrees, and the size of its worktrees with their build caches (measured at most every 10 minutes). The fields are optional: an older agent parses a report with them, and a report without them parses and shows as 'resources not reported' in the web UI's Peers list and /peers. A peer's task doesn't start while available memory is under the memory floor (the larger of 10% of total and 2 GiB) or free disk under the disk floor (the larger of 10% and 10 GiB); a check that needs a check slot waits for the same floors and while the processors are over 90% busy over a minute. Each waits next in line saying why in its live progress ('waiting for memory: 1.4 GiB available, the floor is 2 GiB'), and starts when that clears. Waits that hold no slot (pull request steps waiting for GitHub, sign-offs, team waits) are not held back (issue #977).",
+      "tests": [
+        "lib::resources::the_report_gives_processors_memory_disks_and_worktree_size_as_numbers_only",
+        "lib::resources::readings_are_taken_at_most_every_30_seconds_and_sizes_every_10_minutes",
+        "lib::resources::processor_use_is_a_one_minute_average_once_a_minute_is_measured",
+        "lib::resources::memory_under_its_floor_holds_tasks_and_checks_until_it_clears",
+        "lib::resources::free_disk_under_its_floor_holds_tasks_and_checks_until_it_clears",
+        "lib::resources::busy_processors_hold_checks_but_not_tasks_until_the_minute_clears",
+        "lib::protocol::machine_resources_keep_older_agents_working",
+        "lib::check_slots::the_machine_report_carries_its_resources_and_holds_tasks_when_short",
+        "lib::check_slots::a_check_waits_for_resources_saying_why_and_starts_when_they_clear",
+        "lib::agent::a_queued_task_waits_for_memory_saying_why_and_starts_when_it_clears",
+        "lib::agent::waits_outside_a_slot_are_not_held_back_by_resources",
+        "ui::peer_cards_show_machine_resources_or_that_none_are_reported"
+      ]
+    },
+    {
+      "id": "MACHINE-BUDGET-1",
+      "area": "squads",
+      "claim": "PROOFKIN_MACHINE_TASKS (or an agent's --machine-tasks limit) caps the tasks the agents using one Proofkin home run at once, all together, through file locks in that home as check slots do; without it each agent runs as many as its own slots allow. A task past the budget waits next in line saying 'waiting for a free slot on this machine: 3 of 3 in use', and starts when a task on any agent there ends. `proofkin agent limits [--memory-floor 4GiB] [--disk-floor 20GiB] [--cpu-ceiling 85] [--machine-tasks 3] [--reset]` keeps an agent's floors, processor ceiling and budget in its profile (sizes in binary or decimal units; a ceiling outside 1 to 100% or a budget of 0 is refused and changes nothing), and a running agent applies them to its tasks and checks. `proofkin peers limits PEER ...` asks a connected peer that grants control to set or show its limits: the peer keeps them in its own profile and answers with what it applied, or refuses a peer without control permission on the wire. The web UI's Machine limits… on a controlled peer's card does the same through POST /api/peers/{id}/limits: the dialog shows the limits the peer reports, sends them with each empty field at its default and names a wrong field before sending, and the API refuses a size it can't read, a ceiling outside 1 to 100% or a peer off the allowlist, saying why, leaving the peer's limits as they were. Under the disk floor, an agent removes the build caches of its idle numbered worktrees, the least recently used first and never one a task works in, until the floor plus 5 GiB is free, and says so in its log and feed; `proofkin worktrees` lists the worktrees with their state, size and last use (issue #977).",
+      "tests": [
+        "lib::check_slots::agents_on_one_machine_share_its_task_budget",
+        "lib::agent::a_queued_task_waits_for_the_machines_task_budget_shared_with_another_agent",
+        "lib::profile::agent_limits_are_kept_in_the_profile_merged_reset_and_validated",
+        "lib::resources::an_agents_limits_set_the_floors_and_ceiling_in_place_of_the_defaults",
+        "lib::resources::sizes_are_read_in_binary_and_decimal_units",
+        "control::a_controller_sets_a_peers_limits_which_the_peer_keeps_in_its_own_profile",
+        "control::a_limits_request_without_control_permission_is_refused_on_the_wire",
+        "lib::check_slots::under_the_disk_floor_idle_worktrees_lose_their_build_caches_oldest_first",
+        "ui::the_web_ui_sets_a_controlled_peers_machine_limits_or_says_why_not",
+        "ui::the_machine_limits_dialog_shows_and_sends_a_peers_limits_and_names_a_wrong_field"
+      ]
+    },
+    {
+      "id": "MACHINE-PLACEMENT-1",
+      "area": "squads",
+      "claim": "After how busy members are and their check history, a squad or #any step prefers the member whose machine has clearly more headroom (the scarcest of available memory, free disk and idle processors, by at least 10 points) and says so in its progress; it skips a member whose machine is under its memory or disk floor while another member can run it, saying why ('belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor'), and never picks an agent on the boss's own machine (the same machine ID) while another member can run it. A squad step its worker has held back for 30 minutes for memory, disk, the processors or a free task slot on its machine moves to another member that can run it, as a turned-down step moves ('it waited 30 minutes for its machine: ...'). The plan check warns when more steps can run at once on one machine's agents than that machine's task budget (the budget its agents report, else the sum of their slots). The web UI's Peers list groups peers by machine, older agents last, each machine showing its CPU, memory available out of total, disk free, tasks out of its budget, checks out of its check slots and a warning chip for each floor or ceiling crossed (issue #977).",
+      "tests": [
+        "lib::protocol::a_machine_report_says_when_it_is_under_a_floor_and_its_headroom",
+        "lib::plan::squad_steps_prefer_machines_with_more_room_and_skip_those_under_a_floor",
+        "lib::plan::squad_steps_avoid_the_boss_machine_while_another_member_can_run_them",
+        "lib::plan::a_squad_step_held_back_on_its_machine_for_long_moves_to_another_member",
+        "lib::plan::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
+        "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings"
       ]
     }
   ]
