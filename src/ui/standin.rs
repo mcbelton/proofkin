@@ -1,6 +1,8 @@
 //! The web UI's stand-in (see [`crate::standin`] and docs/stand-in.md): its configuration as
-//! `proofkin standin show` gives it, whether it would be active now and why not, and the away
-//! state, with where it comes from and until when; changes to every setting the
+//! `proofkin standin show` gives it, whether it would be active now and why not, the away
+//! state, with where it comes from and until when, and when the agent last polled the Teams
+//! chats, when it wasn't running, and whether it runs as a sign-in service; changes to every
+//! setting the
 //! `proofkin standin` commands change, checked as they check them, saying which field is
 //! wrong; trying a question as `proofkin standin ask` does, keeping nothing; and the queue and
 //! the log, as `proofkin standin queue` and `log` give them, with marking a taken message done.
@@ -21,9 +23,10 @@ use crate::plan::timeout_text;
 use crate::profile::Profile;
 use crate::standin::away::{self, Absence, Replies};
 use crate::standin::log::{self, Entry};
+use crate::standin::polls::{self, Polls};
 use crate::standin::{
-    Away, Inactive, StandIn, Topic, TopicMode, parse_asker, parse_cooldown, parse_mcp,
-    parse_retention,
+    Away, Inactive, StandIn, Topic, TopicMode, hosting_warning, parse_asker, parse_cooldown,
+    parse_mcp, parse_retention,
 };
 
 /// Refuses a request because of its field `field`, in `error`'s words.
@@ -97,6 +100,7 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
         "active": inactive.is_empty(),
         "inactive": inactive,
         "away": away_of(profile, standin.away, &absence),
+        "polls": polls_of(profile, standin, &absence),
         "label": {
             "text": label.text,
             "set": standin.label,
@@ -152,6 +156,33 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
 /// Seconds since the Unix epoch in milliseconds, as the page shows times.
 fn ms(secs: i64) -> i64 {
     secs.saturating_mul(1000)
+}
+
+/// When the agent last polled `profile`'s Teams chats and whether it ran as the sign-in
+/// service, when the poll overdue now was due while it should poll, when it wasn't running
+/// while polls were due (newest first), why the times can't be read, if they can't, and the
+/// warning `show` gives when it should poll but doesn't run as a sign-in service.
+fn polls_of(profile: &Profile, standin: &StandIn, absence: &Absence) -> Value {
+    let now = chrono::Local::now().timestamp();
+    let polling = standin.should_poll(profile, absence, now);
+    let (polls, problem) = match Polls::load(&polls::path(profile)) {
+        Ok(polls) => (polls, None),
+        Err(e) => (Polls::default(), Some(format!("{e:#}"))),
+    };
+    let gaps: Vec<Value> = polls
+        .gaps
+        .iter()
+        .rev()
+        .map(|gap| json!({ "from_ms": ms(gap.from), "to_ms": ms(gap.to) }))
+        .collect();
+    json!({
+        "last_ms": polls.last.map(ms),
+        "service": polls.service,
+        "overdue_ms": polls.overdue(now).filter(|_| polling).map(ms),
+        "gaps": gaps,
+        "problem": problem,
+        "hosting": polling.then(|| hosting_warning(profile)).flatten(),
+    })
 }
 
 /// Whether the owner counts as away (`absence`, from `setting`), where that comes from (the

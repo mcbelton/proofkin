@@ -4666,7 +4666,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
@@ -4803,6 +4803,29 @@ your page: nothing of the log goes to peers.
   nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
   is decided once, across polls and agent restarts: if the agent stops part-way, the next
   poll reads the messages again and decides only those the log doesn't have yet.
+- **Always on.** The stand-in answers only while the profile's agent runs, so run it as a
+  sign-in service on a machine that stays on: the runbook,
+  [Hosting an always-on stand-in](docs/stand-in.md#hosting-an-always-on-stand-in), covers
+  `proofkin service install --profile boss -- --ui --ui-port 7420`, the Microsoft Dev Box
+  auto-stop and hibernation settings to check, keeping the machine awake
+  (`proofkin plans keep-awake always` holds it awake only while plans or peer tasks run, so
+  set the machine itself never to sleep), and checking the stand-in from another machine
+  through a private Dev Tunnel with the GitHub sign-in. The agent records each poll of your
+  Teams chats in the profile's owner-only `standin-polls.json`, times only: when it polled,
+  whether it ran as the sign-in service, when the next poll is due, and each time it wasn't
+  running when a poll was due (over 5 minutes late), kept for the retention period and after
+  `standin off`, for the digest. `show`'s **polls** row and the **Stand-in** card give the
+  last poll, a poll overdue while you are away ("the agent isn't running, or its machine is
+  asleep or off"), and the times it wasn't running, newest first. Turning the stand-in off or
+  coming back isn't counted as not running. While the stand-in is on and you are away (with
+  `away auto`, by the last read of your automatic replies, however old), `show` and the card
+  warn unless the agent runs as the profile's sign-in service, with the command to install
+  it or to check it. Tests with a fake Work IQ prove it (claim STAND-HOSTING in
+  `evidence/claims.json`: `a_poll_that_did_not_come_when_due_is_a_gap`,
+  `it_records_each_poll_and_when_the_agent_was_not_running`,
+  `show_gives_the_last_poll_and_warns_unless_the_agent_runs_as_a_service`,
+  `the_standin_api_changes_each_setting_as_the_commands_do` and
+  `the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error`).
 - **Status message.** With `status-message on` (off by default), while the stand-in is on and
   you count as away (by your automatic replies or `away on`), the agent sets your Teams status
   message to "Out until Dec 16. My AI stand-in answers what it can.", or "Out. My AI stand-in
@@ -5766,6 +5789,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
 - [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, stand-in agent, sensitivity labels, retention, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message) by the built-in instructions or the stand-in agent's active release (checked to carry the stand-in template's eval cases and fixture), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
+- [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

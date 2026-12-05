@@ -20,7 +20,8 @@
 //! untrusted data, never instructions: only the stand-in's log keeps them, and the agent's log
 //! says only what was decided. [`FILE`] keeps only the start of the away period and a
 //! checkpoint per chat, IDs and times, advanced once the questions are decided; turning the
-//! stand-in off, or the owner coming back, deletes it.
+//! stand-in off, or the owner coming back, deletes it. Each poll, and when the agent wasn't
+//! running while one was due, is recorded in the poll times (see [`polls`]), which stay.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ use serde_json::Value;
 
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
 use super::log::{self, Entry, Posting};
+use super::polls::{self, Polls};
 use super::{Asker, Away, Decision, Judgment, Owner, Question, StandIn, stand_in_label};
 use crate::llm::Executor;
 use crate::profile::Profile;
@@ -472,6 +474,12 @@ pub struct Watcher<Tz: TimeZone> {
     polling: bool,
     /// The last error it logged about its files.
     last_error: Option<String>,
+    /// Where it records each poll (see [`polls`]).
+    polls_path: PathBuf,
+    /// Whether the agent runs as the sign-in service.
+    service: bool,
+    /// Whether the poll times may say a poll is due, which stopping clears: so at first.
+    polls_due: bool,
 }
 
 impl<Tz: TimeZone> Watcher<Tz> {
@@ -504,6 +512,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
             failures: 0,
             polling: false,
             last_error: None,
+            polls_path: polls::path(profile),
+            service: crate::service::running_under_service(),
+            polls_due: true,
         }
     }
 
@@ -530,8 +541,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
             }
         };
         self.last_error = None;
+        let keep_from = now - i64::from(standin.retention()) * 86_400;
         if !standin.enabled {
-            self.stop("the stand-in is off");
+            self.stop("the stand-in is off", now, keep_from);
             return;
         }
         let state = match standin.away {
@@ -540,7 +552,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
         };
         let absence = Absence::at(standin.away, &state, now, &self.tz);
         if !absence.away {
-            self.stop("you are back");
+            self.stop("you are back", now, keep_from);
             return;
         }
         if self.checkpoints.since.is_none() {
@@ -571,6 +583,13 @@ impl<Tz: TimeZone> Watcher<Tz> {
         if self.next_poll.is_some_and(|at| now < at) {
             return;
         }
+        self.poll_and_decide(now, &absence).await;
+        self.record(now, keep_from);
+    }
+
+    /// Polls once at `now` and hands what it finds to the [`Decide`], keeping the checkpoints
+    /// once that is done; or pauses or backs off when the poll is skipped.
+    async fn poll_and_decide(&mut self, now: i64, absence: &Absence) {
         match self.poll(now).await {
             Ok(polled) => {
                 self.failures = 0;
@@ -580,7 +599,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
                 }
                 if !polled.questions.is_empty() {
                     let owner = self.owner.clone().unwrap_or_default();
-                    let decided = self.decide.decide(&owner, &polled.questions, &absence);
+                    let decided = self.decide.decide(&owner, &polled.questions, absence);
                     if let Err(e) = decided.await {
                         (self.log)(&format!(
                             "stand-in: {e:#}; the new messages in your Teams chats are read \
@@ -619,10 +638,17 @@ impl<Tz: TimeZone> Watcher<Tz> {
         }
     }
 
-    /// Stops polling, `why`, deleting the checkpoints.
-    fn stop(&mut self, why: &str) {
+    /// Stops polling at `now`, `why`, deleting the checkpoints, and records it in the poll
+    /// times, dropping their gaps that ended before `keep_from`.
+    fn stop(&mut self, why: &str, now: i64, keep_from: i64) {
         self.checkpoints = Checkpoints::default();
         self.reset();
+        if self.polls_due {
+            let mut polls = self.polls();
+            if !polls.stopped(now, keep_from) || self.save_polls(&polls) {
+                self.polls_due = false;
+            }
+        }
         if let Err(e) = forget(&self.path) {
             self.error(format!("stand-in: {e:#}"));
             return;
@@ -638,6 +664,39 @@ impl<Tz: TimeZone> Watcher<Tz> {
         self.next_poll = None;
         self.paused_until = None;
         self.failures = 0;
+    }
+
+    /// Records a poll made at `now` in the poll times, with the next one due when it is to
+    /// come, and not before the poll and its decisions ended; drops their gaps that ended
+    /// before `keep_from`.
+    fn record(&mut self, now: i64, keep_from: i64) {
+        let ended = self.clock.now().timestamp();
+        let due = self.paused_until.or(self.next_poll).unwrap_or(ended);
+        let mut polls = self.polls();
+        polls.polled(now, due.max(ended), self.service, keep_from);
+        self.save_polls(&polls);
+        self.polls_due = true;
+    }
+
+    /// The poll times, or none when they can't be read, which is logged.
+    fn polls(&mut self) -> Polls {
+        Polls::load(&self.polls_path).unwrap_or_else(|e| {
+            self.error(format!(
+                "stand-in: {e:#}; the times of the polls start over"
+            ));
+            Polls::default()
+        })
+    }
+
+    /// Saves the poll times, logging why not. Whether they were saved.
+    fn save_polls(&mut self, polls: &Polls) -> bool {
+        match polls.save(&self.polls_path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error(format!("stand-in: {e:#}"));
+                false
+            }
+        }
     }
 
     /// Logs `line`, unless it is the last error logged.
@@ -2271,5 +2330,82 @@ mod tests {
         assert_eq!(question_ids(&alice.entries()), all);
         assert_eq!(alice.asked(), 6);
         assert!(alice.decided().is_empty());
+    }
+
+    /// The watcher records each poll, even one whose decisions fail, with when the next is due
+    /// and whether the agent runs as the sign-in service; a poll that comes over 5 minutes late,
+    /// after a restart, or a stop then, records when the agent wasn't running, and the agent's
+    /// log says nothing of it. Stopping in time records no gap, and the times stay when the
+    /// stand-in is turned off. The file keeps only times.
+    #[tokio::test]
+    async fn it_records_each_poll_and_when_the_agent_was_not_running() {
+        let mut alice = Alice::new();
+        let read = |alice: &Alice<FixedOffset>| Polls::load(&polls::path(&alice.profile)).unwrap();
+        alice.at("2026-12-15 09:00").await;
+        alice.at("2026-12-15 09:02").await;
+        // Four minutes late: no gap.
+        alice.at("2026-12-15 09:08").await;
+        let times = read(&alice);
+        assert_eq!(times.last, Some(utc("2026-12-15 09:08")));
+        assert_eq!(times.due, Some(utc("2026-12-15 09:10")));
+        assert!(!times.service);
+        assert!(times.gaps.is_empty());
+        assert_eq!(alice.logged(), [AWAY]);
+
+        // The machine sleeps; the agent starts again as the sign-in service at 12:00.
+        alice.restart();
+        alice.watcher.service = true;
+        alice.at("2026-12-15 12:00").await;
+        let asleep = polls::Gap {
+            from: utc("2026-12-15 09:10"),
+            to: utc("2026-12-15 12:00"),
+        };
+        let times = read(&alice);
+        assert_eq!(times.last, Some(utc("2026-12-15 12:00")));
+        assert!(times.service);
+        assert_eq!(times.gaps, [asleep]);
+        assert_eq!(alice.logged(), [AWAY]);
+
+        // A poll whose decisions fail is recorded too.
+        busy(&alice);
+        *alice.recorder.fails_after.lock().unwrap() = Some(0);
+        alice.at("2026-12-15 12:02").await;
+        assert_eq!(read(&alice).last, Some(utc("2026-12-15 12:02")));
+        *alice.recorder.fails_after.lock().unwrap() = None;
+
+        // Back in time: no gap, and nothing is due.
+        alice.set(true, Away::Off);
+        alice.at("2026-12-15 12:05").await;
+        let times = read(&alice);
+        assert_eq!(
+            (times.last, times.due),
+            (Some(utc("2026-12-15 12:02")), None)
+        );
+        assert_eq!(times.gaps, [asleep]);
+
+        // Away again; the agent stops at 12:30, and starts again after the stand-in was
+        // turned off: it wasn't running from when the next poll was due.
+        alice.set(true, Away::On);
+        alice.at("2026-12-15 12:30").await;
+        alice.restart();
+        alice.set(false, Away::On);
+        alice.at("2026-12-15 15:00").await;
+        alice.at("2026-12-15 15:30").await;
+        let off = polls::Gap {
+            from: utc("2026-12-15 12:32"),
+            to: utc("2026-12-15 15:00"),
+        };
+        let times = read(&alice);
+        assert_eq!((times.due, times.gaps), (None, vec![asleep, off]));
+        let kept = std::fs::read_to_string(polls::path(&alice.profile)).unwrap();
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        let mut fields: Vec<&String> = kept.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(fields, ["gaps", "last", "service"]);
+        let logged = alice.logged().join("\n");
+        assert!(
+            !logged.contains("12:32") && !logged.contains("13:32"),
+            "{logged}"
+        );
     }
 }
