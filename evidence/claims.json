@@ -4176,6 +4176,24 @@
       ]
     },
     {
+      "id": "STAND-DIGEST",
+      "area": "stand-in",
+      "claim": "The digest of the owner's time away (issue #840), built from the stand-in's log, poll times and audit file without the model. It counts the period's questions by decision (answered, taken, skipped) and lists each answered question (who asked, a one-line gist of at most 120 characters with secrets redacted, the topic and the sources, and whether it was a dry run), each taken message of the period still waiting in the queue, the replies whose post failed, the times the agent wasn't running when polls were due (its machine off or asleep), and the days the stand-in's Work IQ budget was spent. The agent notices once a minute when an away period ends (the owner back, or the stand-in turned off; with away auto only on a fresh read of the automatic replies, not a stale one) and sends the digest once through the sign-off notice setting: in full by mail to the owner's own address, only the counts and a pointer to the web UI in a Teams chat, and with no notice setting it is in the web UI only. A failed send is recorded with its kind only and not retried. Every call is audited with purpose stand-in, on the stand-in's own daily Work IQ budget, and the agent's log says where the digest went, never a question. proofkin standin digest [--since <duration>] prints the period in progress, else the last one, or the given time, and where the last digest went; proofkin standin digest daily on|off sets digest_daily in standin.json (left out when off), and with it on the digest also goes each morning at the start of the owner's working hours on a working day while away (Monday to Friday at 08:00 when they can't be read). The web UI's Stand-in card shows the digest and where it goes, GET /api/standin/digest answers it, and the General settings turn the daily digest on or off.",
+      "tests": [
+        "lib::standin::digest::the_digest_counts_each_decision_and_lists_what_happened_in_the_period",
+        "lib::standin::digest::when_the_owner_is_back_the_digest_goes_by_mail_in_full_once",
+        "lib::standin::digest::in_a_teams_chat_the_digest_has_only_the_counts",
+        "lib::standin::digest::without_a_notice_setting_the_digest_is_in_the_web_ui_only",
+        "lib::standin::digest::a_digest_that_fails_to_send_is_recorded_and_not_retried",
+        "lib::standin::digest::a_stale_read_of_the_automatic_replies_is_no_return",
+        "lib::standin::digest::the_daily_digest_goes_each_working_morning_while_away",
+        "lib::standin::digest::without_working_hours_the_daily_digest_goes_at_eight",
+        "standin::digest_prints_the_time_away_and_daily_on_and_off_change_standin_json",
+        "ui::the_standin_api_shows_the_digest_of_the_time_away_and_turns_the_daily_digest_on",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count"
+      ]
+    },
+    {
       "id": "MD-PREVIEW-1",
       "area": "web ui",
       "claim": "Each web UI text box whose text is shown as Markdown has a Write / Preview switch (ui/md-preview.js): the chat composer, a sign-off's note (now a multi-line box), the skill editor and the plan editor's Describe tab (what the plan should do, and what should change). Preview shows the text in the box's place and size as the page shows it later, with the same renderer called the same way (markdownShown: a message in its bubble in the feed, a note as the audit log shows it, a skill as View skill shows it without its front matter, a task's text as its card shows it, a knowledge topic as Knowledge shows it), and renderMarkdown stays the only renderer, building the DOM with textContent only.       The switch is Write | Preview at the box's top left: one radio group (role radiogroup, named for what it previews) of two labeled options whose aria-checked says which shows, with a roving tabindex, aria-controls and aria-keyshortcuts; the preview is a named region in the tab order. Ctrl+Shift+P switches while the box, its preview or either option has the focus, moving the focus to the one shown, and the arrow keys move between Write and Preview; other keys and typing with an input method don't. Switching keeps the text, the cursor and selection and the scroll position, and the preview opens as far down as the box was; text a script sets redraws the preview, and an emptied box or a script's focus goes back to writing. The checked option differs from the other in more than color, and the options, the preview's text, code, tables, bubble and focus ring meet WCAG AA in the light, dark and system dark themes, with forced colors.",

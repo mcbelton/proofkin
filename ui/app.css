@@ -1447,6 +1447,9 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-part { display: flex; flex-direction: column; gap: 6px; }
 .standin-part h3 { margin: 0; font-size: 13px; }
 .standin-part .field { align-self: flex-start; }
+.standin-digest { display: flex; flex-direction: column; gap: 6px; }
+.standin-digest h4 { margin: 4px 0 0; font-size: 12.5px; }
+.standin-digest p { margin: 0; }
 .list li.standin-entry { display: flex; flex-direction: column; align-items: stretch; gap: 4px; border: 1px solid var(--border); }
 .standin-entry p { margin: 0; overflow-wrap: anywhere; }
 .standin-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; overflow-wrap: anywhere; }

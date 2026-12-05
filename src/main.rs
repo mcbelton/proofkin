@@ -965,6 +965,38 @@ taken message while it waits in the queue. proofkin standin ask keeps nothing in
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Print the digest of your time away: the questions by decision, each answered one (who
+    /// asked, a gist of the question, the topic and the sources), the taken messages still
+    /// waiting for you, the replies whose post failed, and the times the agent wasn't running.
+    /// It covers your time away so far while you are away, else your last time away; with
+    /// --since, the last DURATION. When you are back, the agent sends it through your sign-off
+    /// notices (proofkin workiq notices): in full by mail to yourself, only the counts in a
+    /// Teams chat; with none set, it is in the web UI only. digest daily on also sends one each
+    /// morning at the start of your working hours while you are away.
+    #[command(after_help = "\
+examples:
+  proofkin standin digest --profile alice
+  proofkin standin digest --since 7d --profile alice
+  proofkin standin digest daily on --profile alice
+  proofkin standin digest daily off --profile alice")]
+    Digest {
+        /// daily, to set whether a digest also goes each morning while you are away.
+        #[arg(value_enum, requires = "state")]
+        daily: Option<DigestDaily>,
+        /// on or off, after daily.
+        #[arg(value_enum, requires = "daily")]
+        state: Option<Switch>,
+        /// Only what happened within this time: a number and a unit (s, m, h or d), like 7d.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = proofkin::standin::log::parse_since,
+            conflicts_with = "daily"
+        )]
+        since: Option<u64>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Set how long the stand-in's log keeps a question: whole days, from 1d to 90d (30d by
     /// default). A taken message stays in the queue until you mark it done, even past it, for
     /// at most 90 days. The agent removes older questions when it starts and once a day.
@@ -1000,6 +1032,13 @@ enum AudienceAll {
 enum QueueAction {
     /// Mark the question done: it leaves the queue.
     Done,
+}
+
+/// The setting `proofkin standin digest` changes.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DigestDaily {
+    /// Whether a digest also goes each morning while you are away.
+    Daily,
 }
 
 #[derive(Subcommand)]
@@ -3792,6 +3831,12 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
             json,
             profile,
         } => run_standin_log(since, json, &profile)?,
+        StandinCommand::Digest {
+            daily,
+            state,
+            since,
+            profile,
+        } => run_standin_digest(daily.and(state), since, &profile)?,
         StandinCommand::Retention { days, profile } => {
             let (profile, standin) =
                 change_standin(&profile, |standin| standin.set_retention(days))?;
@@ -3895,6 +3940,33 @@ fn run_standin_log(since: Option<u64>, json: bool, profile: &ProfileArg) -> Resu
     } else {
         print!("{}", log::describe_log(&profile.name, &entries, since));
     }
+    Ok(())
+}
+
+/// `proofkin standin digest`: with `daily`, turns the daily digest on or off; else prints the
+/// digest (see [`proofkin::standin::digest::View`]).
+fn run_standin_digest(
+    daily: Option<Switch>,
+    since: Option<u64>,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::digest;
+    if let Some(state) = daily {
+        let (profile, standin) = change_standin(profile, |standin| {
+            standin.digest_daily = state == Switch::On;
+            Ok(())
+        })?;
+        println!(
+            "profile '{}': digest is {}",
+            profile.name,
+            digest::describe_setting(&standin, &profile)
+        );
+        return Ok(());
+    }
+    let profile = Profile::open(&profile.name)?;
+    let now = chrono::Local::now().timestamp();
+    let view = digest::View::of(&profile, now, since, &chrono::Local)?;
+    print!("{}", view.describe(&profile.name, &chrono::Local));
     Ok(())
 }
 
@@ -8061,6 +8133,9 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         executor.clone().map(|e| e as Arc<dyn Executor>),
     )?;
     proofkin::standin::away::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // When the owner is back, and each morning with `standin digest daily on`, the digest of
+    // their time away goes through the profile's sign-off notices.
+    proofkin::standin::digest::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
     // The Teams chat watcher's dry run: it decides on each question it finds and logs it in
     // the stand-in's log, posting nothing; the agent's log never shows a question's text.
     let standin_log: proofkin::standin::away::Log = Arc::new(|line: &str| println!("{line}"));
