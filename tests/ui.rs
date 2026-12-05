@@ -10777,6 +10777,48 @@ fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Agent factory card keeps its title on one line, with New agent (primary) and From
+/// peers (with its count) on a row under it. Each agent is one button that opens it, named by
+/// its name and state, with no separate Open; its line says only what needs attention (a
+/// failed evaluation, blueprint errors) or, when all is well, its release and recommended
+/// model, never "No problems". Retired agents are collapsed under Retired (N), after the
+/// others, and a redraw or a closed dialog keeps focus on the agent it was on, opening Retired
+/// if it went there. The cases (tests/factory.test.cjs --list) run in node on a fake page.
+#[test]
+fn the_factory_list_opens_each_agent_with_one_button_and_says_what_needs_attention() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--list")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Agent factory's From peers opens Agents from peers: Published to you keeps what peers
+/// publish (what each is for, the access it asks, its evaluation on its publisher's accounts,
+/// Import after its report choice), and Shared by you lists your agents published to peers,
+/// with their releases and to whom, each with Change sharing, which opens it at Share. The
+/// empty states say how an agent gets there (a peer chooses Share on it while connected) and
+/// how to share yours. The keyboard starts at Close, and a redraw keeps focus on the agent
+/// it was on. The cases (tests/factory.test.cjs --catalog) run in node on a fake page.
+#[test]
+fn agents_from_peers_lists_what_peers_publish_and_what_you_share() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--catalog")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The pasted link must be for this agent. The browser then exchanges it and stores the
 /// session only; a rejected link leaves an existing sign-in alone (tests/link.test.cjs).
 #[test]

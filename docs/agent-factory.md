@@ -472,8 +472,9 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
   as a form with its problems and capability increases, evaluations with their estimate,
   matrix and failing cases, releases with their sign-offs, deployments with canary and
   rollback, metrics, budgets, the drift watch with its trend and incidents, improvement
-  proposals with their diff, publishing, and the **Catalog** of what peers publish, to import
-  from. It follows [docs/ux-guidelines.md](ux-guidelines.md).
+  proposals with their diff, publishing, and **Agents from peers** (**From peers**): what peers
+  publish to you, to import from, and what you share, and with whom. It follows
+  [docs/ux-guidelines.md](ux-guidelines.md).
 - **API**: `/api/factory/*`, as in the [contract](agent-factory/spec/openapi.json), behind the
   web UI's token.
 - **MCP**: `factory_templates`, `factory_list`, `factory_draft`, `factory_check`,

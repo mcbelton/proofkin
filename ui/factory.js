@@ -25,6 +25,7 @@ const factoryState = {
   reportPicked: false, // the owner picked it (else the newest is shown)
   opener: null,
   releaseOpen: new Set(), // releases whose details are open
+  retiredOpen: false, // the list's Retired group is open
   metricsSince: "7d",
   rows: 0, // ids for the form's rows
 };
@@ -62,6 +63,8 @@ async function loadFactory() {
   factoryState.agents = res.agents;
   factoryState.loaded = true;
   renderFactory();
+  // Shared by you, in Agents from peers, follows the list.
+  if ($("#factory-catalog-dialog").open) renderFactoryCatalog();
 }
 
 function renderFactory() {
@@ -72,22 +75,60 @@ function renderFactory() {
       el("strong", { text: "New agent" }), " starts one from a template or your words."));
     return;
   }
-  // Redrawn as evaluations move on: focus stays on the agent it was on.
-  const focused = document.activeElement?.closest?.("#factory-list [data-agent]")?.dataset.agent;
-  list.replaceChildren(...factoryState.agents.map(factoryNode));
-  if (focused) list.querySelector(`[data-agent="${CSS.escape(focused)}"] button`)?.focus();
+  // Redrawn as evaluations move on: focus stays on the agent (or Retired) it was on.
+  const active = document.activeElement;
+  const focused = active?.closest?.("#factory-list [data-agent]")?.dataset.agent;
+  const onRetired = Boolean(active?.closest?.("#factory-list .factory-retired summary"));
+  let n = 0;
+  const node = (a) => factoryNode(a, `fagent-${n++}`);
+  const retired = factoryState.agents.filter((a) => a.state === "retired");
+  const rows = factoryState.agents.filter((a) => a.state !== "retired").map(node);
+  if (retired.length) {
+    rows.push(el("li", { class: "factory-retired" },
+      el("details", { open: factoryState.retiredOpen, ontoggle: (e) => { factoryState.retiredOpen = e.currentTarget.open; } },
+        el("summary", { text: `Retired (${retired.length})` }),
+        el("ul", { class: "list", role: "list" }, ...retired.map(node)))));
+  }
+  list.replaceChildren(...rows);
+  if (focused) factoryAgentButton(focused)?.focus();
+  else if (onRetired) list.querySelector(".factory-retired summary")?.focus();
 }
 
-/// The agent's latest evaluation, in a line.
-function factoryLatest(a) {
-  const e = a.evaluations?.[0];
-  if (!e) return "Not evaluated yet";
-  const [label] = factoryEvaluationStatus(e);
-  if (e.state === "running") {
-    return e.running ? `Evaluating · ${e.done} of ${factoryPlural(e.total, "run", "runs")} done` : `Evaluation stopped at ${e.done} of ${e.total} runs`;
+/// The button that opens the agent in the list; under a collapsed Retired, it opens that.
+function factoryAgentButton(name) {
+  const button = document.querySelector(`#factory-list [data-agent="${CSS.escape(name)}"] button`);
+  const group = button?.closest(".factory-retired details");
+  if (group && !group.open) {
+    group.open = true;
+    factoryState.retiredOpen = true;
   }
-  const recommended = e.recommended ? ` · recommends ${factoryRoute(e.recommended)}` : "";
-  return `Evaluation ${label.toLowerCase()}${recommended}`;
+  return button;
+}
+
+/// The agent's line in the list: what needs its owner's attention or, when all is well, its
+/// release and the model its evaluations recommend.
+function factoryStatus(a) {
+  const v = a.active_version;
+  if (a.state === "retired") return { text: v ? `Last release ${v}` : "Never released" };
+  const e = a.evaluations?.[0];
+  const notes = [];
+  if (a.errors) notes.push(factoryPlural(a.errors, "blueprint error", "blueprint errors"));
+  if (e?.state === "running") {
+    notes.push(e.running ? `Evaluating · ${e.done} of ${factoryPlural(e.total, "run", "runs")} done`
+      : `Evaluation stopped at ${e.done} of ${e.total} runs: open it to start another`);
+  } else if (e?.state === "failed") {
+    notes.push("Evaluation failed: open it to see why");
+  } else if (!v && e?.state === "cancelled") {
+    notes.push("Evaluation cancelled: open it to start another");
+  } else if (!v && e?.state === "passed" && !a.waiting) {
+    notes.push("Evaluation passed: open it to release it");
+  } else if (!v && !e) {
+    notes.push(a.state === "imported" ? "Not evaluated here yet: open it to evaluate it" : "Not evaluated yet: open it to evaluate it");
+  }
+  if (notes.length) return { text: notes.join(" · "), attention: true };
+  if (!v) return { text: "Not released yet", attention: true };
+  const model = a.evaluations?.find((x) => x.recommended)?.recommended;
+  return { text: `Release ${v}${model ? ` · recommended model: ${factoryRoute(model)}` : ""}` };
 }
 
 /// Keyed by its publisher (this agent, unless it was imported) and name: the same agent
@@ -96,18 +137,15 @@ function factoryAvatar(a) {
   return avatar({ key: `agent:${a.imported?.publisher_id ?? state.me?.id}/${a.name}`, kind: "factory" });
 }
 
-function factoryNode(a) {
-  const problems = a.errors || a.warnings
-    ? [a.errors ? factoryPlural(a.errors, "error", "errors") : null, a.warnings ? factoryPlural(a.warnings, "warning", "warnings") : null].filter(Boolean).join(" · ")
-    : "No problems";
+function factoryNode(a, id) {
   const stateLabel = { draft: "Draft", active: "Active", deprecated: "Deprecated", retired: "Retired", imported: "Imported" }[a.state] ?? a.state;
+  const status = factoryStatus(a);
   const deployed = a.deployments ?? [];
   const running = deployed.filter((d) => d.running).length;
   const badges = [
-    a.active_version ? el("span", {
-      class: `badge ${a.state === "retired" ? "neutral" : "ok"}`,
-      title: a.state === "retired" ? "Its last release: plans refuse a retired agent" : `The release plans use as agent=${a.name}`,
-      text: `Release ${a.active_version}`,
+    // When all is well its line names the release; when not, the release shows here.
+    a.active_version && status.attention ? el("span", {
+      class: "badge ok", title: `The release plans use as agent=${a.name}`, text: `Release ${a.active_version}`,
     }) : null,
     a.waiting ? el("span", { class: "badge busy", text: `${factoryPlural(a.waiting, "release waits", "releases wait")} for sign-off` }) : null,
     deployed.length ? el("span", { class: "badge neutral", title: deployed.map((d) => `${d.worker}: ${d.version}, ${d.state}`).join("; "),
@@ -117,19 +155,20 @@ function factoryNode(a) {
     a.publication?.versions?.length && a.publication?.peers?.length
       ? el("span", { class: "badge neutral", title: `Published ${a.publication.versions.join(", ")} to ${a.publication.peers.join(", ")}`, text: `Published to ${factoryPlural(a.publication.peers.length, "peer", "peers")}` }) : null,
   ].filter(Boolean);
+  // One button opens the agent: its name and state name it, the rest describes it.
   return el("li", { class: "factory-agent", "data-agent": a.name },
-    factoryAvatar(a),
-    el("div", { class: "who" },
-      el("span", { class: "worker-head" }, el("span", { class: "name", text: a.name }),
-        el("span", { class: `status ${a.state === "active" ? "done" : "waiting"}`, text: stateLabel })),
-      a.title ? el("span", { class: "role", text: a.title }) : null,
-      badges.length ? el("span", { class: "factory-badges" }, ...badges) : null,
-      el("span", { class: "sub", text: `${problems} · ${factoryLatest(a)}` }),
-      el("div", { class: "worker-actions" },
-        el("button", {
-          type: "button", class: "btn small", "aria-label": `Open ${a.name}`,
-          onclick: (e) => openFactoryAgent(a.name, e.currentTarget),
-        }, "Open"))));
+    el("button", {
+      type: "button", class: "factory-open", "aria-labelledby": `${id}-name ${id}-state`, "aria-describedby": `${id}-about`,
+      onclick: (e) => openFactoryAgent(a.name, e.currentTarget),
+    },
+      factoryAvatar(a),
+      el("span", { class: "who" },
+        el("span", { class: "worker-head" }, el("span", { class: "name", id: `${id}-name`, text: a.name }),
+          el("span", { class: `status ${a.state === "active" ? "done" : "waiting"}`, id: `${id}-state`, text: stateLabel })),
+        el("span", { class: "factory-about", id: `${id}-about` },
+          a.title ? el("span", { class: "role", text: a.title }) : null,
+          badges.length ? el("span", { class: "factory-badges" }, ...badges) : null,
+          el("span", { class: status.attention ? "sub attention" : "sub", text: status.text })))));
 }
 
 // ---------- new agent ----------
@@ -1730,7 +1769,7 @@ function onFactoryEvent(msg) {
     factoryState.open = null;
     const opener = factoryState.opener;
     // Back to its item's button; if that's gone, to the card's main action.
-    const again = opener?.isConnected ? opener : document.querySelector(`#factory-list [data-agent="${CSS.escape(factoryState.agent?.name ?? "")}"] button`);
+    const again = opener?.isConnected ? opener : factoryAgentButton(factoryState.agent?.name ?? "");
     (again ?? $("#factory-new-btn")).focus();
   });
   const tablist = $("#factory-agent-dialog [role=tablist]");
