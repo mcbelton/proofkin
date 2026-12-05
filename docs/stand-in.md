@@ -88,7 +88,8 @@ items left open. Each decision is described where it applies on this page.
 - **A Teams app or Microsoft 365 Copilot agent first.** People could talk to it directly, but
   that needs a Teams app, a public endpoint and tenant approval. Replying in the owner's own
   chats through Work IQ needs none of them, so it comes first, and the Teams agent is phase 4
-  ([#843](https://github.com/mcbelton/proofkin/issues/843)).
+  ([#843](https://github.com/mcbelton/proofkin/issues/843); see
+  [Phase 4: a Teams agent people talk to](#phase-4-a-teams-agent-people-talk-to-design-spike)).
 - **Answering from the owner's mail, chats and files.** It would answer more, but what the
   owner can read isn't what the asker can, so it would overshare.
 - **Running on the owner's laptop.** A laptop sleeps, and the stand-in is needed exactly when
@@ -924,6 +925,302 @@ template's tests.
 - The privacy review comes before the replier
   ([#838](https://github.com/mcbelton/proofkin/issues/838)) is turned on outside tests.
 
+## Phase 4: a Teams agent people talk to (design spike)
+
+Status: the design spike of [#843](https://github.com/mcbelton/proofkin/issues/843). Nothing
+here is built.
+
+Phases 1 to 3 answer in the owner's own chats. Phase 4 adds a front door people talk to
+directly, "Ask *Name*'s stand-in", and a directory of who has one. This section compares three
+ways to build it:
+
+- **A.** A Teams app with a bot built on the Microsoft 365 Agents SDK.
+- **B.** A Microsoft 365 Copilot agent that calls Proofkin over MCP.
+- **C.** A Copilot Studio agent that calls Proofkin over A2A.
+
+All three need the same gateway, directory and rules, described first. Each option then says
+how it signs askers in and routes them, how it shows the directory, what the tenant must
+approve, and how the stand-in's labels, rules and logs carry over. The section ends with a
+recommendation and its work items.
+
+### What every option needs
+
+#### A public gateway
+
+Proofkin's MCP and A2A endpoints (`/mcp`, `/a2a` and the agent card, in `src/ui/connect.rs`)
+answer only at `127.0.0.1`, with the profile's integration token. Microsoft's cloud can't reach
+them, and they should stay that way:
+
+- The integration token lets an agent delegate tasks, run plans and draft factory agents in the
+  owner's name, not only ask the stand-in. It must never leave the owner's machine.
+- Every agent connected with it asks the stand-in as one asker, `agent:connected`, in the
+  owner's organization. A front door for many people needs each person as their own asker.
+- An allowed host (`proofkin ui hosts`, `src/ui/hosts.rs`) opens only the web UI, through a
+  private tunnel, behind a GitHub sign-in (`src/ui/github_sign_in.rs`). MCP, A2A and the agent
+  card never answer there, by design. That sign-in proves the owner, not an asker, and uses
+  GitHub, not Microsoft Entra ID.
+
+So each option needs a **stand-in gateway**: one public HTTPS service per tenant, run in the
+tenant's Azure subscription, between Microsoft's cloud and the owners' agents. It does four
+things:
+
+1. **It signs the asker in with Microsoft Entra ID.** It takes a question only with the
+   asker's identity as Microsoft proves it: their object ID, tenant ID, name and address. Each
+   option proves it differently (see below). A name in the question or the message counts for
+   nothing. It refuses askers from other tenants before anything else.
+2. **It routes to the right person's agent.** It looks the person up in the
+   [directory](#the-directory) and asks that person's agent, and no other.
+3. **It reaches the owner's agent as a Proofkin peer, not over MCP or A2A.** The gateway runs a
+   Proofkin profile of its own, with its own key (`proofkin standin gateway`, a new command).
+   The owner's agent allowlists it as a stand-in gateway when the owner publishes their
+   stand-in. It reaches the agent over Proofkin's [internet P2P](../README.md#internet-p2p),
+   end-to-end encrypted, with no open port on the owner's machine. It may do one thing there:
+   ask the stand-in for an asker it signed in. It can't chat, delegate, run plans or read
+   anything. The owner's MCP and A2A stay at loopback, and the integration token stays on the
+   owner's machine.
+4. **It keeps nothing of the question.** It passes the question and the reply on, and logs only
+   the time, the asker's and the person's object IDs, and the result: answered, took a
+   message, skipped, or couldn't reach the agent. It never logs the text, and its diagnostics
+   are set not to collect request bodies.
+
+When the owner's agent can't be reached (its machine is off, or the agent isn't running), the
+gateway replies "*Name*'s stand-in can't be reached now. Message *Name* in Teams." and keeps
+nothing. It never queues a question: only the owner's agent has a queue.
+
+```mermaid
+flowchart LR
+    asker["Asker in Teams or Copilot"]
+    ms["Microsoft's cloud: Teams, Microsoft 365 Copilot or Copilot Studio"]
+    subgraph gw["Stand-in gateway, in the tenant's Azure"]
+        front["Front end: a bot, an MCP server or an A2A agent"]
+        dir["Directory"]
+        peer["Proofkin peer: asks for the signed-in asker, nothing else"]
+    end
+    agent["Owner's agent: the stand-in's rules, model, log and queue"]
+    asker --> ms
+    ms -- "the asker's Entra identity" --> front
+    front --> dir
+    front --> peer
+    peer -- "internet P2P, the gateway on the owner's allowlist" --> agent
+```
+
+#### The directory
+
+The gateway keeps the directory, in an owner-only file of its profile. A person is in it only
+after they publish their stand-in, and unpublishing removes them at once.
+
+| Field | What it holds | Where it comes from |
+| --- | --- | --- |
+| The person | Their Entra object ID, display name and address | Microsoft proves them when the owner publishes |
+| Their stand-in's agent | The endpoint id (the peer key) of the owner's agent | The agent that asked to publish |
+| What it answers | A short text the owner writes, such as "The payments release, and onboarding on the payments team" | The owner, when publishing. Never the topic list or the never-answer list, which stay private, as a skip's reasons do |
+| Published | When the owner published | The gateway |
+
+To publish, the owner runs `proofkin standin publish <gateway-ticket> --about "<text>"`. Their
+agent allowlists the gateway as a stand-in gateway and gets a one-time code from it. The owner
+then sends that code to the gateway from their own Microsoft account: in option A, as a
+message to the bot in Teams; in options B and C, after the gateway's Entra sign-in. The gateway
+binds the object ID Microsoft proved to the agent that asked for the code. So nobody can publish
+a stand-in for someone else, and an agent can't claim to be someone's stand-in. Publishing
+needs a stand-in agent release that passed its evals, as Teams replies do, because real people
+ask through it. `proofkin standin unpublish` removes the entry and takes the gateway off the
+allowlist.
+
+The directory doesn't say who is away. The stand-in says so when asked, in its take-a-message
+reply, as the owner's automatic replies already do.
+
+#### The rules stay in the owner's agent
+
+The owner's agent judges every question as it does now: the fixed rules, topic routing, the
+model answer and the decision. The gateway adds checks, and never replaces a rule. What changes
+is who the asker is:
+
+- **The asker is the person the gateway signed in, not the gateway.** Their ID is their Entra
+  object ID, with their name and address, and their organization is their tenant ID. The allow
+  and deny lists name them by address, and the daily limit counts the replies to each person,
+  not to the gateway. Their chat, for the cooldown, is the gateway and the asker together.
+- **The organization rule (rule 6) compares tenant IDs.** An asker from the gateway is in the
+  owner's organization only when their tenant ID is the owner's, from the owner's Work IQ
+  sign-in. While the owner's tenant isn't known, they count as outside it, as every asker does
+  now.
+- **One reply per question holds across retries.** Each question carries the ID its front end
+  gave it (the Teams activity's, the tool call's or the A2A message's). The owner's agent
+  answers an ID once, so a retried delivery gets no second answer.
+- **The away rule still comes first.** The front door answers only while the stand-in is on and
+  the owner away. Otherwise the asker sees that the stand-in isn't answering now.
+- **Only the asker gets the reply.** The gateway returns it to the conversation the question
+  came from, and posts nothing anywhere else.
+
+The front door doesn't post through Work IQ, so it needs neither the owner's Work IQ posting
+tools (`do_action`, `create_entity`) nor `standin teams replies on`.
+
+#### What the owner's log keeps
+
+The owner's log keeps each question from the gateway like any other: the asker (object ID, name
+and address), where it was asked (the gateway and the front end), the question, the decision,
+the reply, its sources and the model. The queue, the digest, retention and the audit log work
+as they do now. What differs between the options is what Microsoft's services keep, outside
+the owner's machine: each option says.
+
+### Option A: a Teams app with a bot (Microsoft 365 Agents SDK)
+
+The gateway's front end is an app built on the Microsoft 365 Agents SDK (the JavaScript SDK,
+as Proofkin's bridge is Node), reached through Azure Bot Service at `/api/messages`. A Teams
+app, "Stand-ins", holds the bot, in personal scope only: each asker talks to it 1:1, never in a
+group chat or channel.
+
+- **Gateway and sign-in.** Azure Bot Service signs every request to `/api/messages` with a
+  token the SDK checks. Each activity carries the sender's Entra object ID (`aadObjectId`) and
+  tenant, which Teams proves. That is the asker's sign-in: no extra prompt, and no Microsoft
+  Graph permission.
+- **Routing.** The asker picks the person, with `ask Megan Bowen` or a card that searches the
+  directory, then asks. The chat keeps that person until the asker picks another, and every
+  reply names whose stand-in answered. An owner can share an "Ask *Name*'s stand-in" link, a
+  Teams link that opens a chat with the app with them picked, in their automatic replies or
+  status message.
+- **Directory.** `who` and the card's search list the people, each with what their stand-in
+  answers. The owner sends `publish <code>` to the bot to publish.
+- **Tenant approvals.**
+  - An Entra app registration, single tenant, for the bot's identity.
+  - An Azure Bot resource with the Teams channel, and the gateway's hosting (Azure App Service
+    or Container Apps), in an Azure subscription.
+  - The Teams admin allows the custom app (Teams admin center, Manage apps) and sets who may
+    use it. Optionally, a setup policy pins it.
+  - No admin consent to Microsoft Graph, and no Copilot licenses.
+- **Labels, rules and logs.**
+  - The asker sees the stand-in's reply as it left the owner's agent: the label first, the
+    answer, "Sources: …" and "*Name* can confirm when they're back". The bot also marks the
+    message with Teams' AI-generated label, and shows the sources as citations, only with
+    links from the recalled knowledge.
+  - The reply comes from the app, not from the owner's account as in phase 2, so nobody can
+    mistake it for the owner.
+  - The stand-in's sensitivity labels (`labels`) apply as now: answers hold only the content
+    they allow.
+  - Teams keeps the 1:1 chat with the app, under the tenant's retention policies, like any
+    chat. Bot Service only relays the messages.
+
+### Option B: a Microsoft 365 Copilot agent, over MCP
+
+The gateway's front end is an MCP server (Streamable HTTP), the action of a declarative agent
+for Microsoft 365 Copilot, "Stand-ins". It offers two tools: `find_standin` (name) and
+`ask_standin` (person, question). It is not Proofkin's `/mcp`, and offers nothing else.
+
+- **Gateway and sign-in.** OAuth 2.0 with Entra single sign-on, registered in the Teams
+  Developer Portal. Copilot gets a token for the gateway's Entra app with a delegated scope
+  (such as `StandIn.Ask`), and sends it with each tool call. The gateway checks the token's
+  issuer, audience and scope, and takes the asker's object ID, tenant, name and address from
+  it.
+- **Routing.** Copilot's orchestrator fills `person` from what the asker said ("ask Megan's
+  stand-in when the payments release ships"). `ask_standin` takes only an exact directory ID:
+  for a name that matches several people, it refuses, and `find_standin` lists them. The
+  question the stand-in gets is the orchestrator's wording, which may not be the asker's.
+- **Directory.** The `find_standin` tool. Copilot shows its results in its own words.
+- **Tenant approvals.**
+  - An Entra app registration for the gateway that exposes the scope, with admin consent.
+  - The OAuth registration in the Teams Developer Portal, which the agent's manifest names.
+  - The Microsoft 365 admin approves and deploys the agent (Microsoft 365 admin center,
+    Agents), and lets agents call external actions.
+  - Every asker needs a Microsoft 365 Copilot license, or the tenant pays per use for agents
+    in Copilot Chat.
+  - The gateway's hosting, as in option A.
+- **Labels, rules and logs.**
+  - Copilot writes what the asker sees, from the tool's result. It may shorten or reword the
+    reply, drop the label, the sources or "*Name* can confirm when they're back", and mix in
+    other content: the web, the asker's own Microsoft 365 data, other agents. The agent's
+    instructions can ask it to quote the reply, but nothing enforces that.
+  - So the rules that the reply carries the label and comes only from the owner's topics hold
+    for what the stand-in returns, not for what the asker sees.
+  - Sensitivity labels apply as now at the owner's agent. Copilot then holds the reply in the
+    asker's conversation.
+  - Microsoft 365 keeps the exchange in the asker's Copilot history, under Purview's audit and
+    retention for Copilot interactions.
+
+### Option C: a Copilot Studio agent, over A2A
+
+The gateway's front end is an A2A agent, with its own agent card and two skills,
+`find-standin` and `ask-standin` (the person in the message's metadata). A Copilot Studio agent,
+"Stand-ins", published to Teams and Microsoft 365 Copilot, connects to it as an agent over A2A.
+It is not Proofkin's `/a2a`, and offers nothing else.
+
+- **Gateway and sign-in.** Copilot Studio signs askers in with Entra ID (Authenticate with
+  Microsoft). The A2A connection must then send the gateway the asker's own Entra token (OAuth
+  2.0 per user). If it can only send a key, the gateway knows only the Copilot Studio agent,
+  and would have to trust the user ID the agent puts in the message. This design refuses that:
+  anyone who can edit the agent could then ask as anyone.
+- **Routing.** Copilot Studio's orchestrator, or a topic its makers write, picks the person and
+  puts them in the metadata. Names that match several people are refused, as in option B.
+- **Directory.** The `find-standin` skill, or a Copilot Studio topic that calls it.
+- **Tenant approvals.**
+  - A Power Platform environment, and Copilot Studio capacity, billed per message.
+  - A data loss prevention (DLP) policy that allows the A2A connection and its sign-in.
+  - An Entra app registration for the gateway, with admin consent.
+  - The Teams admin approves the published app, and the Microsoft 365 admin the agent in
+    Copilot.
+  - The gateway's hosting, as in option A.
+- **Labels, rules and logs.**
+  - With generative orchestration, Copilot Studio rewrites the reply as Copilot does in option
+    B, unless the agent is built to pass the connected agent's reply on unchanged. Its makers
+    can change that at any time, outside the owner's control.
+  - Sensitivity labels apply as now at the owner's agent.
+  - Copilot Studio keeps conversation transcripts in Dataverse (30 days by default), readable
+    by those with access to the environment, and its analytics. That is one more copy of every
+    question and reply, which the owner doesn't control. Teams or Copilot keeps the chat too.
+
+### The options side by side
+
+| | A. Teams app with a bot | B. Microsoft 365 Copilot agent, MCP | C. Copilot Studio agent, A2A |
+| --- | --- | --- | --- |
+| The gateway's front end | A bot on the Agents SDK at `/api/messages` | An MCP server with two tools | An A2A agent with two skills |
+| How the asker is proved | In every activity, which Bot Service signs | An Entra token with a delegated scope, on every call | Only if the A2A connection sends the asker's own token: to check |
+| Routing | The asker picks the person; the chat keeps them | Copilot's orchestrator fills a parameter | Copilot Studio's orchestrator or a topic fills metadata |
+| What the asker sees | The stand-in's reply as sent, with Teams' AI-generated label and citations | Copilot's rewording | Copilot Studio's rewording, unless built to pass it on |
+| Label and sources always shown | Yes | No | Only as built |
+| Who can use it | Everyone in the tenant with Teams | People with a Copilot license, or paid per use | People it is shared with, paid per message |
+| Tenant approvals | Entra app, Azure Bot, the Teams app | Entra app and consent, OAuth registration, the agent in the Microsoft 365 admin center, licenses | Power Platform environment, DLP policy, Copilot Studio capacity, Entra app and consent, Teams and Copilot approval |
+| Copies outside the owner's machine | The Teams chat, under the tenant's retention | The asker's Copilot history, under Purview | Dataverse transcripts and analytics, and the Teams or Copilot chat |
+| New code besides the gateway | The Agents SDK app and its Teams manifest | The MCP server and the declarative agent's manifest | The A2A agent, and the Copilot Studio agent, built outside the repository |
+
+### Recommendation
+
+Build **option A, the Teams app with a bot on the Microsoft 365 Agents SDK**, first:
+
+- It keeps the rules that can't be turned off. The asker sees the reply as the owner's agent
+  sent it, with the label and the sources, plus Teams' own AI-generated label. In B and C,
+  Copilot's orchestrator writes what the asker sees.
+- Teams proves the asker in every message, with no extra sign-in and no Graph permission.
+- It needs the fewest approvals, and no licenses: everyone in the tenant can use it.
+- Its only copy outside the owner's machine is a Teams chat, under the tenant's retention.
+
+B and C wait. Revisit B when Copilot can show an action's reply as it is. Revisit C when its A2A
+connection can send the asker's own Entra token. The gateway, the directory and the gateway
+peer serve any front end, so adding B or C later means a new front end only. The same Agents
+SDK app could also reach Microsoft 365 Copilot later as a custom engine agent, which writes its
+own replies, so the label holds there too.
+
+To check before building:
+
+- How to keep guests in the tenant out: the Teams app's availability to users and groups, or
+  the account's type.
+- Bot Service waits about 15 seconds for an answer, and a model answer can take longer: the bot
+  acknowledges at once, shows it is typing, and sends the reply when it comes.
+- For C, whether Copilot Studio's A2A connection can send the asker's own Entra token.
+- For B, whether a declarative agent can show an MCP tool's reply as it is.
+
+### Work items
+
+Each is small enough for one Proofkin run, in this order, as sub-issues of
+[#824](https://github.com/mcbelton/proofkin/issues/824), to be filed. A privacy review comes
+before the Teams app answers real askers.
+
+| Order | Work item | What it changes | Done when |
+| --- | --- | --- | --- |
+| 1 | The gateway peer right | A peer right, set when the owner publishes, that lets a peer ask the stand-in for an asker it vouches for (object ID, name, address, tenant and question ID), and nothing else. The stand-in takes that person as the asker for every rule, and the log names the person and the gateway. | Tests show that only a peer with the right can vouch for an asker, and a vouching message from any other peer is refused and not logged; that the deny and allow lists and the limits apply per person; that a question ID gets one reply only; that the gateway can't chat, delegate or run plans; and a claim in `evidence/claims.json` names them. |
+| 2 | The owner's tenant | The owner's tenant ID, from their Work IQ sign-in, and rule 6 comparing tenant IDs for askers the gateway vouches for. | Tests show that an asker from the owner's tenant passes rule 6, and that one from another tenant, or any asker while the owner's tenant isn't known, gets the take-a-message reply. |
+| 3 | The gateway | `proofkin standin gateway`: a headless profile that takes questions from its front end at loopback, with a token of its own, looks the person up, asks their agent over P2P, and returns the reply. It keeps nothing of the question, limits questions per asker, and says when an agent can't be reached. | An integration test with two agents gets the owner's stand-in reply through the gateway, gets "can't be reached" while the owner's agent is stopped, and finds no question text in the gateway's files or log. |
+| 4 | Publishing and the directory | `proofkin standin publish <gateway-ticket> --about "<text>"` and `unpublish`, the one-time code, and the directory in the gateway's owner-only file. Publishing needs a stand-in agent release that passed its evals. | Tests show that a person is listed only after their code comes back from the object ID Microsoft proved; that an expired code, or one from another account, publishes nothing; that unpublishing removes the entry and the gateway from the allowlist; and that the directory never holds topics or never-answer subjects. |
+| 5 | The Teams app | The Agents SDK app (Node) and its Teams manifest, in personal scope: the tenant check, `who`, `ask <name>` and the search card, `publish <code>`, the "Ask *Name*'s stand-in" link, the reply as sent with Teams' AI-generated label and citations, the reply sent after the acknowledgement, and Bot Service retries answered once. | Its tests against a fake gateway pass, the app installs in a test tenant, and the manual checks there pass: an answer, a take-a-message reply, a skip, an asker from another tenant, and an agent that can't be reached. |
+| 6 | Hosting runbook and approvals | A runbook for the gateway: the Entra app, the Azure Bot, the hosting, diagnostics without request bodies, the Teams admin's approval, and how owners publish. README.md says how to publish a stand-in. | Someone other than the author follows it end to end in a test tenant, and the privacy review signs off before the app answers real askers. |
+
 ## Phases and work items
 
 Each is small enough for one Proofkin run, done in this order. All are sub-issues of
@@ -974,7 +1271,9 @@ turned on outside tests.
 ### Phase 4, Teams agent
 
 - [#843](https://github.com/mcbelton/proofkin/issues/843) A Teams app or Microsoft 365 Copilot
-  agent people talk to (design spike first)
+  agent people talk to (design spike first). The spike recommends a Teams app with a bot on the
+  Microsoft 365 Agents SDK, and six work items to file; see
+  [Phase 4: a Teams agent people talk to](#phase-4-a-teams-agent-people-talk-to-design-spike).
 
 ### Rollout and rollback
 
@@ -1016,3 +1315,7 @@ These are still open; each names the work items that settle it.
   replies read included, need a live check before an item relies on them
   ([#835](https://github.com/mcbelton/proofkin/issues/835) to
   [#839](https://github.com/mcbelton/proofkin/issues/839)).
+- For phase 4, what the spike lists under "To check before building" in its
+  [recommendation](#recommendation): keeping guests out, the bot's answer time, and what
+  Copilot and Copilot Studio can pass on unchanged
+  ([#843](https://github.com/mcbelton/proofkin/issues/843)).
