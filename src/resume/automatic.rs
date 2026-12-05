@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
 
-use super::{Ask, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
+use super::{AUTO_DELAYS, Ask, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
 use crate::Agent;
 use crate::plan::{Plan, SquadStore, Target, admits_step, choose_peer, pause_wait};
 use crate::profile::Profile;
-use crate::runs::{RunRecord, unix_now};
+use crate::runs::{RunLinks, RunRecord, unix_now};
 
 const PEER_WAIT: Duration = Duration::from_secs(60 * 60);
 
@@ -31,6 +32,60 @@ pub(crate) fn clear(profile: &Profile, id: &str) -> Result<()> {
         Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
+}
+
+/// Whether `profile`'s boss resumes `run` by itself, with why the run stopped.
+fn decide(profile: &Profile, run: &RunRecord) -> Result<Option<(Automatic, String)>> {
+    if profile.config.auto_resume_off || Plan::parse(&run.plan_text)?.resume_off {
+        return Ok(None);
+    }
+    Automatic::after(run).map_err(anyhow::Error::msg)
+}
+
+/// An automatic resume the boss still means to make (see `GET /api/state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingResume {
+    /// The run that stopped.
+    pub run: String,
+    /// When the resume is due; it may then wait up to an hour for the peers its steps need.
+    pub due_unix: u64,
+    /// Which automatic try it is, of how many.
+    pub try_number: usize,
+    pub tries: usize,
+    /// Why the run stopped: its first step that a machine stopped, and where.
+    pub reason: String,
+}
+
+/// The automatic resumes `profile`'s boss still means to make, soonest first: each run with a
+/// pending ticket that the owner and its plan leave to the boss, unless one of `links`
+/// (saved or still going) resumes it already.
+pub fn waiting(profile: &Profile, links: &[RunLinks]) -> Vec<PendingResume> {
+    let dir = profile.runs_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut waiting: Vec<PendingResume> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !pending(profile, &id) || links.iter().any(|l| l.resumes.as_ref() == Some(&id)) {
+                return None;
+            }
+            let run = RunRecord::load(&dir, &id).ok().filter(|run| run.id == id)?;
+            let (automatic, reason) = decide(profile, &run).ok().flatten()?;
+            Some(PendingResume {
+                due_unix: run
+                    .finished_unix
+                    .saturating_add(automatic.delay().as_secs()),
+                try_number: automatic.try_number,
+                tries: AUTO_DELAYS.len(),
+                reason,
+                run: id,
+            })
+        })
+        .collect();
+    waiting.sort_by(|a, b| (a.due_unix, &a.run).cmp(&(b.due_unix, &b.run)));
+    waiting
 }
 
 type Launch = dyn Fn(Retrier, ReadyResume) -> Result<()> + Send + Sync;
@@ -98,16 +153,12 @@ impl Retrier {
     }
 
     fn queue(&self, run: &RunRecord, elapsed: Duration, restoring: bool) {
-        let decision = || -> Result<Option<Automatic>> {
-            if self.profile.reload()?.config.auto_resume_off
-                || Plan::parse(&run.plan_text)?.resume_off
-            {
-                return Ok(None);
-            }
-            Automatic::after(run).map_err(anyhow::Error::msg)
-        };
-        let automatic = match decision() {
-            Ok(Some(automatic)) => automatic,
+        let decision = self
+            .profile
+            .reload()
+            .and_then(|profile| decide(&profile, run));
+        let automatic = match decision {
+            Ok(Some((automatic, _))) => automatic,
             Ok(None) => {
                 if restoring {
                     self.clear(&run.id);

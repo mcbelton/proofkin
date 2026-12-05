@@ -1399,10 +1399,19 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   and run, how each step ended and the steps it runs after, and for each failed step the
   steps its work could be sent back to, what would run then and the other peers and
   folders the plan check accepts for it; or why it can't be resumed (`refused`).
+- A run is resumed once. Requests to resume it that arrive together start one run; the
+  others are refused with 409, saying it is being resumed or was resumed. A manual resume
+  takes over an automatic one that is still pending, and the boss then leaves that run alone.
+- `GET /api/state` lists the automatic resumes still pending (`auto_resumes`: the `run`,
+  when it is due as `due_unix`, `try_number` of `tries`, and the `reason` it stopped) and,
+  for each run that resumes another or is resumed, saved or still going, what it
+  `resumes` and the runs it was `resumed_by` (`run_links`). A link of a run the boss resumed
+  by itself says which try it was (`automatic`: `try_number` of `tries`); other links have
+  no `automatic`. `GET /api/runs` adds both lists (`auto_resumes`, `run_links`) to its answer.
 
 The boss also [resumes machine stops automatically](#what-the-boss-does-by-itself), with
-the same reuse and evidence checks as **Resume…**. The old and new run cards link to one
-another. If the peer following an open pull request hasn't come back within an hour,
+the same reuse and evidence checks as **Resume…**. The new run shows inside the old run's
+plan card, and their evidence runs link to one another. If the peer following an open pull request hasn't come back within an hour,
 automatic resume moves the step to an eligible peer or has the boss watch it, but only
 in the repository recorded for the step's folder. The feed names the new peer and why
 it took over. Use **Resume…** to take over a run without waiting for the boss. To tell
@@ -4093,6 +4102,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `{"plans": [7], "tasks": [3, 5]}`: only those go, and it refuses the whole list, clearing
   nothing, if one of them hasn't finished (409), isn't in the list (404) or is a plan's step
   (400: clear its plan). Without a body it clears every finished one, as **Clear finished** does.
+  A plan and the runs that resume it go together: they show as one card (see
+  [Resume…](#web-ui-resume)) with one box, on the outer card, offered once the newest run
+  has finished, and both **Clear finished** and **Clear selected** clear the whole family
+  (the agent keeps a plan while a run resuming it goes on).
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with three views of
   the same plan:
@@ -4274,14 +4287,31 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   too; the lists follow your choice. While work is sent back, an optional note goes with
   it. **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
   refused (the run is being resumed already, say, or a record it would reuse doesn't check
-  out), the dialog says why in the agent's words, naming the step. A run's plan card and
-  evidence run link the run it resumes and the run that resumes it, and the **Evidence
-  runs** list says so too. A run that another run resumed shows that link instead of
-  **Resume…**, so you go on from the newest run. On a failed or cancelled step of a stopped
+  out), the dialog says why in the agent's words, naming the step. A run and the runs that
+  resume it are one card in **Tasks**: each resuming run shows inside the card of the run it
+  resumes (a second resume inside the first), titled with how it started, such as
+  *Resumed automatically · try 1 of 2 · plan 71* or *Resumed manually · plan 72*. The outer
+  card's bar and line show the newest run's state (*3 of 4 steps done · ship running in plan
+  71*), and a failed or cancelled step of an earlier run shows **resumed**, linking to the
+  plan that took it up. Only the newest run offers **Resume…**, once it has stopped: on an
+  earlier run the button is disabled and the text beside it says why (*Resumed in plan 71*,
+  or *Resuming in plan 71* while that run goes on). A stopped run the boss will resume by
+  itself says so: *Resumes automatically at 12:10 (try 1 of 2): belton-devbox stopped before
+  it finished the task*, with **Resume now**, which starts that resume at once as a manual
+  resume, taking it over. Its button says **Resuming…** while the request runs, a second
+  click sends nothing, and a refusal shows under it in the agent's words; once the resume
+  starts, focus moves to the new run's card. With automatic resumes turned off under
+  **Plans**, a stopped run's card says so instead (a plan's own `resume: off` isn't shown
+  there). The nested runs are a labelled list inside their card, so Tab and screen readers
+  follow the nesting; a disabled **Resume…** names its reason as its description; the
+  *resumed* status uses the info colors, which meet WCAG AA in both themes. The page reads
+  all this from `GET /api/state` and `GET /api/runs` (`auto_resumes`, `run_links`); it
+  infers none of it. The evidence run of a run links the run it resumes and the run that
+  resumes it, and the **Evidence runs** list says so too. On a failed or cancelled step of a stopped
   run, **Try again** resumes it with the default choices. The button says **Resuming…**
   while the request runs. If the run is still going or has no saved record, the card says
-  why you can't retry. Once resumed, the step says **Resumed in run** and links to the new
-  run, adding how the same step ended there when known (for example, *pull request #646
+  why you can't retry. Once resumed, the step says **Resumed in plan N** (or **run**, when
+  its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646
   merged*). A team run you led for a peer's team step is that peer's to resume, with the
   plan the step is in.
 - **Audit log**: peer tasks on agents with `--serve` and the boss's delegated sign-offs,
@@ -5819,7 +5849,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [install.ps1](install.ps1), [install.sh](install.sh): install prebuilt binaries from GitHub releases
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, and what each message means
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))

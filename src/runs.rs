@@ -120,6 +120,69 @@ pub struct RunSummary {
     pub resumed_by: Vec<String>,
 }
 
+/// How resumes link a run (see [`crate::resume`]): the run it resumes and the runs that resume
+/// it, newest first, as [`RunRecord::list`] has them, and, when the boss resumed it by itself,
+/// which automatic try it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunLinks {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resumed_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<AutomaticTry>,
+}
+
+/// Which automatic resume a run is, of how many the boss makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AutomaticTry {
+    pub try_number: usize,
+    pub tries: usize,
+}
+
+/// A run as [`RunLinks::of`] reads it: its id, the run it resumes and, when the boss resumed
+/// it by itself, which automatic try it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResume {
+    pub id: String,
+    pub resumes: Option<String>,
+    pub automatic_try: Option<usize>,
+}
+
+impl RunLinks {
+    /// The runs among `runs` (a run given twice counts once) that resume another or are
+    /// resumed, newest first.
+    pub fn of(runs: impl IntoIterator<Item = RunResume>) -> Vec<Self> {
+        let mut resumes = BTreeMap::new();
+        for run in runs {
+            resumes.entry(run.id.clone()).or_insert(run);
+        }
+        let mut links: BTreeMap<String, Self> = BTreeMap::new();
+        fn link<'a>(links: &'a mut BTreeMap<String, RunLinks>, id: &str) -> &'a mut RunLinks {
+            links.entry(id.to_owned()).or_insert_with(|| RunLinks {
+                id: id.to_owned(),
+                resumes: None,
+                resumed_by: Vec::new(),
+                automatic: None,
+            })
+        }
+        for (id, run) in resumes.iter().rev() {
+            let Some(earlier) = &run.resumes else {
+                continue;
+            };
+            let this = link(&mut links, id);
+            this.resumes = Some(earlier.clone());
+            this.automatic = run.automatic_try.map(|try_number| AutomaticTry {
+                try_number,
+                tries: crate::resume::AUTO_TRIES,
+            });
+            link(&mut links, earlier).resumed_by.push(id.clone());
+        }
+        links.into_values().rev().collect()
+    }
+}
+
 pub(crate) fn step_outcome(state: &StepState, pull_request: bool) -> Option<String> {
     let (status, text) = match state {
         StepState::Done { output, .. } => ("step finished", Some(output.as_str())),
@@ -1029,6 +1092,38 @@ impl RunRecord {
                 .collect();
         }
         Ok(runs)
+    }
+
+    /// Each saved run's id, the run it resumes and its automatic try, reading only those from
+    /// its record.
+    pub fn saved_resumes(runs_dir: &Path) -> Vec<RunResume> {
+        #[derive(Deserialize)]
+        struct Automatic {
+            try_number: usize,
+        }
+        #[derive(Deserialize)]
+        struct Resumes {
+            id: String,
+            #[serde(default)]
+            resumes: Option<String>,
+            #[serde(default)]
+            automatic_resume: Option<Automatic>,
+        }
+        let Ok(entries) = std::fs::read_dir(runs_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let bytes = std::fs::read(entry.path().join("run.json")).ok()?;
+                let run: Resumes = serde_json::from_slice(&bytes).ok()?;
+                (entry.file_name().to_str() == Some(run.id.as_str())).then(|| RunResume {
+                    id: run.id,
+                    resumes: run.resumes,
+                    automatic_try: run.automatic_resume.map(|a| a.try_number),
+                })
+            })
+            .collect()
     }
 
     /// The newest saved run with a step backed by the evidence record signed

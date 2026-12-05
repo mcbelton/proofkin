@@ -1193,6 +1193,26 @@
       ]
     },
     {
+      "id": "PLAN-RESUME-STATE",
+      "area": "plans",
+      "claim": "GET /api/state lists each automatic resume the boss still means to make (auto_resumes: the run, when it is due, which try it is of how many, and why the run stopped), leaving out those the owner or the plan turned off and those of runs another run resumes, and, for each run that resumes another or is resumed, saved or still going, what it resumes and the runs that resumed it (run_links, as the runs list has them). A manual resume that takes over a pending automatic one, even one waiting for its named peer, is the only resume: the pending resume is gone from the state and the boss neither resumes the run again nor asks for its owner. Resume requests for one run that arrive at once start one run; the others are refused with 409 saying the run is being resumed or was resumed.",
+      "tests": [
+        "ui::a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists",
+        "ui::resume_requests_arriving_at_once_start_one_run",
+        "ui::the_state_and_the_runs_list_name_each_automatic_try_and_the_next_one"
+      ]
+    },
+    {
+      "id": "PLAN-RESUME-FAMILY",
+      "area": "web ui",
+      "claim": "A plan and the runs that resume it are one card in Tasks: each resuming run shows inside the card of the run it resumes, a second resume inside the first, titled with how it started (\"Resumed automatically · try 1 of 2 · plan 71\" or \"Resumed manually · plan 72\"), in tab order and as a labelled list screen readers announce as the card's group. The outer card's bar and line show the newest run's state; an earlier run's failed step shows resumed, linking to the plan that took it up. Resume… is offered only by the newest run once it stopped: on an earlier run it is disabled, saying \"Resumed in plan N\", and while a resume goes on it says \"Resuming in plan N\". A run with a pending automatic resume says when it is due, which try of how many and why the run stopped, with Resume now, which takes the pending resume over; two quick clicks send one request, and a refusal shows inline in the server's words. With automatic resumes turned off the card says so. /api/runs names, for each automatic resume, which try it was, with the pending tries as /api/state has them. Clear finished and Clear selected take a family together, from one checkbox on its outer card, only once its newest run finished; the agent keeps a plan while a resume of it goes on.",
+      "tests": [
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume",
+        "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card",
+        "lib::ui::clear_finished_keeps_a_plan_while_a_resume_of_it_goes_on"
+      ]
+    },
+    {
       "id": "PLAN-PR-RESUME",
       "area": "plans",
       "claim": "The boss keeps a pull request receipt only when its URL matches the step folder's linked GitHub host and repository, which it records. Takeover and boss watching both stay in that recorded repository. If the URL doesn't match, neither goes ahead; a legacy receipt without a recorded repository waits for the original signer or a person. A stopped step with an open pull request can go on from a connected peer with edit access to a folder that takes pull request steps in the recorded repository. Resume offers those folders; automatic resume picks one after the hour wait and records the move and reason in the feed and evidence. The new peer never opens a pull request: it verifies that the fetched head contains the signed commit, names the previous peer and reason in progress, comments and evidence, and runs maintenance as usual. Without a peer, the boss watches with its own GitHub account and merges only in auto mode when the signed work is still present, GitHub is clean, checks pass and no threads are open. Conflicts, failed checks or open threads wait for a peer or a person, without maintenance by the boss. In owner mode the boss reports readiness without merging.",
