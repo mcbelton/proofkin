@@ -2909,6 +2909,17 @@
       ]
     },
     {
+      "id": "EDD-CLAIM-IDS",
+      "area": "evidence",
+      "claim": "The claims gate (scripts/evidence.py) checks every claim's id before it runs anything (issue #912): when two claims share an id, as two pull requests merged from parallel lanes can without a conflict, it fails with a DUPLICATE CLAIM ID line for each of them naming the id, the claim's number and the start of its statement; a claim with a missing or empty id fails it with a CLAIM WITHOUT ID line naming its number and the start of its statement. Nothing else runs then. --ids-only runs only this check (--claims FILE checks another file), and passes when every claim has an id of its own, as the repository's claims file does.",
+      "tests": [
+        "evidence::duplicate_claim_ids_fail_the_gate_naming_the_id_and_each_claim",
+        "evidence::claims_without_an_id_fail_the_gate_naming_the_claim",
+        "evidence::claims_with_ids_of_their_own_pass_the_id_check",
+        "evidence::the_repositorys_claims_each_have_an_id_of_their_own"
+      ]
+    },
+    {
       "id": "TRK-6",
       "area": "tracking",
       "claim": "When signed in to GitHub, even with no tracker linked, Plan mode and the plan editor offer Track on GitHub beside Run plan: a new issue (with a sub-issue per step), an existing issue it works on (#N or owner/repo#N) or don't track, which reads and writes the plan's track: line (a title, #N or N, off in any case; a track: line in a step's text isn't the plan's). Repository shows the effective repository and writes tracker: when changed, taking out the header when cleared or set to the linked default. The plan editor preserves the header. If no repository is chosen and none is linked, the note says the run is not tracked yet. GET /api/tracker/repo?name=owner/repo looks up the chosen repository and its board. The line under it says what running the plan does there before it runs: the repository and the board (links that open a new tab), the account the issues are assigned to, the new issue's title when the plan names one, and that anyone can read them when the repository is public (the tracker reads its visibility; tracker status says it too), or that nothing goes to GitHub. An existing issue is looked up as its number is typed (GET /api/tracker/issues/N?repo=owner/repo): its title, with a warning when it is closed (running reopens it), doesn't exist (the plan would run untracked) or can't be looked up; Run plan and Schedule… ask for the number when it is missing instead of opening a new issue.",
