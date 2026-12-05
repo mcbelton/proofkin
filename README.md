@@ -4726,11 +4726,13 @@ queue. Your stand-in is an AI that will answer for you in Teams while you are aw
 topics you choose, and always say it is an AI. For now, Proofkin keeps its settings and
 topics, shows whether it would be active, and tries a question (`standin ask`): its fixed
 answer rules, then the model, which answers from one topic, with sources, or takes a
-message; nothing answers in Teams yet. It answers by the instructions of the agent
+message. It answers by the instructions of the agent
 factory's `stand-in` template, or by an evaluated release of an agent drafted from it
 (`standin agent`). Peers and agents can ask it already, over MCP, A2A and peer chat (see
-**Peers and agents ask the stand-in** below), and their questions go into its log; the
-questions from Teams, and the messages it takes for them, come next. The design, and what
+**Peers and agents ask the stand-in** below), and their questions go into its log. While you
+are away it reads your Teams chats and decides on the questions to you, as a dry run that
+posts nothing until you turn Teams replies on (`standin teams replies on`, which needs an
+evaluated stand-in agent release; see **Teams replies** below). The design, and what
 comes next, is in
 [docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
@@ -4739,10 +4741,11 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), whether it posts its replies in Teams (see **Teams replies** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
+| `proofkin standin teams replies on\|off [--yes] --profile P` | Posts the stand-in's replies in your Teams chats while you are away, quoting each question (see **Teams replies** below); off by default, a dry run that decides but posts nothing. `on` needs a stand-in agent release that passed its evals (`standin agent`), shows the rules that can't be turned off and asks for confirmation; `--yes` gives it, for scripts, and without a terminal to ask on it is needed. `off` goes back to the dry run. `show` says which, and why it is off when the tenant refused a reply |
 | `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
 | `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
 | `proofkin standin audience --allow <people> --profile P` | Answers only these people |
@@ -4759,8 +4762,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
-| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question and the reply |
-| `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question the stand-in didn't take a message for |
+| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question and the reply |
+| `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
 | `proofkin standin retention <duration> --profile P` | How long the log keeps a question: whole days, from `1d` to `90d` (`30d` by default). `show` says it |
 
@@ -4791,9 +4794,9 @@ Under its settings the card shows what the stand-in did and what waits for you; 
 its title says how many questions wait (none shows when none do):
 
 - **Waiting for you**: the queue, as `standin queue` lists it, oldest first: each question
-  the stand-in took a message for, with who asked, when, where (the Teams chat, or the peer)
-  and the question. **Done** marks it done, as `queue done` does: it leaves the queue and the
-  count, and stays in the log.
+  the stand-in took a message for, or whose reply failed to post (saying why), with who
+  asked, when, where (the Teams chat, or the peer) and the question. **Done** marks it done,
+  as `queue done` does: it leaves the queue and the count, and stays in the log.
 - **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
   (**Show more** for the rest). **Decisions to show** picks every decision, or only those it
   answered, took a message for, or skipped. Each shows who asked, when and where, the
@@ -4822,7 +4825,7 @@ wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with 
 `ask --json` gives, with the text `ask` prints as `shown`. `GET /api/standin/queue` gives
 the entries `queue --json` gives, under `queue`; `POST
 /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
-(`done`) and the queue now, refusing a question the stand-in didn't take a message for, and
+(`done`) and the queue now, refusing a question that doesn't go into the queue, and
 an ID the log doesn't have, with field `id`; `GET /api/standin/log` gives the log newest
 first (`{"log": [...], "since", "retention", "queue_days"}`), and with `?since=2d` only the
 questions asked within that time, as `log --since` does. Each entry is as `log --json` gives
@@ -4844,10 +4847,12 @@ your page: nothing of the log goes to peers.
   and `show` says whether you count as away, why and until when. These reads count toward the
   stand-in's own daily Work IQ budget (600 calls), not the profile's. `away on` and
   `away off` override the automatic replies, and nothing is read then.
-- **Teams chats (a dry run for now).** While the stand-in is on and you are away, the agent
-  polls your Teams chats through Work IQ for questions to you and decides on each, but posts
-  nothing yet: it logs how many it found ("stand-in: found 3 new questions to you in your
-  Teams chats ... (a dry run: nothing is posted)"), never what they say. It fetches
+- **Teams chats (a dry run until you turn Teams replies on).** While the stand-in is on and
+  you are away, the agent polls your Teams chats through Work IQ for questions to you and
+  decides on each, but posts nothing until you turn Teams replies on (see **Teams replies**
+  below): it logs how many it found ("stand-in: found 3 new questions to you in your
+  Teams chats ... (a dry run: nothing is posted)", or "(Teams replies are on: it posts its
+  replies)"), never what they say. It fetches
   `/me/chats?$expand=lastMessagePreview` every 2 minutes in your working hours (from your
   Outlook settings, in the machine's time zone) and every 15 minutes outside them; the chats
   whose last message is newer than the agent's checkpoint for them (the start of your
@@ -4869,13 +4874,45 @@ your page: nothing of the log goes to peers.
   reply, nothing was posted", and counts toward the limits as a posted one would. A
   question you had already read is logged as a skip (rule 0) without the model being asked.
   The asker is the sender's Teams user ID, in their tenant; your organization is your Work IQ
-  account's tenant, so a guest from another tenant gets the take-a-message reply, and the
+  account's tenant, so the stand-in takes a message from a guest from another tenant, and the
   message waits in `proofkin standin queue`. Allow and deny lists match Teams senders by
   their Teams user ID, not their address. The agent's log shows only the decision ("stand-in:
   decided on a question to you in a Teams chat: answer (rule 8); dry run: would reply,
   nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
   is decided once, across polls and agent restarts: if the agent stops part-way, the next
   poll reads the messages again and decides only those the log doesn't have yet.
+- **Teams replies.** `proofkin standin teams replies on` (off by default) makes the stand-in
+  post its replies in your Teams chats. It needs the stand-in to answer by a stand-in agent
+  release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.
+  Before turning them on it prints the rules that can't be turned off (each reply says it is
+  an AI acting for you and carries the label; it answers only from your topics and only
+  people in your organization; only the replier posts, in plain text, in the question's own
+  chat; one reply per question, the chat cooldown and the per-asker limit; failed posts wait
+  in your queue and are never retried; `standin off` stops it at once and it stops when you
+  are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms for scripts, and is
+  needed when there is no terminal to ask on. While they are on, each answer or
+  take-a-message reply is posted once, as a reply quoting the question in its own chat
+  (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label; skips
+  get none. The reply is logged before it is posted, so one reply per question, the chat
+  cooldown and the per-asker limit hold across agent restarts. Just before posting, the
+  agent reads the settings again: if the stand-in was turned off, you are back, or the agent
+  release can no longer be used, nothing is posted. It also posts nothing if your Teams
+  organization isn't known. Outside it, the take-a-message reply is posted only if Outlook
+  automatic replies are set to **Everyone** (`externalAudience: all`). A setting of **None**,
+  **Contacts only**, or an unconfirmed setting holds the reply. The result goes into the
+  stand-in's log:
+  "posted ... (message *id*)", or "failed ...: *why*", in words, never Work IQ's text, saying
+  when a server error or timeout means the reply may have been posted all the same. A
+  reply that wasn't posted is never retried: it waits in `proofkin standin queue` (and the
+  card's **Waiting for you**) until you mark it done, and the limits don't count it. The
+  agent's log says only the decision and the result ("stand-in: decided on a question to
+  you in a Teams chat: answer (rule 8); posted 2026-12-15 09:02 UTC (message 1700000000000)
+  (log entry 1a2b3c4d)"). When the tenant's Work IQ refuses a post (HTTP 403), the agent
+  turns Teams replies off, back to the dry run, and logs it; `show` says when and that your
+  admin must allow Work IQ's `do_action` and `create_entity`, then `teams replies on` again.
+  `proofkin standin teams replies off` goes back to the dry run. Posts count toward the
+  stand-in's own daily Work IQ budget. Tests with a fake Work IQ prove it (claim STAND-15 in
+  `evidence/claims.json`).
 - **Always on.** The stand-in answers only while the profile's agent runs, so run it as a
   sign-in service on a machine that stays on: the runbook,
   [Hosting an always-on stand-in](docs/stand-in.md#hosting-an-always-on-stand-in), covers

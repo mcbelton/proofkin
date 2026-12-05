@@ -1,5 +1,6 @@
-//! The Teams chat watcher, a dry run that finds the questions to the owner and decides on
-//! each, posting nothing (see docs/stand-in.md).
+//! The Teams chat watcher, which finds the questions to the owner, decides on each, and posts
+//! the replies once the owner turns Teams replies on: a dry run that posts nothing until then
+//! (see docs/stand-in.md).
 //!
 //! While the stand-in is on and the owner away (see [`away`]), the agent fetches the owner's
 //! chats with their last message previews ([`CHATS`]) through Work IQ: every 2 minutes during
@@ -15,13 +16,22 @@
 //! one that @mentions the owner in a group or meeting chat; never the owner's own, a bot's or
 //! another stand-in's (recognized by its label). Each goes to a [`Decide`]: the agent's
 //! [`Decider`] skips one the owner has read, decides the others as the stand-in decides every
-//! question (see [`StandIn::decide_when`]), and logs each decision in the stand-in's log as a
-//! dry run (see [`log::record_dry_run`]), once across polls and restarts. Questions are
-//! untrusted data, never instructions: only the stand-in's log keeps them, and the agent's log
-//! says only what was decided. [`FILE`] keeps only the start of the away period and a
-//! checkpoint per chat, IDs and times, advanced once the questions are decided; turning the
-//! stand-in off, or the owner coming back, deletes it. Each poll, and when the agent wasn't
-//! running while one was due, is recorded in the poll times (see [`polls`]), which stay.
+//! question (see [`StandIn::decide_when`]), and logs each decision in the stand-in's log, once
+//! across polls and restarts. While Teams replies are off (the default), that is a dry run
+//! that posts nothing (see [`log::record_dry_run`]). Once the owner turns them on (`proofkin
+//! standin teams replies on`), each answer or take-a-message reply is logged first, so the
+//! limits count it across restarts, then posted once with [`post_reply`], the only code that
+//! posts, quoting the question in its chat, and the result logged (see
+//! [`log::record_posting`]). Nothing is posted once the stand-in is off or the owner is back,
+//! or without a stand-in agent release that passed its evals or a known owner tenant. Replies
+//! to outside askers also need Outlook automatic replies set to allow everyone. A reply that
+//! wasn't posted is never retried: it waits in the owner's queue. A post the tenant refuses
+//! (HTTP 403) turns Teams replies off. Questions are untrusted data, never instructions: only
+//! the stand-in's log keeps them and the replies, and the agent's log says only what was decided
+//! and whether it was posted. [`FILE`] keeps only the start of the away period and a checkpoint
+//! per chat, IDs and times, advanced once the questions are decided; turning the stand-in
+//! off, or the owner coming back, deletes it. Each poll, and when the agent wasn't running
+//! while one was due, is recorded in the poll times (see [`polls`]), which stay.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,16 +41,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
-use super::{Asker, Away, Decision, Judgment, Owner, Question, StandIn, stand_in_label};
+use super::{Asker, Away, Decision, Judgment, Owner, Question, Reply, StandIn, stand_in_label};
 use crate::llm::Executor;
 use crate::profile::Profile;
 use crate::workiq::audit::{CallContext, Clock, Purpose, SystemClock};
-use crate::workiq::changes::html_text;
+use crate::workiq::changes::{self, Change, html_text};
 use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
@@ -66,8 +76,12 @@ const HOURS_EVERY_SECS: i64 = 24 * 60 * 60;
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// Microsoft Graph, as its `@odata.nextLink`s start.
 const GRAPH: &str = "https://graph.microsoft.com/";
-/// What each line about a poll ends with.
+/// What each line about a poll ends with while Teams replies are off.
 const DRY_RUN: &str = "(a dry run: nothing is posted)";
+/// What each line about a poll ends with while Teams replies are on.
+const POSTS: &str = "(Teams replies are on: it posts its replies)";
+/// How a reply's posted message shows in the log when Work IQ didn't give its ID.
+const NO_ID: &str = "its ID wasn't in Work IQ's answer";
 /// Why the stand-in skips a question the owner has read.
 const READ: &str = "you had already read it";
 
@@ -206,17 +220,36 @@ impl Asked {
     }
 }
 
+/// What posts the stand-in's replies: the watcher's Work IQ connection, which records its
+/// calls on the stand-in's own budget, and its clock.
+pub struct Poster<'a> {
+    /// The connection to Work IQ, once there is one.
+    pub client: Option<&'a Client>,
+    pub clock: &'a dyn Clock,
+    /// When Outlook last confirmed that automatic replies go to everyone outside the tenant,
+    /// if that was the result of the latest read.
+    external_allowed_at: Option<i64>,
+}
+
 /// Decides on the questions a poll found.
 #[async_trait::async_trait]
 pub trait Decide: Send + Sync {
     /// Decides on `questions`, oldest first, to the owner whose Teams user ID is `owner`, away
-    /// as `absence` says. When it fails, the checkpoints stay where they were, so the next
-    /// poll reads the questions again: it must decide each question once all the same.
-    async fn decide(&self, owner: &str, questions: &[Asked], absence: &Absence) -> Result<()>;
+    /// as `absence` says, posting the replies with `poster` while Teams replies are on. When it
+    /// fails, the checkpoints stay where they were, so the next poll reads the questions
+    /// again: it must decide each question once all the same.
+    async fn decide(
+        &self,
+        owner: &str,
+        questions: &[Asked],
+        absence: &Absence,
+        poster: &Poster<'_>,
+    ) -> Result<()>;
 }
 
 /// The agent's [`Decide`]: the stand-in of a profile, which decides each question once and
-/// logs it as a dry run, posting nothing.
+/// logs it, posting its reply in the question's chat while Teams replies are on, or else as a
+/// dry run, posting nothing.
 pub struct Decider {
     profile: Profile,
     running: Option<Arc<dyn Executor>>,
@@ -242,13 +275,17 @@ impl Decider {
         }
     }
 
-    /// Decides on `asked`, unless the stand-in's log has it already, and logs it as a dry run.
+    /// Decides on `asked`, unless the stand-in's log has it already, and logs it. While Teams
+    /// replies are on, its reply is logged first, so it counts toward the limits, then posted
+    /// once with `poster` (see [`post_reply`]), never retried, and the result logged: a reply
+    /// that wasn't posted waits in the queue. With replies off, it is logged as a dry run.
     async fn one(
         &self,
         profile: &Profile,
         owner: &Owner,
         asked: &Asked,
         absence: &Absence,
+        poster: &Poster<'_>,
     ) -> Result<()> {
         // One question at a time, with the questions from peers and agents: the limits count
         // the replies in the log.
@@ -278,19 +315,205 @@ impl Decider {
                 .decide_when(profile, owner, &question, &posted, absence, running, bridge)
                 .await
         };
-        let entry = log::record_dry_run(profile, &question, &judged)?;
+        // The settings as they are now, after the model: the owner may have changed them.
+        let standin = StandIn::load(&profile.standin_path())?;
+        let Some(reply) = judged.reply.as_ref().filter(|_| standin.teams_replies) else {
+            let entry = log::record_dry_run(profile, &question, &judged)?;
+            (self.log)(&decided(&entry));
+            return Ok(());
+        };
+        let entry = log::record(profile, &question, &judged)?;
+        let now = poster.clock.now().timestamp();
+        let at = u64::try_from(now).unwrap_or_default();
+        let posting = match held(
+            profile,
+            &standin,
+            owner,
+            &question.asker,
+            poster.external_allowed_at,
+            now,
+        ) {
+            Some(why) => Posting::Failed {
+                at,
+                error: format!("not posted: {why}"),
+            },
+            None => match post_reply(poster.client, asked, reply).await {
+                Ok(id) => Posting::Posted { at, id },
+                Err(not_posted) => {
+                    if not_posted.refused() {
+                        self.refused(profile, now);
+                    }
+                    Posting::Failed {
+                        at,
+                        error: not_posted.describe(),
+                    }
+                }
+            },
+        };
+        let entry = log::record_posting(profile, &entry.id, posting)?;
         (self.log)(&decided(&entry));
         Ok(())
+    }
+
+    /// Turns Teams replies off, noting when, after the tenant's Work IQ refused a reply at
+    /// `now` (HTTP 403), and logs what the admin must allow.
+    fn refused(&self, profile: &Profile, now: i64) {
+        let turned_off = StandIn::update(&profile.standin_path(), |standin| {
+            standin.teams_replies = false;
+            standin.teams_replies_refused = Some(now);
+            Ok(())
+        });
+        let line = match turned_off {
+            Ok(_) => format!(
+                "stand-in: the tenant's Work IQ refused a reply (HTTP 403), so Teams replies \
+                 are off and the stand-in is back to a dry run. Your admin must allow Work IQ's \
+                 do_action and create_entity; then: proofkin standin teams replies on \
+                 --profile {}",
+                profile.name
+            ),
+            Err(e) => format!(
+                "stand-in: the tenant's Work IQ refused a reply (HTTP 403), and turning Teams \
+                 replies off failed: {e:#}"
+            ),
+        };
+        (self.log)(&line);
+    }
+}
+
+/// Why the stand-in holds a reply to `asker` instead of posting it at `now`, if it does.
+fn held(
+    profile: &Profile,
+    standin: &StandIn,
+    owner: &Owner,
+    asker: &Asker,
+    external_allowed_at: Option<i64>,
+    now: i64,
+) -> Option<String> {
+    if !standin.enabled {
+        return Some("the stand-in was turned off before the reply was posted".to_owned());
+    }
+    let state = match standin.away {
+        Away::Auto => away::State::load(&away::path(profile)).unwrap_or_default(),
+        _ => away::State::default(),
+    };
+    if !Absence::at(standin.away, &state, now, &chrono::Utc).away {
+        return Some("you were back before the reply was posted".to_owned());
+    }
+    if let Err(e) = standin.teams_release(profile) {
+        return Some(super::brief_error(&e));
+    }
+    let Some(tenant) = owner.organization.as_deref() else {
+        return Some("your Teams organization isn't known".to_owned());
+    };
+    let external_allowed =
+        external_allowed_at.is_some_and(|read| (0..away::READ_EVERY_SECS).contains(&(now - read)));
+    (!asker.in_organization(tenant) && !external_allowed).then(|| {
+        "your Outlook automatic replies aren't confirmed to allow replies to everyone outside \
+         your organization"
+            .to_owned()
+    })
+}
+
+/// Why a reply wasn't posted, and whether it may have been all the same: Work IQ answered a
+/// server error, or the call timed out, after Teams may have taken it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotPosted {
+    pub failure: Failure,
+    pub uncertain: bool,
+}
+
+impl NotPosted {
+    fn of(failure: Failure) -> Self {
+        let uncertain = matches!(failure, Failure::Status(500..));
+        Self { failure, uncertain }
+    }
+
+    /// Whether the tenant's Work IQ refused the post (HTTP 403).
+    fn refused(self) -> bool {
+        matches!(self.failure, Failure::Policy | Failure::Status(403))
+    }
+
+    /// Why, in words, as the log keeps it: never what Work IQ said.
+    pub fn describe(self) -> String {
+        let mut text = self.failure.describe();
+        if self.uncertain {
+            text.push_str(", so the reply may or may not have been posted");
+        }
+        text.push_str("; it isn't retried");
+        text
+    }
+}
+
+/// Posts `reply` in the chat of the question `asked`, quoting it, with Work IQ's `do_action`
+/// `/chats/{chatId}/messages/replyWithQuote` through `client`, on the stand-in's own budget.
+/// The only code that posts in Teams, and only a [`Reply`], which carries the label (see
+/// [`StandIn::reply`]), in plain text, in the question's own chat. It is sent once and never
+/// retried. Returns the posted message's ID; Work IQ's answer is never kept otherwise.
+pub async fn post_reply(
+    client: Option<&Client>,
+    asked: &Asked,
+    reply: &Reply,
+) -> Result<String, NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    check_chat_id(&asked.chat).map_err(|_| NotPosted::of(Failure::Failed))?;
+    let change = reply_with_quote(asked, reply);
+    changes::check(&change).map_err(|_| NotPosted::of(Failure::Failed))?;
+    let context = CallContext::local(Purpose::StandIn);
+    let result = client
+        .call_tool_in(&context, &change.tool, change.arguments())
+        .await
+        .map_err(|e| {
+            let uncertain = e
+                .downcast_ref::<WorkIqError>()
+                .is_some_and(|e| e.class == Class::UncertainChange);
+            let not_posted = NotPosted::of(Failure::of(&e));
+            NotPosted {
+                uncertain: not_posted.uncertain || uncertain,
+                ..not_posted
+            }
+        })?;
+    let (answer, status) = result.answer_with_status();
+    let status = status.or_else(|| {
+        number(answer.pointer("/results/0/statusCode"))
+            .map(|status| u16::try_from(status).unwrap_or(u16::MAX))
+    });
+    if let Some(status @ 400..) = status {
+        return Err(NotPosted::of(Failure::Status(status)));
+    }
+    let id = ["/id", "/data/id", "/results/0/data/id", "/results/0/id"]
+        .iter()
+        .find_map(|pointer| answer.pointer(pointer).and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control));
+    Ok(id.map_or_else(|| NO_ID.to_owned(), str::to_owned))
+}
+
+/// The `do_action` call that posts `reply` in the chat of the question `asked`, quoting it,
+/// in plain text.
+fn reply_with_quote(asked: &Asked, reply: &Reply) -> Change {
+    Change {
+        tool: changes::ACTION_TOOL.to_owned(),
+        path: format!("/chats/{}/messages/replyWithQuote", asked.chat),
+        body: Some(json!({
+            "messageIds": [asked.id],
+            "replyMessage": { "body": { "contentType": "text", "content": reply.text() } },
+        })),
+        if_match: None,
     }
 }
 
 #[async_trait::async_trait]
 impl Decide for Decider {
-    async fn decide(&self, owner: &str, questions: &[Asked], absence: &Absence) -> Result<()> {
+    async fn decide(
+        &self,
+        owner: &str,
+        questions: &[Asked],
+        absence: &Absence,
+        poster: &Poster<'_>,
+    ) -> Result<()> {
         let profile = self.profile.reload()?;
         let owner = owner_in_teams(&profile, owner);
         for asked in questions {
-            self.one(&profile, &owner, asked, absence).await?;
+            self.one(&profile, &owner, asked, absence, poster).await?;
         }
         Ok(())
     }
@@ -313,11 +536,15 @@ fn owner_in_teams(profile: &Profile, id: &str) -> Owner {
 }
 
 /// What the agent logs about a decision logged as `entry`: the kind of decision, its rule,
-/// whether it would reply, and the entry's ID, never the question, the asker or why.
+/// whether it replied (posted, with the message's ID, failed and why, or a dry run), and the
+/// entry's ID, never the question, the reply, the asker or why.
 fn decided(entry: &Entry) -> String {
-    let reply = match entry.posting {
-        Some(Posting::DryRun) => log::DRY_RUN,
-        _ => "no reply",
+    let reply = match &entry.posting {
+        Some(posting @ Posting::Failed { .. }) => {
+            format!("{}; it waits in your queue", posting.describe())
+        }
+        Some(posting) => posting.describe(),
+        None => "no reply".to_owned(),
     };
     format!(
         "stand-in: decided on a question to you in a Teams chat: {} (rule {}); {reply} (log \
@@ -372,7 +599,7 @@ impl Hours {
 enum Page {
     /// The owner, for their ID.
     Me,
-    /// The owner's mailbox settings, for their working hours.
+    /// The owner's mailbox settings, for working hours and the automatic replies' audience.
     Mailbox,
     /// A page of the chat list.
     Chats(String),
@@ -464,6 +691,8 @@ pub struct Watcher<Tz: TimeZone> {
     hours: Option<Hours>,
     /// When the working hours were last read, whether that succeeded or not.
     hours_read: Option<i64>,
+    /// When the Outlook audience was last read and whether it explicitly allowed everyone.
+    audience_read: Option<(i64, bool)>,
     /// When the next poll is due, in seconds since the Unix epoch.
     next_poll: Option<i64>,
     /// Until when polling pauses because the budget is spent.
@@ -507,6 +736,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             owner: None,
             hours: None,
             hours_read: None,
+            audience_read: None,
             next_poll: None,
             paused_until: None,
             failures: 0,
@@ -572,8 +802,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
             (self.log)(&format!(
                 "stand-in: you are away, so the agent polls your Teams chats for questions to \
                  you sent since {}: every 2 minutes in your working hours and every 15 minutes \
-                 outside them {DRY_RUN}",
-                time_in(since, &self.tz)
+                 outside them {}",
+                time_in(since, &self.tz),
+                mode(&standin)
             ));
         }
         if self.paused_until.is_some_and(|until| now < until) {
@@ -583,23 +814,32 @@ impl<Tz: TimeZone> Watcher<Tz> {
         if self.next_poll.is_some_and(|at| now < at) {
             return;
         }
-        self.poll_and_decide(now, &absence).await;
+        self.poll_and_decide(now, &absence, &standin).await;
         self.record(now, keep_from);
     }
 
     /// Polls once at `now` and hands what it finds to the [`Decide`], keeping the checkpoints
     /// once that is done; or pauses or backs off when the poll is skipped.
-    async fn poll_and_decide(&mut self, now: i64, absence: &Absence) {
-        match self.poll(now).await {
+    async fn poll_and_decide(&mut self, now: i64, absence: &Absence, standin: &StandIn) {
+        match self.poll(now, standin.teams_replies).await {
             Ok(polled) => {
                 self.failures = 0;
                 self.next_poll = Some(now + self.rate(now));
-                if let Some(line) = report(&polled) {
+                if let Some(line) = report(&polled, mode(standin)) {
                     (self.log)(&line);
                 }
                 if !polled.questions.is_empty() {
                     let owner = self.owner.clone().unwrap_or_default();
-                    let decided = self.decide.decide(&owner, &polled.questions, absence);
+                    let poster = Poster {
+                        client: self.client.as_ref(),
+                        clock: self.clock.as_ref(),
+                        external_allowed_at: self
+                            .audience_read
+                            .and_then(|(at, all)| all.then_some(at)),
+                    };
+                    let decided = self
+                        .decide
+                        .decide(&owner, &polled.questions, absence, &poster);
                     if let Err(e) = decided.await {
                         (self.log)(&format!(
                             "stand-in: {e:#}; the new messages in your Teams chats are read \
@@ -750,29 +990,40 @@ impl<Tz: TimeZone> Watcher<Tz> {
 
     /// Polls once. It keeps its Work IQ client while polls succeed; after a failure, the next
     /// poll connects again.
-    async fn poll(&mut self, now: i64) -> Result<Polled, Skip> {
+    async fn poll(&mut self, now: i64, teams_replies: bool) -> Result<Polled, Skip> {
         let client = match self.client.take() {
             Some(client) => client,
             None => (self.connect)().map_err(|_| Failure::Connect)?,
         };
-        let polled = self.read(&client, now).await;
+        let polled = self.read(&client, now, teams_replies).await;
         if polled.is_ok() {
             self.client = Some(client);
+        } else {
+            self.audience_read = None;
         }
         polled
     }
 
     /// Reads the chats with new messages, and their new messages, at most [`MAX_PAGES`]
     /// fetches, advancing the checkpoints of the chats it read.
-    async fn read(&mut self, client: &Client, now: i64) -> Result<Polled, Skip> {
+    async fn read(
+        &mut self,
+        client: &Client,
+        now: i64,
+        teams_replies: bool,
+    ) -> Result<Polled, Skip> {
         let mut queue = Vec::new();
         if self.owner.is_none() {
             queue.push(Page::Me);
         }
-        if self
+        let hours_due = self
             .hours_read
-            .is_none_or(|at| now < at || now - at >= HOURS_EVERY_SECS)
-        {
+            .is_none_or(|at| now < at || now - at >= HOURS_EVERY_SECS);
+        let audience_due = teams_replies
+            && self
+                .audience_read
+                .is_none_or(|(at, _)| now < at || now - at >= away::READ_EVERY_SECS);
+        if hours_due || audience_due {
             queue.push(Page::Mailbox);
         }
         queue.push(Page::Chats(CHATS.to_owned()));
@@ -810,8 +1061,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
                         self.owner = Some(id.ok_or(Failure::Unreadable)?.to_owned());
                     }
                     Page::Mailbox => {
-                        self.hours_read = Some(now);
-                        self.hours = if ok { Hours::of(data) } else { None };
+                        if hours_due {
+                            self.hours_read = Some(now);
+                            self.hours = if ok { Hours::of(data) } else { None };
+                        }
+                        let all = ok
+                            && data
+                                .pointer("/automaticRepliesSetting/externalAudience")
+                                .and_then(Value::as_str)
+                                == Some("all");
+                        self.audience_read = Some((now, all));
                     }
                     Page::Chats(url) => {
                         if !ok {
@@ -1105,9 +1364,18 @@ fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// What the watcher logs about a poll, if there is anything to say: counts only, never a
-/// message.
-fn report(polled: &Polled) -> Option<String> {
+/// What each line about a poll ends with, as `standin` says: whether it posts its replies.
+fn mode(standin: &StandIn) -> &'static str {
+    if standin.teams_replies {
+        POSTS
+    } else {
+        DRY_RUN
+    }
+}
+
+/// What the watcher logs about a poll, if there is anything to say, ending with `mode`:
+/// counts only, never a message.
+fn report(polled: &Polled, mode: &str) -> Option<String> {
     let mut parts = Vec::new();
     if polled.read > 0 {
         parts.push(format!(
@@ -1147,7 +1415,7 @@ fn report(polled: &Polled) -> Option<String> {
         n => format!("found {}", count(n, "new question", "new questions")),
     };
     parts.insert(0, format!("{found} to you in your Teams chats"));
-    Some(format!("stand-in: {} {DRY_RUN}", parts.join("; ")))
+    Some(format!("stand-in: {} {mode}", parts.join("; ")))
 }
 
 /// Polls the Teams chats of `profile`'s owner in the background (see [`Watcher`]), by the
@@ -1168,7 +1436,7 @@ pub fn spawn(profile: &Profile, log: Log, decide: Arc<dyn Decide>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
@@ -1176,9 +1444,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::factory::release::tests::Fixture;
     use crate::llm::{LlmTask, Provider, Ran, TaskContext};
     use crate::standin::{Topic, TopicMode};
     use crate::workiq::audit::{Audit, DEFAULT_STANDIN_CALLS_PER_DAY};
+    use crate::workiq::changes::ACTION_TOOL as ACTION;
     use crate::workiq::client::{
         FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport, WorkIqErrorKind,
     };
@@ -1331,11 +1601,24 @@ mod tests {
     }
 
     /// Work IQ that answers each `fetch` with what it serves for each URL (404 for one it
-    /// doesn't), or fails with `error`, recording each fetch's URLs.
+    /// doesn't), or fails with `error`, recording each fetch's URLs; and each `do_action` with
+    /// the next of `post_answers` (or a 201 with the posted message's ID), recording its
+    /// arguments in `posts`.
     struct FakeWorkIq {
         pages: Mutex<HashMap<String, Value>>,
         error: Mutex<Option<WorkIqError>>,
         batches: Mutex<Vec<Vec<String>>>,
+        posts: Mutex<Vec<Value>>,
+        post_answers: Mutex<VecDeque<Result<Value, WorkIqError>>>,
+    }
+
+    /// Work IQ's answer to a tool call, `answer`.
+    fn answered(answer: Value) -> Value {
+        json!({
+            "content": [{ "type": "text", "text": answer.to_string() }],
+            "structuredContent": answer,
+            "isError": false,
+        })
     }
 
     #[async_trait::async_trait]
@@ -1344,7 +1627,17 @@ mod tests {
             let message = &outgoing.message;
             let result = match message["method"].as_str().unwrap() {
                 "initialize" | "notifications/initialized" => json!({}),
-                "tools/list" => json!({ "tools": [{ "name": "fetch" }] }),
+                "tools/list" => json!({ "tools": [{ "name": "fetch" }, { "name": ACTION }] }),
+                "tools/call" if message["params"]["name"] == ACTION => {
+                    let mut posts = self.posts.lock().unwrap();
+                    posts.push(message["params"]["arguments"].clone());
+                    let id = format!("reply-{}", posts.len());
+                    let posted = json!({ "results": [
+                        { "statusCode": 201, "data": { "id": id } },
+                    ]});
+                    let answer = self.post_answers.lock().unwrap().pop_front();
+                    answered(answer.unwrap_or(Ok(posted))?)
+                }
                 "tools/call" => {
                     assert_eq!(message["params"]["name"], "fetch");
                     let urls = &message["params"]["arguments"]["entityUrls"];
@@ -1362,11 +1655,7 @@ mod tests {
                         .map(|url| pages.get(url).cloned().unwrap_or_else(|| missing.clone()))
                         .collect();
                     let answer = json!({ "results": results });
-                    json!({
-                        "content": [{ "type": "text", "text": answer.to_string() }],
-                        "structuredContent": answer,
-                        "isError": false,
-                    })
+                    answered(answer)
                 }
                 method => panic!("unexpected method: {method}"),
             };
@@ -1426,20 +1715,34 @@ mod tests {
     }
 
     /// The agent's [`Decider`], recording the questions each poll hands it, and failing
-    /// after deciding on the first `fails_after` of them, while that is set.
+    /// after deciding on the first `fails_after` of them, while that is set. With `back`, the
+    /// owner comes back while the stand-in decides.
     struct Recorder {
         decider: Decider,
         found: Mutex<Vec<Vec<Asked>>>,
         fails_after: Mutex<Option<usize>>,
+        back: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
     impl Decide for Recorder {
-        async fn decide(&self, owner: &str, questions: &[Asked], absence: &Absence) -> Result<()> {
+        async fn decide(
+            &self,
+            owner: &str,
+            questions: &[Asked],
+            absence: &Absence,
+            poster: &Poster<'_>,
+        ) -> Result<()> {
             self.found.lock().unwrap().push(questions.to_vec());
+            if *self.back.lock().unwrap() {
+                StandIn::update(&self.decider.profile.standin_path(), |standin| {
+                    standin.away = Away::Off;
+                    Ok(())
+                })?;
+            }
             let fails_after = *self.fails_after.lock().unwrap();
             let decided = fails_after.map_or(questions, |n| &questions[..n.min(questions.len())]);
-            self.decider.decide(owner, decided, absence).await?;
+            self.decider.decide(owner, decided, absence, poster).await?;
             anyhow::ensure!(fails_after.is_none(), "the agent stopped");
             Ok(())
         }
@@ -1460,6 +1763,8 @@ mod tests {
         model: Arc<Model>,
         recorder: Arc<Recorder>,
         watcher: Watcher<Tz>,
+        /// Her stand-in agent, once she has one.
+        agent: Option<Fixture>,
     }
 
     impl Alice<FixedOffset> {
@@ -1495,6 +1800,8 @@ mod tests {
                 pages: Mutex::new(HashMap::new()),
                 error: Mutex::new(None),
                 batches: Mutex::new(Vec::new()),
+                posts: Mutex::new(Vec::new()),
+                post_answers: Mutex::new(VecDeque::new()),
             });
             let clock = Arc::new(FakeClock(AtomicI64::new(0)));
             let lines = Arc::new(Mutex::new(Vec::new()));
@@ -1511,6 +1818,7 @@ mod tests {
                 decider: Decider::new(&profile, running, bridge, log),
                 found: Mutex::new(Vec::new()),
                 fails_after: Mutex::new(None),
+                back: Mutex::new(false),
             });
             let watcher =
                 Self::watcher_of(&profile, &work_iq, &clock, &tz, budget, &lines, &recorder);
@@ -1526,6 +1834,7 @@ mod tests {
                 model,
                 recorder,
                 watcher,
+                agent: None,
             };
             for url in [ME, away::MAILBOX_SETTINGS, CHATS] {
                 alice.serve(url, served(url).unwrap());
@@ -1599,6 +1908,45 @@ mod tests {
         fn serve(&self, url: &str, entity: Value) {
             let mut pages = self.work_iq.pages.lock().unwrap();
             pages.insert(url.to_owned(), entity);
+        }
+
+        fn external_audience(&self, audience: Option<&str>) {
+            let mut settings = served(away::MAILBOX_SETTINGS).unwrap();
+            if let Some(audience) = audience {
+                settings["data"]["automaticRepliesSetting"]["externalAudience"] = json!(audience);
+            }
+            self.serve(away::MAILBOX_SETTINGS, settings);
+        }
+
+        /// Gives Alice a stand-in agent, released after passing the stand-in's evals, and
+        /// turns her Teams replies on (`on`) or leaves them off.
+        fn with_agent(&mut self, on: bool) {
+            let store = crate::factory::FactoryStore::of(&self.profile);
+            let agent = Fixture::drafted(store, "standin", crate::standin::TEMPLATE);
+            let evaluation = agent.evaluated(|v| v["approvers"] = json!([]), false);
+            let release = agent.release(&evaluation.id, None).unwrap();
+            if release.state != crate::factory::release::ReleaseState::Released {
+                agent.approve(&release.manifest.version);
+            }
+            self.agent = Some(agent);
+            self.change(|standin| {
+                standin.set_agent(&self.profile, "standin")?;
+                standin.set_teams_replies(&self.profile, on)
+            });
+        }
+
+        fn change(&self, change: impl FnOnce(&mut StandIn) -> Result<()>) -> StandIn {
+            StandIn::update(&self.profile.standin_path(), change).unwrap()
+        }
+
+        /// What each `do_action` call so far was given.
+        fn posts(&self) -> Vec<Value> {
+            self.work_iq.posts.lock().unwrap().clone()
+        }
+
+        /// Work IQ answers the next `do_action` call with `answer`.
+        fn answers_post(&self, answer: Result<Value, WorkIqError>) {
+            self.work_iq.post_answers.lock().unwrap().push_back(answer);
         }
 
         fn fails(&self, error: Option<WorkIqError>) {
@@ -2196,6 +2544,17 @@ mod tests {
             .collect()
     }
 
+    fn guest_asks<Tz: TimeZone>(alice: &Alice<Tz>, id: &str, at: &str) {
+        let guest_chat = "19:guest_alice@unq.gbl.spaces";
+        let guest_chats = vec![chat(guest_chat, "oneOnOne", at, None)];
+        alice.serve(CHATS, list(guest_chats, None));
+        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
+        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
+        let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
+        let asked = message(id, guest, at, &text, &[]);
+        alice.serve(&messages(guest_chat), list(vec![asked], None));
+    }
+
     #[tokio::test]
     async fn each_question_is_decided_as_a_dry_run_that_would_reply_and_posts_nothing() {
         let mut alice = Alice::new();
@@ -2240,14 +2599,7 @@ mod tests {
         );
 
         // A guest from another tenant gets the take-a-message reply from the rules alone.
-        let guest_chat = "19:guest_alice@unq.gbl.spaces";
-        let guest_chats = vec![chat(guest_chat, "oneOnOne", "2026-12-15 09:03", None)];
-        alice.serve(CHATS, list(guest_chats, None));
-        let mut guest = user("9e570000-0000-4000-8000-000000009e57", "Guest");
-        guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
-        let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
-        let contract = message("guest-1", guest, "2026-12-15 09:03", &text, &[]);
-        alice.serve(&messages(guest_chat), list(vec![contract], None));
+        guest_asks(&alice, "guest-1", "2026-12-15 09:03");
         alice.at("2026-12-15 09:04").await;
         let entries = alice.entries();
         let taken = ("guest-1", Decision::TakeMessage, 6, true);
@@ -2330,6 +2682,437 @@ mod tests {
         assert_eq!(question_ids(&alice.entries()), all);
         assert_eq!(alice.asked(), 6);
         assert!(alice.decided().is_empty());
+    }
+
+    /// The posting of each question in the stand-in's log `entries`: its ID and posting.
+    fn postings(entries: &[Entry]) -> Vec<(String, Option<Posting>)> {
+        let id = |entry: &Entry| entry.question_id.clone().unwrap_or_default();
+        entries
+            .iter()
+            .map(|entry| (id(entry), entry.posting.clone()))
+            .collect()
+    }
+
+    /// A new question from Adele in the 1:1 chat at `at`, after the busy chats (see [`busy`]).
+    fn adele_asks_again<Tz: TimeZone>(alice: &Alice<Tz>, id: &str, at: &str) {
+        let chats = vec![chat(ONE, "oneOnOne", at, None)];
+        alice.serve(CHATS, list(chats, None));
+        let text = format!("<p>{QUESTION} And the release after that?</p>");
+        let asked = message(id, adele(), at, &text, &[]);
+        alice.serve(&messages(ONE), list(vec![asked], None));
+    }
+
+    /// The Work IQ tools called so far, in the order of the audit file.
+    fn tools(alice: &Alice<FixedOffset>) -> Vec<String> {
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let calls = crate::workiq::audit::read(&audit).unwrap();
+        calls.into_iter().map(|call| call.tool).collect()
+    }
+
+    #[tokio::test]
+    async fn replies_are_posted_quoting_the_question_with_the_label_once_within_the_limits() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.change(|standin| {
+            standin.limits.replies_per_asker_per_day = Some(1);
+            Ok(())
+        });
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // Adele's question and Megan's first get their replies, each posted once in its own
+        // chat, quoting the question, labeled, in plain text. Megan's second reaches her
+        // daily limit of one reply.
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 2);
+        for (post, (chat, question)) in posts.iter().zip([(ONE, "one-2"), (GROUP, "group-1")]) {
+            let url = format!("/chats/{chat}/messages/replyWithQuote");
+            assert_eq!(post["actionUrl"], json!(url));
+            let body = &post["jsonBody"];
+            assert_eq!(body["messageIds"], json!([question]));
+            let reply = &body["replyMessage"]["body"];
+            assert_eq!(reply["contentType"], "text");
+            let text = reply["content"].as_str().unwrap();
+            assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+            assert!(text.contains("4 June"), "{text}");
+            assert!(!text.contains(QUESTION), "{text}");
+        }
+        let entries = alice.entries();
+        let posted = |n: usize| Posting::Posted {
+            at: utc("2026-12-15 09:02") as u64,
+            id: format!("reply-{n}"),
+        };
+        assert_eq!(
+            postings(&entries),
+            [
+                ("one-1".to_owned(), None),
+                ("one-2".to_owned(), Some(posted(1))),
+                ("group-1".to_owned(), Some(posted(2))),
+                ("meeting-2".to_owned(), None),
+            ]
+        );
+        let content = posts[0]["jsonBody"]["replyMessage"]["body"]["content"].as_str();
+        assert_eq!(entries[1].reply.as_deref(), content);
+        let limited = &entries[3];
+        assert_eq!((limited.decision, limited.rule), (Decision::Skip, 4));
+        assert!(
+            limited.reason.contains("the daily limit is 1"),
+            "{}",
+            limited.reason
+        );
+
+        // The agent's log says what was decided and posted, never the question or the reply.
+        let decided = |n: usize, what: &str| {
+            format!(
+                "stand-in: decided on a question to you in a Teams chat: {what} (log entry {})",
+                entries[n].id
+            )
+        };
+        let at = "2026-12-15 09:02 UTC";
+        assert_eq!(
+            alice.decided(),
+            [
+                decided(0, "skip (rule 0); no reply"),
+                decided(
+                    1,
+                    &format!("answer (rule 8); posted {at} (message reply-1)")
+                ),
+                decided(
+                    2,
+                    &format!("answer (rule 8); posted {at} (message reply-2)")
+                ),
+                decided(3, "skip (rule 4); no reply"),
+            ]
+        );
+        let logged = alice.logged();
+        assert!(logged[0].ends_with(POSTS), "{}", logged[0]);
+        assert!(logged[1].ends_with(POSTS), "{}", logged[1]);
+
+        // After a restart, the limits still count the replies in the log: Adele's chat is in
+        // its cooldown, and Megan has had her reply for the day.
+        alice.restart();
+        adele_asks_again(&alice, "one-7", "2026-12-15 09:05");
+        alice.at("2026-12-15 09:06").await;
+        let group = vec![chat(GROUP, "group", "2026-12-15 09:30", None)];
+        alice.serve(CHATS, list(group, None));
+        let text = format!("<p><at id=\"0\">Alice</at> {QUESTION} and the build?</p>");
+        let again = message("group-4", megan(), "2026-12-15 09:30", &text, &[OWNER]);
+        alice.serve(&messages(GROUP), list(vec![again], None));
+        alice.restart();
+        alice.at("2026-12-15 09:32").await;
+        let entries = alice.entries();
+        let later: Vec<(&str, Decision, u8)> = entries[4..]
+            .iter()
+            .map(|entry| {
+                let id = entry.question_id.as_deref().unwrap_or_default();
+                (id, entry.decision, entry.rule)
+            })
+            .collect();
+        assert_eq!(
+            later,
+            [("one-7", Decision::Skip, 4), ("group-4", Decision::Skip, 4)]
+        );
+        assert!(
+            entries[4].reason.contains("cooldown"),
+            "{}",
+            entries[4].reason
+        );
+        assert!(
+            entries[5].reason.contains("the daily limit is 1"),
+            "{}",
+            entries[5].reason
+        );
+
+        // Nothing is posted again: one reply per question, across polls and restarts.
+        alice.at("2026-12-15 09:34").await;
+        alice.restart();
+        alice.at("2026-12-15 09:36").await;
+        assert_eq!(alice.posts().len(), 2);
+        assert_eq!(alice.entries().len(), 6);
+        let tools = tools(&alice);
+        assert_eq!(tools.iter().filter(|tool| *tool == ACTION).count(), 2);
+
+        // The audit file and the agent's log never keep the questions or the replies.
+        let audit = alice.audit();
+        let lines = [alice.logged(), alice.decided()].concat();
+        for text in [QUESTION, "4 June"] {
+            assert!(!audit.contains(text), "{audit}");
+            assert!(lines.iter().all(|line| !line.contains(text)), "{lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn external_teams_replies_require_outlook_permission_and_a_known_tenant() {
+        let start = utc("2026-12-15 09:00");
+        let end = utc("2026-12-16 17:00");
+        let now = utc("2026-12-15 09:02");
+        for (audience, known_tenant, allowed) in [
+            (Some("none"), true, false),
+            (Some("contactsOnly"), true, false),
+            (None, true, false),
+            (Some("all"), true, true),
+            (Some("all"), false, false),
+        ] {
+            let mut alice = Alice::new();
+            alice.set(true, Away::Auto);
+            away::State {
+                read: Some(away::LastRead {
+                    at: start,
+                    replies: Replies::Scheduled { start, end },
+                }),
+                ..away::State::default()
+            }
+            .save(&away::path(&alice.profile))
+            .unwrap();
+            alice.with_agent(true);
+            if !known_tenant {
+                alice
+                    .profile
+                    .config
+                    .workiq
+                    .as_mut()
+                    .unwrap()
+                    .tenant_id
+                    .clear();
+                alice.profile.save().unwrap();
+            }
+            alice.external_audience(audience);
+            guest_asks(&alice, "guest-1", "2026-12-15 09:01");
+            alice.at_unix(now).await;
+
+            let entries = alice.entries();
+            assert_eq!(
+                decisions(&entries),
+                [("guest-1", Decision::TakeMessage, 6, false)]
+            );
+            assert_eq!(alice.asked(), 0);
+            let entry = &entries[0];
+            let reply = entry.reply.as_deref().unwrap();
+            assert!(reply.contains("out until Dec 16"), "{reply}");
+            let posts = alice.posts();
+            assert_eq!(
+                posts.len(),
+                usize::from(allowed),
+                "{audience:?}, {known_tenant}"
+            );
+            if allowed {
+                assert!(matches!(entry.posting, Some(Posting::Posted { .. })));
+                let content = &posts[0]["jsonBody"]["replyMessage"]["body"]["content"];
+                assert_eq!(content.as_str(), Some(reply));
+            } else {
+                let Some(Posting::Failed { error, .. }) = &entry.posting else {
+                    panic!("expected a held reply, got {:?}", entry.posting);
+                };
+                let reason = if known_tenant {
+                    "Outlook automatic replies"
+                } else {
+                    "Teams organization isn't known"
+                };
+                assert!(
+                    error.starts_with("not posted: ") && error.contains(reason),
+                    "{error}"
+                );
+                let queue = log::queue(&alice.profile, now as u64).unwrap();
+                assert_eq!(question_ids(&queue), ["guest-1"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_teams_replies_use_the_refreshed_outlook_setting() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.external_audience(Some("none"));
+        alice.at("2026-12-15 09:00").await;
+
+        for (audience, id, sent, polled, posts) in [
+            ("none", "guest-1", "09:01", "09:02", 0),
+            ("all", "guest-2", "09:14", "09:15", 1),
+            ("none", "guest-3", "09:29", "09:30", 1),
+        ] {
+            alice.external_audience(Some(audience));
+            guest_asks(&alice, id, &format!("2026-12-15 {sent}"));
+            alice.at(&format!("2026-12-15 {polled}")).await;
+            assert_eq!(alice.posts().len(), posts, "{id}, {audience}");
+        }
+        let entries = alice.entries();
+        assert_eq!(question_ids(&entries), ["guest-1", "guest-2", "guest-3"]);
+        assert!(matches!(entries[0].posting, Some(Posting::Failed { .. })));
+        assert!(matches!(entries[1].posting, Some(Posting::Posted { .. })));
+        assert!(matches!(entries[2].posting, Some(Posting::Failed { .. })));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_posted_while_replies_are_off_or_once_the_owner_is_back() {
+        let mut alice = Alice::new();
+        // With an agent release that could post, but Teams replies off: a dry run.
+        alice.with_agent(false);
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert!(alice.posts().is_empty());
+        let entries = alice.entries();
+        let dry_runs = entries
+            .iter()
+            .filter(|e| e.posting == Some(Posting::DryRun));
+        assert_eq!(dry_runs.count(), 3);
+        assert!(alice.logged().iter().all(|line| line.ends_with(DRY_RUN)));
+
+        // On, but the owner comes back while the stand-in decides: the reply isn't posted,
+        // and waits in the queue.
+        alice.change(|standin| standin.set_teams_replies(&alice.profile, true));
+        *alice.recorder.back.lock().unwrap() = true;
+        adele_asks_again(&alice, "one-7", "2026-12-15 09:20");
+        alice.at("2026-12-15 09:21").await;
+        assert!(alice.posts().is_empty());
+        let entries = alice.entries();
+        let held = &entries[4];
+        assert_eq!(held.question_id.as_deref(), Some("one-7"));
+        assert_eq!(held.decision, Decision::Answer);
+        assert!(held.reply.is_some());
+        let at = utc("2026-12-15 09:21") as u64;
+        let not_posted = Posting::Failed {
+            at,
+            error: "not posted: you were back before the reply was posted".to_owned(),
+        };
+        assert_eq!(held.posting, Some(not_posted));
+        let queue = log::queue(&alice.profile, at).unwrap();
+        let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(queued, [held.id.as_str()]);
+        let decided = alice.decided();
+        assert!(
+            decided.last().unwrap().ends_with(&format!(
+                "answer (rule 8); failed 2026-12-15 09:21 UTC: not posted: you were back before \
+                 the reply was posted; it waits in your queue (log entry {})",
+                held.id
+            )),
+            "{decided:?}"
+        );
+
+        // Back, the watcher polls nothing more, and nothing is ever posted.
+        *alice.recorder.back.lock().unwrap() = false;
+        let fetches = alice.fetches();
+        alice.at("2026-12-15 09:30").await;
+        assert_eq!(alice.fetches(), fetches);
+        assert!(alice.posts().is_empty());
+        assert!(tools(&alice).iter().all(|tool| tool == "fetch"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_is_logged_and_queued_and_never_retried() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        let failed = json!({ "results": [
+            { "statusCode": 500, "data": { "error": { "message": PRIVATE } } },
+        ]});
+        alice.answers_post(Ok(failed));
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // Adele's reply fails; the others are posted.
+        assert_eq!(alice.posts().len(), 3);
+        let entries = alice.entries();
+        let at = utc("2026-12-15 09:02") as u64;
+        let error = "Work IQ answered 500, so the reply may or may not have been posted; it \
+                     isn't retried";
+        let failure = Posting::Failed {
+            at,
+            error: error.to_owned(),
+        };
+        assert_eq!(entries[1].posting, Some(failure));
+        assert!(matches!(entries[2].posting, Some(Posting::Posted { .. })));
+        assert!(matches!(entries[3].posting, Some(Posting::Posted { .. })));
+        let decided = alice.decided();
+        let expected = format!(
+            "stand-in: decided on a question to you in a Teams chat: answer (rule 8); failed \
+             2026-12-15 09:02 UTC: {error}; it waits in your queue (log entry {})",
+            entries[1].id
+        );
+        assert_eq!(decided[1], expected);
+        assert!(decided.iter().all(|line| !line.contains(PRIVATE)));
+        assert!(
+            !std::fs::read_to_string(alice.profile.standin_log_path())
+                .unwrap()
+                .contains(PRIVATE)
+        );
+
+        // It waits in the queue until Alice marks it done.
+        let queue = log::queue(&alice.profile, at).unwrap();
+        let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(queued, [entries[1].id.as_str()]);
+
+        // It is never retried, across polls and restarts; Teams replies stay on.
+        alice.at("2026-12-15 09:04").await;
+        alice.restart();
+        alice.at("2026-12-15 09:06").await;
+        assert_eq!(alice.posts().len(), 3);
+        assert!(alice.decided().is_empty());
+        assert!(
+            StandIn::load(&alice.profile.standin_path())
+                .unwrap()
+                .teams_replies
+        );
+
+        log::mark_done(&alice.profile, &entries[1].id, at + 60).unwrap();
+        assert!(log::queue(&alice.profile, at + 60).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_post_turns_teams_replies_off_and_show_says_what_to_allow() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.answers_post(Err(refused(PRIVATE)));
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        // The first reply is refused: replies are off, and the others are a dry run.
+        assert_eq!(alice.posts().len(), 1);
+        let entries = alice.entries();
+        let at = utc("2026-12-15 09:02");
+        let refusal = Posting::Failed {
+            at: at as u64,
+            error: "a policy denies the call; it isn't retried".to_owned(),
+        };
+        assert_eq!(entries[1].posting, Some(refusal));
+        assert_eq!(entries[2].posting, Some(Posting::DryRun));
+        assert_eq!(entries[3].posting, Some(Posting::DryRun));
+        let standin = StandIn::load(&alice.profile.standin_path()).unwrap();
+        assert!(!standin.teams_replies);
+        assert_eq!(standin.teams_replies_refused, Some(at));
+        let shown = standin.describe_teams_replies(&alice.profile);
+        assert!(shown.contains("refused a reply"), "{shown}");
+        assert!(shown.contains("(HTTP 403)"), "{shown}");
+        assert!(shown.contains("do_action and create_entity"), "{shown}");
+        assert!(
+            shown.ends_with("proofkin standin teams replies on --profile alice"),
+            "{shown}"
+        );
+        let shown = standin.describe(&alice.profile);
+        let row = format!(
+            "\n  {:<11} off: the tenant's Work IQ refused a reply",
+            "teams"
+        );
+        assert!(shown.contains(&row), "{shown}");
+        let decided = alice.decided();
+        assert!(
+            decided[1].starts_with(
+                "stand-in: the tenant's Work IQ refused a reply (HTTP 403), so Teams replies \
+                 are off"
+            ),
+            "{decided:?}"
+        );
+        assert!(decided.iter().all(|line| !line.contains(PRIVATE)));
+
+        // The next poll is a dry run; turning replies on again forgets the refusal.
+        adele_asks_again(&alice, "one-7", "2026-12-15 09:20");
+        alice.at("2026-12-15 09:21").await;
+        assert_eq!(alice.posts().len(), 1);
+        assert!(alice.logged().last().unwrap().ends_with(DRY_RUN));
+        let standin = alice.change(|standin| standin.set_teams_replies(&alice.profile, true));
+        assert_eq!(standin.teams_replies_refused, None);
     }
 
     /// The watcher records each poll, even one whose decisions fail, with when the next is due

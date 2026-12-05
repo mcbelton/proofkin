@@ -753,11 +753,14 @@ function renderStandinQueue() {
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
       el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
       el("p", { text: entry.question }),
+      entry.posting?.result === "failed"
+        ? el("p", { class: "muted small", text: `The stand-in's reply wasn't posted, and isn't retried: ${entry.posting.error}` })
+        : null,
       done);
   });
   $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
     class: "empty muted small",
-    text: "Nothing waits for you. When the stand-in takes a message, the question shows here until you mark it done.",
+    text: "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you mark it done.",
   })]));
   renderStandinCount();
 }
@@ -774,11 +777,11 @@ function standinSource(source) {
     source.section && source.section !== title ? el("span", { class: "muted", text: ` · ${source.section}` }) : null);
 }
 
-/// What became of a taken message, or of a reply: whether it waits, when it was marked done,
-/// and whether the reply was posted.
+/// What became of a taken message, or of a reply: whether it waits (a taken message, or a
+/// reply that failed to post), when it was marked done, and whether the reply was posted.
 function standinStatus(entry, data) {
   const notes = [];
-  if (entry.decision === "take-message") {
+  if (entry.decision === "take-message" || entry.posting?.result === "failed") {
     if (entry.done_ms) notes.push(`Marked done ${stamp(entry.done_ms)}`);
     else if (entry.waits) notes.push("Waits for you");
     else notes.push(`Left the queue after ${data.queue_days} days`);

@@ -5,11 +5,11 @@
 //! Secrets are redacted from them before they are kept, as elsewhere in Proofkin (see
 //! [`crate::redact`]).
 //!
-//! The queue is every taken message the owner hasn't marked done: `proofkin standin queue`
-//! lists it, and `proofkin standin queue done <id>` marks one done. The log keeps a question for
-//! the retention period the owner sets (see [`StandIn::retention`]), and a taken message while
-//! it waits in the queue, for at most [`QUEUE_DAYS`] days. The agent removes the rest when it
-//! starts and once a day (see [`keep_pruned`]).
+//! The queue is every taken message, and every reply whose posting failed, that the owner
+//! hasn't marked done: `proofkin standin queue` lists it, and `proofkin standin queue done
+//! <id>` marks one done. The log keeps a question for the retention period the owner sets (see
+//! [`StandIn::retention`]), and one while it waits in the queue, for at most [`QUEUE_DAYS`]
+//! days. The agent removes the rest when it starts and once a day (see [`keep_pruned`]).
 //!
 //! The log stays on the owner's machine: it is never sent to peers, and never goes into
 //! evidence runs or the audit log, which only notes that the stand-in decided a question, with
@@ -174,12 +174,17 @@ impl Entry {
         }
     }
 
-    /// Whether it waits in the queue at `now`: a taken message the owner hasn't marked done,
-    /// asked less than [`QUEUE_DAYS`] days before.
+    /// Whether it waits in the queue at `now`: a taken message, or a reply whose posting
+    /// failed, that the owner hasn't marked done, asked less than [`QUEUE_DAYS`] days before.
     pub fn waits(&self, now: u64) -> bool {
+        self.queued() && self.done.is_none() && now.saturating_sub(self.at) < QUEUE_SECS
+    }
+
+    /// Whether it goes into the queue: a taken message, or a reply whose posting failed (the
+    /// stand-in never retries it, so the owner answers it).
+    fn queued(&self) -> bool {
         self.decision == Decision::TakeMessage
-            && self.done.is_none()
-            && now.saturating_sub(self.at) < QUEUE_SECS
+            || matches!(self.posting, Some(Posting::Failed { .. }))
     }
 
     /// Whether the log keeps it at `now`, with a retention period of `retention_secs`: when it
@@ -369,15 +374,16 @@ pub fn record_posting(profile: &Profile, id: &str, posting: Posting) -> Result<E
     })
 }
 
-/// Marks the taken message `id` in `profile`'s stand-in log done at `now`, so it leaves the
-/// queue; one already done keeps the time it was first marked. Fails for a question the
-/// stand-in didn't take a message for. Returns the entry as changed.
+/// Marks the question `id` waiting in `profile`'s queue (a taken message, or a reply whose
+/// posting failed) done at `now`, so it leaves the queue; one already done keeps the time it
+/// was first marked. Fails for a question that doesn't go into the queue. Returns the entry as
+/// changed.
 pub fn mark_done(profile: &Profile, id: &str, now: u64) -> Result<Entry> {
     change(profile, id, |entry| {
-        if entry.decision != Decision::TakeMessage {
+        if !entry.queued() {
             bail!(
                 "the question {} isn't in the queue: the stand-in decided {} for it, and only \
-                 taken messages wait for you",
+                 taken messages and replies that failed to post wait for you",
                 entry.id,
                 entry.decision.name()
             );
