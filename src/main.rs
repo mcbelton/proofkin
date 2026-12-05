@@ -28,6 +28,7 @@ commands:
   /ask <provider> [--model <name>] [--effort <level>] <prompt>  run a task locally (provider: copilot|claude|codex; level: minimal|low|medium|high|xhigh|max)
   /ask-m365 [agent=<id>] <question>     ask Microsoft 365 with your Work IQ sign-in; follow-ups keep the conversation
   /ask-m365 --new                       start a new Microsoft 365 conversation
+  /ask-standin <question>               ask your connected peers' stand-ins in chat: each that answers replies to you alone
   /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it; @#any: the least busy peer on your allowlist that can run it
   /tasks                                list your running tasks
   /cancel <n>                           cancel your running task n (the peer stops it too)
@@ -7186,6 +7187,12 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.publisher = Some(proofkin::factory::catalog::ProfilePublisher::new(
                 profile.clone(),
             ));
+            // And its owner's stand-in answers allowlisted peers' /ask-standin in chat.
+            config.standin = Some(Arc::new(proofkin::standin::peers::InChat::new(
+                profile.clone(),
+                executor.clone().map(|e| e as Arc<dyn Executor>),
+                args.bridge.path(),
+            )));
         }
         if let Some(secs) =
             proofkin::profile::env_setting("TASK_GRACE_SECS").and_then(|v| v.parse::<u64>().ok())
@@ -8131,6 +8138,13 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             println!("{why}");
                         }
                     }
+                }
+            }
+            "/ask-standin" => {
+                if rest.trim().is_empty() {
+                    eprintln!("usage: /ask-standin <question>");
+                } else if agent.broadcast(line) == 0 {
+                    eprintln!("no peers are connected, so no stand-in got the question");
                 }
             }
             _ if command.starts_with('/') => eprintln!("unknown command {command}; try /help"),

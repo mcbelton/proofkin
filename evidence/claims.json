@@ -3730,6 +3730,27 @@
       ]
     },
     {
+      "id": "STAND-8",
+      "area": "stand-in",
+      "claim": "Agents ask the stand-in over MCP and A2A (issue #834, part 1). The agent's MCP endpoint offers the tool ask_standin (a question, at most 4000 characters) and its A2A agent card the skill ask-standin (a message with kind ask-standin in its metadata or a data part). Both go through proofkin::standin::peers::ask, as questions from peers in chat do (STAND-8): the fixed rules with the owner away or not as the away setting says, then for an answer candidate the owner's model (the agent's own when it runs the stand-in's provider), the end of the absence in a take-a-message reply, and the decision logged in the stand-in's log; nothing is posted. The asker is the connection, never a name the caller gives: agent:connected, shown as another agent (MCP) or another agent (A2A), in a chat of its own, in the owner's organization, so the owner can deny it and the limits count the replies to it. The caller gets the decision and the reply as an asker sees it, the label first: an answer or a take-message completes the A2A task with the reply as its artifact; a skip has no reply and rejects the A2A task, saying only that the stand-in isn't answering now (off, or the owner not away), or the limit reached, and nothing for the deny list. An empty or too long question is an error and isn't logged.",
+      "tests": [
+        "connect::an_agent_asks_the_stand_in_over_mcp_and_gets_the_labeled_answer_logged_as_the_agent",
+        "connect::an_agent_asks_the_stand_in_over_a2a_and_gets_the_reply_as_the_tasks_artifact",
+        "connect::the_stand_in_skips_an_agents_question_while_it_is_off_or_the_owner_is_not_away",
+        "connect::the_stand_in_refuses_a_denied_agent_and_one_over_its_daily_limit"
+      ]
+    },
+    {
+      "id": "STAND-9",
+      "area": "stand-in",
+      "claim": "An allowlisted peer asks the stand-in in peer chat with /ask-standin <question> (issue #834, part 2). Only a public chat message from a peer the owner's chat allowlist allows, starting with /ask-standin followed by the question, is a question; any other chat message, including one that only starts with the same letters, stays chat, and the owner still sees the question in the chat feed. It goes through proofkin::standin::peers::ask as MCP and A2A questions do (STAND-7): the fixed rules with the stand-in and the owner's away state as they are now, then the owner's model, and the decision logged in the stand-in's log. The asker is that peer by the name on the owner's allowlist, never the name it announces, in the owner's organization, in a chat of its own (peer:<name>) for the cooldown. The reply, the label first, goes back as a chat message to the asking peer only, never to the other peers; a skip (off, owner not away, denied, cooldown) sends nothing back and is logged. A peer that isn't on the saved allowlist gets nothing from the stand-in, and its question isn't logged.",
+      "tests": [
+        "connect::a_peer_asks_the_stand_in_in_chat_and_only_it_gets_the_labeled_answer",
+        "connect::the_stand_in_follows_its_rules_for_a_peer_in_chat_and_logs_each_decision",
+        "connect::a_peer_off_the_allowlist_gets_nothing_from_the_stand_in"
+      ]
+    },
+    {
       "id": "PLAN-EDIT-1",
       "area": "web ui",
       "claim": "The plan editor reads plan text as the plan parser does, part by part, for its colors and its suggestions as you type (issue #884). ui/plan-text.js tokenize splits each line into parts with where each starts and ends, in order and never overlapping: comments (// lines), headers (claim:, tracker:, track:, retro:, resume:, delegate:, model:, effort:, kind:, about:) and their values, a claim line's id, a step's name (marked when the parser refuses it, such as a reserved name), after and the steps it names, step kinds (approve, team, pr, online, pause, offline, and now after offline @peer), targets (@peer, @peer:folder, @me, @workiq, #squad, #squad:folder), using and its provider, options (key=value; the steps apply= names, the claims claims= names) and issue references (#N and owner/repo#N in text, issue=#N, track: #N). A key=value whose key the parser doesn't take is marked unknown, and what to do starts there, as the parser reads it; words after what to do starts are text, and lines indented under a step or about: continue its text: they are never steps or headers. Its headers, option keys, step kinds and reserved step names are the ones the parser takes, no more and no fewer, checked against the parser itself. typingAt says what is typed at the caret and which part a suggestion replaces: a target after @ or # in a step's who-runs-it place (with the step's kind), an issue in issue= or after # in track:, the value of a known option after = (one of a list option's comma-separated values, with the others), or a step name in after or apply= (with the step's own name); anywhere else, nothing.",

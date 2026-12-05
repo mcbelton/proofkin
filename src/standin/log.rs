@@ -22,7 +22,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{DAY_SECS, Decision, Judgment, Question, Source, StandIn, duration_secs, indented};
+use super::{
+    DAY_SECS, Decision, Judgment, Posted, Question, Source, StandIn, duration_secs, indented,
+};
 use crate::audit::AuditLog;
 use crate::plan::timeout_text;
 use crate::profile::Profile;
@@ -382,6 +384,25 @@ pub fn queue(profile: &Profile, now: u64) -> Result<Vec<Entry>> {
     entries.retain(|entry| entry.waits(now));
     entries.sort_by_key(|entry| entry.at);
     Ok(entries)
+}
+
+/// The replies in `profile`'s stand-in log, as the limits count them (see
+/// [`StandIn::judge`]): each entry with a reply whose posting didn't fail, in its chat, to its
+/// asker, at the time it was asked. The log doesn't keep a question's own ID, so the entry's
+/// ID stands for it.
+pub fn replies(profile: &Profile) -> Result<Vec<Posted>> {
+    let entries = read(&profile.standin_log_path())?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.reply.is_some())
+        .filter(|entry| !matches!(entry.posting, Some(Posting::Failed { .. })))
+        .map(|entry| Posted {
+            chat: entry.chat,
+            question: entry.id,
+            asker: entry.asker.id,
+            at: entry.at,
+        })
+        .collect())
 }
 
 /// The questions in `profile`'s stand-in log at `now`, with a retention period of

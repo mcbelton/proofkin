@@ -933,6 +933,7 @@ In terminal 2, once `+ worker` appears:
 | Command | Description |
 | --- | --- |
 | `<text>` | Broadcast a chat message |
+| `/ask-standin <question>` | Ask your peers' [stand-ins](#stand-in) a question in chat; each peer whose chat allowlist has you answers back to you only (see **Peers and agents ask the stand-in**) |
 | `/ask <provider> [--model <name>] [--effort <level>] <prompt>` | Run a task locally (needs `--providers`), on that model and [reasoning effort](#models) if given |
 | `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](#models) the peer allows (default: its default) and `--effort` a reasoning effort it allows. `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
 | `/plan <file>` | Run a [plan](#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
@@ -4077,7 +4078,9 @@ OpenSpec](#spec-kit-and-openspec)). For the [agent factory](#the-agent-factory):
 (the estimate, unless `confirm` is true; then it runs on your evaluation worker) and
 `factory_status` (an evaluation's progress and report). Releasing, deploying, rolling back,
 retiring, deprecating, approving, publishing and importing agents, drift watches and
-improvements stay with you: those calls are refused with the command to run. The server speaks the stateless 2026-07-28 revision (the
+improvements stay with you: those calls are refused with the command to run. `ask_standin`
+asks your [stand-in](#stand-in) a `question` (see **Peers and agents ask the stand-in**
+there). The server speaks the stateless 2026-07-28 revision (the
 version in each request's `_meta`, which the `MCP-Protocol-Version`, `Mcp-Method` and
 `Mcp-Name` headers must match; `server/discover`) and the `initialize`-based revisions
 2025-03-26 to 2025-11-25. It keeps no sessions, so `GET /mcp` answers 405.
@@ -4097,7 +4100,9 @@ body, as before.
 
 **A2A 1.0:** `SendMessage` with the work as text (a plan if it parses as one, else a task
 for a peer; say where in the message's `metadata` or a data part: `peer`, `folder`,
-`provider`, `mcp`, and `kind` to force `task` or `plan`). It waits for the result unless
+`provider`, `mcp`, and `kind` to force `task` or `plan`). With `kind` `ask-standin`, the
+agent card's skill of that name, the text is a question for your [stand-in](#stand-in)
+instead (see **Peers and agents ask the stand-in** there). It waits for the result unless
 `configuration.returnImmediately` is set; the task's artifacts are the peer's output, each
 step's output and the evidence verdict. `GetTask`, `ListTasks` and `CancelTask` work on the
 tasks other agents started. `SendStreamingMessage` takes the same params and starts the
@@ -4281,8 +4286,10 @@ topics, shows whether it would be active, and tries a question (`standin ask`): 
 answer rules, then the model, which answers from one topic, with sources, or takes a
 message; nothing answers in Teams yet. It answers by the instructions of the agent
 factory's `stand-in` template, or by an evaluated release of an agent drafted from it
-(`standin agent`). Its log of the questions from Teams and peers, and the queue of the
-messages it takes for you, stay empty until it does. The design, and what comes next, is in
+(`standin agent`). Peers and agents can ask it already, over MCP, A2A and peer chat (see
+**Peers and agents ask the stand-in** below), and their questions go into its log; the
+questions from Teams, and the messages it takes for them, come next. The design, and what
+comes next, is in
 [docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
 
@@ -4460,6 +4467,38 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   the kind of decision (`skip`, `take-message` or `answer`). `standin ask` keeps nothing in
   it. The queue is every question the stand-in took a message for that you haven't marked
   done.
+- **Peers and agents ask the stand-in.** There are three ways: the MCP tool `ask_standin`, an
+  A2A skill, and `/ask-standin` in peer chat. Each goes through what a question from Teams
+  does: the answer rules with the stand-in and your away state as they are now, then the
+  model, and the decision goes into the log; the reply goes back to the asker only, and nothing
+  is posted anywhere else. A question is at most 4000 characters. An agent connected over MCP
+  or A2A (see [Connect other agents](#connect-other-agents-mcp-and-a2a)) asks with the MCP tool
+  `ask_standin` with a `question`, or an A2A message whose text is the question, with `kind`
+  `ask-standin` in its `metadata` or a data part (the agent card's skill `ask-standin`). The
+  asker is the connection, never a name the caller gives: `agent:connected` (shown as "another
+  agent (MCP)" or "another agent (A2A)"), in your organization, as it holds your integration
+  token on your machine, in a chat of its own. So `audience --deny agent:connected` refuses
+  it, and the limits count the replies to it: its daily limit, and the chat cooldown between
+  two of its replies. The caller gets the decision (`answer`, `take-message` or `skip`) and the
+  reply as an asker sees it, the label first; over A2A, the task completes with the reply as
+  its artifact. A skip has no reply (over A2A, the task is rejected), and says only that the
+  stand-in isn't answering now (it is off or you aren't away, without saying which), that it
+  doesn't answer you, bots or other stand-ins, or which limit is reached: never that the
+  asker is on the deny list, and a reply never comes with the reasons, which could name your
+  topics or settings.
+
+  A peer on your allowlist (see [Internet P2P](#internet-p2p)) asks in peer chat with a message
+  that starts with
+  `/ask-standin`, such as `/ask-standin When does the payments release ship?` (in the
+  terminal agent, type that line; it goes to your peers like any chat message). Only a public
+  chat message from an allowlisted peer is a question; any other message stays chat, and you
+  still see the question in your chat. The asker is that peer, by the name on your allowlist,
+  never the name it announces: `audience --deny <name>` refuses it, it counts as in your
+  organization, as you allowlisted it, and its chat for the cooldown is `peer:<name>`. The
+  reply, the label first, goes back to that peer only, as a chat message from you; a skip
+  sends nothing back, as in Teams. A peer that isn't allowlisted gets nothing from the
+  stand-in, and its message isn't logged. Only your agent's stand-in answers, not a digital
+  worker's, and at most 8 questions from chat wait at once; more are dropped.
 - **Retention.** The log keeps a question 30 days, or as long as `standin retention` says (1
   to 90 days). A taken message stays in the queue until you mark it done, even past that, for
   at most 90 days. The agent removes older questions from the log when it starts and once a
