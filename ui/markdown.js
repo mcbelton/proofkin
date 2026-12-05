@@ -1,7 +1,19 @@
-// Minimal, safe Markdown (task results, task and step text): builds DOM nodes with
-// textContent only, so markup in the text stays text. Loaded before app.js; it needs
+// Minimal, safe Markdown (task results, task and step text, chat messages): builds DOM nodes
+// with textContent only, so markup in the text stays text. Loaded before app.js; it needs
 // nothing from it.
+//
+// What a text links is up to who shows it (`refs`, all optional): `mentions` (a Map of the
+// names of the peers it knows to the hue of their avatar) makes @name a chip in that hue,
+// `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, and `breaks`
+// keeps a paragraph's line breaks (a chat message's bubble shows them). Without them, @name
+// and #N are text.
 "use strict";
+
+// GitHub's owner/repo, as a tracker's repository is named: nothing else becomes a link.
+const MD_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+// @name where a name starts (not in an e-mail address), as peers' names are written; #N not
+// in owner/repo#N, an HTML entity or a word.
+const MD_REFS = /(?<![\w@.#&/-])@(?<name>[A-Za-z0-9_-][A-Za-z0-9._-]{0,63})|(?<![\w@.#&/-])#(?<issue>[1-9]\d{0,8})(?![\w-])/g;
 
 function mdEl(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -14,39 +26,89 @@ function mdEl(tag, attrs = {}, ...children) {
   return node;
 }
 
-function inlineMd(text) {
+/// `text` with the @names of the peers in refs.mentions as chips (the name kept as text, so
+/// the color never says it alone) and #N as links to issue N of refs.issues; the rest, and
+/// any @name or #N it doesn't know, stays text.
+function mdRefs(text, refs) {
+  const mentions = refs.mentions instanceof Map && refs.mentions.size ? refs.mentions : null;
+  const repo = typeof refs.issues === "string" && MD_REPO.test(refs.issues) ? refs.issues : null;
+  if (!mentions && !repo) return [text];
   const nodes = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
   let last = 0;
-  let m;
-  while ((m = re.exec(text))) {
+  for (const m of text.matchAll(MD_REFS)) {
+    const { name: written, issue } = m.groups;
+    let node = null;
+    let length = m[0].length;
+    if (written && mentions) {
+      // A name may end a sentence: "@alice." mentions alice.
+      let name = written;
+      while (!mentions.has(name) && /.[._-]$/.test(name)) name = name.slice(0, -1);
+      if (mentions.has(name)) {
+        node = mdEl("span", { class: "mention", "data-hue": String(mentions.get(name)), text: `@${name}` });
+        length = name.length + 1;
+      }
+    } else if (issue && repo) {
+      node = mdEl("a", {
+        class: "md-issue", href: `https://github.com/${repo}/issues/${issue}`, target: "_blank", rel: "noopener",
+        "aria-label": `Issue #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}`,
+      });
+    }
+    if (!node) continue;
     if (m.index > last) nodes.push(text.slice(last, m.index));
-    const t = m[0];
-    nodes.push(t.startsWith("`") ? mdEl("code", { text: t.slice(1, -1) }) : mdEl("strong", { text: t.slice(2, -2) }));
-    last = m.index + t.length;
+    nodes.push(node);
+    last = m.index + length;
   }
   if (last < text.length) nodes.push(text.slice(last));
   return nodes;
 }
 
-function mdTable(rows) {
+// Inline Markdown: `code`, [text](https://…) (a web address only: nothing else becomes a
+// link), **bold** and *italic* (its stars next to its words, so 2 * 3 * 4 stays text).
+const MD_INLINE = /`[^`]+`|\[(?<label>[^\]\n]+)\]\((?<url>https?:\/\/[^\s()<>"]+)\)|\*\*[^*]+\*\*|(?<![\w*])\*(?![\s*])(?:[^*]*?[^\s*])?\*(?![\w*])/g;
+
+function inlineMd(text, refs = {}) {
+  const nodes = [];
+  const re = new RegExp(MD_INLINE);
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) nodes.push(...mdRefs(text.slice(last, m.index), refs));
+    const t = m[0];
+    const { label, url } = m.groups;
+    // Code stays as written: an @name or #N in it is code.
+    if (t.startsWith("`")) nodes.push(mdEl("code", { text: t.slice(1, -1) }));
+    else if (url) {
+      nodes.push(mdEl("a", {
+        class: "md-link", href: url, target: "_blank", rel: "noopener noreferrer",
+        "aria-label": `${label} (opens a new tab)`, text: label,
+      }));
+    } else if (t.startsWith("**")) nodes.push(mdEl("strong", {}, mdRefs(t.slice(2, -2), refs)));
+    else nodes.push(mdEl("em", {}, mdRefs(t.slice(1, -1), refs)));
+    last = m.index + t.length;
+  }
+  if (last < text.length) nodes.push(...mdRefs(text.slice(last), refs));
+  return nodes;
+}
+
+function mdTable(rows, refs = {}) {
   const cells = (row) => row.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
   const [head, ...body] = rows.filter((r) => !/^\s*\|?\s*:?-{3,}/.test(r));
   // Not a real table (e.g. only a separator line): show the text as is.
   if (head === undefined) return mdEl("p", { text: rows.join("\n") });
   return mdEl("div", { class: "table-wrap" }, mdEl("table", {},
-    mdEl("thead", {}, mdEl("tr", {}, ...cells(head).map((c) => mdEl("th", { scope: "col" }, inlineMd(c))))),
-    mdEl("tbody", {}, ...body.map((r) => mdEl("tr", {}, ...cells(r).map((c) => mdEl("td", {}, inlineMd(c))))))));
+    mdEl("thead", {}, mdEl("tr", {}, ...cells(head).map((c) => mdEl("th", { scope: "col" }, inlineMd(c, refs))))),
+    mdEl("tbody", {}, ...body.map((r) => mdEl("tr", {}, ...cells(r).map((c) => mdEl("td", {}, inlineMd(c, refs))))))));
 }
 
-function renderMarkdown(text) {
+function renderMarkdown(text, refs = {}) {
+  const join = refs.breaks ? "\n" : " ";
   const root = mdEl("div", { class: "md" });
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   let list = null;
   let listType = null;
   let para = [];
   const flushPara = () => {
-    if (para.length) root.append(mdEl("p", {}, inlineMd(para.join(" "))));
+    if (para.length) root.append(mdEl("p", {}, inlineMd(para.join(join), refs)));
     para = [];
   };
   const endList = () => { list = null; listType = null; };
@@ -58,7 +120,7 @@ function renderMarkdown(text) {
       flushPara(); endList();
       const inner = [];
       for (i++; i < lines.length && lines[i].trim() !== "</details>"; i++) inner.push(lines[i]);
-      root.append(mdEl("details", {}, mdEl("summary", { text: details[1] }), renderMarkdown(inner.join("\n"))));
+      root.append(mdEl("details", {}, mdEl("summary", { text: details[1] }), renderMarkdown(inner.join("\n"), refs)));
       continue;
     }
     if (/^\s*\|/.test(line)) {
@@ -66,7 +128,7 @@ function renderMarkdown(text) {
       const rows = [];
       for (; i < lines.length && /^\s*\|/.test(lines[i]); i++) rows.push(lines[i]);
       i--;
-      root.append(mdTable(rows));
+      root.append(mdTable(rows, refs));
       continue;
     }
     const fence = line.match(/^\s*(`{3,})/);
@@ -89,7 +151,7 @@ function renderMarkdown(text) {
     const heading = line.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
       flushPara(); endList();
-      root.append(mdEl(`h${Math.min(6, heading[1].length + 2)}`, {}, inlineMd(heading[2])));
+      root.append(mdEl(`h${Math.min(6, heading[1].length + 2)}`, {}, inlineMd(heading[2], refs)));
       continue;
     }
     const item = line.match(/^\s*([-*+]|\d+[.)])\s+(.*)$/);
@@ -101,11 +163,11 @@ function renderMarkdown(text) {
         listType = type;
         root.append(list);
       }
-      list.append(mdEl("li", {}, inlineMd(item[2])));
+      list.append(mdEl("li", {}, inlineMd(item[2], refs)));
       continue;
     }
     if (!line.trim()) { flushPara(); endList(); continue; }
-    if (list && /^\s{2,}/.test(line)) { list.lastChild.append(" ", ...inlineMd(line.trim())); continue; }
+    if (list && /^\s{2,}/.test(line)) { list.lastChild.append(join, ...inlineMd(line.trim(), refs)); continue; }
     endList();
     para.push(line.trim());
   }

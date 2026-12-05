@@ -3755,6 +3755,21 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   shows exactly who can see the message before you send it. To reply, pick the private
   conversation; a reply goes to the same members, not everyone online now.
 
+  Messages, yours and peers', public and private, show as Markdown (bold, *italics*, code,
+  [links](https://...), lists, tables, code blocks; the line breaks you typed stay; HTML in
+  a message stays text). In
+  a message, **@name** of a peer this page knows (an allowlisted name, a connected peer's
+  name or your agent's) shows as a chip with the name, tinted in that peer's avatar color;
+  other @names stay text. **#N** links to issue N of the linked tracker's repository on
+  GitHub when a tracker is linked. Mentions only change how a message looks: it still goes
+  to the same people, whoever it mentions. The composer's **Preview** shows chips and
+  links as the feed will.
+
+  As you type, **@** suggests the peers (online first, digital workers marked) and your
+  agent, and **#** suggests the squads and the issues of the plans in Tasks, from the same
+  list as the plan editor's: Up and Down choose, Enter, Tab or a click types the choice in
+  (Enter doesn't send while the list is open), Esc closes it.
+
   Use the web UI (`--ui`) on each participant's agent. Private messages go directly to each
   recipient, not through the boss. To reply to a group, all its other members must be
   connected to you, on your allowlist, and able to use private chat. A missing or older
@@ -4010,9 +4025,24 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   place of the empty conversation: share your ticket, add a teammate's, or create a
   digital worker.
 - Times show their day when it isn't today ("Yesterday, 9:25 PM", "Nov 18, 9:25 PM").
-- A task's prompt and a team step's text show as Markdown (code spans, bold, lists,
-  paragraphs; markup in the text stays text). A long prompt is cut at about four lines
+- A task's prompt and a team step's text show as Markdown (code spans, bold, italics,
+  links to web addresses, lists, paragraphs; markup in the text stays text). A long prompt
+  is cut at about four lines
   with a fade until **Show all**.
+- **Write / Preview**: the text boxes whose text shows as Markdown (the chat composer, a
+  sign-off's note, **Add a skill** and the plan editor's **Describe** tab) have a
+  **Preview** switch above them that shows the text in the box's place as it will look
+  (a message in its bubble, a note as the audit log shows it, a skill without its front
+  matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box or
+  its preview has the focus; switching back keeps the text, the cursor and where the box
+  was scrolled. The preview is in the tab order, so it can be scrolled and read by
+  keyboard and screen reader; the switch says whether it is on (aria-pressed). The same
+  boxes have the Markdown shortcuts (Cmd on a Mac): **Ctrl+B** and **Ctrl+I** wrap the
+  selection in `**` and `*` (again to unwrap), **Ctrl+K** makes it a link with its address
+  selected to type over, and pasting a web address over selected text makes the text a
+  link to it. Undo takes each back. Knowledge topics have no text box in the web UI (write
+  them with `proofkin kb add` or import them from Microsoft 365); **Knowledge** shows them
+  with the same renderer.
 - **Light, dark or System** theme (follows the OS live; the choice is remembered). Keyboard
   accessible, screen-reader labelled, WCAG AA contrast in both themes, works on phone-sized
   windows, honours reduced motion. From 1180 px wide down the page scrolls instead of

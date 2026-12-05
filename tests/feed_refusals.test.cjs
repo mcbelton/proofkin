@@ -41,7 +41,7 @@ const page = {
     assert.equal(route, "/api/trust/web/ignore");
     assert.equal(options.method, "POST");
   },
-  renderPeers: () => page.hideResolvedRefusals(), renderSquads() {}, renderWorkers() {},
+  renderPeers: () => page.hideResolvedRefusals(), renderSquads() {}, renderWorkers() {}, redrawChats() {},
   EventSource: class { constructor() { events = this; } },
 };
 vm.runInNewContext([

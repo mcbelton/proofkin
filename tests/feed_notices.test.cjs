@@ -27,6 +27,8 @@ const context = {
   $: () => feed, getStartedNode: () => null, icon: () => null, ICONS: {},
   avatar: (who) => { avatarsDrawn.push(JSON.stringify(who)); return null; },
   keepAwakeAction: () => null, resolvedRefusal: () => true, refusalActions: () => null,
+  // A message's bubble (tests/chat_markdown.test.cjs renders it for real).
+  markdownShown: { chat: (words) => el("div", { class: "bubble" }, words) }, chatRefs: () => ({}),
 };
 const page = vm.runInNewContext(
   `${codeBetween("function feedNode(", "// ---------- chat conversations ----------")};({ feedNode, feedParts, shortText, setFeedShow })`,

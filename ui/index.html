@@ -14,6 +14,7 @@
   <script src="/plan-suggest.js?v={{version}}" defer></script>
   <script src="/chat-audience.js?v={{version}}" defer></script>
   <script src="/markdown.js?v={{version}}" defer></script>
+  <script src="/md-preview.js?v={{version}}" defer></script>
   <script src="/models.js?v={{version}}" defer></script>
   <script src="/branches.js?v={{version}}" defer></script>
   <script src="/resume.js?v={{version}}" defer></script>
@@ -720,16 +721,16 @@
         <form class="plan-describe" id="plan-describe" novalidate aria-labelledby="plan-describe-h">
           <h3 id="plan-describe-h">Draft the plan with a model</h3>
           <p class="muted small">Your profile's own model writes the plan from what you say here, knowing the peers, folders, checks, squads and skills you may use. It reads no files and runs nothing: the plan goes into the editor, checked, for you to review and run.</p>
-          <label class="field" id="plan-draft-note-field" hidden>
-            <span>What should change?</span>
-            <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…"></textarea>
-            <span class="muted small">The model gets the plan in the editor and this note, and writes the whole plan again.</span>
-          </label>
-          <label class="field">
-            <span>What should the plan do?</span>
-            <textarea id="plan-draft-goal" rows="5" maxlength="4000" placeholder="e.g. Add CSV export to the reports page, with tests, and let me sign it off…"></textarea>
-            <span class="muted small">In your words, at most 4,000 characters. Secrets in it are removed before the model sees it.</span>
-          </label>
+          <div class="field" id="plan-draft-note-field" hidden>
+            <label for="plan-draft-note">What should change?</label>
+            <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>
+            <span class="muted small" id="plan-draft-note-hint">The model gets the plan in the editor and this note, and writes the whole plan again.</span>
+          </div>
+          <div class="field">
+            <label for="plan-draft-goal">What should the plan do?</label>
+            <textarea id="plan-draft-goal" rows="5" maxlength="4000" placeholder="e.g. Add CSV export to the reports page, with tests, and let me sign it off…" aria-describedby="plan-draft-goal-hint"></textarea>
+            <span class="muted small" id="plan-draft-goal-hint">In your words, at most 4,000 characters. Secrets in it are removed before the model sees it.</span>
+          </div>
           <label class="field narrow">
             <span>GitHub issue (optional)</span>
             <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42 or owner/repo#42">

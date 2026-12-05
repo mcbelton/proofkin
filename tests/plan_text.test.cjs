@@ -576,7 +576,7 @@ const render = vm.runInNewContext(
     api: async () => ({ linked: true, signed_in: true, tracker: { repo: "acme/app" }, tasks: {
       repo: "acme/tasks", visibility: "private", board: { title: "Tasks board", url: "board", statuses: [] },
     }, other: [{ repo: "acme/docs", waiting: [{ number: 30, title: "Publish docs", url: "issue", sub_issues: [] }] }] }),
-    planTrack: { sync() {} }, editorTrack: { sync() {} }, syncPlanKind() {}, syncEditorKind() {}, renderGithubScopes() {},
+    planTrack: { sync() {} }, editorTrack: { sync() {} }, syncPlanKind() {}, syncEditorKind() {}, renderGithubScopes() {}, redrawChats() {},
     externalLink, openTrackerItems() {}, trackRepoLookups: new Map(), nOf: (count, label) => `${count} ${label}s`,
   },
 );

@@ -1019,6 +1019,28 @@ const planText = (() => {
       : found("value", eq, word.to, { key: word.key, option });
   }
 
+  // A name or reference being typed in free text: @ or # where a word starts (not in an
+  // e-mail address, owner/repo#N, an HTML entity or after another @ or #, as markdown.js
+  // reads them), then what a name, a squad, an issue's number or a word of its title takes.
+  const MENTION_TYPED = /(?<![\w@.#&/`-])[@#][\w.:-]*$/;
+
+  /// typingAt for free text (a chat message): what is typed at the caret `pos` of `text`,
+  /// null or {what: "mention", from, to, typed, next}: the @name or #reference at the caret
+  /// (what it is so far, `typed`, up to the caret; [from, to) the part a suggestion replaces,
+  /// without the punctuation that may end a sentence) and the character after it, `next`.
+  /// Nothing in code: inline (`…`) or in a fenced block.
+  function mentionAt(text, pos) {
+    const start = text.lastIndexOf("\n", pos - 1) + 1;
+    const m = MENTION_TYPED.exec(text.slice(start, pos));
+    if (!m) return null;
+    const fences = text.slice(0, start).split("\n").filter((l) => /^\s*```/.test(l)).length;
+    const ticks = text.slice(start, start + m.index).split("`").length - 1;
+    if (fences % 2 || ticks % 2) return null;
+    const rest = /^[\w.:-]*/.exec(text.slice(pos))[0].replace(/[.:-]+$/, "");
+    const to = pos + rest.length;
+    return { what: "mention", from: start + m.index, to, typed: m[0], next: text.charAt(to) };
+  }
+
   return {
     addPart, addLine, applyFix, stepIds, claimIds, parseStep, formatStep, ERRORS,
     KEYWORDS, AVAILABILITY, isAvailabilityTarget,
@@ -1028,7 +1050,7 @@ const planText = (() => {
     trackOf, setTrack, namedIssue, issueRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
     defaultTrackerForPlan, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
     modelsOf, setModels, modelSteps, KINDS, planKind, setKind, kindNote,
-    tokenize, typingAt,
+    tokenize, typingAt, mentionAt,
     GRAMMAR: { headers: HEADERS, options: [...OPTION_KEYS], kinds: STEP_KINDS, reserved: RESERVED },
   };
 })();
