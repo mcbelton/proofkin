@@ -451,9 +451,11 @@ mod tests {
 
     use super::*;
 
+    type Answer = Box<dyn Fn(&str, &Value) -> Value + Send + Sync>;
+
     /// GitHub answering each query with `answer(query, variables)`, keeping what was asked.
     struct Fake {
-        answer: Box<dyn Fn(&str, &Value) -> Value + Send + Sync>,
+        answer: Answer,
         asked: Mutex<Vec<(String, Value)>>,
     }
 
