@@ -999,6 +999,8 @@ function renderPeers() {
         ? "Waiting for allowlisted peers to come online…"
         : el("span", {}, "No peers yet. ", el("strong", { text: "Add a peer" }), " to the allowlist and share your ticket.")));
   }
+  // This boss's name, once the page's state has it.
+  const boss = state.me?.name;
   for (const row of peerRows(state.peers)) {
     // A machine's heading row, then the peers on it.
     if (!row.peer) {
@@ -1046,9 +1048,10 @@ function renderPeers() {
         p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
           p.upgrade_requests
             ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
-              `Turn on “Let ${state.me.name} upgrade this agent” and save. Or, on its machine, run `,
-              el("code", { text: `proofkin peers upgrades ${state.me.name} on` }),
-              "."]
+              boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
+                : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
+              el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
+              boss ? "." : ", with this boss's name for BOSS."]
             : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
           : null,
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
@@ -7379,9 +7382,15 @@ function checkUiUpdate(version) {
   return false;
 }
 
+let stateRequest = 0;
 async function loadState() {
-  const s = await api("/api/state", { cache: "no-store" });
-  if (authLost || checkUiUpdate(s.me?.version)) return;
+  const request = ++stateRequest;
+  heldEvents ??= [];
+  const s = await api("/api/state", { cache: "no-store" }).catch((err) => {
+    if (!authLost && request === stateRequest && state.me) releaseHeldEvents(snapshotSeq);
+    throw err;
+  });
+  if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
     ignored: s.ignored,
@@ -7394,6 +7403,7 @@ async function loadState() {
   renderFeed();
   renderTasks();
   renderApprovals();
+  releaseHeldEvents(s.seq);
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
@@ -7402,85 +7412,40 @@ async function loadState() {
 
 let events = null;
 let eventsRetry = null;
+// State-backed events wait while a snapshot is loading. Apply those not already covered
+// by it in stream order, including any that arrive through a Dev Tunnel before the state.
+const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed"]);
+let heldEvents = [];
+let snapshotSeq;
+function receiveEvent(msg) {
+  if (STATE_EVENTS.has(msg.type)) {
+    if (heldEvents) {
+      heldEvents.push(msg);
+      return;
+    }
+    // An older agent may not send sequence numbers.
+    if (msg.seq <= snapshotSeq) return;
+  }
+  applyEvent(msg);
+}
+function releaseHeldEvents(seq) {
+  const held = heldEvents;
+  heldEvents = null;
+  snapshotSeq = seq;
+  for (const msg of held) receiveEvent(msg);
+}
 function connectEvents() {
   if (authLost) return;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
   source.onopen = () => {
+    // A reconnect can be to a restarted agent whose sequence starts over.
+    heldEvents = [];
+    snapshotSeq = undefined;
     if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
     loadState().catch((err) => toast(err.message, "error"));
   };
-  source.onmessage = (e) => {
-    const msg = JSON.parse(e.data);
-    if (msg.type === "feed") appendFeed(msg.item);
-    else if (msg.type === "task") upsertTask(msg.task);
-    else if (msg.type === "tasks") {
-      state.tasks = msg.tasks;
-      renderTasks();
-    }
-    else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
-    else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
-    else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
-    else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
-    else if (msg.type === "plan-settings") {
-      loadAutoResume();
-      // Pending automatic resumes follow the owner's setting.
-      loadRuns().catch((err) => toast(err.message, "error"));
-      loadDelegateSetting();
-      loadMergeSetting();
-      loadUpgradeSettings();
-    }
-    else if (msg.type === "tools") {
-      loadTools().catch((err) => toast(err.message, "error"));
-      // Skills and agents changed: a plan naming them is checked again.
-      loadSkills().then(schedulePlanCheck).catch(() => {});
-    }
-    else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
-    else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
-    else if (msg.type === "invites") loadInvites();
-    else if (msg.type === "factory") onFactoryEvent(msg);
-    else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
-    else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
-    else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
-    else if (msg.type === "approvals") {
-      const before = new Set((state.approvals ?? []).map((a) => a.id));
-      state.approvals = msg.approvals;
-      renderApprovals();
-      if (typeof onFactoryApprovals === "function") onFactoryApprovals();
-      const asked = msg.approvals.filter((a) => !before.has(a.id));
-      // The factory asks you to sign off your own releases; a teammate asks for the rest.
-      if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
-      else if (asked.length) toast("A release of yours waits for your sign-off");
-    }
-    else if (msg.type === "approval-review-changed") {
-      const approval = (state.approvals ?? []).find((a) => a.id === msg.id);
-      if (approval) {
-        approval.delegation_error = msg.reason;
-        const warning = document.getElementById(`approval-review-error-${msg.id}`);
-        if (warning) {
-          warning.textContent = delegationErrorText(msg.reason);
-          warning.hidden = !msg.reason;
-        }
-      }
-    }
-    else if (msg.type === "me") {
-      state.me = msg.me;
-      renderMe();
-      renderTaskOptions();
-      renderPlanDraftModels();
-      redrawChats();
-    }
-    else if (msg.type === "peers") {
-      state.peers = msg.peers;
-      state.trusted = msg.trusted;
-      state.ignored = msg.ignored;
-      state.squads = msg.squads;
-      renderPeers();
-      renderSquads();
-      renderWorkers();
-      redrawChats();
-    }
-  };
+  source.onmessage = (e) => receiveEvent(JSON.parse(e.data));
   source.onerror = () => {
     if (authLost) return;
     const pill = $("#net-status");
@@ -7493,6 +7458,77 @@ function connectEvents() {
     // Some browsers stop retrying if no server answers. Reopen until it comes back.
     if (source.readyState === EventSource.CLOSED) eventsRetry = setTimeout(connectEvents, 3000);
   };
+}
+
+function applyEvent(msg) {
+  if (msg.type === "feed") appendFeed(msg.item);
+  else if (msg.type === "task") upsertTask(msg.task);
+  else if (msg.type === "tasks") {
+    state.tasks = msg.tasks;
+    renderTasks();
+  }
+  else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
+  else if (msg.type === "plan-settings") {
+    loadAutoResume();
+    // Pending automatic resumes follow the owner's setting.
+    loadRuns().catch((err) => toast(err.message, "error"));
+    loadDelegateSetting();
+    loadMergeSetting();
+    loadUpgradeSettings();
+  }
+  else if (msg.type === "tools") {
+    loadTools().catch((err) => toast(err.message, "error"));
+    // Skills and agents changed: a plan naming them is checked again.
+    loadSkills().then(schedulePlanCheck).catch(() => {});
+  }
+  else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "invites") loadInvites();
+  else if (msg.type === "factory") onFactoryEvent(msg);
+  else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
+  else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
+  else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
+  else if (msg.type === "approvals") {
+    const before = new Set((state.approvals ?? []).map((a) => a.id));
+    state.approvals = msg.approvals;
+    renderApprovals();
+    if (typeof onFactoryApprovals === "function") onFactoryApprovals();
+    const asked = msg.approvals.filter((a) => !before.has(a.id));
+    // The factory asks you to sign off your own releases; a teammate asks for the rest.
+    if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
+    else if (asked.length) toast("A release of yours waits for your sign-off");
+  }
+  else if (msg.type === "approval-review-changed") {
+    const approval = (state.approvals ?? []).find((a) => a.id === msg.id);
+    if (approval) {
+      approval.delegation_error = msg.reason;
+      const warning = document.getElementById(`approval-review-error-${msg.id}`);
+      if (warning) {
+        warning.textContent = delegationErrorText(msg.reason);
+        warning.hidden = !msg.reason;
+      }
+    }
+  }
+  else if (msg.type === "me") {
+    state.me = msg.me;
+    renderMe();
+    renderTaskOptions();
+    renderPlanDraftModels();
+    redrawChats();
+  }
+  else if (msg.type === "peers") {
+    state.peers = msg.peers;
+    state.trusted = msg.trusted;
+    state.ignored = msg.ignored;
+    state.squads = msg.squads;
+    renderPeers();
+    renderSquads();
+    renderWorkers();
+    redrawChats();
+  }
 }
 
 // ---------- wiring ----------

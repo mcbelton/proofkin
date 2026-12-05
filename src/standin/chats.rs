@@ -585,16 +585,16 @@ fn decided(entry: &Entry, asked: &Asked) -> String {
 
 /// The owner's working hours, from their mailbox settings, in the owner's time zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Hours {
-    days: Vec<Weekday>,
-    start: NaiveTime,
+pub(super) struct Hours {
+    pub(super) days: Vec<Weekday>,
+    pub(super) start: NaiveTime,
     end: NaiveTime,
 }
 
 impl Hours {
     /// The working hours in Microsoft Graph's mailbox settings `settings`, if they have days,
     /// a start and an end Proofkin can read.
-    fn of(settings: &Value) -> Option<Self> {
+    pub(super) fn of(settings: &Value) -> Option<Self> {
         let hours = settings.get("workingHours")?;
         let days: Vec<Weekday> = hours
             .get("daysOfWeek")?
@@ -1229,7 +1229,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
 
 /// When the away period started, in seconds since the Unix epoch, as far as the watcher
 /// knows at `now`: when the automatic replies' schedule started, with `away auto`, else now.
-fn away_since(setting: Away, state: &away::State, now: i64) -> i64 {
+pub(super) fn away_since(setting: Away, state: &away::State, now: i64) -> i64 {
     match state.read.map(|read| read.replies) {
         Some(Replies::Scheduled { start, .. }) if setting == Away::Auto && start <= now => start,
         _ => now,

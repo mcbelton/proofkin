@@ -59,6 +59,7 @@ use crate::workiq::content::UNKNOWN;
 pub mod away;
 pub mod channels;
 pub mod chats;
+pub mod digest;
 pub mod log;
 pub mod peers;
 pub mod polls;
@@ -189,6 +190,12 @@ pub struct StandIn {
     /// as `proofkin standin channel add` looked them up (see [`channels`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<channels::Channel>,
+    /// Whether the digest of the owner's time away also goes each morning at the start of
+    /// their working hours while they are away, as the owner set it with
+    /// `proofkin standin digest daily`; off by default: it goes when they are back. See
+    /// [`digest`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub digest_daily: bool,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1569,6 +1576,7 @@ impl StandIn {
             ("polls", polls),
             ("status", self.describe_status_message(profile)),
             ("teams", self.describe_teams_replies(profile)),
+            ("digest", digest::describe_setting(self, profile)),
             ("label", self.label(profile).describe()),
             ("audience", self.audience.describe()),
             ("escalation", escalation),
