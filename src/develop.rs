@@ -237,7 +237,7 @@ pub struct ToolCall {
     pub arguments: Value,
     /// What it returned (secrets redacted), cut at [`MAX_TOOL_RESULT`].
     pub result: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub error: bool,
 }
 
