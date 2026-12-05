@@ -405,6 +405,17 @@ impl GithubCredentials {
         })
     }
 
+    /// Fetches the repository's branch into the clone and returns its commit there
+    /// (`origin/<branch>`), for a read-only worktree at what the repository has now. The
+    /// clone's checkout is not changed.
+    pub(crate) async fn fetched_branch_head(&self, repo: &Repo) -> Result<String> {
+        let _lock = UPDATE_LOCK.lock().await;
+        self.refresh_base(repo, std::time::Duration::ZERO).await?;
+        let upstream = format!("refs/remotes/origin/{}", repo.branch);
+        self.git(Some(&repo.path), &["rev-parse", "--verify", &upstream])
+            .await
+    }
+
     /// Fetches even if the clone fetched when the task started. Compare the remote branch
     /// with the worktree's base, not the clone's HEAD: another task may have updated the
     /// clone, or the owner may be working in it. The clone's checkout is not changed.

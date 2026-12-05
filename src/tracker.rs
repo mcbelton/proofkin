@@ -1329,6 +1329,92 @@ impl Tracker {
         Ok(self.issue_for_draft(n).await?.text)
     }
 
+    /// Issue `n` of the tracker repository as a lead session reads it (see
+    /// [`IssueDetail`]); none if there is no such issue.
+    pub async fn issue_detail(&self, n: u64) -> Result<Option<IssueDetail>> {
+        let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
+        let query = |fields: &str| {
+            format!(
+                "query LeadIssue($owner: String!, $name: String!, $number: Int!) {{ repository(owner: $owner, name: $name) {{ issue(number: $number) {{ {fields} subIssues(first: {TREE_SUB_ISSUES}) {{ nodes {{ number title url state repository {{ nameWithOwner }} }} }} }} }} }}"
+            )
+        };
+        let mut blocked_by = true;
+        let mut notes = Vec::new();
+        let data = self
+            .ask_items(
+                &query,
+                json!({ "owner": owner, "name": name, "number": n }),
+                &mut blocked_by,
+                &mut notes,
+            )
+            .await?;
+        let Some(v) = data.pointer("/repository/issue").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let item = self.item(v, None, None, "Issue");
+        let mut needs = self.needs(&item, v);
+        let wanted: Vec<_> = needs
+            .iter()
+            .filter(|need| need.title.is_none())
+            .map(|need| self.issue_key(need.repo.as_deref(), need.number))
+            .take(NEED_LOOKUPS)
+            .collect();
+        if !wanted.is_empty() {
+            match self.look_up(&wanted).await {
+                Ok(found) => {
+                    for need in &mut needs {
+                        let key = self.issue_key(need.repo.as_deref(), need.number);
+                        if let Some(v) = found.get(&key) {
+                            need.fill(v);
+                        }
+                    }
+                }
+                Err(e) => notes.push(format!(
+                    "Couldn't look up the issues \"Needs #N\" names: {e:#}"
+                )),
+            }
+        }
+        let listed: Vec<SubIssue> = v
+            .pointer("/subIssues/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some(SubIssue {
+                    number: s.get("number")?.as_u64()?,
+                    title: text_of(s, "title").unwrap_or_default(),
+                    state: state_of(s).unwrap_or_default(),
+                    status: None,
+                    url: text_of(s, "url"),
+                    repo: self.other_repo(s),
+                    children: Vec::new(),
+                    more_children: 0,
+                })
+            })
+            .collect();
+        let issue = self
+            .parse_issue(&self.config.repo, v)
+            .context("GitHub didn't give the issue's number")?;
+        Ok(Some(IssueDetail {
+            repo: self.config.repo.clone(),
+            number: item.number.unwrap_or(n),
+            title: item.title,
+            state: state_of(v).unwrap_or_default(),
+            url: issue.url.clone(),
+            text: issue_text(&self.config.repo, &issue),
+            labels: item.labels,
+            parent: item.parent,
+            sub_issues: item.sub_issues.unwrap_or_default(),
+            more_sub_issues: item
+                .sub_issues
+                .map_or(0, |(_, total)| total.saturating_sub(listed.len() as u64)),
+            listed_sub_issues: listed,
+            needs,
+            pull_requests: item.pull_requests,
+            notes,
+        }))
+    }
+
     pub(crate) async fn issue_for_draft(&self, number: u64) -> Result<IssueForDraft> {
         let issue = self
             .issues(&[number])
@@ -3029,6 +3115,114 @@ impl Tracker {
     }
 }
 
+/// An issue a lead session files (see [`Tracker::file_issue`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueToFile {
+    pub title: String,
+    pub body: String,
+    /// `Bug`, `Feature` or `Task`: its label and issue type.
+    pub kind: Kind,
+    /// The issue it is a sub-issue of, in the tracker repository.
+    pub parent: Option<u64>,
+    /// More labels, by name; those the repository lacks are made.
+    pub labels: Vec<String>,
+}
+
+/// An issue [`Tracker::file_issue`] made, its status on the board, and what it couldn't
+/// do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Filed {
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub status: Option<String>,
+    pub problems: Vec<String>,
+}
+
+impl Tracker {
+    /// Files an issue: assigned to the account, with its kind's label and issue type and
+    /// its other labels, a sub-issue of its parent, and on the board as ready to do. Fails
+    /// if the parent doesn't exist or GitHub makes no issue; what else couldn't be done is
+    /// in its problems.
+    pub async fn file_issue(&self, issue: &IssueToFile) -> Result<Filed> {
+        let parent = match issue.parent {
+            Some(n) => Some(
+                self.issues(&[n])
+                    .await?
+                    .remove(&n)
+                    .with_context(|| format!("there is no issue #{n}"))?
+                    .id,
+            ),
+            None => None,
+        };
+        let mut problems = Vec::new();
+        let marks = self.marks(Some(issue.kind), &mut problems).await;
+        let mut labels: Vec<String> = marks.label.into_iter().collect();
+        for name in &issue.labels {
+            let name = name.trim();
+            if name.is_empty() || name.eq_ignore_ascii_case(kind_label(issue.kind).0) {
+                continue;
+            }
+            match self.label_id(name, "ededed", "").await {
+                Ok(id) if !labels.contains(&id) => labels.push(id),
+                Ok(_) => {}
+                Err(e) => problems.push(format!("the issue has no label `{name}`: {e:#}")),
+            }
+        }
+        let new = NewIssue {
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+            parent,
+            labels,
+            issue_type: marks.run_type,
+        };
+        let (mut made, refused) = self.create(std::slice::from_ref(&new)).await;
+        if let Some(why) = refused {
+            problems.push(format!(
+                "GitHub refused the issue's labels and type, so it has none: {why}"
+            ));
+        }
+        let made = made
+            .pop()
+            .context("GitHub made no issue")?
+            .map_err(|e| anyhow!("GitHub made no issue: {}", refusal(&e)))?;
+        let mut status = None;
+        match (&self.board, &self.board_problem) {
+            (Some(board), _) => match self.board_add(std::slice::from_ref(&made.id)).await.pop() {
+                Some(Ok(item)) => match self.status_op(&item, Status::Todo) {
+                    Some(op) => match self.run_ops("FiledStatus", vec![op]).await.pop() {
+                        Some(Ok(_)) => {
+                            status = board
+                                .status
+                                .as_ref()
+                                .and_then(|f| f.option_name(Status::Todo));
+                        }
+                        Some(Err(e)) => problems.push(format!("its status: {e:#}")),
+                        None => {}
+                    },
+                    None => problems.push(format!(
+                        "the board {} has no status for work ready to do",
+                        board.title
+                    )),
+                },
+                Some(Err(e)) => problems.push(format!("it isn't on the board: {e:#}")),
+                None => {}
+            },
+            (None, Some(why)) => problems.push(format!("it isn't on a board: {why}")),
+            (None, None) => {}
+        }
+        Ok(Filed {
+            repo: made.repo,
+            number: made.number,
+            url: made.url,
+            title: made.title,
+            status,
+            problems,
+        })
+    }
+}
+
 /// A tracker's settings and whether its board works.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrackerInfo {
@@ -3067,6 +3261,31 @@ pub struct IssueSummary {
     pub parent: Option<u64>,
     /// Its sub-issues: (closed, all).
     pub sub_issues: (u64, u64),
+}
+
+/// An issue as a lead session reads it (see [`Tracker::issue_detail`]): its title, state,
+/// text (as a step reads it: redacted and cut), labels, parent, sub-issues and the issues it
+/// needs, with notes on what couldn't be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueDetail {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    /// `open` or `closed`.
+    pub state: String,
+    pub url: String,
+    pub text: String,
+    pub labels: Vec<String>,
+    pub parent: Option<u64>,
+    /// Its sub-issues: (closed, all).
+    pub sub_issues: (u64, u64),
+    pub listed_sub_issues: Vec<SubIssue>,
+    /// How many of its sub-issues `listed_sub_issues` leaves out.
+    pub more_sub_issues: u64,
+    pub needs: Vec<Need>,
+    /// Pull requests that close it.
+    pub pull_requests: Vec<u64>,
+    pub notes: Vec<String>,
 }
 
 /// An item on the board (or an open issue, without a board).
@@ -3220,6 +3439,20 @@ pub fn unlink(profile: &Profile, slot: Slot) -> Result<bool> {
 pub async fn open(profile: &Profile, slot: Slot) -> Result<Option<Tracker>> {
     match TrackerConfig::load(&slot.path(profile))? {
         Some(config) => config.connect(profile).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The tracker for issues of `kind`, as a plan of that kind's run would use it: the tasks
+/// tracker for tasks, if it is linked, else the tracker; none if it isn't linked.
+pub async fn open_for(profile: &Profile, kind: Kind) -> Result<Option<Tracker>> {
+    let slots: &[Slot] = if kind == Kind::Task {
+        &[Slot::Tasks, Slot::Main]
+    } else {
+        &[Slot::Main]
+    };
+    match Slot::find(profile, slots, |_| true)? {
+        Some((_, config)) => config.connect(profile).await.map(Some),
         None => Ok(None),
     }
 }
@@ -6393,6 +6626,53 @@ mod tests {
                 assert!(c.get("issueTypeId").is_none(), "{c}");
             }
         }
+    }
+
+    /// A lead session's issue (#968) gets its kind's label and issue type, its other labels
+    /// (made where the repository has none), its parent, and the board's ready status; an
+    /// issue whose parent doesn't exist isn't filed.
+    #[tokio::test]
+    async fn a_filed_issue_gets_its_kinds_label_and_type_its_parent_and_ready_on_the_board() {
+        let parent = FakeIssue {
+            number: 7,
+            title: "Epic".into(),
+            open: true,
+            ..FakeIssue::default()
+        };
+        let fake = Arc::new(Fake {
+            issues: Mutex::new(BTreeMap::from([(7, parent)])),
+            ..Fake::marked(
+                &[("LA-bug", "bug"), ("LA-ui", "UI")],
+                Some(vec!["Bug", "Task"]),
+            )
+        });
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        let mut issue = IssueToFile {
+            title: "Fix the board".into(),
+            body: "What changes\n\nDone when: it works".into(),
+            kind: Kind::Bug,
+            parent: Some(7),
+            labels: vec!["ui".into(), "web".into(), "Bug".into()],
+        };
+        let filed = tracker.file_issue(&issue).await.unwrap();
+        assert!(filed.problems.is_empty(), "{:?}", filed.problems);
+        assert_eq!(filed.number, 8);
+        assert_eq!(filed.url, "https://github.com/acme/app/issues/8");
+        assert_eq!(filed.status.as_deref(), Some("Todo"));
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["labelIds"], json!(["LA-bug", "LA-ui", "LA3"]));
+        assert_eq!(created[0]["issueTypeId"], "IT-Bug");
+        assert_eq!(created[0]["parentIssueId"], "I7");
+        assert_eq!(created[0]["assigneeIds"], json!(["U1"]));
+        assert_eq!(created[0]["body"], "What changes\n\nDone when: it works");
+        assert_eq!(fake.status(8).as_deref(), Some("Todo"));
+        assert_eq!(fake.issues.lock().unwrap()[&8].parent, Some(7));
+
+        issue.parent = Some(99);
+        let err = tracker.file_issue(&issue).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no issue #99"), "{err:#}");
+        assert_eq!(fake.calls("createIssue").len(), 1);
     }
 
     /// A label that can't be made, or a label and type GitHub won't put on new issues,
