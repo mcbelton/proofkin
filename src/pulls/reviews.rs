@@ -588,7 +588,9 @@ pub(crate) fn ready_comment(head: &str, merger: Option<&str>) -> Result<String> 
     ))
 }
 
-pub(crate) fn prompt(threads: &[&ReviewThread]) -> String {
+/// The review round's prompt for `threads`, with the worker's check `guidance`
+/// ([`super::check_guidance`]).
+pub(crate) fn prompt(threads: &[&ReviewThread], guidance: &str) -> String {
     let example = r#"[{"thread_id":"id","answer":"fixed","reply":"one line"}]"#;
     let json = serde_json::to_string_pretty(threads).expect("review threads serialize");
     let json = crate::redact::redact(&json).0;
@@ -602,8 +604,7 @@ pub(crate) fn prompt(threads: &[&ReviewThread]) -> String {
 
          Return only a JSON list, with one entry per thread: {example}. Copy each thread's id exactly. Use fixed only when you made a change for that thread, or declined when you did not. Give a short, one-line reply for each. If you decline every thread leave no changes.
 
-{content}",
-        guidance = crate::evidence::WORKER_CHECK_GUIDANCE,
+{content}"
     ))
 }
 
@@ -716,6 +717,7 @@ fn read_answers<'ids, T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::WORKER_CHECK_GUIDANCE;
 
     fn thread(id: &str) -> ReviewThread {
         ReviewThread {
@@ -748,5 +750,73 @@ mod tests {
         }
         assert!(answers("Fixed it.", &threads).is_err());
         assert!(answers("[]", &threads).is_err());
+    }
+
+    const CLAIMS_SENTENCE: &str =
+        "A test you add must be named in a claim in the claims file, or the claims gate fails.";
+    const RUN_CLAIMS: &str = "Run the `claims` check with the `run_check` tool before you finish.";
+
+    /// The review round's and CI fix's prompts, with the guidance for `dir` and `checks`.
+    fn maintenance_prompts(
+        dir: &Path,
+        checks: &BTreeMap<String, String>,
+        offered: bool,
+    ) -> [String; 2] {
+        use crate::pulls::{FailedCheck, check_guidance, has_claims_gate};
+
+        let guidance = check_guidance(has_claims_gate(dir, checks), offered);
+        let one = thread("PRRT_1");
+        [
+            prompt(&[&one], &guidance),
+            FailedCheck::named("test").prompt("test failed", &guidance),
+        ]
+    }
+
+    #[test]
+    fn review_and_ci_fix_prompts_name_new_tests_in_claims_only_with_the_claims_gate() {
+        let plain = tempfile::tempdir().unwrap();
+        let with_file = tempfile::tempdir().unwrap();
+        std::fs::create_dir(with_file.path().join("evidence")).unwrap();
+        std::fs::write(
+            with_file.path().join("evidence").join("claims.json"),
+            r#"{"claims":[]}"#,
+        )
+        .unwrap();
+        let none = BTreeMap::new();
+        let claims_check = BTreeMap::from([(
+            "claims".to_owned(),
+            "python scripts/evidence.py --no-gates".to_owned(),
+        )]);
+
+        for (dir, checks) in [(plain.path(), &claims_check), (with_file.path(), &none)] {
+            for text in maintenance_prompts(dir, checks, false) {
+                assert!(text.contains(WORKER_CHECK_GUIDANCE), "{text}");
+                assert!(text.contains(CLAIMS_SENTENCE), "{text}");
+            }
+        }
+        for offered in [false, true] {
+            for text in maintenance_prompts(plain.path(), &none, offered) {
+                assert!(text.contains(WORKER_CHECK_GUIDANCE), "{text}");
+                assert!(!text.contains("claims gate"), "{text}");
+                assert!(!text.contains("run_check"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_and_ci_fix_prompts_ask_to_run_the_claims_check_only_when_run_check_offers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let claims_check = BTreeMap::from([("claims".to_owned(), "true".to_owned())]);
+
+        for text in maintenance_prompts(dir.path(), &claims_check, true) {
+            assert!(
+                text.contains(&format!("{CLAIMS_SENTENCE} {RUN_CLAIMS}")),
+                "{text}"
+            );
+        }
+        for text in maintenance_prompts(dir.path(), &claims_check, false) {
+            assert!(text.contains(CLAIMS_SENTENCE), "{text}");
+            assert!(!text.contains("run_check"), "{text}");
+        }
     }
 }

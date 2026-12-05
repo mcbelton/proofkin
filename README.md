@@ -2020,6 +2020,11 @@ ship after ok pr @alice:shop
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- In a folder whose checks include the claims gate (a `claims` check, or a repository with
+  `evidence/claims.json`), the model of a review round or a CI fix is told that a test it
+  adds must be named in a claim in the claims file, or the claims gate fails. When the
+  claims check is offered to it through `run_check`, it is also told to run it before
+  finishing. Elsewhere these prompts don't mention claims.
 - A check that times out or runs out of disk space or memory, or a model that runs out of
   time, doesn't spend a conflict, CI or review attempt. The step says when and why it
   will try again: after 10 minutes, then after 30 more minutes if the machine stops it
