@@ -595,6 +595,7 @@
         "lib::workers::restart_waits_start_over_after_a_long_run",
         "lib::workers::a_process_is_ended_only_while_it_is_the_one_that_recorded_itself",
         "workers::a_digital_worker_stops_once_its_owners_agent_is_killed",
+        "workers::a_digital_worker_started_by_hand_keeps_running_without_input",
         "workers::a_worker_found_running_outside_unconnected_is_ended_there_and_started_here",
         "workers::a_worker_found_running_outside_and_connected_is_left_there",
         "workers::a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_stopped",
