@@ -104,7 +104,7 @@ flowchart TB
 | Component | Responsibility | Builds on |
 | --- | --- | --- |
 | Blueprints and lint (`blueprint.rs`) | The `proofkin.agent-blueprint/v1` format: parse, validate references (skills, topics, folders, providers, models), lint for least privilege; problems with fixes like the plan check's | `profile::validate_name`, `plan::Problem` style |
-| Templates (`templates.rs`, `factory/templates/`) | Built-in blueprints with starter eval suites: code reviewer, implementer, researcher, document extractor, data analyst, compliance checker, support triage, project coordinator, financial analyst | Built-in skills |
+| Templates (`templates.rs`, `factory/templates/`) | Built-in blueprints with starter eval suites: code reviewer, implementer, researcher, document extractor, data analyst, compliance checker, support triage, project coordinator, financial analyst, stand-in | Built-in skills |
 | Drafter (`draft.rs`) | A description (and template) to a draft, written by the owner's default model, read-only and without tools, checked, at most 3 tries; records provenance | `team.rs` plan writing (tries, checked answer) |
 | Builder (`build.rs`) | Blueprint to an agent file, namespaced skills and an optional team plan; byte-for-byte reproducible; a build hash over every artifact | `skills::AgentDef`, `team::validate_template` |
 | Capability resolver (`capabilities.rs`) | Resolves access, MCP servers and tools, checks and Work IQ sources against the deployment folders' offers and grants; diffs capabilities between versions; never offers or grants | `shares`, `mcp`, `plugins`, `trust` |

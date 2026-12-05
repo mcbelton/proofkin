@@ -1549,13 +1549,16 @@ pub(crate) mod tests {
     use crate::factory::store::Draft;
     use serde_json::{Value, json};
 
-    /// The owner, its evaluation worker, and its factory with draft `fin-analyst`.
+    /// The owner, its evaluation worker, and its factory with a draft: `fin-analyst`, or
+    /// another (see [`Fixture::drafted`]).
     pub(crate) struct Fixture {
         pub dir: tempfile::TempDir,
         pub store: FactoryStore,
         pub owner: SecretKey,
         pub worker: SecretKey,
         n: std::cell::Cell<u32>,
+        name: String,
+        blueprint: Value,
     }
 
     impl Fixture {
@@ -1571,18 +1574,45 @@ pub(crate) mod tests {
         }
 
         fn with(dir: tempfile::TempDir, store: FactoryStore) -> Self {
+            Self::of(dir, store, "fin-analyst", sample(), "financial-analyst")
+        }
+
+        /// The fixture on `store` (a profile's), whose draft is `name`, drafted from the
+        /// built-in template `template`, with its fixtures.
+        pub fn drafted(store: FactoryStore, name: &str, template: &str) -> Self {
+            let mut blueprint = crate::factory::templates::get(template).unwrap();
+            blueprint["name"] = json!(name);
+            let fixture = Self::of(
+                tempfile::tempdir().unwrap(),
+                store,
+                name,
+                blueprint,
+                template,
+            );
+            let fixtures = fixture.store.fixtures_dir(name);
+            crate::factory::templates::write_fixtures(template, &fixtures).unwrap();
+            fixture
+        }
+
+        fn of(
+            dir: tempfile::TempDir,
+            store: FactoryStore,
+            name: &str,
+            blueprint: Value,
+            template: &str,
+        ) -> Self {
             let draft = Draft {
-                blueprint: sample(),
+                blueprint: blueprint.clone(),
                 provenance: Provenance {
                     source: "template".into(),
-                    template: Some("financial-analyst".into()),
+                    template: Some(template.into()),
                     at: now(),
                     ..Provenance::default()
                 },
                 tries: 0,
             };
             store
-                .create_draft("fin-analyst", &draft, "alice", "drafted")
+                .create_draft(name, &draft, "alice", "drafted")
                 .unwrap();
             Self {
                 dir,
@@ -1590,13 +1620,15 @@ pub(crate) mod tests {
                 owner: SecretKey::generate(),
                 worker: SecretKey::generate(),
                 n: std::cell::Cell::new(0),
+                name: name.to_owned(),
+                blueprint,
             }
         }
 
-        /// Builds the blueprint `change` makes of the sample, and evaluates the build: every
+        /// Builds the blueprint `change` makes of the draft's, and evaluates the build: every
         /// run passes unless `fail`.
         pub fn evaluated(&self, change: impl FnOnce(&mut Value), fail: bool) -> Evaluation {
-            let mut value = sample();
+            let mut value = self.blueprint.clone();
             change(&mut value);
             let bp = from_value(&value).unwrap();
             let skills = crate::skills::Skills::new(self.dir.path().join("skills"));
@@ -1604,8 +1636,8 @@ pub(crate) mod tests {
             self.store.save_build(&build).unwrap();
             let mut e = crate::factory::report::tests::evaluation();
             self.n.set(self.n.get() + 1);
-            e.id = format!("ev-20261124-0915{:02}-fin-analyst", self.n.get());
-            e.agent = "fin-analyst".into();
+            e.id = format!("ev-20261124-0915{:02}-{}", self.n.get(), self.name);
+            e.agent = self.name.clone();
             e.build = build.hash.clone();
             e.worker_id = self.worker.public().to_string();
             for (i, run) in e.runs.iter_mut().enumerate() {
@@ -1638,7 +1670,7 @@ pub(crate) mod tests {
                 &self.store,
                 "alice",
                 &self.owner,
-                "fin-analyst",
+                &self.name,
                 &Asked {
                     evaluation: evaluation.into(),
                     version: version.map(Into::into),
@@ -1650,10 +1682,10 @@ pub(crate) mod tests {
 
         /// The owner accepts what release `version` waits for from them.
         pub fn approve(&self, version: &str) -> Release {
-            let release = load(&self.store, "fin-analyst", version).unwrap();
-            let report = report_of(&self.store, "fin-analyst", version).unwrap();
+            let release = load(&self.store, &self.name, version).unwrap();
+            let report = report_of(&self.store, &self.name, version).unwrap();
             let yes = own_answer("alice", &self.owner, &release, &report, true, "ok").unwrap();
-            answer(&self.store, "fin-analyst", version, yes).unwrap()
+            answer(&self.store, &self.name, version, yes).unwrap()
         }
     }
 

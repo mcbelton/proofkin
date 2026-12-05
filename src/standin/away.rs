@@ -640,7 +640,7 @@ mod tests {
     use super::*;
     use crate::llm::{Executor, LlmTask, Provider, Ran, TaskContext};
     use crate::profile::{WorkIqAccount, WorkIqConnection};
-    use crate::standin::{Asking, MODEL_TIMEOUT, Topic, TopicMode, parse_asker};
+    use crate::standin::{Asking, INSTRUCTIONS, MODEL_TIMEOUT, Topic, TopicMode, parse_asker};
     use crate::workiq::client::{FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport};
 
     /// The automatic replies' texts, which Work IQ sends with their status: nothing may keep
@@ -1138,6 +1138,9 @@ mod tests {
             executor: &model,
             provider: Provider::Copilot,
             model: None,
+            effort: None,
+            instructions: &INSTRUCTIONS,
+            agent: None,
             timeout: MODEL_TIMEOUT,
         };
         let adele = || parse_asker("Adele Vance <adele@contoso.com>").unwrap();
