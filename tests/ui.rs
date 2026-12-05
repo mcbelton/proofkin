@@ -8812,6 +8812,9 @@ async fn ui_hosts_let_an_allowed_tunnel_host_in_and_still_refuse_every_other_hos
     let (_, listed, _) = cli(&["ui", "hosts", "list"]).await;
     assert_eq!(listed.trim(), tunnel);
 
+    // Enable integrations so the agent card is available on loopback.
+    let (ok, _, error) = cli(&["connect"]).await;
+    assert!(ok, "{error}");
     let (mut child, port, token) = fixture.start_ui("60").await;
     let local = format!("127.0.0.1:{port}");
     let state = request(port, "GET", "/api/state", &local, Some(&token), None).await;
