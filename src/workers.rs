@@ -476,6 +476,7 @@ impl Supervisor {
         // This worker belongs to its boss's supervisor, not to the sign-in service.
         tokio::process::Command::env_remove(&mut cmd, crate::service::SERVICE_ENV);
         cmd.arg("--name").arg(&worker.name);
+        cmd.arg("--supervised-by").arg(&self.owner.name);
         let providers = &worker.config.providers;
         if !providers.is_empty() {
             let list: Vec<String> = providers.iter().map(Provider::to_string).collect();

@@ -934,9 +934,8 @@ fn worker_starting_with(agent: &Agent, name: &str) -> (Profile, EndpointId) {
     (created.worker, created.id)
 }
 
-/// Runs agent `name` as one does by hand, its input left open; with `peer`, a ticket, it
-/// connects to that agent.
-fn run_by_hand(name: &str, peer: Option<String>) -> tokio::process::Child {
+/// Runs agent `name` as one does by hand; with `peer`, a ticket, it connects to that agent.
+fn run_by_hand(name: &str, peer: Option<String>, input: Stdio) -> tokio::process::Child {
     let mut command = tokio::process::Command::new(EXE);
     command.args([
         "--name",
@@ -950,7 +949,7 @@ fn run_by_hand(name: &str, peer: Option<String>) -> tokio::process::Child {
         command.arg("--peer").arg(ticket);
     }
     command
-        .stdin(Stdio::piped())
+        .stdin(input)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -1010,7 +1009,7 @@ async fn a_digital_worker_stops_once_its_owners_agent_is_killed() {
         Ok(())
     })
     .unwrap();
-    let mut owner = run_by_hand("warden", None);
+    let mut owner = run_by_hand("warden", None, Stdio::piped());
     until("warden's agent starts inmate", || {
         assert!(owner.try_wait().unwrap().is_none(), "warden's agent ended");
         created.worker.is_running()
@@ -1018,6 +1017,27 @@ async fn a_digital_worker_stops_once_its_owners_agent_is_killed() {
     .await;
     owner.kill().await.unwrap();
     until("inmate stops", || !created.worker.is_running()).await;
+}
+
+#[tokio::test]
+async fn a_digital_worker_started_by_hand_keeps_running_without_input() {
+    shared_home();
+    let owner = Profile::open("caretaker").unwrap();
+    owner.save().unwrap();
+    let worker = owner.create_digital_worker("freelancer", None).unwrap();
+    let mut outside = run_by_hand(&worker.name, None, Stdio::null());
+    until("freelancer starts", || {
+        assert!(outside.try_wait().unwrap().is_none(), "freelancer ended");
+        worker.is_running()
+    })
+    .await;
+    let exited = tokio::time::timeout(
+        workers::INPUT_CLOSED_GRACE + Duration::from_secs(1),
+        outside.wait(),
+    )
+    .await;
+    assert!(exited.is_err(), "freelancer exited: {exited:?}");
+    outside.kill().await.unwrap();
 }
 
 /// A worker that starts with its owner, found running outside its owner's agent and not
@@ -1031,7 +1051,7 @@ async fn a_worker_found_running_outside_unconnected_is_ended_there_and_started_h
     };
     let (agent, mut events, supervisor) = supervising("overseer", EXE.into(), waits).await;
     let (stray, id) = worker_starting_with(&agent, "stray");
-    let mut outside = run_by_hand("stray", None);
+    let mut outside = run_by_hand("stray", None, Stdio::piped());
     let pid = outside.id().unwrap();
     until("stray runs outside", || {
         assert!(outside.try_wait().unwrap().is_none(), "stray ended");
@@ -1090,7 +1110,7 @@ async fn a_worker_found_running_outside_and_connected_is_left_there() {
         addr: agent.addr(),
     }
     .encode();
-    let mut outside = run_by_hand("loyal", Some(ticket));
+    let mut outside = run_by_hand("loyal", Some(ticket), Stdio::piped());
     until("loyal connects to patron", || {
         assert!(outside.try_wait().unwrap().is_none(), "loyal ended");
         agent.peers().iter().any(|peer| peer.id == id)

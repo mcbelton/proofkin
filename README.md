@@ -573,7 +573,8 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
     agent stops, or ends any other way, even killed. One still running 30 s after its
     input closed (stuck while it stops) ends itself, writing `the owner's agent closed
     this digital worker's input 30 s ago, and it hasn't stopped since: ending it` to its
-    `agent.log`.
+    `agent.log`. A worker started independently without a terminal keeps running if its
+    standard input closes.
   - **It starts again when it stops on its own** (it crashed, or was ended in Task
     Manager): 5 s after its first stop, then twice as long after each stop that follows,
     up to 5 minutes, so one that keeps failing doesn't restart in a tight loop; after a
