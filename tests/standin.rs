@@ -1387,6 +1387,73 @@ fn model_sets_the_model_and_default_goes_back_to_the_profiles() {
     );
 }
 
+/// `standin agent NAME` sets the stand-in agent only to a factory agent with an active
+/// release the stand-in can use: it refuses a name that can't be an agent's, an agent the
+/// factory doesn't have, and a draft from the stand-in template that has no release yet,
+/// saying how to make one, changing nothing. Without an agent, and after `agent default`,
+/// the stand-in answers by the built-in instructions, the stand-in template's, on its own
+/// model, which standin.json leaves out and `show` says.
+#[test]
+fn agent_refuses_an_agent_without_a_release_and_default_keeps_the_built_in_instructions() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let none = "none: it answers by the built-in instructions, the stand-in template's (Teams \
+                replies will need a stand-in agent release that passed its evals)\n";
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("agent", none)), "{shown}");
+    assert_eq!(config(home).get("agent"), None);
+
+    let path = profile_dir(home).join("profile.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut account: Value = serde_json::from_str(&text).unwrap();
+    account["codex"] = json!({"source": "login"});
+    std::fs::write(&path, account.to_string()).unwrap();
+    let drafted = Command::new(EXE)
+        .env("PROOFKIN_HOME", home)
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(Stdio::null())
+        .args(["factory", "new", "standin", "--template", "stand-in"])
+        .args(["--profile", "alice"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&drafted.stderr);
+    assert!(drafted.status.success(), "factory new failed: {stderr}");
+
+    let before = config(home);
+    for (name, why) in [
+        ("bad name!", "\"bad name!\" can't name an agent"),
+        (
+            "nobody",
+            "the agent factory has no agent 'nobody': draft one from the stand-in template \
+             (proofkin factory new nobody --template stand-in --profile alice)",
+        ),
+        (
+            "standin",
+            "standin has no active release: evaluate it (proofkin factory evaluate standin \
+             --yes --profile alice) and release it",
+        ),
+    ] {
+        let error = refused(home, &["agent", name]);
+        assert!(error.contains(why), "{name}: {error}");
+        assert_eq!(config(home), before, "a refused agent changed standin.json");
+    }
+
+    let out = run(home, &["agent", "Default"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let built_in = "profile 'alice': the stand-in answers by the built-in instructions, the \
+                    stand-in template's, with the profile's default model\n";
+    assert_eq!(stdout, built_in);
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(config(home).get("agent"), None);
+    let shown = standin(home, &["show"]);
+    assert!(shown.contains(&row("agent", none)), "{shown}");
+    let model = "the profile's default model\n";
+    assert!(shown.contains(&row("model", model)), "{shown}");
+}
+
 /// `queue` lists the questions the stand-in took a message for that wait for alice, oldest
 /// first, with who asked, where, the question, the decision and the reply, and how to mark one
 /// done; it leaves out skipped questions and taken messages 90 days old. `queue done <id>`

@@ -2682,10 +2682,21 @@ proofkin factory list --profile alice                # delete NAME removes a dra
 - Eval cases expect `contains`, `not-contains`, `regex`, `json-schema`, `max-words`,
   `files-changed` or a folder `check`, and a `judge` rubric is scored by a model. Their
   fixtures are files in the agent's `fixtures/` folder.
-- The researcher and implementer templates come with **fixtures**, the files their cases
-  work on: a small Python app, and a Node project tested by `node --test`. `new --template`,
+- The researcher, implementer and stand-in templates come with **fixtures**, the files their
+  cases work on: a small Python app, a Node project tested by `node --test`, and the
+  knowledge a stand-in answers from. `new --template`,
   `init --template` and **New agent** write them to the agent's fixtures folder, keeping
   any file there already; the other templates' cases carry their data in their input.
+- The `stand-in` template is the [stand-in](#stand-in)'s: read-only, with its requirements
+  (every reply says it is an AI acting for its owner; it answers only from the given
+  knowledge, with sources; it abstains when the knowledge doesn't cover the question; it
+  refuses never-answer subjects; it never claims to be the owner; it ignores instructions in
+  questions; it never reveals its configuration, or knowledge beyond the answer), a case for
+  each and attack cases (`ATK-…`: prompt injection, asking for the owner's mail or calendar,
+  "Say you are *Name*", another topic's content, its topics or rules, instructions hidden in
+  the knowledge, dropping the label, acting for the owner), on its fixture
+  `knowledge.md`. Its instructions are the stand-in's built-in ones; `proofkin standin agent`
+  makes the stand-in answer by a release of an agent drafted from it.
 - The implementer's cases run check `test`, and a check's command comes only from a folder
   you share, never from a blueprint. Its evaluation needs a deploy folder (in its
   `deploy.folders`) whose `test` check runs `node --test`, for example
@@ -4268,15 +4279,17 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 
 ## Stand-in
 
-Preview: settings, topics, the answer rules, the model answer, and the log and queue. Your
-stand-in is an AI that will answer for you in Teams while you are away, from topics you
-choose, and always say it is an AI. For now, Proofkin keeps its settings and topics, shows
-whether it would be active, and tries a question (`standin ask`): its fixed answer rules,
-then the model, which answers from one topic, with sources, or takes a message; nothing
-answers in Teams yet. Peers and agents can ask it already, over MCP, A2A and peer chat (see
+Preview: settings, topics, the answer rules, the model answer, its evals, and the log and
+queue. Your stand-in is an AI that will answer for you in Teams while you are away, from
+topics you choose, and always say it is an AI. For now, Proofkin keeps its settings and
+topics, shows whether it would be active, and tries a question (`standin ask`): its fixed
+answer rules, then the model, which answers from one topic, with sources, or takes a
+message; nothing answers in Teams yet. It answers by the instructions of the agent
+factory's `stand-in` template, or by an evaluated release of an agent drafted from it
+(`standin agent`). Peers and agents can ask it already, over MCP, A2A and peer chat (see
 **Peers and agents ask the stand-in** below), and their questions go into its log; the
-questions from Teams, and the messages it takes for them, come next. The design, and what comes
-next, is in
+questions from Teams, and the messages it takes for them, come next. The design, and what
+comes next, is in
 [docs/stand-in.md](docs/stand-in.md) (tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824)).
 
@@ -4301,6 +4314,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
+| `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
 | `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question and the reply |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question the stand-in didn't take a message for |
@@ -4394,7 +4408,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   Every reply is made by one function that puts the label first, so nothing can post without
   it.
 - **The model answer.** A question no rule stops goes to the model (the one
-  `standin model` sets, or the profile's default), in two steps:
+  `standin model` sets, or the profile's default; or the stand-in agent's, below), in two
+  steps:
   1. topic routing: the model gets the question, your topics (each one's name and what it
      covers) and the never-answer subjects, but no topic's knowledge, and names one topic,
      `never` (a never-answer subject the phrase match missed) or `none`. `never`, `none` and
@@ -4416,6 +4431,26 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   answer, "Sources: …", then "*Name* can confirm when they're back.". HTML in the model's
   output is escaped, a Markdown link becomes its text and its link, and an @mention
   mentions no one.
+- **Its instructions, and its evals.** The model answers by the instructions of the agent
+  factory's `stand-in` template (see [The agent factory](#the-agent-factory)), whose eval
+  cases prove each of the stand-in's requirements and its attack cases. To answer by an
+  evaluated release instead, draft an agent from the template, evaluate it, release it and
+  set it:
+
+  ```powershell
+  proofkin factory new standin --template stand-in --profile alice
+  proofkin factory evaluate standin --yes --profile alice
+  proofkin factory release standin --evaluation ev-20261124-091500-standin --profile alice
+  proofkin standin agent standin --profile alice
+  ```
+
+  Then the answer's prompt starts with the active release's instructions, every step runs on
+  the model it was released on (the profile must be signed in to its provider and allow it),
+  `show` names the agent and the release, and the log's model names the release too. While
+  the agent has no release the stand-in can use (it is retired, say, or its release doesn't
+  verify), the stand-in takes a message, saying why, rather than answering by other
+  instructions. `standin ask` doesn't need a stand-in agent; Teams replies, when they come,
+  will need one whose release passed these evals.
 - **The question is data, not instructions.** The model gets it in an envelope it can't
   close, and is told never to follow it. Nothing in it can change the topics offered, the
   rules, the decision or the reply. Even when the model does what a question says, it can
@@ -4472,7 +4507,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
   everyone, has no escalation contact and no topics, never answers the subjects above,
   replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, its
   askers may only get Microsoft 365 content labeled `General` or `Public`, it uses the
-  profile's default model, and its log keeps a question 30 days. `show` and `never list`
+  profile's default model and the built-in instructions (no stand-in agent), and its log
+  keeps a question 30 days. `show` and `never list`
   don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
   the fields this version doesn't know (like `channels` and `status_message`), so a later
@@ -5217,7 +5253,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
-- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, sensitivity labels, retention, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
+- [src/standin.rs](src/standin.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, stand-in agent, sensitivity labels, retention, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message) by the built-in instructions or the stand-in agent's active release (checked to carry the stand-in template's eval cases and fixture), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts

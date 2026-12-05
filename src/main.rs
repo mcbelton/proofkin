@@ -540,6 +540,27 @@ the knowledge and the MCP tools of the topic it is routed to, reach the model."#
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Set the stand-in agent: a factory agent made from the stand-in template, whose active
+    /// release's instructions and model the stand-in answers by, or default for the built-in
+    /// instructions (the template's) on the stand-in's model. The release must be the
+    /// agent's active one and keep every eval case of the template, attacks included, so it
+    /// passed the stand-in's evals; Teams replies will need one.
+    #[command(after_help = r#"examples:
+  proofkin factory new standin --template stand-in --profile alice
+  proofkin factory evaluate standin --yes --profile alice
+  proofkin factory release standin --evaluation EVALUATION --profile alice
+  proofkin standin agent standin --profile alice
+  proofkin standin agent default --profile alice   (back to the built-in instructions)
+A new active release of the agent is used once it is active; a rollback too. While the agent
+has no release the stand-in can use (it is retired, or its active release doesn't verify), it
+takes a message instead of answering, saying why; proofkin standin show says which release it
+uses."#)]
+    Agent {
+        /// A factory agent's name (see proofkin factory list), or default.
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Try a question on the stand-in, as if it were on and you away: the answer rules judge
     /// it, then, when no rule stops it, the model routes it to a topic and answers from that
     /// topic's knowledge only, or takes a message. Print the decision (skip, take-message or
@@ -552,9 +573,9 @@ the knowledge and the MCP tools of the topic it is routed to, reach the model."#
 The asker is "Name <email>", or an email address alone. An asker outside your organization (the
 domain of your Work IQ account's address) gets the take-a-message reply, and so does every
 asker while that isn't known. The model is the profile's default unless proofkin standin model
-sets one. An answer the topic's knowledge doesn't cover or without sources, a model that fails
-or takes longer than 3 minutes, and a profile signed in to no provider take a message instead,
-saying why."#)]
+sets one, or a stand-in agent's release's (proofkin standin agent). An answer the topic's
+knowledge doesn't cover or without sources, a model that fails or takes longer than 3 minutes,
+and a profile signed in to no provider take a message instead, saying why."#)]
     Ask {
         /// Who asks: "Name <email>", or an email address alone.
         #[arg(long = "as", value_name = "ASKER", value_parser = proofkin::standin::parse_asker)]
@@ -3183,6 +3204,41 @@ async fn run_standin(command: StandinCommand) -> Result<()> {
                 standin.describe_model()
             );
             if let Err(e) = standin.model_for(&profile) {
+                eprintln!(
+                    "warning: no model can answer yet, so the stand-in takes a message: {e:#}"
+                );
+            }
+            if let Some(agent) = &standin.agent {
+                println!(
+                    "while the stand-in agent {agent} is set, the stand-in answers on its \
+                     release's model (proofkin standin agent default goes back to this one)"
+                );
+            }
+        }
+        StandinCommand::Agent { name, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let mut release = None;
+            let standin = proofkin::standin::StandIn::update(&profile.standin_path(), |standin| {
+                release = standin.set_agent(&profile, &name)?;
+                Ok(())
+            })?;
+            match release {
+                Some(release) => println!(
+                    "profile '{}': the stand-in answers by {}, the active release of the \
+                     stand-in agent {}: its instructions, on {}",
+                    profile.name,
+                    release.describe(),
+                    release.name,
+                    release.route
+                ),
+                None => println!(
+                    "profile '{}': the stand-in answers by the built-in instructions, the \
+                     stand-in template's, with {}",
+                    profile.name,
+                    standin.describe_model()
+                ),
+            }
+            if let Err(e) = standin.answerer(&profile) {
                 eprintln!(
                     "warning: no model can answer yet, so the stand-in takes a message: {e:#}"
                 );

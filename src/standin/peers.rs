@@ -14,9 +14,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 
-use super::{
-    Asker, Asking, Decision, Judgment, MODEL_TIMEOUT, Owner, Question, StandIn, away, log,
-};
+use super::{Asker, Decision, Judgment, Owner, Question, StandIn, away, log};
 use crate::llm::Executor;
 use crate::profile::Profile;
 
@@ -205,17 +203,14 @@ pub async fn ask(
     let judged = if judged.decision != Decision::AnswerCandidate {
         judged
     } else {
-        let chosen = standin.model_for(profile).ok();
-        match (running, chosen) {
-            (Some(executor), Some((provider, model)))
-                if executor.providers().contains(&provider) =>
+        // What answers for the stand-in, as for every other question: a stand-in agent
+        // release's instructions and model, or the built-in instructions on the profile's
+        // model (see [`StandIn::answerer`]).
+        match (running, standin.answerer(profile).ok()) {
+            (Some(executor), Some(answerer))
+                if executor.providers().contains(&answerer.provider) =>
             {
-                let asking = Asking {
-                    executor,
-                    provider,
-                    model,
-                    timeout: MODEL_TIMEOUT,
-                };
+                let asking = answerer.asking(executor);
                 standin
                     .respond(profile, &owner, &question, judged, &asking)
                     .await

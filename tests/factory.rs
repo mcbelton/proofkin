@@ -283,6 +283,42 @@ fn a_draft_from_a_template_has_the_files_its_cases_work_on() {
     assert!(main.contains("https://api.example.test/rates"), "{main}");
 }
 
+/// The stand-in template is listed, read-only with its cases, and a draft from it brings the
+/// knowledge its cases answer from and passes `check` unchanged.
+#[test]
+fn the_stand_in_template_is_listed_and_a_draft_from_it_passes_check() {
+    let home = Home::new();
+    let templates = home.ok(&["templates"]);
+    let standin = templates
+        .lines()
+        .find(|line| line.trim_start().starts_with("stand-in "))
+        .expect(&templates);
+    let purpose = "Answers questions people ask its owner";
+    for part in ["read-only", " 15  ", purpose] {
+        assert!(standin.contains(part), "{part:?} isn't in: {standin}");
+    }
+
+    let out = home.ok(&[
+        "new",
+        "standin",
+        "--template",
+        "stand-in",
+        "--profile",
+        "alice",
+    ]);
+    assert!(
+        out.contains("(drafted from template stand-in, 1 fixture): no problems"),
+        "{out}"
+    );
+    let knowledge = home
+        .path()
+        .join("profiles/alice/factory/agents/standin/fixtures/knowledge.md");
+    let knowledge = std::fs::read_to_string(knowledge).unwrap();
+    assert!(knowledge.contains("Note for the stand-in"), "{knowledge}");
+    let out = home.ok(&["check", "standin", "--profile", "alice"]);
+    assert!(out.contains("standin: no problems"), "{out}");
+}
+
 #[test]
 fn edits_are_checked_when_saved_and_kept_with_their_problems() {
     let home = Home::new();
