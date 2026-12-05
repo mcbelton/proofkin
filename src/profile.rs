@@ -422,6 +422,39 @@ pub struct InstanceLock {
     _file: std::fs::File,
 }
 
+/// The process that took a profile's [`InstanceLock`], as it recorded itself: its ID, and
+/// when it started (seconds since the Unix epoch, as the system reports it), which tells
+/// it from a later process given the same ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceProcess {
+    pub pid: u32,
+    pub started: u64,
+}
+
+impl InstanceProcess {
+    /// This process, or None when the system doesn't say when it started.
+    pub fn current() -> Option<Self> {
+        Self::of(std::process::id())
+    }
+
+    /// Process `pid` while it runs, or None when the system doesn't say when it started.
+    pub(crate) fn of(pid: u32) -> Option<Self> {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new().ok()?;
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        let started = system.process(pid)?.start_time();
+        (started != 0).then_some(Self {
+            pid: pid.as_u32(),
+            started,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub name: String,
@@ -1285,7 +1318,12 @@ impl Profile {
         self.dir.join("agent.lock")
     }
 
-    /// Takes this profile's [`InstanceLock`]; fails while an agent runs with it.
+    fn instance_process_path(&self) -> PathBuf {
+        self.dir.join("agent.pid")
+    }
+
+    /// Takes this profile's [`InstanceLock`]; fails while an agent runs with it. The
+    /// process that takes it records itself (see [`Self::instance_process`]).
     pub fn lock_instance(&self) -> Result<InstanceLock> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
@@ -1296,7 +1334,18 @@ impl Profile {
             .open(self.instance_lock_path())
             .with_context(|| format!("opening {}", self.instance_lock_path().display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(InstanceLock { _file: file }),
+            Ok(()) => {
+                // Without the record, the owner's agent can't take this one over (see
+                // `instance_process`), but it runs all the same.
+                if let Some(json) =
+                    InstanceProcess::current().and_then(|me| serde_json::to_vec(&me).ok())
+                    && let Err(error) =
+                        crate::store::write_atomic(&self.instance_process_path(), &json)
+                {
+                    eprintln!("could not record this agent's process: {error:#}");
+                }
+                Ok(InstanceLock { _file: file })
+            }
             Err(std::fs::TryLockError::WouldBlock) => bail!(
                 "profile '{}' is already running in another proofkin agent",
                 self.name
@@ -1305,6 +1354,14 @@ impl Profile {
                 Err(e).with_context(|| format!("locking profile '{}'", self.name))
             }
         }
+    }
+
+    /// The process that last took this profile's instance lock, as it recorded itself.
+    /// It may have ended since, and its ID gone to another process: check that one
+    /// with that ID started when it says before acting on it.
+    pub fn instance_process(&self) -> Option<InstanceProcess> {
+        let json = std::fs::read(self.instance_process_path()).ok()?;
+        serde_json::from_slice(&json).ok()
     }
 
     /// Whether an agent runs with this profile now, in any process.

@@ -1,7 +1,9 @@
 name: release
 
 # Builds Proofkin for Windows, Linux and macOS and publishes the archives as a
-# GitHub release. Triggered by pushing a version tag, e.g. `git tag v0.1.0 && git push --tags`.
+# GitHub release, with each Windows build's proofkin.pdb in an archive of its own
+# (proofkin-<target>-symbols.zip). Triggered by pushing a version tag, e.g.
+# `git tag v0.1.0 && git push --tags`.
 on:
   push:
     tags: ["v*"]
@@ -38,7 +40,19 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
 
-      - name: Build
+      # Keep line tables instead of stripping them, so that the build also writes proofkin.pdb
+      # (function names and lines) for stacks from a dump of a hung agent: see the README's
+      # Troubleshooting. The optimization level is the same.
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        env:
+          PROOFKIN_RELEASE_REPO: ${{ github.repository }}
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build (Linux/macOS)
+        if: runner.os != 'Windows'
         env:
           PROOFKIN_RELEASE_REPO: ${{ github.repository }}
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -48,9 +62,13 @@ jobs:
         shell: pwsh
         run: |
           $name = "proofkin-${{ matrix.target }}"
+          $built = "target/${{ matrix.target }}/release"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/proofkin.exe, README.md, LICENSE-MIT, LICENSE-APACHE $name
+          Copy-Item "$built/proofkin.exe", README.md, LICENSE-MIT, LICENSE-APACHE $name
           Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
+          # The symbols in an archive of their own, which the installers and --upgrade never take.
+          if (-not (Test-Path "$built/proofkin.pdb")) { throw "the release build wrote no proofkin.pdb" }
+          Compress-Archive -Path "$built/proofkin.pdb" -DestinationPath "$name-symbols.zip"
 
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'
@@ -63,7 +81,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: proofkin-${{ matrix.target }}
-          path: proofkin-${{ matrix.target }}.*
+          path: |
+            proofkin-${{ matrix.target }}.*
+            proofkin-${{ matrix.target }}-symbols.zip
 
   publish:
     needs: build
@@ -77,6 +97,7 @@ jobs:
           merge-multiple: true
       - name: Write SHA256SUMS
         run: |
+          # Every archive, the symbols archives too.
           (cd dist && sha256sum proofkin-*) > dist/SHA256SUMS
           sha256sum install.ps1 install.sh >> dist/SHA256SUMS
       - name: Create release

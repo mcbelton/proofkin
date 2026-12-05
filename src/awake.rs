@@ -17,8 +17,9 @@ const TICK: Duration = Duration::from_secs(10);
 /// run a little late). A tick that ends later than that was suspended.
 const LATE: Duration = Duration::from_secs(15);
 
-/// The awake time a tick that was to last `asked`, and lasted `took`, counts.
-fn counted(asked: Duration, took: Duration) -> Duration {
+/// The awake time a tick that was to last `asked`, and lasted `took`, counts. The runtime
+/// watchdog ([`crate::watchdog`]) counts its checks so too.
+pub(crate) fn counted(asked: Duration, took: Duration) -> Duration {
     if took > asked + LATE {
         Duration::ZERO
     } else {

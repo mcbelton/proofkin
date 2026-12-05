@@ -57,8 +57,12 @@ fn archive_name() -> String {
     format!("proofkin-{TARGET}.{extension}")
 }
 
-#[cfg(windows)]
-fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+/// The symbols archive a release publishes beside a Windows build's archive.
+fn symbols_name() -> String {
+    format!("proofkin-{TARGET}-symbols.zip")
+}
+
+fn pack_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -67,6 +71,11 @@ fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
         zip.write_all(data).unwrap();
     }
     zip.finish().unwrap().into_inner()
+}
+
+#[cfg(windows)]
+fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pack_zip(entries)
 }
 
 #[cfg(unix)]
@@ -92,6 +101,8 @@ struct Release {
     tag: &'static str,
     download_status: StatusCode,
     archive: Option<Vec<u8>>,
+    /// The build's symbols archive, listed before `archive`.
+    symbols: Option<Vec<u8>>,
     sums: Option<Vec<u8>>,
 }
 
@@ -124,7 +135,22 @@ impl Release {
             tag: "v0.0.2",
             download_status: StatusCode::OK,
             archive: Some(archive),
+            symbols: None,
             sums: Some(sums),
+        }
+    }
+
+    /// The same release with the build's symbols archive (its `proofkin.pdb`) too, as
+    /// releases publish for Windows builds: first in the assets and in SHA256SUMS.
+    fn with_symbols(self) -> Self {
+        let symbols = pack_zip(&[("proofkin.pdb", b"the new binary's symbols")]);
+        let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&symbols));
+        let mut sums = format!("{hash}  {}\n", symbols_name()).into_bytes();
+        sums.extend_from_slice(self.sums.as_deref().unwrap_or_default());
+        Self {
+            symbols: Some(symbols),
+            sums: Some(sums),
+            ..self
         }
     }
 
@@ -325,6 +351,9 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
                     "browser_download_url": server.api.join(path).unwrap().as_str(),
                 }));
             };
+            if release.symbols.is_some() {
+                asset(&symbols_name(), "symbols");
+            }
             if release.archive.is_some() {
                 asset(&archive_name(), "archive");
             }
@@ -348,6 +377,7 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
             server.release.archive.clone().unwrap(),
         )
             .into_response(),
+        "/symbols" => server.release.symbols.clone().unwrap().into_response(),
         "/SHA256SUMS" => {
             // A transfer without a Content-Length must still respect the body limit.
             let chunk = Ok::<_, Infallible>(server.release.sums.clone().unwrap());
@@ -1234,6 +1264,49 @@ async fn missing_assets_are_reported_before_any_download() {
         assert_eq!(github.paths(), [LATEST]);
         assert_only_binary(&exe, OLD);
     }
+}
+
+#[tokio::test]
+async fn upgrade_picks_the_binary_archive_never_the_symbols_one() {
+    // The release lists the symbols archive first, in its assets and in SHA256SUMS: the
+    // upgrade downloads and checks the binary archive alone.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default().with_symbols()).await;
+    let result = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, read_fake_version)
+        .await
+        .unwrap();
+    assert!(
+        result.starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_only_binary(&exe, NEW);
+    github.assert_requests(&[
+        (LATEST, None),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+    ]);
+
+    // Nor does the symbols archive stand in for a missing binary archive.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release {
+        archive: None,
+        ..Release::default().with_symbols()
+    })
+    .await;
+    let error = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, unexpected_try)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("v0.0.2 has no build for {TARGET}")
+    );
+    assert_eq!(github.paths(), [LATEST]);
+    assert_only_binary(&exe, OLD);
 }
 
 #[tokio::test]

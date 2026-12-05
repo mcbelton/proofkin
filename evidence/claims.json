@@ -4,7 +4,7 @@
     {
       "id": "UPG-1",
       "area": "install",
-      "claim": "The command line can replace a release-built Proofkin with the latest or a named release. It verifies the platform archive against SHA256SUMS, tries the new binary before replacing the old one, asks running sign-in service agents to restart when idle, and tells the owner which other agents need a manual restart. Source builds are not replaced. The release lookup for command-line and peer upgrades uses GH_TOKEN or GITHUB_TOKEN when set, without sending it to asset downloads. When GitHub's limit without a token is used up, it asks the GitHub CLI on PATH for its sign-in (gh auth token, without input, for at most 10 seconds), looks the release up once more with that token alone and says so in the result; it never asks with GH_TOKEN or GITHUB_TOKEN set or when the lookup without a token works. No release token shows in an error. It explains exhausted limits (with the local reset time when available) and rejected tokens, including the GitHub CLI's, without replacing the binary, suggests gh auth login or GH_TOKEN when there is no GitHub CLI sign-in, and the peer's reason reaches the boss's feed.",
+      "claim": "The command line can replace a release-built Proofkin with the latest or a named release. It verifies the platform archive against SHA256SUMS, tries the new binary before replacing the old one, asks running sign-in service agents to restart when idle, and tells the owner which other agents need a manual restart. It downloads only the platform's binary archive (proofkin-<target>.zip or .tar.gz), checked against its own SHA256SUMS line, never the symbols archive a Windows release lists beside it (proofkin-<target>-symbols.zip), not even when the binary archive is missing. Source builds are not replaced. The release lookup for command-line and peer upgrades uses GH_TOKEN or GITHUB_TOKEN when set, without sending it to asset downloads. When GitHub's limit without a token is used up, it asks the GitHub CLI on PATH for its sign-in (gh auth token, without input, for at most 10 seconds), looks the release up once more with that token alone and says so in the result; it never asks with GH_TOKEN or GITHUB_TOKEN set or when the lookup without a token works. No release token shows in an error. It explains exhausted limits (with the local reset time when available) and rejected tokens, including the GitHub CLI's, without replacing the binary, suggests gh auth login or GH_TOKEN when there is no GitHub CLI sign-in, and the peer's reason reaches the boss's feed.",
       "tests": [
         "bin::upgrade_accepts_an_optional_version_and_update_alias",
         "bin::upgrade_rejects_subcommands_and_agent_flags",
@@ -14,6 +14,7 @@
         "upgrade::named_versions_lookup_the_same_tag_and_allow_a_downgrade",
         "upgrade::checksum_mismatch_leaves_the_binary_untouched",
         "upgrade::missing_assets_are_reported_before_any_download",
+        "upgrade::upgrade_picks_the_binary_archive_never_the_symbols_one",
         "upgrade::bad_release_statuses_and_tags_do_not_start_downloads",
         "upgrade::only_the_release_lookup_sends_the_token",
         "upgrade::rate_limited_lookups_report_the_local_reset_without_downloading",
@@ -583,6 +584,22 @@
         "worker1's agent started its digital worker helper",
         "digital worker ran boss's task on its owner's account",
         "stopping worker1 stopped its digital worker, which was then deleted and left worker1's allowlist"
+      ]
+    },
+    {
+      "id": "DW-4",
+      "area": "digital workers",
+      "claim": "Digital workers stay under their owner's supervision (issue #855). A worker its owner's agent runs reads its input from the start and stops once that agent stops or ends, even killed, which closes that input; one still running 30 s after its input closed ends itself. One that stops on its own starts again after a wait: 5 s after its first stop, doubling with each stop that follows up to 5 minutes, and 5 s again after a run of 10 minutes, so one that keeps failing never restarts in a tight loop. The feed and the Digital workers list say when it starts again; stopping it, or taking it offline, keeps it stopped. A worker that starts with its owner, found running in a process its owner's agent didn't start, is left there if it connects to that agent within 60 s, and started by that agent if it stops there meanwhile; otherwise that process and those it started are ended, only while it is still the process that recorded itself in the worker's profile, and the owner's agent starts the worker itself, supervised. The feed says which.",
+      "tests": [
+        "lib::workers::a_worker_ends_itself_a_grace_after_its_owners_input_closes",
+        "lib::workers::restart_waits_start_over_after_a_long_run",
+        "lib::workers::a_process_is_ended_only_while_it_is_the_one_that_recorded_itself",
+        "workers::a_digital_worker_stops_once_its_owners_agent_is_killed",
+        "workers::a_digital_worker_started_by_hand_keeps_running_without_input",
+        "workers::a_worker_found_running_outside_unconnected_is_ended_there_and_started_here",
+        "workers::a_worker_found_running_outside_and_connected_is_left_there",
+        "workers::a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_stopped",
+        "workers::owners_create_start_stop_and_delete_digital_workers_from_the_web_ui"
       ]
     },
     {
@@ -2565,6 +2582,15 @@
       ]
     },
     {
+      "id": "UI-10",
+      "area": "web ui",
+      "claim": "A page's live streams (/api/events, and the private chat's /api/private-chat/events) go on past what a page too slow to keep up missed, and end once their channel closes rather than waiting on it again (issue #855): /api/events leaves out what the page missed and sends the rest; the private chat's sends a refresh event, so the page reads the history again, then the rest.",
+      "tests": [
+        "lib::ui::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
+        "lib::ui::chat::the_chat_stream_tells_a_slow_page_to_catch_up_and_ends_when_its_channel_closes"
+      ]
+    },
+    {
       "id": "SQD-5",
       "area": "squads",
       "claim": "A task on its own can go to a squad (the web UI's Run on lists squads with an online member serving the provider, /delegate <provider>@#squad, the MCP and A2A delegate with peer #squad): its least busy member that can run it, as a plan step on the squad would, moving to another member while one turns it down or goes away before running it; its card names the member and the squad. A squad that doesn't exist, or that no member can run the task for, is refused with the reason.",
@@ -2868,6 +2894,17 @@
       "claim": "The Health card's summary counts evidence runs as passed, failed and without claims (a run without claims proves nothing, so it neither passed nor failed), leaves out counts that are zero, and shows times as durations.",
       "tests": [
         "ui::ui_shows_health_knowledge_and_fills_in_playbooks"
+      ]
+    },
+    {
+      "id": "OPS-7",
+      "area": "operations",
+      "claim": "Every agent process, the boss included, watches its tokio runtime (src/watchdog.rs; issue #855): a task on the runtime beats every second, and a watchdog on its own OS thread, which needs neither the runtime nor a lock the runtime's tasks take, checks the beats every second. When they haven't moved for 30 s of awake time, it writes once to stderr that the runtime stalled, for how long and since when (the last beat it saw); when they move again, it writes that the runtime recovered and how long the stall lasted. It counts awake time as the waits do (NET-8): a check that ends more than 15 s later than asked for counts nothing, so standby, or a clock that jumps by hours, isn't a stall. Beats that move, even late, are never reported.",
+      "tests": [
+        "lib::watchdog::a_stall_is_reported_after_30_s_of_awake_time_and_not_before",
+        "lib::watchdog::time_in_standby_doesnt_count_toward_a_stall",
+        "lib::watchdog::the_recovery_is_reported_once_with_how_long_the_stall_lasted",
+        "lib::watchdog::nothing_is_reported_while_the_heartbeat_moves"
       ]
     },
     {
