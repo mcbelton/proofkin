@@ -1481,17 +1481,16 @@ pub struct Judgment {
     pub reply: Option<Reply>,
 }
 
-/// The label of another stand-in that `text` carries, if any: a line that ends with `(AI)`
-/// after trimming, or that starts with such a label and a colon, as the stand-in's own replies
-/// do (see [`StandIn::reply`]).
+/// The label of another stand-in at the start of `text`, if any. On the first non-empty line,
+/// the label ends with `(AI)` after trimming and is either the entire line or followed by
+/// a colon (see [`StandIn::reply`]). A custom label can itself contain colons.
 pub fn stand_in_label(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| {
-        let before_colons = line.match_indices(':').map(move |(at, _)| &line[..at]);
-        std::iter::once(line)
-            .chain(before_colons)
-            .map(str::trim)
-            .find(|label| says_ai(label))
-    })
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let before_colons = line.match_indices(':').map(|(at, _)| &line[..at]);
+    std::iter::once(line)
+        .chain(before_colons)
+        .map(str::trim_end)
+        .find(|label| says_ai(label))
 }
 
 /// Whether `text` mentions `subject`, as the never-answer rule matches subjects: the
@@ -1554,7 +1553,7 @@ impl StandIn {
     /// without any model; the first one that stops it decides it:
     ///
     /// 1. the stand-in is off, or the owner isn't away: skip;
-    /// 2. the asker is the owner, a bot, or another stand-in (the question carries a label
+    /// 2. the asker is the owner, a bot, or another stand-in (the question starts with a label
     ///    that ends with `(AI)`, see [`stand_in_label`]): skip;
     /// 3. the asker is on the deny list: skip;
     /// 4. a limit is reached, counting the replies in `posted`: the question has a reply
@@ -3466,10 +3465,10 @@ mod tests {
     }
 
     /// Rule 2: the owner (by any of their addresses or Teams user IDs, in any case), a bot and
-    /// another stand-in get no reply. Another stand-in's question carries a label that ends
-    /// with "(AI)" after trimming, on a line of its own or before a colon, as the stand-in's
-    /// own replies carry theirs; "(AI)" elsewhere, or in another case, isn't a label. Rule 2
-    /// wins over the deny list, the limits and the never-answer subjects.
+    /// another stand-in get no reply. Another stand-in's message starts with a label that ends
+    /// with "(AI)" after trimming, on a line of its own or before a colon. "(AI)" elsewhere,
+    /// or in another case, isn't a label. Rule 2 wins over the deny list, the limits and the
+    /// never-answer subjects.
     #[test]
     fn rule_2_skips_the_owner_bots_and_other_stand_ins() {
         use Decision::{AnswerCandidate, Skip};
@@ -3526,7 +3525,10 @@ mod tests {
                 "Team: Bob's helper (AI)  : When does the payments release ship?",
                 "Team: Bob's helper (AI)",
             ),
-            ("Thanks!\n  Dan's assistant (AI)  ", "Dan's assistant (AI)"),
+            (
+                "\n  \n  Dan's assistant (AI)  : Thanks!",
+                "Dan's assistant (AI)",
+            ),
         ] {
             let why =
                 format!("the question comes from another stand-in: it carries the label {label:?}");
@@ -3537,6 +3539,9 @@ mod tests {
             "Bob's stand-in (ai): Bob is out.",
             "Ask the AI: when does the payments release ship?",
             "Bob's stand-in (AI) says the payments release ships today",
+            "Thanks!\n  Dan's assistant (AI)  ",
+            "Any update on the release?\nQuick question about Fabric (AI)",
+            "Any update on the release?\nFabric (AI): Who owns the rollout?",
         ] {
             let judged = judge(&asked(text));
             assert_eq!(judged.decision, AnswerCandidate, "{text}: {judged:?}");

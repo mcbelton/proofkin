@@ -544,7 +544,7 @@ The first rule that stops a question decides it, and the model never sees that q
 | Order | It stops the question when | Decision |
 | --- | --- | --- |
 | 1 | The stand-in is off, or the owner isn't away. The owner is away when `away` is `on`, or `auto` while the Outlook automatic replies are on (always, or within their schedule). | `skip` |
-| 2 | The asker is the owner, a bot or another stand-in (recognized by a reply label that ends with `(AI)` after trimming: a line of its message, or the start of a line up to a colon, as replies begin). | `skip` |
+| 2 | The asker is the owner, a bot or another stand-in (recognized by a reply label ending with `(AI)` after trimming: the entire first non-empty line, or a label followed by a colon on that line). | `skip` |
 | 3 | The asker is on the deny list (`audience.deny[]`). | `skip` |
 | 4 | A limit is reached: the question already has a reply (one reply per question), the chat is in its cooldown (10 minutes by default), or the asker, a peer included, has had the daily limit of replies (5 by default) in the 24 hours before the question. | `skip`, because a take-a-message reply is a reply too |
 | 5 | The question matches a never-answer subject (`never[]`): a case-insensitive phrase match, before the model. The subject's words, in order, are whole words of the question, so `health` matches "Is *Name*'s health okay?" but not "Is the healthcheck green?". | `take-message` |
