@@ -495,7 +495,7 @@ impl Usage {
 }
 
 /// `n` with its thousands separated by commas.
-fn thousands(n: u64) -> String {
+pub(crate) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

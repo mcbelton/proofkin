@@ -3218,6 +3218,7 @@ async function submitSchedule(e) {
 async function openRun(id) {
   try {
     const run = await api(`/api/runs/${encodeURIComponent(id)}`);
+    hideTopicDelete();
     $("#run-h").textContent = `Evidence run ${id}`;
     $("#run-download").hidden = false;
     $("#run-download").onclick = (e) => downloadRun(id, e.currentTarget);
@@ -4390,16 +4391,18 @@ async function loadOps() {
   kb.replaceChildren(...(ops.knowledge.length ? ops.knowledge.map((k) => {
     // Imported from Microsoft 365: its labels decide which peers it may go to.
     const origin = knowledgeOrigin(k.workiq);
+    const cut = k.cut && !k.tsg;
     return el("li", {},
       el("button", {
         type: "button", class: "run-open", onclick: () => openTopic(k.name),
-        "aria-label": `Open knowledge topic ${k.name}${origin ? ` (${origin.text})` : ""}`,
+        "aria-label": `Open knowledge topic ${k.name}${origin ? ` (${origin.text})` : ""}${cut ? ", cut to fit the size kept" : ""}`,
       },
       el("span", { class: "task-title", text: k.name }),
       el("span", { class: "kb-facts" },
         origin ? el("span", { class: "muted small kb-origin", title: origin.title, text: origin.text }) : null,
         k.tsg ? el("span", { class: `badge ${k.tsg.status === "active" ? "ok" : "neutral"}`, text: `TSG · ${k.tsg.status}` })
-          : el("span", { class: "muted small", text: `${k.chars} chars` }))));
+          : el("span", { class: "muted small", text: `${k.chars} chars` }),
+        cut ? el("span", { class: "badge cut", title: "Cut at import to stay within the size kept: the topic ends with a line saying where and about how much wasn't kept.", text: "cut" }) : null)));
   }) :
     [el("li", { class: "empty" }, "Nothing yet. Try the ", el("strong", { text: "discover" }), " playbook on an existing project.")]));
 }
@@ -4514,6 +4517,8 @@ async function submitMonitor(e) {
 // Whether the last import from Microsoft 365 worked: the dialog then opens empty, else with
 // what was typed.
 let kbImported = false;
+// The import dialog's fields that say they are invalid until the owner changes them.
+const KB_IMPORT_FIELDS = ["#kb-import-topic", "#kb-import-query", "#kb-import-chars", "#kb-import-results"];
 
 /** The import's sources, as a step's workiq= takes them: all of Microsoft 365 (the default),
  * or some of it. */
@@ -4538,13 +4543,25 @@ function openKbImport() {
   $("#kb-import-result").replaceChildren();
   $("#kb-import-error").textContent = "";
   $("#kb-import-cancel").textContent = "Cancel";
-  for (const id of ["#kb-import-topic", "#kb-import-query"]) $(id).removeAttribute("aria-invalid");
+  for (const id of KB_IMPORT_FIELDS) $(id).removeAttribute("aria-invalid");
   $("#kb-import-dialog").showModal();
   $("#kb-import-topic").focus();
 }
 
+/** What the import says beyond its counts: the less relevant results left out as asked, and
+ * where the text was cut to stay within the size kept. */
+function kbImportNotes(res) {
+  const notes = [];
+  if (res.not_asked) {
+    notes.push(`${res.not_asked} less relevant result${res.not_asked === 1 ? " was" : "s were"} left out, as you asked.`);
+  }
+  if (res.cut) notes.push(res.cut);
+  return notes.join(" ");
+}
+
 /** Imports what Work IQ finds in Microsoft 365 as a knowledge topic, marked with where it came
- * from, and says how many results were kept, with their labels, and withheld. */
+ * from, and says how many results were kept, with their labels, and withheld, and where the
+ * text was cut to stay within the size kept. */
 async function submitKbImport(e) {
   e.preventDefault();
   const button = $("#kb-import-submit");
@@ -4554,15 +4571,18 @@ async function submitKbImport(e) {
   const result = $("#kb-import-result");
   const topicInput = $("#kb-import-topic");
   const queryInput = $("#kb-import-query");
+  const charsInput = $("#kb-import-chars");
+  const resultsInput = $("#kb-import-results");
   kbImported = false;
   error.textContent = "";
   result.replaceChildren();
-  topicInput.removeAttribute("aria-invalid");
-  queryInput.removeAttribute("aria-invalid");
+  for (const id of KB_IMPORT_FIELDS) $(id).removeAttribute("aria-invalid");
   const topic = topicInput.value.trim();
   const query = queryInput.value.trim();
   const from = [...$("#kb-import-sources").querySelectorAll("input:checked")].map((b) => b.value);
   const replace = $("#kb-import-replace").checked;
+  const chars = charsInput.value.trim();
+  const results = resultsInput.value.trim();
   const refuse = (input, text, invalid = true) => {
     error.textContent = text;
     if (invalid) input.setAttribute("aria-invalid", "true");
@@ -4584,24 +4604,36 @@ async function submitKbImport(e) {
     refuse($("#kb-import-sources input"), "Check where to look: all of your Microsoft 365, or some of it.", false);
     return;
   }
+  if (!/^\d+$/.test(chars) || Number(chars) < 1000 || Number(chars) > 64000) {
+    refuse(charsInput, "Keep from 1,000 to 64,000 characters (16,000 by default).");
+    return;
+  }
+  if (results && (!/^\d+$/.test(results) || Number(results) < 1)) {
+    refuse(resultsInput, "Ask for at least 1 result, or leave it empty to keep all that fit.");
+    return;
+  }
   button.disabled = true;
   button.textContent = "Importing…";
   let imported = false;
   try {
     const res = await api("/api/kb/import/workiq", {
       method: "POST",
-      body: JSON.stringify({ topic, query, from: from.join(","), replace }),
+      body: JSON.stringify({
+        topic, query, from: from.join(","), replace,
+        max_chars: Number(chars), max_results: results ? Number(results) : null,
+      }),
     });
     imported = true;
     kbImported = true;
     const counts = workiqCounts(res.kept, res.labels, res.withheld);
     const fallback = res.fallback_note ? ` ${res.fallback_note}` : "";
+    const notes = kbImportNotes(res);
     if (dialog.open) {
       result.replaceChildren(el("strong", { text: `Imported ${res.topic}` }), `: ${counts}.${fallback} Plan steps use it with `,
-        el("span", { class: "mono", text: `context=${res.topic}` }), ".");
+        el("span", { class: "mono", text: `context=${res.topic}` }), ".", notes ? ` ${notes}` : "");
       $("#kb-import-cancel").textContent = "Close";
     } else {
-      toast(`Imported ${res.topic} from Microsoft 365: ${counts}${fallback ? `.${fallback}` : ""}`);
+      toast(`Imported ${res.topic} from Microsoft 365: ${counts}${fallback || notes ? `.${fallback}` : ""}${notes ? ` ${notes}` : ""}`);
     }
     await loadOps().catch((err) => toast(err.message, "error"));
   } catch (err) {
@@ -4631,6 +4663,7 @@ async function loadSkills() {
 
 /** The run dialog showing other content (a skill or a topic): nothing of a run stays. */
 function runDialogFor(title) {
+  hideTopicDelete();
   $("#run-h").textContent = title;
   $("#run-verdict").textContent = "";
   $("#run-resume").hidden = true;
@@ -4677,6 +4710,8 @@ function showPlanLessons(report, lessons) {
       remove.textContent = "Deleting…";
       try {
         await api(`/api/kb/plan-lessons/${encodeURIComponent(lesson.id)}`, { method: "DELETE" });
+        // Delete topic says how many lessons are left.
+        if (lessons.includes(lesson)) lessons.splice(lessons.indexOf(lesson), 1);
         if (report.contains(row)) {
           row.remove();
           empty.hidden = list.childElementCount > 0;
@@ -4702,11 +4737,89 @@ async function openTopic(topic) {
     runDialogFor(`Knowledge: ${topic}`);
     if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
     else $("#run-report").replaceChildren(markdownShown.topic(res.text));
+    shownTopic = topic;
+    const remove = $("#run-delete-topic");
+    remove.hidden = false;
+    remove.onclick = () => deleteTopic(topic, res, remove);
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+// The knowledge topic the run dialog shows, which its Delete topic deletes (null: none).
+let shownTopic = null;
+
+/** Hides Delete topic and its error: the run dialog shows no knowledge topic now. */
+function hideTopicDelete() {
+  shownTopic = null;
+  const remove = $("#run-delete-topic");
+  remove.hidden = true;
+  remove.disabled = false;
+  remove.textContent = "Delete topic";
+  remove.onclick = null;
+  $("#run-delete-error").textContent = "";
+}
+
+/** What deleting the knowledge topic `topic` loses, for its confirmation (`res`: what
+ * GET /api/kb/{topic} answered): its size, and the stand-in topics that answer from it,
+ * saying which of them then only take messages until they are changed. */
+function topicDeleteText(topic, res) {
+  const size = res.lessons ? nOf(res.lessons.length, "planning lesson") : nOf(res.chars, "character");
+  const tsg = (state.knowledge ?? []).find((k) => k.name === topic)?.tsg;
+  const said = [`It holds ${size}, deleted for good: plan steps and agents no longer get it as knowledge${tsg ? ", and monitors no longer fix incidents with it" : ""}. Run reports stay as they were.`];
+  const names = (topics) => andList.format(topics.map((t) => t.name));
+  const silenced = res.standin.filter((t) => t.takes_messages);
+  const kept = res.standin.filter((t) => !t.takes_messages);
+  if (silenced.length === 1) said.push(`The stand-in topic ${names(silenced)} answers from it and has nothing else to answer from: it then only takes messages until you change it.`);
+  else if (silenced.length) said.push(`The stand-in topics ${names(silenced)} answer from it and have nothing else to answer from: they then only take messages until you change them.`);
+  if (kept.length === 1) said.push(`The stand-in topic ${names(kept)} also answers from it, and keeps answering from the rest of what it has.`);
+  else if (kept.length) said.push(`The stand-in topics ${names(kept)} also answer from it, and keep answering from the rest of what they have.`);
+  if (res.standin_error) said.push(`Which stand-in topics answer from it isn't known: ${res.standin_error}.`);
+  return said.join(" ");
+}
+
+/** Deletes the knowledge topic `topic` the run dialog shows (`res`: what it read), as
+ * proofkin kb remove does, once confirmed. The dialog closes and the knowledge list redraws
+ * without it, with focus on the panel's Import button; an error shows in the dialog, in the
+ * server's words. */
+async function deleteTopic(topic, res, button) {
+  if (button.disabled) return;
+  if (!(await confirmDialog({
+    title: `Delete topic ${topic}?`, body: topicDeleteText(topic, res), confirm: "Delete topic", danger: true,
+  }))) return;
+  const error = $("#run-delete-error");
+  const dialog = $("#run-dialog");
+  error.textContent = "";
+  button.disabled = true;
+  button.textContent = "Deleting…";
+  let done;
+  try {
+    done = await api(`/api/kb/${encodeURIComponent(topic)}`, { method: "DELETE" });
+  } catch (err) {
+    if (shownTopic !== topic) return toast(err.message, "error");
+    button.disabled = false;
+    button.textContent = "Delete topic";
+    if (!dialog.open) return toast(err.message, "error");
+    error.textContent = err.message;
+    button.focus();
+    return;
+  }
+  // Closed while it ran: focus stays where it went.
+  const refocus = shownTopic === topic && dialog.open;
+  if (shownTopic === topic) {
+    if (dialog.open) dialog.close();
+    hideTopicDelete();
+  }
+  const silenced = done.standin.filter((t) => t.takes_messages).map((t) => t.name);
+  const one = silenced.length === 1;
+  toast(silenced.length
+    ? `Deleted topic ${topic}: the stand-in topic${one ? "" : "s"} ${andList.format(silenced)} only take${one ? "s" : ""} messages until you change ${one ? "it" : "them"}`
+    : `Deleted topic ${topic}`);
+  if (typeof loadStandin === "function") loadStandin().catch(() => {});
+  await loadOps().catch((err) => toast(err.message, "error"));
+  if (refocus) $("#kb-import-btn").focus();
 }
 
 // ---------- GitHub ----------
@@ -6933,7 +7046,7 @@ function init() {
   $("#kb-import-cancel").addEventListener("click", () => $("#kb-import-dialog").close());
   $("#kb-import-dialog").addEventListener("close", () => $("#kb-import-btn").focus());
   $("#kb-import-sources").addEventListener("change", onKbImportSource);
-  for (const id of ["#kb-import-topic", "#kb-import-query"]) {
+  for (const id of KB_IMPORT_FIELDS) {
     $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   }
   $("#pr-form").addEventListener("submit", submitPr);

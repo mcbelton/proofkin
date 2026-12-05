@@ -13064,6 +13064,186 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
     agent.shutdown().await;
 }
 
+/// The knowledge list's entry for `name` in the ops view.
+async fn listed_topic(port: u16, token: &str, name: &str) -> Value {
+    let ops = call_ui(port, Some(token), "GET", "/api/ops", Value::Null)
+        .await
+        .json();
+    ops["knowledge"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("the knowledge list has no {name}: {ops}"))
+}
+
+/// An import from Microsoft 365 keeps readable text (people as "Name <email>", no JSON
+/// escapes or Markdown escapes), and says when it cut it: the topic ends with a line saying
+/// where and about how much wasn't kept, the import's answer says so with what to do, and the
+/// knowledge list marks the topic cut. Keeping 64,000 characters keeps it whole, asking for
+/// 1 result keeps the most relevant one, and sizes out of bounds are refused in plain words
+/// before anything is searched.
+#[tokio::test]
+async fn importing_from_microsoft_365_says_where_it_cut_and_keeps_more_or_fewer_when_asked() {
+    let home = tempfile::tempdir().unwrap();
+    let escaped = concat!(
+        "**Organizer:** {\"emailAddress\":{\"name\":\"Ada Lovelace\",",
+        "\"address\":\"ada@contoso.example\"}}\n",
+        "**Location:** null\n",
+        "\\u003CPerson\\u003EAda Lovelace\\u003C/Person\\u003E moved the launch \\[to May\\].",
+    );
+    let (profile, agent, port, token) = ui_with_work_results(
+        home.path(),
+        vec![
+            found_file("f1", "General", &"L".repeat(3_000), "allowed"),
+            found_file("f2", "General", escaped, "allowed"),
+        ],
+    )
+    .await;
+    let read = |topic: &str| profile.knowledge().read(topic).unwrap();
+
+    let cut = import_workiq(
+        port,
+        Some(&token),
+        json!({ "topic": "launch", "query": "the launch", "max_chars": 1000 }),
+    )
+    .await;
+    assert_eq!(cut.status, 200, "{}", cut.body);
+    let said = cut.json();
+    assert_eq!(said["kept"], 1);
+    assert_eq!(said.get("not_asked"), None);
+    let note = said["cut"].as_str().expect("the answer says it was cut");
+    assert!(
+        note.starts_with(concat!(
+            "Cut at 1,000 characters: the first result stops at \"[… cut here]\", ",
+            "and 1 more result was left out. About ",
+        )),
+        "{note}"
+    );
+    assert!(
+        note.ends_with(concat!(
+            " more characters were not kept. Import again keeping more characters ",
+            "(up to 64,000), or asking for fewer results.",
+        )),
+        "{note}"
+    );
+    let text = read("launch");
+    let line = format!("[{}]", &note[..note.find(" Import again").unwrap()]);
+    assert!(text.trim_end().ends_with(&line), "{text}");
+    assert!(text.contains(&format!("{}\n[… cut here]", "L".repeat(1_000))));
+    assert!(!text.contains(&"L".repeat(1_001)));
+    assert_eq!(listed_topic(port, &token, "launch").await["cut"], true);
+
+    let whole = import_workiq(
+        port,
+        Some(&token),
+        json!({ "topic": "launch", "query": "the launch", "replace": true, "max_chars": 64000 }),
+    )
+    .await;
+    assert_eq!(whole.status, 200, "{}", whole.body);
+    assert_eq!(
+        whole.json(),
+        json!({ "topic": "launch", "kept": 2, "withheld": 0, "labels": ["General"] })
+    );
+    let text = read("launch");
+    assert!(text.contains(&"L".repeat(3_000)));
+    assert!(
+        !text.contains("[Cut at") && !text.contains("cut here]"),
+        "{text}"
+    );
+    assert!(
+        text.contains(concat!(
+            "**Organizer:** Ada Lovelace <ada@contoso.example>\n",
+            "Ada Lovelace moved the launch [to May].",
+        )),
+        "{text}"
+    );
+    for raw in ["\\u003C", "<Person>", "emailAddress", "\\[", "Location"] {
+        assert!(!text.contains(raw), "{raw}: {text}");
+    }
+    assert_eq!(listed_topic(port, &token, "launch").await.get("cut"), None);
+
+    let first = import_workiq(
+        port,
+        Some(&token),
+        json!({ "topic": "first", "query": "the launch", "max_results": 1 }),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(
+        first.json(),
+        json!({
+            "topic": "first", "kept": 1, "withheld": 0, "labels": ["General"], "not_asked": 1,
+        })
+    );
+    assert!(
+        !read("first").contains("Ada"),
+        "the less relevant result is left out"
+    );
+
+    for (keep, says) in [
+        (
+            json!({ "max_chars": 500 }),
+            "keep from 1,000 to 64,000 characters (16,000 by default), not 500",
+        ),
+        (
+            json!({ "max_chars": 64001 }),
+            "keep from 1,000 to 64,000 characters (16,000 by default), not 64,001",
+        ),
+        (
+            json!({ "max_results": 0 }),
+            "ask for at least 1 result, or leave the number of results empty for all",
+        ),
+    ] {
+        let mut body = json!({ "topic": "refused", "query": "the launch" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(keep.as_object().unwrap().clone());
+        let refused = import_workiq(port, Some(&token), body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.json()["error"], says);
+    }
+    assert!(profile.knowledge().read("refused").is_err());
+    agent.shutdown().await;
+}
+
+/// The Import from Microsoft 365 dialog (tests/kb_import.test.cjs, on the page's own scripts
+/// against a web UI whose Work IQ finds a long result and a short one): it refuses sizes out
+/// of bounds inline, on the field; keeping 1,000 characters says where it cut, and the
+/// knowledge list shows "cut" next to the size (and says it to a screen reader); 64,000
+/// keeps all, unmarked; asking for 1 result says the rest were left out; closed while it
+/// runs, the toast says it all.
+#[tokio::test]
+async fn the_import_dialog_keeps_more_or_fewer_results_and_the_list_says_cut() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(
+        home.path(),
+        vec![
+            found_file("f1", "General", &"L".repeat(3_000), "allowed"),
+            found_file("f2", "General", "Second result.", "allowed"),
+        ],
+    )
+    .await;
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kb_import.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the import dialog tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    assert_eq!(
+        profile.knowledge().names(),
+        ["cut-one", "first", "toasted", "whole"]
+    );
+    agent.shutdown().await;
+}
+
 /// A saved run answers, for each of its steps that had Microsoft 365 work context, where it
 /// came from: the sources, their labels, and how many results were kept and withheld, which
 /// the run dialog shows. Never the context itself: the run keeps it in its folder, and
@@ -15436,6 +15616,179 @@ async fn standin_page(section: &str, port: u16, token: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{section}: {stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The stand-in topics in `answer` (`standin`, from GET or DELETE /api/kb/{topic}), by name,
+/// each with whether it then only takes messages.
+fn standin_users(answer: &Value) -> Vec<(String, bool)> {
+    let mut users: Vec<(String, bool)> = answer["standin"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .iter()
+        .map(|t| {
+            let name = t["name"].as_str().unwrap().to_owned();
+            (name, t["takes_messages"].as_bool().unwrap())
+        })
+        .collect();
+    users.sort();
+    users
+}
+
+/// `DELETE /api/kb/{topic}`, only with the access token, deletes a knowledge base topic as
+/// `proofkin kb remove` does, and answers the stand-in topics that answered from it, saying
+/// which of them then only take messages (no other knowledge and no MCP tools left); `GET
+/// /api/kb/{topic}` says the same beforehand, with the topic's size. A topic that is gone is
+/// refused with 404 in plain words, an invalid name with 400; plan-lessons is deleted like
+/// any other topic. The stand-in topics themselves stay as they were.
+#[tokio::test]
+async fn deleting_a_knowledge_topic_needs_the_token_and_names_the_stand_in_topics_using_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let topics = [
+        (
+            "pay",
+            json!({ "about": "Pay", "knowledge": ["payments-release"] }),
+        ),
+        (
+            "start",
+            json!({ "about": "Start", "knowledge": ["onboarding", "payments-release"] }),
+        ),
+        (
+            "issues",
+            json!({
+                "about": "Issues",
+                "knowledge": ["payments-release"],
+                "mcp": { "tickets": ["get_ticket"] }
+            }),
+        ),
+        (
+            "join",
+            json!({ "about": "Join", "knowledge": ["onboarding"] }),
+        ),
+    ];
+    for (name, body) in topics {
+        let path = format!("/api/standin/topics/{name}");
+        standin_call(port, &token, "PUT", &path, body, 200).await;
+    }
+    let standin = std::fs::read(profile.standin_path()).unwrap();
+    let kb = profile.knowledge();
+    let path = "/api/kb/payments-release";
+
+    let anonymous = call_ui(port, None, "DELETE", path, Value::Null).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    assert!(kb.read("payments-release").is_ok(), "it stays");
+
+    let users = vec![
+        ("issues".to_owned(), false),
+        ("pay".to_owned(), true),
+        ("start".to_owned(), false),
+    ];
+    let shown = standin_call(port, &token, "GET", path, Value::Null, 200).await;
+    let release = "The payments release ships on Friday.\n";
+    assert_eq!(shown["chars"], release.chars().count(), "{shown}");
+    assert_eq!(standin_users(&shown), users);
+    assert!(shown.get("standin_error").is_none(), "{shown}");
+
+    let removed = standin_call(port, &token, "DELETE", path, Value::Null, 200).await;
+    assert_eq!(removed["removed"], "payments-release", "{removed}");
+    assert_eq!(standin_users(&removed), users);
+    assert_eq!(kb.names(), ["onboarding"]);
+    standin_call(port, &token, "GET", path, Value::Null, 404).await;
+    let ops = standin_call(port, &token, "GET", "/api/ops", Value::Null, 200).await;
+    assert_eq!(ops["knowledge"].as_array().unwrap().len(), 1, "{ops}");
+    assert_eq!(ops["knowledge"][0]["name"], "onboarding");
+
+    // Gone already: refused in plain words, as an invalid name is.
+    let missing = standin_call(port, &token, "DELETE", path, Value::Null, 404).await;
+    assert_eq!(
+        missing["error"],
+        "There is no topic 'payments-release' any more."
+    );
+    let invalid = "/api/kb/Bad%20Name";
+    let invalid = standin_call(port, &token, "DELETE", invalid, Value::Null, 400).await;
+    let why = format!("{:#}", kb.remove("Bad Name").unwrap_err());
+    assert_eq!(invalid["error"], why.as_str());
+    assert_eq!(kb.names(), ["onboarding"]);
+
+    // Now start has nothing else either; join never had.
+    let onboarding = "/api/kb/onboarding";
+    let shown = standin_call(port, &token, "GET", onboarding, Value::Null, 200).await;
+    let users = vec![("join".to_owned(), true), ("start".to_owned(), true)];
+    assert_eq!(standin_users(&shown), users);
+
+    // plan-lessons goes like any other topic, lessons and all.
+    kb.write(
+        proofkin::retro::TOPIC,
+        "- Keep checks small. (run `r1`, 2026-11-28 00:00:00 UTC) <!-- lesson:id -->\n",
+        "",
+    )
+    .unwrap();
+    let lessons = format!("/api/kb/{}", proofkin::retro::TOPIC);
+    let removed = standin_call(port, &token, "DELETE", &lessons, Value::Null, 200).await;
+    assert_eq!(removed["removed"], proofkin::retro::TOPIC);
+    assert!(standin_users(&removed).is_empty(), "{removed}");
+    assert_eq!(kb.names(), ["onboarding"]);
+    assert_eq!(
+        std::fs::read(profile.standin_path()).unwrap(),
+        standin,
+        "the stand-in topics stay as they were"
+    );
+    agent.shutdown().await;
+}
+
+/// A knowledge topic's dialog has Delete topic (tests/kb_topic.test.cjs, on the page's own
+/// scripts against alice's web UI): its confirmation names the topic, its size and the
+/// stand-in topics answering from it, saying which then only take messages; Cancel deletes
+/// nothing; deleting closes the dialog and redraws the knowledge list without the topic,
+/// focus on Import; a refusal shows inline in the server's words with the button back.
+/// plan-lessons keeps Delete lesson for each lesson and gets Delete topic, which counts the
+/// lessons left.
+#[tokio::test]
+async fn delete_topic_confirms_with_the_stand_in_topics_and_redraws_the_knowledge_list() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    profile
+        .knowledge()
+        .write(
+            proofkin::retro::TOPIC,
+            concat!(
+                "- Keep checks small. (run `r1`, 2026-11-28 00:00:00 UTC) <!-- lesson:id -->\n",
+                "- Check earlier. (run `r2`, 2026-11-28 01:00:00 UTC) <!-- lesson:id -->\n",
+            ),
+            "",
+        )
+        .unwrap();
+    let topics = [
+        (
+            "pay",
+            json!({ "about": "Pay", "knowledge": ["payments-release"] }),
+        ),
+        (
+            "start",
+            json!({ "about": "Start", "knowledge": ["onboarding", "payments-release"] }),
+        ),
+    ];
+    for (name, body) in topics {
+        let path = format!("/api/standin/topics/{name}");
+        standin_call(port, &token, "PUT", &path, body, 200).await;
+    }
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kb_topic.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the Delete topic tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    assert!(profile.knowledge().names().is_empty());
+    agent.shutdown().await;
 }
 
 /// Saves alice's automatic replies as the agent last read them a minute ago: scheduled until

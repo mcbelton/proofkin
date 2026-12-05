@@ -2,7 +2,8 @@
 //!
 //! [`client`] is the MCP client. It talks to a [`Transport`] (streamable HTTP, or [`stdio`]
 //! for Microsoft's CLI) with a bearer from a [`TokenSource`]. [`connect`] builds the client
-//! for a profile's account. [`content`] is the content policy for what the client returns.
+//! for a profile's account. [`content`] is the content policy for what the client returns,
+//! and [`readable`] makes the text of what it keeps readable.
 //! [`document`] reads a spec in a SharePoint or OneDrive document for `spec import --from`.
 
 use std::sync::Arc;
@@ -25,6 +26,7 @@ pub mod gateway;
 pub mod import;
 pub mod login;
 pub mod notice;
+pub mod readable;
 pub mod stdio;
 
 pub use client::*;
