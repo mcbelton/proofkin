@@ -21,8 +21,9 @@ const nodes = (node) => !node || typeof node === "string" || node.removed
 const actions = () => nodes(feed).filter((node) => node.attrs?.class === "feed-peer-actions");
 const refusal = (peer, text) => ({ kind: "system", level: "warn", peer, text });
 const unrelated = { kind: "system", level: "warn", text: "A different warning" };
+// The page's state has loaded (it has this agent), so the stream's peers events apply at once.
 const state = {
-  ignored: [], trusted: [], feed: [
+  me: { name: "boss" }, ignored: [], trusted: [], feed: [
     refusal("cli", "Refused a connection from cli"),
     unrelated,
     refusal("cli", "Refused 4 connections from cli"),

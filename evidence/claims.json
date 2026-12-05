@@ -484,6 +484,15 @@
       ]
     },
     {
+      "id": "UI-15",
+      "area": "web ui",
+      "claim": "The page's live events that render from its state (me, peers, task, tasks, approvals, a sign-off's review change) wait until its first state has loaded, then apply in the order they came, so a peers event that a Dev Tunnel delivers before GET /api/state answers neither throws nor is lost. The connected peer cards render without this agent's state: the upgrade hint for an older peer then names the setting and the command without the boss's name.",
+      "tests": [
+        "ui::a_peers_event_before_the_page_state_waits_and_renders_once_it_loads",
+        "ui::peer_cards_render_without_this_agents_state"
+      ]
+    },
+    {
       "id": "UI-2",
       "area": "web ui",
       "claim": "Any agent, including a boss that only delegates, can allowlist peers from the web UI; folder grants are checked only for peers that may delegate. A refused connection shows in the activity feed with the peer's endpoint id, so the page offers to allowlist it (a teammate who allowlisted this agent first), and a new agent with nobody on its allowlist shows its first steps there.",
