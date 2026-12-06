@@ -1742,6 +1742,12 @@ impl Profile {
         self.dir.join("audit.jsonl")
     }
 
+    /// What each peer's tasks used of this profile's accounts, by day, and the caps its
+    /// owner set them (see [`crate::peer_usage`]).
+    pub fn peer_usage_path(&self) -> PathBuf {
+        self.dir.join("peer-usage.json")
+    }
+
     /// Folders this profile shares with peers, besides the built-in data folder.
     pub fn shares_path(&self) -> PathBuf {
         self.dir.join("shares.json")
@@ -1750,6 +1756,12 @@ impl Profile {
     /// Squads this profile groups its peers into (see [`crate::plan`]).
     pub fn squads_path(&self) -> PathBuf {
         self.dir.join("squads.json")
+    }
+
+    /// Projects of several repositories this profile plans together (see
+    /// [`crate::project`]).
+    pub fn projects_path(&self) -> PathBuf {
+        self.dir.join("projects.json")
     }
 
     /// Playbooks this profile saved (see [`crate::playbooks::Saved`]).
@@ -1903,6 +1915,18 @@ impl Profile {
             .github
             .as_ref()
             .map(|GithubAuth::Gh { user, .. }| user.clone())
+    }
+
+    /// The host and login of [`Profile::github`]'s account, without fetching its token.
+    /// `None`: the profile isn't signed in to GitHub.
+    pub fn github_account(&self) -> Option<(String, String)> {
+        if self.config.owner.is_some() {
+            return self.account_profile().ok()?.github_account();
+        }
+        self.config
+            .github
+            .as_ref()
+            .map(|GithubAuth::Gh { user, host }| (host.clone(), user.clone()))
     }
 
     /// Where per-task git worktrees are created: outside the profiles folder (like

@@ -803,6 +803,10 @@ pub struct Plan {
     /// tracking repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
+    /// The project of several repositories its work is in (`project:`, #1158): its run is
+    /// tracked in the project's tracker, and its pull requests merge in the project's order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Don't write a retrospective for this run (`retro: off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retro_off: bool,
@@ -846,6 +850,7 @@ impl Plan {
         let mut claims = Vec::new();
         let mut track = None;
         let mut tracker = None;
+        let mut project = None;
         let mut retro_off = false;
         let mut resume_off = false;
         let mut delegate_off = false;
@@ -883,6 +888,19 @@ impl Plan {
                     Err(anyhow!("track: is given twice; a plan has one"))
                 } else {
                     parse_track(rest).map(|t| track = Some(t))
+                }
+            } else if let Some(rest) = line.strip_prefix("project:") {
+                let name = rest.trim();
+                if project.is_some() {
+                    Err(anyhow!("project: is given twice; a plan has one"))
+                } else if !crate::profile::name_ok(name) {
+                    Err(anyhow!(
+                        "project: needs a project's name (letters, digits, '-', '_' or '.'), \
+                         got {name:?}"
+                    ))
+                } else {
+                    project = Some(name.to_owned());
+                    Ok(())
                 }
             } else if let Some(rest) = line.strip_prefix("retro:") {
                 crate::retro::parse_setting(rest, &mut retro_off)
@@ -972,6 +990,7 @@ impl Plan {
             steps,
             tracker,
             track,
+            project,
             retro_off,
             delegate_off,
             resume_off,
@@ -1742,6 +1761,11 @@ repository, which must match `tracker:` if given), `track: a title` (a new issue
 title), or `track: off` (don't track the run): at most one. Without it, a run with a \
 tracking repository gets a new issue. A step's `issue=` can't be the run's own `track: #N` \
 or `track: owner/repo#N`: name the same issue one way, not both.
+- `project: name`: the project of several repositories (`proofkin project create`) the \
+plan's work is in, at most one. Its run is tracked in the project's tracker unless \
+`tracker:` or `track: owner/repo#N` names another, and its pull requests merge in the \
+project's order: one in a repository that lands later waits until the plan's pull requests \
+in those that land before it merge.
 - `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
 - `checks: local|ci|auto`: where steps whose work goes to a `pr` step run the checks their \
@@ -5399,6 +5423,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         steps: run.steps.iter().map(|s| s.step.clone()).collect(),
         tracker: None,
         track: None,
+        project: None,
         retro_off: false,
         delegate_off: false,
         resume_off: false,

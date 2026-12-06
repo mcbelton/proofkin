@@ -16,6 +16,7 @@ use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
     BatchBuild, BranchUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull,
+    rate_limit,
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
@@ -57,6 +58,12 @@ pub(super) struct Merges {
     frozen_waiting: bool,
     /// Requested once the plan ends: a batch it builds or tests is given up (#1174).
     leading: RunCancellation,
+    /// The project of several repositories the plan is in (`project:`), read once it has a
+    /// ready pull request: they merge in its order (#1158).
+    project: Option<Option<crate::project::Project>>,
+    /// The repository each step works in, as far as the plan has seen: a step whose peer
+    /// disconnects keeps its place in the project's order.
+    repos: BTreeMap<String, String>,
 }
 
 /// Who a step's `merge=hold` held its merge for (#1125).
@@ -75,6 +82,13 @@ struct Pull {
     /// The ready head GitHub couldn't update for a conflict: it waits for the step's conflict
     /// round out of the merge queue, and joins again once a new head is ready (#1164).
     conflicted: Option<String>,
+    /// While its ready pull request waits for the plan's pull requests in repositories that
+    /// land before its own in the project's order: why, as its card shows it (#1158).
+    landing: Option<String>,
+    /// The ready head its owner asked the boss to merge again after the boss left it to
+    /// them (#1132): a pull request it lands after that ended without merging doesn't hold
+    /// it back again.
+    released: Option<String>,
 }
 
 #[derive(Default)]
@@ -370,6 +384,8 @@ impl Merges {
                     queued: None,
                     left_shown: None,
                     conflicted: None,
+                    landing: None,
+                    released: None,
                 },
             );
         }
@@ -489,6 +505,22 @@ impl Merges {
             .ok()
             .and_then(|p| p.config.plan_merge_freeze);
         self.frozen_waiting = false;
+        // A project's pull requests merge in its order (#1158): what each repository's
+        // pull requests wait for is looked at once one is ready.
+        let project = self
+            .project
+            .get_or_insert_with(|| crate::project::of_plan(profile, plan).ok().flatten())
+            .clone()
+            .filter(|_| {
+                self.pulls
+                    .keys()
+                    .any(|id| states.get(id).and_then(ready_in).is_some())
+            });
+        let landing = project.map(|project| {
+            self.repos
+                .extend(landing_repos(agent, profile, plan, &self.pulls));
+            (project, self.repos.clone())
+        });
         for step in &plan.steps {
             // A paused pull request step isn't reviewed or merged until resumed (#1035). It
             // waits for a person, so it leaves its merge queue and joins again once resumed.
@@ -523,6 +555,7 @@ impl Merges {
                     .is_some_and(|note| !note.is_empty())
             {
                 pull.sent.merge_attempts.remove(&ready.head);
+                pull.released = Some(ready.head.clone());
                 keep(ctx, &step.id, &pull.sent);
                 changed.push(step.id.clone());
             }
@@ -589,6 +622,9 @@ impl Merges {
                     self.queue.leave(&[step.id.as_str()]);
                     changed.push(step.id.clone());
                 }
+                if pull.landing.take().is_some() {
+                    changed.push(step.id.clone());
+                }
                 continue;
             }
             let Some(ready) = ready(progress).filter(|_| !step.merge_owner && approved) else {
@@ -615,6 +651,39 @@ impl Merges {
             }
             if owner {
                 continue;
+            }
+            // In a project, the plan's pull requests in repositories that land before this
+            // one's merge first (#1158): it waits out of its merge queue, and joins at the end
+            // once they have merged. If one of them ended without merging, the merge is left
+            // to its owner, who may ask the boss to try it again.
+            let hold = landing
+                .as_ref()
+                .and_then(|(project, repos)| {
+                    crate::project::hold(project, plan, &step.id, repos, states)
+                })
+                .filter(|hold| !(hold.stopped && pull.released.as_ref() == Some(&ready.head)));
+            if let Some(hold) = hold {
+                if pull.queued.take().is_some() {
+                    self.queue.leave(&[step.id.as_str()]);
+                    changed.push(step.id.clone());
+                }
+                let words = hold.words();
+                if hold.stopped {
+                    pull.sent.merge_attempts.insert(
+                        ready.head.clone(),
+                        format!("the boss left the merge to you: {words}"),
+                    );
+                    keep(ctx, &step.id, &pull.sent);
+                    pull.landing = None;
+                    changed.push(step.id.clone());
+                } else if pull.landing.as_ref() != Some(&words) {
+                    pull.landing = Some(words);
+                    changed.push(step.id.clone());
+                }
+                continue;
+            }
+            if pull.landing.take().is_some() {
+                changed.push(step.id.clone());
             }
             let entry = queue_entry(agent, &pull.sent, ready, &self.queue.run, &step.id);
             if strict && (entry.is_some() || self.queue.contains(&step.id)) {
@@ -817,8 +886,14 @@ impl Merges {
         let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
-        // The boss's own word on the queue, whatever the folder's agent sent.
-        progress.merge_queue = pull.queued.as_ref().and_then(|q| q.shown.clone());
+        // The boss's own word on the queue, whatever the folder's agent sent; while it waits
+        // for pull requests in repositories that land before its own, why (#1158).
+        let landing = pull.landing.clone().filter(|_| ready(progress).is_some());
+        progress.merge_queue = pull
+            .queued
+            .as_ref()
+            .and_then(|q| q.shown.clone())
+            .or(landing);
         progress.merge_queue_since_ms = pull
             .queued
             .as_ref()
@@ -1259,6 +1334,27 @@ pub(super) fn all_approved(plan: &Plan, states: &BTreeMap<String, StepState>) ->
     })
 }
 
+/// The repository each of the plan's steps works in, as far as is known now: the one its
+/// folder's agent named for a running pull request step, else as its peer, or every
+/// connected member of its squad, shares its folder.
+fn landing_repos(
+    agent: &Agent,
+    profile: &Profile,
+    plan: &Plan,
+    pulls: &HashMap<String, Pull>,
+) -> BTreeMap<String, String> {
+    let squads = super::SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    let mut repos = crate::project::plan_repos(plan, &agent.peers(), &squads);
+    for (id, pull) in pulls {
+        if let SentWork::Task { task, .. } = &pull.sent.work
+            && let Ok((_, slug)) = repository(agent, &pull.sent, task)
+        {
+            repos.insert(id.clone(), slug);
+        }
+    }
+    repos
+}
+
 fn repository(agent: &Agent, sent: &SentStep, task: &LlmTask) -> Result<(String, String)> {
     agent
         .peers()
@@ -1450,9 +1546,11 @@ async fn try_merge(
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the step ended before the boss could merge"),
-        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait, strict) => checked?,
+        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait, strict) => checked,
     };
-    let id = match checked {
+    // Its checks were slowed if the token's rate limit ran low: the feed says so (#1212).
+    agent.report_github_rate(&creds.host, &creds.user);
+    let id = match checked? {
         PlanMergeCheck::Ready(id) => id,
         PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
     };
@@ -1729,7 +1827,9 @@ impl MergeFor<'_> {
                                     bail!("{why}");
                                 }
                                 let every = merge_retry_wait(Duration::from_secs(5));
-                                tokio::time::sleep(every).await;
+                                let every = rate_limit::pace(&creds.host, &creds.user, every);
+                                self.agent.report_github_rate(&creds.host, &creds.user);
+                                tokio::time::sleep(every.min(UNATTENDED_RECHECK)).await;
                             }
                             UnattendedPull::Merged => bail!("the pull request was merged"),
                             UnattendedPull::Closed => bail!("the pull request was closed"),
@@ -2376,8 +2476,16 @@ pub(super) async fn watch_without_peer(
                 false,
             ),
         }
+        // Less often while the token's rate limit runs low; the feed says so (#1212).
+        let every = match profile.reload().ok().and_then(|p| p.github_account()) {
+            Some((gh_host, gh_user)) => {
+                agent.report_github_rate(&gh_host, &gh_user);
+                rate_limit::pace(&gh_host, &gh_user, Duration::from_secs(30))
+            }
+            None => Duration::from_secs(30),
+        };
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            () = tokio::time::sleep(every) => {}
             Ok(()) = pause_changes.changed() => {}
         }
     };

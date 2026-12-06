@@ -1199,11 +1199,13 @@ function renderPeers() {
         t.github
           ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
           : null,
+        trustUsage(t),
         el("div", { class: "peer-actions" },
           el("button", {
             type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
             onclick: (e) => openGrantDialog(t, e.currentTarget),
           }, "Change…"),
+          t.can_delegate ? peerCapsButton(t) : null,
           t.connected ? null : peerPauseButton(t, false),
           el("button", {
             type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
@@ -1707,6 +1709,98 @@ function peerLimitsButton(peer) {
     title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
     onclick: () => openPeerLimits(peer, id),
   }, "Machine limits…");
+}
+
+/** What an allowlisted peer's tasks used of your model accounts today and this month, and
+ * the caps you set it (#1212); nothing for a peer that may not delegate and has neither. */
+function trustUsage(t) {
+  const u = t.usage;
+  if (!u || (!t.can_delegate && u.month === "no tasks" && u.caps_text === "none")) return null;
+  return el("span", {
+    class: "trust-usage",
+    title: "What its tasks used of your model accounts, as the providers reported it, and the time they took",
+  },
+  el("span", { text: `Used of your accounts today: ${u.today}` }),
+  el("span", { text: `This month: ${u.month}` }),
+  el("span", { text: `Caps: ${u.caps_text}` }));
+}
+
+/** The caps dialog's fields: the cap each sets, its input and its label. */
+const PEER_CAPS = [
+  ["tasks_per_day", "#peer-caps-tasks-day", "Tasks a day"],
+  ["tasks_per_month", "#peer-caps-tasks-month", "Tasks a month"],
+  ["tokens_per_day", "#peer-caps-tokens-day", "Tokens a day"],
+  ["tokens_per_month", "#peer-caps-tokens-month", "Tokens a month"],
+  ["requests_per_day", "#peer-caps-requests-day", "Premium requests a day"],
+  ["requests_per_month", "#peer-caps-requests-month", "Premium requests a month"],
+];
+
+/** The peer whose caps the dialog edits, and the button that opened it. */
+let peerCapsPeer = null;
+
+function peerCapsButton(t) {
+  const id = `peer-caps-${t.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${t.name}`,
+    title: "Cap the tasks, tokens and premium requests its tasks may use of your accounts each day and month",
+    onclick: () => openPeerCaps(t, id),
+  }, "Usage caps…");
+}
+
+/** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
+function openPeerCaps(t, opener) {
+  peerCapsPeer = { id: t.id, name: t.name, opener };
+  $("#peer-caps-h").textContent = `Usage caps for ${t.name}`;
+  $("#peer-caps-used").textContent = t.usage
+    ? `Its tasks used of your accounts today: ${t.usage.today}. This month: ${t.usage.month}.`
+    : "";
+  $("#peer-caps-error").textContent = "";
+  const caps = t.usage?.caps ?? {};
+  for (const [key, id] of PEER_CAPS) {
+    $(id).value = typeof caps[key] === "number" ? String(caps[key]) : "";
+    $(id).removeAttribute("aria-invalid");
+  }
+  $("#peer-caps-dialog").showModal();
+  $(PEER_CAPS[0][1]).focus();
+}
+
+/** Saves the caps as typed, each empty field no cap: they replace the peer's caps and apply
+ * to its next task. */
+async function submitPeerCaps(e) {
+  e.preventDefault();
+  const button = $("#peer-caps-submit");
+  const peer = peerCapsPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#peer-caps-dialog");
+  const error = $("#peer-caps-error");
+  error.textContent = "";
+  for (const [, id] of PEER_CAPS) $(id).removeAttribute("aria-invalid");
+  const body = {};
+  for (const [key, id, label] of PEER_CAPS) {
+    const input = $(id);
+    const text = input.value.trim();
+    if (input.validity?.badInput || (text && !(/^\d+$/.test(text) && Number.isSafeInteger(Number(text))))) {
+      error.textContent = `${label}: enter a whole number, 0 or more, or leave it empty for no cap.`;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    if (text) body[key] = Number(text);
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    await api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) });
+    if (dialog.open) dialog.close();
+    toast(`Saved ${peer.name}'s usage caps`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save caps";
+    if (dialog.open && focusLost()) button.focus();
+  }
 }
 
 /** A peer's folders whose checks can run on demand: those with checks of their own. */
@@ -2476,7 +2570,10 @@ function getStartedNode() {
       canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
         el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null,
       step(canOwn ? 4 : 3, false, "Starting an app? Make its repository", "A new GitHub repository from a starter, with its checks and CI, linked here or on your worker.",
-        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository"))),
+        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
+      step(canOwn ? 5 : 4, (state.projects ?? []).length > 0, "An app of several repositories? Make it a project",
+        "Its web app, API and infrastructure planned together: each step goes to its repository, and the pull requests merge in order.",
+        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project"))),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
       " and pick the checks its runtime runs: the work is proven only if they pass, with a signed record."),
     el("button", {
@@ -3304,7 +3401,8 @@ function planNode(planId, steps, plans = null) {
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
-    fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+    fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,
+    typeof planPullGroups === "function" ? planPullGroups(steps) : null, details, children);
 }
 
 /** A plan card's links to GitHub (#1171): the issue the plan is for (the one a step names
@@ -3321,6 +3419,31 @@ function planIssueLinks(steps) {
       ? link(record, `Plan record #${record.number}`, `The issue where the boss keeps the plan's record, #${record.number}, on GitHub`)
       : null,
   ];
+}
+
+/** A project plan's pull requests (#1158), grouped by repository in the order the project's
+ * changes land (repositories it doesn't list last): each one's step, how it stands, its pull
+ * request and, while it waits, its turn. Null for a plan outside a project. */
+function planPullGroups(steps) {
+  const pulls = steps.filter((s) => s.pull_request && s.shape?.project && s.shape?.repo);
+  if (!pulls.length) return null;
+  const name = pulls[0].shape.project;
+  const order = (state.projects ?? []).find((p) => p.name === name)?.repos.map((r) => r.repo.toLowerCase()) ?? [];
+  const rank = (repo) => {
+    const i = order.indexOf(repo.toLowerCase());
+    return i < 0 ? order.length : i;
+  };
+  const repos = [...new Set(pulls.map((s) => s.shape.repo))].sort((a, b) => rank(a) - rank(b));
+  return el("div", { class: "plan-pulls" },
+    el("p", { class: "task-meta", text: `Project ${name}: its pull requests by repository, in the order they merge` }),
+    el("ol", { class: "plan-pull-repos" }, ...repos.map((repo) => el("li", {},
+      el("span", { class: "mono", text: repo }),
+      el("ul", { class: "plan-pull-steps" }, ...pulls.filter((s) => s.shape.repo === repo).map((s) => el("li", {},
+        el("a", { href: `#task-${s.id}`, onclick: (e) => { e.preventDefault(); showStep(s.id); } }, `Step ${s.step}`),
+        ` · ${taskStatusText(s)}`,
+        s.pull ? " · " : null,
+        s.pull ? externalLink(s.pull.url, `#${s.pull.number}`, `Its pull request, #${s.pull.number}, on GitHub`) : null,
+        s.status === "running" && s.progress?.merge_queue ? ` · ${s.progress.merge_queue}` : null)))))));
 }
 
 /** Plans whose overlap Details are open: the cards are drawn again on each change. */
@@ -4043,6 +4166,110 @@ async function removeSquad(name) {
   try {
     await api(`/api/squads/${encodeURIComponent(name)}`, { method: "DELETE" });
     toast(`Squad #${name} removed`);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------- projects ----------
+// Projects of several repositories (#1158): the project the dialog changes (null: a new
+// one), and the button that opened it.
+let projectEditing = null;
+let projectOpener = null;
+
+/** The Projects card: each project's repositories in the order their changes land, with the
+ * folders linked to each, its tracker, and what to do with it. */
+function renderProjects() {
+  const list = $("#project-list");
+  if (!list) return;
+  const projects = state.projects ?? [];
+  list.replaceChildren(...projects.map((p) => el("li", { class: "project" },
+    el("div", { class: "who" },
+      el("span", { class: "name", text: p.name }),
+      el("span", { class: "sub", text: `Tracked in ${p.tracker} · its pull requests merge in this order:` }),
+      el("ol", { class: "project-repos" }, ...p.repos.map((r) => el("li", {},
+        el("span", { class: "mono", text: r.repo }),
+        r.folders.length
+          ? el("span", { class: "muted small", text: ` · ${r.folders.join(", ")}` })
+          : el("span", { class: "warn-text small", text: " · no folder linked to it: share one that is, so steps can work in it" }))))),
+    el("div", { class: "row-actions" },
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Develop on project ${p.name}`,
+        onclick: () => developOnProject(p.name),
+      }, "Develop"),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Documents of project ${p.name}`,
+        onclick: (e) => docsView.open({ project: p.name }, e.currentTarget),
+      }, "Documents"),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Change project ${p.name}`,
+        onclick: (e) => openProjectDialog(p, e.currentTarget),
+      }, "Change…"),
+      el("button", {
+        type: "button", class: "icon-btn", title: `Remove project ${p.name}`, "aria-label": `Remove project ${p.name}`,
+        onclick: () => removeProject(p.name),
+      }, icon(ICONS.trash))))));
+  if (!projects.length) {
+    list.append(el("li", { class: "empty" }, "An app of several repositories? Link them in a project: a lead plans them together, and the pull requests merge in order."));
+  }
+}
+
+function openProjectDialog(project = null, opener = $("#add-project-btn")) {
+  projectEditing = project;
+  projectOpener = opener;
+  $("#project-form").reset();
+  $("#project-error").textContent = "";
+  $("#project-h").textContent = project ? `Change project ${project.name}` : "New project";
+  const name = $("#project-name");
+  name.value = project?.name ?? "";
+  name.readOnly = !!project;
+  $("#project-repos").value = (project?.repos ?? []).map((r) => r.repo).join("\n");
+  $("#project-tracker").value = project?.tracker ?? "";
+  $("#project-dialog").showModal();
+  (project ? $("#project-repos") : name).focus();
+}
+
+async function submitProject(e) {
+  e.preventDefault();
+  const error = $("#project-error");
+  const submit = $("#project-submit");
+  const name = $("#project-name").value.trim();
+  const repos = $("#project-repos").value.split(/[\s,]+/).map((r) => r.trim()).filter(Boolean);
+  const tracker = $("#project-tracker").value.trim();
+  error.textContent = "";
+  if (!name || repos.length < 2) {
+    error.textContent = "Enter a name and at least two repositories, one owner/repo per line.";
+    return;
+  }
+  if (!projectEditing && (state.projects ?? []).some((p) => p.name === name)) {
+    error.textContent = `There is already a project ${name}: use Change… on it instead.`;
+    return;
+  }
+  submit.disabled = true;
+  submit.textContent = "Saving…";
+  try {
+    await api("/api/projects", { method: "POST", body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : {}) }) });
+    $("#project-dialog").close();
+    toast(`Project ${name} saved`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "Save project";
+  }
+}
+
+async function removeProject(name) {
+  const ok = await confirmDialog({
+    title: `Remove project ${name}?`,
+    body: "Plans that name it will no longer check out. Its repositories and their folders stay as they are.",
+    confirm: "Remove project",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(name)}`, { method: "DELETE" });
+    toast(`Project ${name} removed`);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -10041,7 +10268,7 @@ async function loadState() {
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
-    ignored: s.ignored,
+    ignored: s.ignored, projects: s.projects ?? [],
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
     runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
   });
@@ -10049,6 +10276,7 @@ async function loadState() {
   if (delayedRefresh) showStreamDelayed();
   renderPlanDraftModels();
   renderPeers();
+  if (typeof renderProjects === "function") renderProjects();
   renderFeed();
   renderTasks();
   renderApprovals();
@@ -10273,11 +10501,14 @@ function applyEvent(msg) {
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
     state.squads = msg.squads;
+    state.projects = msg.projects ?? [];
     // The last hour of each machine, dated by the boss's clock at `now_ms`.
     state.machineHistory = msg.machine_history ?? {};
     state.machineHistoryNow = msg.now_ms ?? Date.now();
     renderPeers();
     renderSquads();
+    if (typeof renderProjects === "function") renderProjects();
+    if (typeof developRenderProjects === "function") developRenderProjects();
     renderWorkers();
     redrawChats();
   }
@@ -10466,6 +10697,15 @@ function init() {
     const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
     if (opener && focusLost()) opener.focus();
   });
+  $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
+  $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
+  $("#peer-caps-dialog").addEventListener("close", () => {
+    const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  for (const [, id] of PEER_CAPS) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
   $("#checks-run-form").addEventListener("submit", submitChecksRun);
   $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
   $("#checks-run-share").addEventListener("change", renderChecksRunList);
@@ -10511,6 +10751,15 @@ function init() {
     (back ?? $("#add-squad-btn")).focus();
   });
   $("#squad-form").addEventListener("submit", submitSquad);
+  $("#add-project-btn").addEventListener("click", () => openProjectDialog());
+  $("#project-cancel").addEventListener("click", () => $("#project-dialog").close());
+  // Back to the button that opened it (a project's own, if it is still there).
+  $("#project-dialog").addEventListener("close", () => {
+    const back = projectOpener?.isConnected ? projectOpener
+      : [...document.querySelectorAll("#project-list button")].find((b) => b.getAttribute("aria-label") === projectOpener?.getAttribute("aria-label"));
+    (back ?? $("#add-project-btn")).focus();
+  });
+  $("#project-form").addEventListener("submit", submitProject);
   $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
   $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
   $("#share-tasks-form").addEventListener("submit", submitShareTasks);
@@ -10601,12 +10850,12 @@ function init() {
     $("#plan-editor").close();
     openScheduleDialog();
   });
-  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
+  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog", "#checks-run-dialog",
+    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
     "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
   initDevelop();

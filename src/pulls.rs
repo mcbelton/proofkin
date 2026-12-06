@@ -745,6 +745,12 @@ pub trait PullRequests: Send + Sync {
         POLL
     }
 
+    /// What to tell the feed when GitHub's rate limit for the token it asks with runs low or
+    /// out, once until it resets: [`PullRequests::poll`] waits longer meanwhile.
+    fn rate_notice(&self) -> Option<String> {
+        None
+    }
+
     /// How long a step waits for GitHub to start a check on a head it first saw before it
     /// says a person is needed.
     #[doc(hidden)]
@@ -978,6 +984,11 @@ impl ProfilePulls {
     fn linked(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
         let profile = self.profile.reload()?;
         Ok((Self::repository(&profile, share)?, profile.github()?))
+    }
+
+    /// The host and login of the GitHub account it asks with, if the profile has one.
+    fn account(&self) -> Option<(String, String)> {
+        self.profile.reload().ok()?.github_account()
     }
 }
 
@@ -1273,6 +1284,19 @@ impl PullRequests for ProfilePulls {
             return Ok(TaskBase::Unchanged);
         };
         profile.github()?.task_base(&repo, base).await
+    }
+
+    /// Slower while GitHub's rate limit for the profile's token runs low (#1212).
+    fn poll(&self) -> Duration {
+        let Some((host, user)) = self.account() else {
+            return POLL;
+        };
+        crate::github::rate_limit::pace(&host, &user, POLL)
+    }
+
+    fn rate_notice(&self) -> Option<String> {
+        let (host, user) = self.account()?;
+        crate::github::rate_limit::low_notice(&host, &user)
     }
 }
 
