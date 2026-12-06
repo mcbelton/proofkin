@@ -724,17 +724,6 @@ impl Fixture {
             host: "github.com".into(),
         });
         profile.save().unwrap();
-        RepoStore {
-            repos: vec![Repo {
-                name: "app".into(),
-                slug: "acme/app".into(),
-                host: "github.com".into(),
-                path: clone.clone(),
-                branch: "main".into(),
-            }],
-        }
-        .save(&profile.repos_path())
-        .unwrap();
         let reviewer = Arc::new(Reviewer {
             mode,
             origin: origin.clone(),
@@ -768,10 +757,21 @@ impl Fixture {
         } else {
             [(CHECK.to_owned(), check)].into()
         };
-        worker
+        let share = worker
             .shares
             .add_with("app", &clone, Access::Full, offered, true)
             .unwrap();
+        RepoStore {
+            repos: vec![Repo {
+                name: share.name.clone(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: share.path.clone(),
+                branch: "main".into(),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
         worker.shares.set_pull_requests("app", true, false).unwrap();
         worker.trust.allow(TrustedPeer {
             name: "boss".into(),
