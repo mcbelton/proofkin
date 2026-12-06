@@ -498,6 +498,13 @@ impl TeamRunner {
         Recipients::of(agent, &self.profile)
     }
 
+    /// The peers of other people that `plan` runs on, with the profile's squads now (see
+    /// [`Recipients::others_peers`]).
+    pub fn others_peers(&self, agent: &Agent, plan: &Plan) -> Vec<String> {
+        let squads = SquadStore::load(&self.profile.squads_path()).unwrap_or_default();
+        self.recipients(agent).others_peers(&plan.steps, &squads)
+    }
+
     /// The prompt that asks `agent`'s model for the team plan of team step `task` from
     /// `requester` (see [`plan_prompt`]): its team is `agent`'s peers now and the
     /// profile's squads and skills.

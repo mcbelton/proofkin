@@ -13354,8 +13354,9 @@ fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
 }
 
 /// Plan step badges and chips name and color waits, with text contrast in both themes.
-/// Pull request cards show when the wait began and the last maintenance round's report;
-/// a model's activity shows only while one works (tests/step_waits.test.cjs, run in node).
+/// Pull request cards show when the wait began and the last maintenance round's report, and
+/// list the review threads their rounds leave for a person (#1213); a model's activity shows
+/// only while one works (tests/step_waits.test.cjs, run in node).
 #[test]
 fn pull_request_step_cards_say_whether_they_run_or_wait_and_since_when() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_waits.test.cjs");

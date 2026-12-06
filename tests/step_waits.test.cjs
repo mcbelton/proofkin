@@ -1,5 +1,6 @@
 // A step's badge and chip name and color its wait (#764); the pull request card also
-// says when the wait started and shows its last round's report (#713).
+// says when the wait started and shows its last round's report (#713), and lists the review
+// threads its rounds leave for a person (#1213).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -9,7 +10,7 @@ const ui = path.join(path.dirname(__dirname), "ui");
 const app = fs.readFileSync(path.join(ui, "app.js"), "utf8");
 const eol = String.fromCharCode(10);
 const declarations = ["el", "progressParts", "spanText", "progressTime", "progressTimeNode", "taskActivityNode", "shownStatus", "waitKind", "taskWait", "waitingTitle",
-  "statusNode", "taskStatusText", "lastRoundNode", "stepRetryChoice", "stepRetryNode", "taskNode",
+  "statusNode", "taskStatusText", "lastRoundNode", "heldReviewsNode", "stepRetryChoice", "stepRetryNode", "taskNode",
   "planTitle", "planNode", "planWaitParts", "planIssueLinks", "pausedLine", "pauseButton"].map((name) => {
   const start = `function ${name}(`;
   const body = app.split(start)[1];
@@ -131,6 +132,25 @@ waitingStep(step({ phase: "pull_request", waiting: "person", text: "waiting for 
   "person", "Waiting for a person", "Waiting for a person");
 waitingStep(step({ phase: "pull_request", waiting: "signoff", text: "waiting for its owner" }),
   "person", "Waiting for a sign-off", "Waiting for a sign-off");
+
+// Review threads with comments from collaborators its rounds don't act on wait for a person
+// (#1213): the card lists each by file and line, with whose comments they are.
+const heldReviews = [
+  { location: "src/lib.rs:2", authors: ["carol"] },
+  { location: "README.md", authors: ["dave", "erin"] },
+];
+const holding = waitingStep(step({
+  phase: "pull_request", waiting: "person", held_reviews: heldReviews,
+  text: `pull request #711: waiting for a person: 2 unresolved review threads (${url})`,
+}), "person", "Waiting for a person", "Waiting for a person");
+const heldLine = byClass(holding, "held-reviews");
+assert.equal(heldLine.tag, "p");
+assert.equal(heldLine.textContent,
+  "Review comments for you to act on: src/lib.rs:2 from @carol · README.md from @dave, @erin");
+assert.equal(byClass(card(step({ phase: "pull_request", waiting: "person", held_reviews: [] })), "held-reviews"),
+  undefined, "none held, no line");
+assert.equal(byClass(card(step({ waiting: "person", held_reviews: heldReviews }, { status: "done" })), "held-reviews"),
+  undefined, "only while the step runs");
 for (const [owner, target, text] of [[true, "you", "Waiting for you"], [false, "reviewer", "Waiting for reviewer"]]) {
   waitingStep(step(null, { step: "review", target, status: "waiting", pull_request: false,
     approval: true, approval_wait: { kind: "answer", owner } }), "person", text);
@@ -174,4 +194,4 @@ function waitingBadgeTextMeetsContrastInEveryTheme() {
 }
 waitingBadgeTextMeetsContrastInEveryTheme();
 
-console.log("ok: step badges and chips name and color the wait; pull request cards say since when and show the last round");
+console.log("ok: step badges and chips name and color the wait; pull request cards say since when and show the last round and the review threads left for a person");

@@ -681,15 +681,22 @@ function renderMe() {
 }
 
 /** A shared folder's checks (each named, its command in its tooltip) and, if it takes pull
- * request steps, the ones every round on its open pull requests runs too (#1018). */
+ * request steps, the ones every round on its open pull requests runs too (#1018), and whose
+ * review comments those rounds act on (#1213). */
 function shareChecksLine(s) {
   const names = Object.keys(s.checks ?? {});
   const named = (list) => list.flatMap((name, i) => [i ? ", " : "",
     el("span", { class: "mono", title: s.checks?.[name] ?? "", text: name })]);
+  const reviewFrom = ["Copilot", "you", "the person who asked", "the step's reviewers",
+    ...(s.review_from ?? []).map((login) => `@${login}`)].join(", ");
   return el("div", { class: "small muted share-checks" },
     names.length ? el("div", {}, "Checks: ", ...named(names)) : el("div", { text: "Checks: only the built-in ones" }),
     s.pull_requests ? el("div", {}, "Pull request rounds also run: ",
-      ...(s.pull_request_checks?.length ? named(s.pull_request_checks) : ["only their step's checks"])) : null);
+      ...(s.pull_request_checks?.length ? named(s.pull_request_checks) : ["only their step's checks"])) : null,
+    s.pull_requests ? el("div", {
+      title: "Threads with anyone else's comments wait on the step's card for you. Name more accounts with: proofkin share pull-requests <folder> --review-from <logins>",
+      text: `Review rounds act on comments from: ${reviewFrom}`,
+    }) : null);
 }
 
 // The host whose Remove runs now, or null.
@@ -2669,6 +2676,18 @@ function peerApprovalNode(a) {
     a.url ? externalLink(a.url, "approval", `${a.peer}'s approval on GitHub`) : null);
 }
 
+/** The review threads of a pull request step that no round acts on, for a person (#1213):
+ * "Review comments for you to act on: README.md:1 from @carol · src/lib.rs from @dave". */
+function heldReviewsNode(held) {
+  const line = held.flatMap((h, i) => [i ? " · " : "",
+    el("span", { class: "mono", text: h.location }),
+    ` from ${h.authors.map((login) => `@${login}`).join(", ")}`]);
+  return el("p", {
+    class: "task-progress held-reviews",
+    title: "Its rounds act only on comments from Copilot, the folder's owner, the person who asked, the step's reviewers and the accounts the folder's owner names",
+  }, "Review comments for you to act on: ", ...line);
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -2978,6 +2997,10 @@ function taskNode(t, planGoing = false) {
   // The peers asked to approve it for this boss, and how each request stands (#1128).
   if (t.status === "running" && t.pull_request && t.progress?.peer_approvals?.length) {
     node.append(...t.progress.peer_approvals.map(peerApprovalNode));
+  }
+  // Review threads with comments from collaborators its rounds don't act on (#1213).
+  if (t.status === "running" && t.pull_request && t.progress?.held_reviews?.length) {
+    node.append(heldReviewsNode(t.progress.held_reviews));
   }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {

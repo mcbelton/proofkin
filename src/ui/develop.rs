@@ -2308,8 +2308,9 @@ fn run_arg(args: &Value) -> Result<String> {
 }
 
 /// A change tool's call: a plan is checked first (refused with its errors). Then it is made
-/// at once when the session lets the lead act on its own (never a release tool's: those
-/// always ask); else the owner is asked, which ends the turn.
+/// at once when the session lets the lead act on its own (never a release tool's, nor a plan
+/// that runs on another person's peers: those always ask); else the owner is asked, which
+/// ends the turn.
 async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
@@ -2329,7 +2330,13 @@ async fn change_or_ask(
         release.check(s)?;
     }
     let releases = matches!(change, Change::Release(_));
-    if tools.mode == Mode::OnItsOwn && !releases {
+    let on_its_own = tools.mode == Mode::OnItsOwn && !releases;
+    let others = if on_its_own {
+        others_peers(s, &change)
+    } else {
+        Vec::new()
+    };
+    if on_its_own && others.is_empty() {
         let done = carry_out(s, &tools.origin, &change, args).await?;
         return Ok(json!({ "done": done.text, "result": done.result }));
     }
@@ -2341,25 +2348,68 @@ async fn change_or_ask(
         );
     }
     let summary = change.summary();
+    let named = others
+        .iter()
+        .map(|name| format!("@{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let why = (!others.is_empty()).then(|| {
+        format!(
+            "It runs on another person's peer ({named}): a plan the lead makes or changes for \
+             other people's peers waits for you, even in a session that acts on its own."
+        )
+    });
     *pending = Some(Approval {
         id: develop::new_id(),
         tool: tool_of(&change).to_owned(),
         arguments: args.clone(),
         summary: summary.clone(),
         state: Decision::Waiting,
+        why,
         note: None,
         outcome: None,
         decided_ms: None,
     });
     let always = if releases && tools.mode == Mode::OnItsOwn {
-        " A release tool always asks first, even when you act on your own."
+        " A release tool always asks first, even when you act on your own.".to_owned()
+    } else if !others.is_empty() {
+        format!(
+            " A plan that runs on another person's peer ({named}) always asks first, even when \
+             you act on your own."
+        )
     } else {
-        ""
+        String::new()
     };
     Ok(Value::String(format!(
         "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
          answer will be your next message."
     )))
+}
+
+/// The peers `change` would run a plan on that are another person's (see
+/// [`crate::plan::Recipients::others_peers`]): its plan's, or those of the steps that run
+/// again when it resumes a run. None for other changes, or for a run that can't be resumed
+/// (carrying it out says why).
+fn others_peers(s: &Shared, change: &Change) -> Vec<String> {
+    let profile = s.profile_now();
+    let steps = match change {
+        Change::RunPlan(text) | Change::RunPlanAfter(text, _) => {
+            match crate::plan::Plan::parse(text) {
+                Ok(plan) => plan.steps,
+                Err(_) => return Vec::new(),
+            }
+        }
+        Change::ResumeRun { run, ask } => {
+            let boss = s.agent.id().to_string();
+            match crate::resume::prepare_profile(&profile, run, &boss, ask) {
+                Ok(resumed) => resumed.running_plan().steps,
+                Err(_) => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    let squads = s.squads.lock().unwrap().clone();
+    crate::plan::Recipients::of(&s.agent, &profile).others_peers(&steps, &squads)
 }
 
 fn tool_of(change: &Change) -> &'static str {
@@ -4257,6 +4307,65 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(switched["mode"], "ask_first");
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_on_its_own_asks_first_for_a_plan_on_another_persons_peer() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        // The worker is another person's: the allowlist gives it a GitHub account, and this
+        // profile signs in to none.
+        f.agent.allow(TrustedPeer {
+            github: Some("carol".to_owned()),
+            ..trusted("worker", w.agent.id(), Vec::new())
+        });
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = "look @worker:app Read the README";
+        f.script(vec![vec![("run_plan", json!({ "plan": plan }))], vec![]]);
+        let _ = f.ask(&id, "Have the worker read the README").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let asking = &session["messages"][1];
+        assert_eq!(asking["tools"][0]["error"], false, "{asking}");
+        let told = asking["tools"][0]["result"].as_str().unwrap();
+        assert!(
+            told.contains(
+                "A plan that runs on another person's peer (@worker) always asks first, even \
+                 when you act on your own."
+            ),
+            "{told}"
+        );
+        let approval = &asking["approval"];
+        assert_eq!(approval["tool"], "run_plan");
+        assert_eq!(approval["state"], "waiting");
+        assert_eq!(approval["arguments"]["plan"], plan);
+        assert!(
+            approval["why"]
+                .as_str()
+                .unwrap()
+                .starts_with("It runs on another person's peer (@worker)"),
+            "{approval}"
+        );
+        assert!(
+            f.server.shared.tasks.lock().unwrap().is_empty(),
+            "nothing runs before the owner approves"
+        );
+        assert!(f.feed().is_empty());
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        let started = reply["result"]["plan"].as_u64().unwrap();
+        assert!(
+            f.server
+                .shared
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.plan == Some(started)),
+            "the owner's approval runs it"
+        );
+        w.agent.shutdown().await;
         f.agent.shutdown().await;
     }
 

@@ -569,6 +569,14 @@ impl Watch {
         Some(approvals)
     }
 
+    /// The people (not teams) it asked to review, by lower-case login.
+    pub(crate) fn asked_people(&self) -> impl Iterator<Item = &str> {
+        self.asked
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !name.contains('/'))
+    }
+
     fn asked_ms(&self) -> BTreeMap<String, u64> {
         self.asked
             .iter()

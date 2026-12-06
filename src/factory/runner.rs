@@ -660,6 +660,7 @@ fn folder(
         pull_request_approval: false,
         pull_request_checks: Vec::new(),
         ci_checks: Vec::new(),
+        review_from: Vec::new(),
     })
 }
 
@@ -1801,6 +1802,7 @@ mod tests {
             pull_request_approval: false,
             pull_request_checks: Vec::new(),
             ci_checks: Vec::new(),
+            review_from: Vec::new(),
         };
         let task = task_of(&evaluation, &run, &c, &text, &share, Some(2));
         assert!(
