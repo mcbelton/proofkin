@@ -319,14 +319,32 @@ Time the folder's check in a task's worktree. For Proofkin's repository, that is
 cd $HOME\.proofkin-worktrees\worker\<worktree>
 Remove-Item -Recurse -Force target    # cold: as in a new task's worktree
 (Measure-Command { python scripts/evidence.py --no-gates | Out-Default }).TotalMinutes
-(Get-Item src\lib.rs).LastWriteTime = Get-Date    # warm: one changed file
+Add-Content src\lib.rs "// warm"    # warm: one changed file
 (Measure-Command { python scripts/evidence.py --no-gates | Out-Default }).TotalMinutes
+git checkout -- src\lib.rs
 ```
 
 Run nothing else on the machine meanwhile, and note its processors and memory with the
 numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
-after it show how much came from the cache. Compare with CI's time for the same commit (the
-`Evidence` step of the pull request's `ci` run).
+after it show how much came from the cache. Compare with the `Evidence (gates, tests, claims)`
+step of the pull request's `ci` run for Linux. For a Windows CI comparison, add the `windows`
+label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
+manually from Actions. It also runs on pushes to `main` and nightly at 03:00 UTC. The
+**Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
+and lists their failing tests when an evidence report is available.
+
+Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
+agents' work running too), Proofkin's `claims` check through the agent's checks tool:
+
+| Run | Before the build profiles above | With them, all 1,696 tests passing |
+| --- | --- | --- |
+| Cold (no `target` folder) | 1,230 s, with 6 failing tests | 1,285 s: building took 289 s, the tests the rest |
+| Warm (deps built, Proofkin's own code changed) | | 1,227 s: building took 221 s; 807 s in an earlier run (building 98 s) |
+| Warm (nothing changed) | | 646 s and 762 s: building took 3 to 5 s |
+
+The tests take most of every run, and their time varies by up to a half with what else the
+machine runs (630 s to 1,000 s here), so measure more than once. Change a file's content to
+measure a warm build: setting its `LastWriteTime` alone rebuilt nothing here.
 
 ## Commits the boss adds to a pull request
 

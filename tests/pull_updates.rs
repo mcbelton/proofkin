@@ -26,6 +26,7 @@ use proofkin::pulls::{
 };
 use proofkin::resume::{self, Ask, ReadyResume, automatic::Retrier};
 use proofkin::runs::{RunRecord, unix_now};
+use proofkin::shares::Share;
 use proofkin::worktree::{Worktree, read_note};
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -1223,21 +1224,31 @@ impl StoppedPull<'_> {
             host: "github.com".into(),
         });
         profile.save().unwrap();
+        let mut config = AgentConfig::new("replacement", key);
+        config.network = Network::Local;
+        config.repos_path = Some(profile.repos_path());
+        config.worktrees_dir = profile.worktrees_dir();
+        let share = config
+            .shares
+            .add_with(
+                "checkout",
+                self.other_clone,
+                Access::Full,
+                [(CHECK.to_owned(), self.check.to_owned())].into(),
+                true,
+            )
+            .unwrap();
         RepoStore {
             repos: vec![Repo {
-                name: "checkout".into(),
+                name: share.name.clone(),
                 slug: slug.into(),
                 host: "github.com".into(),
-                path: self.other_clone.to_owned(),
+                path: share.path.clone(),
                 branch: "main".into(),
             }],
         }
         .save(&profile.repos_path())
         .unwrap();
-        let mut config = AgentConfig::new("replacement", key);
-        config.network = Network::Local;
-        config.repos_path = Some(profile.repos_path());
-        config.worktrees_dir = profile.worktrees_dir();
         let pulls = Arc::new(FastPulls {
             inner: ProfilePulls::new(profile),
             case: self.case,
@@ -1255,16 +1266,6 @@ impl StoppedPull<'_> {
             calls: AtomicUsize::new(0),
             finish_ci: Notify::new(),
         }));
-        config
-            .shares
-            .add_with(
-                "checkout",
-                self.other_clone,
-                Access::Full,
-                [(CHECK.to_owned(), self.check.to_owned())].into(),
-                true,
-            )
-            .unwrap();
         // A takeover doesn't need this folder owner's permission to open a PR.
         config
             .shares
@@ -1962,17 +1963,17 @@ async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
         );
         [("local-check".to_owned(), command)].into()
     });
-    let (pulls, _) = test_pulls(temp.path(), &clone, Case::Clean);
     let model = Arc::new(ChainedFeatures::default());
     let mut worker = AgentConfig::new("worker", SecretKey::generate());
     worker.network = Network::Local;
     worker.worktrees_dir = temp.path().join("worktrees");
-    worker.pulls = Some(pulls.clone());
     worker.executor = Some(model.clone());
-    worker
+    let share = worker
         .shares
         .add_with("app", &clone, Access::Full, checks, true)
         .unwrap();
+    let (pulls, _) = test_pulls(temp.path(), share, Case::Clean);
+    worker.pulls = Some(pulls.clone());
     worker.shares.set_pull_requests("app", true, false).unwrap();
     let mut boss = AgentConfig::new("boss", SecretKey::generate());
     boss.network = Network::Local;
@@ -2300,7 +2301,7 @@ fn local_clones(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (origin, seed, clone)
 }
 
-fn test_pulls(home: &Path, clone: &Path, case: Case) -> (Arc<FastPulls>, PathBuf) {
+fn test_pulls(home: &Path, share: &Share, case: Case) -> (Arc<FastPulls>, PathBuf) {
     let mut profile = Profile::open_in(home, "worker").unwrap();
     profile.config.github = Some(GithubAuth::Gh {
         user: "worker".into(),
@@ -2309,10 +2310,10 @@ fn test_pulls(home: &Path, clone: &Path, case: Case) -> (Arc<FastPulls>, PathBuf
     profile.save().unwrap();
     RepoStore {
         repos: vec![Repo {
-            name: "app".into(),
+            name: share.name.clone(),
             slug: "acme/app".into(),
             host: "github.com".into(),
-            path: clone.to_owned(),
+            path: share.path.clone(),
             branch: "main".into(),
         }],
     }
@@ -2444,7 +2445,6 @@ async fn run_case(gh: &Path, case: Case) {
     wt.note(&signed, &note).await.unwrap();
     drop(wt);
 
-    let (pulls, repos_path) = test_pulls(&home, &clone, case);
     let resolver = Arc::new(Resolver {
         // A paused step resolves as Resolved does once it is resumed.
         case: if case == Case::Paused {
@@ -2458,17 +2458,11 @@ async fn run_case(gh: &Path, case: Case) {
     });
     let mut worker = AgentConfig::new("worker", worker_key);
     worker.network = Network::Local;
-    let keeps_receipts = matches!(
-        case,
-        Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped
-    );
-    worker.repos_path = (case.stops_after_opening() || keeps_receipts).then_some(repos_path);
     worker.worktrees_dir = temp.path().join("maintenance");
-    worker.pulls = Some(pulls.clone());
     if !matches!(case, Case::NoModel | Case::Clean | Case::Claims) {
         worker.executor = Some(resolver.clone());
     }
-    worker
+    let share = worker
         .shares
         .add_with(
             "app",
@@ -2478,6 +2472,13 @@ async fn run_case(gh: &Path, case: Case) {
             true,
         )
         .unwrap();
+    let (pulls, repos_path) = test_pulls(&home, share, case);
+    worker.pulls = Some(pulls.clone());
+    let keeps_receipts = matches!(
+        case,
+        Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped
+    );
+    worker.repos_path = (case.stops_after_opening() || keeps_receipts).then_some(repos_path);
     worker
         .shares
         .set_pull_requests("app", true, case.fixes_ci())
@@ -3219,6 +3220,10 @@ async fn run_case(gh: &Path, case: Case) {
 
         let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
         tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+        // The boss's key is in its secrets folder (the profile was opened outside the
+        // default home); with this home as default, the CLI would use the OS credential
+        // store where there is one (Windows) and get another identity.
+        tokio::process::Command::env(&mut cli, "PROOFKIN_SECRET_STORE", "file");
         let child = cli
             .args([
                 "pr",
@@ -3234,20 +3239,30 @@ async fn run_case(gh: &Path, case: Case) {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        wait_for(case, "the resumed step to update its original PR", || {
-            commented() == 2
-        })
-        .await;
+        // Its output is read while it runs: if it ends before the update, the test says why
+        // at once instead of waiting out the update.
+        let mut answer = tokio::spawn(child.wait_with_output());
+        tokio::select! {
+            biased;
+            () = wait_for(case, "the resumed step to update its original PR", || {
+                commented() == 2
+            }) => {}
+            ended = &mut answer => {
+                let out = ended.unwrap().unwrap();
+                panic!(
+                    "pr retry ended before updating the PR: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+        }
         let retried = bare_git(&origin, &["rev-parse", BRANCH]);
         assert_eq!(
             bare_git(&origin, &["show", "-s", "--format=%P", &retried]),
             format!("{signed} {base}")
         );
         reply(gh, "MERGED", "UNKNOWN", &base, &retried);
-        let answer = timeout(wait(), child.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
+        let answer = timeout(wait(), answer).await.unwrap().unwrap().unwrap();
         assert!(
             answer.status.success(),
             "{}",
@@ -3294,6 +3309,7 @@ async fn run_case(gh: &Path, case: Case) {
         } else {
             let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
             tokio::process::Command::env(&mut cli, "PROOFKIN_HOME", &home);
+            tokio::process::Command::env(&mut cli, "PROOFKIN_SECRET_STORE", "file");
             let answer = cli
                 .args(["pr", "retry", "7", "--profile", "boss"])
                 .output()

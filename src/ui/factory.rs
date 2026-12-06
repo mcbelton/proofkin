@@ -56,9 +56,30 @@ fn draft_json(draft: &Draft, problems: &[Problem]) -> Value {
 }
 
 fn catalog_of(s: &Shared, name: &str) -> Result<Catalog, ApiError> {
-    Catalog::of(&s.profile_now())
-        .map(|c| c.without(name))
-        .map_err(internal)
+    Catalogs::new(s).without(name)
+}
+
+/// The profile's catalog for one answer, read once (it reads many files) however many
+/// agents' drafts the answer checks against it.
+struct Catalogs<'a> {
+    s: &'a Shared,
+    read: Option<Catalog>,
+}
+
+impl<'a> Catalogs<'a> {
+    fn new(s: &'a Shared) -> Self {
+        Self { s, read: None }
+    }
+
+    /// The catalog for checking `name`'s own draft (see [`Catalog::without`]).
+    fn without(&mut self, name: &str) -> Result<Catalog, ApiError> {
+        let catalog = match self.read.take() {
+            Some(catalog) => catalog,
+            None => Catalog::of(&self.s.profile_now()).map_err(internal)?,
+        };
+        self.read = Some(catalog.clone());
+        Ok(catalog.without(name))
+    }
 }
 
 pub(super) async fn list_templates() -> Json<Value> {
@@ -376,7 +397,13 @@ fn evaluation_brief(e: &Evaluation, running: bool) -> Value {
 
 /// An agent as the contract lists it, with its draft's problems and its latest
 /// evaluations.
-fn agent_json(store: &FactoryStore, s: &Shared, name: &str, all: bool) -> Result<Value, ApiError> {
+fn agent_json(
+    store: &FactoryStore,
+    s: &Shared,
+    catalogs: &mut Catalogs,
+    name: &str,
+    all: bool,
+) -> Result<Value, ApiError> {
     let draft = store.draft(name).map_err(internal)?;
     let state = store.state(name).map_err(internal)?;
     if draft.is_none() && state.is_none() {
@@ -388,7 +415,7 @@ fn agent_json(store: &FactoryStore, s: &Shared, name: &str, all: bool) -> Result
         .and_then(Value::as_str)
         .unwrap_or_default();
     let problems = match &draft {
-        Some(d) => runner::draft_problems(store, name, &d.blueprint, &catalog_of(s, name)?),
+        Some(d) => runner::draft_problems(store, name, &d.blueprint, &catalogs.without(name)?),
         None => Vec::new(),
     };
     let running = store.evaluation_running();
@@ -480,11 +507,12 @@ pub(super) fn agents(s: &Shared) -> Result<Value, ApiError> {
     let store = FactoryStore::of(&s.info.profile);
     // Retired agents whose retention passed lose their releases and reports now.
     let _ = crate::factory::lifecycle::purge_due(&store, chrono::Utc::now());
+    let mut catalogs = Catalogs::new(s);
     let agents = store
         .names()
         .map_err(internal)?
         .iter()
-        .map(|name| agent_json(&store, s, name, false))
+        .map(|name| agent_json(&store, s, &mut catalogs, name, false))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({ "agents": agents }))
 }
@@ -497,14 +525,15 @@ pub(super) async fn get_agent(
     if crate::profile::validate_name(&name).is_err() {
         return Err(not_found(format!("the factory has no agent '{name}'")));
     }
-    let mut agent = agent_json(&store, &s, &name, true)?;
+    let mut catalogs = Catalogs::new(&s);
+    let mut agent = agent_json(&store, &s, &mut catalogs, &name, true)?;
     // The models it would be evaluated on now, and those left out; what its blueprint may
     // name, for the form that configures it.
     if let Some(draft) = store.draft(&name).map_err(internal)?
         && let Ok(bp) = from_value(&draft.blueprint)
     {
         let offers = eval_peer(&s).map(|p| p.offers);
-        let catalog = catalog_of(&s, &name)?;
+        let catalog = catalogs.without(&name)?;
         let routes = crate::factory::routing::candidates(&bp, &catalog, offers.as_ref(), true);
         agent["candidates"] = json!(routes.candidates);
         agent["left_out"] = routes
@@ -520,7 +549,7 @@ pub(super) async fn get_agent(
         && let Ok(bp) = runner::blueprint_of(&build)
     {
         let offers = eval_peer(&s).map(|p| p.offers);
-        let catalog = catalog_of(&s, &name)?;
+        let catalog = catalogs.without(&name)?;
         let routes = crate::factory::routing::candidates(&bp, &catalog, offers.as_ref(), true);
         agent["candidates"] = json!(routes.candidates);
         agent["left_out"] = routes

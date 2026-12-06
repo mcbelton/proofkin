@@ -2428,7 +2428,8 @@ mod tests {
         assert!(store.plugin_dir("web-tools").join("server.js").is_file());
         assert!(store.install(&fetched, None).is_err(), "names are unique");
         assert_eq!((store.skills().len(), store.agents().len()), (1, 1));
-        assert_eq!(plugin.source, src.display().to_string());
+        let source = plain(src.canonicalize().unwrap());
+        assert_eq!(plugin.source, source.display().to_string());
 
         // Offer the browser in a folder: placeholders filled, origin remembered.
         let app = dir.path().join("app");

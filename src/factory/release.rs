@@ -974,8 +974,74 @@ pub fn verify_bundle(dir: &Path, name: &str, version: &str, publisher_id: &str) 
 }
 
 fn verify_in(dir: &Path, name: &str, version: &str, bundle: Option<&str>) -> Result<Release> {
-    let release: Release = read_json(&dir.join(RELEASE_FILE))?
-        .ok_or_else(|| anyhow!("{} is missing", RELEASE_FILE))?;
+    let mut files = BTreeMap::new();
+    read_bytes(dir, "", &mut files)?;
+    let key = verified_key(name, version, bundle, &files);
+    if let Some(release) = VERIFIED.lock().unwrap().get(&key) {
+        return Ok(release.clone());
+    }
+    let release = verify_files(dir, name, version, bundle, files)?;
+    let mut verified = VERIFIED.lock().unwrap();
+    if verified.len() >= VERIFIED_KEPT {
+        verified.clear();
+    }
+    verified.insert(key, release.clone());
+    Ok(release)
+}
+
+/// Releases that verified, by [`verified_key`]: the same bytes verify the same way, and
+/// verifying checks the signature of every run of its report (a page of an agent's releases
+/// would check them all again each time it loads).
+static VERIFIED: std::sync::Mutex<BTreeMap<[u8; 32], Release>> =
+    std::sync::Mutex::new(BTreeMap::new());
+/// How many verified releases [`VERIFIED`] keeps before it starts again.
+const VERIFIED_KEPT: usize = 256;
+
+/// What a verification checked: the release asked for, its publisher (for a bundle), and
+/// every file of its folder by path and bytes.
+fn verified_key(
+    name: &str,
+    version: &str,
+    bundle: Option<&str>,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    part(name.as_bytes());
+    part(version.as_bytes());
+    part(bundle.unwrap_or_default().as_bytes());
+    part(&[u8::from(bundle.is_some())]);
+    for (path, bytes) in files {
+        part(path.as_bytes());
+        part(bytes);
+    }
+    hash.finalize().into()
+}
+
+/// [`verify_in`] on the files read from `dir`.
+fn verify_files(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    bundle: Option<&str>,
+    mut files: BTreeMap<String, Vec<u8>>,
+) -> Result<Release> {
+    let path = dir.join(RELEASE_FILE);
+    let release: Release = serde_json::from_slice(
+        &files
+            .remove(RELEASE_FILE)
+            .ok_or_else(|| anyhow!("{} is missing", RELEASE_FILE))?,
+    )
+    .map_err(|e| {
+        anyhow!(
+            "{} is damaged ({e}): fix or remove it; it was left as it is",
+            path.display()
+        )
+    })?;
     let m = &release.manifest;
     release.verify_signature()?;
     if let Some(publisher) = bundle
@@ -994,9 +1060,6 @@ fn verify_in(dir: &Path, name: &str, version: &str, bundle: Option<&str>) -> Res
             m.version
         );
     }
-    let mut files = BTreeMap::new();
-    read_bytes(dir, "", &mut files)?;
-    files.remove(RELEASE_FILE);
     for (path, hash) in &m.files {
         match files.get(path) {
             None => bail!("{path} is missing"),

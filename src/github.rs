@@ -1931,9 +1931,20 @@ pub fn unlink(
     let mut shares = profile.shares()?;
     shares.remove(name)?;
     shares.save(&profile.shares_path())?;
-    if delete && repo.path.starts_with(profile.repos_dir()) {
-        std::fs::remove_dir_all(&repo.path)
-            .with_context(|| format!("removing {}", repo.path.display()))?;
+    if delete {
+        // Linked paths are canonical, but the profile can be opened through a path alias.
+        let repos_dir = profile.repos_dir();
+        let root = repos_dir
+            .canonicalize()
+            .with_context(|| format!("resolving {}", repos_dir.display()))?;
+        let path = repo
+            .path
+            .canonicalize()
+            .with_context(|| format!("resolving {}", repo.path.display()))?;
+        if path != root && path.starts_with(&root) {
+            std::fs::remove_dir_all(&repo.path)
+                .with_context(|| format!("removing {}", repo.path.display()))?;
+        }
     }
     Ok(shares)
 }

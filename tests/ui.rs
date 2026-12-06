@@ -11368,11 +11368,30 @@ async fn a_tab_at_an_allowed_host_signs_in_with_github_only_as_an_allowed_accoun
         !saved.contains(&alice),
         "a session is saved only as its hash"
     );
-    for token in &tokens {
-        for file in &files {
-            let text = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
-            assert!(!text.contains(token), "{} has a token", file.display());
+    // Windows refuses to read a file another process holds locked (the running agent's
+    // agent.lock): those are read once it has stopped.
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    let no_token = |file: &std::path::Path, bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        for token in &tokens {
+            assert!(
+                !text.contains(token.as_str()),
+                "{} has a token",
+                file.display()
+            );
         }
+    };
+    let mut locked = Vec::new();
+    for file in &files {
+        match std::fs::read(file) {
+            Ok(bytes) => no_token(file, &bytes),
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => {
+                locked.push(file.clone());
+            }
+            Err(e) => panic!("{}: {e}", file.display()),
+        }
+    }
+    for token in &tokens {
         for answer in &answers {
             assert!(!answer.contains(token), "{answer}");
         }
@@ -11388,6 +11407,9 @@ async fn a_tab_at_an_allowed_host_signs_in_with_github_only_as_an_allowed_accoun
     assert!(ok, "{error}");
     assert_eq!(at_tunnel(alice).await, 401);
     child.kill().await.unwrap();
+    for file in &locked {
+        no_token(file, &std::fs::read(file).unwrap());
+    }
 }
 
 /// `proofkin ui github-app`, `proofkin ui github-users add|remove|list` and `proofkin ui hosts

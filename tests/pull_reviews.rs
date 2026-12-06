@@ -46,6 +46,12 @@ const CHECK: &str = "keeps-valid-text";
 const JOB: &str = "checks / formatting";
 const CI_CONTENT_SOURCE: &str = r#"<external_content source="GitHub Actions failed job">"#;
 const TEST_WAIT: Duration = Duration::from_secs(120);
+/// A boss wait for checks that ends: long enough that its first look (two `gh` processes,
+/// slow to start on a busy Windows machine) ends well before it, so it looks again.
+const ENDING_CHECKS_WAIT: ChecksWait = ChecksWait {
+    every: Duration::from_secs(1),
+    up_to: Duration::from_secs(10),
+};
 const REDACTED_SAMPLE: &str = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
 const EVIDENCE_TEST: &str = "agents::a_live_stream_ends_where_it_used_to";
 
@@ -768,17 +774,6 @@ impl Fixture {
             host: "github.com".into(),
         });
         profile.save().unwrap();
-        RepoStore {
-            repos: vec![Repo {
-                name: "app".into(),
-                slug: "acme/app".into(),
-                host: "github.com".into(),
-                path: clone.clone(),
-                branch: "main".into(),
-            }],
-        }
-        .save(&profile.repos_path())
-        .unwrap();
         let reviewer = Arc::new(Reviewer {
             mode,
             origin: origin.clone(),
@@ -814,10 +809,21 @@ impl Fixture {
         } else {
             [(CHECK.to_owned(), check)].into()
         };
-        worker
+        let share = worker
             .shares
             .add_with("app", &clone, Access::Full, offered, true)
             .unwrap();
+        RepoStore {
+            repos: vec![Repo {
+                name: share.name.clone(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: share.path.clone(),
+                branch: "main".into(),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
         worker.shares.set_pull_requests("app", true, false).unwrap();
         worker.trust.allow(TrustedPeer {
             name: "boss".into(),
@@ -2257,8 +2263,9 @@ fn the_boss_leaves_a_ready_head_to_the_owner_if_its_check_fails_or_none_starts_i
                     boss_sees_no_checks_yet(&mut f, TEST_WAIT);
                     format!("not all GitHub checks passed: `ci` failed on `{short}`")
                 } else {
-                    boss_sees_no_checks_yet(&mut f, Duration::from_millis(500));
-                    format!("no GitHub checks started on `{short}` in 1 second")
+                    boss_sees_no_checks_yet(&mut f, TEST_WAIT);
+                    f.merge_checks = ENDING_CHECKS_WAIT;
+                    format!("no GitHub checks started on `{short}` in 10 seconds")
                 };
                 let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
                 run.says("merges it once it's green").await;
@@ -2285,14 +2292,11 @@ fn the_boss_leaves_a_ready_head_to_the_owner_if_its_check_does_not_finish_in_tim
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             // The ready head's check started, but it is still running when the wait ends.
             f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
-            f.merge_checks = ChecksWait {
-                every: Duration::from_millis(50),
-                up_to: Duration::from_secs(1),
-            };
+            f.merge_checks = ENDING_CHECKS_WAIT;
             let short = f.signed[..7].to_owned();
             let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
             run.says("merges it once it's green").await;
-            let reason = format!("GitHub checks on `{short}` didn't finish in 1 second");
+            let reason = format!("GitHub checks on `{short}` didn't finish in 10 seconds");
             f.waits_for_owner(run, &format!("the boss left the merge to you: {reason}"))
                 .await;
             assert!(f.calls("BossPullRequestFailedChecks").len() >= 2);
