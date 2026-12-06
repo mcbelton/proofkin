@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "UI-REMOTE-ACCESS-DEV-TUNNEL-1090",
+      "area": "ui",
+      "claim": "Remote access to the boss's web UI through a private Dev Tunnel is set up, started, checked, replaced and removed from the web UI's Settings › Remote access (Dev Tunnel) card or with proofkin ui tunnel status|setup|start|stop|check|replace|remove --profile P (issue #1090). Readiness says whether the devtunnel CLI is installed and signed in (devtunnel user show) with the commands that fix it; Proofkin never signs in. Set up says first what the profile lacks (a GitHub app, an allowed account) and otherwise creates a private tunnel (never --allow-anonymous) whose port forwards the web UI's port with --protocol http --host-header unchanged --origin-header unchanged, allows its host with the GitHub sign-in and shows its URL, without hosting it. Start runs devtunnel host as the agent's child process, its output in the profile's devtunnel-host.log, starts it again with backoff after it stops on its own, and hosts it again when the agent starts if it was on; Stop ends that. The check, on Start, every 10 minutes while hosted and on demand, goes through the relay with a connect token from devtunnel token and reports each part: the page loads, the API asks for a sign-in, MCP is refused, and a live stream opens and carries an event; the token stays in memory (never logged, saved or shown) and the check's session ends with it. When only the stream fails the card and the feed say the relay wedged the port (#1080) and offer Replace, which makes a new private tunnel, allows its host, removes the old host, stops and deletes the old tunnel and shows the new URL. Remove stops the tunnel, removes its host and deletes it. Replace and Remove ask first, naming what they delete (the command needs --yes). Every action is refused (403, remote:true) through an allowed host, link-only included, and through a proxy at 127.0.0.1. The README's remote-access guide, docs/troubleshooting.md and docs/stand-in.md use the card and the command and keep the manual steps as a fallback.",
+      "tests": [
+        "lib::ui::tunnel::readiness_says_whether_devtunnel_is_installed_and_signed_in",
+        "lib::ui::tunnel::set_up_makes_a_private_tunnel_whose_port_keeps_host_and_origin",
+        "lib::ui::tunnel::a_tunnel_whose_port_could_not_be_made_is_deleted",
+        "lib::ui::tunnel::the_tunnel_host_comes_from_show_or_else_from_its_id",
+        "lib::ui::tunnel::the_connect_token_is_read_from_its_line_and_a_failure_never_shows_it",
+        "ui::tunnel_setup_makes_a_private_tunnel_whose_port_keeps_host_and_origin_and_adds_its_host",
+        "ui::a_started_tunnel_is_hosted_checked_end_to_end_and_restarted_after_a_crash",
+        "ui::a_tunnel_whose_live_stream_is_wedged_is_replaced_by_a_new_one_and_deleted",
+        "ui::proofkin_ui_tunnel_sets_up_starts_checks_and_removes_the_tunnel_from_the_command_line",
+        "ui::every_remote_access_action_is_refused_through_an_allowed_host",
+        "ui::the_remote_access_card_shows_each_state_and_offers_replace_for_a_wedged_tunnel"
+      ]
+    }
+  ]
+}

@@ -115,6 +115,21 @@ impl Auth {
         Ok(token)
     }
 
+    /// Ends the session `token` opens, if any.
+    pub(super) fn remove(&self, token: &str) -> Result<()> {
+        let mut recent = self.recent.lock().unwrap();
+        let _lock = FileLock::acquire(&self.path)?;
+        let mut kept = load(&self.path)?;
+        let hash = digest(token);
+        let before = kept.len();
+        kept.retain(|entry| !same_secret(&hash, &entry.sha256));
+        recent.remove(&hash);
+        if kept.len() != before {
+            write_atomic_private(&self.path, &serde_json::to_vec_pretty(&kept)?)?;
+        }
+        Ok(())
+    }
+
     fn check(&self, hash: &str, record: bool, kind: &Kind) -> Result<bool> {
         let mut recent = self.recent.lock().unwrap();
         let mut lock = None;
