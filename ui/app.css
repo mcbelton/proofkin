@@ -1092,6 +1092,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-col { position: relative; display: flex; flex-direction: column; gap: 6px; }
 /* Each column waits for the one before it. */
 .plan-col + .plan-col::before { content: "→"; position: absolute; left: -14px; top: 50%; transform: translateY(-50%); color: var(--muted); }
+/* A step that hasn't started: its chip, and the button that moves it (#1050). */
+.step-chip-move { display: inline-flex; align-items: center; gap: 4px; }
+.step-chip-move .chip-move { min-height: 28px; padding: 2px 8px; font-size: 12.5px; }
 .step-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; min-height: 28px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; }
 .step-chip.has-review { display: inline-grid; grid-template-columns: auto auto minmax(0, 1fr); border-radius: var(--radius-sm); text-align: left; }
 .step-chip .chip-review { grid-column: 2 / -1; color: var(--muted); overflow-wrap: anywhere; }

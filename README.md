@@ -1037,6 +1037,8 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
+| `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
+| `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it) |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
@@ -1315,12 +1317,21 @@ report after api,tests @helper Write a one-paragraph status report
   why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It never
   picks an agent on the boss's own machine (the same machine ID) while another member can
   run it, so the boss's machine keeps its room for the boss.
+- <a id="work-off"></a>**Keep work off this machine.** `proofkin machine work off --profile
+  boss` (or **Keep work off this machine** in the web UI's **Settings**, under the agent's
+  settings) makes it strict: no squad, `#any` or fallback step goes to an agent on the
+  boss's own machine, even when no other member can run it. Such a step waits, and its
+  progress says why: *waiting: work is kept off this machine (w1 is on it) and no member
+  of #any elsewhere can run it; proofkin machine work on lets it run here*. A step that
+  names a peer on that machine (`@w1`) still runs there. `proofkin machine work on` (the
+  default) lets work run there again, and waiting steps go on at once.
 - **A step held back by its machine moves.** A squad or `#any` step that has waited 30
   minutes on its worker for memory, disk space, the processors or a free task slot on that
   machine moves to another member that can run it now, as a turned-down step moves (its
   card says **moved here**: *it waited 30 minutes for its machine: waiting for memory: …*).
   If no other member can take it, it keeps waiting where it is. A step on a named `@peer`
-  keeps waiting there, and its progress says why.
+  keeps waiting there, and its progress says why, unless it has a
+  [fallback](#plan-move) or you move it.
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
@@ -1481,6 +1492,48 @@ proofkin plan resume 12 --profile boss               # or --step review
   running here or an unknown step, and 409 when it is already so or the step has ended.
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
   with who paused it (`by`) and when (`at_ms`).
+
+<a id="plan-move"></a>
+
+**A step that hasn't started can move to another peer or squad.** A step waits on its
+peer for a free slot, or for the peer to resume, while another peer may be idle. In the
+web UI, **Move…** on its chip, or **Move to…** on its card in **Tasks**, opens **Move
+step**: pick a connected peer that offers the step's folder, or a squad, and **Move
+step**. On the terminal, with the agent's web UI running:
+
+```powershell
+proofkin plan move 12 build @w2 --profile boss        # to a peer
+proofkin plan move 12 build '#devboxes' --profile boss # to a squad
+```
+
+- Only a step that hasn't started moves: one waiting, waiting for its peer, or queued on
+  it (a queued one is taken back from its peer first). It keeps its folder (`@w2`, not
+  `@w2:app`), and goes there only if that peer, or a member of that squad, can run it:
+  its provider, folder, checks and access. Sign-off, pull request, team, availability and
+  `@workiq` steps don't move.
+- **A pull request step follows the branch.** The pull request step that opens a moved
+  step's work goes to the peer that made it, as the routing rules for squads say, so the
+  move is refused when that peer can't open it (*for pull request step ship (folder 'app'
+  on w2 doesn't take pull request steps …)*).
+- The card shows where the step goes now and, once it runs, **moved here** and *by you*.
+  Moves are kept with the run (`moves` in `runs-in-progress\<plan>.json`), so they hold
+  when the agent restarts.
+- **A pinned step can have a fallback.** `build @belton-devbox-office2:proofkin or
+  #devboxes move-after=15 Build it` runs on that peer, but goes to the squad instead:
+  - at once, when the peer isn't connected, turns the step down, or goes away;
+  - after waiting there `move-after=` minutes (1 to 1440, default 10) for a free slot or
+    for the peer to resume, as a [held-back squad step](#squads-and-plans) moves. Its card
+    says **moved here**: *it waited 15 minutes on belton-devbox-office2: …*.
+
+  The fallback takes no folder (the step keeps its own), and only a step pinned to a peer
+  has one: not a squad, sign-off, pull request or team step. The plan check refuses a
+  fallback that isn't a squad, and says when the peer isn't connected (*w1 is not
+  connected: it goes to #devboxes instead*). A fallback never goes to an agent on the
+  boss's machine while [work is kept off it](#work-off).
+- The web UI does it with `POST /api/plans/{id}/steps/{step}/move` and
+  `{"to": "@peer"}` or `{"to": "#squad"}`. It answers `{"message": …}`, 404 for a plan not
+  running here or an unknown step, 400 for a place that can't run it, and 409 for a step
+  that started or ended, can't move, or already goes there.
 
 <a id="run-resume"></a>
 

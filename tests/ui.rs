@@ -4795,6 +4795,75 @@ async fn a_held_step_blocks_only_the_steps_after_it_and_a_stopped_step_resumes()
     boss.agent.shutdown().await;
 }
 
+/// Move to… (#1050): the web UI moves a step that hasn't started to a peer or squad that can
+/// run it, and its card shows where it goes; it refuses a place that can't, where it
+/// already goes, and a step it doesn't know or of a plan that ended.
+#[tokio::test]
+async fn the_web_ui_moves_a_step_that_hasnt_started_and_refuses_one_that_cant_move() {
+    let rig = PauseRig::new(&["gate"]).await;
+    let boss = rig.boss().await;
+    let plan = boss
+        .plan("gate @worker gate\nlater after gate @worker later")
+        .await;
+    rig.until_started("gate", 1).await;
+    let move_to = async |step: &str, to: &str| {
+        let body = json!({ "to": to }).to_string();
+        let path = format!("/api/plans/{plan}/steps/{step}/move");
+        let answer = request(
+            boss.port,
+            "POST",
+            &path,
+            &boss.host,
+            Some(&boss.token),
+            Some(&body),
+        )
+        .await;
+        let text = answer.json()["error"]
+            .as_str()
+            .or(answer.json()["message"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        (answer.status, text)
+    };
+    assert_eq!(
+        move_to("later", "@nobody").await,
+        (400, "nobody is not connected".to_owned())
+    );
+    let (status, error) = move_to("later", "worker").await;
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("@peer or #squad"), "{error}");
+    assert_eq!(
+        move_to("later", "@worker").await,
+        (409, "step later already goes to @worker".to_owned())
+    );
+    assert_eq!(move_to("nope", "#any").await.0, 404);
+    assert_eq!(
+        move_to("later", "#any").await,
+        (200, format!("Moved step later of plan {plan} to #any."))
+    );
+    boss.until("its card shows where it goes", |steps| {
+        step_of(steps, "later")["target"] == "#any"
+    })
+    .await;
+    assert_eq!(
+        move_to("later", "#any").await,
+        (409, "step later already goes to #any".to_owned())
+    );
+
+    rig.open("gate", 1);
+    boss.until("the plan ended", |steps| {
+        steps.iter().all(|t| t["status"] == "done")
+    })
+    .await;
+    assert_eq!(rig.started("later"), 1);
+    let (status, error) = move_to("later", "@worker").await;
+    assert!(
+        status == 404 || (status == 409 && error == "step later has already ended"),
+        "{status} {error}"
+    );
+    boss.agent.shutdown().await;
+}
+
 /// Pauses are kept with the run (#1035): after the agent restarts the plan is still
 /// paused and a held step still held, until each is resumed.
 #[tokio::test]

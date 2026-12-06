@@ -727,6 +727,7 @@ impl RunRecord {
             merge_owner: false,
             changes: None,
             base: None,
+            fallback: None,
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims

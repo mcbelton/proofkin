@@ -60,6 +60,12 @@ const SETTINGS = [
     value: ({ autoResume }) => settingsOnOff(autoResume),
   },
   {
+    id: "work-off", section: "agent", name: "Keep work off this machine",
+    what: "No squad, #any or fallback step goes to an agent on this machine, even when no other member can run it: such a step waits and says why. Off by default.",
+    words: "plans squad boss machine local agents",
+    value: ({ workOff }) => settingsOnOff(workOff),
+  },
+  {
     id: "delegate", section: "agent", name: "Delegated sign-offs",
     what: "Lets the boss's model review and answer your plan sign-offs. You can still answer first; Microsoft 365 changes always need you.",
     words: "plans approve approval boss",
@@ -270,6 +276,7 @@ function settingsSnapshot() {
     installReleases: read(() => installReleasesSetting.enabled()),
     upgradePeers: read(() => upgradePeersSetting.enabled()),
     autoResume: read(() => autoResumeEnabled),
+    workOff: read(() => workOffSetting.enabled()),
     delegate: read(() => delegateSetting),
     merge: read(() => mergeMode),
     mergeQueue: read(() => mergeQueueMode),
