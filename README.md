@@ -142,7 +142,7 @@ the peer used the GitHub CLI's sign-in.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, and Node and Playwright's browsers for e2e checks
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
@@ -1039,6 +1039,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](#plan-pause) a plan running in the profile's web UI, or one of its steps |
+| `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
 | `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it) |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
@@ -4690,6 +4691,92 @@ The built-in check `review:rehearsal` proves the rehearsal is usable:
 ```powershell
 proofkin playbook show rehearse --set peer=alice --set folder=shop --set change="Wishlist" --set reviewers=qa > rehearse.plan
 ```
+
+### Running checks on demand
+
+You can run any of a folder's checks on its peer now, without a model step (issue #1038).
+The peer must be serving (`--serve`), but doesn't need a model provider.
+
+- **In the web UI:** choose **Run checks…** on the peer's card. In the dialog, pick the
+  folder, tick the checks, and optionally type a pull request's branch. Then choose
+  **Run checks**. The button shows only for peers that run checks on demand (Proofkin with
+  this feature) and that share with you a folder that has checks.
+- **From the command line:**
+
+  ```powershell
+  proofkin checks run alice:app test lint --profile bob
+  proofkin checks run alice:app e2e --branch fix-sign-in --profile bob
+  ```
+
+  The command goes through the profile's web UI if it is running. Otherwise it starts the
+  profile's agent until the run ends (`--wait` is how many seconds it waits for the peer
+  to connect, default 10). The output prints as it comes, and the command exits 1 if a
+  check fails.
+
+How it runs:
+
+- The checks run on the folder's default branch, or on the branch you name. The branch is
+  checked out apart, so the folder itself doesn't change. A linked repository's clone
+  fetches the branch from its pull request's repository first.
+- Each check waits for a check slot on the peer's machine, as a step's checks do. The
+  task's card shows the output as it comes, along with which check is running and which
+  have passed or failed.
+- The peer signs the result. It is kept as an evidence run that claims, for example,
+  `test, lint pass on alice:app, branch fix-sign-in`. Open the run from **Runs**.
+- What it can't run is refused in words: a peer that isn't connected, a folder it doesn't
+  share with you, a check the folder doesn't have, or `deps` (which changes `Cargo.lock`,
+  so only a model step runs it). The folder's own checks run its code, so they need full
+  access. Built-in checks need only read access.
+- `POST /api/checks/run` with `{"peer", "share", "checks", "branch"}` does the same. With
+  `"stream": true` it answers one JSON object a line (`text`, `output`, then `done` with
+  `ok` and `run`).
+
+### End-to-end UX tests (`e2e`)
+
+An `e2e` check runs a folder's [Playwright](https://playwright.dev) tests headless. A bare
+`e2e` in a folder's checks (`--check e2e`) runs `npx playwright test --reporter=line,json`.
+Write `e2e=<command>` to run something else. The worker points Playwright's JSON report at a
+file of its own. From that report it keeps:
+
+- each test's result;
+- its screenshots;
+- for each failure, its trace and video;
+- the accessibility violations [axe](https://github.com/dequelabs/axe-core) found
+  (attachments named `accessibility` or `axe`).
+
+The hashes of these files are signed with the result. Their bytes are kept with the run,
+apart from `run.json`, up to 16 MiB a report.
+
+The run dialog's **End-to-end tests** section shows failures first, then flaky, passed and
+skipped tests. Each test has its project (for example `chromium-dark`), its error and its
+screenshots inline (PNG, JPEG and WebP only). Buttons download a failure's trace (open it
+with `npx playwright show-trace`) and video. The section ends with axe's violations: each
+one's rule, impact, help text, number of elements and test. The section follows the page's
+theme, can be reached with the keyboard, and its screenshots have text alternatives.
+
+The built-in `e2e` skill and `e2e` playbook have a model write those tests:
+
+```powershell
+proofkin playbook show e2e --set peer=alice --set folder=shop > e2e.plan
+```
+
+The model works from the app's spec (the user stories and acceptance criteria in
+`spec/SPEC.md`) and its test plan (`design/test-plan.md`, if there is one). The playbook's
+`e2e` variable names the folder's e2e check (default `e2e`). The tests it writes, under
+that check, cover:
+
+- each user flow, done with the keyboard only;
+- both themes (`colorScheme` light and dark);
+- accessibility, with `@axe-core/playwright`;
+- a screenshot of each page.
+
+You then sign off on the tests.
+
+**Prerequisites.** The peer needs Node.js 18 or later and Playwright's browsers
+(`npx playwright install --with-deps chromium` in the folder). `proofkin doctor` checks for
+both (in `PLAYWRIGHT_BROWSERS_PATH` or Playwright's default folder) and says how to install
+what is missing. A missing one makes the doctor fail only when one of the profile's folders
+has an `e2e` check.
 
 ### Options
 

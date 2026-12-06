@@ -1735,6 +1735,10 @@
         <h3 id="run-graph-h">Steps</h3>
         <div id="run-graph-view"></div>
       </section>
+      <section id="run-e2e" class="run-e2e" tabindex="0" aria-labelledby="run-e2e-h" hidden>
+        <h3 id="run-e2e-h">End-to-end tests</h3>
+        <div id="run-e2e-view"></div>
+      </section>
       <div id="run-report" class="result" tabindex="0"></div>
     </div>
   </dialog>
@@ -1958,6 +1962,32 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="peer-limits-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="peer-limits-submit">Save limits</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="checks-run-dialog" aria-labelledby="checks-run-h">
+    <form method="dialog" id="checks-run-form" novalidate>
+      <h2 id="checks-run-h">Run checks</h2>
+      <p class="muted small">The peer runs them now in its folder, with no model, one at a time as its check slots allow. Their output shows on the task as it comes, and the result is kept as an evidence run.</p>
+      <label class="field narrow">
+        <span>Folder</span>
+        <select id="checks-run-share" aria-describedby="checks-run-share-hint"></select>
+        <span class="muted small" id="checks-run-share-hint">The peer's folders that have checks. They run the folder's code, so you need full access in it.</span>
+      </label>
+      <fieldset class="field checks-run-checks">
+        <legend>Checks</legend>
+        <div id="checks-run-list" class="mcp-options"></div>
+      </fieldset>
+      <label class="field narrow">
+        <span>Branch</span>
+        <input id="checks-run-branch" type="text" autocomplete="off" spellcheck="false" aria-describedby="checks-run-branch-hint">
+        <span class="muted small" id="checks-run-branch-hint">A pull request's branch, for example fix-sign-in. Empty: the folder's default branch.</span>
+      </label>
+      <p class="form-error" id="checks-run-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="checks-run-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="checks-run-submit">Run checks</button>
       </div>
     </form>
   </dialog>

@@ -138,6 +138,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ),
     ("release-notes", include_str!("../skills/release-notes.md")),
     ("diagnose", include_str!("../skills/diagnose.md")),
+    ("e2e", include_str!("../skills/e2e.md")),
     (
         "production-readiness",
         include_str!("../skills/production-readiness.md"),

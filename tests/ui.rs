@@ -9903,6 +9903,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "agent-factory",
             "release",
             "develop-sdlc",
+            "e2e",
             "review-docs",
             "improve-docs",
             "readiness",
@@ -21095,6 +21096,287 @@ async fn the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_update
         .collect();
     assert!(waiting.is_empty(), "the page marked both done: {waiting:?}");
     agent.shutdown().await;
+}
+
+/// A page of agent "boss" and a worker sharing `folder` as "app" with `checks`, connected to
+/// it (#1038).
+async fn check_run_page(
+    home: &std::path::Path,
+    folder: &std::path::Path,
+    checks: std::collections::BTreeMap<String, String>,
+) -> (
+    ChatPage,
+    Agent,
+    tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>,
+) {
+    let profile = Profile::open_in(home, "boss").unwrap();
+    let mut config = AgentConfig::new("worker", SecretKey::generate());
+    config.serve_checks = true;
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        profile.identity().unwrap().public(),
+        Access::Full,
+    ));
+    config
+        .shares
+        .add_with("app", folder, Access::Full, checks, false)
+        .unwrap();
+    let (worker, worker_events) = Agent::bind(config).await.unwrap();
+
+    let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config
+        .trust
+        .allow(signoff_peer_with("worker", worker.id(), Access::Full));
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let server = ui::start(
+        agent.clone(),
+        events,
+        UiInfo {
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::Full,
+            workspace: home.to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (address, token) = server.url.split_once("/#t=").unwrap();
+    let port = address.rsplit_once(':').unwrap().1.parse().unwrap();
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+    page.agent.connect(worker.addr()).await.unwrap();
+    wait_until("the worker's folder is seen", || {
+        page.agent.peers().iter().any(|peer| {
+            peer.id == worker.id() && peer.shares.iter().any(|share| share.name == "app")
+        })
+    })
+    .await;
+    (page, worker, worker_events)
+}
+
+/// The JSON lines of a streamed answer's body (its chunk sizes left out).
+fn json_lines(body: &str) -> Vec<Value> {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Issue #1038: the page runs a folder's checks on its peer now. Streamed, as
+/// `proofkin checks run` asks, their output comes as it is made, and the run is kept with
+/// its signed evidence; what can't run is refused in words.
+#[tokio::test]
+async fn checks_run_on_demand_from_the_page_stream_their_output_and_keep_a_run() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let checks = [("hello".to_owned(), "echo checked the folder".to_owned())].into();
+    let (page, _worker, _events) = check_run_page(home.path(), folder.path(), checks).await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    let peer = state["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "worker")
+        .cloned()
+        .unwrap();
+    assert_eq!(peer["check_runs"], true, "{peer}");
+
+    let ask = json!({ "peer": "worker", "share": "app", "checks": ["hello"], "stream": true });
+    let answer = page.call("POST", "/api/checks/run", Some(ask)).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(answer.headers.contains("application/x-ndjson"));
+    let lines = json_lines(&answer.body);
+    assert_eq!(lines[0]["text"], "sent to worker", "{lines:?}");
+    let streamed: String = lines.iter().filter_map(|l| l["output"].as_str()).collect();
+    assert!(streamed.contains("checked the folder"), "{lines:?}");
+    let done = lines.last().unwrap();
+    assert_eq!((&done["done"], &done["ok"]), (&json!(true), &json!(true)));
+    assert!(
+        done["output"]
+            .as_str()
+            .unwrap()
+            .contains("Ran in folder 'app'")
+    );
+    let run = done["run"].as_str().unwrap();
+    let runs = runs_listed(page.port, &page.token, 1).await;
+    assert_eq!(runs[0]["id"], run);
+    let details = page.call("GET", &format!("/api/runs/{run}"), None).await;
+    assert_eq!(details.status, 200, "{}", details.body);
+    let details = details.json();
+    assert_eq!(details["signatures"][0]["ok"], true, "{details}");
+    assert!(
+        details["report"]
+            .as_str()
+            .unwrap()
+            .contains("hello passes on worker:app"),
+        "{details}"
+    );
+    assert_eq!(details["e2e"], 0);
+
+    // Not streamed: the task's card, which ends with its run.
+    let ask = json!({ "peer": "worker", "share": "app", "checks": ["hello"] });
+    let card = page.call("POST", "/api/checks/run", Some(ask)).await;
+    assert_eq!(card.status, 200, "{}", card.body);
+    let card = check_run_card(&page, &card.json()["id"]).await;
+    assert_eq!(card["status"], "done", "{card}");
+    assert!(card["run"].is_string(), "{card}");
+
+    for (ask, error) in [
+        (
+            json!({ "peer": "worker", "share": "app", "checks": ["deploy"] }),
+            "folder 'app' on worker has no check named 'deploy' (it has: hello)",
+        ),
+        (
+            json!({ "peer": "worker", "share": "docs", "checks": ["hello"] }),
+            "worker shares no folder named 'docs' with you",
+        ),
+        (
+            json!({ "peer": "worker", "share": "app", "checks": [] }),
+            "pick at least one check to run",
+        ),
+        (
+            json!({ "peer": "nobody", "share": "app", "checks": ["hello"] }),
+            "nobody is not connected",
+        ),
+    ] {
+        let refused = page.call("POST", "/api/checks/run", Some(ask)).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.json()["error"], error);
+    }
+}
+
+/// The card of task `id`, once it has finished.
+async fn check_run_card(page: &ChatPage, id: &Value) -> Value {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            if let Some(card) = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| &card["id"] == id && card["status"] != "running")
+            {
+                return card.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the check run finished")
+}
+
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_folder(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+/// Issue #1038: an `e2e` check's Playwright report (a fixture's here) is kept with its run:
+/// each test's result, failures first, with screenshots shown inline, a failure's trace and
+/// video to download, and the accessibility violations axe found.
+#[tokio::test]
+async fn an_e2e_checks_results_screenshots_and_failures_are_kept_and_shown() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/e2e");
+    copy_folder(&fixture, folder.path());
+    // Stands in for Playwright: writes its report where the check asks, and fails.
+    let command = if cfg!(windows) {
+        r#"copy /y report.json "%PLAYWRIGHT_JSON_OUTPUT_FILE%" >nul & echo 1 failed & exit /b 1"#
+    } else {
+        r#"cp report.json "$PLAYWRIGHT_JSON_OUTPUT_FILE"; echo 1 failed; exit 1"#
+    };
+    let checks = [("e2e".to_owned(), command.to_owned())].into();
+    let (page, _worker, _events) = check_run_page(home.path(), folder.path(), checks).await;
+
+    let ask = json!({ "peer": "worker", "share": "app", "checks": ["e2e"] });
+    let card = page.call("POST", "/api/checks/run", Some(ask)).await;
+    assert_eq!(card.status, 200, "{}", card.body);
+    let card = check_run_card(&page, &card.json()["id"]).await;
+    assert_eq!(card["status"], "failed", "{card}");
+    let run = card["run"].as_str().unwrap().to_owned();
+    let details = page
+        .call("GET", &format!("/api/runs/{run}"), None)
+        .await
+        .json();
+    assert_eq!(details["e2e"], 1, "{details}");
+    assert_eq!(
+        details["signatures"][0]["ok"], true,
+        "the files' hashes stay signed when their bytes are kept apart: {details}"
+    );
+
+    let shown = page
+        .call("GET", &format!("/api/runs/{run}/e2e"), None)
+        .await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let report = &shown.json()["reports"][0];
+    assert_eq!(report["check"], "e2e");
+    assert_eq!(
+        report["tally"],
+        "2 passed, 1 failed, 1 flaky, 1 skipped; 1 accessibility violation"
+    );
+    let tests = report["tests"].as_array().unwrap();
+    let statuses: Vec<&str> = tests
+        .iter()
+        .map(|t| t["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["failed", "flaky", "passed", "passed", "skipped"],
+        "failures first"
+    );
+    let failed = &tests[0];
+    assert_eq!(failed["title"], "sign in › rejects a wrong password");
+    assert!(failed["error"].as_str().unwrap().contains("toBeVisible"));
+    let shot = failed["screenshots"][0]["src"].as_str().unwrap();
+    assert!(shot.starts_with("data:image/png;base64,"), "{shot}");
+    assert_eq!(report["violations"][0]["id"], "color-contrast");
+
+    let trace = failed["trace"]["sha256"].as_str().unwrap();
+    let file = page
+        .call("GET", &format!("/api/runs/{run}/e2e/{trace}"), None)
+        .await;
+    assert_eq!(file.status, 200);
+    assert!(file.headers.contains("content-type: application/zip"));
+    assert!(
+        file.headers.contains("filename=\"trace.zip\""),
+        "{}",
+        file.headers
+    );
+    let video = failed["video"]["sha256"].as_str().unwrap();
+    let file = page
+        .call("GET", &format!("/api/runs/{run}/e2e/{video}"), None)
+        .await;
+    assert_eq!(file.status, 200);
+    assert!(file.headers.contains("content-type: video/webm"));
+    let none = "0".repeat(64);
+    let missing = page
+        .call("GET", &format!("/api/runs/{run}/e2e/{none}"), None)
+        .await;
+    assert_eq!(missing.status, 404);
+    assert!(missing.json()["error"].is_string());
 }
 
 // ---------- remote access through a private Dev Tunnel (#1090) ----------

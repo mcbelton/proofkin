@@ -1,0 +1,10 @@
+// End-to-end UX tests of a web app in the folder: a model writes Playwright tests from
+// the app's spec (spec/SPEC.md: its user stories and acceptance criteria) and its test
+// plan (design/test-plan.md, if there is one), covering every user flow with the keyboard,
+// both themes, accessibility with axe and screenshots; the folder's e2e check runs them
+// headless and keeps their results, screenshots and failures; then you accept them.
+// Vars: peer, folder, app (the web app), e2e (the folder's e2e check), approver
+claim: E2E-1 Every user flow of the app has a Playwright test, run with the keyboard in both themes, with an axe accessibility scan and screenshots, and the e2e check passes
+claim: E2E-2 The end-to-end results, their screenshots and the accessibility findings were accepted
+write @{{peer}}:{{folder}} skill=e2e verify={{e2e}} attempts=3 claims=E2E-1 Write end-to-end UX tests with Playwright for {{app}}. Read spec/SPEC.md (its user stories and acceptance criteria) and the test plan (design/test-plan.md, if present), then test each user flow with the keyboard in the light and dark themes, scan each screen with axe (attached as "accessibility") and attach screenshots, until the {{e2e}} check passes.
+signoff after write approve @{{approver}} claims=E2E-2 Accept the end-to-end tests of {{app}}: open the run's end-to-end results (failures first, with their screenshots) and its accessibility violations.
