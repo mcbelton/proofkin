@@ -5438,6 +5438,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         retry_profile: None,
         takeover: None,
         boss_merges: false,
+        people: Default::default(),
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await
@@ -10752,7 +10753,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::StandIn(_)
             | AuditRecord::MergeHold(_)
             | AuditRecord::Limits(_)
-            | AuditRecord::PeerReview(_) => None,
+            | AuditRecord::PeerReview(_)
+            | AuditRecord::PeerApproval(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);

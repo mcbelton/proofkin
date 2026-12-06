@@ -923,6 +923,8 @@ impl Shared {
                             "login": info.login,
                             "label": info.label(),
                             "checks": info.checks,
+                            // Whether it approves them for this agent too (#1128).
+                            "approve": info.approve_mode().as_str(),
                         })
                     })
                     .collect();
@@ -9229,7 +9231,10 @@ async fn answer_approval(
         (false, true) => Answer::Changes,
         (false, false) => Answer::Reject,
     };
-    if answer != Answer::Approve && body.note.trim().is_empty() {
+    if answer != Answer::Approve
+        && body.note.trim().is_empty()
+        && !(answer == Answer::Reject && s.agent.is_pull_approval(id))
+    {
         return Err(bad_request(if answer == Answer::Changes {
             "say what to change"
         } else {
@@ -9280,6 +9285,9 @@ async fn audit(
                 }
                 crate::audit::AuditRecord::PeerReview(review) => {
                     Some(("peer_review_text", review.describe()))
+                }
+                crate::audit::AuditRecord::PeerApproval(approval) => {
+                    Some(("peer_approval_text", approval.describe()))
                 }
                 _ => None,
             };

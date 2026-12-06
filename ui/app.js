@@ -1111,6 +1111,7 @@ function renderPeers() {
           el("span", { class: "name", text: p.name, title: p.name }),
           loadBadge(p),
           peerReviewsBadge(p),
+          peerApprovesBadge(p),
           peerDetailsToggle(p, detailsId, open)),
         el("span", { class: "peer-meta" },
           p.version ? `Proofkin v${p.version}` : "Version not reported",
@@ -1718,6 +1719,21 @@ function peerReviewsBadge(p) {
     class: "badge peer-reviews",
     title: `Reviews pull requests for this agent: ${lines.join("; ")}`,
     text: "reviews PRs",
+  });
+}
+
+/** A peer that approves pull requests for this agent (#1128): "approves PRs" when it
+ * approves automatically on its owner's conditions, "approves if asked" when its owner
+ * decides each, with the repositories in its title. */
+function peerApprovesBadge(p) {
+  const approving = (p.reviews ?? []).filter((r) => r.approve === "auto" || r.approve === "ask");
+  if (!approving.length) return null;
+  const auto = approving.some((r) => r.approve === "auto");
+  const lines = approving.map((r) => `${r.repo} ${r.approve === "auto" ? "automatically, on its owner's conditions" : "when its owner approves"}`);
+  return el("span", {
+    class: `badge peer-approves ${auto ? "auto" : "ask"}`,
+    title: `Approves pull requests for this agent: ${lines.join("; ")}`,
+    text: auto ? "approves PRs" : "approves if asked",
   });
 }
 
@@ -2564,6 +2580,27 @@ function peerReviewNode(r) {
       `${r.peer}'s review on GitHub`) : null);
 }
 
+/** A peer asked to approve a pull request step's pull request (#1128): "src/: belton-devbox
+ * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval. */
+function peerApprovalNode(a) {
+  const how = a.mode === "ask" ? "approves if its owner agrees" : "approves automatically";
+  const what = a.what === "approvals" ? "an approval" : a.what === "last push" ? "the last push" : a.what;
+  const since = reviewMinutes(Date.now() - a.since_ms);
+  const state = {
+    reviewing: `reviewing, ${since}`,
+    waiting_owner: `waiting for its owner, ${since}`,
+    approved: "approved",
+    declined: `declined: ${a.reason ?? "no reason given"}`,
+    timed_out: `no answer: ${a.reason ?? "it timed out"}`,
+    failed: `couldn't approve: ${a.reason ?? "no reason given"}`,
+  }[a.state] ?? a.state;
+  const problem = ["declined", "timed_out", "failed"].includes(a.state);
+  return el("p", { class: `task-progress peer-approval ${a.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(a.since_ms)}` },
+    `${what}: ${a.peer} ${how}: ${state}`,
+    a.url ? " · " : null,
+    a.url ? externalLink(a.url, "approval", `${a.peer}'s approval on GitHub`) : null);
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -2869,6 +2906,10 @@ function taskNode(t, planGoing = false) {
   // The peers reviewing its pull request for this boss, and how each review stands (#1127).
   if (t.status === "running" && t.pull_request && t.progress?.peer_reviews?.length) {
     node.append(...t.progress.peer_reviews.map(peerReviewNode));
+  }
+  // The peers asked to approve it for this boss, and how each request stands (#1128).
+  if (t.status === "running" && t.pull_request && t.progress?.peer_approvals?.length) {
+    node.append(...t.progress.peer_approvals.map(peerApprovalNode));
   }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {
@@ -3942,16 +3983,19 @@ function renderApprovals() {
   $("#approvals-panel").hidden = !approvals.length;
   $("#approvals-count").textContent = approvals.length;
   list.replaceChildren(...approvals.map((a) => {
+    // A peer's request to approve its pull request (#1128): Approve or Decline, a note optional.
+    const pull = Boolean(a.pull_request);
     const note = el("textarea", {
       rows: "2", class: "approval-note", maxlength: "500", "aria-label": `Note for request ${a.id}`,
-      placeholder: a.changes ? "Note (required to ask for changes or reject)" : "Note (required to reject)",
+      placeholder: pull ? "Note (optional, sent with a decline)"
+        : a.changes ? "Note (required to ask for changes or reject)" : "Note (required to reject)",
     });
     // Its note is Markdown: Write / Preview shows it as it will look.
     const noteBox = mdPreview.attach(note, { name: `the note for request ${a.id}`, shown: "note" }).box;
     const error = el("p", { class: "form-error", role: "alert" });
     // approve: true, "changes" or false (reject).
     const answer = async (how, button) => {
-      if (how !== true && !note.value.trim()) {
+      if (how !== true && !pull && !note.value.trim()) {
         error.textContent = how === "changes" ? "Say what to change." : "Say why you reject it.";
         note.focus();
         return;
@@ -3962,19 +4006,22 @@ function renderApprovals() {
           method: "POST",
           body: JSON.stringify({ approved: how === true, changes: how === "changes", note: note.value }),
         });
-        toast(how === true ? "Approved" : how === "changes" ? "Asked for changes: the work is done again, then you're asked again" : "Rejected");
+        toast(pull
+          ? how === true ? "Approved: it posts an approving review with its GitHub account" : "Declined: the boss asks someone else"
+          : how === true ? "Approved" : how === "changes" ? "Asked for changes: the work is done again, then you're asked again" : "Rejected");
       } catch (err) {
         button.disabled = false;
         error.textContent = err.message;
       }
     };
-    const details = el("details", {}, el("summary", { text: "What you're approving" }),
+    const details = el("details", { open: pull }, el("summary", { text: "What you're approving" }),
       el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text)));
     if (a.plan_signoff) details.append(approvalChanges(a.id, details));
-    return el("li", { class: "task approval" },
+    return el("li", { class: `task approval${pull ? " pull-approval" : ""}` },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: `${a.title} · from ${a.from}` }),
         el("span", { class: "status waiting", text: "Needs you" })),
+      pull ? el("p", { class: "task-meta" }, externalLink(a.pull_request, "Pull request", `The pull request ${a.from} asks you to approve`)) : null,
       el("p", {
         id: `approval-review-error-${a.id}`, class: "warn-text small",
         hidden: !a.delegation_error, text: delegationErrorText(a.delegation_error),
@@ -3999,7 +4046,7 @@ function renderApprovals() {
             onclick: (e) => answer("changes", e.currentTarget),
           }, "Ask for changes")
           : null,
-        el("button", { type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, "Reject")));
+        el("button", { type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, pull ? "Decline" : "Reject")));
   }));
 }
 
@@ -4702,10 +4749,26 @@ function peerReviewsValue(info) {
   return info.offers.map((o) => `${o.repo} for ${o.requesters.join(", ")}`).join(" · ");
 }
 
+/** How it approves for each peer (#1128): "approves automatically for boss; asks you for carol". */
+function peerApproveText(o) {
+  const words = { auto: "approves automatically", ask: "asks you before approving" };
+  const parts = Object.entries(o.approve ?? {}).filter(([, p]) => words[p.mode])
+    .map(([name, p]) => `${words[p.mode]} for ${name}`);
+  return parts.join("; ");
+}
+
 /** An offer in words: "ada/app for boss, carol · code-review (gpt-5) · runs the folder's checks". */
 function peerReviewOfferText(o) {
   const how = o.model ? `${o.engine_label} (${o.model})` : o.engine_label;
-  return `${o.repo} for ${o.requesters.join(", ")} · ${how}${o.folder ? " · runs the folder's checks" : ""}`;
+  const approve = peerApproveText(o);
+  return `${o.repo} for ${o.requesters.join(", ")} · ${how}${o.folder ? " · runs the folder's checks" : ""}${approve ? ` · ${approve}` : ""}`;
+}
+
+/** A whole number of at least 1 typed in `text`, null for none, or NaN when it isn't one. */
+function peerApproveLimit(text) {
+  const typed = String(text ?? "").trim();
+  if (!typed) return null;
+  return /^[0-9]+$/.test(typed) && Number(typed) >= 1 ? Number(typed) : NaN;
 }
 
 /** The form's request, or what is wrong with it: { body } or { problem }. */
@@ -4719,6 +4782,18 @@ function peerReviewsBody(typed) {
   const body = { repo, on: true, requesters: typed.requesters, engine: how.engine(name) };
   const model = typed.model.trim();
   if (model && typed.how !== "copilot-review") body.model = model;
+  // Approving is off unless chosen: then the limits typed, the agent's defaults otherwise.
+  if (typed.approve && typed.approve !== "off") {
+    const maxLines = peerApproveLimit(typed.maxLines);
+    const perHour = peerApproveLimit(typed.perHour);
+    if (Number.isNaN(maxLines)) return { problem: "Most changed lines is a whole number of at least 1." };
+    if (Number.isNaN(perHour)) return { problem: "Approvals per hour is a whole number of at least 1." };
+    body.approve = typed.approve;
+    const never = (typed.never ?? "").split(",").map((g) => g.trim()).filter(Boolean);
+    if (never.length) body.never_approve = never;
+    if (maxLines !== null) body.max_lines = maxLines;
+    if (perHour !== null) body.per_hour = perHour;
+  }
   return { body };
 }
 
@@ -4729,16 +4804,28 @@ function renderPeerReviewsHow() {
   $("#peer-reviews-model-field").hidden = $("#peer-reviews-engine").value === "copilot-review";
   const names = how.name === "Agent role" ? peerReviews?.agents : peerReviews?.skills;
   $("#peer-reviews-names").replaceChildren(...(names ?? []).map((value) => el("option", { value })));
+  $("#peer-reviews-approve-limits").hidden = $("#peer-reviews-approve").value === "off";
+  const never = peerReviews?.never_approve ?? [];
+  $("#peer-reviews-never-hint").textContent = `Comma-separated, like CODEOWNERS patterns, added to ${never.join(", ")}.`;
+  $("#peer-reviews-max-lines-hint").textContent = `Empty: ${peerReviews?.max_lines ?? 1000}. Larger changes are declined.`;
+  $("#peer-reviews-per-hour-hint").textContent = `Empty: ${peerReviews?.per_hour ?? 10}. Once reached, it declines until an hour has passed.`;
 }
 
 function renderPeerReviews() {
   const info = peerReviews;
+  const approving = (info?.offers ?? []).some((o) => peerApproveText(o));
   $("#peer-reviews-account").textContent = !info ? "Loading…"
     : !info.serving ? "This agent reviews only while it serves peers: start it with --serve."
+    : info.login && approving ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes, and approvals where a repository below says so.`
     : info.login ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes; never approvals.`
     : "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.";
   $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
     el("span", { class: "small", text: peerReviewOfferText(o) }),
+    peerApproveText(o) ? el("button", {
+      type: "button", class: "btn small", disabled: savingPeerReviews,
+      "aria-label": `Stop approving ${o.repo}'s pull requests`,
+      onclick: () => stopPeerApproving(o),
+    }, "Stop approving") : null,
     el("button", {
       type: "button", class: "btn small", disabled: savingPeerReviews,
       "aria-label": `Stop reviewing ${o.repo}'s pull requests`,
@@ -4781,6 +4868,10 @@ async function savePeerReviews(event) {
     how: $("#peer-reviews-engine").value,
     name: $("#peer-reviews-name").value,
     model: $("#peer-reviews-model").value,
+    approve: $("#peer-reviews-approve").value,
+    never: $("#peer-reviews-never").value,
+    maxLines: $("#peer-reviews-max-lines").value,
+    perHour: $("#peer-reviews-per-hour").value,
   });
   if (!body) {
     error.textContent = problem;
@@ -4792,7 +4883,8 @@ async function savePeerReviews(event) {
     peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
     $("#peer-reviews-form").reset();
     for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
-    toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}`);
+    const approving = { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
+    toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}${approving}`);
   } catch (err) {
     error.textContent = err.message;
   } finally {
@@ -4834,8 +4926,35 @@ async function stopPeerReviews(offer) {
   }
 }
 
+async function stopPeerApproving(offer) {
+  const approving = Object.entries(offer.approve ?? {}).filter(([, p]) => p.mode !== "off").map(([name]) => name);
+  const yes = await confirmDialog({
+    title: `Stop approving ${offer.repo}?`,
+    body: `This agent goes on reviewing ${offer.repo}'s pull requests for ${offer.requesters.join(", ")}, but no longer approves them for ${approving.join(", ")}. Approval requests waiting for you are declined now. Approvals it already posted stay on GitHub.`,
+    confirm: "Stop approving",
+    danger: true,
+    focusFallback: $("#peer-reviews-repo"),
+  });
+  if (!yes) return;
+  savingPeerReviews = true;
+  renderPeerReviews();
+  try {
+    peerReviews = await api("/api/reviews", {
+      method: "POST", body: JSON.stringify({ repo: offer.repo, on: true, requesters: approving, approve: "off" }),
+    });
+    $("#peer-reviews-error").textContent = "";
+  } catch (err) {
+    $("#peer-reviews-error").textContent = err.message;
+  } finally {
+    savingPeerReviews = false;
+    renderPeerReviews();
+    if (focusLost()) $("#peer-reviews-repo").focus();
+  }
+}
+
 function initPeerReviews() {
   $("#peer-reviews-form").addEventListener("submit", savePeerReviews);
+  $("#peer-reviews-approve").addEventListener("change", renderPeerReviewsHow);
   $("#peer-reviews-cancel").addEventListener("click", cancelPeerReviews);
   $("#peer-reviews-engine").addEventListener("change", renderPeerReviewsHow);
 }
@@ -8497,6 +8616,16 @@ async function loadAudit() {
         el("div", { class: "task-meta" }, stamp(e.ts_ms),
           e.review_url ? " · " : null,
           e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null)));
+      continue;
+    }
+    // Not a task: this agent approved, or declined approving, a peer's pull request (#1128).
+    if (e.peer_approval) {
+      const problem = e.peer_approval !== "approved";
+      list.append(el("li", { class: `audit-item peer-approval-entry${problem ? " declined" : ""}` },
+        el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : "Approved"} a pull request for ${e.requester}` }),
+        el("div", { class: "task-meta" }, stamp(e.ts_ms),
+          e.url ? " · " : null,
+          e.url ? externalLink(e.url, "approval", "The approving review on GitHub") : null)));
       continue;
     }
     if (e.requested_by || e.event) {

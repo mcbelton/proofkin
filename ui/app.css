@@ -1622,6 +1622,12 @@ a.btn { text-decoration: none; }
 .peer-reviews-list:empty { display: none; }
 .peer-reviews-offer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .peer-reviews-peers { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+/* Approving (#1128): its limits show only while it approves; peers that approve get a badge,
+   and the step card a line per approval asked. */
+.peer-reviews-approve-limits { display: grid; gap: 12px; }
+.badge.peer-approves.auto { background: var(--success-soft); color: var(--success); }
+.badge.peer-approves.ask { background: var(--info-soft); color: var(--info); }
+.task-progress.peer-approval.approved { color: var(--success); }
 .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .file-btn { position: relative; }
 .file-btn input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }

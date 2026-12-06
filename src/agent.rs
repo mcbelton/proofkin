@@ -44,6 +44,7 @@ use crate::worktree::{PendingMerge, Worktree, branch_part, conflicts_named, mark
 mod check_run;
 mod lead;
 mod pause;
+mod peer_approvals;
 mod peer_control;
 mod peer_reviews;
 mod peer_upgrade;
@@ -1047,6 +1048,10 @@ pub struct ApprovalInfo {
     /// Why the boss left a delegated sign-off for the owner to answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegation_error: Option<String>,
+    /// A peer asks this agent to approve this pull request with its GitHub account (#1128):
+    /// approving posts the APPROVE review; declining needs no note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
 }
 
 /// A local sign-off's snapshot of the earlier work it covers, in plan order.
@@ -2014,6 +2019,13 @@ struct Inner {
     reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
     /// Pull request reviews asked of peers and not answered yet, by request id.
     review_waits: Mutex<HashMap<u64, peer_reviews::ReviewWait>>,
+    /// Pull request approvals asked of peers and not answered yet, by request id.
+    approve_waits: Mutex<HashMap<u64, peer_approvals::ApproveWait>>,
+    /// Approvals peers asked of this agent that wait for its owner, by approval id.
+    pull_approvals: Mutex<BTreeMap<u64, peer_approvals::PendingPull>>,
+    /// When it approved a pull request for a peer: (requester, repository, Unix ms), for
+    /// the hourly limit.
+    approved_at: Mutex<Vec<(String, String, u64)>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
 }
@@ -2186,6 +2198,9 @@ impl Agent {
             bundles: Mutex::new(HashMap::new()),
             reviewer: config.reviewer,
             review_waits: Mutex::new(HashMap::new()),
+            approve_waits: Mutex::new(HashMap::new()),
+            pull_approvals: Mutex::new(BTreeMap::new()),
+            approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
         });
         if inner.machine.is_some() {
@@ -2506,6 +2521,8 @@ impl Agent {
         });
         self.inner.shares_changed.notify_one();
         self.inner.send_shares();
+        // Turning approving off declines the approval requests waiting for the owner.
+        self.inner.decline_revoked();
     }
 
     /// Reloads the shared folders from `path` (the built-in data folder is at `data`)
@@ -3604,13 +3621,24 @@ impl Agent {
 
     /// Approval requests waiting for this agent's user.
     pub fn approvals(&self) -> Vec<ApprovalInfo> {
-        self.inner
+        let mut approvals: Vec<ApprovalInfo> = self
+            .inner
             .approvals
             .lock()
             .unwrap()
             .values()
             .map(|a| a.info.clone())
-            .collect()
+            .collect();
+        approvals.extend(
+            self.inner
+                .pull_approvals
+                .lock()
+                .unwrap()
+                .values()
+                .map(|p| p.info.clone()),
+        );
+        approvals.sort_by_key(|a| a.id);
+        approvals
     }
 
     /// Says in the activity ([`Event::NoticeFailed`]) that the notice of the sign-off titled
@@ -3699,6 +3727,9 @@ impl Agent {
         delegated: Option<(&crate::signoff::Review, &crate::signoff::Verdict)>,
     ) -> Result<()> {
         let note = note.trim();
+        if let Some(answered) = self.answer_pull_approval(id, answer, note, delegated.is_some()) {
+            return answered;
+        }
         let request = {
             let mut approvals = self.inner.approvals.lock().unwrap();
             let request = approvals
@@ -5160,6 +5191,7 @@ impl Inner {
                         plan_signoff: steps.is_some(),
                         changes,
                         delegation_error: None,
+                        pull_request: None,
                     },
                     requester,
                     task_id,
@@ -6244,6 +6276,7 @@ impl Inner {
         // What it still needs approved (#1126), and what its card was last sent of it.
         let mut approvals_watch =
             crate::pulls::approvals::Watch::new(&head, reviewing, crate::check_history::now_ms());
+        approvals_watch.ask_people(ask.people);
         let mut approvals: Option<crate::pulls::approvals::Approvals> = None;
         let mut approvals_sent: Option<crate::pulls::approvals::Approvals> = None;
         let (plan_reviewers, _) = crate::pulls::reviewers_to_ask(ask);
@@ -11073,6 +11106,25 @@ async fn run_connection(
                 }
                 Message::ReviewAnswer { request_id, answer } => {
                     let mut waits = inner.review_waits.lock().unwrap();
+                    // Only the peer it was asked of answers it.
+                    if waits.get(&request_id).is_some_and(|w| w.peer == peer_id)
+                        && let Some(wait) = waits.remove(&request_id)
+                    {
+                        let _ = wait.reply.send(*answer);
+                    }
+                }
+                Message::ApproveRequest { request_id, ask } => {
+                    let (inner, tx) = (inner.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let answer = inner.approve_for(peer_id, *ask).await;
+                        let _ = tx.send(Message::ApproveAnswer {
+                            request_id,
+                            answer: Box::new(answer),
+                        });
+                    });
+                }
+                Message::ApproveAnswer { request_id, answer } => {
+                    let mut waits = inner.approve_waits.lock().unwrap();
                     // Only the peer it was asked of answers it.
                     if waits.get(&request_id).is_some_and(|w| w.peer == peer_id)
                         && let Some(wait) = waits.remove(&request_id)

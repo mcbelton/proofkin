@@ -71,7 +71,7 @@ const planSuggest = (() => {
   // claim=, reviewer=) aren't offered: their option is.
   const KEY_ORDER = [
     "verify", "claims", "skill", "mcp", "model", "effort", "attempts", "timeout", "issue", "apply", "base",
-    "context", "save", "agent", "workiq", "levels", "changes", "delegate", "reviewers", "update", "comments",
+    "context", "save", "agent", "workiq", "levels", "changes", "delegate", "reviewers", "approvers", "update", "comments",
     "ci", "draft", "merge", "move-after",
   ];
   // The header lines in the order they are offered; claim: and wait: may be given more than

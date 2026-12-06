@@ -927,6 +927,7 @@ impl Fixture {
             retry_profile: None,
             takeover: None,
             boss_merges: false,
+            people: Default::default(),
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
