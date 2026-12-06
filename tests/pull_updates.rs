@@ -3071,9 +3071,9 @@ async fn run_case(gh: &Path, case: Case) {
             }
         }
         // The comment's first line says why the round gave up and whether another round helps.
-        let first_line = posted[0].lines().next().unwrap();
         match case {
             Case::OutsideGuard => {
+                let first_line = posted[0].lines().next().unwrap();
                 for want in [
                     "The model's resolution also changed `helper.txt`, which a conflict round \
                      may not change.",
@@ -3087,6 +3087,7 @@ async fn run_case(gh: &Path, case: Case) {
                 assert!(!first_line.contains("Try another round"), "{first_line}");
             }
             Case::ModelFails => {
+                let first_line = posted[0].lines().next().unwrap();
                 for want in [
                     "The round gave up because the model didn't finish: the model crashed.",
                     "Another round can help: `proofkin pr retry 7 --profile boss`",
