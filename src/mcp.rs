@@ -94,8 +94,8 @@ pub struct McpServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<McpPreset>,
     /// Other people's peers that may use it too, by allowlist name or `#squad`: the
-    /// server runs with its owner's credentials, so it reaches only the owner's own peers
-    /// (those with no GitHub account, or the owner's) unless named here (see
+    /// server runs with its owner's credentials, so it reaches only peers explicitly marked as
+    /// the owner's own, or on the owner's GitHub account, unless named here (see
     /// [`crate::shares::mcp_usable_by`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<String>,

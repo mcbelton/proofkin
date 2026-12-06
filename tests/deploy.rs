@@ -76,6 +76,7 @@ fn allowed(name: &str, key: &SecretKey, shares: &[&str]) -> TrustedPeer {
         access: Access::Full,
         shares: shares.iter().map(|s| s.to_string()).collect(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }

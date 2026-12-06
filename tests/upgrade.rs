@@ -891,6 +891,7 @@ fn allow(name: &str, id: iroh::EndpointId, can_upgrade: bool) -> TrustedPeer {
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }

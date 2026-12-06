@@ -652,7 +652,7 @@ impl ShareStore {
 
     /// The first time it runs since MCP offers became per peer (#1210): marks the shares as
     /// told, and says which offers stopped for other people's peers, one line each
-    /// (`share/server: peer (login), …`). Afterwards, or when none stopped, nothing.
+    /// (`share/server: peer (login, when known), …`). Afterwards, or when none stopped, nothing.
     pub fn upgrade_mcp_offers(
         &mut self,
         trust: &TrustStore,
@@ -670,10 +670,7 @@ impl ShareStore {
                     .iter()
                     .filter(|p| p.can_delegate && p.shares.contains(&share.name))
                     .filter(|p| server.offered(effective_access(p.access, share.max_access)))
-                    .filter_map(|p| {
-                        p.other_person(own_login)
-                            .map(|login| format!("{} ({login})", p.name))
-                    })
+                    .filter_map(|p| p.other_person_label(own_login))
                     .collect();
                 if !people.is_empty() {
                     stopped.push(format!("{}/{name}: {}", share.name, people.join(", ")));
@@ -861,8 +858,8 @@ fn names_peer(names: &[String], peer: &str, squads: &SquadStore) -> bool {
 }
 
 /// Whether `peer`'s tasks may use MCP server `server`, which runs with its owner's
-/// credentials: the owner's own peers (no GitHub account on the allowlist, or the owner's,
-/// `own_login`) may; another person's peer only when the offer names it, or a squad it is in.
+/// credentials: the owner's own peers (explicitly marked or on `own_login`) may; another
+/// person's peer only when the offer names it, or a squad it is in.
 pub fn mcp_usable_by(
     server: &McpServer,
     peer: &TrustedPeer,
@@ -874,9 +871,9 @@ pub fn mcp_usable_by(
 
 /// What the owner confirms before MCP server `server` names `peers` (as [`parse_mcp_peers`]
 /// takes them) in place of `before`: one sentence for each other person's peer it would newly
-/// reach, `<peer> (<login>) can use <server> as you`. None: it reaches no one new but the
-/// owner's own peers. A newly named name that is neither a peer on the allowlist nor a squad
-/// is refused.
+/// reach, `<peer> (<login>, when known) can use <server> as you`. None: it reaches no one new
+/// but the owner's own peers. A newly named name that is neither a peer on the allowlist nor a
+/// squad is refused.
 pub fn mcp_as_you(
     server: &str,
     peers: &[String],
@@ -902,8 +899,8 @@ pub fn mcp_as_you(
         .iter()
         .filter(|p| names_peer(&peers, &p.name, squads) && !names_peer(before, &p.name, squads))
         .filter_map(|p| {
-            p.other_person(own_login)
-                .map(|login| format!("{} ({login}) can use {server} as you", p.name))
+            p.other_person_label(own_login)
+                .map(|person| format!("{person} can use {server} as you"))
         })
         .collect())
 }
@@ -1364,6 +1361,7 @@ mod tests {
             access: Access::Full,
             shares: vec!["repo".into()],
             m365: None,
+            own: false,
             github: github.map(str::to_owned),
             agents: Vec::new(),
         }
@@ -1411,11 +1409,10 @@ mod tests {
             });
             visible[0].mcp.clone()
         };
-        // The owner's own peers: no account on the allowlist, or the owner's.
-        assert_eq!(
-            uses(&store, &person_peer("laptop", None)),
-            ["tickets", "wiki"]
-        );
+        // The owner's own peers: explicitly marked, or on the owner's GitHub account.
+        let mut laptop = person_peer("laptop", None);
+        laptop.own = true;
+        assert_eq!(uses(&store, &laptop), ["tickets", "wiki"]);
         assert_eq!(
             uses(&store, &person_peer("desk", Some("ALICE"))),
             ["tickets", "wiki"]
@@ -1432,6 +1429,11 @@ mod tests {
         // Another person's peer the offer doesn't name: none of them.
         let dave = person_peer("dave-laptop", Some("dave"));
         assert!(uses(&store, &dave).is_empty());
+        let unknown = person_peer("unknown-laptop", None);
+        assert!(
+            uses(&store, &unknown).is_empty(),
+            "no GitHub account is not an ownership mark"
+        );
 
         // Naming the peers is checked, and `#any` is refused: it would name no one.
         assert!(
@@ -1460,11 +1462,14 @@ mod tests {
 
     #[test]
     fn naming_another_persons_peer_for_an_mcp_server_says_it_runs_as_them() {
+        let mut laptop = person_peer("laptop", None);
+        laptop.own = true;
         let trust = TrustStore {
             peers: vec![
-                person_peer("laptop", None),
+                laptop,
                 person_peer("bob-laptop", Some("bob")),
                 person_peer("carol-laptop", Some("carol")),
+                person_peer("unknown-laptop", None),
             ],
             ..Default::default()
         };
@@ -1486,6 +1491,10 @@ mod tests {
                 "bob-laptop (bob) can use tickets as you",
                 "carol-laptop (carol) can use tickets as you",
             ]
+        );
+        assert_eq!(
+            as_you(&["unknown-laptop"], &[]).unwrap(),
+            ["unknown-laptop can use tickets as you"]
         );
         // The owner's own peer, or a peer named before: nothing new to confirm.
         assert!(as_you(&["laptop"], &[]).unwrap().is_empty());
@@ -1515,14 +1524,16 @@ mod tests {
         assert!(!store.mcp_per_peer);
         let mut read_only = person_peer("carol-laptop", Some("carol"));
         read_only.access = Access::ReadOnly;
-        let trust = TrustStore {
+        let mut trust = TrustStore {
             peers: vec![
                 person_peer("laptop", None),
                 person_peer("bob-laptop", Some("bob")),
                 read_only,
             ],
+            peer_owners_migrated: None,
             ..Default::default()
         };
+        assert_eq!(trust.upgrade_peer_owners(&store, &[]), ["laptop"]);
         // What stopped: only what another person's peer could use before.
         assert_eq!(
             store.upgrade_mcp_offers(&trust, Some("alice")),

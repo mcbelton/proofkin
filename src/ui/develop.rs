@@ -3590,6 +3590,7 @@ mod tests {
             access: Access::ReadOnly,
             shares,
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }

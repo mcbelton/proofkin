@@ -469,6 +469,7 @@ impl Node {
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.to_owned()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });
@@ -868,6 +869,7 @@ async fn a_peer_being_dialed_is_not_dialed_again_until_its_handshake_ends() {
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -6818,6 +6820,7 @@ async fn the_cli_resumes_a_stopped_run_and_sends_a_failed_steps_work_back() {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -8564,6 +8567,7 @@ async fn a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sen
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365: grant(&["General"]),
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -12382,6 +12386,7 @@ fn the_cli_refuses_a_squad_named_any_and_lists_the_built_in_one_first() {
             access: Access::ReadOnly,
             shares: vec![DATA_SHARE.to_owned()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         });
@@ -12471,6 +12476,7 @@ fn the_cli_asks_to_confirm_before_another_persons_peer_acts_as_the_owner() {
                 labels: vec!["General".into()],
                 tools: false,
             }),
+            own: false,
             github: github.map(str::to_owned),
             agents: Vec::new(),
         });
@@ -12508,9 +12514,14 @@ fn the_cli_asks_to_confirm_before_another_persons_peer_acts_as_the_owner() {
         "{said}"
     );
     assert_eq!(named(), vec!["pal".to_owned()]);
-    // The owner's own peer needs no confirmation.
-    let (ok, _, error) = cli("mcp peers app tickets mine --add --profile boss");
+    // A peer with no GitHub account is another person's too and needs confirmation.
+    let (ok, said, error) = cli("mcp peers app tickets mine --add --profile boss");
+    assert!(!ok, "{said}");
+    assert!(said.contains("mine can use tickets as you"), "{said}");
+    assert!(error.contains("nothing changed"), "{error}");
+    let (ok, said, error) = cli("mcp peers app tickets mine --add --yes --profile boss");
     assert!(ok, "{error}");
+    assert!(said.contains("mine can use tickets as you"), "{said}");
     assert_eq!(named(), vec!["pal".to_owned(), "mine".to_owned()]);
 
     // `mine` holds a Microsoft 365 grant: giving it another person's account asks first.
@@ -12530,6 +12541,28 @@ fn the_cli_asks_to_confirm_before_another_persons_peer_acts_as_the_owner() {
     let (ok, _, error) = cli("peers github mine carol-gh --yes --profile boss");
     assert!(ok, "{error}");
     assert_eq!(account().as_deref(), Some("carol-gh"));
+    let id = profile
+        .trust()
+        .unwrap()
+        .get_by_name("mine")
+        .unwrap()
+        .id
+        .to_string();
+    let (ok, _, error) = cli(&format!(
+        "peers allow {id} --name mine --delegate --share app --own --profile boss"
+    ));
+    assert!(ok, "{error}");
+    assert!(profile.trust().unwrap().get_by_name("mine").unwrap().own);
+    let (ok, _, error) = cli(&format!(
+        "peers allow {id} --name mine --delegate --share app --not-own --profile boss"
+    ));
+    assert!(!ok, "{error}");
+    assert!(error.contains("carol-gh"), "{error}");
+    let (ok, _, error) = cli(&format!(
+        "peers allow {id} --name mine --delegate --share app --not-own --yes --profile boss"
+    ));
+    assert!(ok, "{error}");
+    assert!(!profile.trust().unwrap().get_by_name("mine").unwrap().own);
 }
 
 /// `timeout=` cancels a step that takes too long (on its peer too).
@@ -13241,6 +13274,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
             labels: vec!["Confidential".into()],
             tools: false,
         }),
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -13302,6 +13336,7 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -13520,6 +13555,7 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
             labels: vec!["Confidential".into()],
             tools: false,
         }),
+        own: false,
         github: None,
         agents: Vec::new(),
     });

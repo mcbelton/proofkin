@@ -273,6 +273,7 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -968,6 +969,7 @@ async fn mcp_clients_follow_a_task_with_progress_notifications() {
         access: Access::ReadOnly,
         shares: vec!["data".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     };
@@ -1956,6 +1958,7 @@ fn chat_peer(name: &str, id: EndpointId) -> TrustedPeer {
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }

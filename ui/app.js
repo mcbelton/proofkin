@@ -1212,6 +1212,9 @@ function renderPeers() {
         t.github
           ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
           : null,
+        t.own
+          ? el("span", { class: "trust-own", title: "You marked this peer as your own, so its tasks may use account-backed offers without being named for each server", text: "Your peer" })
+          : null,
         el("div", { class: "peer-actions" },
           el("button", {
             type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
@@ -9600,6 +9603,7 @@ function openGrantDialog(peer, opener) {
   $("#add-delegate").checked = !!peer.can_delegate;
   $("#add-rate").value = peer.tasks_per_hour ?? 20;
   $("#add-access").value = peer.can_delegate ? peer.access ?? "read-only" : "read-only";
+  $("#add-own").checked = !!peer.own;
   $("#add-github").value = peer.github ?? "";
   $("#add-m365").checked = !!peer.m365;
   $("#add-m365-labels").value = peer.m365?.labels?.join(", ") ?? "";
@@ -9628,6 +9632,7 @@ async function submitAdd(e) {
   errorBox.textContent = "";
   labelsInput.removeAttribute("aria-invalid");
   const delegate = $("#add-delegate").checked;
+  const own = $("#add-own").checked;
   const grant = {
     delegate,
     tasks_per_hour: delegate ? Number($("#add-rate").value) || 20 : null,
@@ -9673,7 +9678,7 @@ async function submitAdd(e) {
       const saved = await confirmAsYou((confirm) => api(`/api/trust/${encodeURIComponent(peer.id)}`, {
         method: "PUT",
         body: JSON.stringify({
-          ...grant, m365, github, confirm,
+          ...grant, m365, github, own, confirm,
           // Don't overwrite a CLI change to a permission that wasn't edited here.
           can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
           can_control: control !== !!peer.can_control ? control : undefined,
@@ -9686,7 +9691,7 @@ async function submitAdd(e) {
     } else {
       const res = await confirmAsYou((confirm) => api("/api/trust", {
         method: "POST",
-        body: JSON.stringify({ ticket, name: $("#add-name").value.trim() || null, github: github || null, m365, confirm, ...grant }),
+        body: JSON.stringify({ ticket, name: $("#add-name").value.trim() || null, github: github || null, own, m365, confirm, ...grant }),
       }));
       if (!res) return;
       if (dialog.open) dialog.close();

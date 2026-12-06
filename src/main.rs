@@ -3285,9 +3285,9 @@ examples:
   proofkin mcp peers app tickets pal,#reviewers --yes
   proofkin mcp peers app tickets pal --add --yes
   proofkin mcp peers app tickets --none
-A peer is another person's when its allowlist entry names a GitHub account other than
-yours (peers allow --github). Each task such a peer runs with the server is audited
-with that account.")]
+A peer is another person's unless its allowlist entry is marked as your own or names
+your GitHub account (peers allow --own/--github). Each task such a peer runs with the
+server is audited with that account when one is known.")]
     Peers {
         share: String,
         name: String,
@@ -3389,8 +3389,8 @@ struct McpAddArgs {
     #[arg(long)]
     description: Option<String>,
     /// Another person's peer (its allowlist name) or #squad that may use the server too
-    /// (repeatable or comma-separated). It runs as you: your own peers (no GitHub account on
-    /// the allowlist, or yours) may use it, other people's peers only when named here.
+    /// (repeatable or comma-separated). It runs as you: peers marked as your own, or on your
+    /// GitHub account, may use it; other people's peers only when named here.
     #[arg(long = "for", value_name = "PEER|#SQUAD", value_delimiter = ',')]
     peers: Vec<String>,
     /// Confirm that the peers named with --for use the server as you (without it, says
@@ -3541,6 +3541,13 @@ agent's own --access.")]
         /// Forget the peer's GitHub account.
         #[arg(long)]
         no_github: bool,
+        /// Mark this as one of your own peers. Otherwise a peer with no GitHub account is
+        /// another person's, and receives account-backed access only when explicitly named.
+        #[arg(long, conflicts_with = "not_own")]
+        own: bool,
+        /// Clear an existing mark that this is one of your own peers.
+        #[arg(long, conflicts_with = "own")]
+        not_own: bool,
         /// Factory agents this peer may see in its catalog and import, as you publish them
         /// (comma-separated; `proofkin factory publish NAME --to PEER` grants them too).
         /// Without it, grants already set are kept.
@@ -3554,9 +3561,9 @@ agent's own --access.")]
         /// Take back every factory agent granted to the peer.
         #[arg(long)]
         no_agents: bool,
-        /// Confirm a Microsoft 365 grant to another person's peer (its --github account isn't
-        /// yours): without it, says what that account would receive as you and changes
-        /// nothing.
+        /// Confirm a Microsoft 365 grant to another person's peer (it isn't marked as yours
+        /// and its --github account isn't yours, or none is known): without it, says what it
+        /// would receive as you and changes nothing.
         #[arg(long)]
         yes: bool,
     },
@@ -9456,6 +9463,8 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
             m365_tools,
             github,
             no_github,
+            own,
+            not_own,
             agents,
             no_agents,
             yes,
@@ -9513,6 +9522,13 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     None if no_github => None,
                     None => trust.github_of(&ticket.addr.id, &name),
                 };
+                let own = if own {
+                    true
+                } else if not_own {
+                    false
+                } else {
+                    trust.own_of(&ticket.addr.id, &name)
+                };
                 let github_note = github
                     .as_deref()
                     .map(|g| format!("; GitHub account {g}"))
@@ -9543,6 +9559,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     access,
                     shares: share.clone(),
                     m365,
+                    own,
                     github,
                     agents,
                 };
@@ -9617,6 +9634,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     format!("; factory agents {}", p.agents.join(","))
                 };
                 let upgrades = if p.can_upgrade { "on" } else { "off" };
+                let own = if p.own { "; your own" } else { "" };
                 let scope = trust
                     .control_scopes
                     .get(&p.id.to_string())
@@ -9634,7 +9652,7 @@ async fn run_peers(command: PeersCommand) -> Result<()> {
                     (false, false) => "",
                 };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{pause}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{github}{agents}{own}{pause}",
                     p.name, p.id
                 );
             }
@@ -10371,6 +10389,16 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         server.stopped().await?;
         interrupted?;
         return Ok(agent_exit_code(&agent));
+    }
+    match proofkin::trust::upgrade_profile_peer_owners(&profile) {
+        Ok(Some((text, peers))) => {
+            for peer in peers {
+                agent.allow(peer);
+            }
+            eprintln!("{text}");
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("could not migrate the peer ownership marks: {e:#}"),
     }
     // Once, after the upgrade that made MCP offers per peer: what stopped for other people.
     match proofkin::shares::upgrade_profile_mcp_offers(&profile) {

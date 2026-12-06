@@ -1344,6 +1344,7 @@ fn trusted(name: &str, id: EndpointId) -> TrustedPeer {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned(), "app".to_owned()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     }
@@ -1384,11 +1385,13 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     std::fs::create_dir_all(&app).unwrap();
     let mut shares = ShareStore::with_data(dir.path().join("data"));
     shares.add("app", &app, Access::ReadOnly).unwrap();
-    shares
-        .add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
-        .unwrap();
+    let mut workiq = McpServer::workiq(Vec::new());
+    workiq.peers = vec!["partner".into()];
+    shares.add_mcp("app", "workiq", workiq).unwrap();
     let mut trust = TrustStore::default();
-    trust.allow(trusted("boss", boss_key.public()));
+    let mut boss = trusted("boss", boss_key.public());
+    boss.own = true;
+    trust.allow(boss);
     trust.allow(trusted("partner", partner_key.public()));
     let model = Arc::new(Model::default());
     let mut config = AgentConfig::new("helper", SecretKey::generate());
@@ -1398,6 +1401,7 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     config.executor = Some(model.clone());
     config.shares = shares;
     config.owner = Some("boss".into());
+    config.owner_id = Some(boss_key.public());
     config.workiq_gateway = Some(gateway.clone());
     config.worktrees_dir = dir.path().join("worktrees");
     let (helper, mut events) = Agent::bind(config).await.unwrap();
@@ -1788,6 +1792,7 @@ impl Team {
         config.executor = Some(model.clone());
         config.shares = shares;
         config.owner = Some("boss".into());
+        config.owner_id = Some(boss_key.public());
         config.workiq_gateway = Some(gateway);
         config.worktrees_dir = dir.path().join("worktrees");
         let (helper, mut helper_events) = Agent::bind(config).await.unwrap();

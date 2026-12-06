@@ -801,9 +801,9 @@ pub struct AgentConfig {
     pub shares: ShareStore,
     /// The profile's repository links, if any, to describe those folders to peers.
     pub repos_path: Option<PathBuf>,
-    /// The owner's GitHub account: a peer whose allowlist entry names another account is
-    /// another person's, and gets the owner's MCP servers only where an offer names it (see
-    /// [`crate::shares::mcp_usable_by`]).
+    /// The owner's GitHub account: a peer is another person's unless marked as the owner's
+    /// own or on this account, and gets the owner's MCP servers only where an offer names it
+    /// (see [`crate::shares::mcp_usable_by`]).
     pub owner_login: Option<String>,
     /// The owner's squads, for MCP offers that name a `#squad`.
     pub squads_path: Option<PathBuf>,
@@ -2270,7 +2270,7 @@ impl Agent {
     }
 
     async fn bind_accepting(
-        config: AgentConfig,
+        mut config: AgentConfig,
         invites: Option<crate::invite::Acceptor>,
         context_serve_timeout: Duration,
     ) -> Result<Bound> {
@@ -2309,6 +2309,8 @@ impl Agent {
                 }
             });
         let (events, rx) = mpsc::unbounded_channel();
+        let known_own = config.owner_id.into_iter().collect::<Vec<_>>();
+        config.trust.upgrade_peer_owners(&config.shares, &known_own);
         let inner = Arc::new(Inner {
             name: config.name,
             upgrades: peer_upgrade::Upgrades::new(
@@ -5538,15 +5540,15 @@ impl Inner {
         })
     }
 
-    /// The GitHub account of the person behind peer `id`, if it is another person's peer
-    /// (see [`crate::trust::TrustedPeer::other_person`]).
+    /// The known GitHub account of the person behind peer `id`, if it is another person's
+    /// peer (see [`crate::trust::TrustedPeer::other_person`]).
     fn other_person(&self, id: &EndpointId) -> Option<String> {
         self.trust
             .lock()
             .unwrap()
             .get(id)
-            .and_then(|p| p.other_person(self.owner_login.as_deref()))
-            .map(str::to_owned)
+            .filter(|p| p.other_person(self.owner_login.as_deref()).is_some())
+            .and_then(|p| p.github.clone())
     }
 
     /// Who Work IQ results through the gateway are for in a task from `id` (`name` on the
@@ -5715,11 +5717,13 @@ impl Inner {
             if !crate::shares::mcp_usable_by(def, &entry, self.owner_login.as_deref(), &squads) {
                 bail!(
                     "MCP server '{server}' in '{}' on {} runs with its owner's accounts, and its \
-                     owner hasn't named {name} ({}) among the peers that may use it: they can \
+                     owner hasn't named {} among the peers that may use it: they can \
                      with `proofkin mcp peers {} {server} {name} --add`",
                     share.name,
                     self.name,
-                    entry.github.as_deref().unwrap_or_default(),
+                    entry
+                        .other_person_label(self.owner_login.as_deref())
+                        .unwrap_or_else(|| name.to_owned()),
                     share.name
                 );
             }
@@ -5933,7 +5937,8 @@ impl Inner {
         if let Err(e) = &result {
             entry.refused_by = crate::audit::refused_by(e).map(str::to_owned);
         }
-        // Another person's peer acting with the owner's MCP servers: audited with its account.
+        // Another person's peer acting with the owner's MCP servers: audited with its account
+        // when the allowlist names one.
         entry.account = self.other_person(id);
         if entry.access.is_some() {
             entry.mcp = task.mcp.clone();
@@ -11695,6 +11700,7 @@ mod tests {
             access: Access::ReadOnly,
             shares: vec![share.into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }

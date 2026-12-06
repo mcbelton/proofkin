@@ -494,6 +494,7 @@ fn redeem_with_clock(
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: true,
         github: None,
         agents: Vec::new(),
     };
@@ -908,6 +909,7 @@ mod tests {
         assert_eq!(saved.peers.len(), 1);
         let peer = saved.get(&winner).unwrap();
         assert_eq!(peer.name, "laptop");
+        assert!(peer.own);
         assert!(!peer.can_delegate);
         assert_eq!(peer.tasks_per_hour, 0);
         assert!(peer.shares.is_empty() && peer.m365.is_none() && peer.agents.is_empty());
@@ -930,6 +932,7 @@ mod tests {
             access: Access::Full,
             shares: vec!["shop".into()],
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         };

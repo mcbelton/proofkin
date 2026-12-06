@@ -2761,8 +2761,9 @@ plan**) removes either. Peers see only that the folder takes team steps.
 - Without `--approve` too, a plan that would run on another person's peer waits for the
   owner's approval the same way, its request naming those peers: the lead's model never
   runs work on other people's machines without its owner's sign-off. A peer is another
-  person's unless it is one of the owner's digital workers or the allowlist gives it the
-  owner's own GitHub account (see [Security model](#security-model)).
+  person's unless it is one of the owner's digital workers, is marked as the owner's own,
+  or the allowlist gives it the owner's own GitHub account (see [Security
+  model](#security-model)).
 - The team run's plan starts with a comment saying who wrote it, and the lead's answer
   says so too, e.g. *This team plan was written by alice's model (copilot,
   claude-opus-5.5) for boss's team step, and approved by alice after 1 round of changes.*
@@ -6599,12 +6600,13 @@ the answer. The private **Tasks** history is separate from the audit and evidenc
 - Your own agent and digital workers get what Work IQ allows. A peer gets nothing unless you
   grant it sensitivity labels, and then only results with those labels. The plan check
   stops a step that would send more, and the agent checks again when it sends.
-- A grant to another person's peer (one whose allowlist entry names a GitHub account that
-  isn't yours) gives it your content as you, so it says so first:
+- A grant to another person's peer (one not marked as yours, whose allowlist entry names an
+  account that isn't yours or names none) gives it your content as you, so it says so first:
   `pal (bob) can receive your Microsoft 365 content labeled General, and use Work IQ as you`.
+  Without a known account it says `pal can receive ...`.
   `peers allow ... --m365` and `peers github` change nothing until you add `--yes`, and the
   web UI's allowlist asks you to confirm. Each Work IQ call for that peer is audited with its
-  account, and the **Health** card lists it by person
+  account when one is known, and the **Health** card lists it by person
   ([MCP servers as you](#other-peoples-peers-use-a-server-as-you)).
 - What a step got from Microsoft 365 keeps its origin: later steps, knowledge topics and
   outputs built from it are held to the same grants.
@@ -7623,15 +7625,18 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   removes the grant (among label names, `off` is refused); allowing the peer again without
   `--m365` keeps it. Your own digital workers get everything you can read.
 - MCP servers and Microsoft 365 content act as you, so they are off for other people's peers
-  (allowlist entries with a GitHub account that isn't the profile's own sign-in) until you
-  name them. An MCP offer reaches only your own peers unless it names others (`mcp add
+  (allowlist entries not marked as yours and not on the profile's own GitHub sign-in, including
+  entries with no account) until you name or confirm them. An MCP offer reaches only your own
+  peers unless it names others (`mcp add
   --for`, `mcp peers`), and naming one, granting it Microsoft 365 content or giving a peer
   with a grant another person's account says what it gets as you (`<peer> (<login>) can use
   <server> as you`, `<peer> (<login>) can receive your Microsoft 365 content labeled ...`) and
   changes nothing until you confirm (`--yes`, or the web UI's confirmation). Each task such a
-  peer runs with your MCP servers and each Work IQ call for it is audited with its account;
-  the **Health** card lists them by person. Offers made before this change stop for other
-  people's peers, with a feed item that names them
+  peer runs with your MCP servers and each Work IQ call for it is audited with its account
+  when one is known;
+  the **Health** card lists them by person. Existing accountless peers that already used an
+  offer or grant are marked as your own once on upgrade, with a feed item naming them. Other
+  old offers stop for other people's peers, with a feed item that names them
   ([Other people's peers use a server as you](#other-peoples-peers-use-a-server-as-you)).
   The account is what the allowlist says for the peer's key; the key is proven by the
   connection, the account by your allowlist entry.
@@ -7676,10 +7681,11 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
   [team plan](#team-steps-handing-work-down-a-level) the lead's model writes for one waits
   for the lead's owner even in a folder without `--approve`. A peer is another person's
-  unless it is one of your digital workers or the allowlist gives it your own GitHub account
+  unless it is one of your digital workers, you marked it as your own with `peers allow
+  <ticket> --own` (or in **Change…**), or the allowlist gives it your own GitHub account
   (`peers github <peer> <login>`, compared with the account your profile signs in to GitHub
-  with). A peer with no GitHub account counts as another person's, and a step on a squad
-  counts each of its members (`#any`: every peer on the allowlist).
+  with). A peer with no GitHub account counts as another person's unless marked, and a step
+  on a squad counts each of its members (`#any`: every peer on the allowlist).
 
 ### Shared folders
 
@@ -7865,10 +7871,10 @@ proofkin mcp peers app tickets carol-pc --add --yes --profile alice
 proofkin mcp peers app tickets --none --profile alice             # your own peers only
 ```
 
-- A peer is **another person's** when its allowlist entry names a GitHub account
-  (`peers allow ... --github <login>` or `peers github`) that isn't the profile's own
-  GitHub sign-in; with no sign-in, any named account is another person's. A peer with no
-  GitHub account is yours.
+- A peer is **another person's** unless its allowlist entry is marked as one of your own or
+  names your profile's GitHub sign-in (`peers allow ... --github <login>` or `peers github`).
+  With no sign-in, any named account is another person's. A peer with no GitHub account is
+  another person's too until you mark it with `--own` or in **Change…**.
 - With no peers named, only your own peers use a server. Another person's peer is refused
   before its model starts, with the `mcp peers ... --add` command that names it.
 - Naming another person's peer says, in words, what it gets: `bob-laptop (bob) can use
@@ -7876,12 +7882,14 @@ proofkin mcp peers app tickets --none --profile alice             # your own pee
   edit forms (**Other people's peers that may use it as you**) ask you to confirm. Naming
   your own peers, or a peer already named, asks nothing. A name that isn't on your allowlist
   or in a squad is refused, and so is `#any`.
-- Each task another person's peer runs with your servers is audited with its account
-  (`account` and `mcp` in `audit.jsonl`), and the web UI's **Health** card lists them by
+- Each task another person's peer runs with your servers is audited with its account when one
+  is known (`account` and `mcp` in `audit.jsonl`), and the web UI's **Health** card lists them by
   person: **Other people's peers that acted as you**.
-- **After the upgrade**, servers offered before this change keep working for your own peers
-  and stop for other people's. The first start says once, in the feed, which servers stopped
-  for which peers and the `mcp peers` command that names them again.
+- **After the upgrade**, existing accountless peers that already used an MCP offer or
+  Microsoft 365 grant are marked as your own once, and the feed names them. Servers offered
+  before this change keep working for them and stop for other people's peers. The first start
+  also says once which servers stopped for which peers and the `mcp peers` command that names
+  them again.
 
 #### Argument rules: tools allowed only for some argument values
 

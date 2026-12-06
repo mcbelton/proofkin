@@ -501,6 +501,7 @@ async fn helper(boss: EndpointId, dir: &Path) -> (Agent, Arc<Model>) {
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });

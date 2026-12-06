@@ -1989,6 +1989,7 @@ async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
         access: Access::Full,
         shares: vec!["app".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -2004,6 +2005,7 @@ async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -2496,6 +2498,7 @@ async fn run_case(gh: &Path, case: Case) {
         access: Access::Full,
         shares: vec!["app".into()],
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });
@@ -2515,6 +2518,7 @@ async fn run_case(gh: &Path, case: Case) {
         access: Access::ReadOnly,
         shares: Vec::new(),
         m365: None,
+        own: false,
         github: None,
         agents: Vec::new(),
     });

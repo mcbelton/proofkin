@@ -1032,6 +1032,7 @@ impl Shared {
                     "access": t.access,
                     "shares": t.shares,
                     "m365": t.m365,
+                    "own": t.own,
                     "github": t.github,
                     "paused": t.paused,
                     "can_upgrade": listing.upgrade_grants.contains(&t.id),
@@ -2692,6 +2693,21 @@ async fn start_inner(
         served.and(removed)
     });
     shared.system("info", "Agent started");
+    // Existing accountless peers that already used account-backed access stay working once,
+    // but only by acquiring an explicit ownership mark.
+    match crate::trust::upgrade_profile_peer_owners(&shared.info.profile) {
+        Ok(Some((text, peers))) => {
+            for peer in peers {
+                shared.agent.allow(peer);
+            }
+            shared.system("warn", text);
+        }
+        Ok(None) => {}
+        Err(e) => shared.system(
+            "warn",
+            format!("Could not migrate the peer ownership marks: {e:#}"),
+        ),
+    }
     // Once, after the upgrade that made MCP offers per peer: what stopped for other people.
     match crate::shares::upgrade_profile_mcp_offers(&shared.info.profile) {
         Ok(Some(text)) => shared.system("warn", text),
@@ -9627,6 +9643,8 @@ struct AllowBody {
     m365: Option<Option<M365Body>>,
     /// The peer's GitHub account; absent keeps the one set, empty forgets it.
     github: Option<String>,
+    /// Whether this is one of the owner's own peers; absent keeps the saved mark.
+    own: Option<bool>,
     /// The owner confirmed what another person's peer gets as them (see [`ConfirmAsYou`]).
     #[serde(default)]
     confirm: bool,
@@ -9772,6 +9790,9 @@ async fn allow_peer(
                     },
                     shares,
                     m365: m365.unwrap_or_else(|| trust.m365_of(&ticket.addr.id, &name)),
+                    own: body
+                        .own
+                        .unwrap_or_else(|| trust.own_of(&ticket.addr.id, &name)),
                     github: github.unwrap_or_else(|| trust.github_of(&ticket.addr.id, &name)),
                     agents: trust.agents_of(&ticket.addr.id, &name),
                 };
@@ -9844,6 +9865,9 @@ fn granted_shares(
 /// tasks may use Work IQ)" if it may receive Microsoft 365 content.
 fn grant_words(peer: &TrustedPeer) -> Vec<String> {
     let mut words = Vec::new();
+    if peer.own {
+        words.push("one of your own peers".to_owned());
+    }
     if peer.can_delegate {
         words.push(format!(
             "may delegate tasks, {} access, folders: {}",
@@ -9890,6 +9914,8 @@ struct PeerGrantBody {
     m365: Option<Option<M365Body>>,
     /// The peer's GitHub account; absent keeps the one set, empty forgets it.
     github: Option<String>,
+    /// Whether this is one of the owner's own peers; absent keeps the saved mark.
+    own: Option<bool>,
     /// The owner confirmed what another person's peer gets as them (see [`ConfirmAsYou`]).
     #[serde(default)]
     confirm: bool,
@@ -9939,6 +9965,9 @@ async fn change_peer(
                 }
                 if let Some(given) = github {
                     peer.github = given;
+                }
+                if let Some(own) = body.own {
+                    peer.own = own;
                 }
                 if let Some(sentence) = peer.m365_as_you(Some(&before), own_login.as_deref())
                     && !body.confirm

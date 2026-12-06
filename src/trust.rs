@@ -55,10 +55,15 @@ pub struct TrustedPeer {
     /// What this peer may have of this agent's Microsoft 365 data. Absent: nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m365: Option<M365Grant>,
+    /// The owner explicitly marked this as one of their own peers, rather than a peer
+    /// belonging to another person. A missing GitHub account does not imply this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
     /// The peer's GitHub account, as this agent's owner knows it: pull request steps ask it
     /// to review (see [`crate::pulls`]), and a peer on another account than the owner's, or
-    /// on none known, is another person's: a plan this agent's model makes for it waits for
-    /// the owner (see [`crate::plan::Recipients::others_peers`]). Absent: not known.
+    /// on none known, is another person's unless `own`: a plan this agent's model makes for
+    /// it waits for the owner (see [`crate::plan::Recipients::others_peers`]). Absent: not
+    /// known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
     /// The factory agents this peer may see in its catalog and import, as their owner
@@ -185,23 +190,38 @@ impl TrustedPeer {
         EndpointAddr::from_parts(self.id, self.addrs.iter().cloned())
     }
 
-    /// The GitHub account of the other person this peer is, if it is another person's: its
-    /// allowlist entry names an account other than the owner's (`own_login`, regardless of
-    /// case; with none, any account). A peer whose entry names no account (the owner's own
-    /// machines joined by invite, their digital workers) is the owner's own. The peer itself
-    /// is proven by its key in the connection's handshake.
+    /// Who this other person's peer is, if it belongs to another person: its GitHub account,
+    /// or its local name when the allowlist has no account for it. The peer is the owner's own
+    /// only when `own` says so or its account is `own_login` (regardless of case). The peer
+    /// itself is proven by its key in the connection's handshake.
     pub fn other_person(&self, own_login: Option<&str>) -> Option<&str> {
-        let login = self.github.as_deref()?;
+        if self.own {
+            return None;
+        }
+        let Some(login) = self.github.as_deref() else {
+            return Some(&self.name);
+        };
         match own_login {
             Some(own) if own.eq_ignore_ascii_case(login) => None,
             _ => Some(login),
         }
     }
 
+    /// How an owner-facing sentence names this other person's peer: its local name and, when
+    /// known, the GitHub account on its allowlist entry.
+    pub fn other_person_label(&self, own_login: Option<&str>) -> Option<String> {
+        self.other_person(own_login)?;
+        Some(match self.github.as_deref() {
+            Some(login) => format!("{} ({login})", self.name),
+            None => self.name.clone(),
+        })
+    }
+
     /// What the owner confirms before this entry is saved in place of `before` (the entry it
     /// replaces, if any): when it is another person's peer and gets a Microsoft 365 grant it
     /// didn't have (a new grant, other labels or tools, or the peer became another person's),
-    /// says what that account gets as the owner. None: nothing new reaches another person.
+    /// says what the peer gets as the owner. Its account is named when known. None: nothing
+    /// new reaches another person.
     pub fn m365_as_you(
         &self,
         before: Option<&TrustedPeer>,
@@ -214,8 +234,9 @@ impl TrustedPeer {
             return None;
         }
         Some(format!(
-            "{} ({login}) can receive your Microsoft 365 content labeled {}{}",
-            self.name,
+            "{} can receive your Microsoft 365 content labeled {}{}",
+            self.other_person_label(own_login)
+                .expect("the peer is another person's"),
             grant.labels.join(", "),
             if grant.tools {
                 ", and use Work IQ as you"
@@ -226,7 +247,7 @@ impl TrustedPeer {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustStore {
     #[serde(default)]
     pub peers: Vec<TrustedPeer>,
@@ -238,6 +259,21 @@ pub struct TrustStore {
     /// availability and limits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub control_scopes: BTreeMap<String, ControlScope>,
+    /// Distinguishes allowlists saved before peers needed an explicit `own` mark from
+    /// new stores. `None` is a legacy store, to be migrated once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_owners_migrated: Option<bool>,
+}
+
+impl Default for TrustStore {
+    fn default() -> Self {
+        Self {
+            peers: Vec::new(),
+            ignored: BTreeSet::new(),
+            control_scopes: BTreeMap::new(),
+            peer_owners_migrated: Some(true),
+        }
+    }
 }
 
 impl TrustStore {
@@ -306,6 +342,11 @@ impl TrustStore {
         self.replaced(id, name).and_then(|p| p.github.clone())
     }
 
+    /// Whether the entry that `allow` would replace is explicitly marked as the owner's own.
+    pub fn own_of(&self, id: &EndpointId, name: &str) -> bool {
+        self.replaced(id, name).is_some_and(|p| p.own)
+    }
+
     /// The factory agents granted to the peer that `allow` would replace (see
     /// [`TrustedPeer::agents`]), so changing a peer's other rights keeps them.
     pub fn agents_of(&self, id: &EndpointId, name: &str) -> Vec<String> {
@@ -344,6 +385,42 @@ impl TrustStore {
         self.peers.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
+    /// Once, for an allowlist saved before accountless peers failed closed: keeps peers with
+    /// no GitHub account as the owner's own when they already used an MCP offer or Microsoft
+    /// 365 grant, or are a known owner peer. Returns their names and records completion even
+    /// when none needed the mark.
+    pub fn upgrade_peer_owners(
+        &mut self,
+        shares: &crate::shares::ShareStore,
+        known_own: &[EndpointId],
+    ) -> Vec<String> {
+        let legacy = self.peer_owners_migrated != Some(true);
+        self.peer_owners_migrated = Some(true);
+        let mut marked = Vec::new();
+        for peer in &mut self.peers {
+            let known = known_own.contains(&peer.id);
+            if peer.own || (!known && peer.github.is_some()) {
+                continue;
+            }
+            let used_offer = peer.can_delegate
+                && shares.shares.iter().any(|share| {
+                    peer.shares.contains(&share.name)
+                        && share.mcp.values().any(|server| {
+                            server.offered(crate::shares::effective_access(
+                                peer.access,
+                                share.max_access,
+                            ))
+                        })
+                });
+            if known || (legacy && (used_offer || peer.m365.is_some())) {
+                peer.own = true;
+                marked.push(peer.name.clone());
+            }
+        }
+        marked.sort();
+        marked
+    }
+
     /// Refuses a key without notices, taking back any allowlist entry for that key.
     pub fn ignore(&mut self, id: EndpointId) {
         self.peers.retain(|p| p.id != id);
@@ -368,6 +445,40 @@ impl TrustStore {
         }
         self.peers.len() != before
     }
+}
+
+/// Runs the one-time accountless-peer migration and persists it. The returned peers can be
+/// applied to a running agent, and the text is one feed/terminal item naming every peer kept.
+pub fn upgrade_profile_peer_owners(
+    profile: &crate::profile::Profile,
+) -> Result<Option<(String, Vec<TrustedPeer>)>> {
+    if !profile.trust_path().exists() {
+        return Ok(None);
+    }
+    let shares = profile.shares()?;
+    let known_own = match profile.config.owner.as_deref() {
+        Some(_) => vec![profile.account_profile()?.identity()?.public()],
+        None => Vec::new(),
+    };
+    let (names, trust) =
+        profile.update_trust(|trust| Ok(trust.upgrade_peer_owners(&shares, &known_own)))?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let peers = names
+        .iter()
+        .filter_map(|name| trust.get_by_name(name).cloned())
+        .collect();
+    Ok(Some((
+        format!(
+            "Peers that already used an MCP server or Microsoft 365 grant without an owner \
+             mark, plus known owner connections, are marked as your own: {}. Review them \
+             under Peers; an accountless peer not marked there is another person's and needs \
+             an explicit MCP offer and confirmation for Microsoft 365.",
+            names.join(", ")
+        ),
+        peers,
+    )))
 }
 
 const TICKET_PREFIX: &str = "p2pa1";
@@ -426,6 +537,7 @@ mod tests {
             access: Access::ReadOnly,
             shares: default_shares(),
             m365: None,
+            own: false,
             github: None,
             agents: Vec::new(),
         }
@@ -436,8 +548,16 @@ mod tests {
         let grant = M365Grant::from_labels(["General", "Public"], true).unwrap();
         let mut own = peer("laptop");
         own.m365 = Some(grant.clone());
-        // No account, or the owner's own (whatever its case): nothing to confirm.
+        let no_account = "laptop can receive your Microsoft 365 content labeled General, Public, and use \
+             Work IQ as you";
+        assert_eq!(
+            own.m365_as_you(None, Some("alice")).as_deref(),
+            Some(no_account),
+            "a missing account is not the owner's own"
+        );
+        own.own = true;
         assert_eq!(own.m365_as_you(None, Some("alice")), None);
+        own.own = false;
         own.github = Some("Alice".into());
         assert_eq!(own.m365_as_you(None, Some("alice")), None);
 
@@ -589,6 +709,50 @@ mod tests {
             TrustStore::default().audience_for(&worker.id, &workers),
             Some(Audience::Local)
         );
+    }
+
+    #[test]
+    fn a_legacy_accountless_peer_is_marked_own_only_when_it_already_used_account_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shares = crate::shares::ShareStore::with_data(dir.path().join("data"));
+        shares.add("repo", dir.path(), Access::ReadOnly).unwrap();
+        let mut server = crate::mcp::McpServer::remote("https://t.example/mcp", false);
+        server.access = Access::ReadOnly;
+        shares.add_mcp("repo", "tickets", server).unwrap();
+        let mut granted = peer("granted");
+        granted.m365 = M365Grant::parse("Public", true).unwrap();
+        let mut offered = peer("offered");
+        offered.can_delegate = true;
+        offered.shares = vec!["repo".into()];
+        let mut foreign = peer("foreign");
+        foreign.github = Some("bob".into());
+        foreign.m365 = M365Grant::parse("Public", false).unwrap();
+        let known = peer("worker");
+        let mut plain = peer("plain");
+        plain.can_delegate = true;
+        plain.shares = vec!["data".into()];
+        let mut store = TrustStore {
+            peers: vec![
+                offered.clone(),
+                foreign.clone(),
+                granted.clone(),
+                known.clone(),
+                plain.clone(),
+            ],
+            peer_owners_migrated: None,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            store.upgrade_peer_owners(&shares, &[known.id]),
+            ["granted", "offered", "worker"]
+        );
+        assert!(store.get_by_name("granted").unwrap().own);
+        assert!(store.get_by_name("offered").unwrap().own);
+        assert!(store.get_by_name("worker").unwrap().own);
+        assert!(!store.get_by_name("plain").unwrap().own);
+        assert!(!store.get_by_name("foreign").unwrap().own);
+        assert!(store.upgrade_peer_owners(&shares, &[known.id]).is_empty());
     }
 
     #[test]
