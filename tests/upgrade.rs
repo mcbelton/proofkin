@@ -61,6 +61,10 @@ const AUTHORITY: [u8; 32] = [7; 32];
 const LOG: [u8; 32] = [8; 32];
 const UNTRUSTED: [u8; 32] = [9; 32];
 const AUTHORITY_NAME: &str = "test certificate authority";
+/// The key of the timestamp authority these tests trust, which timestamps Rekor v2 entries.
+const TIMESTAMP_AUTHORITY: [u8; 32] = [11; 32];
+const TIMESTAMP_AUTHORITY_NAME: &str = "test timestamp authority";
+const BUNDLE_V3: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
 const IN_TOTO: &str = "application/vnd.in-toto+json";
 /// AlgorithmIdentifier for Ed25519, the key type of every key in these tests.
 const ED25519: &[u8] = b"\x30\x05\x06\x03\x2b\x65\x70";
@@ -134,6 +138,31 @@ struct Provenance {
     log: [u8; 32],
     /// Its statement is signed with another key than its certificate's.
     forged: bool,
+    /// Its bundle's media type.
+    media_type: &'static str,
+    /// It is logged as Rekor v2 logs, as GitHub logs public repositories' attestations since
+    /// Sigstore moved to it: an inclusion proof and a signed checkpoint instead of a signed
+    /// entry timestamp, with its time from an RFC 3161 timestamp.
+    rekor_v2: bool,
+    /// The key of the timestamp authority that timestamps it, when `rekor_v2`.
+    timestamp_authority: [u8; 32],
+    /// What is wrong with its Rekor v2 log entry or timestamp, if anything.
+    flaw: Option<Flaw>,
+}
+
+/// Ways a Rekor v2 attestation can be wrong.
+#[derive(Clone, Copy, PartialEq)]
+enum Flaw {
+    /// Its inclusion proof doesn't lead to the tree its checkpoint signs.
+    InclusionProof,
+    /// Another key than its log's signed its checkpoint.
+    Checkpoint,
+    /// Its timestamp names the trusted timestamp authority, but another key signed it.
+    TimestampSignature,
+    /// Its timestamp is for another signature.
+    TimestampImprint,
+    /// It has no timestamp, so nothing says when it was signed.
+    NoTimestamp,
 }
 
 impl Default for Provenance {
@@ -146,6 +175,10 @@ impl Default for Provenance {
             authority: AUTHORITY,
             log: LOG,
             forged: false,
+            media_type: BUNDLE_V3,
+            rekor_v2: false,
+            timestamp_authority: TIMESTAMP_AUTHORITY,
+            flaw: None,
         }
     }
 }
@@ -211,47 +244,22 @@ impl Provenance {
         };
         let signature = statement_key.sign(&signed).to_bytes();
 
-        let pem = format!(
-            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            BASE64.encode(&leaf)
-        );
-        let body = serde_json::to_vec(&json!({
-            "apiVersion": "0.0.1",
-            "kind": "dsse",
-            "spec": {
-                "payloadHash": {
-                    "algorithm": "sha256",
-                    "value": HEXLOWER.encode(&Sha256::digest(&payload)),
-                },
-                "signatures": [{
-                    "signature": BASE64.encode(&signature),
-                    "verifier": BASE64.encode(pem.as_bytes()),
-                }],
-            },
-        }))
-        .unwrap();
         let log_key = SecretKey::from_bytes(&self.log);
-        let log_id = Sha256::digest(spki(&log_key));
-        let logged = chrono::Utc::now().timestamp();
-        let entry = format!(
-            r#"{{"body":"{}","integratedTime":{logged},"logID":"{}","logIndex":1}}"#,
-            BASE64.encode(&body),
-            HEXLOWER.encode(&log_id),
-        );
-        let promise = log_key.sign(entry.as_bytes()).to_bytes();
+        let mut material = json!({"certificate": {"rawBytes": BASE64.encode(&leaf)}});
+        if self.rekor_v2 {
+            material["tlogEntries"] = json!([self.rekor_v2_entry(&leaf, &payload, &signature)]);
+            if self.flaw != Some(Flaw::NoTimestamp) {
+                let timestamp = self.timestamp(&signature);
+                material["timestampVerificationData"] =
+                    json!({"rfc3161Timestamps": [{"signedTimestamp": BASE64.encode(&timestamp)}]});
+            }
+        } else {
+            material["tlogEntries"] =
+                json!([rekor_v1_entry(&log_key, &leaf, &payload, &signature)]);
+        }
         let bundle = json!({
-            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-            "verificationMaterial": {
-                "certificate": {"rawBytes": BASE64.encode(&leaf)},
-                "tlogEntries": [{
-                    "logIndex": "1",
-                    "logId": {"keyId": BASE64.encode(&log_id)},
-                    "kindVersion": {"kind": "dsse", "version": "0.0.1"},
-                    "integratedTime": logged.to_string(),
-                    "inclusionPromise": {"signedEntryTimestamp": BASE64.encode(&promise)},
-                    "canonicalizedBody": BASE64.encode(&body),
-                }],
-            },
+            "mediaType": self.media_type,
+            "verificationMaterial": material,
             "dsseEnvelope": {
                 "payload": BASE64.encode(&payload),
                 "payloadType": IN_TOTO,
@@ -262,16 +270,212 @@ impl Provenance {
         line.push(b'\n');
         line
     }
+
+    /// A Rekor v2 log entry for the statement `payload` that `leaf`'s key signed with
+    /// `signature`: the last of three entries in a tree whose checkpoint the log's key signs,
+    /// with no time of its own.
+    fn rekor_v2_entry(&self, leaf: &[u8], payload: &[u8], signature: &[u8]) -> serde_json::Value {
+        let log_key = SecretKey::from_bytes(&self.log);
+        let body = serde_json::to_vec(&json!({
+            "apiVersion": "0.0.2",
+            "kind": "dsse",
+            "spec": {"dsseV002": {
+                "payloadHash": {
+                    "algorithm": "SHA2_256",
+                    "digest": BASE64.encode(&Sha256::digest(payload)),
+                },
+                "signatures": [{
+                    "content": BASE64.encode(signature),
+                    "verifier": {
+                        "keyDetails": "PKIX_ED25519",
+                        "x509Certificate": {"rawBytes": BASE64.encode(leaf)},
+                    },
+                }],
+            }},
+        }))
+        .unwrap();
+        let first = tree_hash(0, &[b"entry 0"]);
+        let second = tree_hash(0, &[b"entry 1"]);
+        let others = tree_hash(1, &[&first, &second]);
+        let root = tree_hash(1, &[&others, &tree_hash(0, &[&body])]);
+        let sibling = if self.flaw == Some(Flaw::InclusionProof) {
+            second
+        } else {
+            others
+        };
+        let checkpoint = format!("rekor.test\n3\n{}\n", BASE64.encode(&root));
+        let signer = if self.flaw == Some(Flaw::Checkpoint) {
+            SecretKey::from_bytes(&UNTRUSTED)
+        } else {
+            SecretKey::from_bytes(&self.log)
+        };
+        // A signed note's signature: a 4-byte key hint, then the signature.
+        let mut note_signature = b"hint".to_vec();
+        note_signature.extend(signer.sign(checkpoint.as_bytes()).to_bytes());
+        let note = format!(
+            "{checkpoint}\n\u{2014} rekor.test {}\n",
+            BASE64.encode(&note_signature)
+        );
+        json!({
+            "logIndex": "2",
+            "logId": {"keyId": BASE64.encode(&Sha256::digest(spki(&log_key)))},
+            "kindVersion": {"kind": "dsse", "version": "0.0.2"},
+            "inclusionProof": {
+                "logIndex": "2",
+                "rootHash": BASE64.encode(&root),
+                "treeSize": "3",
+                "hashes": [BASE64.encode(&sibling)],
+                "checkpoint": {"envelope": note},
+            },
+            "canonicalizedBody": BASE64.encode(&body),
+        })
+    }
+
+    /// An RFC 3161 timestamp response for `signature`, timestamped now by the timestamp
+    /// authority with the key `timestamp_authority`, as a CMS signer with Ed25519.
+    fn timestamp(&self, signature: &[u8]) -> Vec<u8> {
+        const SHA256: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x01";
+        const TST_INFO: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x01\x04";
+        const CONTENT_TYPE: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x03";
+        const MESSAGE_DIGEST: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x04";
+        const SIGNED_DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02";
+        let sha256 = sequence(&[&der(0x06, SHA256)]);
+        let stamped = if self.flaw == Some(Flaw::TimestampImprint) {
+            b"another signature".as_slice()
+        } else {
+            signature
+        };
+        let time = chrono::Utc::now().format("%Y%m%d%H%M%S.25Z").to_string();
+        let tst_info = sequence(&[
+            &der(0x02, &[1]),
+            &der(0x06, b"\x2a\x03"),
+            &sequence(&[&sha256, &der(0x04, &Sha256::digest(stamped))]),
+            &der(0x02, &[7]),
+            &der(0x18, time.as_bytes()),
+        ]);
+        let attributes = [
+            sequence(&[&der(0x06, CONTENT_TYPE), &der(0x31, &der(0x06, TST_INFO))]),
+            sequence(&[
+                &der(0x06, MESSAGE_DIGEST),
+                &der(0x31, &der(0x04, &Sha256::digest(&tst_info))),
+            ]),
+        ]
+        .concat();
+        let name = if self.timestamp_authority == TIMESTAMP_AUTHORITY {
+            TIMESTAMP_AUTHORITY_NAME
+        } else {
+            "another timestamp authority"
+        };
+        let signer = if self.flaw == Some(Flaw::TimestampSignature) {
+            SecretKey::from_bytes(&UNTRUSTED)
+        } else {
+            SecretKey::from_bytes(&self.timestamp_authority)
+        };
+        // The signature signs the signed attributes as a SET.
+        let signed = signer.sign(&der(0x31, &attributes)).to_bytes();
+        let signer_info = sequence(&[
+            &der(0x02, &[1]),
+            &sequence(&[&distinguished_name(name), &der(0x02, &[1])]),
+            &sha256,
+            &der(0xa0, &attributes),
+            ED25519,
+            &der(0x04, &signed),
+        ]);
+        let signed_data = sequence(&[
+            &der(0x02, &[3]),
+            &der(0x31, &sha256),
+            &sequence(&[&der(0x06, TST_INFO), &der(0xa0, &der(0x04, &tst_info))]),
+            &der(0x31, &signer_info),
+        ]);
+        let token = sequence(&[&der(0x06, SIGNED_DATA), &der(0xa0, &signed_data)]);
+        sequence(&[&sequence(&[&der(0x02, &[0])]), &token])
+    }
 }
 
-/// The certificate authority and transparency log the attestations in these tests chain to.
-fn test_trust() -> TrustRoot {
-    let authority = SecretKey::from_bytes(&AUTHORITY);
-    let name = distinguished_name(AUTHORITY_NAME);
-    TrustRoot {
-        authorities: vec![certificate(&authority, &name, &authority, &name, &[])],
-        logs: vec![spki(&SecretKey::from_bytes(&LOG))],
+/// A Rekor v1 log entry for the statement `payload` that `leaf`'s key signed with
+/// `signature`, with the log's signed entry timestamp.
+fn rekor_v1_entry(
+    log_key: &SecretKey,
+    leaf: &[u8],
+    payload: &[u8],
+    signature: &[u8],
+) -> serde_json::Value {
+    let pem = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        BASE64.encode(leaf)
+    );
+    let body = serde_json::to_vec(&json!({
+        "apiVersion": "0.0.1",
+        "kind": "dsse",
+        "spec": {
+            "payloadHash": {
+                "algorithm": "sha256",
+                "value": HEXLOWER.encode(&Sha256::digest(payload)),
+            },
+            "signatures": [{
+                "signature": BASE64.encode(signature),
+                "verifier": BASE64.encode(pem.as_bytes()),
+            }],
+        },
+    }))
+    .unwrap();
+    let log_id = Sha256::digest(spki(log_key));
+    let logged = chrono::Utc::now().timestamp();
+    let entry = format!(
+        r#"{{"body":"{}","integratedTime":{logged},"logID":"{}","logIndex":1}}"#,
+        BASE64.encode(&body),
+        HEXLOWER.encode(&log_id),
+    );
+    let promise = log_key.sign(entry.as_bytes()).to_bytes();
+    json!({
+        "logIndex": "1",
+        "logId": {"keyId": BASE64.encode(&log_id)},
+        "kindVersion": {"kind": "dsse", "version": "0.0.1"},
+        "integratedTime": logged.to_string(),
+        "inclusionPromise": {"signedEntryTimestamp": BASE64.encode(&promise)},
+        "canonicalizedBody": BASE64.encode(&body),
+    })
+}
+
+/// A Merkle tree hash (RFC 9162): of a leaf with `prefix` 0, of a node with 1.
+fn tree_hash(prefix: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update([prefix]);
+    for part in parts {
+        hasher.update(part);
     }
+    hasher.finalize().to_vec()
+}
+
+/// The certificate authority, transparency log and timestamp authority the attestations in
+/// these tests chain to, as a Sigstore trusted root.
+fn test_trust() -> TrustRoot {
+    let valid = json!({"start": "2020-01-01T00:00:00Z"});
+    let authority = |key: [u8; 32], name: &str| {
+        let key = SecretKey::from_bytes(&key);
+        let name = distinguished_name(name);
+        let certificate = certificate(&key, &name, &key, &name, &[]);
+        json!({
+            "certChain": {"certificates": [{"rawBytes": BASE64.encode(&certificate)}]},
+            "validFor": valid,
+        })
+    };
+    let log = spki(&SecretKey::from_bytes(&LOG));
+    let root = json!({
+        "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+        "certificateAuthorities": [authority(AUTHORITY, AUTHORITY_NAME)],
+        "tlogs": [{
+            "baseUrl": "https://rekor.test",
+            "hashAlgorithm": "SHA2_256",
+            "publicKey": {
+                "rawBytes": BASE64.encode(&log),
+                "keyDetails": "PKIX_ED25519",
+                "validFor": valid,
+            },
+        }],
+        "timestampAuthorities": [authority(TIMESTAMP_AUTHORITY, TIMESTAMP_AUTHORITY_NAME)],
+    });
+    TrustRoot::from_json(&serde_json::to_vec(&root).unwrap()).unwrap()
 }
 
 /// One DER element.
@@ -1964,23 +2168,6 @@ async fn a_missing_or_mismatched_attestation_is_refused() {
         ),
         (
             Provenance {
-                authority: UNTRUSTED,
-                ..Provenance::default()
-            },
-            format!("{not_built}its certificate isn't from a trusted certificate authority"),
-        ),
-        (
-            Provenance {
-                log: UNTRUSTED,
-                ..Provenance::default()
-            },
-            format!(
-                "{not_built}no transparency log entry verifies: its transparency log isn't a \
-                 trusted one"
-            ),
-        ),
-        (
-            Provenance {
                 forged: true,
                 ..Provenance::default()
             },
@@ -2087,6 +2274,179 @@ async fn a_missing_or_mismatched_attestation_is_refused() {
         "{error}"
     );
     assert_only_binary(&exe, OLD);
+}
+
+/// Why an upgrade to a release with an attestation of `provenance` is refused; it downloads
+/// the release's files and installs nothing.
+async fn attestation_refusal(provenance: Provenance) -> String {
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default().attested(Some(provenance))).await;
+    let error = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, unexpected_try)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        github.paths(),
+        [
+            LATEST,
+            "/archive",
+            "/download",
+            "/SHA256SUMS",
+            "/ATTESTATIONS.jsonl"
+        ]
+    );
+    assert_only_binary(&exe, OLD);
+    error.to_string()
+}
+
+#[tokio::test]
+async fn a_rekor_v2_attestation_installs() {
+    // Logged as Rekor v2 logs: an inclusion proof to a checkpoint its log signed, and the time
+    // from a trusted RFC 3161 timestamp authority.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default().attested(Some(Provenance {
+        rekor_v2: true,
+        ..Provenance::default()
+    })))
+    .await;
+    let result = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, read_fake_version)
+        .await
+        .unwrap();
+    assert!(
+        result.starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
+async fn a_rekor_v2_attestation_with_a_bad_inclusion_proof_or_timestamp_is_refused() {
+    let not_built = "v0.0.2's attestation doesn't show that test/proofkin's release workflow \
+                     built it: ";
+    let cases = [
+        (
+            Flaw::InclusionProof,
+            "no transparency log entry verifies: its inclusion proof doesn't lead to the tree \
+             its log signed",
+        ),
+        (
+            Flaw::Checkpoint,
+            "no transparency log entry verifies: its checkpoint isn't signed by its log's key",
+        ),
+        (
+            Flaw::TimestampSignature,
+            "its timestamp doesn't verify: its signature doesn't verify with its timestamp \
+             authority's key",
+        ),
+        (
+            Flaw::TimestampImprint,
+            "its timestamp doesn't verify: it is for another signature",
+        ),
+        (
+            Flaw::NoTimestamp,
+            "it has no trusted time: neither its log's signed promise nor a trusted timestamp",
+        ),
+    ];
+    for (flaw, why) in cases {
+        let error = attestation_refusal(Provenance {
+            rekor_v2: true,
+            flaw: Some(flaw),
+            ..Provenance::default()
+        })
+        .await;
+        assert_eq!(error, format!("{not_built}{why}; nothing was changed"));
+    }
+}
+
+#[tokio::test]
+async fn an_attestation_from_an_unknown_log_or_authority_says_how_to_recover() {
+    // Nothing else is wrong with these attestations, but they chain to a log, certificate
+    // authority or timestamp authority, or come in a format, newer than this binary: the
+    // error says how to install the release that knows them.
+    let cases = [
+        (
+            Provenance {
+                log: UNTRUSTED,
+                ..Provenance::default()
+            },
+            "its transparency log isn't one this proofkin knows".to_owned(),
+        ),
+        (
+            Provenance {
+                authority: UNTRUSTED,
+                ..Provenance::default()
+            },
+            "its certificate authority isn't one this proofkin knows".to_owned(),
+        ),
+        (
+            Provenance {
+                rekor_v2: true,
+                timestamp_authority: UNTRUSTED,
+                ..Provenance::default()
+            },
+            "its timestamp authority isn't one this proofkin knows".to_owned(),
+        ),
+        (
+            Provenance {
+                media_type: "application/vnd.dev.sigstore.bundle.v0.9+json",
+                ..Provenance::default()
+            },
+            "its format (application/vnd.dev.sigstore.bundle.v0.9+json) isn't one this proofkin \
+             knows"
+                .to_owned(),
+        ),
+    ];
+    for (provenance, why) in cases {
+        assert_eq!(
+            attestation_refusal(provenance).await,
+            format!(
+                "v0.0.2's attestation names {REPO}'s release workflow, but this proofkin can't \
+                 check it: {why}, as after a change at Sigstore. Install v0.0.2 with the \
+                 installer (on Windows .\\install.ps1 -Version v0.0.2, elsewhere \
+                 PROOFKIN_VERSION=v0.0.2 sh install.sh; see the README's Install section), and \
+                 proofkin --upgrade works again after that; nothing was changed"
+            )
+        );
+    }
+
+    // One that names another repository or workflow is refused as before, whatever log or
+    // authority it chains to.
+    let not_built = "v0.0.2's attestation doesn't show that test/proofkin's release workflow \
+                     built it: ";
+    let cases = [
+        (
+            Provenance {
+                repo: "other/proofkin",
+                log: UNTRUSTED,
+                authority: UNTRUSTED,
+                ..Provenance::default()
+            },
+            format!(
+                "it was built from https://github.com/other/proofkin, not https://github.com/{REPO}"
+            ),
+        ),
+        (
+            Provenance {
+                workflow: ".github/workflows/other.yml",
+                rekor_v2: true,
+                timestamp_authority: UNTRUSTED,
+                ..Provenance::default()
+            },
+            format!(
+                "it was signed by https://github.com/{REPO}/.github/workflows/other.yml@refs/\
+                 tags/v0.0.2, not https://github.com/{REPO}/{WORKFLOW}@refs/tags/v0.0.2"
+            ),
+        ),
+    ];
+    for (provenance, why) in cases {
+        assert_eq!(
+            attestation_refusal(provenance).await,
+            format!("{not_built}{why}; nothing was changed")
+        );
+    }
 }
 
 #[tokio::test]

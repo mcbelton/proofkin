@@ -148,6 +148,31 @@ GitHub, not Sigstore's public service, so they don't verify; use the installer f
 copies. You can check a download yourself with
 `gh attestation verify <archive> --repo mcbelton/proofkin`.
 
+**When Sigstore changes.** Proofkin keeps Sigstore's trusted root as data
+([`trusted_root.json`](src/upgrade/attestation/trusted_root.json), in Sigstore's own
+format): its certificate authorities, transparency logs and timestamp authorities, each
+with the period it is trusted for, and every time an attestation gives must fall inside
+those periods. Like `gh attestation verify`, it accepts both kinds of log entry: a Rekor
+v1 entry with the log's signed entry timestamp, and a Rekor v2 entry, whose inclusion proof
+must lead to a checkpoint the log signed, with its time from an RFC 3161 timestamp that a
+trusted timestamp authority signed. Upgrades check with the root built into the binary.
+The code that takes up a newer root
+([`tuf.rs`](src/upgrade/attestation/tuf.rs)) accepts one only through a TUF repository, as
+Sigstore publishes it: each root version must be signed by the keys of the one before and
+by its own, and the timestamp, snapshot and targets metadata that list the trusted root
+must be signed by the keys the newest root names. It isn't yet connected to Sigstore's
+repository. When an attestation names this repository's release workflow but its log,
+certificate authority, timestamp authority or bundle format is newer than the binary, as
+after Sigstore rotates a key, the upgrade is refused with how to recover: *v0.56.0's
+attestation names mcbelton/proofkin's release workflow, but this proofkin can't check it:
+its transparency log isn't one this proofkin knows, as after a change at Sigstore. Install
+v0.56.0 with the installer (...), and proofkin --upgrade works again after that; nothing
+was changed*. Run the [installer](#install-no-source-code-or-rust-needed) for that version
+on each machine that refuses it (`.\install.ps1 -Version v0.56.0`, or
+`PROOFKIN_VERSION=v0.56.0 sh install.sh`); a boss can't do that for its peers, and
+`--upgrade-unattested` doesn't help, since it installs only older releases. An attestation
+naming another repository or workflow is refused as before, whatever it chains to.
+
 **A mirror.** To have agents install only the releases your enterprise vetted, serve
 copies of them from your own GitHub repository or an HTTPS address. Set
 `PROOFKIN_RELEASE_SOURCE` to `owner/name` or `https://...` for everything on a machine,
@@ -173,7 +198,16 @@ Tests with a fake GitHub, a test certificate authority and a test transparency l
 these (claim UPG-4 in `evidence/claims.json`): `an_archive_with_a_valid_attestation_installs`,
 `a_missing_or_mismatched_attestation_is_refused`, `the_mirror_is_used_when_set` and
 `a_boss_cant_move_an_agent_past_its_pinned_version` in `tests/upgrade.rs`, and
-`an_agent_finds_releases_at_the_mirror_its_owner_names` in `src/upgrade.rs`.
+`an_agent_finds_releases_at_the_mirror_its_owner_names` in `src/upgrade.rs`. Claim UPG-5
+covers Sigstore changes: `a_rekor_v2_attestation_installs`,
+`a_rekor_v2_attestation_with_a_bad_inclusion_proof_or_timestamp_is_refused` and
+`an_attestation_from_an_unknown_log_or_authority_says_how_to_recover` in
+`tests/upgrade.rs`, `an_inclusion_proof_leads_to_its_trees_root_only_from_its_own_leaf` in
+`src/upgrade/attestation.rs`, and
+`a_newer_trusted_root_through_tuf_signed_by_the_current_roots_keys_is_used` and
+`an_unsigned_or_wrongly_signed_trusted_root_is_ignored` in
+`src/upgrade/attestation/tuf.rs`. Their Rekor v2 attestations, timestamps and TUF
+repository are built in the tests with test keys.
 
 > **Forks or private copies:** for a private repo, the installers download through the
 > GitHub CLI. If `gh` has several accounts, pick one with access:
@@ -8495,6 +8529,7 @@ table covers install, sign-in and connection errors.
 | `vX.Y.Z has no SHA256SUMS` | This older release can't be checked by `--upgrade`. If you need that version, use the [installer](#install-no-source-code-or-rust-needed). |
 | `vX.Y.Z has no attestation of who built it (ATTESTATIONS.jsonl)` | The release (or a mirror's copy of it) doesn't carry its release workflow's attestation, so upgrades refuse it. If it's an older release published before releases were attested, `proofkin --upgrade-unattested X.Y.Z` installs it after checking its `SHA256SUMS`; agents don't. A mirror must copy `ATTESTATIONS.jsonl` with the archives. See [who built a release](#install-no-source-code-or-rust-needed). |
 | `vX.Y.Z's attestation doesn't show that owner/name's release workflow built it` | The attestation names another repository, workflow or tag, or doesn't verify with Sigstore's keys, so nothing was installed. A mirror's archives must be the original release's, with its attestations; anything else is not that repository's build. |
+| `vX.Y.Z's attestation names owner/name's release workflow, but this proofkin can't check it` | The attestation is from a transparency log, certificate authority or timestamp authority, or in a bundle format, newer than this binary knows, as after Sigstore rotates a key or changes how it logs. Nothing was installed. Install vX.Y.Z on that machine with the installer (`.\install.ps1 -Version vX.Y.Z`, or `PROOFKIN_VERSION=vX.Y.Z sh install.sh`); `proofkin --upgrade` works again after that. See [when Sigstore changes](#install-no-source-code-or-rust-needed). |
 | `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
 | `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](#install-no-source-code-or-rust-needed). |
 | `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
