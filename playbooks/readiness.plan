@@ -1,0 +1,16 @@
+// Production readiness of a feature: the readiness package in ready/ (requirements
+// traced to the spec's stories and measurable, a readiness checklist, and a report
+// of each item met with its evidence, partial or missing), filled by a model from
+// the spec, the design and the code, proven by the built-in ready:* checks and
+// approved by the owner. Then each gap of the report without an issue becomes an
+// issue on the tracker, a sub-issue of the run's issue labeled `readiness`, with
+// the gap's Done when, ready to plan. Run it in a folder with spec/ and design/
+// (`proofkin design init` writes a starter ready/ package).
+// Vars: peer, folder, change (the feature), approver
+claim: RDY-1 Every functional requirement is traced to the spec's user stories and every non-functional one covers its category with a measurable target
+claim: RDY-2 Every readiness checklist item is met with its evidence, or its gap is named with an issue or a Done when
+claim: RDY-3 The owner accepted the readiness package
+claim: RDY-4 Each gap of the accepted readiness report is an issue on the tracker with its Done when, ready to plan
+fill @{{peer}}:{{folder}} skill=production-readiness verify=ready:requirements,ready:checklist attempts=3 claims=RDY-1,RDY-2 Judge whether this feature is ready for production: {{change}}. Read spec/SPEC.md, design/ and the code (tests, CI workflows, deployment, configuration, lockfiles). Write ready/requirements.md, ready/checklist.md and ready/report.md: each checklist item Met only with the evidence you found, else Partial or Missing with its gap, and the issue that closes it or a Done when.
+accept after fill approve @{{approver}} claims=RDY-3 Accept the readiness package of: {{change}} (ready/requirements.md, ready/checklist.md and ready/report.md). On approval, each gap without an issue is filed on the tracker.
+gaps after fill,accept @{{peer}}:{{folder}} apply=fill skill=production-readiness verify=ready:gaps claims=RDY-4 List the gaps of the accepted readiness report of: {{change}}. Don't change any file: the ready:gaps check lists each gap without an issue, and the tracker files one issue per gap with its Done when.

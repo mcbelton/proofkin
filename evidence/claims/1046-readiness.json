@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "READINESS-PKG-1046",
+      "area": "design",
+      "claim": "A feature's production readiness is kept as a package in ready/ (issue #1046): requirements.md (functional requirements traced to the spec's user stories and acceptance criteria, each with a measure; non-functional ones covering security, privacy, reliability, performance, scalability, observability, accessibility, compliance and cost, each with a numeric target and a measure), checklist.md (an item with its proof for CI/CD, unit, end-to-end and performance tests, threat mitigations, privacy and data retention, backups and recovery, SLOs and alerts, runbooks, rollout and rollback, dependencies and licenses, and secrets) and report.md (each item Met with its evidence, or Partial or Missing with its gap and an issue or a Done when, and a verdict the items bear out); proofkin design init writes a starter. The built-in checks ready:requirements and ready:checklist pass a complete package and name each untraced or unmeasurable requirement, uncovered story or category, missing area, item without evidence or without an issue or Done when, and wrong verdict; ready:gaps lists the gaps without an issue. The readiness playbook fills the package with a model, proves it with the checks, asks the owner to accept it, then files one issue per gap on the tracker: a sub-issue of the run's issue labeled readiness, ready on the board, with its Done when, never twice for one gap, listed on the step's issue.",
+      "tests": [
+        "lib::ready::a_complete_readiness_package_passes_and_lists_the_gaps_without_an_issue",
+        "lib::ready::the_requirements_check_names_each_untraced_or_unmeasurable_requirement",
+        "lib::ready::the_checklist_check_names_each_item_without_evidence_or_an_issue",
+        "lib::ready::areas_and_categories_are_named_by_whole_words_phrases_and_prefixes",
+        "lib::tracker::the_readiness_playbook_files_one_issue_per_gap_with_a_fake_model_and_github"
+      ]
+    }
+  ]
+}

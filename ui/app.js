@@ -4674,6 +4674,11 @@ const PLAYBOOK_VAR_HELP = {
     checks: "The checks that must pass after the change (design:arch, spec:spec…)",
     approver: "Who approves applying the findings: nothing changes before",
   },
+  readiness: {
+    folder: "The peer's folder (shared with worktrees) with spec/, design/ and the code: ready/ is written there",
+    change: "The feature to judge for production, in a sentence",
+    approver: "Who accepts the readiness package: then each gap is filed as an issue",
+  },
 };
 
 /// The playbook picker's step: "pick" (the list and what each does) or "fill" (who and where).
