@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "GRID-1240",
+      "area": "web ui",
+      "claim": "The Peers pane's full view uses the page's width (issue #1240): each machine is one item of the connected peers list, its row with its last hour's charts and then its agents under it. With the pane maximized on a wide page the machines stand side by side in a grid (repeat(auto-fill, minmax(440px, 1fr))) of more than one column, wrapping to the next row; in the sidebar they stay one under another in one column.",
+      "tests": [
+        "ui::a_maximized_peers_pane_lays_the_machines_side_by_side_and_the_sidebar_in_one_column"
+      ]
+    },
+    {
+      "id": "WIDTH-1240",
+      "area": "web ui",
+      "claim": "ui/app.css puts no 960px cap on the maximized Peers pane's cards (issue #1240), so they take the page's width, and in the full view a machine's CPU, memory and disk charts are as wide as its column: the bars fill what the column leaves beside the label and grow with it, with the range in words under them. The sidebar keeps its charts as they were (30 bars of 4 px).",
+      "tests": [
+        "ui::a_maximized_peers_pane_has_no_width_cap_and_its_charts_follow_their_column"
+      ]
+    }
+  ]
+}

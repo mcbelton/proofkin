@@ -1076,10 +1076,14 @@ function renderPeers() {
   }
   // This boss's name, once the page's state has it.
   const boss = state.me?.name;
+  // Peers go in the list, or in their machine's column once peers report machines.
+  let into = list;
   for (const row of peerRows(state.peers, state.machineHistory, state.machineHistoryNow)) {
-    // A machine's heading row, then the peers on it.
+    // A machine's column (#1240): its heading row, then the peers on it. In the pane's full
+    // view the columns stand side by side.
     if (!row.peer) {
-      list.append(machineGroupRow(row));
+      into = el("ul", { class: "list machine-peers", "aria-label": row.title }, machineGroupRow(row));
+      list.append(el("li", { class: "machine-column" }, into));
       continue;
     }
     const p = row.peer;
@@ -1111,7 +1115,7 @@ function renderPeers() {
     // machine, hints and actions open with Details.
     const open = peerDetailsOpen.has(p.id);
     const detailsId = `peer-details-${p.id}`;
-    list.append(el("li", { class: "peer" },
+    into.append(el("li", { class: "peer" },
       avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },

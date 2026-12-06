@@ -43,6 +43,11 @@ its definition of done.
   **Reset layout** returns to the default. Details that a list repeats for every row (a
   peer card's machine, hints and buttons) go behind a disclosure button (**Details**) that
   keeps its focus as the list redraws.
+- A maximized pane uses the page's width: its cards have no width cap, and what it lists
+  side by side in the sidebar's one column lays out in a responsive grid. Maximized, the
+  Peers pane shows its machines side by side (`repeat(auto-fill, minmax(440px, 1fr))`), each
+  a column with its agents under it, and their CPU, memory and disk charts as wide as their
+  column; the sidebar keeps one column (tests/peers_full_view.test.cjs).
 - Configuration lives on the **Settings** page (ui/settings.js, `#settings`), not on the
   main page: the main page is for the peers, the feed, the composer and the tasks. Where
   the main page needs a setting it links to its section (`<a href="#settings/github">Set
