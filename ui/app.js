@@ -4447,14 +4447,14 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
     box.hidden = true;
     planLayer()?.checked(input, text, []);
     if (building) planBuilder.checked(null);
-    if (graphing) planBuilder.graphChecked?.(null);
+    if (graphing) planBuilder.graphChecked?.(null, text);
     return false;
   }
   const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
   // Each problem is underlined on its line of the plan's text, too.
   planLayer()?.checked(input, text, res.problems);
   // And marked on its step in the Graph view.
-  if (graphing) planBuilder.graphChecked?.(res);
+  if (graphing) planBuilder.graphChecked?.(res, text);
   if (building) {
     planBuilder.checked(res);
     return res.ok;

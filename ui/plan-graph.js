@@ -350,10 +350,22 @@ const planGraph = (() => {
     }, { passive: false });
     st.svg.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || e.target.closest?.(".pg-link")) return;
+      const port = e.target.closest?.(".pg-port");
+      if (port && st.opts.onConnect) {
+        // From a step's handle: drawing an arrow to the step that is to run after it.
+        e.preventDefault?.();
+        st.link = { from: Number(port.closest(".pg-node").getAttribute("data-index")) };
+        st.svg.setPointerCapture?.(e.pointerId);
+        return;
+      }
       st.drag = { x: e.clientX, y: e.clientY, vb: { ...st.vb } };
       st.dragged = false;
     });
     st.svg.addEventListener("pointermove", (e) => {
+      if (st.link) {
+        drawLink(st, e);
+        return;
+      }
       if (!st.drag) return;
       const [dx, dy] = [e.clientX - st.drag.x, e.clientY - st.drag.y];
       if (!st.dragged && Math.hypot(dx, dy) < 4) return;
@@ -367,7 +379,11 @@ const planGraph = (() => {
       st.moved = true;
       applyViewBox(st);
     });
-    const endDrag = () => {
+    const endDrag = (e) => {
+      if (st.link) {
+        endLink(st, e);
+        return;
+      }
       if (!st.drag) return;
       st.drag = null;
       st.svg.setAttribute("class", "pg-svg");
@@ -379,6 +395,46 @@ const planGraph = (() => {
     st.svg.addEventListener("pointerup", endDrag);
     st.svg.addEventListener("pointercancel", endDrag);
     return st;
+  }
+
+  /// Where pointer event `e` is, in the drawing's units (the view box is centered in the
+  /// element, at the scale that fits it).
+  function pointAt(st, e) {
+    const r = st.svg.getBoundingClientRect?.();
+    if (!r?.width || !st.vb) return null;
+    const k = unitsPerPixel(st);
+    const [ox, oy] = [(r.width - st.vb.w / k) / 2, (r.height - st.vb.h / k) / 2];
+    return { x: st.vb.x + (e.clientX - r.left - ox) * k, y: st.vb.y + (e.clientY - r.top - oy) * k };
+  }
+
+  /// The arrow being drawn from a step's handle, to the pointer.
+  function drawLink(st, e) {
+    const from = st.laid.nodes[st.link.from];
+    const p = pointAt(st, e);
+    if (!from || !p) return;
+    if (!st.link.line) {
+      st.link.line = svg("path", { class: "pg-edge pg-linking", "aria-hidden": "true", "marker-end": `url(#${st.id}-after)` });
+      st.svg.append(st.link.line);
+    }
+    st.link.line.setAttribute("d", `M${from.x + from.w} ${from.y + from.h / 2} L${p.x} ${p.y}`);
+  }
+
+  /// Ends drawing an arrow: let go on another step, that step runs after the one it started from.
+  function endLink(st, e) {
+    const { from, line } = st.link;
+    st.link = null;
+    line?.remove();
+    if (e.type !== "pointerup") return;
+    const under = document.elementFromPoint?.(e.clientX, e.clientY) ?? e.target;
+    const g = under?.closest?.(".pg-node");
+    const to = g ? Number(g.getAttribute("data-index")) : -1;
+    if (to < 0 || to === from) return;
+    // The click that ends it doesn't also activate the step it ends on.
+    st.dragged = true;
+    setTimeout(() => {
+      st.dragged = false;
+    }, 0);
+    st.opts.onConnect(st.laid.nodes[from], st.laid.nodes[to]);
   }
 
   const unitsPerPixel = (st) => {
@@ -486,17 +542,23 @@ const planGraph = (() => {
     ];
     const title = svg("title");
     title.textContent = [name, n.todo].filter(Boolean).join(". ");
+    const selected = st.opts.selected != null && st.opts.selected === n.id;
+    const port = st.opts.onConnect ? svg("title") : null;
+    if (port) port.textContent = `Drag to another step to make it run after ${n.id}`;
     const g = svg("g", {
       class: "pg-node", tabindex: "0", role: action ? "button" : "img",
       "aria-label": action ? `${name}. ${action}` : name,
       "data-index": n.index, "data-step": n.id, "data-kind": n.kind, "data-status": n.status, "data-problem": worst,
+      "data-selected": selected ? "true" : null, "aria-current": selected ? "true" : null,
       transform: `translate(${n.x} ${n.y})`,
     }, title,
     svg("rect", { class: "pg-box", width: n.w, height: n.h, rx: 8 }),
     svg("rect", { class: "pg-bar", width: 6, height: n.h - 16, x: 4, y: 8, rx: 3 }),
     ...lines,
     worst ? svg("g", { class: "pg-badge", "aria-hidden": "true" },
-      svg("circle", { cx: n.w - 16, cy: 18, r: 10 }), svgText({ x: n.w - 16, y: 23, "text-anchor": "middle" }, "!")) : null);
+      svg("circle", { cx: n.w - 16, cy: 18, r: 10 }), svgText({ x: n.w - 16, y: 23, "text-anchor": "middle" }, "!")) : null,
+    // A handle to drag an arrow from (a shortcut: the designer's panel does the same).
+    st.opts.onConnect ? svg("circle", { class: "pg-port", cx: n.w, cy: n.h / 2, r: 8, "aria-hidden": "true" }, port) : null);
     // Its issue and pull request: links of their own, after it in the tab order.
     let x = n.x + 16;
     const links = linksOf(n).map((l) => {
@@ -565,6 +627,7 @@ const planGraph = (() => {
       html("li", {}, line("apply"), "apply: builds on that step's work"),
       ...statuses.map((s) => html("li", {}, html("span", { class: "pg-dot", "data-status": s, "aria-hidden": "true" }), STATUSES[s])),
       st.problems.size ? html("li", {}, html("span", { class: "pg-dot pg-dot-problem", "aria-hidden": "true", text: "!" }), "A problem the plan check found") : null,
+      st.opts.onConnect ? html("li", {}, html("span", { class: "pg-dot pg-dot-port", "aria-hidden": "true" }), "Drag from a step's handle to another step to make that one run after it") : null,
       html("li", { text: "Each step: its name, its task or status, its kind and who runs it, its model and checks" }),
     ].filter(Boolean));
   }
@@ -572,7 +635,8 @@ const planGraph = (() => {
   /// Draws `graph` in `box`, or draws it again there: the view (graph or table), how it
   /// was panned and zoomed, and the focused step stay. `opts`: label (the graph's name),
   /// caption, problems (the plan check's, marked on their steps), onActivate(node) and
-  /// actionLabel (what activating a step does).
+  /// actionLabel (what activating a step does), selected (the step marked as chosen) and
+  /// onConnect(from, to) (each step gets a handle to drag an arrow from to another step).
   function show(box, graph, opts = {}) {
     let st = shown.get(box);
     if (!st || !box.contains(st.root)) {

@@ -116,6 +116,19 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   second. It always has a legend and a **Table** view of the same steps and links, keeps
   focus, the view and how it was moved when it is drawn again, and sets SVG text with
   `textContent` only. Pan, zoom and fit to view work from the keyboard too (+, −, 0).
+- **Plan designer** (`planDesigner.mount()` in `ui/plan-designer.js`): the plan graph,
+  editable, beside a side panel (an `aside`) with the chosen step's options. The plan's
+  text stays the source of truth: an edit rewrites only its steps' lines, keeping comments.
+  Every action has a keyboard path: Enter on a node edits it in the panel and focuses its
+  first field, Escape in the panel goes back to the node (not out of the dialog), Delete
+  deletes the focused step and moves focus to its neighbour, Ctrl+Z and Ctrl+Y (or
+  Ctrl+Shift+Z) undo and redo. The panel's **Runs after** boxes draw and remove arrows;
+  dragging from a node's handle (`aria-hidden`) is only a shortcut. The chosen node is
+  marked with `aria-current` and a thicker border, not color alone. Toolbar buttons that
+  can't act yet use `aria-disabled` so they stay focusable. Field changes apply on
+  `change`; a refused one shows in its `.form-error` (`role="alert"`) under the field,
+  keeping what was typed, and what an edit did is said in a polite live region. The panel
+  is drawn again only when its step changed, and keeps the focused field.
 - **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The
   title names the object; the body says what is lost and what stays; the confirm
   button repeats the verb ("Delete schedule").

@@ -908,9 +908,9 @@ const planBuilder = (() => {
       return;
     }
     if (view === "graph") {
-      $("#plan-editor-tip").textContent = "Each step and what it runs after, drawn from the plan's text · Enter on a step goes to its line";
+      $("#plan-editor-tip").textContent = "Add, connect and edit steps on the graph · each edit rewrites the plan's text · Ctrl+Z undoes";
       drawGraph();
-      if (focus && !planGraph.focusFirst($("#plan-editor-graph"))) $('#plan-view [data-view="graph"]').focus();
+      if (focus) designer.focusFirst();
       checkPlan(editor().value, $("#plan-editor-check"), editor()).catch(() => {});
       return;
     }
@@ -975,36 +975,55 @@ const planBuilder = (() => {
   }
 
   // ---------- the Graph view ----------
+  /// The plan check's last result, and the text it checked.
   let graphCheck = null;
+  let graphText = "";
+  let designer = null;
 
-  /// The step (its index) whose line is line `n` (from 1) of `text`, or a line of its text.
-  function stepAtLine(text, n) {
-    const kinds = planText.lineKinds(text);
-    const line = kinds[n - 1];
-    const head = line?.kind === "text" ? line.head : n - 1;
-    if (kinds[head]?.kind !== "step") return -1;
-    return kinds.slice(0, head).filter((k) => k.kind === "step").length;
+  /// What the designer's panel suggests for step `s`: who can run it, its models, checks,
+  /// skills and knowledge topics, and who runs a new step of a kind.
+  function designerChoices(s) {
+    const flat = (groups) => Object.values(groups).flat();
+    const kind = s ? planGraph.fromPlan({ steps: [s] }).nodes[0].kind : null;
+    const targets = kind === "approval" ? signers() : kind === "pr" ? openers() : kind === "team" ? leads()
+      : kind === "availability" ? controllablePeers() : runners();
+    const using = s?.using ?? "copilot";
+    const models = s && planText.takesOption(s, "model")
+      ? modelMenu(stepAgents(s.target, using), using).models.map((m) => m.id) : [];
+    const builtIn = (state.squads ?? []).filter((q) => q.built_in).map((q) => `#${q.name}`);
+    return {
+      targets: flat(targets),
+      models,
+      checks: [...new Set([...(folderOf(s?.target)?.checks ?? []), ...(state.builtinChecks ?? []).map((b) => b.name)])],
+      skills: (state.skills ?? []).map((sk) => sk.name),
+      topics: ["all", ...(state.knowledge ?? []).map((t) => t.name)],
+      // The one peer or squad of yours there is runs a new step (as Builder's Add step).
+      defaultTarget: (k) => {
+        const offered = flat(k === "pr" ? openers() : k === "team" ? leads() : k === "availability" ? controllablePeers() : runners())
+          .filter(([v]) => !builtIn.some((b) => v === b || v.startsWith(`${b}:`)));
+        return ["model", "squad", "pr", "team", "availability"].includes(k) && offered.length === 1 ? offered[0][0] : null;
+      },
+    };
   }
 
-  /// The plan check's problems, each on the step it names or whose line it is on.
-  function graphProblems(text, parsed) {
-    return problemsOf(graphCheck).map((p) => {
-      const line = /^line (\d+): /.exec(p.message);
-      const step = p.step ?? (line ? parsed.steps[stepAtLine(text, Number(line[1]))]?.id : null) ?? null;
-      return { step, error: Boolean(p.error), message: p.message };
-    });
+  /// Sets the plan's text as the designer edits it: the editor checks it and the views follow.
+  function setPlanText(text) {
+    editor().value = text;
+    editor().dispatchEvent(new Event("input", { bubbles: true }));
   }
 
-  /// Draws the Graph view from the plan's text, with the plan check's problems on their steps.
+  /// Draws the Graph view from the plan's text, with the plan check's problems on their
+  /// steps (when it checked this text), editable.
   function drawGraph() {
-    const text = editor().value;
-    const parsed = planText.parsePlan(text);
-    planGraph.show($("#plan-editor-graph"), planGraph.fromPlan(parsed), {
-      label: "The plan's steps",
-      problems: graphProblems(text, parsed),
-      onActivate: (n) => goToStep(n.index),
-      actionLabel: "Go to its line",
+    designer ??= planDesigner.mount($("#plan-editor-graph"), {
+      getText: () => editor().value,
+      setText: setPlanText,
+      choices: designerChoices,
+      markdown: (textarea) => (typeof mdPreview === "undefined" ? null : mdPreview.attach(textarea, { name: "the step's instructions", shown: "task" }).box),
+      goToLine: goToStep,
     });
+    const text = editor().value;
+    designer.draw(graphText === text ? planDesigner.problemsOn(text, graphCheck) : []);
   }
 
   /// Opens the Text view on the line of step `index` (from 0), selected.
@@ -1023,9 +1042,10 @@ const planBuilder = (() => {
     }
   }
 
-  /// The plan check's result, for the Graph view: drawn again with its problems.
-  function graphChecked(res) {
+  /// The plan check's result for plan `text`, for the Graph view: drawn again with its problems.
+  function graphChecked(res, text = editor().value) {
     graphCheck = res;
+    graphText = text;
     if ($("#plan-editor-body").dataset.view === "graph") drawGraph();
   }
 
@@ -1034,6 +1054,8 @@ const planBuilder = (() => {
     showAll = false;
     check = null;
     graphCheck = null;
+    graphText = "";
+    designer?.reset();
     workiqAgents = null;
   }
 

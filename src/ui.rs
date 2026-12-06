@@ -68,6 +68,7 @@ const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
 const PLAN_SUGGEST_JS: &str = include_str!("../ui/plan-suggest.js");
 const PLAN_TREE_JS: &str = include_str!("../ui/plan-tree.js");
 const PLAN_GRAPH_JS: &str = include_str!("../ui/plan-graph.js");
+const PLAN_DESIGNER_JS: &str = include_str!("../ui/plan-designer.js");
 const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const MD_PREVIEW_JS: &str = include_str!("../ui/md-preview.js");
@@ -2099,6 +2100,10 @@ async fn start_inner(
         .route(
             "/plan-graph.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
+        )
+        .route(
+            "/plan-designer.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_DESIGNER_JS) }),
         )
         .route(
             "/chat-audience.js",
