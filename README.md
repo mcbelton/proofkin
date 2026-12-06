@@ -2365,7 +2365,12 @@ ship after ok pr @alice:shop
   model provider, they say which conflicts need resolving by hand, and the comment lists
   what failed in each attempt (`Attempt 1`, then `Fix attempt 1` and `Fix attempt 2`),
   including the failing tests named in the check output. The wait names the files changed
-  outside the conflicts and the failing checks, so a person knows where to start. The step
+  outside the conflicts and the failing checks, so a person knows where to start. After
+  the note, the comment and the card say why the round gave up and whether another round
+  can help: when the model failed or the machine stopped it, they offer
+  `proofkin pr retry <PR> --profile <boss>` or **Try another round**; when the resolution
+  changed files outside the conflicts (which a conflict round may not change), they name
+  those files and say to resolve the conflicts by hand. The step
   waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix or review threads

@@ -105,6 +105,10 @@ enum Case {
     /// Both sides only added claims to `evidence/claims.json`, with a clashing id.
     Claims,
     Paused,
+    /// Without checks, the resolution changes a file outside the conflicts: the guard refuses it.
+    OutsideGuard,
+    /// The model fails in both attempts.
+    ModelFails,
 }
 
 impl Case {
@@ -161,7 +165,11 @@ impl Executor for Resolver {
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(task.attempts, Some(2));
-        assert_eq!(task.checks, [CHECK]);
+        if self.case == Case::OutsideGuard {
+            assert!(task.checks.is_empty());
+        } else {
+            assert_eq!(task.checks, [CHECK]);
+        }
         if self.case.reviews() {
             assert_worker_check_guidance(&task.prompt);
             assert!(task.prompt.contains("## Pull request review comments"));
@@ -261,10 +269,11 @@ impl Executor for Resolver {
                     fs::write(path, reply.to_string())?;
                 }
             }
-            Case::OutsideFails => {
+            Case::OutsideFails | Case::OutsideGuard => {
                 fs::write(readme, readme_with("both intents", "last"))?;
                 fs::write(ctx.workspace.join("helper.txt"), "name\nedited\n")?;
             }
+            Case::ModelFails => anyhow::bail!("the model crashed"),
             Case::CheckFailure => {
                 fs::write(readme, readme_with("not fixed", "last"))?;
             }
@@ -792,6 +801,22 @@ fn a_claims_conflict_where_both_sides_only_added_claims_resolves_without_a_model
     with_fake_gh(
         "a_claims_conflict_where_both_sides_only_added_claims_resolves_without_a_model",
         &[Case::Claims],
+    );
+}
+
+#[test]
+fn a_conflict_round_refused_for_changing_another_file_names_it_and_why() {
+    with_fake_gh(
+        "a_conflict_round_refused_for_changing_another_file_names_it_and_why",
+        &[Case::OutsideGuard],
+    );
+}
+
+#[test]
+fn a_conflict_round_whose_model_failed_says_so_and_offers_another_round() {
+    with_fake_gh(
+        "a_conflict_round_whose_model_failed_says_so_and_offers_another_round",
+        &[Case::ModelFails],
     );
 }
 
@@ -2360,7 +2385,7 @@ async fn run_case(gh: &Path, case: Case) {
         .await
         .unwrap();
     fs::write(wt.path.join("README.md"), readme_with("ours", "last")).unwrap();
-    if case.fixes_merge() {
+    if case.fixes_merge() || case == Case::OutsideGuard {
         fs::write(wt.path.join("helper.txt"), "name\n").unwrap();
     }
     if case == Case::Claims {
@@ -2403,15 +2428,17 @@ async fn run_case(gh: &Path, case: Case) {
     );
     record.git = Some(worked);
     record.provider = Some(Provider::Copilot);
-    record.checks.push(CheckResult {
-        name: CHECK.into(),
-        command: check.into(),
-        exit_code: Some(0),
-        passed: true,
-        fails_without_change: false,
-        millis: 1,
-        output: String::new(),
-    });
+    if case != Case::OutsideGuard {
+        record.checks.push(CheckResult {
+            name: CHECK.into(),
+            command: check.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+        });
+    }
     let record = record.sign("Signed work", &worker_key);
     let note = serde_json::to_string(&record).unwrap();
     wt.note(&signed, &note).await.unwrap();
@@ -3043,6 +3070,40 @@ async fn run_case(gh: &Path, case: Case) {
                 assert!(posted[0].contains(&want), "missing {want:?} in {posted:?}");
             }
         }
+        // The comment's first line says why the round gave up and whether another round helps.
+        let first_line = posted[0].lines().next().unwrap();
+        match case {
+            Case::OutsideGuard => {
+                for want in [
+                    "The model's resolution also changed `helper.txt`, which a conflict round \
+                     may not change.",
+                    "resolve it by hand",
+                ] {
+                    assert!(
+                        first_line.contains(want),
+                        "missing {want:?} in {first_line}"
+                    );
+                }
+                assert!(!first_line.contains("Try another round"), "{first_line}");
+            }
+            Case::ModelFails => {
+                for want in [
+                    "The round gave up because the model didn't finish: the model crashed.",
+                    "Another round can help: `proofkin pr retry 7 --profile boss`",
+                    "**Try another round**",
+                ] {
+                    assert!(
+                        first_line.contains(want),
+                        "missing {want:?} in {first_line}"
+                    );
+                }
+                assert!(
+                    posted[0].contains("Attempt 2: the model didn't finish."),
+                    "{posted:?}"
+                );
+            }
+            _ => {}
+        }
     }
     assert_eq!(
         read_note(&clone, &signed).await.unwrap().unwrap().trim(),
@@ -3060,11 +3121,13 @@ async fn run_case(gh: &Path, case: Case) {
             | Case::Paused
             | Case::StaleBase
             | Case::StatusRefused
-            | Case::Retargeted => 1,
+            | Case::Retargeted
+            | Case::OutsideGuard => 1,
             Case::Markers
             | Case::CheckTimeout
             | Case::RetryOnNewBase
             | Case::RetryOnNewHead
+            | Case::ModelFails
             | Case::FixCommit => 2,
             Case::CheckFailure
             | Case::ManualRetry
@@ -3398,6 +3461,20 @@ async fn run_case(gh: &Path, case: Case) {
                         "the fix after the merge changed `helper.txt` outside the conflicts, \
                          and checks failed: both-intents"
                     )),
+                "{updates:?}"
+            );
+        }
+        // The card says the same reason as the comment.
+        let why = match case {
+            Case::OutsideGuard => Some("The model's resolution also changed `helper.txt`"),
+            Case::ModelFails => Some("the model didn't finish: the model crashed"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.waiting == Some(Waiting::Person) && p.text.contains(why)),
                 "{updates:?}"
             );
         }

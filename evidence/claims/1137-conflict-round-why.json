@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PR-CONFLICT-WHY-1137",
+      "area": "pull requests",
+      "claim": "When a pull request step's conflict round leaves the conflicts to a person (issue #1137), the pull request comment and the step's card say why in a sentence after the note, redacted and cut to 300 characters, and the comment lists each attempt's reason. When the model's resolution (or the merge) changed files outside the conflicts, which a conflict round may not change, the sentence names those files and says to resolve the conflicts by hand. When the model failed or the machine stopped the round (a timeout), it says another round can help: proofkin pr retry <number> --profile <boss>, or Try another round on the step's card. Other reasons say to resolve them by hand.",
+      "tests": [
+        "pull_updates::a_conflict_round_refused_for_changing_another_file_names_it_and_why",
+        "pull_updates::a_conflict_round_whose_model_failed_says_so_and_offers_another_round"
+      ]
+    }
+  ]
+}
