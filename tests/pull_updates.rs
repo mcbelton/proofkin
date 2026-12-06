@@ -536,8 +536,15 @@ if "%~1"=="auth" (
   exit /b 0
 )
 if "%~1"=="run" if "%~2"=="view" (
-  echo fake CI failure
-  exit /b 0
+  if "%~6"=="--json" if "%~7"=="status" (
+    echo {"status":"completed"}
+    exit /b 0
+  )
+  if "%~7"=="--log-failed" (
+    echo fake CI failure
+    exit /b 0
+  )
+  exit /b 1
 )
 if "%~1"=="pr" if "%~2"=="create" (
   if not "%GH_TOKEN%"=="fake-token" exit /b 1
@@ -587,7 +594,16 @@ exit 1
         r#"#!/bin/sh
 case "$1" in
   auth) if [ "$4" = boss-gh ]; then echo boss-token; else echo fake-token; fi; exit 0 ;;
-  run) [ "$2" = view ] || exit 1; echo 'fake CI failure'; exit 0 ;;
+  run)
+    [ "$2" = view ] || exit 1
+    if [ "$6" = --json ] && [ "$7" = status ]; then
+      echo '{"status":"completed"}'
+    elif [ "$7" = --log-failed ]; then
+      echo 'fake CI failure'
+    else
+      exit 1
+    fi
+    exit 0 ;;
 esac
 cd "$(dirname "$0")" || exit 1
 if [ "$1" = pr ] && [ "$2" = create ]; then
