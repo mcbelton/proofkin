@@ -1524,6 +1524,7 @@ rustfmt-x86_64-unknown-linux-gnu
             pull_request_checks: Vec::new(),
             ci_checks: Vec::new(),
             review_from: Vec::new(),
+            skill: None,
         }
     }
 

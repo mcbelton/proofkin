@@ -61,27 +61,43 @@ fn refused(why: impl Into<String>) -> ApproveAnswer {
 
 impl Inner {
     /// How this agent approves `host`/`slug`'s pull requests for `requester` now: None when it
-    /// doesn't (or isn't signed in to GitHub).
+    /// doesn't (or isn't signed in to GitHub). While its profile or enterprise forbids
+    /// automatic approvals (#1209), `auto` asks its owner instead, and what forbids them comes
+    /// along.
     fn approve_policy(
         &self,
         requester: &str,
         host: &str,
         slug: &str,
-    ) -> Option<(ResolvedOffer, ApprovePolicy)> {
-        let (account_host, _) = self.reviewer.as_ref()?.account()?;
+    ) -> Option<(ResolvedOffer, ApprovePolicy, Option<String>)> {
+        let reviewer = self.reviewer.as_ref()?;
+        let (account_host, _) = reviewer.account()?;
         let repos = self.linked_repos();
-        self.shares
-            .lock()
-            .unwrap()
-            .approve_offer(requester, host, slug, &repos, &account_host)
+        let (offer, mut policy) = self.shares.lock().unwrap().approve_offer(
+            requester,
+            host,
+            slug,
+            &repos,
+            &account_host,
+        )?;
+        let forbidden_by = match policy.mode {
+            ApproveMode::Auto => reviewer.auto_approvals().forbidden_by,
+            ApproveMode::Ask | ApproveMode::Off => None,
+        };
+        if forbidden_by.is_some() {
+            policy.mode = ApproveMode::Ask;
+            policy.comment_only = false;
+        }
+        Some((offer, policy, forbidden_by))
     }
 
     fn approves(&self, requester: &str, host: &str, slug: &str, mode: ApproveMode) -> bool {
         self.approve_policy(requester, host, slug)
-            .is_some_and(|(_, policy)| policy.mode == mode)
+            .is_some_and(|(_, policy, _)| policy.mode == mode)
     }
 
-    /// Its approvals for `requester` in `repo` in the last hour.
+    /// Its approvals for `requester` in `repo` in the last hour (with comment-only, its
+    /// comments).
     fn recent_approvals(&self, requester: &str, repo: &str) -> usize {
         let since = hour_ago();
         let mut at = self.approved_at.lock().unwrap();
@@ -112,6 +128,7 @@ impl Inner {
             login: answer.login.clone(),
             condition: answer.condition,
             reason: answer.reason.clone(),
+            commented: answer.commented,
         };
         let mut text = record.describe();
         if let Some(url) = &answer.url {
@@ -120,7 +137,7 @@ impl Inner {
         if let Some(audit) = &self.audit {
             audit.record_peer_approval(record);
         }
-        let warn = answer.outcome != ApproveOutcome::Approved;
+        let warn = answer.outcome != ApproveOutcome::Approved && !answer.commented;
         let _ = self.events.send(Event::PeerReview { warn, text });
         answer
     }
@@ -146,7 +163,8 @@ impl Inner {
         let Some((_, login)) = reviewer.account() else {
             return refused("this agent isn't signed in to GitHub");
         };
-        let Some((offer, policy)) = self.approve_policy(&name, &ask.host, &ask.repo) else {
+        let Some((offer, policy, forbidden_by)) = self.approve_policy(&name, &ask.host, &ask.repo)
+        else {
             return refused(format!(
                 "this agent doesn't approve {}'s pull requests for {name}",
                 ask.repo
@@ -187,10 +205,13 @@ impl Inner {
                         )
                     })
             }
-            ApproveMode::Ask => self.ask_owner(&approving, &name, ask).await,
+            ApproveMode::Ask => {
+                let forbidden_by = forbidden_by.as_deref();
+                self.ask_owner(&approving, &name, ask, forbidden_by).await
+            }
             ApproveMode::Off => refused("this agent doesn't approve pull requests"),
         };
-        if answer.outcome == ApproveOutcome::Approved {
+        if answer.outcome == ApproveOutcome::Approved || answer.commented {
             self.approved_at.lock().unwrap().push((
                 name.to_ascii_lowercase(),
                 ask.repo.to_ascii_lowercase(),
@@ -201,12 +222,14 @@ impl Inner {
     }
 
     /// Checks `ask` and puts it in the owner's Approvals with what code found, then approves
-    /// or declines as they answer.
+    /// or declines as they answer. `forbidden_by`: what forbids the automatic approval its
+    /// owner set (#1209), said in the request.
     async fn ask_owner(
         &self,
         approving: &Approving<'_>,
         name: &str,
         ask: &ApproveAsk,
+        forbidden_by: Option<&str>,
     ) -> ApproveAnswer {
         let mode = ApproveMode::Ask;
         let Ok(checked) = tokio::time::timeout(left(ask), approving.check(ask, false)).await else {
@@ -223,11 +246,17 @@ impl Inner {
             );
         }
         let head: String = ask.head.chars().take(12).collect();
-        let mut text = format!(
+        let mut text = forbidden_by.map_or_else(String::new, |by| {
+            format!(
+                "Automatic approvals are forbidden by {by}: this request asks you instead of \
+                 approving automatically.\n\n"
+            )
+        });
+        text.push_str(&format!(
             "{name} asks this agent to approve {} ({}) on head {head} with its GitHub account \
              {}. What code checked on that head:\n\n",
             ask.url, ask.what, approving.login
-        );
+        ));
         for line in checked.facts.report() {
             text.push_str(&line);
             text.push('\n');
@@ -288,8 +317,8 @@ impl Inner {
                     return ApproveAnswer::declined(mode, "its owner turned approving off");
                 }
                 let review = checked.review.as_ref();
-                let body = approval_body(&self.name, name, mode, ask, &checked.facts, review);
-                approving.post(mode, ask, &body, review).await
+                let body = approval_body(&self.name, name, ask, &checked.facts, review);
+                approving.post(mode, ask, &body, review, false).await
             }
             Ok(Ok(OwnerAnswer::Decline(note))) if note.is_empty() => {
                 ApproveAnswer::declined(mode, "its owner declined")
@@ -331,6 +360,27 @@ impl Inner {
 }
 
 impl Agent {
+    /// Turns this agent's `auto` approve settings into `ask` while `profile` (its own, read
+    /// afresh) or its enterprise forbids automatic approvals (#1209), each change with a feed
+    /// item: what changed.
+    pub fn forbid_auto_approvals(&self, profile: &crate::profile::Profile) -> Result<Vec<String>> {
+        let Some(by) = profile.auto_approvals().forbidden_by else {
+            return Ok(Vec::new());
+        };
+        if profile.shares()?.forbid_auto().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (changed, shares) = profile.update_shares(|shares| Ok(shares.forbid_auto()))?;
+        self.set_shares(shares);
+        for change in &changed {
+            let _ = self.inner.events.send(Event::PeerReview {
+                warn: true,
+                text: format!("Automatic approvals are forbidden by {by}: {change}"),
+            });
+        }
+        Ok(changed)
+    }
+
     /// Asks `peer` to approve a pull request's head with its own GitHub account, waiting up
     /// to `timeout` for its answer.
     pub async fn request_pull_approval(
@@ -416,7 +466,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -425,17 +475,20 @@ mod tests {
     use super::*;
     use crate::agent::{AgentConfig, Network};
     use crate::llm::Access;
+    use crate::pulls::peer_approve::AutoPolicy;
     use crate::pulls::peer_approve::tests::{FakeHub, FakeReviewer, approve_ask, names};
     use crate::pulls::peer_review::{
-        PeerReviewer, ReviewAnswer, ReviewAsk, ReviewHub, ReviewOutcome,
+        PeerReviewer, ReviewAnswer, ReviewAsk, ReviewHub, ReviewOutcome, ReviewerInfo,
     };
     use crate::shares::ShareStore;
     use crate::trust::TrustedPeer;
 
-    /// The approver's GitHub account and review, with `hub` as GitHub.
+    /// The approver's GitHub account and review, with `hub` as GitHub; `forbidden`: what
+    /// forbids its automatic approvals, if anything.
     struct Approver {
         hub: Arc<FakeHub>,
         review: FakeReviewer,
+        forbidden: Arc<Mutex<Option<String>>>,
     }
 
     #[async_trait]
@@ -450,6 +503,12 @@ mod tests {
 
         fn hub(&self, _: &str) -> Result<Arc<dyn ReviewHub>> {
             Ok(self.hub.clone())
+        }
+
+        fn auto_approvals(&self) -> AutoPolicy {
+            AutoPolicy {
+                forbidden_by: self.forbidden.lock().unwrap().clone(),
+            }
         }
     }
 
@@ -519,6 +578,7 @@ mod tests {
         ada.reviewer = Some(Arc::new(Approver {
             hub: hub.clone(),
             review: FakeReviewer::new(ReviewOutcome::Commented),
+            forbidden: Arc::default(),
         }));
         let mut boss = peer("boss", boss_key.clone());
         boss.trust.allow(allow("ada", ada_id));
@@ -601,5 +661,106 @@ mod tests {
         assert_eq!(answer.condition, Some(1));
         let reason = answer.reason.unwrap_or_default();
         assert!(reason.contains("doesn't approve acme/app"), "{reason}");
+    }
+
+    /// While its profile or enterprise forbids automatic approvals (#1209), an owner's `auto`
+    /// asks them instead, saying what forbids it, and the boss learns that it asks. Allowed
+    /// again, with comment-only, the agent posts its decision as a comment, never an approval.
+    #[tokio::test]
+    async fn forbidden_auto_approvals_ask_the_owner_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ada_key, boss_key) = (SecretKey::generate(), SecretKey::generate());
+        let (ada_id, boss_id) = (ada_key.public(), boss_key.public());
+        let hub = Arc::new(FakeHub::green());
+        let forbidden = Arc::new(Mutex::new(Some("PROOFKIN_APPROVE_AUTO".to_owned())));
+        let mut ada = peer("ada", ada_key);
+        ada.trust.allow(allow("boss", boss_id));
+        ada.shares = opt_in(dir.path().join("data"), ApproveMode::Auto);
+        ada.reviewer = Some(Arc::new(Approver {
+            hub: hub.clone(),
+            review: FakeReviewer::new(ReviewOutcome::Commented),
+            forbidden: forbidden.clone(),
+        }));
+        let mut boss = peer("boss", boss_key.clone());
+        boss.trust.allow(allow("ada", ada_id));
+        let (ada, _ada_events) = Agent::bind(ada).await.unwrap();
+        let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+        boss.connect(ada.addr()).await.unwrap();
+        let announced = |boss: &Agent, check: fn(&ReviewerInfo) -> bool| {
+            boss.review_peers()
+                .iter()
+                .any(|(id, _, infos)| *id == ada_id && infos.iter().any(check))
+        };
+        // The boss learns that ada asks her owner, not that she approves automatically.
+        until("ada's announcement", || {
+            announced(&boss, |i| i.approve_mode() == ApproveMode::Ask)
+        })
+        .await;
+
+        let answer = {
+            let (boss, ask) = (boss.clone(), approve_ask(&boss_key));
+            tokio::spawn(async move {
+                boss.request_pull_approval(ada_id, ask, Duration::from_secs(30))
+                    .await
+                    .unwrap()
+            })
+        };
+        let waiting = |ada: &Agent| {
+            ada.approvals()
+                .into_iter()
+                .find(|a| a.pull_request.is_some())
+        };
+        until("the approval request", || waiting(&ada).is_some()).await;
+        let request = waiting(&ada).unwrap();
+        assert!(
+            request.text.starts_with(
+                "Automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: this request asks \
+                 you instead of approving automatically."
+            ),
+            "{}",
+            request.text
+        );
+        assert!(
+            hub.posted().is_empty(),
+            "nothing is approved without the owner"
+        );
+        ada.answer(request.id, Answer::Approve, "").await.unwrap();
+        let answer = answer.await.unwrap();
+        assert_eq!(answer.outcome, ApproveOutcome::Approved, "{answer:?}");
+        assert_eq!(answer.mode, ApproveMode::Ask);
+        let posted = hub.posted();
+        let body = posted[0]["body"].as_str().unwrap();
+        assert!(body.contains("Approved by ada's owner"), "{body}");
+
+        // Allowed again, with comment-only: a comment, never an approval.
+        *forbidden.lock().unwrap() = None;
+        let mut shares = opt_in(dir.path().join("data"), ApproveMode::Auto);
+        let commenting = ApprovePolicy {
+            mode: ApproveMode::Auto,
+            comment_only: true,
+            ..ApprovePolicy::default()
+        };
+        shares
+            .set_approve("acme/app", &names(&["boss"]), commenting)
+            .unwrap();
+        ada.set_shares(shares);
+        until("ada's comment-only announcement", || {
+            announced(&boss, |i| i.comment_only)
+        })
+        .await;
+        let answer = boss
+            .request_pull_approval(ada_id, approve_ask(&boss_key), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(answer.outcome, ApproveOutcome::Declined, "{answer:?}");
+        assert!(answer.commented, "{answer:?}");
+        let posted = hub.posted();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[1]["event"], "COMMENT");
+        let body = posted[1]["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("Automated approval by Proofkin for ada-bot: its conditions held."),
+            "{body}"
+        );
     }
 }

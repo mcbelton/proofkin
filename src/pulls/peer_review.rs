@@ -205,6 +205,10 @@ pub struct ReviewerInfo {
     /// Whether it also approves for this requester: `auto` or `ask` (none: it doesn't).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approve: Option<String>,
+    /// With `auto`: it posts its automatic decisions as a comment, never an approval
+    /// (#1209), so the boss asks it only when no other peer can approve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comment_only: bool,
 }
 
 impl ReviewerInfo {
@@ -540,13 +544,13 @@ impl ShareStore {
             {
                 continue;
             }
-            let approve = resolved
-                .offer
-                .approve_for(requester)
-                .map(|p| p.mode.as_str().to_owned());
+            let policy = resolved.offer.approve_for(requester);
+            let approve = policy.map(|p| p.mode.as_str().to_owned());
+            let comment_only = policy.is_some_and(|p| p.comment_only);
             infos.push(ReviewerInfo {
                 checks: !resolved.checks.is_empty(),
                 approve,
+                comment_only,
                 host: resolved.host,
                 repo: resolved.slug,
                 engine: resolved.offer.engine.to_string(),
@@ -1053,6 +1057,11 @@ pub trait PeerReviewer: Send + Sync {
     fn hub(&self, host: &str) -> Result<Arc<dyn ReviewHub>> {
         bail!("this agent can't use a GitHub account on {host}")
     }
+    /// Whether its profile or its enterprise forbids automatic approvals (#1209), read
+    /// afresh: a setting changed while it runs counts at once.
+    fn auto_approvals(&self) -> super::peer_approve::AutoPolicy {
+        super::peer_approve::AutoPolicy::default()
+    }
 }
 
 /// Reviews with a profile's GitHub account, skills and agents, and its model.
@@ -1152,6 +1161,16 @@ impl PeerReviewer for ProfileReviewer {
         let account = profile.account_profile().ok()?;
         let crate::profile::GithubAuth::Gh { user, host } = account.config.github?;
         Some((host, user))
+    }
+
+    fn auto_approvals(&self) -> super::peer_approve::AutoPolicy {
+        // A profile that can't be read forbids them: the setting fails closed.
+        match self.profile.reload() {
+            Ok(profile) => profile.auto_approvals(),
+            Err(error) => super::peer_approve::AutoPolicy {
+                forbidden_by: Some(format!("its profile, which can't be read ({error:#})")),
+            },
+        }
     }
 
     async fn review(&self, offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {

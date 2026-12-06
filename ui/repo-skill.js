@@ -1,0 +1,405 @@
+// Learn this repository (#1157): the profile's own model drafts a skill for a linked
+// repository from its docs, build and CI files and its folder layout, read-only, and its owner
+// reviews, edits and saves it here. Nothing uses a draft: only the saved skill goes with the
+// model tasks in the folder, unless their step names skills of its own. Plain JS; text only
+// through textContent.
+"use strict";
+
+const repoSkill = {
+  /// The linked repository the dialog shows (from /api/github), and the button that opened it.
+  repo: null,
+  opener: null,
+  /// The skill saved for it and the draft that waits for review (GET /api/repos/{name}/skill).
+  saved: null,
+  draft: null,
+  /// The text the box was filled with, to tell what its owner typed since.
+  base: "",
+  /// The folders whose drafts run now; whether the dialog loads, or a save or removal runs.
+  drafting: new Set(),
+  loading: false,
+  busy: false,
+  /// Answers older than the last request for the dialog are dropped.
+  seq: 0,
+  diffTimer: 0,
+};
+
+/** The most cells the line diff compares (lines before × lines after, past the lines both
+ * start and end with); past it, the changes show as the whole text replaced. */
+const REPO_SKILL_DIFF_CELLS = 4_000_000;
+
+/** Where the API keeps linked repository `name`'s skill, and `rest` under it. */
+const repoSkillPath = (name, rest = "") => `/api/repos/${encodeURIComponent(name)}/skill${rest}`;
+
+/** What the GitHub card's button for linked repository `r` says. */
+function repoSkillLabel(r) {
+  if (r.skill_draft) return "Review the skill draft";
+  return r.skill ? "Edit the skill" : "Learn this repository";
+}
+
+/** Whether the dialog is open on linked repository `r`. */
+function repoSkillShows(r) {
+  return $("#repo-skill-dialog").open && repoSkill.repo?.name === r.name;
+}
+
+/** Opens Learn this repository for linked repository `r`, from `opener`: the skill saved for
+ * it, or the draft that waits for review. With `draft` and nothing yet, the model drafts one at
+ * once (the offer after linking). */
+async function openRepoSkill(r, opener, { draft = false } = {}) {
+  const seq = ++repoSkill.seq;
+  Object.assign(repoSkill, { repo: r, opener, saved: null, draft: null, base: "", loading: true });
+  $("#repo-skill-h").textContent = `Learn ${r.slug}`;
+  $("#repo-skill-error").textContent = "";
+  $("#repo-skill-progress").textContent = repoSkill.drafting.has(r.name) ? "Your model is drafting the skill…" : "";
+  $("#repo-skill-agents-md").checked = false;
+  $("#repo-skill-text").value = "";
+  $("#repo-skill-text").removeAttribute("aria-invalid");
+  $("#repo-skill-state").textContent = "Loading the skill…";
+  $("#repo-skill-files").hidden = true;
+  $("#repo-skill-changes").hidden = true;
+  syncRepoSkillButtons();
+  $("#repo-skill-dialog").showModal();
+  let shown;
+  try {
+    shown = await api(repoSkillPath(r.name));
+  } catch (err) {
+    if (seq !== repoSkill.seq) return;
+    $("#repo-skill-state").textContent = "";
+    $("#repo-skill-error").textContent = err.message;
+    return;
+  } finally {
+    if (seq === repoSkill.seq) {
+      repoSkill.loading = false;
+      syncRepoSkillButtons();
+    }
+  }
+  if (seq !== repoSkill.seq) return;
+  renderRepoSkill(shown);
+  if (draft && !repoSkill.saved && !repoSkill.draft && !repoSkill.drafting.has(r.name)) draftRepoSkill();
+  else if (repoSkill.saved || repoSkill.draft) $("#repo-skill-text").focus();
+  else $("#repo-skill-draft").focus();
+}
+
+/** Shows `shown` (what the API answers for a folder's skill: `saved` and `draft`); the box gets
+ * the draft, else the saved skill, unless `keep` keeps what it has. */
+function renderRepoSkill(shown, { keep = false } = {}) {
+  repoSkill.saved = shown.saved ?? null;
+  repoSkill.draft = shown.draft ?? null;
+  const { saved, draft } = repoSkill;
+  const box = $("#repo-skill-text");
+  if (!keep) {
+    box.value = draft?.text ?? saved?.text ?? "";
+    repoSkill.base = box.value;
+  }
+  $("#repo-skill-state").textContent = repoSkillState(saved, draft);
+  const files = draft ? repoSkillFiles(draft) : "";
+  $("#repo-skill-files").textContent = files;
+  $("#repo-skill-files").hidden = !files;
+  syncRepoSkillButtons();
+  showRepoSkillChanges();
+}
+
+/** What the dialog says of the draft that waits and of the skill saved for the folder. */
+function repoSkillState(saved, draft) {
+  const parts = [];
+  if (draft) {
+    const model = draft.model ? ` (${draft.model})` : "";
+    const from = draft.refresh ? ", from the saved skill" : "";
+    parts.push(`Drafted ${stamp(draft.at_ms)} by ${providerLabel(draft.provider)}'s model${model}${from}: review and edit it, then save it. Nothing uses a draft.`);
+  }
+  if (saved) {
+    const committed = saved.agents_md ? ` It was also committed as AGENTS.md on ${saved.agents_md}.` : "";
+    parts.push(`The skill you saved ${stamp(saved.saved_ms)} goes with the model tasks in this folder, unless their step names skills of its own.${committed}`);
+  } else {
+    parts.push(draft
+      ? "No skill is saved yet: the folder's tasks follow none."
+      : "No skill is saved yet: the folder's tasks follow none. Have your model draft one, or write it below.");
+  }
+  return parts.join(" ");
+}
+
+/** The files `draft` was drafted from, and those left out. */
+function repoSkillFiles(draft) {
+  const read = draft.files.length
+    ? `Read ${nOf(draft.files.length, "file")} and the folder layout: ${draft.files.join(", ")}.`
+    : "Found none of the files it reads: drafted from the folder layout only.";
+  const left = draft.left_out?.length
+    ? ` Left out, as there was too much to read: ${draft.left_out.join(", ")}.`
+    : "";
+  return read + left;
+}
+
+/** Enables and names the dialog's buttons for what it shows and what runs. */
+function syncRepoSkillButtons() {
+  const r = repoSkill.repo;
+  const drafting = Boolean(r && repoSkill.drafting.has(r.name));
+  const idle = !repoSkill.busy && !repoSkill.loading && !drafting;
+  const ask = $("#repo-skill-draft");
+  ask.textContent = drafting ? "Drafting…" : repoSkill.saved || repoSkill.draft ? "Draft again" : "Draft a skill";
+  ask.disabled = !idle;
+  // The draft fills the box when it's done: nothing typed meanwhile is lost.
+  $("#repo-skill-text").readOnly = drafting;
+  $("#repo-skill-discard").hidden = !repoSkill.draft;
+  $("#repo-skill-remove").hidden = !repoSkill.saved;
+  for (const id of ["#repo-skill-discard", "#repo-skill-remove", "#repo-skill-save", "#repo-skill-agents-md"]) {
+    $(id).disabled = !idle;
+  }
+}
+
+/** Shows what the box changes in the saved skill, as its owner edits it. */
+function showRepoSkillChanges() {
+  clearTimeout(repoSkill.diffTimer);
+  const saved = repoSkill.saved?.text;
+  $("#repo-skill-changes").hidden = !saved;
+  if (!saved) return;
+  const lines = repoSkillDiff(saved, $("#repo-skill-text").value.trim());
+  $("#repo-skill-diff").replaceChildren(...(lines.length
+    ? diffFileNodes([{ path: "the saved skill", lines }])
+    : [el("p", { class: "muted small", text: "None: the box has the saved skill." })]));
+}
+
+/** The unified diff of `after` against `before`, line by line, with `context` lines around
+ * each change: the lines diffFileNodes shows ({kind, text}), none when they're the same. */
+function repoSkillDiff(before, after, context = 3) {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  // The lines both start and end with need no comparing.
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head
+    && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
+  const n = a.length - head - tail;
+  const m = b.length - head - tail;
+  const ops = a.slice(0, head).map((line) => [" ", line]);
+  if (n * m > REPO_SKILL_DIFF_CELLS) {
+    for (let i = 0; i < n; i += 1) ops.push(["-", a[head + i]]);
+    for (let j = 0; j < m; j += 1) ops.push(["+", b[head + j]]);
+  } else {
+    // common[i * w + j]: how many lines a[head + i…] and b[head + j…] have in common, at most
+    // min(n, m), which the cell limit keeps within 16 bits.
+    const w = m + 1;
+    const common = new Uint16Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        common[i * w + j] = a[head + i] === b[head + j]
+          ? common[(i + 1) * w + j + 1] + 1
+          : Math.max(common[(i + 1) * w + j], common[i * w + j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && a[head + i] === b[head + j]) {
+        ops.push([" ", a[head + i]]);
+        i += 1;
+        j += 1;
+      } else if (j === m || (i < n && common[(i + 1) * w + j] >= common[i * w + j + 1])) {
+        ops.push(["-", a[head + i]]);
+        i += 1;
+      } else {
+        ops.push(["+", b[head + j]]);
+        j += 1;
+      }
+    }
+  }
+  for (let k = a.length - tail; k < a.length; k += 1) ops.push([" ", a[k]]);
+  // Each change shows with `context` lines around it; changes that close make one hunk.
+  const shown = new Uint8Array(ops.length);
+  ops.forEach(([mark], k) => {
+    if (mark === " ") return;
+    for (let c = Math.max(0, k - context); c <= Math.min(ops.length - 1, k + context); c += 1) shown[c] = 1;
+  });
+  const lines = [];
+  let older = 0;
+  let newer = 0;
+  for (let k = 0; k < ops.length;) {
+    if (!shown[k]) {
+      older += 1;
+      newer += 1;
+      k += 1;
+      continue;
+    }
+    let end = k;
+    while (end < ops.length && shown[end]) end += 1;
+    const part = ops.slice(k, end);
+    const olderLines = part.filter(([mark]) => mark !== "+").length;
+    const newerLines = part.filter(([mark]) => mark !== "-").length;
+    const from = olderLines ? older + 1 : older;
+    const to = newerLines ? newer + 1 : newer;
+    lines.push({ kind: "hunk", text: `@@ -${from},${olderLines} +${to},${newerLines} @@` });
+    for (const [mark, text] of part) {
+      lines.push({ kind: mark === "+" ? "add" : mark === "-" ? "del" : "ctx", text: `${mark}${text}` });
+    }
+    older += olderLines;
+    newer += newerLines;
+    k = end;
+  }
+  return lines;
+}
+
+/** Has the profile's model draft the skill for the repository the dialog shows, again if it
+ * has one: the draft fills the box for its owner to review, and nothing uses it until saved. */
+async function draftRepoSkill() {
+  const r = repoSkill.repo;
+  if (!r || repoSkill.drafting.has(r.name) || repoSkill.busy || repoSkill.loading) return;
+  const box = $("#repo-skill-text");
+  if (box.value.trim() !== repoSkill.base.trim() && !(await confirmDialog({
+    title: `Draft the skill for ${r.name} again?`,
+    body: "The new draft replaces the text in the box, and your edits to it. The saved skill stays as it is until you save.",
+    confirm: "Draft again",
+  }))) return;
+  repoSkill.drafting.add(r.name);
+  $("#repo-skill-error").textContent = "";
+  $("#repo-skill-progress").textContent = "Your model is reading the repository's docs and build files…";
+  syncRepoSkillButtons();
+  try {
+    const shown = await api(repoSkillPath(r.name, "/draft"), { method: "POST", body: "{}" });
+    if (repoSkillShows(r)) {
+      // A load that started before the draft was kept would show the folder without it.
+      repoSkill.seq += 1;
+      repoSkill.loading = false;
+      renderRepoSkill(shown);
+      box.focus();
+    } else {
+      toast(`Drafted a skill for ${r.name}: review it under Settings › GitHub and the tracker`);
+    }
+  } catch (err) {
+    if (repoSkillShows(r)) $("#repo-skill-error").textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    repoSkill.drafting.delete(r.name);
+    if (repoSkillShows(r)) $("#repo-skill-progress").textContent = "";
+    syncRepoSkillButtons();
+    loadGithub().catch(() => {});
+  }
+}
+
+/** What the model says it is doing while it drafts (see POST /api/repos/{name}/skill/draft). */
+function onRepoSkillProgress(msg) {
+  const r = repoSkill.repo;
+  if (r && msg.name === r.name && msg.progress && repoSkill.drafting.has(r.name) && repoSkillShows(r)) {
+    $("#repo-skill-progress").textContent = `${msg.progress}…`;
+  }
+}
+
+/** Runs `request` for the repository the dialog shows, with `button` saying `busy` meanwhile,
+ * and shows what it answers (keeping the box with `keep`); errors show in the dialog. The
+ * answer, or null. */
+async function sendRepoSkill(button, busy, request, { keep = false } = {}) {
+  const r = repoSkill.repo;
+  const label = button.textContent;
+  repoSkill.busy = true;
+  $("#repo-skill-error").textContent = "";
+  syncRepoSkillButtons();
+  button.textContent = busy;
+  try {
+    const shown = await request();
+    if (repoSkillShows(r)) renderRepoSkill(shown, { keep });
+    await loadGithub().catch(() => {});
+    return shown;
+  } catch (err) {
+    if (repoSkillShows(r)) $("#repo-skill-error").textContent = err.message;
+    return null;
+  } finally {
+    repoSkill.busy = false;
+    button.textContent = label;
+    syncRepoSkillButtons();
+  }
+}
+
+/** Saves the skill as its owner edited it: the model tasks in the folder follow it from now
+ * on. With the box ticked, it is first committed as AGENTS.md on a new branch. */
+async function saveRepoSkill(e) {
+  e.preventDefault();
+  const r = repoSkill.repo;
+  const button = $("#repo-skill-save");
+  if (!r || button.disabled) return;
+  const box = $("#repo-skill-text");
+  box.removeAttribute("aria-invalid");
+  const text = box.value.trim();
+  if (!text) {
+    box.setAttribute("aria-invalid", "true");
+    $("#repo-skill-error").textContent = "Write the skill, or have your model draft one.";
+    box.focus();
+    return;
+  }
+  const agentsMd = $("#repo-skill-agents-md").checked;
+  const saved = await sendRepoSkill(button, "Saving…", () => api(repoSkillPath(r.name), {
+    method: "PUT",
+    body: JSON.stringify({ text, agents_md: agentsMd }),
+  }));
+  if (!saved) return;
+  const committed = saved.branch
+    ? `, and committed it as AGENTS.md on ${saved.branch}`
+    : saved.unchanged ? " (its AGENTS.md says that already)" : "";
+  toast(`Saved the skill for ${r.name}${committed}`);
+  if (repoSkillShows(r)) $("#repo-skill-dialog").close();
+}
+
+/** Discards the draft that waits for review, after asking: the box gets the saved skill back. */
+async function discardRepoSkillDraft() {
+  const r = repoSkill.repo;
+  if (!r || !repoSkill.draft) return;
+  const ok = await confirmDialog({
+    title: `Discard the skill draft for ${r.name}?`,
+    body: repoSkill.saved
+      ? "The draft and your edits to it are lost. The saved skill stays, and the folder's tasks keep following it."
+      : "The draft and your edits to it are lost. No skill is saved, so the folder's tasks follow none.",
+    confirm: "Discard the draft",
+    danger: true,
+  });
+  if (!ok) return;
+  await sendRepoSkill($("#repo-skill-discard"), "Discarding…", () =>
+    api(repoSkillPath(r.name, "/draft"), { method: "DELETE" }));
+}
+
+/** Stops using the saved skill, after asking; the box keeps its text, to save again. */
+async function stopRepoSkill() {
+  const r = repoSkill.repo;
+  if (!r || !repoSkill.saved) return;
+  const ok = await confirmDialog({
+    title: `Stop using the skill for ${r.name}?`,
+    body: "The model tasks in this folder no longer get it. A draft that waits for review stays, and so does AGENTS.md on a branch it was committed to.",
+    confirm: "Stop using it",
+    danger: true,
+  });
+  if (!ok) return;
+  const shown = await sendRepoSkill($("#repo-skill-remove"), "Stopping…", () =>
+    api(repoSkillPath(r.name), { method: "DELETE" }), { keep: true });
+  if (shown) toast(`The tasks in ${r.name} no longer follow a skill`);
+}
+
+/** Offers to learn linked repository `name` right after it is linked, as nothing tells its
+ * tasks yet how it is laid out, built and checked. */
+async function offerRepoSkill(name) {
+  const r = github?.repos?.find((repo) => repo.name === name);
+  if (!r || r.skill || r.skill_draft) return;
+  const ok = await confirmDialog({
+    title: `Learn ${r.slug}?`,
+    body: "Your model can read its README, contributing guide, AGENTS.md, build and CI files and folder layout, read-only, and draft a skill for the tasks in this folder: its layout, how to build and test, its conventions and what not to touch. Nothing uses it until you review and save it.",
+    confirm: "Draft a skill",
+    focusFallback: () => $("#link-repo-btn"),
+  });
+  if (ok) openRepoSkill(r, $("#link-repo-btn"), { draft: true });
+}
+
+function initRepoSkill() {
+  $("#repo-skill-form").addEventListener("submit", saveRepoSkill);
+  $("#repo-skill-draft").addEventListener("click", draftRepoSkill);
+  $("#repo-skill-discard").addEventListener("click", discardRepoSkillDraft);
+  $("#repo-skill-remove").addEventListener("click", stopRepoSkill);
+  $("#repo-skill-cancel").addEventListener("click", () => $("#repo-skill-dialog").close());
+  $("#repo-skill-text").addEventListener("input", () => {
+    clearTimeout(repoSkill.diffTimer);
+    repoSkill.diffTimer = setTimeout(showRepoSkillChanges, 300);
+  });
+  // Back to the button that opened it, drawn again by then if the card was: found by its folder.
+  $("#repo-skill-dialog").addEventListener("close", () => {
+    clearTimeout(repoSkill.diffTimer);
+    const name = repoSkill.repo?.name ?? "";
+    const back = repoSkill.opener?.isConnected ? repoSkill.opener
+      : document.querySelector(`#github [data-repo-skill="${CSS.escape(name)}"]`) ?? $("#link-repo-btn");
+    repoSkill.opener = null;
+    back?.focus();
+  });
+}

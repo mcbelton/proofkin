@@ -9,7 +9,9 @@ const log = path.join(__dirname, "calls.jsonl");
 const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
 const boss = process["env"].GH_TOKEN === "boss-token";
 const threads = boss ? state.bossThreads ?? state.threads : state.threads;
-const pullState = (prior) => prior.some((call) => call.op === "Merged") ? "MERGED" : state.state;
+// #7's merges are recorded without a number; other pull requests' with theirs.
+const pullState = (prior) => prior.some((call) => call.op === "Merged" && call.variables.number === undefined)
+  ? "MERGED" : state.state;
 
 // For push tests this launcher also stands in for git. Refuse the first branch
 // push and pass subsequent pushes (and all other commands) to real git.
@@ -64,16 +66,45 @@ const checksFor = (commit) => {
   }
   return checks;
 };
+// Other ready pull requests of acme/app (#1174): `state.pulls` gives each one's branch in the
+// origin, whose head is clean, green and unreviewed.
+const other = (number) => number !== 7 && state.pulls?.[String(number)];
+const headOf = (number) => number === 7 ? head() : execFileSync("git", ["--git-dir", state.origin,
+  "rev-parse", `refs/heads/${state.pulls[String(number)].branch}`], { encoding: "utf8" }).trim();
+const otherMerged = (number) => prior.some((c) => c.op === "Merged" && c.variables.number === number);
+// With `state.realMerges`, a merge really merges the pull request's head into main with a merge
+// commit, as GitHub does.
+const realMerge = (pinned, number) => {
+  const work = fs.mkdtempSync(path.join(__dirname, "merge-"));
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", "main", state.origin, work]);
+  const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=GitHub",
+    "-c", "user.email=noreply@github.com", ...more], { encoding: "utf8" });
+  assert.equal(git("merge", "-q", "--no-ff", "--no-edit", "-m", `Merge pull request #${number}`, pinned).status, 0);
+  assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
+};
 
 if (args[0] === "pr") {
   if (args[1] === "merge") {
     assert.ok(boss, "only the boss can ask GitHub to merge a pull request");
     const pinned = args.at(-1);
-    assert.deepEqual(args, ["pr", "merge", "7", "--repo", "github.com/acme/app", "--merge", "--match-head-commit", pinned]);
+    const number = Number(args[2]);
+    assert.deepEqual(args, ["pr", "merge", String(number), "--repo", "github.com/acme/app", "--merge", "--match-head-commit", pinned]);
+    if (number !== 7) {
+      assert.ok(other(number), `unexpected pull request #${number}`);
+      assert.ok(!otherMerged(number));
+      record({ op: "MergeAttempt", variables: { head: pinned, number } });
+      if (pinned !== headOf(number)) {
+        fs.writeSync(2, "the head was modified");
+        process.exit(1);
+      }
+      if (state.realMerges) realMerge(pinned, number);
+      record({ op: "Merged", variables: { head: pinned, number } });
+      process.exit(0);
+    }
     assert.equal(pullState(prior), "OPEN");
     // `bossMergeRefusals` gives each try's answer (null merges); `bossMergeLostAnswer` merges
     // but answers as if GitHub timed out.
-    const tries = prior.filter((call) => call.op === "MergeAttempt").length;
+    const tries = prior.filter((call) => call.op === "MergeAttempt" && call.variables.number === undefined).length;
     const refusal = state.bossMergeRefusals ? state.bossMergeRefusals[tries] ?? null
       : state.bossMergeRefusal;
     record({ op: "MergeAttempt", variables: { head: pinned } });
@@ -81,6 +112,7 @@ if (args[0] === "pr") {
       fs.writeSync(2, refusal ?? "the head was modified");
       process.exit(1);
     }
+    if (state.realMerges) realMerge(pinned, 7);
     record({ op: "Merged", variables: { head: pinned } });
     if (state.bossMergeLostAnswer) {
       fs.writeSync(2, "HTTP 504: Gateway Timeout (https://api.github.com/graphql)");
@@ -247,6 +279,86 @@ if (runsMatch) {
   console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
   process.exit(0);
 }
+// The merge queue's batches (#1174): the boss reads a branch's head, creates
+// `proofkin/queue/<n>` from main, merges ready heads into it, and deletes it once done; it
+// reads the workflows `state.workflows` gives (file name -> YAML) to see whether CI runs on it.
+const repoEndpoint = args.find((arg) => /^repos[/]acme[/]app[/](git[/]|merges$|contents[/])/.test(arg));
+if (repoEndpoint) {
+  assert.ok(boss, "only the boss builds batches");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const method = args[args.indexOf("--method") + 1];
+  const reply = (body) => {
+    if (body !== undefined) console.log(JSON.stringify(body));
+    process.exit(0);
+  };
+  const refuse = (status, message) => {
+    console.log(JSON.stringify({ message }));
+    fs.writeSync(2, `gh: ${message} (HTTP ${status})`);
+    process.exit(1);
+  };
+  const branchHead = (branch) => {
+    const out = spawnSync("git", ["--git-dir", state.origin, "rev-parse", "--verify", "-q",
+      `refs/heads/${branch}`], { encoding: "utf8" });
+    return out.status === 0 ? out.stdout.trim() : null;
+  };
+  let match = repoEndpoint.match(/^repos[/]acme[/]app[/]git[/]ref[/]heads[/](.+)$/);
+  if (match) {
+    assert.equal(method, "GET");
+    const sha = branchHead(match[1]);
+    if (!sha) refuse(404, "Not Found");
+    reply({ ref: `refs/heads/${match[1]}`, object: { sha, type: "commit" } });
+  }
+  if (repoEndpoint === "repos/acme/app/git/refs") {
+    assert.equal(method, "POST");
+    const { ref, sha, ...rest } = JSON.parse(fs.readFileSync(0, "utf8"));
+    assert.deepEqual(rest, {});
+    assert.match(ref, /^refs[/]heads[/]proofkin[/]queue[/]\d+$/);
+    if (branchHead(ref.slice("refs/heads/".length))) refuse(422, "Reference already exists");
+    execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, sha]);
+    record({ op: "BatchBranch", variables: { ref, sha } });
+    reply({ ref, object: { sha, type: "commit" } });
+  }
+  match = repoEndpoint.match(/^repos[/]acme[/]app[/]git[/]refs[/]heads[/](proofkin[/]queue[/]\d+)$/);
+  if (match) {
+    assert.equal(method, "DELETE");
+    const existed = Boolean(branchHead(match[1]));
+    record({ op: "BatchDelete", variables: { branch: match[1], existed } });
+    if (!existed) refuse(422, "Reference does not exist");
+    execFileSync("git", ["--git-dir", state.origin, "update-ref", "-d", `refs/heads/${match[1]}`]);
+    reply();
+  }
+  if (repoEndpoint === "repos/acme/app/merges") {
+    assert.equal(method, "POST");
+    const { base, head: merged, commit_message: message, ...rest } = JSON.parse(fs.readFileSync(0, "utf8"));
+    assert.deepEqual(rest, {});
+    assert.match(base, /^proofkin[/]queue[/]\d+$/);
+    const work = fs.mkdtempSync(path.join(__dirname, "batch-"));
+    execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", base, state.origin, work]);
+    const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=GitHub",
+      "-c", "user.email=noreply@github.com", ...more], { encoding: "utf8" });
+    if (git("merge", "-q", "--no-ff", "--no-edit", "-m", message, merged).status !== 0) {
+      record({ op: "BatchMerge", variables: { base, head: merged, conflict: true } });
+      refuse(409, "Merge conflict");
+    }
+    assert.equal(git("push", "-q", "origin", `HEAD:refs/heads/${base}`).status, 0);
+    const sha = git("rev-parse", "HEAD").stdout.trim();
+    record({ op: "BatchMerge", variables: { base, head: merged, sha } });
+    reply({ sha });
+  }
+  assert.equal(method, "GET");
+  if (repoEndpoint === "repos/acme/app/contents/.github/workflows") {
+    record({ op: "ReadWorkflows", variables: {} });
+    if (!state.workflows) refuse(404, "Not Found");
+    reply(Object.keys(state.workflows).map((name) =>
+      ({ name, path: `.github/workflows/${name}`, type: "file" })));
+  }
+  match = repoEndpoint.match(/^repos[/]acme[/]app[/]contents[/][.]github[/]workflows[/]([^/]+)$/);
+  assert.ok(match, args.join(" "));
+  const text = state.workflows?.[match[1]];
+  if (text === undefined) refuse(404, "Not Found");
+  const content = Buffer.from(text).toString("base64").replace(/(.{60})/g, "$1\n");
+  reply({ name: match[1], encoding: "base64", content });
+}
 if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
   assert.ok(match, args.join(" "));
@@ -297,6 +409,17 @@ switch (op) {
     break;
   case "PullRequestState": {
     assert.ok(query.includes("state mergeable"));
+    if (other(variables.number)) {
+      const n = variables.number;
+      const oid = headOf(n);
+      data({ repository: { pullRequest: { id: `PR_${n}`, state: otherMerged(n) ? "MERGED" : "OPEN",
+        mergedBy: otherMerged(n) ? user("boss") : null, mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN", isDraft: false, baseRefName: "main",
+        commits: { nodes: [{ commit: { oid,
+          statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ name: "ci" }] } } } }] },
+        headRefName: state.pulls[String(n)].branch, headRefOid: oid, isCrossRepository: false } } });
+      break;
+    }
     assert.equal(variables.number, 7);
     assert.ok(query.includes("mergeStateStatus isDraft"));
     assert.ok(query.includes("contexts(first: 10)"));
@@ -318,7 +441,7 @@ switch (op) {
       ? "UNSTABLE" : state.mergeStateStatus;
     const oid = (boss && state.bossHead) || current;
     data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
-      mergedBy: prior.some((call) => call.op === "Merged") ? user("boss") : null,
+      mergedBy: pullState(prior) === "MERGED" ? user("boss") : null,
       mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
       mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : mergeState,
       isDraft, baseRefName: "main", baseRefOid: state.conflict?.base ?? updateConflict?.variables.base,
@@ -344,9 +467,19 @@ switch (op) {
   }
   case "PullRequestFailedChecks":
   case "MergedPullRequestChecks": {
-    assert.equal(variables.number, 7);
     assert.ok(query.includes("contexts(first: 100, after: $after)"));
     assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
+    if (other(variables.number)) {
+      const n = variables.number;
+      const oid = headOf(n);
+      const checks = [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS", isRequired: false }];
+      data({ repository: { pullRequest: { state: otherMerged(n) ? "MERGED" : "OPEN", headRefOid: oid,
+        headRefName: state.pulls[String(n)].branch, isCrossRepository: false,
+        commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },
+      } } });
+      break;
+    }
+    assert.equal(variables.number, 7);
     const current = head();
     const oid = state.checkCommitOverride ?? current;
     const checks = checksFor(current);
@@ -371,8 +504,13 @@ switch (op) {
     data({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
     break;
   case "ReviewThreads":
-    assert.equal(variables.id, "PR_7");
     assert.ok(query.includes("id isResolved isOutdated path line"));
+    if (variables.id !== "PR_7") {
+      assert.ok(other(Number(variables.id.replace("PR_", ""))), variables.id);
+      data({ node: { reviewThreads: page([], 4) } });
+      break;
+    }
+    assert.equal(variables.id, "PR_7");
     data({ node: { reviewThreads: page(threads.map((thread) => ({
       ...thread, comments: page(comments(thread), 2, null), isResolved: thread.isResolved
         || prior.some((c) => resolveOps.includes(c.op) && c.variables.id === thread.id),
@@ -415,6 +553,19 @@ switch (op) {
     assert.equal(variables.id, "PR_7");
     data({ addComment: { clientMutationId: null } });
     break;
+  // CI on a batch's branch: `state.batchChecks` holds it (e.g. "PENDING"); otherwise it fails
+  // when the batch has one of the heads in `state.batchFailWith`, and passes.
+  case "BatchChecks": {
+    assert.ok(boss);
+    assert.deepEqual([variables.owner, variables.name], ["acme", "app"]);
+    const failing = (state.batchFailWith ?? []).some((sha) => spawnSync("git", ["--git-dir",
+      state.origin, "merge-base", "--is-ancestor", sha, variables.oid]).status === 0);
+    const rollup = state.batchChecks ?? (failing ? "FAILURE" : "SUCCESS");
+    const conclusion = rollup === "PENDING" ? null : rollup;
+    data({ repository: { object: { statusCheckRollup: { state: rollup,
+      contexts: { nodes: [{ name: "ci", conclusion }] } } } } });
+    break;
+  }
   default:
     throw new Error(`Unexpected operation: ${op}`);
 }

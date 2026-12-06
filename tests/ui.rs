@@ -1699,6 +1699,7 @@ async fn model_chat_page(
             ],
             effort: Some("low".into()),
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            ..Default::default()
         },
     );
     let (agent, events) = Agent::bind(config).await.unwrap();
@@ -2837,6 +2838,284 @@ fn the_cli_saves_lists_and_clears_ignored_peers() {
     assert!(!peers(&["list"]).contains("ignored"));
 }
 
+/// Issue #1209: `share reviews --approve auto` for another person's agent (including a peer
+/// whose GitHub login is unset) needs `--confirm-person` with that login; with no login set,
+/// auto stays refused until it can name the person; `--comment-only` goes only with auto;
+/// `share approve-auto forbidden` turns every `auto` into `ask`, printing each change, and
+/// refuses auto after; the enterprise's `PROOFKIN_APPROVE_AUTO` or managed settings file
+/// refuses it though the profile allows it, and a managed settings file that can't be read
+/// refuses it too.
+#[test]
+fn the_cli_forbids_auto_approvals_and_confirms_another_persons_agent() {
+    use proofkin::pulls::peer_approve::ApproveMode;
+    use std::ffi::OsStr;
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let id = SecretKey::generate().public().to_string();
+    // A command line, its words split at spaces, with the environment `env`.
+    let run = |line: &str, env: &[(&str, &OsStr)]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(line.split(' '))
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", home.path())
+            .env_remove("PROOFKIN_APPROVE_AUTO")
+            .env_remove("P2PAGENTS_APPROVE_AUTO")
+            .env_remove("PROOFKIN_MANAGED_SETTINGS")
+            .env_remove("P2PAGENTS_MANAGED_SETTINGS")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let ok = |line: &str| {
+        let (success, stdout, stderr) = run(line, &[]);
+        assert!(success, "{line}: {stderr}");
+        stdout
+    };
+    let refused = |line: &str, env: &[(&str, &OsStr)]| {
+        let (success, _, stderr) = run(line, env);
+        assert!(!success, "{line} isn't refused");
+        stderr
+    };
+    let policy = |name: &str| {
+        profile.shares().unwrap().reviews[0]
+            .approve_for(name)
+            .cloned()
+            .unwrap()
+    };
+    ok(&format!("peers allow {id} --name bob"));
+    let auto = "share reviews acme/app on --for bob --approve auto";
+    let confirmed = format!("{auto} --confirm-person bob-gh");
+
+    // No GitHub login still means another person: auto is refused even if the peer's local
+    // name is supplied as a confirmation, because it doesn't name that person.
+    for line in [auto.to_owned(), format!("{auto} --confirm-person bob")] {
+        let error = refused(&line, &[]);
+        assert!(error.contains("has no GitHub login"), "{error}");
+        assert!(
+            error.contains("proofkin peers github bob <LOGIN>"),
+            "{error}"
+        );
+    }
+    assert!(profile.shares().unwrap().reviews.is_empty());
+    ok("peers github bob bob-gh");
+
+    // bob is @bob-gh's agent: auto needs that person's login, and nothing is saved before.
+    for line in [auto.to_owned(), format!("{auto} --confirm-person eve")] {
+        let error = refused(&line, &[]);
+        assert!(error.contains("bob is @bob-gh's agent"), "{error}");
+        assert!(error.contains("--confirm-person bob-gh"), "{error}");
+    }
+    assert!(profile.shares().unwrap().reviews.is_empty());
+    let saved = ok(&confirmed);
+    let said = "for bob, it approves automatically";
+    assert!(saved.contains(said), "{saved}");
+    assert_eq!(policy("bob").mode, ApproveMode::Auto);
+
+    // Comment-only goes only with auto; with it, its decisions are comments.
+    let ask = "share reviews acme/app on --for bob --approve ask";
+    let error = refused(&format!("{ask} --comment-only"), &[]);
+    let said = "--comment-only goes with --approve auto";
+    assert!(error.contains(said), "{error}");
+    let saved = ok(&format!("{auto} --comment-only"));
+    assert!(
+        saved.contains("for bob, it comments automatically, never approving (comment-only)"),
+        "{saved}"
+    );
+    assert!(policy("bob").comment_only);
+
+    // Forbidden: auto becomes ask, each change printed, and auto is refused after.
+    let forbidden = ok("share approve-auto forbidden");
+    assert!(
+        forbidden.contains("automatic approvals are forbidden by this profile's setting"),
+        "{forbidden}"
+    );
+    assert!(
+        forbidden.contains(
+            "approving bob's pull requests in acme/app asks you now, instead of approving \
+             automatically"
+        ),
+        "{forbidden}"
+    );
+    let now = policy("bob");
+    assert_eq!(now.mode, ApproveMode::Ask);
+    assert!(!now.comment_only);
+    let error = refused(&confirmed, &[]);
+    assert!(
+        error.contains("automatic approvals are forbidden by this profile's setting"),
+        "{error}"
+    );
+    assert_eq!(policy("bob").mode, ApproveMode::Ask);
+
+    // Allowed by the profile, the enterprise still forbids it: by its environment variable,
+    // by its managed settings file, and by a managed settings file that can't be read.
+    let allowed = ok("share approve-auto allowed");
+    let said = "automatic approvals are allowed";
+    assert!(allowed.contains(said), "{allowed}");
+    let error = refused(
+        &confirmed,
+        &[("PROOFKIN_APPROVE_AUTO", OsStr::new("forbidden"))],
+    );
+    assert!(
+        error.contains("automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO"),
+        "{error}"
+    );
+    let managed = home.path().join("managed-settings.json");
+    let managed_env = [("PROOFKIN_MANAGED_SETTINGS", managed.as_os_str())];
+    std::fs::write(&managed, r#"{"approve_auto": "forbidden"}"#).unwrap();
+    let error = refused(&confirmed, &managed_env);
+    assert!(
+        error.contains(&format!(
+            "automatic approvals are forbidden by the managed settings file {}",
+            managed.display()
+        )),
+        "{error}"
+    );
+    let (success, shown, stderr) = run("share approve-auto", &managed_env);
+    assert!(success, "{stderr}");
+    assert!(
+        shown.contains("automatic approvals are forbidden by the managed settings file"),
+        "{shown}"
+    );
+    std::fs::write(&managed, "approve_auto = forbidden").unwrap();
+    let error = refused(&confirmed, &managed_env);
+    assert!(error.contains("which can't be read"), "{error}");
+    assert_eq!(policy("bob").mode, ApproveMode::Ask);
+
+    // Without them, auto can be turned on again, confirming that person once more.
+    ok(&confirmed);
+    assert_eq!(policy("bob").mode, ApproveMode::Auto);
+}
+
+/// Issue #1209: while this profile forbids automatic approvals, `POST /api/reviews` refuses
+/// `auto`, saying by what, and `GET /api/reviews` says so (ask is still allowed); comment-only
+/// goes only with auto; turning auto on for another person's agent needs that person's GitHub
+/// login in `confirm_person`; and forbidding them turns every `auto` into `ask`, with a
+/// warning in the feed.
+#[tokio::test]
+async fn the_api_refuses_forbidden_auto_and_confirms_another_persons_agent() {
+    use proofkin::pulls::peer_approve::{ApproveMode, AutoApprove};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.save().unwrap();
+    let mut bob = signoff_peer_with("bob", SecretKey::generate().public(), Access::ReadOnly);
+    bob.github = Some("bob-gh".into());
+    profile
+        .update_trust(|trust| {
+            trust.allow(bob);
+            Ok(())
+        })
+        .unwrap();
+    let (page, _server) = signoff_page(profile.clone(), None).await;
+    let reviews = |body: Value| page.call("POST", "/api/reviews", Some(body));
+    let auto = json!({
+        "repo": "acme/app",
+        "on": true,
+        "requesters": ["bob"],
+        "approve": "auto",
+        "confirm_person": ["bob-gh"],
+    });
+
+    // Forbidden by this profile: auto is refused, saying by what; ask isn't.
+    profile.set_approve_auto(AutoApprove::Forbidden).unwrap();
+    let info = page.call("GET", "/api/reviews", None).await.json();
+    assert_eq!(info["auto_forbidden_by"], "this profile's setting");
+    assert_eq!(info["people"], json!({ "bob": "bob-gh" }));
+    let refused = reviews(auto.clone()).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "automatic approvals are forbidden by this profile's setting: choose ask or off"
+    );
+    assert!(page.agent.shares().reviews.is_empty());
+    let ask = json!({ "repo": "acme/app", "on": true, "requesters": ["bob"], "approve": "ask" });
+    let asked = reviews(ask.clone()).await;
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    let mut comment_only = ask;
+    comment_only["comment_only"] = json!(true);
+    let refused = reviews(comment_only).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused
+            .body
+            .contains("comment-only is for automatic approvals"),
+        "{}",
+        refused.body
+    );
+
+    // Allowed: bob is @bob-gh's agent, so auto needs that person's login.
+    profile.set_approve_auto(AutoApprove::Allowed).unwrap();
+    let info = page.call("GET", "/api/reviews", None).await.json();
+    assert_eq!(info["auto_forbidden_by"], Value::Null);
+    let mut unconfirmed = auto.clone();
+    unconfirmed["confirm_person"] = json!(["eve"]);
+    let refused = reviews(unconfirmed).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.starts_with("bob is @bob-gh's agent"), "{error}");
+    assert!(
+        error.ends_with(r#"Confirm that with confirm_person ["bob-gh"]"#),
+        "{error}"
+    );
+    let mut confirmed = auto;
+    confirmed["comment_only"] = json!(true);
+    let saved = reviews(confirmed).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    let approve = &saved["offers"][0]["approve"]["bob"];
+    assert_eq!(approve["mode"], "auto");
+    assert_eq!(approve["comment_only"], true);
+
+    // Forbidden again: every auto becomes ask, with a warning in the feed.
+    profile.set_approve_auto(AutoApprove::Forbidden).unwrap();
+    let changed = page
+        .agent
+        .forbid_auto_approvals(&profile.reload().unwrap())
+        .unwrap();
+    let change = "approving bob's pull requests in acme/app asks you now, instead of approving \
+                  automatically";
+    assert_eq!(changed, [change]);
+    let policy = page.agent.shares().reviews[0]
+        .approve_for("bob")
+        .cloned()
+        .unwrap();
+    assert_eq!(policy.mode, ApproveMode::Ask);
+    assert!(!policy.comment_only);
+    assert_eq!(
+        profile.shares().unwrap().reviews[0].approve_for("bob"),
+        Some(&policy)
+    );
+    let warning = format!("Automatic approvals are forbidden by this profile's setting: {change}");
+    let item = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            let item = state["feed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["text"] == warning.as_str())
+                .cloned();
+            if let Some(item) = item {
+                return item;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the feed says automatic approvals became asking");
+    assert_eq!(item["level"], "warn");
+    let again = page
+        .agent
+        .forbid_auto_approvals(&profile.reload().unwrap())
+        .unwrap();
+    assert!(again.is_empty());
+    page.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn cli_ignore_removes_refusals_from_state_and_updates_open_pages() {
     let home = tempfile::tempdir().unwrap();
@@ -3117,6 +3396,83 @@ async fn delegate_only_agents_allowlist_chat_peers_from_the_ui() {
     );
     assert_eq!(github(&peer), None);
 
+    agent.shutdown().await;
+}
+
+/// A new allowlist entry for another person's peer gets least privilege by default (#1211):
+/// edit-files access, 5 tasks an hour and no upgrades or control, where the owner's own peer
+/// keeps today's defaults. Full access for another person's peer needs the explicit choice
+/// that allows shell commands: without it, adding or changing the peer is refused with a
+/// 400 and changes nothing.
+#[tokio::test]
+async fn another_persons_peer_gets_least_privilege_and_full_access_only_by_explicit_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let carol = SecretKey::generate().public();
+    let laptop = SecretKey::generate().public();
+    let add = |id: iroh::EndpointId, name: &str| json!({ "ticket": id.to_string(), "name": name, "delegate": true, "shares": [] });
+    let mut other = add(carol, "carol");
+    other["other_person"] = json!(true);
+    for body in [other, add(laptop, "laptop")] {
+        let added = call("POST", "/api/trust", body).await;
+        assert_eq!(added.status, 200, "{}", added.body);
+    }
+    let grant = |id: &iroh::EndpointId| {
+        let peer = agent.trusted().get(id).cloned().unwrap();
+        (
+            peer.access,
+            peer.tasks_per_hour,
+            peer.can_upgrade,
+            peer.can_control,
+        )
+    };
+    assert_eq!(grant(&carol), (Access::WorkspaceWrite, 5, false, false));
+    assert_eq!(grant(&laptop), (Access::ReadOnly, 20, false, false));
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let saved = profile.trust().unwrap();
+    assert!(saved.is_other_person(&carol) && !saved.is_other_person(&laptop));
+    let state = call("GET", "/api/state", Value::Null).await.json();
+    let marked: Vec<&str> = state["trusted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["other_person"] == true)
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(marked, ["carol"]);
+
+    // Full access for carol needs the choice that allows shell commands, adding or changing.
+    let before = std::fs::read_to_string(profile.trust_path()).unwrap();
+    let mut full = add(carol, "carol");
+    full["access"] = json!("full");
+    let change = format!("/api/trust/{carol}");
+    let full_change = json!({ "delegate": true, "shares": [], "access": "full" });
+    for (method, path, body) in [
+        ("POST", "/api/trust", full),
+        ("PUT", change.as_str(), full_change.clone()),
+    ] {
+        let refused = call(method, path, body).await;
+        assert_eq!(refused.status, 400, "{method}: {}", refused.body);
+        assert_eq!(refused.json()["error"], proofkin::trust::SHELL_CONSENT);
+    }
+    assert_eq!(
+        std::fs::read_to_string(profile.trust_path()).unwrap(),
+        before
+    );
+    assert_eq!(grant(&carol), (Access::WorkspaceWrite, 5, false, false));
+    let mut chosen = full_change.clone();
+    chosen["allow_shell"] = json!(true);
+    let changed = call("PUT", &change, chosen).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(grant(&carol), (Access::Full, 5, false, false));
+    // The owner's own peer needs no such choice.
+    let mine = call("PUT", &format!("/api/trust/{laptop}"), full_change).await;
+    assert_eq!(mine.status, 200, "{}", mine.body);
+    assert_eq!(grant(&laptop).0, Access::Full);
     agent.shutdown().await;
 }
 
@@ -5694,6 +6050,43 @@ async fn the_plans_card_merge_queue_setting_defaults_to_strict_and_persists_both
     server.stopped().await.unwrap();
 }
 
+/// Issue #1174: the strict merge queue tests up to 4 ready pull requests together by default;
+/// the API sets the batch size (1 keeps one at a time), keeps it when only the mode changes,
+/// and refuses 0 in the server's words.
+#[tokio::test]
+async fn the_merge_queue_batch_size_defaults_to_4_and_persists_through_the_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let path = "/api/plans/merge-queue";
+    let saved = || profile.reload().unwrap().config.merge_batch();
+    assert_eq!(page.call("GET", path, None).await.json()["batch"], 4);
+    assert_eq!(saved(), 4);
+    let two = json!({ "mode": "strict", "batch": 2 });
+    let response = page.call("PUT", path, Some(two)).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["batch"], 2);
+    assert_eq!(saved(), 2);
+    // Changing only the mode keeps the size.
+    let off = page.call("PUT", path, Some(json!({ "mode": "off" }))).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json()["batch"], 2);
+    assert_eq!(page.call("GET", path, None).await.json()["batch"], 2);
+    let one = json!({ "mode": "strict", "batch": 1 });
+    let response = page.call("PUT", path, Some(one)).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json(), json!({ "mode": "strict", "batch": 1 }));
+    assert_eq!(saved(), 1);
+    let none = json!({ "mode": "strict", "batch": 0 });
+    let invalid = page.call("PUT", path, Some(none)).await;
+    assert_eq!(invalid.status, 400, "{}", invalid.body);
+    let error = invalid.json()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("at least 1"), "{error}");
+    assert_eq!(saved(), 1);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 /// Issue #1145: the Settings page's switch for cancelling a conflicting pull request's CI: on
 /// by default, each value saved to the profile, a bad body refused in the server's words.
 #[tokio::test]
@@ -5799,6 +6192,13 @@ fn several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it() {
 #[test]
 fn a_plan_card_names_its_own_issue_and_its_plan_record_apart() {
     plan_card_case("issue");
+}
+
+/// Issue #1158: a project plan's card groups its pull requests by repository, in the order
+/// the project's changes land, each with how it stands, its pull request and its turn.
+#[test]
+fn a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order() {
+    plan_card_case("project");
 }
 
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
@@ -9103,6 +9503,79 @@ async fn any_peer_tasks_go_to_a_peer_that_allows_their_model() {
     for (member, _) in members {
         member.shutdown().await;
     }
+}
+
+/// Issue #1158: Settings makes a project of three repositories, in the order their changes
+/// land, tracked by default in the first repository given; the page's state lists each
+/// repository with the folders linked to it, and saving the name again replaces it. What
+/// isn't a project is refused in words, and Remove removes it.
+#[tokio::test]
+async fn settings_makes_and_removes_a_project_of_three_repositories() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let repos = |state: &Value| -> Vec<String> {
+        state["projects"][0]["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["repo"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let shop = json!({
+        "name": "shop",
+        "repos": ["acme/web", "acme/api", "acme/infra"],
+        "order": ["acme/infra", "acme/api"],
+    });
+    let made = boss.call("POST", "/api/projects", Some(shop)).await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["projects"][0]["name"], "shop");
+    assert_eq!(repos(&state), ["acme/infra", "acme/api", "acme/web"]);
+    assert_eq!(state["projects"][0]["tracker"], "acme/web");
+    assert_eq!(
+        state["projects"][0]["repos"][0]["folders"],
+        json!([]),
+        "no connected peer's folder is linked to it yet"
+    );
+    assert!(home.path().join("boss/projects.json").is_file());
+
+    let changed = json!({
+        "name": "shop",
+        "repos": ["acme/api", "acme/web"],
+        "tracker": "acme/tasks",
+    });
+    let changed = boss.call("POST", "/api/projects", Some(changed)).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["projects"].as_array().unwrap().len(), 1, "replaced");
+    assert_eq!(repos(&state), ["acme/api", "acme/web"]);
+    assert_eq!(state["projects"][0]["tracker"], "acme/tasks");
+
+    for (body, error) in [
+        (
+            json!({ "name": "solo", "repos": ["acme/web"] }),
+            "a project links several repositories: give at least two",
+        ),
+        (
+            json!({ "name": "shop", "repos": ["acme/web", "web"] }),
+            "\"web\" isn't a repository: write owner/repo",
+        ),
+        (
+            json!({ "name": "shop", "repos": ["acme/web", "acme/api"], "order": ["acme/db"] }),
+            "the order names acme/db, which isn't one of the project's repositories",
+        ),
+    ] {
+        let refused = boss.call("POST", "/api/projects", Some(body.clone())).await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        assert_eq!(refused.json()["error"], error, "{body}");
+    }
+    let removed = boss.call("DELETE", "/api/projects/shop", None).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let state = boss.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["projects"], json!([]));
+    let again = boss.call("DELETE", "/api/projects/shop", None).await;
+    assert_eq!(again.status, 400);
+    assert_eq!(again.json()["error"], "there is no project shop");
 }
 
 #[tokio::test]
@@ -13205,6 +13678,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/develop.js",
         "/docs.js",
         "/idea.js",
+        "/repo-skill.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -14341,8 +14815,14 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
         (r#"{"run":"nope"}"#, "there is no run nope".to_owned()),
         (r#"{"run":"../data"}"#, "invalid run".to_owned()),
         (
+            r#"{"project":"nope"}"#,
+            "there is no project nope: create it with proofkin project create or in Settings"
+                .to_owned(),
+        ),
+        (
             "{}",
-            "give a run, a shared folder, or a linked repository with a branch or pull request"
+            "give a run, a shared folder, a linked repository with a branch or pull request, \
+             or a project"
                 .to_owned(),
         ),
     ] {
@@ -15320,6 +15800,16 @@ fn the_pull_request_reviews_setting_sets_approving_per_repository_and_peer() {
     settings_cases("approve");
 }
 
+/// Issue #1209: in This agent › Pull request reviews, while automatic approvals are forbidden
+/// the auto choice is disabled and the form says by what (the agent's refusal shows inline);
+/// "Post a comment, not an approval" shows only with auto and is sent as `comment_only`; turning
+/// auto on for another person's agent asks first, naming that person's GitHub login (Cancel sends
+/// nothing), and sends the confirmation; the list says it comments, never approving.
+#[test]
+fn the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people() {
+    settings_cases("approve-policy");
+}
+
 /// Issue #1198: GitHub and the tracker › Merging is one card with three switches
 /// (`role="switch"`, `aria-checked`) named by their setting, each reading out its state and a
 /// plain description; they set their setting; the merge queue's is disabled, saying why, while
@@ -15547,6 +16037,35 @@ fn in_a_narrow_pane_remove_host_stays_on_one_line_and_the_host_name_wraps() {
 #[test]
 fn text_in_an_inline_svg_never_inherits_the_icon_outline() {
     action_rows_cases("svgtext");
+}
+
+/// Runs one section of tests/peers_full_view.test.cjs in node on ui/app.css (#1240).
+fn peers_full_view_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peers_full_view.test.cjs"))
+        .arg(root.join("ui").join("app.css"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the peers full view tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// With the Peers pane maximized on a wide page, the machines stand side by side in a grid of
+/// more than one column, each a column with its agents; in the sidebar, one column (#1240).
+#[test]
+fn a_maximized_peers_pane_lays_the_machines_side_by_side_and_the_sidebar_in_one_column() {
+    peers_full_view_cases("grid");
+}
+
+/// The maximized peers pane's cards have no 960 px cap, and a machine's history charts are as
+/// wide as its column there; the sidebar keeps its charts as they were (#1240).
+#[test]
+fn a_maximized_peers_pane_has_no_width_cap_and_its_charts_follow_their_column() {
+    peers_full_view_cases("width");
 }
 
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
@@ -19037,6 +19556,87 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
     assert_eq!(again, (granted, said));
     let off = after("POST", "/api/trust", add(Some(Value::Null))).await;
     assert_eq!(off, (Value::Null, "Allowlisted pal".to_owned()));
+    agent.shutdown().await;
+}
+
+/// The allowlist shows what a peer's tasks used of this agent's accounts, with the caps set
+/// on it, and **Usage caps…** sets them (`PUT /api/trust/{id}/caps`): they replace its caps
+/// in the usage file, where the agent reads them for its next task, and the activity says
+/// so. No caps removes them, and a peer that isn't on the allowlist is refused (#1212).
+#[tokio::test]
+async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    // The allowlist's peer's usage as the page shows it, and the activity's last line.
+    let shown = |state: Value| {
+        let said = state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["kind"] == "system")
+            .and_then(|i| i["text"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        (state["trusted"][0]["usage"].clone(), said)
+    };
+    let bob = SecretKey::generate().public();
+    let allow = json!({ "ticket": bob.to_string(), "name": "bob" });
+    let added = call("POST", "/api/trust", allow).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+
+    // What bob's tasks used, as the agent records them.
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let path = profile.peer_usage_path();
+    let book = Arc::new(proofkin::peer_usage::UsageBook::new(path));
+    let today = proofkin::peer_usage::today();
+    let admitted = book.admit(&bob, "bob", today).unwrap().unwrap();
+    admitted.finish(None, 40_000).unwrap();
+    let used = "1 task · 40 seconds";
+    let (usage, _) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["week"], used, "{usage}");
+    assert_eq!(usage["caps_text"], "none", "{usage}");
+
+    // Usage caps… sets them: the usage file keeps them, the card shows them and the
+    // activity says so.
+    let caps = format!("/api/trust/{bob}/caps");
+    let set = json!({ "tasks_per_day": 20, "requests_per_month": 300 });
+    let saved = call("PUT", &caps, set.clone()).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let answer = json!({ "name": "bob", "caps": set.clone() });
+    assert_eq!(saved.json(), answer);
+    let words = "20 tasks a day, 300 premium requests a month";
+    let (usage, said) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["caps"], set, "{usage}");
+    assert_eq!(usage["caps_text"], words, "{usage}");
+    assert_eq!(usage["week"], used, "{usage}");
+    let capped = "Capped what bob's tasks may use of your accounts";
+    assert_eq!(said, format!("{capped}: {words}"));
+    let kept = book.read().unwrap().requester(&bob).unwrap().caps;
+    assert_eq!(
+        (kept.tasks_per_day, kept.requests_per_month),
+        (Some(20), Some(300))
+    );
+
+    // No caps removes them.
+    let off = call("PUT", &caps, json!({})).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    let (usage, said) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["caps_text"], "none", "{usage}");
+    assert_eq!(said, "bob's tasks may use your accounts without caps");
+
+    // A peer that isn't on the allowlist is refused, in the dialog's words.
+    let stranger = SecretKey::generate().public();
+    let unknown = format!("/api/trust/{stranger}/caps");
+    let refused = call("PUT", &unknown, json!({})).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].clone();
+    assert_eq!(error, "that peer is not on the allowlist");
     agent.shutdown().await;
 }
 
@@ -22763,4 +23363,352 @@ fn the_remote_access_card_shows_each_state_and_offers_replace_for_a_wedged_tunne
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A model that drafts a repository's skill when asked for one (`(draft N)` in the Nth), keeping
+/// each draft's prompt and whether it ran read-only in an empty folder; it echoes other tasks.
+#[derive(Default)]
+struct RepoReader {
+    drafts: Mutex<Vec<(String, bool)>>,
+}
+
+impl RepoReader {
+    fn drafts(&self) -> Vec<(String, bool)> {
+        self.drafts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Executor for RepoReader {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if !task.prompt.contains("## How to write the skill") {
+            return Ok(Ran::new(format!("echo: {}", task.prompt), None));
+        }
+        let empty = std::fs::read_dir(&ctx.workspace)?.next().is_none();
+        let n = {
+            let mut drafts = self.drafts.lock().unwrap();
+            drafts.push((task.prompt.clone(), ctx.access == Access::ReadOnly && empty));
+            drafts.len()
+        };
+        Ok(Ran::new(
+            format!(
+                "Here it is.\n\n````markdown\n## Building and testing\nRun `make test` (draft {n}).\n````\n"
+            ),
+            None,
+        ))
+    }
+}
+
+/// What `owner`'s agent answers `boss`'s task in its folder app, whose step follows `skills`.
+async fn app_task_output(boss: &Agent, owner: &Agent, skills: &[&str]) -> String {
+    let mut task = LlmTask::new(Provider::Copilot, "Tell me about it").in_share("app");
+    task.skills = skills.iter().map(|s| (*s).to_owned()).collect();
+    let done = boss.delegate_verified(owner.id(), task).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    done.output
+}
+
+/// Learn this repository: the profile's model drafts a skill for a linked repository from its
+/// docs and build files only (not its code), read-only in an empty folder. The draft is kept
+/// for its owner to review and never used: the folder's tasks get no skill until the owner
+/// saves one. The skill saved, as its owner edited it, goes with the folder's tasks, named by
+/// its hash in their signed output, unless a task's step follows skills of its own (`skill=`).
+/// Draft again starts from the saved skill, which stays in use until its owner saves again; a
+/// draft can be discarded; the skill can also be committed as AGENTS.md on a new branch; an
+/// empty skill is refused in the server's words; and Stop using takes it off the tasks.
+#[tokio::test]
+async fn a_drafted_repository_skill_is_used_only_once_its_owner_saves_it() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::repo_skill::FolderSkill;
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(
+        repo.path().join("README.md"),
+        "# App\nRun `make test` before you push.\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("Makefile"), "test:\n\tcargo test\n").unwrap();
+    std::fs::create_dir(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/main.rs"), "// SOURCE-CODE\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "app",
+        ],
+    );
+    let dir = home.path().join("owner");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("profile.json"),
+        r#"{"copilot": {"source": "token", "host": "github.com"}}"#,
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let ((), shares) = profile
+        .update_shares(|shares| shares.add("app", repo.path(), Access::ReadOnly).map(|_| ()))
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: shares.get("app").unwrap().path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+
+    let reader = Arc::new(RepoReader::default());
+    let executor: Arc<dyn Executor> = reader.clone();
+    let boss_key = SecretKey::generate();
+    let mut config = AgentConfig::new("owner", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        boss_key.public(),
+        Access::ReadOnly,
+    ));
+    config.shares = shares;
+    config.executor = Some(executor.clone());
+    let (owner, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: profile.clone(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        owner.clone(),
+        events,
+        info,
+        Some(executor),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let page = ChatPage {
+        agent: owner.clone(),
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.into(),
+    };
+    let mut config = AgentConfig::new("boss", boss_key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config
+        .trust
+        .allow(signoff_peer_with("owner", owner.id(), Access::ReadOnly));
+    let (boss, _boss_events) = Agent::bind(config).await.unwrap();
+    boss.connect(owner.addr()).await.unwrap();
+    tokio::time::timeout(wait(), async {
+        while boss.peers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss sees the owner's agent");
+    let skill_of = |answer: &Value| answer["saved"]["text"].as_str().map(str::to_owned);
+
+    // Nothing drafted or saved yet; a folder that isn't a linked repository has no skill.
+    let shown = page.call("GET", "/api/repos/app/skill", None).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(
+        shown.json(),
+        json!({ "name": "app", "saved": null, "draft": null })
+    );
+    let unknown = page.call("GET", "/api/repos/nope/skill", None).await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    assert!(unknown.json()["error"].is_string(), "{}", unknown.body);
+
+    // The model reads the README and the Makefile, not the code, read-only in an empty folder.
+    let drafted = page
+        .call("POST", "/api/repos/app/skill/draft", Some(json!({})))
+        .await;
+    assert_eq!(drafted.status, 200, "{}", drafted.body);
+    let drafted = drafted.json();
+    assert_eq!(drafted["draft"]["files"], json!(["README.md", "Makefile"]));
+    assert_eq!(
+        drafted["draft"]["text"],
+        "## Building and testing\nRun `make test` (draft 1)."
+    );
+    assert_eq!(drafted["saved"], Value::Null);
+    let drafts = reader.drafts();
+    assert_eq!(drafts.len(), 1);
+    let (prompt, read_only) = &drafts[0];
+    assert!(*read_only, "the draft ran read-only in an empty folder");
+    assert!(
+        prompt.contains("### README.md\n")
+            && prompt.contains("Run `make test` before you push.")
+            && prompt.contains("### Makefile\n")
+            && prompt.contains("### The folder layout"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("SOURCE-CODE"), "{prompt}");
+    assert!(!prompt.contains("### src/main.rs"), "{prompt}");
+
+    // An unsaved draft is never used: the folder's tasks get no skill.
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.starts_with("echo: Tell me about it"), "{output}");
+    assert!(!output.contains("make test"), "{output}");
+    assert!(!output.contains("**Skill**"), "{output}");
+    let kept = page.call("GET", "/api/repos/app/skill", None).await.json();
+    assert_eq!(kept["draft"]["text"], drafted["draft"]["text"]);
+    assert_eq!(kept["saved"], Value::Null);
+    assert!(
+        profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .skill
+            .is_none(),
+        "a draft isn't kept with the share"
+    );
+
+    // Saved as its owner edited it: it goes with the folder's tasks, unless their step follows
+    // skills of its own.
+    let text = "## Building and testing\nRun `make check` before you finish.";
+    let saved = page
+        .call(
+            "PUT",
+            "/api/repos/app/skill",
+            Some(json!({ "text": format!("\n{text}\n\n") })),
+        )
+        .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let saved = saved.json();
+    assert_eq!(skill_of(&saved).as_deref(), Some(text));
+    assert_eq!(saved["draft"], Value::Null);
+    assert_eq!(saved["branch"], Value::Null);
+    assert_eq!(
+        profile
+            .shares()
+            .unwrap()
+            .get("app")
+            .unwrap()
+            .skill
+            .as_ref()
+            .map(|s| s.text.as_str()),
+        Some(text)
+    );
+    let summary = FolderSkill::new(text).unwrap().summary_line("app");
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(
+        output.contains(&format!(
+            "echo: Follow these instructions:\n\n\
+             ### Skill: the repository's conventions (folder app)\n{text}\n\n---\nTell me about it"
+        )),
+        "{output}"
+    );
+    assert!(output.contains(summary.trim_end()), "{output}");
+    let own = app_task_output(&boss, &owner, &["code-review"]).await;
+    assert!(own.starts_with("echo: Tell me about it"), "{own}");
+    assert!(
+        !own.contains("make check") && !own.contains("**Skill**"),
+        "{own}"
+    );
+
+    // Draft again starts from the saved skill, which stays in use until its owner saves again.
+    let again = page
+        .call("POST", "/api/repos/app/skill/draft", Some(json!({})))
+        .await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    let again = again.json();
+    assert_eq!(again["draft"]["refresh"], true);
+    assert_eq!(
+        again["draft"]["text"],
+        "## Building and testing\nRun `make test` (draft 2)."
+    );
+    assert_eq!(skill_of(&again).as_deref(), Some(text));
+    let drafts = reader.drafts();
+    let (prompt, read_only) = &drafts[1];
+    assert!(*read_only);
+    assert!(
+        prompt.contains("### The skill its owner saved before") && prompt.contains(text),
+        "{prompt}"
+    );
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.contains(text), "{output}");
+    assert!(!output.contains("(draft 2)"), "{output}");
+    let discarded = page
+        .call("DELETE", "/api/repos/app/skill/draft", None)
+        .await;
+    assert_eq!(discarded.status, 200, "{}", discarded.body);
+    let discarded = discarded.json();
+    assert_eq!(discarded["draft"], Value::Null);
+    assert_eq!(skill_of(&discarded).as_deref(), Some(text));
+
+    // Also committed as AGENTS.md, on a new branch for a pull request.
+    let committed = page
+        .call(
+            "PUT",
+            "/api/repos/app/skill",
+            Some(json!({ "text": text, "agents_md": true })),
+        )
+        .await;
+    assert_eq!(committed.status, 200, "{}", committed.body);
+    let committed = committed.json();
+    let branch = committed["branch"].as_str().unwrap().to_owned();
+    assert!(branch.starts_with("p2p/owner/agents-md-"), "{branch}");
+    assert_eq!(committed["saved"]["agents_md"], branch.as_str());
+    assert_eq!(committed["unchanged"], false);
+    let shown = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["show", &format!("{branch}:AGENTS.md")])
+        .output()
+        .unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout).replace("\r\n", "\n"),
+        format!("{text}\n")
+    );
+
+    // An empty skill is refused in the server's words, and keeps the one saved.
+    let empty = page
+        .call(
+            "PUT",
+            "/api/repos/app/skill",
+            Some(json!({ "text": "  \n" })),
+        )
+        .await;
+    assert_eq!(empty.status, 400, "{}", empty.body);
+    assert_eq!(
+        empty.json()["error"],
+        "the skill is empty: write it, or stop using it"
+    );
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.contains(text), "{output}");
+
+    // Stop using: the folder's tasks get no skill again.
+    let stopped = page.call("DELETE", "/api/repos/app/skill", None).await;
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(stopped.json()["saved"], Value::Null);
+    let output = app_task_output(&boss, &owner, &[]).await;
+    assert!(output.starts_with("echo: Tell me about it"), "{output}");
+    assert!(!output.contains("**Skill**"), "{output}");
+    boss.shutdown().await;
+    owner.shutdown().await;
 }

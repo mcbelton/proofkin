@@ -54,7 +54,7 @@ impl Inner {
         {
             bail!("a check run carries no work of its own");
         }
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {

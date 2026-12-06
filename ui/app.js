@@ -1076,10 +1076,14 @@ function renderPeers() {
   }
   // This boss's name, once the page's state has it.
   const boss = state.me?.name;
+  // Peers go in the list, or in their machine's column once peers report machines.
+  let into = list;
   for (const row of peerRows(state.peers, state.machineHistory, state.machineHistoryNow)) {
-    // A machine's heading row, then the peers on it.
+    // A machine's column (#1240): its heading row, then the peers on it. In the pane's full
+    // view the columns stand side by side.
     if (!row.peer) {
-      list.append(machineGroupRow(row));
+      into = el("ul", { class: "list machine-peers", "aria-label": row.title }, machineGroupRow(row));
+      list.append(el("li", { class: "machine-column" }, into));
       continue;
     }
     const p = row.peer;
@@ -1111,7 +1115,7 @@ function renderPeers() {
     // machine, hints and actions open with Details.
     const open = peerDetailsOpen.has(p.id);
     const detailsId = `peer-details-${p.id}`;
-    list.append(el("li", { class: "peer" },
+    into.append(el("li", { class: "peer" },
       avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
@@ -1174,6 +1178,7 @@ function renderPeers() {
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: t.name, title: t.name }),
+          t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
           t.paused || t.hold
             ? el("span", {
               class: "badge paused",
@@ -1225,11 +1230,13 @@ function renderPeers() {
             text: `Paused since ${stamp(t.hold.since_ms)} until it proves its GitHub account again: ${t.hold.reason}`,
           })
           : null,
+        trustUsage(t),
         el("div", { class: "peer-actions" },
           el("button", {
             type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
             onclick: (e) => openGrantDialog(t, e.currentTarget),
           }, "Change…"),
+          t.can_delegate ? peerCapsButton(t) : null,
           t.connected ? null : peerPauseButton(t, false),
           el("button", {
             type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
@@ -1735,6 +1742,98 @@ function peerLimitsButton(peer) {
   }, "Machine limits…");
 }
 
+/** What an allowlisted peer's tasks used of your model accounts today and this month, and
+ * the caps you set it (#1212); nothing for a peer that may not delegate and has neither. */
+function trustUsage(t) {
+  const u = t.usage;
+  if (!u || (!t.can_delegate && u.month === "no tasks" && u.caps_text === "none")) return null;
+  return el("span", {
+    class: "trust-usage",
+    title: "What its tasks used of your model accounts, as the providers reported it, and the time they took",
+  },
+  el("span", { text: `Used of your accounts today: ${u.today}` }),
+  el("span", { text: `This month: ${u.month}` }),
+  el("span", { text: `Caps: ${u.caps_text}` }));
+}
+
+/** The caps dialog's fields: the cap each sets, its input and its label. */
+const PEER_CAPS = [
+  ["tasks_per_day", "#peer-caps-tasks-day", "Tasks a day"],
+  ["tasks_per_month", "#peer-caps-tasks-month", "Tasks a month"],
+  ["tokens_per_day", "#peer-caps-tokens-day", "Tokens a day"],
+  ["tokens_per_month", "#peer-caps-tokens-month", "Tokens a month"],
+  ["requests_per_day", "#peer-caps-requests-day", "Premium requests a day"],
+  ["requests_per_month", "#peer-caps-requests-month", "Premium requests a month"],
+];
+
+/** The peer whose caps the dialog edits, and the button that opened it. */
+let peerCapsPeer = null;
+
+function peerCapsButton(t) {
+  const id = `peer-caps-${t.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${t.name}`,
+    title: "Cap the tasks, tokens and premium requests its tasks may use of your accounts each day and month",
+    onclick: () => openPeerCaps(t, id),
+  }, "Usage caps…");
+}
+
+/** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
+function openPeerCaps(t, opener) {
+  peerCapsPeer = { id: t.id, name: t.name, opener };
+  $("#peer-caps-h").textContent = `Usage caps for ${t.name}`;
+  $("#peer-caps-used").textContent = t.usage
+    ? `Its tasks used of your accounts today: ${t.usage.today}. This month: ${t.usage.month}.`
+    : "";
+  $("#peer-caps-error").textContent = "";
+  const caps = t.usage?.caps ?? {};
+  for (const [key, id] of PEER_CAPS) {
+    $(id).value = typeof caps[key] === "number" ? String(caps[key]) : "";
+    $(id).removeAttribute("aria-invalid");
+  }
+  $("#peer-caps-dialog").showModal();
+  $(PEER_CAPS[0][1]).focus();
+}
+
+/** Saves the caps as typed, each empty field no cap: they replace the peer's caps and apply
+ * to its next task. */
+async function submitPeerCaps(e) {
+  e.preventDefault();
+  const button = $("#peer-caps-submit");
+  const peer = peerCapsPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#peer-caps-dialog");
+  const error = $("#peer-caps-error");
+  error.textContent = "";
+  for (const [, id] of PEER_CAPS) $(id).removeAttribute("aria-invalid");
+  const body = {};
+  for (const [key, id, label] of PEER_CAPS) {
+    const input = $(id);
+    const text = input.value.trim();
+    if (input.validity?.badInput || (text && !(/^\d+$/.test(text) && Number.isSafeInteger(Number(text))))) {
+      error.textContent = `${label}: enter a whole number, 0 or more, or leave it empty for no cap.`;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    if (text) body[key] = Number(text);
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    await api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) });
+    if (dialog.open) dialog.close();
+    toast(`Saved ${peer.name}'s usage caps`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save caps";
+    if (dialog.open && focusLost()) button.focus();
+  }
+}
+
 /** A peer's folders whose checks can run on demand: those with checks of their own. */
 function checkRunShares(peer) {
   return (peer.shares ?? []).filter((s) => s.checks?.length);
@@ -1828,9 +1927,10 @@ function peerReviewsBadge(p) {
 
 /** A peer that approves pull requests for this agent (#1128): "approves PRs" when it
  * approves automatically on its owner's conditions, "approves if asked" when its owner
- * decides each, with the repositories in its title. */
+ * decides each, with the repositories in its title. One that only comments its automatic
+ * decisions (comment-only, #1209) approves nothing. */
 function peerApprovesBadge(p) {
-  const approving = (p.reviews ?? []).filter((r) => r.approve === "auto" || r.approve === "ask");
+  const approving = (p.reviews ?? []).filter((r) => (r.approve === "auto" && !r.comment_only) || r.approve === "ask");
   if (!approving.length) return null;
   const auto = approving.some((r) => r.approve === "auto");
   const lines = approving.map((r) => `${r.repo} ${r.approve === "auto" ? "automatically, on its owner's conditions" : "when its owner approves"}`);
@@ -2501,7 +2601,10 @@ function getStartedNode() {
       canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
         el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null,
       step(canOwn ? 4 : 3, false, "Starting an app? Make its repository", "A new GitHub repository from a starter, with its checks and CI, linked here or on your worker.",
-        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository"))),
+        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
+      step(canOwn ? 5 : 4, (state.projects ?? []).length > 0, "An app of several repositories? Make it a project",
+        "Its web app, API and infrastructure planned together: each step goes to its repository, and the pull requests merge in order.",
+        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project"))),
     el("p", { class: "muted small" }, "Then choose ", el("strong", { text: "Run task" }),
       " and pick the checks its runtime runs: the work is proven only if they pass, with a signed record."),
     el("button", {
@@ -2687,12 +2790,16 @@ function peerReviewNode(r) {
 }
 
 /** A peer asked to approve a pull request step's pull request (#1128): "src/: belton-devbox
- * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval. */
+ * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval.
+ * A comment-only peer's decision is a comment, which approves nothing (#1209). */
 function peerApprovalNode(a) {
-  const how = a.mode === "ask" ? "approves if its owner agrees" : "approves automatically";
+  const how = a.mode === "ask" ? "approves if its owner agrees"
+    : a.comment_only ? "comments automatically (comment-only)" : "approves automatically";
   const what = a.what === "approvals" ? "an approval" : a.what === "last push" ? "the last push" : a.what;
   const since = reviewMinutes(Date.now() - a.since_ms);
-  const state = {
+  // Every condition held, and it posted a comment instead of approving, as its owner set.
+  const commented = a.state === "declined" && Boolean(a.comment_only && a.url);
+  const state = commented ? "commented, not an approval" : {
     reviewing: `reviewing, ${since}`,
     waiting_owner: `waiting for its owner, ${since}`,
     approved: "approved",
@@ -2700,11 +2807,12 @@ function peerApprovalNode(a) {
     timed_out: `no answer: ${a.reason ?? "it timed out"}`,
     failed: `couldn't approve: ${a.reason ?? "no reason given"}`,
   }[a.state] ?? a.state;
-  const problem = ["declined", "timed_out", "failed"].includes(a.state);
+  const problem = !commented && ["declined", "timed_out", "failed"].includes(a.state);
+  const posted = commented ? "comment" : "approval";
   return el("p", { class: `task-progress peer-approval ${a.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(a.since_ms)}` },
     `${what}: ${a.peer} ${how}: ${state}`,
     a.url ? " · " : null,
-    a.url ? externalLink(a.url, "approval", `${a.peer}'s approval on GitHub`) : null);
+    a.url ? externalLink(a.url, posted, `${a.peer}'s ${posted} on GitHub`) : null);
 }
 
 /** The review threads of a pull request step that no round acts on, for a person (#1213):
@@ -3324,7 +3432,8 @@ function planNode(planId, steps, plans = null) {
     head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
-    fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph, details, children);
+    fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,
+    typeof planPullGroups === "function" ? planPullGroups(steps) : null, details, children);
 }
 
 /** A plan card's links to GitHub (#1171): the issue the plan is for (the one a step names
@@ -3341,6 +3450,31 @@ function planIssueLinks(steps) {
       ? link(record, `Plan record #${record.number}`, `The issue where the boss keeps the plan's record, #${record.number}, on GitHub`)
       : null,
   ];
+}
+
+/** A project plan's pull requests (#1158), grouped by repository in the order the project's
+ * changes land (repositories it doesn't list last): each one's step, how it stands, its pull
+ * request and, while it waits, its turn. Null for a plan outside a project. */
+function planPullGroups(steps) {
+  const pulls = steps.filter((s) => s.pull_request && s.shape?.project && s.shape?.repo);
+  if (!pulls.length) return null;
+  const name = pulls[0].shape.project;
+  const order = (state.projects ?? []).find((p) => p.name === name)?.repos.map((r) => r.repo.toLowerCase()) ?? [];
+  const rank = (repo) => {
+    const i = order.indexOf(repo.toLowerCase());
+    return i < 0 ? order.length : i;
+  };
+  const repos = [...new Set(pulls.map((s) => s.shape.repo))].sort((a, b) => rank(a) - rank(b));
+  return el("div", { class: "plan-pulls" },
+    el("p", { class: "task-meta", text: `Project ${name}: its pull requests by repository, in the order they merge` }),
+    el("ol", { class: "plan-pull-repos" }, ...repos.map((repo) => el("li", {},
+      el("span", { class: "mono", text: repo }),
+      el("ul", { class: "plan-pull-steps" }, ...pulls.filter((s) => s.shape.repo === repo).map((s) => el("li", {},
+        el("a", { href: `#task-${s.id}`, onclick: (e) => { e.preventDefault(); showStep(s.id); } }, `Step ${s.step}`),
+        ` · ${taskStatusText(s)}`,
+        s.pull ? " · " : null,
+        s.pull ? externalLink(s.pull.url, `#${s.pull.number}`, `Its pull request, #${s.pull.number}, on GitHub`) : null,
+        s.status === "running" && s.progress?.merge_queue ? ` · ${s.progress.merge_queue}` : null)))))));
 }
 
 /** Plans whose overlap Details are open: the cards are drawn again on each change. */
@@ -4063,6 +4197,110 @@ async function removeSquad(name) {
   try {
     await api(`/api/squads/${encodeURIComponent(name)}`, { method: "DELETE" });
     toast(`Squad #${name} removed`);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+// ---------- projects ----------
+// Projects of several repositories (#1158): the project the dialog changes (null: a new
+// one), and the button that opened it.
+let projectEditing = null;
+let projectOpener = null;
+
+/** The Projects card: each project's repositories in the order their changes land, with the
+ * folders linked to each, its tracker, and what to do with it. */
+function renderProjects() {
+  const list = $("#project-list");
+  if (!list) return;
+  const projects = state.projects ?? [];
+  list.replaceChildren(...projects.map((p) => el("li", { class: "project" },
+    el("div", { class: "who" },
+      el("span", { class: "name", text: p.name }),
+      el("span", { class: "sub", text: `Tracked in ${p.tracker} · its pull requests merge in this order:` }),
+      el("ol", { class: "project-repos" }, ...p.repos.map((r) => el("li", {},
+        el("span", { class: "mono", text: r.repo }),
+        r.folders.length
+          ? el("span", { class: "muted small", text: ` · ${r.folders.join(", ")}` })
+          : el("span", { class: "warn-text small", text: " · no folder linked to it: share one that is, so steps can work in it" }))))),
+    el("div", { class: "row-actions" },
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Develop on project ${p.name}`,
+        onclick: () => developOnProject(p.name),
+      }, "Develop"),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Documents of project ${p.name}`,
+        onclick: (e) => docsView.open({ project: p.name }, e.currentTarget),
+      }, "Documents"),
+      el("button", {
+        type: "button", class: "btn small", "aria-label": `Change project ${p.name}`,
+        onclick: (e) => openProjectDialog(p, e.currentTarget),
+      }, "Change…"),
+      el("button", {
+        type: "button", class: "icon-btn", title: `Remove project ${p.name}`, "aria-label": `Remove project ${p.name}`,
+        onclick: () => removeProject(p.name),
+      }, icon(ICONS.trash))))));
+  if (!projects.length) {
+    list.append(el("li", { class: "empty" }, "An app of several repositories? Link them in a project: a lead plans them together, and the pull requests merge in order."));
+  }
+}
+
+function openProjectDialog(project = null, opener = $("#add-project-btn")) {
+  projectEditing = project;
+  projectOpener = opener;
+  $("#project-form").reset();
+  $("#project-error").textContent = "";
+  $("#project-h").textContent = project ? `Change project ${project.name}` : "New project";
+  const name = $("#project-name");
+  name.value = project?.name ?? "";
+  name.readOnly = !!project;
+  $("#project-repos").value = (project?.repos ?? []).map((r) => r.repo).join("\n");
+  $("#project-tracker").value = project?.tracker ?? "";
+  $("#project-dialog").showModal();
+  (project ? $("#project-repos") : name).focus();
+}
+
+async function submitProject(e) {
+  e.preventDefault();
+  const error = $("#project-error");
+  const submit = $("#project-submit");
+  const name = $("#project-name").value.trim();
+  const repos = $("#project-repos").value.split(/[\s,]+/).map((r) => r.trim()).filter(Boolean);
+  const tracker = $("#project-tracker").value.trim();
+  error.textContent = "";
+  if (!name || repos.length < 2) {
+    error.textContent = "Enter a name and at least two repositories, one owner/repo per line.";
+    return;
+  }
+  if (!projectEditing && (state.projects ?? []).some((p) => p.name === name)) {
+    error.textContent = `There is already a project ${name}: use Change… on it instead.`;
+    return;
+  }
+  submit.disabled = true;
+  submit.textContent = "Saving…";
+  try {
+    await api("/api/projects", { method: "POST", body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : {}) }) });
+    $("#project-dialog").close();
+    toast(`Project ${name} saved`);
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "Save project";
+  }
+}
+
+async function removeProject(name) {
+  const ok = await confirmDialog({
+    title: `Remove project ${name}?`,
+    body: "Plans that name it will no longer check out. Its repositories and their folders stay as they are.",
+    confirm: "Remove project",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(name)}`, { method: "DELETE" });
+    toast(`Project ${name} removed`);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -5123,12 +5361,22 @@ function peerReviewsValue(info) {
   return info.offers.map((o) => `${o.repo} for ${o.requesters.join(", ")}`).join(" · ");
 }
 
-/** How it approves for each peer (#1128): "approves automatically for boss; asks you for carol". */
+/** How it approves for each peer (#1128): "approves automatically for boss; asks you for carol";
+ * "comments automatically for boss, never approving" when its owner has it post automatic
+ * decisions as comments (comment-only, #1209). */
 function peerApproveText(o) {
   const words = { auto: "approves automatically", ask: "asks you before approving" };
   const parts = Object.entries(o.approve ?? {}).filter(([, p]) => words[p.mode])
-    .map(([name, p]) => `${words[p.mode]} for ${name}`);
+    .map(([name, p]) => (p.mode === "auto" && p.comment_only
+      ? `comments automatically for ${name}, never approving`
+      : `${words[p.mode]} for ${name}`));
   return parts.join("; ");
+}
+
+/** Whether an offer has this agent post approvals for someone: asking its owner, or
+ * automatically and not comment-only. */
+function peerApprovesSomeone(o) {
+  return Object.values(o.approve ?? {}).some((p) => p.mode === "ask" || (p.mode === "auto" && !p.comment_only));
 }
 
 /** An offer in words: "ada/app for boss, carol · code-review (gpt-5) · runs the folder's checks". */
@@ -5167,8 +5415,36 @@ function peerReviewsBody(typed) {
     if (never.length) body.never_approve = never;
     if (maxLines !== null) body.max_lines = maxLines;
     if (perHour !== null) body.per_hour = perHour;
+    // Its automatic decisions as comments, never approvals (#1209).
+    if (typed.approve === "auto" && typed.commentOnly) body.comment_only = true;
   }
   return { body };
+}
+
+/** The peers `body` newly turns approving automatically on for that are another person's
+ * agents (#1209), with that person's GitHub login: [{ name, login }]. */
+function peerReviewsPeople(info, body) {
+  if (body.approve !== "auto") return [];
+  const offer = (info?.offers ?? []).find((o) => o.repo.toLowerCase() === body.repo.toLowerCase());
+  return body.requesters.filter((name) => info?.people?.[name] && offer?.approve?.[name]?.mode !== "auto")
+    .map((name) => ({ name, login: info.people[name] }));
+}
+
+/** The confirmation naming the people whose agents `people` are, before this agent decides
+ * on their changes automatically with its GitHub account (#1209). */
+function peerReviewsConfirmation(people, commentOnly) {
+  const one = people.length === 1;
+  const whose = people.map((p) => `${p.name} is @${p.login}'s agent`).join("; ");
+  const changes = one ? `@${people[0].login}'s changes` : "their changes";
+  const effect = commentOnly
+    ? `With comment-only, this agent posts its automatic decisions on ${changes} as comments with its GitHub account; they count toward no required review.`
+    : `Approving ${one ? "its" : "their"} pull requests automatically posts approvals of ${changes} with this agent's GitHub account, which can meet a two-person review rule though no person read the change.`;
+  return {
+    title: one ? `Approve automatically for @${people[0].login}'s agent?` : "Approve automatically for other people's agents?",
+    body: `${whose}. ${effect}`,
+    confirm: "Approve automatically",
+    focusFallback: () => $("#peer-reviews-save"),
+  };
 }
 
 function renderPeerReviewsHow() {
@@ -5178,7 +5454,9 @@ function renderPeerReviewsHow() {
   $("#peer-reviews-model-field").hidden = $("#peer-reviews-engine").value === "copilot-review";
   const names = how.name === "Agent role" ? peerReviews?.agents : peerReviews?.skills;
   $("#peer-reviews-names").replaceChildren(...(names ?? []).map((value) => el("option", { value })));
-  $("#peer-reviews-approve-limits").hidden = $("#peer-reviews-approve").value === "off";
+  const approve = $("#peer-reviews-approve").value;
+  $("#peer-reviews-approve-limits").hidden = approve === "off";
+  $("#peer-reviews-comment-only-field").hidden = approve !== "auto";
   const never = peerReviews?.never_approve ?? [];
   $("#peer-reviews-never-hint").textContent = `Comma-separated, like CODEOWNERS patterns, added to ${never.join(", ")}.`;
   $("#peer-reviews-max-lines-hint").textContent = `Empty: ${peerReviews?.max_lines ?? 1000}. Larger changes are declined.`;
@@ -5187,12 +5465,19 @@ function renderPeerReviewsHow() {
 
 function renderPeerReviews() {
   const info = peerReviews;
-  const approving = (info?.offers ?? []).some((o) => peerApproveText(o));
+  const approving = (info?.offers ?? []).some(peerApprovesSomeone);
   $("#peer-reviews-account").textContent = !info ? "Loading…"
     : !info.serving ? "This agent reviews only while it serves peers: start it with --serve."
     : info.login && approving ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes, and approvals where a repository below says so.`
     : info.login ? `Posts reviews as @${info.login}, its own GitHub account, with comments or requested changes; never approvals.`
     : "Sign in to GitHub (GitHub and the tracker) so peers' reviews can be posted.";
+  // Forbidden by this profile, its owner's or the enterprise's setting (#1209): auto can't be chosen.
+  const forbidden = info?.auto_forbidden_by;
+  $("#peer-reviews-approve").querySelector('option[value="auto"]').disabled = Boolean(forbidden);
+  $("#peer-reviews-approve-forbidden").hidden = !forbidden;
+  $("#peer-reviews-approve-forbidden").textContent = forbidden
+    ? `Approving automatically is forbidden by ${forbidden}: choose Ask me or Don't approve. Where it was on, this agent asks you instead.`
+    : "";
   $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
     el("span", { class: "small", text: peerReviewOfferText(o) }),
     peerApproveText(o) ? el("button", {
@@ -5246,10 +5531,18 @@ async function savePeerReviews(event) {
     never: $("#peer-reviews-never").value,
     maxLines: $("#peer-reviews-max-lines").value,
     perHour: $("#peer-reviews-per-hour").value,
+    commentOnly: $("#peer-reviews-comment-only").checked,
   });
   if (!body) {
     error.textContent = problem;
     return;
+  }
+  // Another person's agent: its owner confirms, naming that person, before this agent decides
+  // on their changes automatically with its GitHub account (#1209).
+  const people = peerReviewsPeople(peerReviews, body);
+  if (people.length) {
+    if (!await confirmDialog(peerReviewsConfirmation(people, body.comment_only))) return;
+    body.confirm_person = [...new Set(people.map((p) => p.login))];
   }
   savingPeerReviews = true;
   renderPeerReviewsControls();
@@ -5257,7 +5550,8 @@ async function savePeerReviews(event) {
     peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
     $("#peer-reviews-form").reset();
     for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
-    const approving = { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
+    const approving = body.comment_only ? "; comments automatically, never approving"
+      : { auto: "; approves them automatically", ask: "; asks you before approving them" }[body.approve] ?? "";
     toast(`Reviews ${body.repo}'s pull requests for ${body.requesters.join(", ")}${approving}`);
   } catch (err) {
     error.textContent = err.message;
@@ -7230,6 +7524,14 @@ async function loadOps() {
     ? `evidence runs: ${counts([[r.passed, "passed"], [r.failed, "failed"], [r.unclaimed, "without claims"]])}`
     : "no evidence runs";
   health.append(el("p", { class: "task-meta", text: `Last 24 h: ${tasks} · ${runs}` }));
+  // Peers that delegate well above their usual, before their tasks-per-hour limit stops them (#1211).
+  const unusual = ops.unusual_delegation ?? [];
+  if (unusual.length) {
+    health.append(el("div", { class: "unusual-delegation" },
+      el("strong", { text: `Unusual delegation (${unusual.length})` }),
+      el("ul", {}, ...unusual.map((w) => el("li", {},
+        el("span", { class: "muted", text: `${stamp(w.ts_ms)} ` }), w.text)))));
+  }
   if (ops.incidents.length) {
     health.append(el("details", {}, el("summary", { text: `Incident log (${ops.incidents.length})` }),
       el("ol", { class: "incident-log" }, ...ops.incidents.map((e) => el("li", { class: `incident ${e.kind}` },
@@ -7858,6 +8160,11 @@ async function loadGithub() {
           title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
           onclick: (e) => docsView.open({ repo: r.name }, e.currentTarget),
         }, "Documents"),
+        el("button", {
+          type: "button", class: "btn small", "data-repo-skill": r.name,
+          title: "Your model drafts a skill for this folder's tasks from the repository's docs and build files; nothing uses it until you save it",
+          onclick: (e) => openRepoSkill(r, e.currentTarget),
+        }, repoSkillLabel(r)),
         el("button", { type: "button", class: "btn small danger", onclick: () => unlinkRepo(r) }, "Unlink")),
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
@@ -8175,6 +8482,8 @@ async function submitRepo(e) {
     $("#repo-dialog").close();
     toast(`Linked as folder ${res.name} (${res.branch})`);
     await loadGithub();
+    // Nothing tells its tasks yet how it is laid out, built and checked: offer to learn it.
+    offerRepoSkill(res.name);
   } catch (err) {
     $("#repo-error").textContent = err.message;
   } finally {
@@ -9138,14 +9447,16 @@ async function loadAudit() {
           e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null)));
       continue;
     }
-    // Not a task: this agent approved, or declined approving, a peer's pull request (#1128).
+    // Not a task: this agent approved, or declined approving, a peer's pull request (#1128),
+    // or commented, its owner having it post automatic decisions as comments (#1209).
     if (e.peer_approval) {
-      const problem = e.peer_approval !== "approved";
+      const problem = e.peer_approval !== "approved" && !e.commented;
+      const posted = e.commented ? "comment" : "approval";
       list.append(el("li", { class: `audit-item peer-approval-entry${problem ? " declined" : ""}` },
-        el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : "Approved"} a pull request for ${e.requester}` }),
+        el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : e.commented ? "Commented on" : "Approved"} a pull request for ${e.requester}` }),
         el("div", { class: "task-meta" }, stamp(e.ts_ms),
           e.url ? " · " : null,
-          e.url ? externalLink(e.url, "approval", "The approving review on GitHub") : null)));
+          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approving review on GitHub") : null)));
       continue;
     }
     // Not a task: a peer proved its GitHub account, or was paused until it proves it again (#1204).
@@ -9544,6 +9855,8 @@ function syncDelegateFields() {
   $("#access-field").hidden = !on;
   $("#shares-field").hidden = !on;
   const chosen = $("#add-access").value;
+  // Full access for another person's peer needs an explicit choice (#1211).
+  $("#shell-field").hidden = !(on && chosen === "full" && $("#add-other").checked);
   const hint = [];
   if (chosen === "full") {
     hint.push("Shell commands run in an OS sandbox: writes only in the folder, no network.");
@@ -9555,6 +9868,16 @@ function syncDelegateFields() {
 /** A Microsoft 365 grant's labels and Work IQ tools show while its checkbox is ticked. */
 function syncM365Fields() {
   $("#m365-grant-fields").hidden = !$("#add-m365").checked;
+}
+
+/** Adding a peer, its defaults follow whose machine it is: least privilege for another person's. */
+function syncOtherPerson() {
+  if (!grantPeer) {
+    const other = $("#add-other").checked;
+    $("#add-access").value = other ? "workspace-write" : "read-only";
+    $("#add-rate").value = other ? 5 : 20;
+  }
+  syncDelegateFields();
 }
 
 /** Ticks the folders in `selected` (default: the data folder). */
@@ -9611,6 +9934,9 @@ function openGrantDialog(peer, opener) {
   grantOpener = opener;
   renderShareChecks(peer.shares?.length ? peer.shares : ["data"]);
   $("#add-delegate").checked = !!peer.can_delegate;
+  $("#add-other").checked = !!peer.other_person;
+  // Full access it already has was chosen explicitly.
+  $("#add-allow-shell").checked = !!peer.other_person && !!peer.can_delegate && peer.access === "full";
   $("#add-rate").value = peer.tasks_per_hour ?? 20;
   $("#add-access").value = peer.can_delegate ? peer.access ?? "read-only" : "read-only";
   $("#add-github").value = peer.github ?? "";
@@ -9641,11 +9967,14 @@ async function submitAdd(e) {
   errorBox.textContent = "";
   labelsInput.removeAttribute("aria-invalid");
   const delegate = $("#add-delegate").checked;
+  const other = $("#add-other").checked;
   const grant = {
     delegate,
-    tasks_per_hour: delegate ? Number($("#add-rate").value) || 20 : null,
+    tasks_per_hour: delegate ? Number($("#add-rate").value) || (other ? 5 : 20) : null,
     access: delegate ? $("#add-access").value : "read-only",
     shares: delegate ? [...document.querySelectorAll("#add-shares input:checked")].map((i) => i.value) : null,
+    other_person: other,
+    allow_shell: !$("#shell-field").hidden && $("#add-allow-shell").checked,
   };
   // Empty forgets a peer's account when changing it; adding a peer again keeps the one it had.
   const github = $("#add-github").value.trim().replace(/^@/, "");
@@ -9985,7 +10314,7 @@ async function loadState() {
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
-    ignored: s.ignored,
+    ignored: s.ignored, projects: s.projects ?? [],
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
     runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
   });
@@ -9993,6 +10322,7 @@ async function loadState() {
   if (delayedRefresh) showStreamDelayed();
   renderPlanDraftModels();
   renderPeers();
+  if (typeof renderProjects === "function") renderProjects();
   renderFeed();
   renderTasks();
   renderApprovals();
@@ -10180,6 +10510,7 @@ function applyEvent(msg) {
   else if (msg.type === "factory") onFactoryEvent(msg);
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
+  else if (msg.type === "repo-skill") onRepoSkillProgress(msg);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
@@ -10217,11 +10548,14 @@ function applyEvent(msg) {
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
     state.squads = msg.squads;
+    state.projects = msg.projects ?? [];
     // The last hour of each machine, dated by the boss's clock at `now_ms`.
     state.machineHistory = msg.machine_history ?? {};
     state.machineHistoryNow = msg.now_ms ?? Date.now();
     renderPeers();
     renderSquads();
+    if (typeof renderProjects === "function") renderProjects();
+    if (typeof developRenderProjects === "function") developRenderProjects();
     renderWorkers();
     redrawChats();
   }
@@ -10410,6 +10744,15 @@ function init() {
     const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
     if (opener && focusLost()) opener.focus();
   });
+  $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
+  $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
+  $("#peer-caps-dialog").addEventListener("close", () => {
+    const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  for (const [, id] of PEER_CAPS) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
   $("#checks-run-form").addEventListener("submit", submitChecksRun);
   $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
   $("#checks-run-share").addEventListener("change", renderChecksRunList);
@@ -10455,6 +10798,15 @@ function init() {
     (back ?? $("#add-squad-btn")).focus();
   });
   $("#squad-form").addEventListener("submit", submitSquad);
+  $("#add-project-btn").addEventListener("click", () => openProjectDialog());
+  $("#project-cancel").addEventListener("click", () => $("#project-dialog").close());
+  // Back to the button that opened it (a project's own, if it is still there).
+  $("#project-dialog").addEventListener("close", () => {
+    const back = projectOpener?.isConnected ? projectOpener
+      : [...document.querySelectorAll("#project-list button")].find((b) => b.getAttribute("aria-label") === projectOpener?.getAttribute("aria-label"));
+    (back ?? $("#add-project-btn")).focus();
+  });
+  $("#project-form").addEventListener("submit", submitProject);
   $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
   $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
   $("#share-tasks-form").addEventListener("submit", submitShareTasks);
@@ -10545,17 +10897,18 @@ function init() {
     $("#plan-editor").close();
     openScheduleDialog();
   });
-  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog", "#checks-run-dialog",
+    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
     "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
   initDevelop();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
+  initRepoSkill();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();
@@ -10578,6 +10931,7 @@ function init() {
   $("#add-form").addEventListener("submit", submitAdd);
   $("#add-delegate").addEventListener("change", syncDelegateFields);
   $("#add-access").addEventListener("change", syncDelegateFields);
+  $("#add-other").addEventListener("change", syncOtherPerson);
   $("#add-m365").addEventListener("change", syncM365Fields);
   $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
   $("#invite-open").addEventListener("click", () => {

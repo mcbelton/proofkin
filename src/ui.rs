@@ -36,7 +36,9 @@ use crate::plan::{ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore
 use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
-use crate::trust::{M365Grant, Ticket, TrustStore, TrustedPeer};
+use crate::trust::{
+    DefaultGrant, M365Grant, SHELL_CONSENT, Ticket, TrustStore, TrustedPeer, needs_shell_consent,
+};
 use crate::workiq::notice::Notifier;
 
 mod capacity;
@@ -52,6 +54,7 @@ mod invites;
 mod models;
 mod proxy;
 mod releases;
+mod repo_skill;
 mod retro;
 mod sessions;
 mod sharing;
@@ -98,6 +101,7 @@ const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
 const IDEA_JS: &str = include_str!("../ui/idea.js");
+const REPO_SKILL_JS: &str = include_str!("../ui/repo-skill.js");
 /// The Documents view's reader and Mermaid, served only to the documents sandbox (see
 /// [`crate::docs`]).
 const DOCS_READER_JS: &str = include_str!("../ui/docs-reader.js");
@@ -294,6 +298,13 @@ struct StepShape {
     /// its card shows apart from the plan record kept from `track:` (#1171).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     named_issue: bool,
+    /// For a step of a plan in a project of several repositories (#1158): the project, and
+    /// the repository its folder is linked to, by which the plan card groups its pull
+    /// requests in the order they merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
 }
 
 impl StepShape {
@@ -308,12 +319,34 @@ impl StepShape {
                 .clone()
                 .or_else(|| plan_model.filter(|_| step.runs_model()).map(str::to_owned)),
             named_issue: step.issue.is_some(),
+            project: None,
+            repo: None,
+        }
+    }
+
+    /// Step `step` of `plan`'s, with the project the plan is in and the repository `repos`
+    /// says the step works in (see [`project_repos`]).
+    fn in_plan(step: &crate::plan::Step, plan: &Plan, repos: &BTreeMap<String, String>) -> Self {
+        Self {
+            project: plan.project.clone(),
+            repo: repos.get(&step.id).cloned(),
+            ..Self::of(step, plan.model.as_deref())
         }
     }
 
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// The repository each step of `plan` works in, when the plan is in a project of several
+/// repositories (see [`crate::project::plan_repos`]); empty otherwise.
+fn project_repos(s: &Shared, plan: &Plan) -> BTreeMap<String, String> {
+    if plan.project.is_none() {
+        return BTreeMap::new();
+    }
+    let squads = s.squads.lock().unwrap().clone();
+    crate::project::plan_repos(plan, &s.agent.peers(), &squads)
 }
 
 /// The review that sent a step's earlier result back, independent of its live progress.
@@ -606,6 +639,9 @@ struct PeerListing {
     control_grants: HashSet<iroh::EndpointId>,
     /// What each control grant covers, for those that don't cover everything.
     control_scopes: HashMap<iroh::EndpointId, crate::protocol::ControlScope>,
+    /// When the usage file last changed, and the day it counts as today: the card shows
+    /// again what peers' tasks used of this agent's accounts when either does (#1212).
+    usage_stamp: (Option<std::time::SystemTime>, String),
 }
 
 impl PeerListing {
@@ -619,6 +655,23 @@ impl PeerListing {
             });
         }
     }
+}
+
+/// What a peer's tasks used of this agent's accounts today, this month and in the last 7
+/// days, and the caps its owner set on it (#1212).
+fn peer_usage_json(
+    requester: Option<&crate::peer_usage::Requester>,
+    today: chrono::NaiveDate,
+) -> Value {
+    let none = crate::peer_usage::Requester::default();
+    let requester = requester.unwrap_or(&none);
+    json!({
+        "today": requester.on(today).describe(),
+        "month": requester.month_to(today).describe(),
+        "week": requester.week_to(today).describe(),
+        "caps": requester.caps,
+        "caps_text": requester.caps.describe(),
+    })
 }
 
 struct Shared {
@@ -913,6 +966,12 @@ impl Shared {
                 .map(|p| (p.id, saved.control_scope(&p.id)))
                 .filter(|(_, scope)| !scope.is_all())
                 .collect(),
+            usage_stamp: (
+                std::fs::metadata(self.info.profile.peer_usage_path())
+                    .and_then(|meta| meta.modified())
+                    .ok(),
+                crate::peer_usage::day_key(crate::peer_usage::today()),
+            ),
         }
     }
 
@@ -941,8 +1000,10 @@ impl Shared {
                             "login": info.login,
                             "label": info.label(),
                             "checks": info.checks,
-                            // Whether it approves them for this agent too (#1128).
+                            // Whether it approves them for this agent too (#1128), or only
+                            // comments its automatic decisions (#1209).
                             "approve": info.approve_mode().as_str(),
+                            "comment_only": info.comment_only,
                         })
                     })
                     .collect();
@@ -1024,6 +1085,10 @@ impl Shared {
             })
             .collect();
         let allowlist = self.agent.trusted();
+        // What each peer's tasks used of this agent's accounts, and its caps (#1212).
+        let usage = crate::peer_usage::Ledger::load(&self.info.profile.peer_usage_path())
+            .unwrap_or_default();
+        let today = crate::peer_usage::today();
         let trusted: Vec<Value> = allowlist
             .peers
             .iter()
@@ -1040,6 +1105,7 @@ impl Shared {
                     "name": t.name,
                     "can_delegate": t.can_delegate,
                     "tasks_per_hour": t.tasks_per_hour,
+                    "usage": peer_usage_json(usage.requester(&t.id), today),
                     "access": t.access,
                     "shares": t.shares,
                     "m365": t.m365,
@@ -1061,6 +1127,8 @@ impl Shared {
                         .copied()
                         .unwrap_or_default(),
                     "connected": peers.iter().any(|p| p.id == t.id),
+                    // Another person's machine, which gets least privilege by default.
+                    "other_person": allowlist.is_other_person(&t.id),
                 })
             })
             .collect();
@@ -1111,6 +1179,7 @@ impl Shared {
             "trusted": trusted,
             "ignored": listing.ignored,
             "squads": squads,
+            "projects": self.projects_json(&peers),
             // The last hour of each peer's machine, by machine ID, oldest first.
             "machine_history": self.agent.machine_history(),
             "now_ms": crate::check_history::now_ms(),
@@ -1119,6 +1188,29 @@ impl Shared {
 
     fn broadcast_peers(&self) {
         self.publish_peers(false);
+    }
+
+    /// The profile's projects of several repositories (see [`crate::project`]): each one's
+    /// repositories in the order their changes land, with the folders of connected `peers`
+    /// linked to each, and its tracker.
+    fn projects_json(&self, peers: &[PeerInfo]) -> Value {
+        let store = crate::project::ProjectStore::load(&self.info.profile.projects_path())
+            .unwrap_or_default();
+        store
+            .projects
+            .iter()
+            .map(|project| {
+                let repos: Vec<Value> = project
+                    .repos
+                    .iter()
+                    .map(|repo| {
+                        let folders = crate::project::folders_of(repo, peers);
+                        json!({ "repo": repo, "folders": folders })
+                    })
+                    .collect();
+                json!({ "name": project.name, "tracker": project.tracker, "repos": repos })
+            })
+            .collect()
     }
 
     /// An evidence run was saved: pages list it, and the Squads card says again how long
@@ -2157,6 +2249,19 @@ async fn start_inner(
                         ),
                     );
                 }
+                Event::UsageCapReached { text, .. } | Event::GithubRateLow { text } => {
+                    pump.system("warn", text);
+                }
+                Event::UsageSummary { text } => pump.system("info", text),
+                Event::UnusualDelegation { text, .. } => {
+                    pump.system("warn", format!("Unusual delegation: {text}"));
+                    // The Health card lists it.
+                    pump.send(json!({ "type": "ops" }));
+                }
+                Event::PeerKey { warn, text } => {
+                    pump.system(if warn { "warn" } else { "info" }, text);
+                    pump.broadcast_peers();
+                }
             }
         }
     });
@@ -2326,6 +2431,16 @@ async fn start_inner(
             get(repo_branches).delete(delete_task_branch),
         )
         .route(
+            "/api/repos/{name}/skill",
+            get(repo_skill::get_skill)
+                .put(repo_skill::save_skill)
+                .delete(repo_skill::remove_skill),
+        )
+        .route(
+            "/api/repos/{name}/skill/draft",
+            post(repo_skill::draft_skill).delete(repo_skill::discard_draft),
+        )
+        .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),
         )
@@ -2372,6 +2487,8 @@ async fn start_inner(
         .route("/api/reviews", get(tools::reviews).post(tools::set_reviews))
         .route("/api/squads", post(save_squad))
         .route("/api/squads/{name}", delete(remove_squad))
+        .route("/api/projects", post(save_project))
+        .route("/api/projects/{name}", delete(remove_project))
         .route("/api/workers", get(workers::list).post(workers::create))
         .route(
             "/api/workers/{name}",
@@ -2423,6 +2540,7 @@ async fn start_inner(
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
         .route("/api/trust/{id}/ignore", post(ignore_peer))
         .route("/api/trust/{id}/pause", put(change_peer_pause))
+        .route("/api/trust/{id}/caps", put(change_peer_caps))
         .route("/api/invites", get(invites::list).post(invites::create))
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
@@ -2673,6 +2791,10 @@ async fn start_inner(
         .route(
             "/idea.js",
             get(|| async { asset("text/javascript; charset=utf-8", IDEA_JS) }),
+        )
+        .route(
+            "/repo-skill.js",
+            get(|| async { asset("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
         )
         // Outside the token check: the documents sandbox loads them, and they hold no
         // secrets (see crate::docs).
@@ -3015,12 +3137,15 @@ struct DocumentsBody {
     repo: Option<String>,
     branch: Option<String>,
     pull: Option<u64>,
+    /// A project (#1158): the documents of each of its repositories, at the branch its clone
+    /// tracks when it is linked, else at its default branch.
+    project: Option<String>,
 }
 
-/// Opens the Documents view of a run's result, a shared folder or a linked repository
-/// (see [`crate::docs`]): returns its sandbox's address, what it shows and the documents'
-/// paths, with the findings of a model's review among them. The documents' text goes only
-/// to the sandbox.
+/// Opens the Documents view of a run's result, a shared folder, a linked repository or a
+/// project (see [`crate::docs`]): returns its sandbox's address, what it shows and the
+/// documents' paths, with the findings of a model's review among them. The documents' text
+/// goes only to the sandbox.
 async fn open_documents(
     State(s): State<AppState>,
     Json(body): Json<DocumentsBody>,
@@ -3081,9 +3206,46 @@ async fn open_documents(
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
         (docs, repo.slug.clone(), label)
+    } else if let Some(name) = &body.project {
+        let profile = s.info.profile.reload().map_err(internal)?;
+        let project = crate::project::ProjectStore::load(&profile.projects_path())
+            .map_err(internal)?
+            .find(name)
+            .map_err(bad_request)?
+            .clone();
+        let linked = crate::github::RepoStore::load(&profile.repos_path()).map_err(internal)?;
+        let creds = profile
+            .github()
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        let api = crate::tracker::GhApi::new(creds);
+        let (mut repos, mut labels, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+        for slug in &project.repos {
+            let branch = linked
+                .repos
+                .iter()
+                .find(|r| r.slug.eq_ignore_ascii_case(slug))
+                .map_or("HEAD", |r| r.branch.as_str());
+            let at = crate::docs::At::Branch(branch.to_owned());
+            match crate::docs::from_github(&api, slug, &at).await {
+                Ok((docs, label)) => {
+                    repos.push((slug.clone(), docs));
+                    labels.push(label);
+                }
+                Err(e) => unread.push(format!("{slug}: {e:#}")),
+            }
+        }
+        if repos.is_empty() {
+            return Err(bad_request(unread.join("; ")));
+        }
+        let mut source = format!("project {name}: {}", labels.join(", "));
+        if !unread.is_empty() {
+            source += &format!(" (not read: {})", unread.join("; "));
+        }
+        (crate::docs::combine(&repos), name.clone(), source)
     } else {
         return Err(bad_request(
-            "give a run, a shared folder, or a linked repository with a branch or pull request",
+            "give a run, a shared folder, a linked repository with a branch or pull request, \
+             or a project",
         ));
     };
     let paths: Vec<&str> = crate::docs::ordered(&docs)
@@ -4474,11 +4636,12 @@ fn start_plan_for(
     let work = crate::plan::work_context(&profile, &plan).map_err(|e| format!("{e:#}"))?;
     let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let mut ids = HashMap::new();
+    let repos = project_repos(s, &plan);
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
         let mut view = step_view(id, plan_id, step, via);
-        view.shape = StepShape::of(step, plan.model.as_deref());
+        view.shape = StepShape::in_plan(step, &plan, &repos);
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
@@ -4880,6 +5043,37 @@ async fn change_peer_pause(
     Ok(Json(json!({ "paused": body.paused })))
 }
 
+/// Sets the caps on what a peer's tasks may use of this agent's accounts (#1212): they
+/// replace its caps and apply to its next task.
+async fn change_peer_caps(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(caps): Json<crate::peer_usage::Caps>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    let name = s
+        .agent
+        .trusted()
+        .get(&peer)
+        .map(|p| p.name.clone())
+        .ok_or_else(|| bad_request("that peer is not on the allowlist"))?;
+    crate::peer_usage::set_caps(&s.info.profile.peer_usage_path(), &peer, &name, caps)
+        .map_err(|error| internal(format!("could not save {name}'s caps: {error:#}")))?;
+    s.system(
+        "info",
+        if caps.is_empty() {
+            format!("{name}'s tasks may use your accounts without caps")
+        } else {
+            format!(
+                "Capped what {name}'s tasks may use of your accounts: {}",
+                caps.describe()
+            )
+        },
+    );
+    s.broadcast_peers();
+    Ok(Json(json!({ "name": name, "caps": caps })))
+}
+
 async fn upgrade_peers_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(bad_request)?;
     Ok(Json(json!({ "enabled": profile.config.upgrade_peers })))
@@ -5052,12 +5246,19 @@ async fn change_merge_setting(
 #[serde(deny_unknown_fields)]
 struct PlanMergeQueueSetting {
     mode: crate::profile::PlanMergeQueue,
+    /// How many ready pull requests the strict queue tests together (#1174); kept if absent.
+    #[serde(default)]
+    batch: Option<u32>,
 }
 
-/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`).
+/// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`), and
+/// how many the strict queue tests together.
 async fn merge_queue_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "mode": profile.config.plan_merge_queue })))
+    Ok(Json(json!({
+        "mode": profile.config.plan_merge_queue,
+        "batch": profile.config.merge_batch(),
+    })))
 }
 
 async fn change_merge_queue_setting(
@@ -5065,12 +5266,21 @@ async fn change_merge_queue_setting(
     body: Result<Json<PlanMergeQueueSetting>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    if let Some(batch) = setting.batch {
+        s.info
+            .profile
+            .set_plan_merge_queue_batch(batch)
+            .map_err(bad_request)?;
+    }
     s.info
         .profile
         .set_plan_merge_queue(setting.mode)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
-    Ok(Json(json!({ "mode": setting.mode })))
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(
+        json!({ "mode": setting.mode, "batch": profile.config.merge_batch() }),
+    ))
 }
 
 async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -5984,9 +6194,10 @@ fn start_resumed(s: &AppState, ready: crate::resume::ReadyResume) -> Result<Star
             );
         }
     }
+    let repos = project_repos(s, &resumed.plan);
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
-        view.shape = StepShape::of(step, resumed.plan.model.as_deref());
+        view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
         view.resumes = Some(earlier.clone());
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
@@ -7435,6 +7646,55 @@ async fn remove_squad(
     Ok(Json(json!({ "removed": name })))
 }
 
+#[derive(Deserialize)]
+struct ProjectBody {
+    name: String,
+    /// Its repositories, in the order their changes land unless `order` says.
+    repos: Vec<String>,
+    #[serde(default)]
+    order: Vec<String>,
+    #[serde(default)]
+    tracker: Option<String>,
+}
+
+/// `POST /api/projects`: creates or replaces a project of several repositories (see
+/// [`crate::project`]).
+async fn save_project(
+    State(s): State<AppState>,
+    Json(body): Json<ProjectBody>,
+) -> Result<Json<Value>, ApiError> {
+    let project = crate::project::Project::new(
+        &body.name,
+        &body.repos,
+        &body.order,
+        body.tracker.as_deref(),
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::project::ProjectStore::update(&s.info.profile.projects_path(), |store| {
+        store.set(project.clone());
+        Ok(())
+    })
+    .map_err(|e| internal(format!("{e:#}")))?;
+    s.system("info", format!("Project {} saved", project.name));
+    s.broadcast_peers();
+    Ok(Json(json!({ "name": project.name })))
+}
+
+/// `DELETE /api/projects/{name}`: plans that name it no longer check out.
+async fn remove_project(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let path = s.info.profile.projects_path();
+    let removed = crate::project::ProjectStore::update(&path, |store| Ok(store.remove(&name)))
+        .map_err(|e| internal(format!("{e:#}")))?;
+    if !removed {
+        return Err(bad_request(format!("there is no project {name}")));
+    }
+    s.broadcast_peers();
+    Ok(Json(json!({ "removed": name })))
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -7514,6 +7774,8 @@ async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
             "unclaimed": runs.iter().filter(|r| r.claims == 0).count(),
         },
         "knowledge": profile.knowledge().list(),
+        // Requesters that delegated well above their usual in the last day, newest first.
+        "unusual_delegation": s.agent.unusual_delegations(),
     })))
 }
 
@@ -7610,6 +7872,10 @@ async fn plan_check(s: &Shared, text: &str) -> Value {
     );
     problems.extend(tracker::check(&profile, &plan).await);
     problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
+    // Where a project's plan works, and whether its pull requests merge in its order (#1158).
+    if let Ok(Some(project)) = crate::project::of_plan(&profile, &plan) {
+        problems.extend(crate::project::warnings(&project, &plan, &peers, &squads));
+    }
     // Its waits, and the running plans and open pull requests that touch its files (#1094).
     problems.extend(
         wait_problems(s, &profile, &plan)
@@ -7696,6 +7962,9 @@ async fn draft_plan(
     let started = SystemTime::now();
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
     let profile = s.profile_now();
+    let project = ask
+        .project(&profile)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
     let provider = plan_draft::provider_for(&profile, ask.provider).map_err(|e| {
         (
             StatusCode::CONFLICT,
@@ -7722,7 +7991,10 @@ async fn draft_plan(
     let drafted = plan_draft::write(
         executor.as_ref(),
         model,
-        &ask.request(issue),
+        &plan_draft::Request {
+            project,
+            ..ask.request(issue)
+        },
         &available,
         &progress,
     )
@@ -7813,14 +8085,23 @@ async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError
         .await
         .unwrap_or_default();
     let mut repos = Vec::new();
+    let shares = profile.shares().ok();
     for repo in RepoStore::load(&profile.repos_path())
         .map_err(internal)?
         .repos
     {
         let branches = task_branches(&repo).await.unwrap_or_default();
+        // Learn this repository: whether its owner saved a skill for it, or has a draft to
+        // review.
+        let skill = shares
+            .as_ref()
+            .and_then(|shares| shares.get(&repo.name))
+            .is_some_and(|share| share.skill.is_some());
+        let skill_draft = crate::repo_skill::has_draft(&profile.dir, &repo.name);
         repos.push(json!({
             "name": repo.name, "slug": repo.slug, "host": repo.host, "branch": repo.branch,
             "path": repo.path.display().to_string(), "branches": branches,
+            "skill": skill, "skill_draft": skill_draft,
         }));
     }
     Ok(Json(json!({
@@ -9629,9 +9910,15 @@ struct AllowBody {
     name: Option<String>,
     #[serde(default)]
     delegate: bool,
+    /// Absent: the default for whose peer it is (see [`DefaultGrant`]), as for `access`.
     tasks_per_hour: Option<u32>,
+    access: Option<Access>,
+    /// Whether it is another person's peer; absent keeps what the entry this replaces had.
+    other_person: Option<bool>,
+    /// The owner's explicit choice that another person's peer may run shell commands here,
+    /// which its full access needs.
     #[serde(default)]
-    access: Access,
+    allow_shell: bool,
     /// Folders the peer's tasks may use (default: the `data` share).
     shares: Option<Vec<String>>,
     /// The peer's Microsoft 365 grant; absent keeps the one of the entry this replaces,
@@ -9699,12 +9986,26 @@ impl std::fmt::Display for PeerNotAllowed {
 
 impl std::error::Error for PeerNotAllowed {}
 
+/// Full access for another person's peer without the choice that allows shell commands.
+#[derive(Debug)]
+struct ShellConsentNeeded;
+
+impl std::fmt::Display for ShellConsentNeeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(SHELL_CONSENT)
+    }
+}
+
+impl std::error::Error for ShellConsentNeeded {}
+
 fn trust_edit_error(error: anyhow::Error) -> ApiError {
     if error.is::<PeerNotAllowed>() {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": error.to_string() })),
         )
+    } else if error.is::<ShellConsentNeeded>() {
+        bad_request(error)
     } else {
         internal(format!("{error:#}"))
     }
@@ -9729,9 +10030,18 @@ async fn allow_peer(
     let shares = granted_shares(&s, body.delegate, body.shares)?;
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let peer = s
+    let (peer, other) = s
         .edit_trust(
             |trust| {
+                let other = body
+                    .other_person
+                    .unwrap_or_else(|| trust.other_person_of(&ticket.addr.id, &name));
+                // Another person's peer gets least privilege unless chosen otherwise.
+                let defaults = DefaultGrant::for_peer(other);
+                let access = body.access.unwrap_or(defaults.access);
+                if body.delegate && needs_shell_consent(access, other) && !body.allow_shell {
+                    return Err(ShellConsentNeeded.into());
+                }
                 let peer = TrustedPeer {
                     name: name.clone(),
                     id: ticket.addr.id,
@@ -9740,11 +10050,9 @@ async fn allow_peer(
                     can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
                     can_control: trust.get(&ticket.addr.id).is_some_and(|p| p.can_control),
                     paused: false,
-                    tasks_per_hour: body
-                        .tasks_per_hour
-                        .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR),
+                    tasks_per_hour: body.tasks_per_hour.unwrap_or(defaults.tasks_per_hour),
                     access: if body.delegate {
-                        body.access
+                        access
                     } else {
                         Access::ReadOnly
                     },
@@ -9754,12 +10062,19 @@ async fn allow_peer(
                     agents: trust.agents_of(&ticket.addr.id, &name),
                 };
                 trust.allow(peer.clone());
-                Ok(peer)
+                trust.set_other_person(peer.id, other);
+                Ok((peer, other))
             },
-            |agent, peer| agent.allow(peer.clone()),
+            |agent, (peer, other)| {
+                agent.allow(peer.clone());
+                agent.set_other_person(peer.id, *other);
+            },
         )
         .map_err(trust_edit_error)?;
-    let words = grant_words(&peer);
+    let mut words = grant_words(&peer);
+    if other {
+        words.insert(0, "another person's peer".to_owned());
+    }
     s.system(
         "info",
         if words.is_empty() {
@@ -9862,6 +10177,11 @@ struct PeerGrantBody {
     m365: Option<Option<M365Body>>,
     /// The peer's GitHub account; absent keeps the one set, empty forgets it.
     github: Option<String>,
+    /// Whether it is another person's peer; absent keeps what is set.
+    other_person: Option<bool>,
+    /// The owner's explicit choice that another person's peer may run shell commands here.
+    #[serde(default)]
+    allow_shell: bool,
 }
 
 /// Changes what an allowlisted peer may do (with its Microsoft 365 grant and GitHub
@@ -9884,22 +10204,29 @@ async fn change_peer(
     }
     let m365 = body.m365.map(m365_grant).transpose()?;
     let github = body.github.as_deref().map(github_account).transpose()?;
-    let (peer, scope) = s
+    let (peer, scope, other) = s
         .edit_trust(
             |trust| {
-                if let Some(scope) = body.control_scope {
-                    let id = trust
-                        .peers
-                        .iter()
-                        .find(|peer| peer.id.to_string() == id)
-                        .ok_or(PeerNotAllowed)?
-                        .id;
-                    trust.set_control_scope(&id, scope);
+                let found = trust
+                    .peers
+                    .iter()
+                    .find(|peer| peer.id.to_string() == id)
+                    .ok_or(PeerNotAllowed)?
+                    .id;
+                let other = body
+                    .other_person
+                    .unwrap_or_else(|| trust.is_other_person(&found));
+                if body.delegate && needs_shell_consent(body.access, other) && !body.allow_shell {
+                    return Err(ShellConsentNeeded.into());
                 }
+                if let Some(scope) = body.control_scope {
+                    trust.set_control_scope(&found, scope);
+                }
+                trust.set_other_person(found, other);
                 let peer = trust
                     .peers
                     .iter_mut()
-                    .find(|peer| peer.id.to_string() == id)
+                    .find(|peer| peer.id == found)
                     .ok_or(PeerNotAllowed)?;
                 if let Some(given) = m365 {
                     peer.m365 = given;
@@ -9916,7 +10243,7 @@ async fn change_peer(
                 peer.can_delegate = body.delegate;
                 peer.tasks_per_hour = body
                     .tasks_per_hour
-                    .unwrap_or(crate::trust::DEFAULT_TASKS_PER_HOUR);
+                    .unwrap_or(DefaultGrant::for_peer(other).tasks_per_hour);
                 peer.access = if body.delegate {
                     body.access
                 } else {
@@ -9925,9 +10252,12 @@ async fn change_peer(
                 peer.shares = shares;
                 let peer = peer.clone();
                 let scope = trust.control_scope(&peer.id);
-                Ok((peer, scope))
+                Ok((peer, scope, other))
             },
-            |agent, (peer, _)| agent.allow(peer.clone()),
+            |agent, (peer, _, other)| {
+                agent.allow(peer.clone());
+                agent.set_other_person(peer.id, *other);
+            },
         )
         .map_err(trust_edit_error)?;
     if body.can_control == Some(true) {
@@ -9959,6 +10289,9 @@ async fn change_peer(
             "chat only (it may not delegate tasks)"
         };
         words.insert(0, tasks.to_owned());
+    }
+    if other {
+        words.insert(0, "another person's peer".to_owned());
     }
     s.system(
         "info",

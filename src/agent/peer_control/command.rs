@@ -48,6 +48,16 @@ struct VerifyCommand {
     expires: u64,
 }
 
+/// A peer to drop at once and tell (`proofkin peers revoke`), in a `.revoke` file.
+#[derive(Deserialize, Serialize)]
+struct RevokeCommand {
+    peer: iroh::EndpointId,
+    expires: u64,
+}
+
+/// How long `proofkin peers revoke` waits for the running agent to tell the peer.
+const REVOKE_WAIT: Duration = Duration::from_secs(30);
+
 fn inbox(profile: &Profile) -> PathBuf {
     profile.dir.join("peer-control-requests")
 }
@@ -55,6 +65,16 @@ fn inbox(profile: &Profile) -> PathBuf {
 /// Leaves `command` in the running profile's inbox in a file ending in `.kind`, and waits
 /// up to `wait` for the agent's reply.
 async fn ask_running<Reply: DeserializeOwned>(
+    profile: &Profile,
+    kind: &str,
+    command: &impl Serialize,
+    wait: Duration,
+) -> Result<Reply> {
+    ask_running_for(profile, kind, command, wait).await
+}
+
+/// Like [`ask_running`], waiting up to `wait`.
+async fn ask_running_for<Reply: DeserializeOwned>(
     profile: &Profile,
     kind: &str,
     command: &impl Serialize,
@@ -158,6 +178,16 @@ impl Agent {
         ask_running(profile, "verify", &command, VERIFY_WAIT).await
     }
 
+    /// Asks the running profile to drop the peer `id` at once and tell it (`proofkin peers
+    /// revoke`; see [`Agent::revoke_peer`]); gives what the peer answered.
+    pub async fn request_running_revoke(profile: &Profile, id: iroh::EndpointId) -> Result<String> {
+        let command = RevokeCommand {
+            peer: id,
+            expires: crate::runs::unix_now() + REVOKE_WAIT.as_secs(),
+        };
+        ask_running_for(profile, "revoke", &command, REVOKE_WAIT).await
+    }
+
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
         let agent = self.clone();
         tokio::spawn(async move {
@@ -175,7 +205,10 @@ impl Agent {
                 for entry in entries.flatten() {
                     let file = entry.path();
                     let kind = file.extension().and_then(|ext| ext.to_str());
-                    if !matches!(kind, Some("request" | "limits" | "machines" | "verify")) {
+                    if !matches!(
+                        kind,
+                        Some("request" | "limits" | "machines" | "verify" | "revoke")
+                    ) {
                         continue;
                     }
                     let limits = kind == Some("limits");
@@ -184,6 +217,23 @@ impl Agent {
                         continue;
                     }
                     let Some(bytes) = bytes else { continue };
+                    if kind == Some("revoke") {
+                        let Some(command) = serde_json::from_slice::<RevokeCommand>(&bytes)
+                            .ok()
+                            .filter(|c| crate::runs::unix_now() <= c.expires)
+                        else {
+                            continue;
+                        };
+                        let agent = agent.clone();
+                        tokio::spawn(async move {
+                            let result = agent
+                                .revoke_peer(command.peer)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            answer(&file, &result);
+                        });
+                        continue;
+                    }
                     if kind == Some("machines") {
                         let fresh = serde_json::from_slice::<MachinesCommand>(&bytes)
                             .is_ok_and(|c| crate::runs::unix_now() <= c.expires);

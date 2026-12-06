@@ -28,8 +28,10 @@
 //! others are given once. `approve @person` (or `@me`) asks a
 //! team member to sign off instead of running a model. See [`crate::runs`] for the
 //! verdicts.
-//! `model:` and `effort:` set defaults for the steps a model runs. Each step's
-//! `model=` or `effort=` wins, and `model:` needs all model steps to use one provider.
+//! `model:`, `effort:` and `context:` set defaults for the steps a model runs. Each step's
+//! `model=`, `effort=` or `context=max|default` wins, and `model:` needs all model steps to
+//! use one provider. Among a step's `context=` items, `max` and `default` name its context
+//! window (see [`crate::models::CONTEXTS`]); every other item names a knowledge topic.
 //!
 //! With a tracker linked (see [`crate::tracker`]), each run is tracked as a GitHub
 //! issue and each step as a sub-issue: `track: #12` works on issue 12, `track: <title>`
@@ -315,6 +317,11 @@ pub struct Step {
     /// [`crate::models::EFFORTS`]). None: the peer's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The context window its task runs on (`context=max` or `context=default`, see
+    /// [`crate::models::CONTEXTS`]): among `context=`'s items these two name it, every
+    /// other item a knowledge topic. None: the peer's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
     /// A pull request step (`pr @peer:folder` or `pr #squad:folder`): the agent that
     /// committed the branch opens its pull request and follows it until it is merged.
     /// See [`crate::pulls`].
@@ -803,6 +810,10 @@ pub struct Plan {
     /// tracking repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
+    /// The project of several repositories its work is in (`project:`, #1158): its run is
+    /// tracked in the project's tracker, and its pull requests merge in the project's order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Don't write a retrospective for this run (`retro: off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retro_off: bool,
@@ -818,6 +829,9 @@ pub struct Plan {
     /// The reasoning effort for model steps that don't set `effort=`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The context window for model steps that don't name one in `context=` (`context:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
     /// What kind of work it is (`kind:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
@@ -846,11 +860,13 @@ impl Plan {
         let mut claims = Vec::new();
         let mut track = None;
         let mut tracker = None;
+        let mut project = None;
         let mut retro_off = false;
         let mut resume_off = false;
         let mut delegate_off = false;
         let mut model = None;
         let mut effort = None;
+        let mut context_window = None;
         let mut kind = None;
         let mut about = None;
         let mut checks = None;
@@ -883,6 +899,19 @@ impl Plan {
                     Err(anyhow!("track: is given twice; a plan has one"))
                 } else {
                     parse_track(rest).map(|t| track = Some(t))
+                }
+            } else if let Some(rest) = line.strip_prefix("project:") {
+                let name = rest.trim();
+                if project.is_some() {
+                    Err(anyhow!("project: is given twice; a plan has one"))
+                } else if !crate::profile::name_ok(name) {
+                    Err(anyhow!(
+                        "project: needs a project's name (letters, digits, '-', '_' or '.'), \
+                         got {name:?}"
+                    ))
+                } else {
+                    project = Some(name.to_owned());
+                    Ok(())
                 }
             } else if let Some(rest) = line.strip_prefix("retro:") {
                 crate::retro::parse_setting(rest, &mut retro_off)
@@ -922,6 +951,14 @@ impl Plan {
                     let level = rest.trim();
                     crate::models::check_effort(level)
                         .map(|()| effort = Some(level.to_ascii_lowercase()))
+                }
+            } else if let Some(rest) = line.strip_prefix("context:") {
+                if context_window.is_some() {
+                    Err(anyhow!("context: is given twice; a plan has one"))
+                } else {
+                    let window = rest.trim();
+                    crate::models::check_context(window)
+                        .map(|()| context_window = Some(window.to_ascii_lowercase()))
                 }
             } else if let Some(rest) = line.strip_prefix("kind:") {
                 if kind.is_some() {
@@ -972,11 +1009,13 @@ impl Plan {
             steps,
             tracker,
             track,
+            project,
             retro_off,
             delegate_off,
             resume_off,
             model,
             effort,
+            context_window,
             kind,
             about,
             checks,
@@ -992,6 +1031,9 @@ impl Plan {
             }
             if step.effort.is_none() {
                 step.effort.clone_from(&self.effort);
+            }
+            if step.context_window.is_none() {
+                step.context_window.clone_from(&self.context_window);
             }
         }
     }
@@ -1738,11 +1780,11 @@ decision or an event). The issues a tracked run makes get its type and label.
 steps. Lines indented under it continue it, kept as written; at most 6,000 characters in \
 all. Its first line is its summary: the title of the run's new issue unless `track:` names \
 one. The run's issue holds the whole description.
-- `model: name` and `effort: minimal|low|medium|high|xhigh|max`: before the claims and steps, \
-at most one of each. They set defaults for the steps a model runs, not `approve`, `pr`, \
-`team` or `@workiq` steps. A step's own `model=` or `effort=` wins. `model:` needs all model \
-steps to use the same provider; otherwise give each step its own `model=`. Model names use \
-letters, digits and -._:/@+.
+- `model: name`, `effort: minimal|low|medium|high|xhigh|max` and `context: max|default`: before \
+the claims and steps, at most one of each. They set defaults for the steps a model runs, not \
+`approve`, `pr`, `team` or `@workiq` steps. A step's own `model=`, `effort=` or \
+`context=max|default` wins. `model:` needs all model steps to use the same provider; otherwise \
+give each step its own `model=`. Model names use letters, digits and -._:/@+.
 - `claim: ID what must be true`: a claim the plan proves (ID: letters, digits, '-', '_' or \
 '.'). Only passing checks (`verify=` on a step with `claims=ID`) or a sign-off (`approve` \
 with `claims=ID`) prove it.
@@ -1755,6 +1797,11 @@ repository, which must match `tracker:` if given), `track: a title` (a new issue
 title), or `track: off` (don't track the run): at most one. Without it, a run with a \
 tracking repository gets a new issue. A step's `issue=` can't be the run's own `track: #N` \
 or `track: owner/repo#N`: name the same issue one way, not both.
+- `project: name`: the project of several repositories (`proofkin project create`) the \
+plan's work is in, at most one. Its run is tracked in the project's tracker unless \
+`tracker:` or `track: owner/repo#N` names another, and its pull requests merge in the \
+project's order: one in a repository that lands later waits until the plan's pull requests \
+in those that land before it merge.
 - `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
 - `checks: local|ci|auto`: where steps whose work goes to a `pr` step run the checks their \
@@ -1806,11 +1853,17 @@ not with `apply=`, and it needs a folder.
 - `model=name` and `effort=minimal|low|medium|high|xhigh|max`: the model and reasoning \
 effort its task runs at (the peer must allow them). Without these, use the plan's \
 defaults if set, then the named agent's model if set, then the peer's defaults.
+- `context=max` or `context=default`: the context window its task runs on: `max` the largest \
+its model offers on its provider, `default` the provider's normal one. Windows vary by model \
+and provider. Without it, the plan's `context:` if set, then the peer's default (`max` unless \
+its owner says otherwise); a window the peer's owner refuses runs on the largest allowed.
 - `skill=a,b` (or `skills=a,b`): skills its model follows.
 - `agent=name` (or `agent=name@version`, a factory agent's release): it acts as that agent: \
 the agent's instructions first, its skills and MCP servers added.
 - `mcp=a,b`: MCP servers of the folder its model may use.
-- `context=topic,topic` (or `context=all`): knowledge topics put in its prompt.
+- `context=topic,topic` (or `context=all`): knowledge topics put in its prompt. Among \
+`context=`'s items, `max` and `default` name the context window and every other item a topic \
+(`context=max,arch` is both); a topic named max or default is put in only by `context=all`.
 - `save=topic`: its verified result is saved as that knowledge topic.
 - `workiq=all` (or `workiq=email,meetings,files,teams,people,connectors`): its own words \
 are searched in Microsoft 365 with Work IQ first, and what is found goes in front of its \
@@ -1827,7 +1880,7 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
-`save=`, `workiq=`, `agent=`, `model=` or `effort=`, and isn't for a squad.
+`save=`, `workiq=`, `agent=`, `model=`, `effort=` or `context=max|default`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
@@ -1851,8 +1904,8 @@ merges it only once you release the hold. \
 Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
-may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=` or \
-`effort=`.
+may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=`, \
+`effort=` or `context=max|default`.
 - `id [after x] @workiq [agent=id] [save=topic] question`: asks Microsoft 365 through Work \
 IQ (it must be signed in), with the results of the steps it runs after; `agent=` names a \
 Work IQ agent. Its answer is context for the steps after it, never proof: it has no folder, \
@@ -2133,7 +2186,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut context, mut save, mut skills, mut mcp) = (Vec::new(), None, Vec::new(), Vec::new());
     let mut agent = None;
     let mut workiq = Vec::new();
-    let (mut model, mut effort) = (None, None);
+    let (mut model, mut effort, mut context_window) = (None, None, None::<String>);
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
     let mut approvers = None;
@@ -2239,7 +2292,23 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "claims" | "claim" => add(&mut claims, value),
                     "apply" => apply = Some(value.to_owned()).filter(|v| !v.is_empty()),
-                    "context" => add(&mut context, value),
+                    // `max` and `default` name the step's context window; the rest are topics.
+                    "context" => {
+                        for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                            if !crate::models::is_context(item) {
+                                add(&mut context, item);
+                                continue;
+                            }
+                            let window = item.to_ascii_lowercase();
+                            if context_window.as_ref().is_some_and(|have| *have != window) {
+                                bail!(
+                                    "context= names one context window ({}) per step",
+                                    crate::models::CONTEXTS.join(" or ")
+                                );
+                            }
+                            context_window = Some(window);
+                        }
+                    }
                     "skill" | "skills" => add(&mut skills, value),
                     "workiq" => add_workiq(&mut workiq, value)?,
                     "mcp" => {
@@ -2402,7 +2471,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             ("attempts=", attempts.is_some()),
             ("claims=", !claims.is_empty()),
             ("apply=", apply.is_some()),
-            ("context=", !context.is_empty()),
+            ("context=", !context.is_empty() || context_window.is_some()),
             ("save=", save.is_some()),
             ("skill=", !skills.is_empty()),
             ("mcp=", !mcp.is_empty()),
@@ -2468,10 +2537,20 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if levels.is_some() && !team {
         bail!("levels= is for team steps (name team @lead ...)");
     }
-    if (model.is_some() || effort.is_some()) && (approve || team || target == Target::Workiq) {
+    let model_option = if model.is_some() {
+        Some("model=".to_owned())
+    } else if effort.is_some() {
+        Some("effort=".to_owned())
+    } else {
+        context_window
+            .as_ref()
+            .map(|window| format!("context={window}"))
+    };
+    if let Some(option) = model_option
+        && (approve || team || target == Target::Workiq)
+    {
         bail!(
-            "{}= is for steps a model runs; step '{id}' {}",
-            if model.is_some() { "model" } else { "effort" },
+            "{option} is for steps a model runs; step '{id}' {}",
             if approve {
                 "is a person's sign-off"
             } else if team {
@@ -2507,6 +2586,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         workiq,
         model,
         effort,
+        context_window,
         pr,
         availability,
         reviewers,
@@ -3316,6 +3396,18 @@ pub fn preflight(
             "effort: has no model step without its own effort=".into(),
         );
     }
+    if plan.context_window.is_some()
+        && !plan
+            .steps
+            .iter()
+            .any(|s| s.runs_model() && s.context_window.is_none())
+    {
+        report(
+            None,
+            false,
+            "context: has no model step without its own context=max or context=default".into(),
+        );
+    }
     for own in &marked.steps {
         if own.availability.is_some()
             && let Target::Peer(name) = &own.target
@@ -3995,6 +4087,7 @@ pub fn choose_peer(
         None,
         false,
         &HashMap::new(),
+        None,
         |_| None,
     )
 }
@@ -4031,6 +4124,7 @@ fn choose_peer_with(
     own_machine: Option<&str>,
     work_off: bool,
     draining: &HashMap<String, String>,
+    holder: Option<&str>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let other_refusal = |peer: &PeerInfo| unable(step, peer).or_else(|| route_refusal(peer));
@@ -4079,9 +4173,26 @@ fn choose_peer_with(
                 .collect();
             let mut pool = allowing(step, able);
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
+            // A pull request step for the branch it holds (`holder`) follows that work: it still
+            // takes it when no other member can (#1249).
+            let follows = step.pr
+                && holder.is_some_and(|holder| {
+                    draining.contains_key(holder)
+                        && pool.iter().any(|p| p.name == holder)
+                        && pool
+                            .iter()
+                            .all(|p| p.name == holder || draining.contains_key(&p.name))
+                });
             let mut skipped: Vec<String> = Vec::new();
             let mut drained: Vec<String> = Vec::new();
             pool.retain(|p| match draining.get(&p.name) {
+                Some(why) if follows && holder == Some(p.name.as_str()) => {
+                    skipped.push(format!(
+                        "{} is {why}, but takes this step: only it holds its branch",
+                        p.name
+                    ));
+                    true
+                }
                 Some(why) => {
                     skipped.push(format!("{} skipped: {why}", p.name));
                     drained.push(p.name.clone());
@@ -5063,6 +5174,35 @@ impl<'a> PullRequestRoutes<'a> {
         }
         None
     }
+
+    /// The member that committed the work pull request step `step` opens its pull request
+    /// from, as `states` says.
+    fn holder<'s>(&self, step: &Step, states: &'s BTreeMap<String, StepState>) -> Option<&'s str> {
+        let (_, source) = self.sources.iter().find(|(pr, _)| pr.id == step.id)?;
+        let state = states.get(&source.id);
+        let Some(StepState::Done { peer, .. }) = state else {
+            return None;
+        };
+        pr_commit(state, peer).map(|_| peer.as_str())
+    }
+}
+
+/// The member that holds the branch of pull request step `step`, which takes the step even
+/// while it drains to upgrade (#1249): the one whose open pull request it follows again
+/// (`pull`), else the one that committed the work it opens one from.
+fn branch_holder<'a>(
+    routes: &PullRequestRoutes,
+    pull: Option<&'a crate::resume::ContinuedPull>,
+    step: &Step,
+    states: &'a BTreeMap<String, StepState>,
+) -> Option<&'a str> {
+    if !step.pr {
+        return None;
+    }
+    match pull {
+        Some(pull) => Some(&pull.request.from),
+        None => routes.holder(step, states),
+    }
 }
 
 fn pr_commit<'a>(
@@ -5364,11 +5504,13 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         steps: run.steps.iter().map(|s| s.step.clone()).collect(),
         tracker: None,
         track: None,
+        project: None,
         retro_off: false,
         delegate_off: false,
         resume_off: false,
         model: None,
         effort: None,
+        context_window: None,
         kind: None,
         about: None,
         checks: None,
@@ -7433,6 +7575,7 @@ fn pick_peer(
     maker: Option<&str>,
     history: &CheckHistory,
     heavy: &[HeavyWork],
+    holder: Option<&str>,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     let all = agent.peers();
@@ -7493,6 +7636,7 @@ fn pick_peer(
         agent.machine_id().as_deref(),
         agent.work_off(),
         &agent.upgrade_drains(),
+        holder,
         route_refusal,
     )
 }
@@ -7560,6 +7704,7 @@ pub fn squad_choice(
         None,
         &history,
         &[],
+        None,
         |_| None,
     )
 }
@@ -7696,7 +7841,8 @@ pub(crate) async fn run_plan_reporting(
         .any(|s| {
             s.runs_model()
                 && ((plan.model.is_some() && s.model.is_none())
-                    || (plan.effort.is_some() && s.effort.is_none()))
+                    || (plan.effort.is_some() && s.effort.is_none())
+                    || (plan.context_window.is_some() && s.context_window.is_none()))
         })
         .then(|| {
             let mut resolved = plan.clone();
@@ -7743,6 +7889,7 @@ pub(crate) async fn run_plan_reporting(
             checked_work_maker(plan, step, states),
             history,
             &heavy,
+            branch_holder(&pr_routes, ctx.resume.pulls.get(&step.id), step, states),
             |peer| {
                 if let Some(pull) = ctx.resume.pulls.get(&step.id) {
                     (!pull.accepts_peer(step, peer)).then(|| {
@@ -8473,6 +8620,7 @@ pub(crate) async fn run_plan_reporting(
                     task.mcp = step.mcp.clone();
                     task.model = step.model.clone();
                     task.effort = step.effort.clone();
+                    task.context_window = step.context_window.clone();
                     task.title = Some(crate::llm::title_of(step.own_text()));
                     // A step working on an issue commits with the issue's title.
                     task.subject = ctx
@@ -8483,6 +8631,8 @@ pub(crate) async fn run_plan_reporting(
                     task.issues = ctx.issues.get(&step.id).cloned().unwrap_or_default();
                     // The agent it acts as: a factory agent by its release (prepare() names it).
                     task.agent = step.agent.clone().filter(|_| !step.is_workiq());
+                    // With skills of its own, the worker leaves out its folder's.
+                    task.skills = step.skills.clone();
                     if let Some(share) = &step.share {
                         task = task.in_share(share.clone());
                     }
@@ -8606,11 +8756,13 @@ pub(crate) async fn run_plan_reporting(
                                     });
                                 task.title = Some(ask.title.clone());
                                 // People are asked for approvals after the peers that
-                                // approve for this boss, or never with approvers=none (#1128).
+                                // approve for this boss, or never with approvers=none (#1128);
+                                // a peer that only comments approves nothing (#1209).
                                 let modes: Vec<crate::pulls::peer_approve::ApproveMode> = agent
                                     .review_peers()
                                     .into_iter()
                                     .flat_map(|(_, _, infos)| infos)
+                                    .filter(|info| !info.comment_only)
                                     .map(|info| info.approve_mode())
                                     .collect();
                                 ask.people = peer_approvals::people_ask(step.approvers, &modes);
@@ -8856,7 +9008,7 @@ pub(crate) async fn run_plan_reporting(
                 let original = plan.steps.iter().find(|s| s.id == id).expect("known step");
                 let routed_step = routed(plan, original, &targets, &states);
                 let step = &*routed_step;
-                merges.stop(&id);
+                merges.stop(agent, ctx, &id);
                 peer_reviewing.stop(&id);
                 peer_approving.stop(&id);
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).
@@ -10398,6 +10550,81 @@ send after ok @workiq apply=work",
         let error = Plan::parse(&format!("model: a\n{mixed}")).unwrap_err();
         assert!(error.to_string().contains("give each step its own model="));
         assert!(Plan::parse(&format!("effort: low\n{mixed}")).is_ok());
+    }
+
+    #[test]
+    fn steps_and_plans_name_their_context_window_like_effort_apart_from_knowledge_topics() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path());
+        let skills = Skills::new(dir.path().join("skills"));
+        kb.write("arch", "Three services.", "").unwrap();
+        kb.write("max", "A topic named like a window.", "").unwrap();
+        let plan = Plan::parse(
+            "context: DEFAULT
+a @x context=max Build it
+b @x context=arch,Max,arch Design it
+c @x context=all Read it
+d @x effort=low Check it
+ok approve @me Approve it",
+        )
+        .unwrap();
+        assert_eq!(plan.context_window.as_deref(), Some("default"));
+        assert_eq!(plan.steps[1].context, ["arch"]);
+        let ready = plan.prepare(&kb, &skills).unwrap();
+        let windows: Vec<&str> = ready
+            .steps
+            .iter()
+            .map(|s| s.context_window.as_deref().unwrap_or("none"))
+            .collect();
+        assert_eq!(windows, ["max", "max", "default", "default", "none"]);
+        // `max` and `default` name the window, never a topic: a topic named so is put in
+        // only by context=all.
+        assert!(ready.steps[1].prompt.contains("### Knowledge: arch"));
+        assert!(!ready.steps[1].prompt.contains("### Knowledge: max"));
+        assert!(ready.steps[2].prompt.contains("### Knowledge: max"));
+        let fails = |text: &str, expected: &str| {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        };
+        fails(
+            "a @x context=max,default Do it",
+            "context= names one context window (max or default) per step",
+        );
+        fails(
+            "a @x context=max context=DEFAULT Do it",
+            "one context window",
+        );
+        fails(
+            "ok approve @me context=max Fine",
+            "context=max is for steps a model runs",
+        );
+        fails("t team @lead:app context=default Do", "is a team step");
+        fails("w @workiq context=max Ask", "is answered by Work IQ");
+        fails(
+            "a @x:app Do it\ns after a pr @x:app context=max",
+            "can't have context=",
+        );
+        fails(
+            "context: max\ncontext: max\na @x Do it",
+            "line 2: context: is given twice",
+        );
+        fails("context: huge\na @x Do it", "isn't a context window");
+        // A plan's context: that no model step takes is flagged when the plan is checked.
+        let unused = Plan::parse("context: max\na @x context=default Do it").unwrap();
+        let problems = preflight(
+            &unused,
+            &[],
+            &SquadStore::default(),
+            &kb,
+            &skills,
+            &Recipients::default(),
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| !p.error && p.message.starts_with("context: has no model step")),
+            "{problems:?}"
+        );
     }
 
     #[test]
@@ -12952,6 +13179,7 @@ p after a pr @bob:app {option}"
                 own,
                 false,
                 &HashMap::new(),
+                None,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .unwrap()
@@ -12991,6 +13219,7 @@ p after a pr @bob:app {option}"
                 Some("boss-machine"),
                 true,
                 &HashMap::new(),
+                None,
                 |p: &PeerInfo| (refused == Some(p.name.as_str())).then(|| "it is busy".to_owned()),
             )
             .map(|choice| choice.peer.name)
@@ -13035,6 +13264,7 @@ p after a pr @bob:app {option}"
                 None,
                 false,
                 draining,
+                None,
                 |_| None,
             )
         };
@@ -13081,6 +13311,7 @@ p after a pr @bob:app {option}"
             None,
             false,
             &draining,
+            None,
             |_| None,
         )
         .unwrap();
@@ -13098,6 +13329,169 @@ p after a pr @bob:app {option}"
             pause_wait(&error).as_deref(),
             Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
         );
+    }
+
+    /// Signed work `peer` committed to branch p2p/boss/1-1 in folder "app".
+    fn committed_work(peer: &str) -> Evidence {
+        let key = iroh::SecretKey::generate();
+        let mut evidence = Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            peer,
+            key.public(),
+            key.public(),
+            1,
+        );
+        evidence.git = Some(crate::evidence::GitCommit {
+            branch: "p2p/boss/1-1".into(),
+            base: "base".into(),
+            commit: Some("c1".into()),
+            files: vec!["parser.rs".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        evidence
+    }
+
+    /// Where a step of #devboxes (w1 and w2) or #solo (w1) goes while w1 drains to upgrade,
+    /// with `holder` holding its branch and `route` refusing members as a run's routes do.
+    fn place_while_w1_drains(
+        peers: &[PeerInfo],
+        step: &Step,
+        holder: Option<&str>,
+        route: &dyn Fn(&PeerInfo) -> Option<String>,
+    ) -> Result<Choice> {
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w1".into(), "w2".into()])
+            .unwrap();
+        squads.set("solo", vec!["w1".into()]).unwrap();
+        let draining =
+            HashMap::from([("w1".to_owned(), "draining to upgrade to v0.54.0".to_owned())]);
+        choose_peer_with(
+            step,
+            peers,
+            &squads,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            &CheckHistory::default(),
+            None,
+            false,
+            &draining,
+            holder,
+            route,
+        )
+    }
+
+    /// A draining member that holds a branch still takes that branch's pull request step,
+    /// and the step's card says why (#1249); a new squad step still skips it, and waits,
+    /// saying why, when no other member can run it.
+    #[test]
+    fn a_draining_member_takes_the_pull_request_for_the_branch_it_holds() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+        }
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let squads = SquadStore::default();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::from([
+            (
+                "build".to_owned(),
+                StepState::Done {
+                    peer: "w1".into(),
+                    output: "built".into(),
+                    evidence: Some(committed_work("w1")),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                },
+            ),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let holder = branch_holder(&routes, None, ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| routes.refusal(ship, peer, Some(&states));
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w1");
+        assert_eq!(
+            choice.why.as_deref(),
+            Some(
+                "on w1: w1 is draining to upgrade to v0.54.0, but takes this step: only it holds its branch"
+            )
+        );
+
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let anyone = |_: &PeerInfo| None::<String>;
+        let work = step("work #devboxes:app check it");
+        let choice = place_while_w1_drains(&peers, &work, None, &anyone).unwrap();
+        assert_eq!(choice.peer.name, "w2");
+        assert!(
+            choice
+                .why
+                .as_deref()
+                .is_some_and(|why| why.contains("w1 skipped: draining to upgrade to v0.54.0")),
+            "{:?}",
+            choice.why
+        );
+        let solo = step("work #solo:app check it");
+        let error = place_while_w1_drains(&peers, &solo, None, &anyone).unwrap_err();
+        assert_eq!(
+            pause_wait(&error).as_deref(),
+            Some("waiting: w1 is draining to upgrade and no other member of #solo can run it")
+        );
+    }
+
+    /// A draining member still runs a round on its own pull request (#1249): the pull request
+    /// step following it again goes back to the member that opened it, saying why, while no
+    /// other member can take it over; once one can, the drain keeps it off the draining one.
+    #[test]
+    fn a_draining_member_still_runs_a_round_on_its_own_pull_request() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+            share.worktrees = true;
+            share.repo = Some("octo/app".into());
+        }
+        peers[0].shares[0].pull_request_takeover = true;
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let pull: crate::resume::ContinuedPull = serde_json::from_value(serde_json::json!({
+            "request": {
+                "pull": {"number": 7, "url": "https://github.com/octo/app/pull/7"},
+                "signed": committed_work("w1"),
+                "from": "w1",
+                "why": "the step was cancelled by you",
+            },
+            "repo": {"host": "github.com", "slug": "octo/app"},
+        }))
+        .unwrap();
+        let squads = SquadStore::default();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::new();
+        let holder = branch_holder(&routes, Some(&pull), ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| {
+            (!pull.accepts_peer(ship, peer)).then(|| format!("{} can't take it over", peer.name))
+        };
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w1");
+        assert_eq!(
+            choice.why.as_deref(),
+            Some(
+                "on w1: w1 is draining to upgrade to v0.54.0, but takes this step: only it holds its branch"
+            )
+        );
+
+        peers[1].shares[0].pull_request_takeover = true;
+        let choice = place_while_w1_drains(&peers, ship, holder, &route).unwrap();
+        assert_eq!(choice.peer.name, "w2");
     }
 
     /// `@peer:folder or #squad move-after=N` gives a step pinned to a peer a fallback squad
@@ -13711,6 +14105,7 @@ p after a pr @bob:app {option}"
                 None,
                 false,
                 &HashMap::new(),
+                None,
                 |_| None,
             )
             .unwrap();
@@ -13814,6 +14209,7 @@ p after a pr @bob:app {option}"
             Some("m1"),
             false,
             &HashMap::new(),
+            None,
             |_| None,
         )
         .unwrap();
@@ -15058,6 +15454,8 @@ p after a pr @bob:app {option}"
             format!("`workiq={}`", sources.join(",")),
             format!("effort={}`", crate::models::EFFORTS.join("|")),
             format!("`effort: {}`", crate::models::EFFORTS.join("|")),
+            format!("`context: {}`", crate::models::CONTEXTS.join("|")),
+            "`context=max` or `context=default`".to_owned(),
             format!("`attempts=N` (1 to {})", crate::evidence::MAX_ATTEMPTS),
             format!("`levels=N` (1 to {})", crate::team::MAX_LEVELS),
             format!("(0 to {MAX_CHANGE_ROUNDS}, default {DEFAULT_CHANGE_ROUNDS})"),

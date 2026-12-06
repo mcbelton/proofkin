@@ -864,6 +864,21 @@ pub struct AgentConfig {
     /// How it proves its owner's GitHub account to peers and checks theirs, on connect and
     /// daily (see [`crate::account_proof`]). None: it proves and checks none.
     pub accounts: Option<crate::account_proof::AccountChecks>,
+    /// Records what each peer's tasks use of its owner's model accounts, refuses them at the
+    /// caps its owner set, and sums it up each week (see [`crate::peer_usage`]). None: it
+    /// records nothing.
+    pub peer_usage: Option<Arc<crate::peer_usage::UsageBook>>,
+    /// The profile whose saved allowlist successor statements and revocations change, with
+    /// the live one (see [`crate::keys`]). None: they change only the live allowlist.
+    pub key_profile: Option<crate::profile::Profile>,
+    /// The successor statements of this agent's earlier keys, oldest first, the last one
+    /// naming its key: it shows them to each peer it dials (see [`crate::keys::rotate`]).
+    pub key_successors: Vec<crate::keys::KeySuccessor>,
+    /// Its owner's recovery key, told to peers in its hello (see
+    /// [`crate::keys::make_recovery_key`]).
+    pub recovery: Option<EndpointId>,
+    /// Warn its owner when a requester delegates unusually (see [`crate::unusual`]).
+    pub watch_delegation: bool,
 }
 
 impl AgentConfig {
@@ -913,6 +928,11 @@ impl AgentConfig {
             rust_tools: None,
             reviewer: None,
             accounts: None,
+            peer_usage: None,
+            key_profile: None,
+            key_successors: Vec::new(),
+            recovery: None,
+            watch_delegation: false,
         }
     }
 }
@@ -1074,11 +1094,39 @@ pub enum Event {
         title: String,
         error: String,
     },
+    /// A peer reached a cap its owner set on its use of this agent's model accounts: its
+    /// new tasks are refused until the cap's day or month is over (said once a day).
+    UsageCapReached {
+        name: String,
+        text: String,
+    },
+    /// The week's summary of who used how much of this agent's model accounts.
+    UsageSummary {
+        text: String,
+    },
+    /// GitHub's rate limit for the token this agent checks pull requests with runs low, or
+    /// ran out: it checks them less often until the limit resets.
+    GithubRateLow {
+        text: String,
+    },
     /// What a peer publishes to this agent changed (see [`Agent::catalogs`]).
     Catalog {
         name: String,
         id: EndpointId,
         entries: usize,
+    },
+    /// The requester `name` (`id`) delegates unusually: its tasks an hour, or the access
+    /// they use, is well above its usual (see [`crate::unusual`]).
+    UnusualDelegation {
+        name: String,
+        id: EndpointId,
+        text: String,
+    },
+    /// A peer's key changed on this allowlist, or a peer dropped this agent from its own
+    /// (see [`crate::keys`]); `warn` when its owner should look.
+    PeerKey {
+        warn: bool,
+        text: String,
     },
 }
 
@@ -1566,6 +1614,9 @@ struct ServedTasks {
 struct TaskRun {
     granted: Option<Access>,
     leftovers: workspace::Leftovers,
+    /// The task's place in its requester's usage of this agent's accounts: recorded once it
+    /// has run (see [`crate::peer_usage`]).
+    counted: Option<crate::peer_usage::Admitted>,
 }
 
 /// What serving a peer's task produced.
@@ -2234,6 +2285,20 @@ struct Inner {
     approved_at: Mutex<Vec<(String, String, u64)>>,
     /// Lead turns sent to peers, and run for them.
     lead: lead::LeadTurns,
+    /// What peers' tasks use of its owner's model accounts, and their caps (#1212).
+    peer_usage: Option<Arc<crate::peer_usage::UsageBook>>,
+    /// See [`AgentConfig::key_profile`].
+    key_profile: Option<crate::profile::Profile>,
+    /// See [`AgentConfig::key_successors`].
+    key_successors: Vec<crate::keys::KeySuccessor>,
+    /// The peers that took this agent's successor statements since it started.
+    successors_presented: Mutex<HashSet<EndpointId>>,
+    /// See [`AgentConfig::recovery`].
+    recovery: Option<EndpointId>,
+    /// Limits the key requests ([`crate::keys::ALPN`]) each key may send.
+    key_rate: crate::keys::RateLimit,
+    /// What each requester usually delegates, if its owner is warned of the unusual.
+    delegation_watch: Option<Mutex<crate::unusual::Watch>>,
 }
 
 struct Refusals {
@@ -2285,7 +2350,7 @@ impl Agent {
             &config.services,
             config.dns_resolver,
         )?;
-        let mut alpns = vec![ALPN.to_vec()];
+        let mut alpns = vec![ALPN.to_vec(), crate::keys::ALPN.to_vec()];
         if invites.is_some() {
             alpns.push(crate::invite::ALPN.to_vec());
         }
@@ -2413,6 +2478,15 @@ impl Agent {
             pull_approvals: Mutex::new(BTreeMap::new()),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
+            peer_usage: config.peer_usage,
+            key_profile: config.key_profile,
+            key_successors: config.key_successors,
+            successors_presented: Mutex::new(HashSet::new()),
+            recovery: config.recovery,
+            key_rate: crate::keys::RateLimit::default(),
+            delegation_watch: config
+                .watch_delegation
+                .then(|| Mutex::new(crate::unusual::Watch::default())),
         });
         if inner.machine.is_some() {
             tokio::spawn(inner.clone().watch_machine());
@@ -2429,6 +2503,9 @@ impl Agent {
         if inner.accounts.as_ref().is_some_and(|a| a.lookup.is_some()) {
             tokio::spawn(inner.clone().watch_accounts());
         }
+        if inner.peer_usage.is_some() {
+            tokio::spawn(inner.clone().watch_usage_summary());
+        }
         let agent = Self {
             inner: inner.clone(),
         };
@@ -2436,6 +2513,18 @@ impl Agent {
             agent.watch_pause(profile);
         }
         tokio::spawn(inner.clone().watch_controls());
+        // Keys a successor statement replaced stop working when their grace periods end.
+        let retiring: Vec<(EndpointId, u64)> = inner
+            .trust
+            .lock()
+            .unwrap()
+            .retiring
+            .iter()
+            .filter_map(|(old, r)| Some((old.parse().ok()?, r.until)))
+            .collect();
+        for (old, until) in retiring {
+            inner.retire_at(old, until);
+        }
         tokio::spawn(accept_loop(inner, invites));
         Ok((agent, rx))
     }
@@ -2911,7 +3000,9 @@ impl Agent {
     /// `profile.json`, or its owner's, changes, checking every `every`: e.g. `proofkin
     /// models allow` run while the agent runs, or the owner's Models dialog, take effect
     /// for peers right away. `executor` runs this agent's own tasks, if it isn't the
-    /// agent's. Also picks up changes to the profile's delegated sign-offs setting.
+    /// agent's. Also picks up changes to the profile's delegated sign-offs setting, and
+    /// while automatic approvals are forbidden (by these files or the enterprise's managed
+    /// settings files, also watched) turns `auto` approve settings into `ask` (#1209).
     pub fn watch_models(
         &self,
         profile: crate::profile::Profile,
@@ -2925,6 +3016,7 @@ impl Agent {
         {
             files.push(root.join(owner).join("profile.json"));
         }
+        files.extend(crate::pulls::peer_approve::managed_settings_paths());
         let modified = |files: &[PathBuf]| -> Vec<Option<std::time::SystemTime>> {
             files
                 .iter()
@@ -2953,6 +3045,9 @@ impl Agent {
                             executor.set_models(models.clone());
                         }
                         agent.set_models(models);
+                        if let Err(e) = agent.forbid_auto_approvals(&fresh) {
+                            eprintln!("could not turn automatic approvals into asking: {e:#}");
+                        }
                     }
                     // Tried again next time (a writer may hold the file for a moment).
                     Err(e) if reported.as_ref() != Some(&now) => {
@@ -3003,27 +3098,84 @@ impl Agent {
         });
     }
 
-    /// Ignores a peer live. Persisting the ignore is up to the caller.
+    /// Ignores a peer live, with the old keys that still worked as it. Persisting the ignore
+    /// is up to the caller.
     pub fn ignore_peer(&self, id: EndpointId) {
-        self.inner.trust.lock().unwrap().ignore(id);
-        if let Some(peer) = self.inner.peers.lock().unwrap().get(&id) {
-            peer.close.notify_one();
+        let ids = {
+            let mut trust = self.inner.trust.lock().unwrap();
+            let mut ids = trust.retiring_for(&id);
+            ids.push(id);
+            trust.ignore(id);
+            ids
+        };
+        let peers = self.inner.peers.lock().unwrap();
+        for id in ids {
+            if let Some(peer) = peers.get(&id) {
+                peer.close.notify_one();
+            }
         }
+    }
+
+    /// Drops the allowlisted peer `id` at once (`proofkin peers revoke`): ignores it live,
+    /// closing its connections, then tells it so; gives what it answered. Persisting the
+    /// ignore is up to the caller.
+    pub async fn revoke_peer(&self, id: EndpointId) -> Result<String> {
+        let saved = self
+            .inner
+            .trust
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|p| (p.id, p.addr()));
+        let (id, addr) = saved.unwrap_or_else(|| (id, EndpointAddr::new(id)));
+        let addr = match self.inner.peers.lock().unwrap().get(&id) {
+            Some(peer) => peer.addr.clone(),
+            None => addr,
+        };
+        self.ignore_peer(id);
+        crate::keys::ask(&self.inner.endpoint, addr, &crate::keys::Request::Dropped)
+            .await?
+            .into_result()
+    }
+
+    /// Marks the peer `id` live as another person's peer, or as its owner's own (see
+    /// [`TrustStore::set_other_person`]). Persisting it is up to the caller.
+    pub fn set_other_person(&self, id: EndpointId, other_person: bool) {
+        self.inner
+            .trust
+            .lock()
+            .unwrap()
+            .set_other_person(id, other_person);
+    }
+
+    /// The warnings of the last day that a requester delegated unusually, newest first
+    /// (see [`crate::unusual`]).
+    pub fn unusual_delegations(&self) -> Vec<crate::unusual::Warning> {
+        self.inner
+            .delegation_watch
+            .as_ref()
+            .map(|watch| watch.lock().unwrap().recent(crate::runs::unix_now()))
+            .unwrap_or_default()
     }
 
     /// Removes a peer (by name or id) from the allowlist and disconnects it.
     /// Returns whether it was on the allowlist.
     pub fn remove_trusted(&self, name_or_id: &str) -> bool {
-        let ids: Vec<EndpointId> = {
+        let (ids, removed) = {
             let mut trust = self.inner.trust.lock().unwrap();
-            let ids = trust
+            let ids: Vec<EndpointId> = trust
                 .peers
                 .iter()
                 .filter(|p| p.name == name_or_id || p.id.to_string() == name_or_id)
                 .map(|p| p.id)
                 .collect();
+            let removed = !ids.is_empty();
+            // The old keys that still worked as them go with them.
+            let mut all: Vec<EndpointId> =
+                ids.iter().flat_map(|id| trust.retiring_for(id)).collect();
+            all.extend(ids);
             trust.remove(name_or_id);
-            ids
+            (all, removed)
         };
         let peers = self.inner.peers.lock().unwrap();
         for id in &ids {
@@ -3031,7 +3183,7 @@ impl Agent {
                 peer.close.notify_one();
             }
         }
-        !ids.is_empty()
+        removed
     }
 
     /// Queues a chat message for every connected, allowlisted peer.
@@ -3893,6 +4045,14 @@ impl Agent {
         let _ = self.inner.events.send(Event::AutomaticMerge { text });
     }
 
+    /// Says in the activity when GitHub's rate limit for `user`'s token on `host` runs low
+    /// or out, once until it resets (see [`crate::github::rate_limit`]).
+    pub(crate) fn report_github_rate(&self, host: &str, user: &str) {
+        if let Some(text) = crate::github::rate_limit::low_notice(host, user) {
+            let _ = self.inner.events.send(Event::GithubRateLow { text });
+        }
+    }
+
     /// Audits a merge hold or release and says it in the activity (#1125).
     pub fn report_merge_hold(
         &self,
@@ -4187,6 +4347,16 @@ async fn accept_loop(inner: Arc<Inner>, invites: Option<crate::invite::Acceptor>
         let invites = invites.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
+            if conn.alpn() == crate::keys::ALPN {
+                // Successor statements and revocations: any key may send them, and what
+                // they change their signatures decide (see `Inner::apply_key_request`).
+                let apply = inner.clone();
+                crate::keys::serve(conn, &inner.key_rate, move |from, request| {
+                    apply.apply_key_request(from, request)
+                })
+                .await;
+                return;
+            }
             if conn.alpn() == crate::invite::ALPN {
                 if let Some(invites) = invites
                     && !inner.controls.is_standby()
@@ -4243,6 +4413,7 @@ fn dial_with(
         let Some(dialing) = Dialing::begin(&inner, id) else {
             return Ok(());
         };
+        inner.present_successors(&addr).await;
         let (conn, send, recv) = async {
             let conn = inner.endpoint.connect(addr, ALPN).await?;
             let (send, recv) = conn.open_bi().await?;
@@ -4668,6 +4839,30 @@ impl Inner {
         }
     }
 
+    /// Tells the owner once a week who used how much of its model accounts (see
+    /// [`crate::peer_usage::UsageBook::weekly_summary`]): it looks every hour.
+    async fn watch_usage_summary(self: Arc<Self>) {
+        let Some(book) = self.peer_usage.clone() else {
+            return;
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            let (book, today) = (book.clone(), crate::peer_usage::today());
+            let summary = tokio::task::spawn_blocking(move || book.weekly_summary(today)).await;
+            match summary {
+                Ok(Ok(Some(text))) => {
+                    let _ = self.events.send(Event::UsageSummary { text });
+                }
+                Ok(Err(e)) => eprintln!("could not sum up peers' usage of this agent: {e:#}"),
+                _ => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+
     fn capabilities(&self) -> Vec<Provider> {
         self.executor
             .as_ref()
@@ -4731,6 +4926,212 @@ impl Inner {
 
     fn is_trusted(&self, id: &EndpointId) -> bool {
         self.trust.lock().unwrap().get(id).is_some()
+    }
+
+    /// Shows the peer at `addr` the successor statements of this agent's earlier keys,
+    /// until it has answered them once since this agent started, so a peer that trusts an
+    /// earlier key moves that trust to this one before they connect (see [`crate::keys`]).
+    async fn present_successors(&self, addr: &EndpointAddr) {
+        if self.key_successors.is_empty()
+            || self.successors_presented.lock().unwrap().contains(&addr.id)
+        {
+            return;
+        }
+        let request = crate::keys::Request::Successors {
+            chain: self.key_successors.clone(),
+        };
+        // A peer that answers, even to refuse, has seen them; one that can't be reached
+        // sees them on a later dial.
+        if crate::keys::ask(&self.endpoint, addr.clone(), &request)
+            .await
+            .is_ok()
+        {
+            self.successors_presented.lock().unwrap().insert(addr.id);
+        }
+    }
+
+    /// Closes the connection of the key `old`, which works as its successor until `until`
+    /// (Unix seconds), when that grace period ends, unless it is trusted again by then (see
+    /// [`TrustStore::get_at`]).
+    fn retire_at(self: &Arc<Self>, old: EndpointId, until: u64) {
+        let wait = Duration::from_secs(until.saturating_sub(crate::runs::unix_now()));
+        let inner = Arc::downgrade(self);
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            if inner.is_trusted(&old) {
+                return;
+            }
+            if let Some(peer) = inner.peers.lock().unwrap().get(&old) {
+                peer.close.notify_one();
+            }
+        });
+    }
+
+    /// Applies what a key request from `from` asks (see [`crate::keys::Request`]) to the
+    /// saved allowlist and the live one; says what it did, or why it refused.
+    fn apply_key_request(
+        self: &Arc<Self>,
+        from: EndpointId,
+        request: crate::keys::Request,
+    ) -> Result<String> {
+        let now = crate::runs::unix_now();
+        match request {
+            crate::keys::Request::Successors { chain } => {
+                // Keys this takes off the allowlist close their connections when their grace
+                // periods end; keys that already worked as another have their timers.
+                let (moved, retired) = self.change_trust(|trust| {
+                    let trusted: Vec<EndpointId> = chain
+                        .iter()
+                        .map(|s| s.old)
+                        .filter(|old| trust.peers.iter().any(|p| p.id == *old))
+                        .collect();
+                    let moved = trust.apply_successors(&chain, now)?;
+                    let retired: Vec<(EndpointId, u64)> = trusted
+                        .into_iter()
+                        .filter_map(|old| Some((old, trust.retiring.get(&old.to_string())?.until)))
+                        .collect();
+                    Ok((moved, retired))
+                })?;
+                let Some(last) = chain.last().filter(|_| !moved.is_empty()) else {
+                    return Ok("nothing to move: this allowlist trusts the new key".to_owned());
+                };
+                for (old, until) in retired {
+                    self.retire_at(old, until);
+                }
+                let old_key = match last.grace_until.saturating_sub(now).div_ceil(3600) {
+                    0 => "its old key no longer works".to_owned(),
+                    1 => "its old key works for 1 more hour".to_owned(),
+                    hours => format!("its old key works for {hours} more hours"),
+                };
+                let _ = self.events.send(Event::PeerKey {
+                    warn: false,
+                    text: format!(
+                        "{} rotated its key: it now connects as {}, with the same grants; \
+                         {old_key}",
+                        moved.join(", "),
+                        last.new.fmt_short(),
+                    ),
+                });
+                Ok(format!("moved {} to the new key", moved.join(", ")))
+            }
+            crate::keys::Request::Revoke { revocation } => {
+                let dropped =
+                    self.change_trust(|trust| trust.apply_revocation(&revocation, now))?;
+                {
+                    let peers = self.peers.lock().unwrap();
+                    for id in &dropped.ids {
+                        if let Some(peer) = peers.get(id) {
+                            peer.close.notify_one();
+                        }
+                    }
+                }
+                let names = if dropped.names.is_empty() {
+                    let ids: Vec<String> = dropped
+                        .ids
+                        .iter()
+                        .map(|id| id.fmt_short().to_string())
+                        .collect();
+                    ids.join(", ")
+                } else {
+                    dropped.names.join(", ")
+                };
+                let _ = self.events.send(Event::PeerKey {
+                    warn: true,
+                    text: format!(
+                        "{names}: its owner revoked its key with their recovery key; it is \
+                         off the allowlist and ignored"
+                    ),
+                });
+                Ok(format!("dropped {names}"))
+            }
+            crate::keys::Request::Dropped => {
+                let name = self
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .get(&from)
+                    .map(|p| p.name.clone());
+                let name = name.ok_or_else(|| anyhow!("not on the allowlist"))?;
+                let _ = self.events.send(Event::PeerKey {
+                    warn: true,
+                    text: format!(
+                        "{name} dropped this agent from its allowlist: it no longer takes this \
+                         agent's connections"
+                    ),
+                });
+                Ok("noted".to_owned())
+            }
+        }
+    }
+
+    /// Makes `change` to the saved allowlist, if this agent has one, and to the live one.
+    /// Gives what the live change gave, or the saved one's when only that succeeded (the
+    /// live allowlist lacks entries saved while it runs).
+    fn change_trust<T>(&self, change: impl Fn(&mut TrustStore) -> Result<T>) -> Result<T> {
+        let saved = self
+            .key_profile
+            .as_ref()
+            .map(|profile| profile.update_trust(&change).map(|(out, _)| out));
+        let live = {
+            let mut trust = self.trust.lock().unwrap();
+            let mut changed = trust.clone();
+            let out = change(&mut changed);
+            if out.is_ok() {
+                *trust = changed;
+            }
+            out
+        };
+        match (live, saved) {
+            (Ok(out), _) | (Err(_), Some(Ok(out))) => Ok(out),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Keeps the recovery key an allowlisted peer's hello tells, the first time it tells
+    /// one (see [`TrustStore::remember_recovery`]), live and in the saved allowlist.
+    fn remember_recovery(&self, id: EndpointId, recovery: EndpointId) {
+        if !self.trust.lock().unwrap().remember_recovery(&id, recovery) {
+            return;
+        }
+        if let Some(profile) = self.key_profile.clone() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = profile.update_trust(|trust| {
+                    trust.remember_recovery(&id, recovery);
+                    Ok(())
+                }) {
+                    eprintln!("could not save a peer's recovery key: {error:#}");
+                }
+            });
+        }
+    }
+
+    /// Warns this agent's owner when the requester `id` (`name`, with its limit of
+    /// `per_hour` tasks an hour) delegates unusually: its tasks an hour, or the `access`
+    /// they use, well above its usual (see [`crate::unusual`]).
+    fn watch_delegation(&self, id: EndpointId, name: &str, access: Access, per_hour: u32) {
+        let Some(watch) = &self.delegation_watch else {
+            return;
+        };
+        let now = crate::runs::unix_now();
+        let warning = watch
+            .lock()
+            .unwrap()
+            .admitted(id, name, now, access, per_hour);
+        if let Some(warning) = warning {
+            let _ = self.events.send(Event::UnusualDelegation {
+                name: warning.name,
+                id,
+                text: warning.text,
+            });
+        }
     }
 
     fn admit_connection(self: &Arc<Self>, id: EndpointId) -> bool {
@@ -5588,15 +5989,23 @@ impl Inner {
         }
     }
 
-    /// Checks the allowlist permission, the shared folder and the hourly quota for
-    /// a task from `id`; returns where and with what access it may run.
-    fn admit_task(&self, id: &EndpointId, task: &LlmTask) -> Result<(TaskContext, Share)> {
-        let (name, can_delegate, per_hour, grant, granted_shares) = {
+    /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
+    /// its owner's accounts for a task from `id`; returns where and with what access it may
+    /// run, watches unusual delegation and counts the task in `run` toward `id`'s usage.
+    fn admit_task(
+        &self,
+        id: &EndpointId,
+        task: &LlmTask,
+        run: &mut TaskRun,
+    ) -> Result<(TaskContext, Share)> {
+        let (entry, name, can_delegate, per_hour, grant, granted_shares) = {
             let trust = self.trust.lock().unwrap();
             let peer = trust
                 .get(id)
                 .ok_or_else(|| anyhow!("not on the allowlist"))?;
             (
+                // An old key that still works as its successor counts as that key.
+                peer.id,
                 peer.name.clone(),
                 peer.can_delegate,
                 peer.tasks_per_hour,
@@ -5721,12 +6130,15 @@ impl Inner {
             bail!("Codex tasks can't use MCP servers; ask for copilot or claude");
         }
         // The model it asks for must be one this agent's owner allows, and its effort a
-        // reasoning effort it allows (team and PR steps cannot select a model).
+        // reasoning effort it allows (team and PR steps cannot select a model). A context
+        // window it doesn't allow isn't refused (the task runs on the largest allowed), but
+        // one that isn't a context window is.
         if task.runs_model() {
             let choice = crate::models::choice(&self.models.lock().unwrap(), task.provider);
             if let Err(error) = choice
                 .pick(task.model.as_deref())
                 .and_then(|_| choice.pick_effort(task.effort.as_deref()))
+                .and_then(|_| choice.pick_context(task.context_window.as_deref()))
             {
                 let why = format!("{} refused the task: {error:#}", self.name);
                 if task.question_only {
@@ -5737,7 +6149,7 @@ impl Inner {
         }
         let now = Instant::now();
         let mut log = self.task_log.lock().unwrap();
-        let recent = log.entry(*id).or_default();
+        let recent = log.entry(entry).or_default();
         while recent
             .front()
             .is_some_and(|t| now.duration_since(*t) > HOUR)
@@ -5750,6 +6162,41 @@ impl Inner {
                 self.name
             );
         }
+        // The caps its owner set on what `id` may use of its accounts (#1212).
+        let counted = match &self.peer_usage {
+            None => None,
+            Some(book) => match book.admit(id, &name, crate::peer_usage::today()) {
+                Ok(Ok(admitted)) => Some(admitted),
+                Ok(Err(reached)) => {
+                    if reached.tell {
+                        let text = format!(
+                            "{name} reached the cap of {} you set on its use of your accounts: \
+                             its tasks are refused until {}",
+                            reached.cap, reached.until
+                        );
+                        let _ = self.events.send(Event::UsageCapReached {
+                            name: name.clone(),
+                            text,
+                        });
+                    }
+                    bail!(
+                        "{} refused the task: {name} reached its cap of {} on {}'s accounts; \
+                         its tasks are taken again {}",
+                        self.name,
+                        reached.cap,
+                        self.name,
+                        reached.until
+                    );
+                }
+                Err(e) => {
+                    eprintln!("could not read what peers used of this agent's accounts: {e:#}");
+                    bail!(
+                        "{} refused the task: it couldn't check {name}'s caps",
+                        self.name
+                    );
+                }
+            },
+        };
         // A deployed agent's own rules: its release must run, it takes work only after its
         // canary (its owner's canary tasks meanwhile), and within its budgets.
         if let Some(deployed) = &self.deployed {
@@ -5763,6 +6210,9 @@ impl Inner {
                 })?;
         }
         recent.push_back(now);
+        run.counted = counted;
+        drop(log);
+        self.watch_delegation(entry, &name, access, per_hour);
         let mut ctx = TaskContext::new(access, share.path.clone());
         ctx.mcp = mcp;
         Ok((ctx, share))
@@ -5783,6 +6233,7 @@ impl Inner {
         let mut run = TaskRun {
             granted: None,
             leftovers: workspace::Leftovers::new(),
+            counted: None,
         };
         let mut stop = None;
         let mut machine_stop = None;
@@ -5881,6 +6332,13 @@ impl Inner {
             .or_else(|| task.lead.as_ref().map(lead::describe));
         entry.model = result.as_ref().ok().and_then(|s| s.model.clone());
         entry.usage = result.as_ref().ok().and_then(|s| s.usage.clone());
+        // A task that ran counts toward its requester's usage; one refused after all doesn't.
+        if let Some(counted) = run.counted.take()
+            && run.granted.is_some()
+            && let Err(e) = counted.finish(entry.usage.as_ref(), entry.duration_ms)
+        {
+            eprintln!("could not record what {from}'s task used of this agent's accounts: {e:#}");
+        }
         // A deployed agent's tasks are its release's, whatever they asked to act as.
         if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok()) {
             entry.agent = Some(pinned.label());
@@ -5991,7 +6449,7 @@ impl Inner {
         if !executor.providers().contains(&task.provider) {
             bail!("{} does not serve {}", self.name, task.provider);
         }
-        let (mut ctx, share) = self.admit_task(id, task)?;
+        let (mut ctx, share) = self.admit_task(id, task, run)?;
         // A lead turn reads, whatever its requester may do in the folder.
         if task.lead.is_some() {
             ctx.access = Access::ReadOnly;
@@ -6107,7 +6565,7 @@ impl Inner {
             .pulls
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't open pull requests", self.name))?;
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         if !share.pull_requests {
             bail!(
                 "folder '{}' on {} doesn't take pull request steps; its owner allows them with: proofkin share pull-requests {}",
@@ -6595,6 +7053,9 @@ impl Inner {
                 Ok(()) = paused.changed() => false,
             };
             poll_after = pulls.poll();
+            if let Some(text) = pulls.rate_notice() {
+                let _ = self.events.send(Event::GithubRateLow { text });
+            }
             let now = match pulls.status(&share.name, opened.number).await {
                 Ok(now) => now,
                 Err(error) => {
@@ -9068,7 +9529,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .team
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't run team plans", self.name))?;
-        let (ctx, share) = self.admit_task(id, task)?;
+        let (ctx, share) = self.admit_task(id, task, run)?;
         // The folder's own team plan, else one its model writes, with this agent's first
         // provider.
         let writer = if share.team.is_some() {
@@ -10028,13 +10489,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
+        // The skill the folder's owner saved goes first among the task's instructions, unless
+        // its step follows skills of its own.
+        let folder_skill = crate::repo_skill::for_task(share, task);
+        let own_prompt = match folder_skill {
+            Some(skill) => skill.prompt(&share.name, &task.prompt),
+            None => task.prompt.clone(),
+        };
         // Conflicts merging the earlier work left come first: the model resolves them, then
         // does the task.
         let task_prompt = if applied.conflicts.is_empty() {
-            task.prompt.clone()
+            own_prompt
         } else {
             crate::evidence::merge_prompt(
-                &task.prompt,
+                &own_prompt,
                 &crate::worktree::conflicts_named(&applied.conflicts),
             )
         };
@@ -10100,6 +10568,10 @@ Your task:
         prompt.exact_effort |= task.question_only && task.effort.is_some();
         prompt.model = choice.pick(task.model.as_deref())?;
         prompt.effort = choice.pick_effort(task.effort.as_deref())?;
+        // The context window too: one this agent's owner doesn't allow runs on the largest
+        // allowed, and the result says so. What it is for the model is the provider's.
+        let (window, mut refused_window) = choice.pick_context(task.context_window.as_deref())?;
+        prompt.context_window = Some(window);
         use crate::retro::{AttemptEnd, Observation};
 
         let routes: &[Route] = pinned.as_ref().map_or(&[], |p| &p.routes);
@@ -10123,9 +10595,10 @@ Your task:
         // The last attempt ended because the model's run stopped, not because checks failed.
         let mut stopped_before = false;
         let mut stopped = None;
-        // The model that did the work, and its effort: the latest attempt's, as its
-        // provider says. What the attempts used, added up.
+        // The model that did the work, its effort and its context window: the latest
+        // attempt's, as its provider says. What the attempts used, added up.
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
+        let mut window_used = None;
         let mut updates = Vec::new();
         let mut resolving_update = false;
         let mut fallback_progress = None;
@@ -10226,6 +10699,14 @@ Your task:
                     prompt.provider = next.provider;
                     prompt.model.clone_from(&next.model);
                     prompt.effort.clone_from(&next.effort);
+                    // The window it asked for, as the next route's provider allows: the
+                    // backend resolves it for the next model.
+                    let next_choice =
+                        crate::models::choice(&self.models.lock().unwrap(), next.provider);
+                    let (window, refused) =
+                        next_choice.pick_context(task.context_window.as_deref())?;
+                    prompt.context_window = Some(window);
+                    refused_window = refused;
                     tried.push(next.clone());
                     prompt.prompt = self
                         .resume_after_stop(
@@ -10292,9 +10773,11 @@ Your task:
                 // A new route's answer must not inherit another model's details.
                 model = None;
                 effort = None;
+                window_used = None;
             }
             model = ran.model.or(model);
             effort = ran.effort.or(effort);
+            window_used = ran.context.or(window_used);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
             reports.push(ran.output);
             // Nothing is committed with conflict markers: an attempt that leaves any fails, and
@@ -10652,18 +11135,24 @@ Your task:
         }
         // Results leave this machine: secrets the model or a check printed stay here.
         output = crate::redact::redact_with_note(&output, &self.name);
-        // The model is named in the signed output, with its reasoning effort, so the
-        // record vouches for them too (older requesters verify it as before: it is part
-        // of the output's hash).
+        // The model is named in the signed output, with its reasoning effort and context
+        // window, so the record vouches for them too (older requesters verify it as
+        // before: it is part of the output's hash).
+        let window_used = crate::models::ContextUsed::with_refused(window_used, refused_window);
         let mut summary = model
             .as_deref()
             .map(|m| {
                 format!(
-                    "**Model** `{m}` ({}){}\n",
+                    "**Model** `{m}` ({}){}{}\n",
                     fallback.as_ref().map_or(task.provider, |f| f.to.provider),
                     effort
                         .as_deref()
                         .map(|e| format!(", {e} reasoning"))
+                        .unwrap_or_default(),
+                    window_used
+                        .as_ref()
+                        .and_then(crate::models::ContextUsed::describe)
+                        .map(|w| format!(", {w}"))
                         .unwrap_or_default()
                 )
             })
@@ -10671,6 +11160,10 @@ Your task:
         summary += &evidence.summary_deferring(defer_to_ci);
         for used in &plain {
             summary += &crate::evidence::context_line(&self.name, used);
+        }
+        // The skill its owner saved for the folder, by its hash, when the task followed it.
+        if let Some(skill) = folder_skill {
+            summary += &skill.summary_line(&share.name);
         }
         // Last, the Microsoft 365 changes its model made, each signed off by the owner.
         summary += &changes_made(&workiq_sessions);
@@ -10695,8 +11188,9 @@ Your task:
             evidence,
             patch,
             stopped: stopped.map(|why| clean_stop_reason(&why)),
-            // Results name the model with its effort: every version shows it as it is.
-            model: crate::models::with_effort(model, effort.as_deref()),
+            // Results name the model with its effort and context window: every version
+            // shows it as it is.
+            model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
             fallback,
             usage,
         })
@@ -10840,6 +11334,30 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
                 .filter(effort_ok)
                 .map(|e| e.to_ascii_lowercase())
                 .filter(|e| efforts.is_empty() || efforts.contains(e));
+            // Its context windows: known names only, `default` always among them.
+            let mut contexts: Vec<String> = Vec::new();
+            for context in choice
+                .contexts
+                .iter()
+                .filter(|c| crate::models::is_context(c))
+            {
+                let context = context.trim().to_ascii_lowercase();
+                if !contexts.contains(&context) {
+                    contexts.push(context);
+                }
+            }
+            if !contexts.is_empty() && !contexts.iter().any(|c| c == "default") {
+                contexts.push("default".to_owned());
+            }
+            if contexts.len() == crate::models::CONTEXTS.len() {
+                contexts.clear();
+            }
+            contexts.sort_by_key(|c| crate::models::CONTEXTS.iter().position(|x| x == c));
+            let context = choice
+                .context
+                .filter(|c| crate::models::is_context(c))
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| contexts.is_empty() || contexts.contains(c));
             (
                 provider,
                 crate::models::ModelChoice {
@@ -10847,6 +11365,8 @@ fn clean_models(models: crate::models::Models) -> crate::models::Models {
                     allowed,
                     effort,
                     efforts,
+                    context,
+                    contexts,
                 },
             )
         })
@@ -10945,6 +11465,7 @@ async fn run_connection(
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
         reviews: inner.reviews_for(&peer_id),
+        recovery: inner.recovery,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -10979,6 +11500,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         reviews,
+        recovery,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -10992,6 +11514,9 @@ async fn run_connection(
         .get(&peer_id)
         .map(|p| p.name.clone())
         .unwrap_or(announced);
+    if let Some(recovery) = recovery {
+        inner.remember_recovery(peer_id, recovery);
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let close = Arc::new(Notify::new());
@@ -11704,6 +12229,7 @@ mod tests {
             pull_request_checks: Vec::new(),
             ci_checks: ci_checks.iter().map(|name| (*name).to_owned()).collect(),
             review_from: Vec::new(),
+            skill: None,
         }
     }
 

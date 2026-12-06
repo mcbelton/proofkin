@@ -82,6 +82,11 @@ pub enum Message {
         /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
+        /// The sender's owner's recovery key: a revocation it signs drops the sender's key
+        /// on the receiver (see [`crate::keys::Revocation`]). The receiver keeps the first
+        /// one a peer tells it. Absent when its owner made none, and on older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<iroh::EndpointId>,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -2266,6 +2271,7 @@ mod tests {
                 allowed: vec!["claude-sonnet-5.5".into(), "claude-opus-5.5".into()],
                 effort: Some("max".into()),
                 efforts: vec!["high".into(), "max".into()],
+                ..Default::default()
             },
         );
         let offers = crate::models::Offers::from([(
@@ -2298,6 +2304,7 @@ mod tests {
             lead_turns: true,
             check_runs: true,
             reviews: Vec::new(),
+            recovery: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
