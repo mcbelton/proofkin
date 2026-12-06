@@ -467,6 +467,11 @@ pub struct ProfileConfig {
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
     pub plan_checks: PlanChecks,
+    /// Keep work off this machine (`proofkin machine work off`): no squad, `#any` or
+    /// fallback step of this boss's plans goes to an agent on the boss's own machine, even
+    /// when no member elsewhere can run it; such a step waits and says why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_off: bool,
     /// Set for a digital worker: the profile whose accounts it runs on (see
     /// [`Profile::account_profile`]). It has no sign-ins of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +538,10 @@ pub struct ProfileConfig {
     /// profile's own (`proofkin ui github-users add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_github_accounts: Vec<String>,
+    /// The private Dev Tunnel the agent set up to reach its web UI from other devices, and
+    /// whether it hosts it (`proofkin ui tunnel`, see [`crate::ui::tunnel`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_tunnel: Option<UiTunnel>,
     /// This agent's limits on starting work: its memory and disk floors, processor
     /// ceiling and the machine's task budget (`proofkin agent limits`).
     #[serde(
@@ -540,6 +549,18 @@ pub struct ProfileConfig {
         skip_serializing_if = "crate::protocol::ResourceLimits::is_empty"
     )]
     pub limits: crate::protocol::ResourceLimits,
+}
+
+/// A private Dev Tunnel to the web UI (see [`crate::ui::tunnel`]): its ID, the host name it
+/// is reached at (allowed for the web UI with a GitHub sign-in), the local port it forwards,
+/// and whether the agent hosts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiTunnel {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub on: bool,
 }
 
 /// Held while an agent runs with a profile, so a profile runs in one agent at a
@@ -927,6 +948,15 @@ impl Profile {
         profile.write_config()
     }
 
+    /// Keeps work off this machine, or lets it run here again (see
+    /// [`ProfileConfig::work_off`]).
+    pub fn set_work_off(&self, off: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.work_off = off;
+        profile.write_config()
+    }
+
     /// Lets the web UI answer requests for `host` too (see [`crate::ui::hosts`]), where tabs
     /// sign in with GitHub, or with the link alone if `link_only`: the host as saved, and
     /// what changed.
@@ -984,6 +1014,27 @@ impl Profile {
             .config
             .ui_hosts_link_only
             .retain(|kept| !kept.eq_ignore_ascii_case(host));
+        profile.write_config()?;
+        Ok(true)
+    }
+
+    /// Saves (or with `None` forgets) the Dev Tunnel the agent set up for its web UI.
+    pub fn set_ui_tunnel(&self, tunnel: Option<UiTunnel>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.ui_tunnel = tunnel;
+        profile.write_config()
+    }
+
+    /// Whether the agent hosts its Dev Tunnel, also when it starts again: false if no tunnel
+    /// is set up.
+    pub fn set_ui_tunnel_on(&self, on: bool) -> Result<bool> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let Some(tunnel) = profile.config.ui_tunnel.as_mut() else {
+            return Ok(false);
+        };
+        tunnel.on = on;
         profile.write_config()?;
         Ok(true)
     }

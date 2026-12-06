@@ -37,6 +37,7 @@
   <script src="/factory.js?v={{version}}" defer></script>
   <script src="/factory-share.js?v={{version}}" defer></script>
   <script src="/connect.js?v={{version}}" defer></script>
+  <script src="/tunnel.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
 </head>
@@ -566,6 +567,13 @@
             <p class="muted small setting-what" id="plan-auto-resume-hint">Automatically resume runs that stopped because a machine or service failed, not because of problems in the work.</p>
             <p class="form-error" id="plan-auto-resume-error" role="alert"></p>
           </section>
+          <section class="card setting" aria-labelledby="setting-work-off-h" data-setting="work-off">
+            <div class="card-head"><h3 id="setting-work-off-h">Keep work off this machine</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-work-off" aria-describedby="plan-work-off-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-work-off-hint">Off by default. When on, no squad, #any or fallback step goes to an agent on this machine, even when no other member can run it: such a step waits and says why. Steps that name a peer here still run here.</p>
+            <p class="form-error" id="plan-work-off-error" role="alert"></p>
+          </section>
           <section class="card setting" aria-labelledby="setting-delegate-h" data-setting="delegate">
             <div class="card-head"><h3 id="setting-delegate-h">Delegated sign-offs</h3></div>
             <div class="setting-about"></div>
@@ -771,6 +779,12 @@
             <div class="setting-about"></div>
             <p class="muted small">At a host added without <code>--no-github-sign-in</code>, a tab signs in with GitHub as this profile's own account or one you allow. Set the GitHub app with <code>proofkin ui github-app CLIENT_ID --profile {{profile}}</code>, and allow another account with <code>proofkin ui github-users add LOGIN --profile {{profile}}</code>.</p>
           </section>
+                      <section class="card setting" aria-labelledby="setting-tunnel-h" data-setting="tunnel">
+                        <div class="card-head"><h3 id="setting-tunnel-h">Remote access (Dev Tunnel)</h3></div>
+                        <div class="setting-about"></div>
+                        <div id="tunnel"></div>
+                        <p class="form-error" id="tunnel-error" role="alert"></p>
+                      </section>
         </section>
         <section class="settings-section" id="settings-tools" aria-labelledby="settings-tools-h">
           <h2 id="settings-tools-h" tabindex="-1">Tools and MCP servers</h2>
@@ -1752,6 +1766,25 @@
         <div class="dialog-actions">
           <button type="button" class="btn" id="resume-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="resume-submit">Resume run</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="move-dialog" aria-labelledby="move-h" aria-describedby="move-intro">
+    <form method="dialog" id="move-form" novalidate>
+      <h2 id="move-h">Move step</h2>
+      <p class="muted small" id="move-intro">Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.</p>
+      <label class="field">
+        <span>Move to</span>
+        <select id="move-to" aria-describedby="move-hint"></select>
+        <span class="muted small" id="move-hint">Connected peers and squads. Proofkin checks that the one you pick offers the folder, its checks, the provider and access.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="move-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="move-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="move-submit">Move step</button>
         </div>
       </div>
     </form>
