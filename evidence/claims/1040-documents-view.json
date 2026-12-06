@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-VIEW-1040",
+      "area": "ui",
+      "claim": "The Documents view (issue #1040) shows a folder's Markdown documents (README.md, then spec/, design/, review/ and docs/) with a tree, search and a table of contents. The documents come from a run's result (the documents its steps' patches created), from a folder this agent shares (read only, no symbolic links) or from a linked repository at a branch or a pull request's head, read through GitHub with the profile's account. POST /api/documents needs the token. It answers the address of a sandbox and the documents' paths, never their text. The sandbox is like the previews': an opaque origin (no allow-same-origin) with no network, under crate::docs::DOCS_CSP, both on its page and on the reader's files under /docs-sandbox/, which serves nothing else. In its page the documents are inert JSON data. The page shows it in a frame sandboxed the same way.",
+      "tests": [
+        "ui::the_documents_view_lists_a_design_packages_documents_and_serves_them_in_the_sandbox",
+        "lib::docs::a_folders_documents_are_its_markdown_in_the_documented_folders_without_links",
+        "lib::docs::a_runs_documents_are_the_markdown_its_patches_create",
+        "lib::docs::the_sandbox_page_holds_the_documents_as_inert_data_under_a_strict_policy",
+        "lib::docs::a_linked_repositorys_documents_are_read_at_a_branch_or_a_pull_requests_head",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    },
+    {
+      "id": "UI-DOCUMENTS-DIAGRAMS-1040",
+      "area": "ui",
+      "claim": "In the Documents view's sandbox (ui/docs-reader.js, issue #1040), Markdown is drawn with ui/markdown.js, so markup in a document stays text and its links become text. Each Mermaid block becomes a diagram figure: its title, a description and its source for screen readers, and Open large (zoom with + - 0), Copy SVG and Copy Mermaid source. The vendored, pinned Mermaid (vendor/mermaid, with its license) draws it with securityLevel strict, and its SVG is cleaned again of scripts, event handlers, frames, media and links out. A block that doesn't parse shows Mermaid's error and its source. Without Mermaid in the build, each diagram says so and shows its source. The reader's code makes no requests, sends no messages and reaches no other window.",
+      "tests": [
+        "ui::the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox",
+        "ui::task_text_shows_as_markdown_and_markup_stays_text"
+      ]
+    },
+    {
+      "id": "DESIGN-USE-CASE-DIAGRAMS-1040",
+      "area": "design",
+      "claim": "design:arch accepts a use case diagram written as a Mermaid flowchart with actors: nodes of class actor (M[Member]:::actor or class M actor), each of which must be linked to a use case. A use case diagram doesn't count as the workflows' activity diagram, and the check's note counts use case diagrams. When someone writes usecaseDiagram, or puts another kind of diagram or a flowchart without actors under a 'Use case diagram' heading, the check says how to write one. The design starter has an example, and the architecture-design skill explains how.",
+      "tests": [
+        "lib::design::design_checks_accept_a_use_case_diagram_drawn_as_a_flowchart_with_actors",
+        "lib::design::a_complete_design_package_passes_every_check"
+      ]
+    }
+  ]
+}

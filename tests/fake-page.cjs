@@ -84,6 +84,15 @@ class Element extends Node {
   get children() {
     return this.childNodes.filter((c) => c instanceof Element);
   }
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+  get lastChild() {
+    return this.childNodes.at(-1) ?? null;
+  }
+  getAttributeNames() {
+    return [...this.attrs.keys()];
+  }
   get nextElementSibling() {
     const siblings = this.parentNode?.children ?? [];
     return siblings[siblings.indexOf(this) + 1] ?? null;
