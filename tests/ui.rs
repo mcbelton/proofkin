@@ -12659,6 +12659,26 @@ fn peers_are_grouped_by_machine_with_its_resources_budget_and_warnings() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A connected peer whose folder's Rust toolchain will fail its Cargo checks shows a warning
+/// chip for that folder in its words ("app: Rust 1.93.1, needs 1.94: its clippy and test
+/// checks will fail"), as text, with where its owner finds the fix; a peer that reports none
+/// shows nothing (tests/peer-toolchain.test.cjs, run in node).
+#[test]
+fn a_peer_whose_rust_will_fail_a_folders_checks_shows_a_warning_chip() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-toolchain.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .output()
+        .expect("node must be installed to run the peer toolchain tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Machine limits dialog shows the limits a controlled peer reports exactly, sends them
 /// back with each empty field at its default, and names a field that is wrong (a ceiling
 /// outside 1 to 100%, a budget under one task) without sending anything

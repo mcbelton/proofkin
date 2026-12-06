@@ -162,7 +162,17 @@ the step (`Pull request #12 was merged: <url>`).
 ## A worker that can't build
 
 **Symptoms.** On one worker, `clippy` fails within seconds, or tests time out (`timed out
-after 1800s`), while the same commit's CI is green.
+after 1800s`), while the same commit's CI is green. Or the boss says so before a step runs:
+
+- **Peers** shows a warning chip on the worker, such as
+  `app: Rust 1.93.1, needs 1.94: its clippy and test checks will fail`, or
+  `app: Rust 1.94.0 without clippy: its clippy check will fail`;
+- the plan check warns `verify=clippy will fail on worker's 'app': …`;
+- a squad or `#any` step's progress says `worker skipped in 'app': …` and the step went to
+  another member.
+
+The agent measures this at start, when the folder's checks change, and at most hourly, so
+a fix shows within the hour; restart the agent to see it at once.
 
 **Cause.** The worker builds with the Rust toolchain rustup picks in its folders:
 
@@ -176,6 +186,15 @@ which may be an old pinned version or another target. `rustup update stable` upd
 `stable` toolchain but doesn't change the default.
 
 **Diagnose.** On the worker's machine, as the user that runs the agent:
+
+```powershell
+proofkin doctor --profile worker
+```
+
+For each folder whose checks run Cargo, its `rust <folder>` and `rust <folder> worktrees`
+lines name the toolchain, where it comes from, `rustc`'s version against the repository's
+`rust-version`, whether `clippy` and `rustfmt` are installed when a check uses them, and
+the fix for what is wrong. It changes nothing. By hand, the same question is:
 
 ```powershell
 cd $HOME/.proofkin-repos/worker/app;   rustup show active-toolchain

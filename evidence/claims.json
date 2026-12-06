@@ -4409,6 +4409,35 @@
         "lib::plan::the_plan_check_warns_when_more_steps_can_run_at_once_on_a_machine_than_its_budget",
         "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings"
       ]
+    },
+    {
+      "id": "DOCTOR-RUST-1",
+      "area": "install",
+      "claim": "proofkin doctor --profile P checks each of the profile's shared folders whose checks run Cargo, in the folder and, for a folder shared with worktrees, in the profile's worktree root (~/.proofkin-worktrees/<profile>). It asks rustup show active-toolchain and rustc --version there and reports the toolchain, where it comes from (the default, a directory override, RUSTUP_TOOLCHAIN or a rust-toolchain.toml), rustc's version against the repository's rust-version (the package's, else the workspace's) or that it has none to compare with, and whether clippy and rustfmt are installed when a check uses them; each problem names its fix (rustup update stable, rustup override set stable --path <folder>, RUSTUP_TOOLCHAIN where the agent starts, rustup component add <component> --toolchain <toolchain>). With no override in the worktree root, worktrees use the repository's toolchain file. Folders whose checks don't run Cargo are not asked about. It only asks: rustup runs with RUSTUP_AUTO_INSTALL=0 and nothing on the machine changes (issue #989).",
+      "tests": [
+        "lib::setup::doctor_says_a_default_toolchain_older_than_rust_version_and_how_to_update_it",
+        "lib::setup::doctor_names_a_directory_override_on_the_worktree_root_and_how_to_change_it",
+        "lib::setup::doctor_says_when_rustup_toolchain_picks_an_old_toolchain_and_where_to_change_it",
+        "lib::setup::rustup_reasons_are_read_as_the_default_an_override_the_environment_or_a_file",
+        "lib::setup::doctor_names_a_missing_clippy_and_the_command_that_adds_it",
+        "lib::setup::without_a_rust_version_doctor_reports_the_toolchain_and_compares_nothing",
+        "lib::setup::worktrees_without_an_override_use_the_repositorys_toolchain_file"
+      ]
+    },
+    {
+      "id": "DOCTOR-RUST-2",
+      "area": "shared folders",
+      "claim": "A serving agent measures the Rust toolchain of each shared folder whose checks run Cargo as doctor does, where the checks run (the profile's worktree root for a folder shared with worktrees, unless it isn't made yet or uses the repository's toolchain file), at start, when the folder's path, checks or worktrees change, and at most hourly, and tells its peers in the folder's share info: the rustc version, where it comes from (default, directory override, RUSTUP_TOOLCHAIN, toolchain file), the rust-version, whether it meets it, the missing components and the Cargo checks that will fail. Versions and sources only, never paths or the toolchain's name. The field is optional: older peers still read the share info, a newer agent's unknown source reads as unknown, and older agents send none. The boss's Peers list shows a warning chip for such a folder in plain words (\"app: Rust 1.93.1, needs 1.94: its clippy and test checks will fail\"), as text, with where its owner finds the fix. The plan check warns on a step whose verify= names a Cargo check that will fail on every peer that can run it. #any and squad steps go to a member whose toolchain in the step's folder can pass while one can, and the step's progress names the member skipped and why; a missing component counts only for the step's own checks (issue #989).",
+      "tests": [
+        "lib::setup::peers_learn_a_shares_toolchain_where_its_checks_run_without_paths",
+        "lib::setup::a_missing_clippy_fails_only_the_checks_that_use_it",
+        "lib::setup::a_shares_toolchain_is_measured_at_start_then_hourly_or_when_its_checks_change",
+        "lib::protocol::a_shares_toolchain_keeps_older_peers_working_and_says_what_will_fail",
+        "lib::plan::squad_steps_prefer_members_whose_rust_meets_the_folders_rust_version",
+        "lib::plan::the_plan_check_warns_when_a_steps_cargo_checks_will_fail_wherever_it_can_run",
+        "agents::peers_learn_a_cargo_folders_toolchain_without_its_paths",
+        "ui::a_peer_whose_rust_will_fail_a_folders_checks_shows_a_warning_chip"
+      ]
     }
   ]
 }

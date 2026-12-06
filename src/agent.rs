@@ -276,6 +276,8 @@ const MACHINE_LOAD_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the agent looks whether its disk is short enough to remove build caches.
 const CACHE_CLEAN_INTERVAL: Duration = Duration::from_secs(30);
 const HOUR: Duration = Duration::from_secs(3600);
+/// How often the agent looks whether a shared folder's toolchain is due to be measured again.
+const TOOLCHAIN_POLL: Duration = Duration::from_secs(60);
 /// How long a dropped peer may take to reconnect before `PeerDisconnected` is reported.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 /// The longest wait for a peer that is reconnecting (see [`Agent::settle_peers`]), and
@@ -394,6 +396,9 @@ pub struct AgentConfig {
     /// The stand-in its allowlisted peers ask in peer chat with `/ask-standin <question>`
     /// (see [`crate::standin::peers::InChat`]). None: such a message is only chat.
     pub standin: Option<Arc<crate::standin::peers::InChat>>,
+    /// Measures the Rust toolchain of shared folders whose checks run Cargo, told to peers
+    /// in their share info (see [`crate::setup::share_toolchain`]). None: it tells none.
+    pub rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
 }
 
 impl AgentConfig {
@@ -436,6 +441,7 @@ impl AgentConfig {
             deployed: None,
             publisher: None,
             standin: None,
+            rust_tools: None,
         }
     }
 }
@@ -483,6 +489,11 @@ pub enum Event {
     /// A peer's models, or the ones its account offers, changed (see
     /// [`PeerInfo::models`] and [`PeerInfo::offers`]).
     PeerModels {
+        id: EndpointId,
+    },
+    /// A peer's shared folders changed, or what it measured of them, such as a folder's
+    /// Rust toolchain (see [`PeerInfo::shares`]).
+    PeerShares {
         id: EndpointId,
     },
     /// This agent's models, or the ones its accounts offer, changed (see
@@ -1528,6 +1539,11 @@ struct Inner {
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
     repos_path: Option<PathBuf>,
+    /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
+    rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
+    toolchains: Mutex<crate::setup::Toolchains>,
+    /// Wakes [`Inner::watch_toolchains`] when the shared folders change.
+    shares_changed: Notify,
     owner: Option<String>,
     role: Option<String>,
     /// Its providers' models, as now set (see [`Agent::set_models`]).
@@ -1708,6 +1724,9 @@ impl Agent {
             audit: config.audit,
             shares: Mutex::new(config.shares),
             repos_path: config.repos_path,
+            rust_tools: config.rust_tools,
+            toolchains: Mutex::default(),
+            shares_changed: Notify::new(),
             owner: config.owner,
             role: config.role,
             models: Mutex::new(config.models),
@@ -1752,6 +1771,9 @@ impl Agent {
         }
         if inner.upgrades.managed() {
             tokio::spawn(inner.clone().watch_peer_upgrades());
+        }
+        if inner.rust_tools.is_some() {
+            tokio::spawn(inner.clone().watch_toolchains());
         }
         let agent = Self {
             inner: inner.clone(),
@@ -1973,13 +1995,8 @@ impl Agent {
         self.inner.update_slots(|_| {
             *self.inner.shares.lock().unwrap() = shares;
         });
-        let ids: Vec<EndpointId> = self.inner.peers.lock().unwrap().keys().copied().collect();
-        for id in ids {
-            let shares = self.inner.shares_for(&id);
-            if let Some(handle) = self.inner.peers.lock().unwrap().get(&id) {
-                let _ = handle.tx.send(Message::Shares { shares });
-            }
-        }
+        self.inner.shares_changed.notify_one();
+        self.inner.send_shares();
     }
 
     /// Reloads the shared folders from `path` (the built-in data folder is at `data`)
@@ -3670,10 +3687,72 @@ impl Inner {
                 None
             })
             .unwrap_or_default();
-        self.shares
-            .lock()
-            .unwrap()
-            .visible_with_repos(&p.shares, p.access, &repos.repos)
+        let mut shares =
+            self.shares
+                .lock()
+                .unwrap()
+                .visible_with_repos(&p.shares, p.access, &repos.repos);
+        drop(trust);
+        let toolchains = self.toolchains.lock().unwrap();
+        for share in &mut shares {
+            share.toolchain = toolchains.get(&share.name).cloned();
+        }
+        shares
+    }
+
+    /// Tells each connected peer the folders it may now use.
+    fn send_shares(&self) {
+        let ids: Vec<EndpointId> = self.peers.lock().unwrap().keys().copied().collect();
+        for id in ids {
+            let shares = self.shares_for(&id);
+            if let Some(handle) = self.peers.lock().unwrap().get(&id) {
+                let _ = handle.tx.send(Message::Shares { shares });
+            }
+        }
+    }
+
+    /// Measures the Rust toolchain of each shared folder whose checks run Cargo: at start,
+    /// when the folder's path, checks or worktrees change, and at most every
+    /// [`crate::setup::TOOLCHAIN_EVERY`]. Peers learn what changed with their shares.
+    async fn watch_toolchains(self: Arc<Self>) {
+        let Some(tools) = self.rust_tools.clone() else {
+            return;
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            let shares = self.shares.lock().unwrap().shares.clone();
+            let due = self.toolchains.lock().unwrap().due(&shares, Instant::now());
+            if !due.is_empty() {
+                let (tools, root) = (tools.clone(), self.worktrees_dir.clone());
+                let measured = tokio::task::spawn_blocking(move || {
+                    due.into_iter()
+                        .map(|share| {
+                            let toolchain = crate::setup::share_toolchain(&*tools, &share, &root);
+                            (share, toolchain)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                let now = Instant::now();
+                let changed = {
+                    let mut toolchains = self.toolchains.lock().unwrap();
+                    measured
+                        .into_iter()
+                        .fold(false, |changed, (share, toolchain)| {
+                            toolchains.record(&share, now, toolchain) || changed
+                        })
+                };
+                if changed {
+                    self.send_shares();
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
+                _ = self.shares_changed.notified() => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
     }
 
     fn capabilities(&self) -> Vec<Provider> {
@@ -9490,8 +9569,10 @@ async fn run_connection(
                 Message::Shares { shares } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
+                        && handle.shares != shares
                     {
                         handle.shares = shares;
+                        let _ = inner.events.send(Event::PeerShares { id: peer_id });
                     }
                 }
                 Message::Models { models, offers } => {

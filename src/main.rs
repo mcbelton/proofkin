@@ -258,9 +258,14 @@ examples:
         registry: Option<String>,
     },
     /// Check this machine for everything agents need (CLIs, bridge, internet relay, profiles).
+    /// With --profile, also the Rust toolchain of its folders whose checks run Cargo.
     Doctor {
         #[command(flatten)]
         bridge: BridgeArg,
+        /// Also check the Rust toolchain rustup picks for this profile's shared folders and
+        /// task worktrees, where their checks run Cargo (version, clippy, rustfmt).
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Show the tasks peers ran on a profile's agents (who, provider, access, outcome).
     /// Prompts are not stored, only their SHA-256 and length.
@@ -3292,8 +3297,8 @@ async fn main() -> Result<ExitCode> {
             );
             Ok(())
         }
-        Some(Command::Doctor { bridge }) => {
-            if !proofkin::setup::doctor(&bridge.path()).await? {
+        Some(Command::Doctor { bridge, profile }) => {
+            if !proofkin::setup::doctor(&bridge.path(), profile.as_deref()).await? {
                 std::process::exit(1);
             }
             Ok(())
@@ -8297,6 +8302,8 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.task_checks = std::env::current_exe().ok();
             // And Work IQ to its owner's tasks that ask for a folder's `workiq` server.
             config.workiq_gateway = Some(proofkin::workiq::gateway::Gateway::new(profile.clone()));
+            // Peers learn the Rust toolchain of its folders whose checks run Cargo.
+            config.rust_tools = Some(Arc::new(proofkin::setup::SystemRust));
         }
         if profile.config.owner.is_none() {
             let (invites, activity) = proofkin::invite::Acceptor::new(profile.clone());
@@ -8604,7 +8611,10 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
                 Event::PeerControl { warn: _, text } => println!("{text}"),
                 Event::MachineNotice { .. } => {}
-                Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::ModelsChanged => {}
+                Event::PeerBusy { .. }
+                | Event::PeerModels { .. }
+                | Event::PeerShares { .. }
+                | Event::ModelsChanged => {}
                 Event::PauseChanged { paused } => println!(
                     "{}",
                     if paused {

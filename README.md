@@ -140,6 +140,7 @@ the peer used the GitHub CLI's sign-in.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
@@ -3106,8 +3107,42 @@ isn't github.com). Other peers don't see it, and unlinked folders don't report a
 The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
 the clone's config. A worker builds in its clone and worktrees with the Rust toolchain
-rustup picks there; if its checks fail while CI is green, see
+rustup picks there. `proofkin doctor --profile <name>` shows it for each folder whose checks
+run Cargo, in the folder and in the profile's worktree root (`~/.proofkin-worktrees/<profile>`,
+for a folder shared with worktrees): the toolchain; where it comes from (the default, a
+directory override, `RUSTUP_TOOLCHAIN` or `rust-toolchain.toml`); `rustc`'s version against
+the repository's `rust-version` (the package's, else the workspace's); and, when a check
+uses them, whether `clippy` and `rustfmt` are installed. A line marked `MISS` ends with its
+fix, such as `rustup update stable`, `rustup override set stable --path <folder>` or
+`rustup component add clippy --toolchain <toolchain>`. Doctor only asks rustup and `rustc`
+(with `RUSTUP_AUTO_INSTALL=0`, so rustup 1.28.1 or later installs nothing) and changes
+nothing; it sees this shell's environment, so a `RUSTUP_TOOLCHAIN` set only where the agent
+starts doesn't show. If its checks fail while CI is green, see
 [A worker that can't build](docs/troubleshooting.md#a-worker-that-cant-build).
+
+The agent measures the same thing for each folder it shares whose checks run Cargo, with
+its own environment, when it starts, when the folder's path, checks or worktrees change,
+and otherwise at most hourly. Its share info (`/peers`) then carries the folder's
+`toolchain`: `rustc`'s version, where the toolchain comes from (`default`,
+`directory_override`, `environment`, `toolchain_file`), the `rust_version` it needs and
+whether it `meets` it, the `missing` components and the checks that will be `failing`;
+versions and sources only, never toolchain names or paths. Older agents send none, and an
+older boss ignores it. The boss uses it three ways:
+
+- **Peers** shows a warning chip on the peer for each such folder, e.g.
+  `app: Rust 1.93.1, needs 1.94: its clippy and test checks will fail`, with a hint that
+  steps checking work there go to another member when one can pass. The chip is text only
+  (built with `textContent`), uses the existing warning badge colours (WCAG AA in both
+  themes) and adds no control, so keyboard use and focus are unchanged.
+- **The plan check warns** (it doesn't block) on a step whose `verify=` names a Cargo check
+  that will fail on every peer that can run it:
+  `verify=clippy will fail on w1's 'app': Rust 1.93.1, needs 1.94: its clippy and test
+  checks will fail; on its machine, proofkin doctor --profile <its profile> names the fix`.
+- **`#any` and squads prefer members whose Rust can pass**: after the machine headroom,
+  they skip a member whose toolchain is older than `rust-version`, doesn't answer, or will
+  fail one of the step's checks, and the step's progress says why
+  (`w1 skipped in 'app': Rust 1.93.1, needs 1.94: …`). If every member is held back, the
+  usual order decides.
 
 ```powershell
 gh auth login                                           # once, if you haven't (or github login --new, below)

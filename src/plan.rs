@@ -3339,6 +3339,9 @@ pub fn preflight(
         if let Some(why) = checks_own_work(plan, step, &able, peers, squads, skills) {
             report(Some(step), false, why);
         }
+        if let Some(why) = toolchain_warning(step, &able) {
+            report(Some(step), false, why);
+        }
         // A squad can run the step if any eligible member allows the settings together.
         let model_peers = if able.is_empty() { &candidates } else { &able };
         if !step.runs_model() || model_peers.iter().any(|p| admits_step(p, step)) {
@@ -3596,6 +3599,54 @@ fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> {
     Some(made)
 }
 
+/// The Rust toolchain `peer` measured for the folder `step` runs in, if it told one.
+fn step_toolchain<'a>(
+    step: &Step,
+    peer: &'a PeerInfo,
+) -> Option<&'a crate::protocol::ShareToolchain> {
+    let share = step.share.as_deref()?;
+    peer.shares
+        .iter()
+        .find(|s| s.name == share)?
+        .toolchain
+        .as_ref()
+}
+
+/// The plan check's warning for a step whose `verify=` names a Cargo check that will fail
+/// wherever it can run (`able`): the Rust toolchain of the folder on each of those peers is
+/// too old, doesn't answer or lacks a component the check uses.
+fn toolchain_warning(step: &Step, able: &[&PeerInfo]) -> Option<String> {
+    let share = step.share.as_deref()?;
+    if step.checks.is_empty() || able.is_empty() {
+        return None;
+    }
+    let failing = able
+        .iter()
+        .map(|peer| {
+            let toolchain = step_toolchain(step, peer)?;
+            if !toolchain.failing.iter().any(|c| step.checks.contains(c)) {
+                return None;
+            }
+            Some(format!(
+                "{}'s '{share}': {}",
+                peer.name,
+                toolchain.warning()?
+            ))
+        })
+        .collect::<Option<Vec<String>>>()?;
+    let (on, machines) = if failing.len() == 1 {
+        ("on", "its machine")
+    } else {
+        ("on every peer that can run it:", "their machines")
+    };
+    Some(format!(
+        "verify={} will fail {on} {}; on {machines}, proofkin doctor --profile <its profile> \
+         names the fix",
+        step.checks.join(","),
+        failing.join("; ")
+    ))
+}
+
 /// The plan check's warning for a step that checks the work of the step it applies
 /// (`apply=`) on the peer that made it: both name the same peer, or only one member of its
 /// squad can run it (of those in `able`, the ones it would go to), and that member can run
@@ -3788,6 +3839,26 @@ fn choose_peer_with(
                     .into_iter()
                     .map(|(name, why)| format!("{name} skipped: {why}"))
                     .collect();
+            }
+            // Not where the folder's Rust fails its checks, if another member's can pass them.
+            let behind: Vec<(String, String)> = pool
+                .iter()
+                .filter_map(|p| {
+                    let toolchain = step_toolchain(step, p)?;
+                    if !toolchain.holds_back(&step.checks) {
+                        return None;
+                    }
+                    Some((p.name.clone(), toolchain.warning()?))
+                })
+                .collect();
+            if !behind.is_empty() && behind.len() < pool.len() {
+                let share = step.share.as_deref().unwrap_or_default();
+                pool.retain(|p| !behind.iter().any(|(name, _)| name == &p.name));
+                skipped.extend(
+                    behind
+                        .into_iter()
+                        .map(|(name, why)| format!("{name} skipped in '{share}': {why}")),
+                );
             }
             let best = pick_member(step, &pool, busy, pending_by_machine, history);
             let blocked: Vec<_> = online.iter().filter_map(|peer| peer.pause()).collect();
@@ -8832,6 +8903,7 @@ send after ok @workiq apply=work",
             pull_requests: false,
             pull_request_takeover: false,
             pull_request_approval: false,
+            toolchain: None,
         };
         let peer = |name: &str, shares: Vec<ShareInfo>| PeerInfo {
             name: name.into(),
@@ -10717,6 +10789,138 @@ p after a pr @bob:app {option}"
         );
     }
 
+    /// The Rust toolchain a peer reports for a folder: `rustc` 1.93.1 where the folder needs
+    /// 1.94 (`meets` false, all its Cargo checks `failing`), or without `missing`.
+    fn rust_toolchain(
+        meets: Option<bool>,
+        missing: &[&str],
+        failing: &[&str],
+    ) -> crate::protocol::ShareToolchain {
+        crate::protocol::ShareToolchain {
+            rustc: Some("1.93.1".into()),
+            source: crate::protocol::ToolchainOrigin::Default,
+            rust_version: meets.map(|_| "1.94".into()),
+            meets,
+            missing: missing.iter().map(|m| m.to_string()).collect(),
+            failing: failing.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// A squad or `#any` step goes to a member whose Rust in the step's folder can pass its
+    /// checks while one can, and its progress says which member it skipped and why; a
+    /// missing component only counts for the step's own checks, and when no member's
+    /// toolchain can pass, one still runs it.
+    #[test]
+    fn squad_steps_prefer_members_whose_rust_meets_the_folders_rust_version() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        peers[1].shares[0].toolchain = Some(crate::protocol::ShareToolchain {
+            rustc: Some("1.95.0".into()),
+            meets: Some(true),
+            ..Default::default()
+        });
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let pick =
+            |peers: &[PeerInfo], text: &str| learned(&parse(text), peers, &squads, &history, &[]);
+
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1, needs 1.94: its lint and test \
+                     checks will fail"
+                        .into()
+                )
+            )
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app check it").0,
+            "w2",
+            "a model in the folder may build it too"
+        );
+        assert_eq!(
+            pick(&peers, "work #any:web verify=test check it"),
+            ("w1".into(), None),
+            "web's toolchain isn't known"
+        );
+
+        // A missing clippy holds a member back only from steps that run the checks it fails.
+        peers[0].shares[0].toolchain = Some(rust_toolchain(None, &["clippy"], &["lint"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=test check it"),
+            ("w1".into(), None)
+        );
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint,test check it"),
+            (
+                "w2".into(),
+                Some(
+                    "on w2: w1 skipped in 'app': Rust 1.93.1 without clippy: its lint check \
+                     will fail"
+                        .into()
+                )
+            )
+        );
+
+        // With no member that can pass, the usual order decides (the plan check warned).
+        peers[1].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            pick(&peers, "work #any:app verify=lint check it"),
+            ("w1".into(), None)
+        );
+    }
+
+    /// The plan check warns on a step whose `verify=` names a Cargo check that will fail on
+    /// every peer that can run it, with what each reports and where the fix is; not when a
+    /// member can pass it, the step's checks aren't the failing ones, or it checks nothing.
+    #[test]
+    fn the_plan_check_warns_when_a_steps_cargo_checks_will_fail_wherever_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |peers: &[PeerInfo], text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("will fail"))
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].shares[0].toolchain = Some(rust_toolchain(Some(false), &[], &["lint", "test"]));
+        assert_eq!(
+            warned(&peers, "work @w1:app verify=test check it"),
+            [
+                "W work: verify=test will fail on w1's 'app': Rust 1.93.1, needs 1.94: its lint \
+                 and test checks will fail; on its machine, proofkin doctor --profile \
+                 <its profile> names the fix"
+            ]
+        );
+        let any = "work #any:app verify=test check it";
+        assert!(warned(&peers, any).is_empty(), "w2 can pass it");
+        assert!(warned(&peers, "work @w1:app check it").is_empty());
+        assert!(warned(&peers, "work @w1:web verify=test check it").is_empty());
+
+        peers[1].shares[0].toolchain = Some(rust_toolchain(None, &["clippy"], &["lint"]));
+        assert!(warned(&peers, any).is_empty(), "w2's test passes");
+        assert_eq!(
+            warned(&peers, "work #any:app verify=lint check it"),
+            [
+                "W work: verify=lint will fail on every peer that can run it: w1's 'app': Rust \
+                 1.93.1, needs 1.94: its lint and test checks will fail; w2's 'app': Rust 1.93.1 \
+                 without clippy: its lint check will fail; on their machines, proofkin doctor \
+                 --profile <its profile> names the fix"
+            ]
+        );
+    }
+
     /// A squad or `#any` step never goes to an agent on the boss's own machine while a member
     /// elsewhere can run it, though that machine is less busy; it does when none can.
     #[test]
@@ -11502,6 +11706,7 @@ p after a pr @bob:app {option}"
                 pull_requests: false,
                 pull_request_takeover: false,
                 pull_request_approval: false,
+                toolchain: None,
             }],
             owner: None,
             role: None,
@@ -11742,6 +11947,7 @@ p after a pr @bob:app {option}"
                 pull_requests: false,
                 pull_request_takeover: false,
                 pull_request_approval: false,
+                toolchain: None,
             }],
             owner: None,
             role: None,
@@ -11881,6 +12087,7 @@ p after a pr @bob:app {option}"
                 pull_requests: false,
                 pull_request_takeover: false,
                 pull_request_approval: false,
+                toolchain: None,
             }],
             owner: None,
             role: None,
