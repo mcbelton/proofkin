@@ -2532,7 +2532,7 @@ function renderTasks() {
   const focusedPick = taskClearFocused(list);
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
-  $("#clear-tasks-btn").hidden = !taskClearItems(state.tasks).length;
+  $("#clear-tasks-btn").hidden = !taskClearFinished(state.tasks).length;
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
@@ -2564,7 +2564,7 @@ function renderTasks() {
 async function clearTasks() {
   const ok = await confirmDialog({
     title: "Clear finished tasks?",
-    body: "Done, failed, cancelled and skipped tasks leave this list (a plan's steps once the whole plan has ended, and a plan with the runs that resume it once the newest of them has). Running tasks stay, and so do evidence runs.",
+    body: "Done and cancelled plans and tasks leave this list, with their skipped steps (a plan with the runs that resume it once the newest of them has ended). Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected. Running tasks stay, and so do evidence runs.",
     confirm: "Clear finished",
     danger: true,
   });
