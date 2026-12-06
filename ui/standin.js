@@ -1129,6 +1129,11 @@ async function standinToggle() {
   $("#standin-toggle").addEventListener("click", () => standinToggle());
   $("#standin-open").addEventListener("click", () => openStandin("general", "standin-open"));
   $("#standin-try-open").addEventListener("click", () => openStandin("try", "standin-try-open"));
+  // Settings › Data and retention opens the General tab at the log's retention.
+  $("#settings-retention-open")?.addEventListener("click", async () => {
+    await openStandin("general", "settings-retention-open");
+    if (dialog.open) $("#standin-retention").focus();
+  });
   $("#standin-close").addEventListener("click", () => dialog.close());
   for (const id of ["#standin-general-cancel", "#standin-rules-cancel", "#standin-try-cancel"]) {
     $(id).addEventListener("click", () => dialog.close());

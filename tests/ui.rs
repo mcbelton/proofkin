@@ -4833,8 +4833,9 @@ async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes(
     server.stopped().await.unwrap();
 }
 
-/// Issue #1049: the Tasks panel's switch for where the checks a folder's pull request CI
-/// also runs go: local by default, each mode saved to the profile, a bad one refused.
+/// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
+/// folder's pull request CI also runs go: local by default, each mode saved to the profile,
+/// a bad one refused.
 #[tokio::test]
 async fn the_tasks_checks_setting_defaults_to_local_and_persists_each_mode() {
     use proofkin::profile::PlanChecks;
@@ -11892,6 +11893,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory-share.js",
         "/connect.js",
         "/standin.js",
+        "/settings.js",
         "/develop.js",
     ] {
         let url = format!("{script}?v={version}");
@@ -13281,6 +13283,47 @@ fn the_side_panes_collapse_maximize_and_resize_and_the_layout_is_kept_until_rese
 #[test]
 fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
     layout_cases("page");
+}
+
+/// Runs one part of the Settings page's cases (tests/settings.test.cjs) in node, on
+/// ui/index.html, ui/settings.js and the parts of ui/app.js and the other scripts it shows.
+fn settings_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("settings.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the Settings page tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Each section of the Settings page, in the issue's order, has its heading and link; each
+/// setting shows its name, what it does and its value now, and its controls save through the
+/// same API as before (keep awake, upgrades, pause, peers, share limits and pull requests,
+/// models, merge, Work IQ's budget, the stand-in, workers, hosts, Connect and retention).
+#[test]
+fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api() {
+    settings_cases("sections");
+}
+
+/// The header's gear and `#settings/<section>` open the page at that section, with focus on its
+/// heading; the search filters settings by name, says how many match, and Escape or a section's
+/// link clears it; closing returns to the main page and the gear.
+#[test]
+fn settings_deep_links_open_their_section_and_search_finds_a_setting() {
+    settings_cases("routes");
+}
+
+/// The main page keeps the peers, feed, composer and tasks with no configuration cards, and its
+/// links to settings (Set up GitHub and the others) each open a section that exists.
+#[test]
+fn the_main_page_has_no_configuration_cards_and_its_links_open_their_settings() {
+    settings_cases("main");
 }
 
 #[test]
@@ -16381,9 +16424,10 @@ async fn a_digital_worker_shows_its_owners_workiq_account_and_leaves_changes_to_
     agent.shutdown().await;
 }
 
-/// The page has the Work IQ card after the GitHub card, every element app.js looks up for
-/// it, and the card's two dialogs (sign in, budget), which close with Escape and Cancel like
-/// the others; the card loads from and acts through the Work IQ API.
+/// The page has the Work IQ card after the GitHub card (in Settings, after GitHub and the
+/// tracker), every element app.js looks up for it, and the card's two dialogs (sign in,
+/// budget), which close with Escape and Cancel like the others; the card loads from and acts
+/// through the Work IQ API.
 #[tokio::test]
 async fn the_page_has_the_workiq_card_after_the_github_card_and_guards_its_dialogs() {
     let home = tempfile::tempdir().unwrap();
@@ -16391,11 +16435,11 @@ async fn the_page_has_the_workiq_card_after_the_github_card_and_guards_its_dialo
     let host = format!("127.0.0.1:{port}");
     let page = request(port, "GET", "/", &host, None, None).await.body;
     let at = |needle: &str| page.find(needle).expect(needle);
-    let card = at(r#"<section class="card" aria-labelledby="workiq-h">"#);
+    let card = at(r#"<section class="card" aria-labelledby="workiq-h""#);
     assert!(at(r#"aria-labelledby="github-h""#) < card);
-    assert!(card < at(r#"aria-labelledby="tracker-h""#));
+    assert!(at(r#"aria-labelledby="tracker-h""#) < card);
     let section = &page[card..card + page[card..].find("</section>").unwrap()];
-    assert!(section.contains(">Work IQ</h2>"), "{section}");
+    assert!(section.contains(">Work IQ</h3>"), "{section}");
     assert!(section.contains(r#"id="workiq""#), "{section}");
     let app = request(port, "GET", "/app.js", &host, None, None)
         .await

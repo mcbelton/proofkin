@@ -217,11 +217,13 @@ function developBlocked({ session, folders, providers, where = "local", peer = n
   if (peer && !folders.length) {
     return `To start a session on ${peer}, ask its owner to share a folder linked to a repository with this agent: the lead reads it there.`;
   }
-  if (!folders.length) {
-    return "To start a session, link a repository to a folder this agent shares (GitHub › Link repository): a lead reads its code.";
-  }
+  if (!folders.length) return DEVELOP_NO_REPO;
   return "";
 }
+
+/** Why a session can't start when this agent shares no folder linked to a repository; the pane
+ * then links to Settings › GitHub and the tracker. */
+const DEVELOP_NO_REPO = "To start a session, link a repository to a folder this agent shares (Settings › GitHub and the tracker › Link repo): a lead reads its code.";
 
 /** A session in a line: who leads it and what it reads. */
 function developSessionWords(session) {
@@ -1024,6 +1026,8 @@ function developComposer(developing) {
   }
   const why = developBlocked({ session: developState.open, ...(developState.lead ?? { folders: [], providers: [] }) });
   developSetText($("#develop-why"), why);
+  const setup = $("#develop-setup");
+  if (setup) setup.hidden = why !== DEVELOP_NO_REPO;
   return why;
 }
 

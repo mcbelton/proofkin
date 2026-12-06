@@ -2319,8 +2319,9 @@ ship after ok pr @alice:shop
     job named like the check (else the longest job) on that folder's last merged pull
     requests whose CI passed. While either time is unknown, it picks `ci`.
 
-  Set it per profile with `proofkin plan checks local|ci|auto` or the **CI's checks** menu
-  next to **Tasks** in the web UI (`GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
+  Set it per profile with `proofkin plan checks local|ci|auto` or **Where CI's checks run**
+  in the web UI's Settings, under **Shared folders and checks** (`#settings/folders`;
+  `GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
   and per plan with a `checks: local|ci|auto` line, which overrides the profile. The step's
   task note says which checks were left, for example `claims left to the pull request's
   CI`, and its evidence and card list each one as **left to the pull request's CI**, not
@@ -4710,6 +4711,35 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
   rest: its endpoint id, providers, machine, upgrade hints and its buttons (**Availability**,
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
+- **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
+  which holds all of the agent's configuration. The main page keeps the peers, the feed, the
+  message box and the tasks. Its sections are **This agent** (name and identity, the ticket,
+  pause, keep awake, upgrades, automatic resume and delegation), **Peers and allowlist**
+  (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
+  the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
+  run**, the menu that was next to **Tasks**), **Models and
+  providers**, **GitHub and the tracker** (with how pull requests merge), **Work IQ and
+  notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
+  the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents)
+  and **Data and retention**. Each section links to its own address, such as
+  `#settings/github` or `#settings/workiq`, which you can bookmark or share with your other
+  tabs. The cards this README names (the GitHub card, the Tracker card, the Work IQ card,
+  the Stand-in card and the others) are now in these sections. They keep their controls and
+  dialogs, which save through the same API as before. Each setting shows its name, its
+  current value and a line on what it does. **Search settings** filters them by name or by
+  word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
+  the search, and so does choosing a section. Where the main page needs a setting, it links
+  to that setting: **Set up GitHub** in Develop when no folder has a repository yet, **Add a
+  peer** and **Peers and allowlist settings** under Connected peers, **Plugins & tools**
+  under Skills, and **plan settings** under Schedules. The page follows
+  [the UX guidelines](docs/ux-guidelines.md). The sections are a list of links with the
+  current one marked (`aria-current`). Opening a section moves focus to its heading, and
+  **Back to the conversation** returns it to the gear. The search reports its results in a
+  live status, and the colors meet WCAG AA in both themes. Tests:
+  `the_settings_page_sections_show_their_settings_and_save_through_the_same_api`,
+  `settings_deep_links_open_their_section_and_search_finds_a_setting` and
+  `the_main_page_has_no_configuration_cards_and_its_links_open_their_settings`
+  (tests/settings.test.cjs, through tests/ui.rs).
 
 The UI follows the written [UX design guidelines](docs/ux-guidelines.md) (principles,
 layout, tokens, components, states, forms, microcopy, accessibility and a definition of
@@ -6815,7 +6845,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds

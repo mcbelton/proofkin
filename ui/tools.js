@@ -18,6 +18,8 @@ const tools = {
   /** Plugins whose contents are expanded. */
   open: new Set(),
   built: false,
+  /** Its lists have loaded once. */
+  loaded: false,
   /** The offer form's fields. */
   f: null,
   from: "plugin",
@@ -44,6 +46,7 @@ async function loadTools() {
   tools.mcp = mcp;
   tools.skills = skills.skills;
   tools.agents = skills.agents ?? [];
+  tools.loaded = true;
   const offered = mcp.shares.reduce((n, s) => n + s.mcp.length, 0);
   $("#tools-summary").textContent =
     `${plural(tools.plugins.length, "plugin")} · ${plural(offered, "MCP server")} offered · ${plural(tools.skills.length, "skill")} · ${plural(tools.agents.length, "agent")}`;

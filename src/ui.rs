@@ -86,6 +86,7 @@ const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
+const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
@@ -2156,6 +2157,10 @@ async fn start_inner(
         .route(
             "/layout.js",
             get(|| async { asset("text/javascript; charset=utf-8", LAYOUT_JS) }),
+        )
+        .route(
+            "/settings.js",
+            get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_JS) }),
         )
         .route(
             "/plan-family.js",
