@@ -2480,6 +2480,25 @@
       ]
     },
     {
+      "id": "WIQ-1058",
+      "area": "work-iq",
+      "claim": "The live Work IQ check has an opt-in write phase (issue #1058): only with PROOFKIN_LIVE_WORKIQ_WRITES=1, PROOFKIN_LIVE_WORKIQ_ACCOUNT and PROOFKIN_LIVE_WORKIQ_WRITES_CHAT does scripts/live_workiq.py run proofkin workiq check-writes, and without the flag it writes nothing at all (scripts/live_workiq.py --writes-only runs it against the fake Work IQ CLI in the test suite). check-writes runs only with the account the profile signs in to, as --account names it, and writes only to the owner's own surfaces through Proofkin's own writers: a mail to the account's own address (as a sign-off notice by mail), a message in the Teams chat the owner names once Microsoft Graph says the account is a member of it (as a notice in Teams), and the Teams status message (as the stand-in sets it, only while the owner has none of their own, expiring after 15 minutes). Each write is read back by its run's marker and cleaned up: the mail deleted, the Teams message soft-deleted, the status message cleared and read back as cleared. What it can't clean up is reported. Every call is in the audit file and counts toward a budget as in production: the mail and the message the profile's (purpose notice), the status message's calls the stand-in's own (purpose stand-in), the other read-backs and clean-ups as the owner's command. The script checks each surface, that the audit's change calls are exactly the writes made with their purposes, and that the profile's daily count grew by exactly its non-stand-in calls; it prints no email address.",
+      "tests": [
+        "workiq_cli::the_write_check_writes_only_to_the_owners_surfaces_reads_each_back_and_cleans_up",
+        "workiq_cli::the_write_check_reports_what_it_left_and_never_replaces_the_owners_status",
+        "workiq_cli::the_write_check_posts_only_in_a_chat_the_account_is_a_member_of",
+        "workiq_e2e::live_writes_happen_only_with_the_flag_and_only_on_the_owners_own_surfaces",
+        "workiq_e2e::check_writes_runs_only_with_the_account_the_profile_signed_in_to",
+        "lib::workiq::write_check::an_id_goes_in_a_path_only_as_one_segment"
+      ],
+      "live": [
+        {
+          "check": "workiq writes: *",
+          "needs": "PROOFKIN_LIVE_WORKIQ_WRITES"
+        }
+      ]
+    },
+    {
       "id": "WIQ-16",
       "area": "work-iq",
       "claim": "A folder can offer Work IQ to its owner's tasks as its MCP server workiq (proofkin mcp add <folder> workiq --workiq [--tool ...]; the name is workiq, it has no command or URL, only tools that read: retrieve, ask, fetch, fetch_blob, search_paths, get_schema, list_agents, call_function, and any task access may use it). A task that asks for mcp=workiq gets, for that task only, http://127.0.0.1:<port>/mcp/workiq/<session> with a random bearer; the agent calls Work IQ itself through the profile's audited client, so the model's MCP config holds no token. The session lists only the allowed tools Work IQ offers, never one whose MCP annotations say it changes things (readOnlyHint false or destructiveHint true), refuses any other tool before it reaches Work IQ, puts every result through the content policy for the task's audience (a peer audience gets only retrieve and ask, within its labels), audits each call with purpose gateway, needs its bearer, refuses requests with an Origin header, and closes when the task ends. A digital worker's owner's tasks see what Work IQ allows (peers: WIQ-17). A fetch answer needs no contentProtection mark to reach an owner's task, but any explicit mark other than allowed anywhere in the answer, even inside a fetched entity's data, withholds the whole answer. When a redacted answer from fetch, call_function, search_paths or get_schema exceeds 16,000 characters, the gateway cuts it at a character boundary and adds a line inside the external-content envelope giving both character counts and suggesting $select for fewer fields or $top for fewer items. The note gives any HTTP status codes Work IQ reported, in order. The note does not count toward the cap, and answers that fit have no note. fetch_blob goes only to the owner's tasks. It returns converted Word, PDF (with pdftotext), Markdown or plain text, capped at 100,000 characters with a note, or the name, type and size for an unsupported file. It never gives the model the Base64. A plan marks a step with mcp=workiq, and the steps after it, with the label unknown, so nothing made from what its model read goes to a peer.",

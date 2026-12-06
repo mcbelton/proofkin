@@ -1,0 +1,582 @@
+//! The opt-in live check of what Proofkin writes through Work IQ (issue #1058; docs/work-iq.md,
+//! Testing): `proofkin workiq check-writes`, which `scripts/live_workiq.py` runs only with
+//! `PROOFKIN_LIVE_WORKIQ_WRITES=1`. It writes only to the owner's own surfaces, the way
+//! Proofkin's own writers do:
+//!
+//! - a mail to the account's own address, as a sign-off notice by mail goes;
+//! - a message in a Teams chat the owner names, as a notice in Teams goes, once Microsoft
+//!   Graph says the account is a member of it;
+//! - the Teams status message, set and then cleared, as the stand-in sets and clears its own,
+//!   and only while the owner has none of their own.
+//!
+//! Each write is read back, then cleaned up where Work IQ can: the mail is deleted, the Teams
+//! message soft-deleted and the status message cleared (it also expires by itself after
+//! [`STATUS_EXPIRY_SECS`]). The report says what it couldn't clean up.
+//!
+//! Every call goes through the profile's audited client, so it is in the audit file and
+//! counts toward a budget as in production: the mail and the Teams message with purpose
+//! `notice` (the profile's budget), the status message's calls with purpose `stand-in` (the
+//! stand-in's own budget), and the other read-backs and clean-ups as the owner's command.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::audit::{CallContext, Purpose};
+use super::changes::{self, Change};
+use super::client::{Client, ToolResult};
+use super::document::number;
+use super::notice::{self, Notifier};
+use crate::profile::WorkIqNotices;
+use crate::standin::status::{self, PRESENCE, Wanted};
+
+/// What each write starts with; the run's marker follows it.
+pub const TITLE: &str = "Proofkin live write check";
+/// How long the status message it sets lasts if it can't clear it: 15 minutes.
+pub const STATUS_EXPIRY_SECS: i64 = 15 * 60;
+/// The newest mails of the account, where the check looks for its own.
+pub const MAIL_LIST: &str =
+    "/me/messages?$select=id,subject&$top=25&$orderby=receivedDateTime%20desc";
+const MAIL_TEXT: &str = "Proofkin's live check of Work IQ writes sent this mail to your own \
+                         address. It deletes it once it has read it back; if it is still here, \
+                         it couldn't, and you may delete it.";
+const TEAMS_TEXT: &str = "Proofkin's live check of Work IQ writes posted this message in the \
+                          Teams chat you named for it, and deletes it once it has read it back.";
+/// The most characters of an error a report keeps.
+const ERROR_CHARS: usize = 300;
+
+/// Which writes to check, as the owner chose them.
+#[derive(Debug, Clone)]
+pub struct WriteCheck {
+    /// A mail to the account's own address.
+    pub mail: bool,
+    /// A message in this Teams chat, which the owner named.
+    pub chat: Option<String>,
+    /// Setting and then clearing the Teams status message.
+    pub status: bool,
+    /// How many times a write is read back before the check gives up (a mail takes a moment
+    /// to arrive), and how long it waits between tries.
+    pub tries: u32,
+    pub wait: Duration,
+}
+
+impl Default for WriteCheck {
+    fn default() -> Self {
+        WriteCheck {
+            mail: false,
+            chat: None,
+            status: false,
+            tries: 6,
+            wait: Duration::from_secs(10),
+        }
+    }
+}
+
+/// How one write went.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Written {
+    /// `mail`, `teams` or `status`.
+    pub surface: String,
+    pub written: bool,
+    pub read_back: bool,
+    pub cleaned_up: bool,
+    /// What went wrong, if something did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// What the check left in Microsoft 365, when it couldn't clean it up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+}
+
+impl Written {
+    fn new(surface: &str) -> Self {
+        Written {
+            surface: surface.to_owned(),
+            ..Written::default()
+        }
+    }
+
+    fn problem(&mut self, text: String) {
+        self.problem = Some(match self.problem.take() {
+            Some(before) => format!("{before}; {text}"),
+            None => text,
+        });
+    }
+
+    fn failed(mut self, text: String) -> Self {
+        self.problem(text);
+        self
+    }
+
+    /// Whether it was written, read back and cleaned up.
+    pub fn passed(&self) -> bool {
+        self.written && self.read_back && self.cleaned_up
+    }
+
+    fn describe(&self) -> String {
+        let mut done = Vec::new();
+        if self.written {
+            done.push("written");
+        }
+        if self.read_back {
+            done.push("read back");
+        }
+        if self.cleaned_up {
+            done.push("cleaned up");
+        }
+        let mut line = format!("  {}: ", self.surface);
+        line += &if done.is_empty() {
+            "nothing written".to_owned()
+        } else {
+            done.join(", ")
+        };
+        if let Some(problem) = &self.problem {
+            line += &format!(" ({problem})");
+        }
+        line
+    }
+}
+
+/// A change call the check made: its tool, and its purpose, which the audit records and whose
+/// budget counts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Call {
+    pub tool: String,
+    pub purpose: String,
+}
+
+/// What the check wrote, read back and cleaned up.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Report {
+    /// What every write of this run holds, so it is found again.
+    pub marker: String,
+    pub surfaces: Vec<Written>,
+    /// Every change call it made, in order.
+    pub writes: Vec<Call>,
+}
+
+impl Report {
+    /// Whether every write was written, read back and cleaned up.
+    pub fn passed(&self) -> bool {
+        !self.surfaces.is_empty() && self.surfaces.iter().all(Written::passed)
+    }
+
+    /// What it couldn't clean up.
+    pub fn left(&self) -> Vec<&str> {
+        self.surfaces
+            .iter()
+            .filter_map(|surface| surface.left.as_deref())
+            .collect()
+    }
+
+    /// The report in words, a line for each write, then what it left.
+    pub fn describe(&self) -> String {
+        let mut text = format!("Work IQ write check {}:\n", self.marker);
+        for surface in &self.surfaces {
+            text += &surface.describe();
+            text.push('\n');
+        }
+        let left = self.left();
+        if left.is_empty() {
+            text += "It left nothing behind.\n";
+        } else {
+            text += "It couldn't clean up:\n";
+            for item in left {
+                text += &format!("  {item}\n");
+            }
+        }
+        text
+    }
+}
+
+impl WriteCheck {
+    /// Makes the writes chosen with `client`, the audited client of the account whose own
+    /// address is `address`, reads each back and cleans it up.
+    pub async fn run(&self, client: Arc<Client>, address: &str) -> Result<Report> {
+        if !self.mail && self.chat.is_none() && !self.status {
+            bail!("choose what to write: --mail, --chat <id>, --status (any of them)");
+        }
+        if self.mail && !address.contains('@') {
+            bail!("the mail goes to the Work IQ account's own address, and {address:?} isn't one");
+        }
+        if let Some(chat) = &self.chat {
+            notice::check_chat_id(chat).map_err(|e| anyhow!(e))?;
+        }
+        let simple = uuid::Uuid::new_v4().simple().to_string();
+        let mut run = Run {
+            client,
+            tries: self.tries.max(1),
+            wait: self.wait,
+            report: Report {
+                marker: format!("p2p-{}", &simple[..12]),
+                ..Report::default()
+            },
+        };
+        if self.mail {
+            let written = run.mail(address).await;
+            run.report.surfaces.push(written);
+        }
+        if let Some(chat) = &self.chat {
+            let written = run.teams(chat).await;
+            run.report.surfaces.push(written);
+        }
+        if self.status {
+            let written = run.status().await;
+            run.report.surfaces.push(written);
+        }
+        Ok(run.report)
+    }
+}
+
+struct Run {
+    client: Arc<Client>,
+    tries: u32,
+    wait: Duration,
+    report: Report,
+}
+
+fn notice_purpose() -> Purpose {
+    Purpose::Notice {
+        run: None,
+        step: None,
+    }
+}
+
+/// An error on one line, cleaned as a notice cleans text.
+fn words(error: &anyhow::Error) -> String {
+    notice::clean_to(&format!("{error:#}"), ERROR_CHARS)
+}
+
+/// The status Work IQ or Microsoft Graph behind it answered.
+fn status_of(result: &ToolResult) -> Option<u16> {
+    let (answer, status) = result.answer_with_status();
+    status.or_else(|| {
+        number(answer.pointer("/results/0/statusCode"))
+            .map(|status| u16::try_from(status).unwrap_or(u16::MAX))
+    })
+}
+
+fn checked(result: ToolResult) -> Result<ToolResult> {
+    match status_of(&result) {
+        Some(status @ 400..) => bail!("Microsoft Graph answered {status}"),
+        _ => Ok(result),
+    }
+}
+
+/// The id of the message Work IQ says it posted.
+fn posted_id(result: &ToolResult) -> Option<String> {
+    let (answer, _) = result.answer_with_status();
+    ["/id", "/data/id", "/results/0/data/id", "/results/0/id"]
+        .iter()
+        .find_map(|pointer| answer.pointer(pointer).and_then(Value::as_str))
+        .and_then(path_id)
+}
+
+/// `id` as one segment of a Microsoft Graph path, if it can be one.
+fn path_id(id: &str) -> Option<String> {
+    if id.len() > 512 || id.chars().all(|c| c == '.') {
+        return None;
+    }
+    let mut segment = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '=' | '.' | ':' | '@' => {
+                segment.push(c);
+            }
+            '/' => segment.push_str("%2F"),
+            '+' => segment.push_str("%2B"),
+            _ => return None,
+        }
+    }
+    Some(segment)
+}
+
+fn utc(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
+impl Run {
+    fn marked(&self) -> String {
+        format!("{TITLE} {}", self.report.marker)
+    }
+
+    fn record(&mut self, tool: &str, purpose: &Purpose) {
+        self.report.writes.push(Call {
+            tool: tool.to_owned(),
+            purpose: purpose.name().to_owned(),
+        });
+    }
+
+    /// Makes `change` once, for `purpose`.
+    async fn change(&mut self, purpose: Purpose, change: &Change) -> Result<ToolResult> {
+        changes::check(change).map_err(|rule| anyhow!("the change breaks a rule: {rule}"))?;
+        self.record(&change.tool, &purpose);
+        let context = CallContext::local(purpose);
+        let result = self
+            .client
+            .call_tool_in(&context, &change.tool, change.arguments())
+            .await?;
+        checked(result)
+    }
+
+    /// The data Microsoft Graph gives for `path`, read for `purpose`.
+    async fn read(&self, purpose: Purpose, path: &str) -> Result<Value> {
+        let context = CallContext::local(purpose);
+        let result = self.client.fetch_in(&context, &[path]).await?;
+        let (answer, _) = result.answer_with_status();
+        let entity = answer
+            .pointer("/results/0")
+            .ok_or_else(|| anyhow!("Work IQ's fetch tool gave no result"))?;
+        match number(entity.get("statusCode")) {
+            Some(200) => Ok(entity.get("data").cloned().unwrap_or(Value::Null)),
+            Some(status) => bail!("Microsoft Graph answered {status}"),
+            None => bail!("Work IQ's fetch tool gave no statusCode"),
+        }
+    }
+
+    /// Sends a notice by mail to the account's own address, finds it in the mailbox and
+    /// deletes it.
+    async fn mail(&mut self, address: &str) -> Written {
+        let written = Written::new("mail");
+        let subject = self.marked();
+        let notifier = Notifier::new(self.client.clone(), WorkIqNotices::Mail, address);
+        self.record(changes::ACTION_TOOL, &notice_purpose());
+        let sent = notifier.post(&subject, MAIL_TEXT, notice_purpose()).await;
+        if let Err(e) = sent.and_then(checked) {
+            return written.failed(format!("not sent: {}", words(&e)));
+        }
+        let mut written = Written {
+            written: true,
+            ..written
+        };
+        let mut found = Ok(None);
+        for attempt in 0..self.tries {
+            if attempt > 0 {
+                tokio::time::sleep(self.wait).await;
+            }
+            found = self.find_mail().await;
+            if !matches!(found, Ok(None)) {
+                break;
+            }
+        }
+        let what = format!("the mail \"{subject}\" to your own address");
+        let id = match found {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                written.left = Some(format!("perhaps {what}"));
+                return written.failed("not found in your mailbox".to_owned());
+            }
+            Err(e) => {
+                written.left = Some(what);
+                return written.failed(format!("couldn't read it back: {}", words(&e)));
+            }
+        };
+        written.read_back = true;
+        let delete = Change {
+            tool: "delete_entity".to_owned(),
+            path: format!("/me/messages/{id}"),
+            body: None,
+            if_match: None,
+        };
+        match self.change(Purpose::Command, &delete).await {
+            Ok(_) => written.cleaned_up = true,
+            Err(e) => {
+                written.problem(format!("not deleted: {}", words(&e)));
+                written.left = Some(format!("the mail \"{subject}\" in your mailbox"));
+            }
+        }
+        written
+    }
+
+    /// The id of the check's mail among the newest of the account's mails, once it arrived.
+    async fn find_mail(&self) -> Result<Option<String>> {
+        let data = self.read(Purpose::Command, MAIL_LIST).await?;
+        let mails = data.get("value").and_then(Value::as_array);
+        Ok(mails
+            .into_iter()
+            .flatten()
+            .find(|mail| {
+                mail.get("subject")
+                    .and_then(Value::as_str)
+                    .is_some_and(|subject| subject.contains(&self.report.marker))
+            })
+            .and_then(|mail| mail.get("id")?.as_str().and_then(path_id)))
+    }
+
+    /// Posts a notice in the Teams chat `chat`, reads it back and soft-deletes it.
+    async fn teams(&mut self, chat: &str) -> Written {
+        let written = Written::new("teams");
+        if let Err(e) = notice::check_chat(&self.client, chat).await {
+            return written.failed(format!("not posted: {}", words(&e)));
+        }
+        let text = format!("{}: {TEAMS_TEXT}", self.marked());
+        let setting = WorkIqNotices::Teams {
+            chat: chat.to_owned(),
+        };
+        let notifier = Notifier::new(self.client.clone(), setting, "");
+        self.record("create_entity", &notice_purpose());
+        let posted = notifier.post(TITLE, &text, notice_purpose()).await;
+        let posted_id = match posted.and_then(checked) {
+            Ok(result) => posted_id(&result),
+            Err(e) => return written.failed(format!("not posted: {}", words(&e))),
+        };
+        let mut written = Written {
+            written: true,
+            ..written
+        };
+        let what = format!("your message \"{}\" in Teams chat {chat}", self.marked());
+        let mut found = Ok(None);
+        for attempt in 0..self.tries {
+            if attempt > 0 {
+                tokio::time::sleep(self.wait).await;
+            }
+            found = self.find_message(chat, posted_id.as_deref()).await;
+            if !matches!(found, Ok(None)) {
+                break;
+            }
+        }
+        let id = match found {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                written.left = Some(what);
+                return written.failed("not found in the chat".to_owned());
+            }
+            Err(e) => {
+                written.left = Some(what);
+                return written.failed(format!("couldn't read it back: {}", words(&e)));
+            }
+        };
+        written.read_back = true;
+        let delete = Change {
+            tool: changes::ACTION_TOOL.to_owned(),
+            path: format!("/me/chats/{chat}/messages/{id}/softDelete"),
+            body: None,
+            if_match: None,
+        };
+        match self.change(Purpose::Command, &delete).await {
+            Ok(_) => written.cleaned_up = true,
+            Err(e) => {
+                written.problem(format!("not deleted: {}", words(&e)));
+                written.left = Some(what);
+            }
+        }
+        written
+    }
+
+    /// The id of the check's message in `chat`: the one Work IQ said it posted, once it reads
+    /// back with the marker, or else one of the chat's newest messages that has it.
+    async fn find_message(&self, chat: &str, posted: Option<&str>) -> Result<Option<String>> {
+        let has_marker = |message: &Value| {
+            message
+                .pointer("/body/content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| content.contains(&self.report.marker))
+        };
+        if let Some(id) = posted {
+            let path = format!("/chats/{chat}/messages/{id}");
+            let message = self.read(Purpose::Command, &path).await?;
+            return Ok(has_marker(&message).then(|| id.to_owned()));
+        }
+        let path = format!("/chats/{chat}/messages?$top=20");
+        let data = self.read(Purpose::Command, &path).await?;
+        let messages = data.get("value").and_then(Value::as_array);
+        Ok(messages
+            .into_iter()
+            .flatten()
+            .find(|message| has_marker(message))
+            .and_then(|message| message.get("id")?.as_str().and_then(path_id)))
+    }
+
+    /// The owner's Teams status message now, read as the stand-in reads it.
+    async fn presence(&self, now: i64) -> std::result::Result<Option<String>, String> {
+        let context = CallContext::local(Purpose::StandIn);
+        let result = self
+            .client
+            .fetch_in(&context, &[PRESENCE])
+            .await
+            .map_err(|e| words(&e))?;
+        status::current(&result, now).map_err(|failure| failure.describe())
+    }
+
+    /// Sets the Teams status message as the stand-in does, only while the owner has none,
+    /// reads it back, clears it and reads that back.
+    async fn status(&mut self) -> Written {
+        let written = Written::new("status");
+        let now = chrono::Utc::now().timestamp();
+        match self.presence(now).await {
+            Err(e) => {
+                return written.failed(format!("not set: couldn't read your presence: {e}"));
+            }
+            Ok(Some(_)) => {
+                return written.failed(
+                    "not set: you have your own Teams status message, which this check never \
+                     replaces; clear it and run the check again"
+                        .to_owned(),
+                );
+            }
+            Ok(None) => {}
+        }
+        let wanted = Wanted {
+            text: self.marked(),
+            expires: Some(now + STATUS_EXPIRY_SECS),
+        };
+        let expiry = utc(now + STATUS_EXPIRY_SECS);
+        let what = format!(
+            "your Teams status message \"{}\", until it expires at {expiry}",
+            wanted.text
+        );
+        let set = status::action(Some(&wanted));
+        if let Err(e) = self.change(Purpose::StandIn, &set).await {
+            let mut written = written.failed(format!("not set: {}", words(&e)));
+            written.left = Some(format!("perhaps {what}"));
+            return written;
+        }
+        let mut written = Written {
+            written: true,
+            ..written
+        };
+        match self.presence(now).await {
+            Ok(Some(content)) if content == wanted.text => written.read_back = true,
+            Ok(_) => written.problem("your status message isn't the one set".to_owned()),
+            Err(e) => written.problem(format!("couldn't read it back: {e}")),
+        }
+        // Cleared even when it didn't read back: it may be set all the same.
+        if let Err(e) = self.change(Purpose::StandIn, &status::action(None)).await {
+            written.problem(format!("not cleared: {}", words(&e)));
+            written.left = Some(what);
+            return written;
+        }
+        match self.presence(now).await {
+            Ok(Some(content)) if content == wanted.text => {
+                written.problem("still set after it was cleared".to_owned());
+                written.left = Some(what);
+            }
+            Ok(_) => written.cleaned_up = true,
+            Err(e) => {
+                written.problem(format!("couldn't read back that it was cleared: {e}"));
+                written.left = Some(format!("perhaps {what}"));
+            }
+        }
+        written
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_goes_in_a_path_only_as_one_segment() {
+        assert_eq!(path_id("AAMk_a-b=").as_deref(), Some("AAMk_a-b="));
+        assert_eq!(path_id("AA/b+c").as_deref(), Some("AA%2Fb%2Bc"));
+        assert_eq!(path_id("../x").as_deref(), Some("..%2Fx"));
+        for bad in ["", ".", "..", "a?b", "a#b", "a b", "a%2e", "a&b"] {
+            assert_eq!(path_id(bad), None, "{bad:?}");
+        }
+    }
+}

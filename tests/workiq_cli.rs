@@ -4,12 +4,15 @@
 
 use std::path::Path;
 use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use proofkin::Profile;
-use proofkin::profile::{INHERITED_CREDENTIAL_VARS, WorkIqAccount, WorkIqConnection};
+use proofkin::profile::{INHERITED_CREDENTIAL_VARS, WorkIqAccount, WorkIqBudget, WorkIqConnection};
 use proofkin::workiq::account::account_line;
+use proofkin::workiq::audit::{Audit, read};
 use proofkin::workiq::login::CliLogin;
 use proofkin::workiq::stdio::{NoToken, StdioTransport};
+use proofkin::workiq::write_check::WriteCheck;
 use proofkin::workiq::{
     Class, Client, Outgoing, TokenSource, ToolResult, Transport, WorkIqError, connect,
 };
@@ -401,4 +404,225 @@ async fn a_cli_sign_in_that_fails_is_signed_out_again() {
     assert!(alice.config.workiq.is_none());
     let saved = Profile::open_in(root.path(), "alice").unwrap();
     assert!(saved.config.workiq.is_none());
+}
+
+/// The Teams chat the account is a member of in the fake's modes `owner` and `owner-sticky`.
+const OWNER_CHAT: &str = "19:proofkin-checks@thread.v2";
+const OWNER: &str = "alice@contoso.example";
+
+/// A client of the fake owner's Microsoft 365 in `mode`, audited in `audit`.
+fn owner_client(state: &Path, mode: &str, audit: &Path) -> Arc<Client> {
+    let audit = Audit::new(audit.to_path_buf(), "alice", WorkIqBudget::default());
+    Arc::new(client(fake(state, mode, Some(OWNER))).with_audit(Arc::new(audit)))
+}
+
+/// Every change call the fake got: its tool and path, and its arguments.
+fn owner_writes(state: &Path) -> Vec<(String, String, Value)> {
+    std::fs::read_to_string(state.join("writes.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let call: Value = serde_json::from_str(line).unwrap();
+            let arguments = call["arguments"].clone();
+            let path = ["parentUrl", "entityUrl", "actionUrl"]
+                .iter()
+                .find_map(|key| arguments[*key].as_str())
+                .unwrap()
+                .to_owned();
+            (call["tool"].as_str().unwrap().to_owned(), path, arguments)
+        })
+        .collect()
+}
+
+fn owner_state(state: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(state.join("owner.json")).unwrap()).unwrap()
+}
+
+fn write_check(mail: bool, chat: Option<&str>, status: bool) -> WriteCheck {
+    WriteCheck {
+        mail,
+        chat: chat.map(str::to_owned),
+        status,
+        tries: 2,
+        wait: Duration::from_millis(10),
+    }
+}
+
+/// The live write check (issue #1058) writes a mail to the account's own address, a message in
+/// the Teams chat the owner named and the Teams status message, nothing else; reads each back;
+/// and cleans each up. Every call is audited: the mail and the message as notices and the
+/// status message's calls as the stand-in's, so each counts toward the budget it counts toward
+/// in production.
+#[tokio::test]
+async fn the_write_check_writes_only_to_the_owners_surfaces_reads_each_back_and_cleans_up() {
+    let state = tempfile::tempdir().unwrap();
+    let audit = state.path().join("audit").join("workiq-audit.jsonl");
+    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    let client = owner_client(state.path(), "owner", &audit);
+
+    let report = write_check(true, Some(OWNER_CHAT), true)
+        .run(client, OWNER)
+        .await
+        .unwrap();
+
+    assert!(report.passed(), "{}", report.describe());
+    assert!(report.left().is_empty());
+    assert!(report.describe().contains("It left nothing behind."));
+    let surfaces: Vec<&str> = report.surfaces.iter().map(|s| s.surface.as_str()).collect();
+    assert_eq!(surfaces, ["mail", "teams", "status"]);
+
+    let writes = owner_writes(state.path());
+    let made: Vec<(&str, &str)> = writes
+        .iter()
+        .map(|(tool, path, _)| (tool.as_str(), path.as_str()))
+        .collect();
+    let chat_messages = format!("/chats/{OWNER_CHAT}/messages");
+    let soft_delete = format!("/me/chats/{OWNER_CHAT}/messages/msg-2/softDelete");
+    assert_eq!(
+        made,
+        [
+            ("do_action", "/me/sendMail"),
+            ("delete_entity", "/me/messages/mail-1"),
+            ("create_entity", chat_messages.as_str()),
+            ("do_action", soft_delete.as_str()),
+            ("do_action", "/me/presence/setStatusMessage"),
+            ("do_action", "/me/presence/setStatusMessage"),
+        ]
+    );
+    let mail = &writes[0].2["jsonBody"];
+    assert_eq!(
+        mail["message"]["toRecipients"],
+        json!([{ "emailAddress": { "address": OWNER } }])
+    );
+    assert!(
+        mail["message"]["subject"]
+            .as_str()
+            .unwrap()
+            .contains(&report.marker)
+    );
+    let set = &writes[4].2["jsonBody"]["statusMessage"];
+    assert!(
+        set["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&report.marker)
+    );
+    assert_eq!(set["expiryDateTime"]["timeZone"], "UTC");
+    assert_eq!(
+        writes[5].2["jsonBody"]["statusMessage"]["message"]["content"],
+        ""
+    );
+    let left = owner_state(state.path());
+    assert_eq!(left["inbox"], json!([]));
+    assert_eq!(left["chat"][0]["deleted"], true);
+    assert_eq!(left["status"], Value::Null);
+
+    let entries = read(&audit).unwrap();
+    let changes: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| e.tool != "fetch")
+        .map(|e| (e.tool.as_str(), e.purpose.as_str()))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("do_action", "notice"),
+            ("delete_entity", "command"),
+            ("create_entity", "notice"),
+            ("do_action", "command"),
+            ("do_action", "stand-in"),
+            ("do_action", "stand-in"),
+        ]
+    );
+    let recorded: Vec<(&str, &str)> = report
+        .writes
+        .iter()
+        .map(|call| (call.tool.as_str(), call.purpose.as_str()))
+        .collect();
+    assert_eq!(recorded, changes);
+    // Its presence reads are the stand-in's too; the rest count toward the profile's budget.
+    let stand_in = entries.iter().filter(|e| e.purpose == "stand-in").count();
+    assert_eq!(stand_in, 5, "{entries:?}");
+    let usage = Audit::new(audit.clone(), "alice", WorkIqBudget::default())
+        .report()
+        .unwrap();
+    assert_eq!(usage.today as usize, entries.len() - stand_in);
+    assert!(entries.iter().all(|e| e.outcome == "ok"), "{entries:?}");
+}
+
+/// What the write check can't clean up, it reports; and it never replaces the owner's own
+/// Teams status message: with one set, it writes no status message at all.
+#[tokio::test]
+async fn the_write_check_reports_what_it_left_and_never_replaces_the_owners_status() {
+    let state = tempfile::tempdir().unwrap();
+    let audit = state.path().join("workiq-audit.jsonl");
+    let client = owner_client(state.path(), "owner-sticky", &audit);
+
+    let report = write_check(true, Some(OWNER_CHAT), true)
+        .run(client, OWNER)
+        .await
+        .unwrap();
+
+    assert!(!report.passed());
+    let [mail, teams, status] = &report.surfaces[..] else {
+        panic!("{report:?}");
+    };
+    for written in [mail, teams] {
+        assert!(written.written && written.read_back && !written.cleaned_up);
+        assert!(written.problem.as_deref().unwrap().contains("403"));
+        assert!(written.left.as_deref().unwrap().contains(&report.marker));
+    }
+    assert!(!status.written);
+    assert!(
+        status
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("your own Teams status message")
+    );
+    assert_eq!(report.left().len(), 2);
+    let text = report.describe();
+    assert!(text.contains("It couldn't clean up:"), "{text}");
+    assert!(text.contains("in Teams chat 19:proofkin-checks"), "{text}");
+
+    let paths: Vec<String> = owner_writes(state.path())
+        .into_iter()
+        .map(|(_, path, _)| path)
+        .collect();
+    assert!(
+        !paths.iter().any(|path| path.contains("presence")),
+        "{paths:?}"
+    );
+    let left = owner_state(state.path());
+    assert_eq!(left["status"]["message"]["content"], "In a workshop");
+    assert_eq!(left["inbox"].as_array().unwrap().len(), 1);
+}
+
+/// The Teams message goes only to a chat Microsoft Graph says the account is a member of, and
+/// the check writes nothing unless asked to write something.
+#[tokio::test]
+async fn the_write_check_posts_only_in_a_chat_the_account_is_a_member_of() {
+    let state = tempfile::tempdir().unwrap();
+    let audit = state.path().join("workiq-audit.jsonl");
+    let client = owner_client(state.path(), "owner", &audit);
+
+    let report = write_check(false, Some("19:others@thread.v2"), false)
+        .run(client.clone(), OWNER)
+        .await
+        .unwrap();
+    assert!(!report.passed());
+    let teams = &report.surfaces[0];
+    assert!(!teams.written && teams.left.is_none(), "{teams:?}");
+    assert!(
+        teams
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("aren't a member")
+    );
+
+    let nothing = write_check(false, None, false).run(client, OWNER).await;
+    assert!(nothing.is_err());
+    assert!(owner_writes(state.path()).is_empty());
+    assert!(report.writes.is_empty());
 }

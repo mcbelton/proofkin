@@ -82,7 +82,8 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    fn name(&self) -> &'static str {
+    /// Its name, as the audit file records it.
+    pub fn name(&self) -> &'static str {
         match self {
             Purpose::Step { .. } => "step",
             Purpose::KnowledgeImport => "knowledge-import",

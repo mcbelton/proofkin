@@ -415,6 +415,17 @@ impl Notifier {
     }
 
     async fn send_message(&self, subject: &str, text: &str, purpose: Purpose) -> Result<()> {
+        self.post(subject, text, purpose).await.map(|_| ())
+    }
+
+    /// Sends one message where the setting says, as [`Notifier::send`] does, and gives Work
+    /// IQ's answer (with a Teams message's id).
+    pub(crate) async fn post(
+        &self,
+        subject: &str,
+        text: &str,
+        purpose: Purpose,
+    ) -> Result<ToolResult> {
         let (client, address) = self.account.as_ref().map_err(|e| anyhow!("{e}"))?;
         match &self.setting {
             WorkIqNotices::Mail if !address.contains('@') => bail!(
@@ -432,7 +443,8 @@ impl Notifier {
         let result = client
             .call_tool_in(&context, &change.tool, change.arguments())
             .await?;
-        check_sent(&change.tool, &result)
+        check_sent(&change.tool, &result)?;
+        Ok(result)
     }
 
     /// Sends `sign_off`'s notice in the background, so it never holds up the sign-off; if it

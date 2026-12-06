@@ -28,6 +28,7 @@ pub mod login;
 pub mod notice;
 pub mod readable;
 pub mod stdio;
+pub mod write_check;
 
 pub use client::*;
 
