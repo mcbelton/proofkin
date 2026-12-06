@@ -487,6 +487,9 @@ pub(crate) struct MaintenanceRounds {
     tried: HashSet<String>,
     ci_heads: HashSet<String>,
     pub(crate) ci_retries: HashMap<String, RetryRound>,
+    /// The failed jobs re-run because they failed for GitHub's reasons, by head and job name:
+    /// each at most once.
+    ci_reruns: HashMap<(String, String), super::ci::CiRerun>,
     review_retries: HashMap<Vec<String>, RetryRound>,
     pub(crate) loaded: bool,
     pub(crate) ready: HashSet<String>,
@@ -547,6 +550,16 @@ impl MaintenanceRounds {
 
     pub(crate) fn record_ci(&mut self, head: &str) {
         self.ci_heads.insert(head.to_owned());
+    }
+
+    /// The re-run of failed job `job` on `head`, if there was one.
+    pub(crate) fn ci_rerun(&self, head: &str, job: &str) -> Option<&super::ci::CiRerun> {
+        self.ci_reruns.get(&(head.to_owned(), job.to_owned()))
+    }
+
+    pub(crate) fn record_ci_rerun(&mut self, head: &str, job: &str, rerun: super::ci::CiRerun) {
+        self.ci_reruns
+            .insert((head.to_owned(), job.to_owned()), rerun);
     }
 
     /// Which CI fix the next one is, of the most the pull request can still have:

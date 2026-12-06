@@ -3543,7 +3543,20 @@ ship after ok pr @alice:shop
   artifact CI uploads (scripts/evidence.py's report.json); only if that names none does it
   ask for a person, saying why. The progress note and comment say which source it read, e.g.
   "read the failed job's log on the 2nd try" or "used the evidence report: the job's log
-  wasn't available". It tries a failed head only once automatically
+  wasn't available".
+  No change fixes a failure of GitHub's, so before the model sees the log, the step checks
+  whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
+  marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
+  Server Error"), a runner that lost contact with GitHub or shut down, or an action or tool
+  download that failed. A failed build or test step's marked error is its exit code, so such a
+  failure goes to the model at once, even if its output names a server error. For GitHub's
+  reasons, the step re-runs the run's failed jobs instead (GitHub's "re-run failed jobs"),
+  without a model and without counting a CI round, and its card says so, e.g. "re-ran
+  `changes`: it failed for GitHub's reasons (Server Error)". It waits for the re-run like for
+  any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
+  once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
+  re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
+  say the re-run was tried. It tries a failed head only once automatically
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
