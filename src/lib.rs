@@ -39,6 +39,7 @@ pub mod mcp_preset;
 pub mod models;
 pub mod network;
 pub mod ops;
+pub mod peer_usage;
 pub mod perf;
 pub mod plan;
 pub mod plan_draft;

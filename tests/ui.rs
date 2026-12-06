@@ -19039,6 +19039,87 @@ async fn the_allowlist_sets_changes_and_removes_a_peers_microsoft_365_grant() {
     agent.shutdown().await;
 }
 
+/// The allowlist shows what a peer's tasks used of this agent's accounts, with the caps set
+/// on it, and **Usage caps…** sets them (`PUT /api/trust/{id}/caps`): they replace its caps
+/// in the usage file, where the agent reads them for its next task, and the activity says
+/// so. No caps removes them, and a peer that isn't on the allowlist is refused (#1212).
+#[tokio::test]
+async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    // The allowlist's peer's usage as the page shows it, and the activity's last line.
+    let shown = |state: Value| {
+        let said = state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["kind"] == "system")
+            .and_then(|i| i["text"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        (state["trusted"][0]["usage"].clone(), said)
+    };
+    let bob = SecretKey::generate().public();
+    let allow = json!({ "ticket": bob.to_string(), "name": "bob" });
+    let added = call("POST", "/api/trust", allow).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+
+    // What bob's tasks used, as the agent records them.
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    let path = profile.peer_usage_path();
+    let book = Arc::new(proofkin::peer_usage::UsageBook::new(path));
+    let today = proofkin::peer_usage::today();
+    let admitted = book.admit(&bob, "bob", today).unwrap().unwrap();
+    admitted.finish(None, 40_000).unwrap();
+    let used = "1 task · 40 seconds";
+    let (usage, _) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["week"], used, "{usage}");
+    assert_eq!(usage["caps_text"], "none", "{usage}");
+
+    // Usage caps… sets them: the usage file keeps them, the card shows them and the
+    // activity says so.
+    let caps = format!("/api/trust/{bob}/caps");
+    let set = json!({ "tasks_per_day": 20, "requests_per_month": 300 });
+    let saved = call("PUT", &caps, set.clone()).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let answer = json!({ "name": "bob", "caps": set.clone() });
+    assert_eq!(saved.json(), answer);
+    let words = "20 tasks a day, 300 premium requests a month";
+    let (usage, said) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["caps"], set, "{usage}");
+    assert_eq!(usage["caps_text"], words, "{usage}");
+    assert_eq!(usage["week"], used, "{usage}");
+    let capped = "Capped what bob's tasks may use of your accounts";
+    assert_eq!(said, format!("{capped}: {words}"));
+    let kept = book.read().unwrap().requester(&bob).unwrap().caps;
+    assert_eq!(
+        (kept.tasks_per_day, kept.requests_per_month),
+        (Some(20), Some(300))
+    );
+
+    // No caps removes them.
+    let off = call("PUT", &caps, json!({})).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    let (usage, said) = shown(call("GET", "/api/state", Value::Null).await.json());
+    assert_eq!(usage["caps_text"], "none", "{usage}");
+    assert_eq!(said, "bob's tasks may use your accounts without caps");
+
+    // A peer that isn't on the allowlist is refused, in the dialog's words.
+    let stranger = SecretKey::generate().public();
+    let unknown = format!("/api/trust/{stranger}/caps");
+    let refused = call("PUT", &unknown, json!({})).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.json()["error"].clone();
+    assert_eq!(error, "that peer is not on the allowlist");
+    agent.shutdown().await;
+}
+
 /// The allowlist holds a Microsoft 365 grant to the CLI's rules but says what is wrong in the
 /// dialog's words, without the CLI's flags: it takes label names only, so `unknown` (content
 /// with no label information), `off` (which isn't read as `--m365 off`, alone or among other

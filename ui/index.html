@@ -2165,6 +2165,46 @@
     </form>
   </dialog>
 
+  <dialog id="peer-caps-dialog" aria-labelledby="peer-caps-h">
+    <form method="dialog" id="peer-caps-form" novalidate>
+      <h2 id="peer-caps-h">Usage caps</h2>
+      <p class="muted small">Its tasks run on your model accounts. Past a cap, this agent refuses its new tasks until the next day or month (this machine's calendar), says why, and tells you.</p>
+      <p class="muted small" id="peer-caps-used"></p>
+      <label class="field narrow">
+        <span>Tasks a day</span>
+        <input id="peer-caps-tasks-day" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tasks-hint">
+      </label>
+      <label class="field narrow">
+        <span>Tasks a month</span>
+        <input id="peer-caps-tasks-month" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tasks-hint">
+        <span class="muted small" id="peer-caps-tasks-hint">Tasks still running count. Empty: no cap; 0 refuses all its tasks.</span>
+      </label>
+      <label class="field narrow">
+        <span>Tokens a day</span>
+        <input id="peer-caps-tokens-day" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tokens-hint">
+      </label>
+      <label class="field narrow">
+        <span>Tokens a month</span>
+        <input id="peer-caps-tokens-month" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-tokens-hint">
+        <span class="muted small" id="peer-caps-tokens-hint">The tokens its tasks' models read and wrote, as the providers report them; a task counts once it finishes. Empty: no cap.</span>
+      </label>
+      <label class="field narrow">
+        <span>Premium requests a day</span>
+        <input id="peer-caps-requests-day" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-requests-hint">
+      </label>
+      <label class="field narrow">
+        <span>Premium requests a month</span>
+        <input id="peer-caps-requests-month" type="number" min="0" step="1" inputmode="numeric" aria-describedby="peer-caps-requests-hint">
+        <span class="muted small" id="peer-caps-requests-hint">GitHub Copilot's premium requests; a task counts once it finishes. Empty: no cap.</span>
+      </label>
+      <p class="form-error" id="peer-caps-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="peer-caps-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="peer-caps-submit">Save caps</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="checks-run-dialog" aria-labelledby="checks-run-h">
     <form method="dialog" id="checks-run-form" novalidate>
       <h2 id="checks-run-h">Run checks</h2>
