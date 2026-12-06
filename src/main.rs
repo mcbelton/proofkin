@@ -2450,9 +2450,14 @@ request with your GitHub account, closing the issues the work is for and carryin
 signed proof, and follows it until it is merged or closed. It opens only work it did for
 the peer that asks, as it was done. Branch protection still decides what merging needs.
 With --approve, it opens each one only once you approve it (web UI: Approvals).
+Each round it runs on an open pull request (review comments, conflicts, a failed CI check)
+runs the checks the signed work ran. --checks names more of the folder's checks every such
+round runs too, as the repository's CI does (--checks \"\" clears them); without them, a CI
+fix also runs the folder's check named like the failed CI check, if there is one.
 examples:
   proofkin share pull-requests app --profile alice
-  proofkin share pull-requests app --approve --profile alice")]
+  proofkin share pull-requests app --approve --profile alice
+  proofkin share pull-requests app --checks fmt,clippy,claims --profile alice")]
     PullRequests {
         /// The shared folder (a repository linked with `repo link`).
         name: String,
@@ -2462,6 +2467,10 @@ examples:
         /// You approve each pull request before it is opened.
         #[arg(long, conflicts_with = "off")]
         approve: bool,
+        /// The folder's checks every pull request round runs, comma-separated ("" clears
+        /// them; left out, they stay as they are).
+        #[arg(long, value_name = "NAMES", conflicts_with = "off")]
+        checks: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -4499,6 +4508,12 @@ fn share_extras(share: &proofkin::shares::Share) -> String {
         } else {
             "; takes pull request steps"
         };
+        if !share.pull_request_checks.is_empty() {
+            extras += &format!(
+                "; pull request rounds also run: {}",
+                share.pull_request_checks.join(", ")
+            );
+        }
     }
     if !share.mcp.is_empty() {
         extras += &format!(
@@ -7037,6 +7052,7 @@ fn run_share(command: ShareCommand) -> Result<()> {
             name,
             off,
             approve,
+            checks,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
@@ -7050,9 +7066,18 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     })?;
             }
             let data = profile.data_folder();
-            proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
-                shares.set_pull_requests(&name, !off, approve)
-            })?;
+            let (round_checks, _) =
+                proofkin::shares::ShareStore::update(&profile.shares_path(), data, |shares| {
+                    shares.set_pull_requests(&name, !off, approve)?;
+                    if let Some(checks) = &checks {
+                        let names: Vec<String> = checks.split(',').map(str::to_owned).collect();
+                        shares.set_pull_request_checks(&name, &names)?;
+                    }
+                    Ok(shares
+                        .get(&name)
+                        .map(|s| s.pull_request_checks.clone())
+                        .unwrap_or_default())
+                })?;
             if off {
                 println!(
                     "profile '{}': '{name}' no longer takes pull request steps",
@@ -7069,6 +7094,14 @@ fn run_share(command: ShareCommand) -> Result<()> {
                     },
                     profile.name
                 );
+                if round_checks.is_empty() {
+                    println!("pull request rounds run the checks the signed work ran");
+                } else {
+                    println!(
+                        "pull request rounds run the checks the signed work ran and: {}",
+                        round_checks.join(", ")
+                    );
+                }
             }
         }
         ShareCommand::Remove { name, profile } => {

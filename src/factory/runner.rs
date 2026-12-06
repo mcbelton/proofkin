@@ -658,6 +658,7 @@ fn folder(
         team_approval: false,
         pull_requests: false,
         pull_request_approval: false,
+        pull_request_checks: Vec::new(),
     })
 }
 
@@ -1795,6 +1796,7 @@ mod tests {
             team_approval: false,
             pull_requests: false,
             pull_request_approval: false,
+            pull_request_checks: Vec::new(),
         };
         let task = task_of(&evaluation, &run, &c, &text, &share, Some(2));
         assert!(

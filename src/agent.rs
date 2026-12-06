@@ -242,6 +242,50 @@ fn pull_work_basis(
     basis
 }
 
+/// The checks a pull request round runs: the signed work's, then the folder's pull request
+/// checks, each once. Without pull request checks, a CI fix also runs the folder's check
+/// named like the failed CI check, when the requester may run it.
+fn pull_round_checks(
+    signed: &Evidence,
+    share: &Share,
+    access: Access,
+    failed: Option<&str>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    };
+    for check in &signed.checks {
+        add(&check.name);
+    }
+    if share.pull_request_checks.is_empty() {
+        // GitHub can name an Actions check `workflow / job`.
+        let named = failed.and_then(|name| {
+            let job = name.rsplit_once(" / ").map_or(name, |(_, job)| job);
+            [name, job]
+                .into_iter()
+                .find(|name| share.checks.contains_key(*name))
+        });
+        if let Some(name) = named.filter(|_| access >= Access::Full) {
+            add(name);
+        }
+    } else {
+        for name in &share.pull_request_checks {
+            add(name);
+        }
+    }
+    names
+}
+
+/// Says that a round merged its base first, as CI builds the pull request.
+fn merged_base_note(base: Option<&str>, merge: &str) -> String {
+    let short: String = merge.chars().take(7).collect();
+    let base = base.unwrap_or("the base");
+    format!(" Merged {base} first in `{short}`, as CI builds the pull request merged with it.")
+}
+
 struct FetchedPullBranch {
     repo: Repo,
     creds: GithubCredentials,
@@ -5869,6 +5913,7 @@ impl Inner {
                                 share,
                                 opened,
                                 tip,
+                                now.base.as_deref(),
                                 &ask.commit,
                                 signed,
                                 &check,
@@ -6262,8 +6307,8 @@ impl Inner {
             return Ok(ReviewPoll::NeedsPerson);
         }
         // The head and threads are read separately; a push can land between them.
-        match pulls.status(&share.name, opened.number).await {
-            Ok(current) if current.head.as_ref() == Some(tip) => {}
+        let base = match pulls.status(&share.name, opened.number).await {
+            Ok(current) if current.head.as_ref() == Some(tip) => current.base,
             Ok(_) => {
                 report(
                     "waiting for GitHub to confirm the head before addressing reviews",
@@ -6278,14 +6323,25 @@ impl Inner {
                 );
                 return Ok(ReviewPoll::RefreshHead);
             }
-        }
+        };
         report(
             &format!("{round}: addressing {} review comments", pending.len()),
             None,
         );
         let (head, summary, count, needs_person) = match self
             .address_pull_reviews(
-                pulls, id, task_id, share, opened, tip, original, signed, &pending, &round, retry,
+                pulls,
+                id,
+                task_id,
+                share,
+                opened,
+                tip,
+                base.as_deref(),
+                original,
+                signed,
+                &pending,
+                &round,
+                retry,
                 statuses,
             )
             .await
@@ -6347,6 +6403,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
+        base: Option<&str>,
         original: &str,
         signed: &Evidence,
         threads: &[&ReviewThread],
@@ -6368,7 +6425,7 @@ impl Inner {
         if repo.path.canonicalize()? != share.path.canonicalize()? {
             bail!("the linked clone isn't the shared folder");
         }
-        let wt = Worktree::for_pull_request(
+        let mut wt = Worktree::for_pull_request(
             &repo.path,
             &self.worktrees_dir.join(&share.name),
             &tip.branch,
@@ -6376,6 +6433,7 @@ impl Inner {
         )
         .await?;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+        let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
         let result = self
             .run_pull_task(
                 id,
@@ -6424,7 +6482,7 @@ impl Inner {
                 .commit_pull_changes(&result.tree, "Address review comments")
                 .await?;
             creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
+                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
                 .await?;
             if let Err(error) =
                 Self::record_pull_update(&wt, opened.number, original, &commit).await
@@ -6477,6 +6535,9 @@ impl Inner {
             }
         }
         let mut summary = format!("{addressed}. {}", result.details);
+        if let (Some(merge), Some(_)) = (&merged, &commit) {
+            summary += &merged_base_note(base, merge);
+        }
         if !fixed.is_empty() {
             summary += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
         }
@@ -6514,6 +6575,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
+        base: Option<&str>,
         original: &str,
         signed: &Evidence,
         check: &FailedCheck,
@@ -6540,7 +6602,7 @@ impl Inner {
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
-            let wt = Worktree::for_pull_request(
+            let mut wt = Worktree::for_pull_request(
                 &repo.path,
                 &self.worktrees_dir.join(&share.name),
                 &tip.branch,
@@ -6548,6 +6610,7 @@ impl Inner {
             )
             .await?;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
+            let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
             let log = check.log(&repo, &creds).await?;
             let fixed = self
                 .run_pull_task(
@@ -6584,13 +6647,16 @@ impl Inner {
                 files += &format!(", and {} more", paths.len() - listed);
             }
             creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, &commit)
+                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
                 .await?;
             let reason = fixed.ci_reason.map_or_else(
                 || "The model gave no reason.".to_owned(),
                 |reason| format!("Reason: {reason}"),
             );
             let mut details = fixed.details;
+            if let Some(merge) = &merged {
+                details += &merged_base_note(base, merge);
+            }
             if let Err(error) =
                 Self::record_pull_update(&wt, opened.number, original, &commit).await
             {
@@ -6789,6 +6855,23 @@ impl Inner {
         })
     }
 
+    /// Merges the pull request's current base into a review or CI-fix round's worktree when
+    /// the head lacks some of it, so the round works on and checks what CI builds. A base
+    /// that conflicts is left to the conflict update.
+    async fn merge_pull_base(
+        repo: &Repo,
+        creds: &GithubCredentials,
+        wt: &mut Worktree,
+        base: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        let commit = creds.fetch_pr_branch(repo, base).await?;
+        let subject = format!("Merge {base} into {}", wt.branch);
+        wt.merge_base_first(&commit, &subject).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn update_pull_branch(
         &self,
@@ -6853,12 +6936,7 @@ impl Inner {
                     format!("Merged {base} cleanly"),
                 )
             } else {
-                let checks = signed
-                    .checks
-                    .iter()
-                    .map(|check| check.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let checks = pull_round_checks(signed, &active, access, None).join(", ");
                 let paths = merge.conflicts.join(", ");
                 let mut pending = format!("Merging {base}: resolving conflicts in {paths}");
                 if !checks.is_empty() {
@@ -6908,7 +6986,7 @@ impl Inner {
             let commit = wt.commit_merge(&tree, &fetched, &subject).await?;
             self.pull_update_access(id, share)?;
             creds
-                .push_pr_commit(&repo, branch, &conflict.head_commit, &commit)
+                .push_pr_commit(&repo, branch, &conflict.head_commit, None, &commit)
                 .await?;
             let local = Self::record_pull_update(&wt, opened.number, original, &commit)
                 .await
@@ -7080,11 +7158,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
-        let mut checks = signed
-            .checks
+        let failed = match work {
+            PullTask::Ci(check, _) => Some(check.name.as_str()),
+            _ => None,
+        };
+        let names = pull_round_checks(signed, share, access, failed);
+        let mut checks = names
             .iter()
-            .map(|check| {
-                let name = &check.name;
+            .map(|name| {
                 if name == crate::spec::DEPS && access < Access::Full {
                     bail!("check {name} needs full access");
                 } else if crate::spec::is_built_in(name) {
@@ -7343,6 +7424,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     |model| format!("{} ({provider})", conflicts_named(&[model])),
                 );
                 let mut details = format!("Model: {model}.");
+                let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results
                     .iter()
                     .filter(|r| r.passed)
@@ -7350,8 +7432,18 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .collect();
                 if task.checks.is_empty() {
                     details += " No checks were requested.";
-                } else if !passed.is_empty() {
+                } else if passed.len() == ran_checks.len() {
                     details += &format!(" Checks passed: {}.", conflicts_named(&passed));
+                } else {
+                    let passed = if passed.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        conflicts_named(&passed)
+                    };
+                    details += &format!(
+                        " Checks run: {}; passed: {passed}.",
+                        conflicts_named(&ran_checks)
+                    );
                 }
                 let ci_reason = match work {
                     PullTask::Ci(..) => FailedCheck::fix_reason(&ran.output),

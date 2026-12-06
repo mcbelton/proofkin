@@ -60,6 +60,8 @@ enum Mode {
     MovedHead,
     NoModel,
     Off,
+    /// The signed work ran `fmt`; the folder offers logged `fmt`, `test` and `claims` checks.
+    RoundChecks,
 }
 
 struct Reviewer {
@@ -69,6 +71,12 @@ struct Reviewer {
     calls: AtomicUsize,
     ci_output: OnceLock<String>,
     release_run: Notify,
+    /// The checks every model task must name.
+    checks: Mutex<Vec<String>>,
+    /// The failed CI job a CI fix is asked about.
+    job: Mutex<String>,
+    /// Whether each CI fix's workspace had the base's `from-main.txt`.
+    saw_main: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -83,11 +91,19 @@ impl Executor for Reviewer {
             timeout(Duration::from_millis(10), std::future::pending::<()>()).await?;
         }
         assert_eq!(task.attempts, Some(2));
-        assert_eq!(task.checks, [CHECK]);
+        assert_eq!(task.checks, *self.checks.lock().unwrap());
         assert_eq!(ctx.access, Access::Full);
         assert!(!ctx.workspace.ends_with("clone"));
         assert!(task.prompt.starts_with(proofkin::boundary::DIRECTIVE));
         assert!(task.prompt.contains("Change nothing else"));
+        if task
+            .prompt
+            .contains("## Merge conflicts with the repository")
+        {
+            assert!(self.mode == Mode::RoundChecks);
+            fs::write(ctx.workspace.join("README.md"), "valid merged\n")?;
+            return Ok(Ran::new("Resolved", Some("fake-model".into())));
+        }
         if let Some((_, envelope)) = task.prompt.split_once(CI_CONTENT_SOURCE) {
             let (body, after) = envelope.split_once("</external_content>").unwrap();
             assert!(after.trim().is_empty(), "the log cannot close its envelope");
@@ -97,7 +113,7 @@ impl Executor for Reviewer {
                 task.prompt
                     .contains("Reason: <what failed and what you changed, in one sentence>")
             );
-            assert!(body.contains(&format!("Failed job: {JOB}")));
+            assert!(body.contains(&format!("Failed job: {}", self.job.lock().unwrap())));
             let log: Vec<_> = body
                 .lines()
                 .skip_while(|line| *line != "Log (last 200 lines):")
@@ -130,6 +146,10 @@ impl Executor for Reviewer {
                 let previous = fs::read_to_string(ctx.workspace.join("README.md"))?;
                 assert_eq!(previous.trim_end(), "valid CI fix 1");
             }
+            self.saw_main
+                .lock()
+                .unwrap()
+                .push(ctx.workspace.join("from-main.txt").exists());
             let text = if self.mode == Mode::FailingCheck {
                 "broken".to_owned()
             } else if self.mode == Mode::CheckTimeout && attempt == 1 {
@@ -210,7 +230,8 @@ impl Executor for Reviewer {
                 | Mode::HoldForStatus
                 | Mode::MovedHead
                 | Mode::CheckTimeout
-                | Mode::ModelTimeout => "valid reviewed work",
+                | Mode::ModelTimeout
+                | Mode::RoundChecks => "valid reviewed work",
                 Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
                     panic!("the model shouldn't run")
                 }
@@ -452,6 +473,25 @@ fn recorded_review_round(tried: &str) -> Value {
     })
 }
 
+/// A check of the folder in [`Mode::RoundChecks`]: it logs its name and what it checked to
+/// `check-runs.jsonl` in `root`, and passes on a README that starts with `valid`.
+fn round_check(root: &Path, name: &str) -> String {
+    let script = root.join("round-check.cjs");
+    let log = serde_json::to_string(&root.join("check-runs.jsonl")).unwrap();
+    fs::write(
+        &script,
+        format!(
+            "const fs = require('node:fs');
+const text = fs.readFileSync('README.md', 'utf8');
+const run = {{ name: process.argv[2], readme: text.trim(), main: fs.existsSync('from-main.txt') }};
+fs.appendFileSync({log}, JSON.stringify(run) + String.fromCharCode(10));
+if (!text.startsWith('valid')) process.exitCode = 1;"
+        ),
+    )
+    .unwrap();
+    format!(r#"node "{}" {name}"#, script.display())
+}
+
 async fn wait_for(what: &str, ready: impl Fn() -> bool) {
     timeout(TEST_WAIT, async {
         while !ready() {
@@ -616,16 +656,24 @@ impl Fixture {
 
         let boss_key = SecretKey::generate();
         let worker_key = SecretKey::generate();
-        let check = if mode == Mode::CheckTimeout {
+        let check = if mode == Mode::RoundChecks {
+            round_check(root, "fmt")
+        } else if mode == Mode::CheckTimeout {
             concat!(
                 r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
                 "if (text.startsWith('slow-check')) setTimeout(() => {}, 60000);",
                 r#"else if (!text.startsWith('valid')) process.exitCode = 1;""#,
             )
+            .to_owned()
         } else if cfg!(windows) {
-            "findstr /c:valid README.md"
+            "findstr /c:valid README.md".to_owned()
         } else {
-            "grep -F valid README.md"
+            "grep -F valid README.md".to_owned()
+        };
+        let signed_check = if mode == Mode::RoundChecks {
+            "fmt"
+        } else {
+            CHECK
         };
         let mut evidence = Evidence::new(
             EvidenceKind::Task,
@@ -637,8 +685,8 @@ impl Fixture {
         evidence.git = Some(work);
         evidence.provider = Some(Provider::Copilot);
         evidence.checks.push(CheckResult {
-            name: CHECK.into(),
-            command: check.into(),
+            name: signed_check.into(),
+            command: check.clone(),
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
@@ -675,6 +723,9 @@ impl Fixture {
             calls: AtomicUsize::new(0),
             ci_output: OnceLock::new(),
             release_run: Notify::new(),
+            checks: Mutex::new(vec![signed_check.to_owned()]),
+            job: Mutex::new(JOB.to_owned()),
+            saw_main: Mutex::default(),
         });
         let mut worker = AgentConfig::new("worker", worker_key);
         worker.network = Network::Local;
@@ -690,15 +741,17 @@ impl Fixture {
         if mode != Mode::NoModel {
             worker.executor = Some(reviewer.clone());
         }
+        let offered: BTreeMap<String, String> = if mode == Mode::RoundChecks {
+            ["fmt", "test", "claims"]
+                .into_iter()
+                .map(|name| (name.to_owned(), round_check(root, name)))
+                .collect()
+        } else {
+            [(CHECK.to_owned(), check)].into()
+        };
         worker
             .shares
-            .add_with(
-                "app",
-                &clone,
-                Access::Full,
-                [(CHECK.to_owned(), check.to_owned())].into(),
-                true,
-            )
+            .add_with("app", &clone, Access::Full, offered, true)
             .unwrap();
         worker.shares.set_pull_requests("app", true, false).unwrap();
         worker.trust.allow(TrustedPeer {
@@ -847,6 +900,11 @@ impl Fixture {
     }
 
     fn fail_ci_here(&mut self) {
+        self.fail_ci_named(JOB);
+    }
+
+    fn fail_ci_named(&mut self, job: &str) {
+        *self.reviewer.job.lock().unwrap() = job.to_owned();
         self.state["mergeStateStatus"] = json!("BLOCKED");
         self.state["checkHead"] = json!(self.head());
         self.state["ciRollup"] = json!("PENDING"); // Other jobs can still be running.
@@ -864,7 +922,7 @@ impl Fixture {
         ]
         .join("/");
         self.state["checks"] = json!([{
-            "name": JOB, "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": true,
+            "name": job, "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": true,
             "checkSuite": { "app": { "slug": "github-actions" } },
             "detailsUrl": details_url,
         }]);
@@ -926,6 +984,44 @@ impl Fixture {
             &["push", "-q", "origin", &format!("HEAD:refs/heads/{BRANCH}")],
         );
         git(&contributor, &["rev-parse", "HEAD"])
+    }
+
+    /// The [`round_check`] runs on a README with `readme`: each check's name and whether
+    /// its checkout had the base's `from-main.txt`.
+    fn round_checks_on(&self, readme: &str) -> Vec<(String, bool)> {
+        let log = self.dir.path().join("check-runs.jsonl");
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|run| run["readme"] == readme)
+            .map(|run| {
+                (
+                    run["name"].as_str().unwrap().to_owned(),
+                    run["main"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Commits `content` to `path` on main and pushes it, without touching the branch.
+    fn advance_main(&self, path: &str, content: &str) -> String {
+        fs::write(self.clone.join(path), content).unwrap();
+        git(&self.clone, &["add", "--", path]);
+        git(
+            &self.clone,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "commit",
+                "-qm",
+                "Base advanced",
+            ],
+        );
+        git(&self.clone, &["push", "-q", "origin", "main"]);
+        git(&self.clone, &["rev-parse", "HEAD"])
     }
 
     fn report_new_base_conflict(&mut self, index: usize) {
@@ -2696,6 +2792,170 @@ fn a_pull_request_step_fixes_ci_on_a_merge_someone_else_pushed() {
                     .any(|p| p.phase == Phase::PullRequest && p.text.contains(&notice)),
                 "{progress:?}"
             );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_also_runs_the_folders_check_named_like_the_failed_ci_check() {
+    with_fake_gh(
+        "a_ci_fix_also_runs_the_folders_check_named_like_the_failed_ci_check",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            // The signed work ran only `fmt`; the folder also offers `test` and `claims`.
+            *f.reviewer.checks.lock().unwrap() = vec!["fmt".into(), "test".into()];
+            f.fail_ci_named("test");
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            let origin = &f.reviewer.origin;
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%P", &head]),
+                f.signed
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{head}:README.md")]),
+                "valid CI fix 1"
+            );
+            // Both checks passed on the pushed fix; only then was it pushed.
+            assert_eq!(
+                f.round_checks_on("valid CI fix 1"),
+                [("fmt".to_owned(), false), ("test".to_owned(), false)]
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains("Checks passed: `fmt`, `test`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn pull_request_checks_run_in_review_conflict_and_ci_fix_rounds() {
+    with_fake_gh(
+        "pull_request_checks_run_in_review_conflict_and_ci_fix_rounds",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::RoundChecks, vec![thread("fix", "writer", "User")]).await;
+            let mut shares = f.worker.shares();
+            let refused = shares
+                .set_pull_request_checks("app", &["fmt".into(), "lint".into()])
+                .unwrap_err();
+            assert_eq!(
+                format!("{refused:#}"),
+                "'app' has no check named 'lint' (its checks: claims, fmt, test)"
+            );
+            shares
+                .set_pull_request_checks("app", &["fmt".into(), "claims".into()])
+                .unwrap();
+            assert_eq!(
+                shares.get("app").unwrap().pull_request_checks,
+                ["fmt", "claims"]
+            );
+            f.worker.set_shares(shares);
+            // The signed work's `fmt` and the pull request checks, each once.
+            *f.reviewer.checks.lock().unwrap() = vec!["fmt".into(), "claims".into()];
+            let ran = [("fmt".to_owned(), false), ("claims".to_owned(), false)];
+            let run = f.start();
+
+            wait_for("the review round", || f.summaries().len() == 1).await;
+            assert_eq!(f.round_checks_on("valid reviewed work"), ran);
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            assert!(
+                summary.contains("Checks passed: `fmt`, `claims`."),
+                "{summary}"
+            );
+
+            let reviewed = f.head();
+            let main = f.advance_main("README.md", "main moved\n");
+            f.state["conflict"] = json!({"head": reviewed, "base": main});
+            f.save();
+            wait_for("the conflict update", || f.head() != reviewed).await;
+            let merged = f.head();
+            let origin = f.reviewer.origin.clone();
+            let origin = &origin;
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%P", &merged]),
+                format!("{reviewed} {main}")
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{merged}:README.md")]),
+                "valid merged"
+            );
+            assert_eq!(f.round_checks_on("valid merged"), ran);
+
+            f.fail_ci_named("lint");
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let fixed = f.head();
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%P", &fixed]),
+                merged
+            );
+            let readme = bare_git(origin, &["show", &format!("{fixed}:README.md")]);
+            assert!(readme.starts_with("valid CI fix"), "{readme}");
+            assert_eq!(f.round_checks_on(&readme), ran);
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains("Checks passed: `fmt`, `claims`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_on_a_head_behind_its_base_checks_and_pushes_the_merge_with_the_base() {
+    with_fake_gh(
+        "a_ci_fix_on_a_head_behind_its_base_checks_and_pushes_the_merge_with_the_base",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            let main = f.advance_main("from-main.txt", "New work on main");
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            let origin = &f.reviewer.origin;
+            let merge = bare_git(origin, &["rev-parse", &format!("{head}^1")]);
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%P", &head]),
+                merge
+            );
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%P", &merge]),
+                format!("{} {main}", f.signed)
+            );
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%s", &merge]),
+                format!("Merge main into {BRANCH}")
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{head}:README.md")]),
+                "valid CI fix 1"
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{head}:from-main.txt")]),
+                "New work on main"
+            );
+            assert_eq!(git(&f.clone, &["rev-parse", BRANCH]), head);
+            // The model and the check both worked on the head merged with its base.
+            assert_eq!(*f.reviewer.saw_main.lock().unwrap(), [true]);
+            assert_eq!(
+                f.round_checks_on("valid CI fix 1"),
+                [("fmt".to_owned(), true)]
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains(&format!("Merged main first in `{}`", &merge[..7])),
+                "{comments:?}"
+            );
+            assert!(comments[0].contains("Changed files: `README.md`."));
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );

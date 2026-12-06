@@ -974,6 +974,17 @@
       ]
     },
     {
+      "id": "PR-ROUND-CHECKS",
+      "area": "plans",
+      "claim": "A folder's owner can name checks every pull request round must pass: proofkin share pull-requests <folder> --checks <names> stores them on the share (share list shows them); each must be one of the folder's checks, an unknown name is refused, and --checks \"\" clears them. Review rounds, conflict resolutions and CI fixes run the signed work's checks plus those, each once. Without them, a CI fix also runs the folder's check named like the failed CI check (or the job part of a workflow / job name), when there is one. When the pull request's base has commits its head lacks, a review round or CI fix first merges the fetched base into its worktree as Merge <base> into <branch>, so the model works and the checks run on what CI builds; a base that conflicts is left to the conflict update. The round pushes the merge and its change together, after the sign-offs, and its comment says it merged the base first. The round's report and comment name every check it ran.",
+      "tests": [
+        "lib::shares::pull_request_checks_are_the_folders_own_and_can_be_cleared",
+        "pull_reviews::a_ci_fix_also_runs_the_folders_check_named_like_the_failed_ci_check",
+        "pull_reviews::pull_request_checks_run_in_review_conflict_and_ci_fix_rounds",
+        "pull_reviews::a_ci_fix_on_a_head_behind_its_base_checks_and_pushes_the_merge_with_the_base"
+      ]
+    },
+    {
       "id": "PLAN-PR-CHAIN",
       "area": "plans",
       "claim": "Features that build on each other can run in one plan in the same folder. Each pull request step opens only the work it waits for that was not covered by an earlier pull request step it waits for. The plan check rejects unordered work and pull request steps with no new work. When a work step waits for a merged pull request, it fetches again before creating its worktree and names the starting commit in progress. Its pull request contains only the new work. Closing the earlier pull request without merging fails that step and skips the steps that depend on it. The plan drafter shows how to write a chain with one pull request per feature.",

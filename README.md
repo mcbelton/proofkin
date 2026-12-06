@@ -2039,6 +2039,7 @@ folder, in a repository linked to its profile:
 ```powershell
 proofkin share pull-requests shop --profile alice   # --off stops it; share list shows it
 proofkin share pull-requests shop --approve --profile alice   # you approve each one first
+proofkin share pull-requests shop --checks fmt,clippy,claims --profile alice   # see below
 ```
 
 or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
@@ -2197,6 +2198,20 @@ ship after ok pr @alice:shop
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- **Checks of a maintenance round.** A review round, a conflict resolution and a CI fix
+  run the `verify=` checks of the step that made the branch's work. Their owner can name
+  more of the folder's checks that every such round runs too, as the repository's CI does:
+  `proofkin share pull-requests shop --checks fmt,clippy,claims` (each must be one of the
+  folder's checks; `--checks ""` clears them; `share list` shows them). Each check runs
+  once. Without them, a CI fix also runs the folder's check named like the failed CI
+  check, if there is one: a failed job `test` (or `ci / test`) adds the folder's check
+  `test`. The round's progress and comment name every check it ran, and which passed.
+- GitHub's CI builds a pull request's head merged into its current base. So when the base
+  has commits the head lacks, a review round or CI fix first merges the fetched base into
+  its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
+  that merge. A base that conflicts is left to the conflict update; the round works on
+  the head as before. The round pushes the merge with its change, and its comment says
+  so; both come after the sign-offs. A review round that changes nothing pushes neither.
 - In a folder whose checks include the claims gate (a `claims` check, or a repository with
   `evidence/claims.json`), the model of a review round or a CI fix is told that a test it
   adds must be named in a claim in the claims file, or the claims gate fails. When the
@@ -5645,7 +5660,9 @@ A worker decides exactly what each peer can see:
   threads started by a repository writer (write, maintain or admin) or Copilot's code reviewer
   count. Review text and diff hunks go to the model as external content, not authority to
   change the task or grant more access. Review fixes use the step's existing folder access
-  and checks, and are not covered by earlier sign-offs.
+  and checks, and are not covered by earlier sign-offs. `--checks fmt,clippy,claims` names
+  more of the folder's checks every round on its pull requests runs (`--checks ""` clears
+  them; see [checks of a maintenance round](#pull-request-steps-opening-the-pull-request-from-the-plan)).
 - `proofkin github copilot-review on|off --profile P` (GitHub card: **Ask Copilot to
   review each pull request**) is a separate, off-by-default opt-in for the profile that
   opens the pull request step. It asks GitHub's Copilot code review service to review

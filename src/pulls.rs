@@ -402,6 +402,8 @@ pub struct Status {
     pub conflict: Option<Conflict>,
     /// The head of a pull request whose branch is in the linked repository.
     pub head: Option<PullHead>,
+    /// The branch it merges into.
+    pub base: Option<String>,
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
@@ -934,6 +936,7 @@ impl PullRequests for ProfilePulls {
             state: state.to_owned(),
             conflict,
             head,
+            base: pr["baseRefName"].as_str().map(str::to_owned),
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             draft_mergeable,
