@@ -150,6 +150,11 @@ pub struct ShareInfo {
     /// Its checks its pull requests' CI also runs (see [`Share::ci_checks`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ci_checks: Vec<String>,
+    /// For a linked repository: what GitHub answered its agent's account about it (access,
+    /// or a refusal for SAML single sign-on, an IP allow list or the enterprise boundary),
+    /// as its agent last checked (older agents send none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_check: Option<crate::github_policy::RepoCheck>,
 }
 
 impl ShareInfo {
@@ -659,6 +664,8 @@ impl ShareStore {
                     } else {
                         Vec::new()
                     },
+                    // The agent adds what GitHub answered (see `watch_github_policy`).
+                    github_check: None,
                 }
             })
             .collect()

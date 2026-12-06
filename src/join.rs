@@ -181,7 +181,8 @@ impl JoinArgs {
         profile.save()?;
         refresh_folders(&repos, github.as_ref()).await?;
         prepare_folders(&profile, &invite, github.as_ref(), &pending_path, pending).await?;
-        invite.submit(key, network).await.map_err(|e| {
+        let services = profile.network_services();
+        invite.submit(key, network, &services).await.map_err(|e| {
             if e.is::<crate::invite::Refused>() {
                 e
             } else {

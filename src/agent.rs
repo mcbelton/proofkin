@@ -10,7 +10,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -721,6 +721,8 @@ const CACHE_CLEAN_INTERVAL: Duration = Duration::from_secs(30);
 const HOUR: Duration = Duration::from_secs(3600);
 /// How often the agent looks whether a shared folder's toolchain is due to be measured again.
 const TOOLCHAIN_POLL: Duration = Duration::from_secs(60);
+/// How often the agent asks GitHub again about a shared folder's linked repository.
+const GITHUB_CHECK_EVERY: Duration = HOUR;
 /// How long a dropped peer may take to reconnect before `PeerDisconnected` is reported.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 /// The longest wait for a peer that is reconnecting (see [`Agent::settle_peers`]), and
@@ -744,8 +746,8 @@ const MAX_PRIVATE_CHAT_BYTES: usize = 8_000;
 /// How the agent reaches peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Network {
-    /// Over the internet: NAT hole punching, public relays as fallback, and
-    /// lookup of peers by endpoint id (n0 relay and DNS services).
+    /// Over the internet: NAT hole punching, relays as fallback, and lookup of peers by
+    /// endpoint id (n0's relay and DNS services, or the profile's own: `proofkin network`).
     #[default]
     Internet,
     /// Direct IP connections only (LAN, VPN, tests). No relays or lookup services.
@@ -766,6 +768,14 @@ pub struct AgentConfig {
     /// Identity; the public half is the agent's endpoint id.
     pub secret_key: SecretKey,
     pub network: Network,
+    /// Self-hosted relays and lookup used instead of n0's on the internet (see
+    /// [`crate::network`]); empty: n0's.
+    pub services: crate::network::NetworkServices,
+    /// The DNS resolver its endpoint uses; None: the system's. Tests record its lookups.
+    pub dns_resolver: Option<iroh::dns::DnsResolver>,
+    /// Asks GitHub about its folders' linked repositories (access, single sign-on, IP allow
+    /// list, enterprise boundary), so its peers see what to fix; None: it doesn't.
+    pub github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
     /// UDP socket to bind (default: any port on all interfaces).
     pub bind: Option<SocketAddr>,
     /// Peers this agent accepts connections from and dials.
@@ -859,6 +869,9 @@ impl AgentConfig {
             service: false,
             secret_key,
             network: Network::Internet,
+            services: Default::default(),
+            dns_resolver: None,
+            github_policy: None,
             bind: None,
             trust: TrustStore::default(),
             private_chat: false,
@@ -2123,6 +2136,10 @@ struct Inner {
     /// Measures the toolchains of its Cargo folders (see [`Inner::watch_toolchains`]).
     rust_tools: Option<Arc<dyn crate::setup::RustTools + Send + Sync>>,
     toolchains: Mutex<crate::setup::Toolchains>,
+    /// Asks GitHub about its linked repositories (see [`Inner::watch_github_policy`]).
+    github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
+    /// What GitHub last answered, by folder: the repository checked, when, and the answer.
+    repo_checks: Mutex<BTreeMap<String, (String, Instant, crate::github_policy::RepoCheck)>>,
     /// Wakes [`Inner::watch_toolchains`] when the shared folders change.
     shares_changed: Notify,
     owner: Option<String>,
@@ -2244,10 +2261,11 @@ impl Agent {
         invites: Option<crate::invite::Acceptor>,
         context_serve_timeout: Duration,
     ) -> Result<Bound> {
-        let builder = match config.network {
-            Network::Internet => Endpoint::builder(presets::N0),
-            Network::Local => Endpoint::builder(presets::Minimal),
-        };
+        let builder = crate::network::endpoint_builder(
+            config.network,
+            &config.services,
+            config.dns_resolver,
+        )?;
         let mut alpns = vec![ALPN.to_vec()];
         if invites.is_some() {
             alpns.push(crate::invite::ALPN.to_vec());
@@ -2326,6 +2344,8 @@ impl Agent {
             repos_path: config.repos_path,
             rust_tools: config.rust_tools,
             toolchains: Mutex::default(),
+            github_policy: config.github_policy,
+            repo_checks: Mutex::default(),
             shares_changed: Notify::new(),
             owner: config.owner,
             role: config.role,
@@ -2381,6 +2401,9 @@ impl Agent {
         }
         if inner.rust_tools.is_some() {
             tokio::spawn(inner.clone().watch_toolchains());
+        }
+        if inner.github_policy.is_some() && inner.repos_path.is_some() {
+            tokio::spawn(inner.clone().watch_github_policy());
         }
         let agent = Self {
             inner: inner.clone(),
@@ -4498,8 +4521,17 @@ impl Inner {
                 .visible_with_repos(&p.shares, p.access, &repos.repos);
         drop(trust);
         let toolchains = self.toolchains.lock().unwrap();
+        let repo_checks = self.repo_checks.lock().unwrap();
         for share in &mut shares {
             share.toolchain = toolchains.get(&share.name).cloned();
+            share.github_check = repo_checks
+                .get(&share.name)
+                .filter(|(slug, _, _)| {
+                    share
+                        .repo_parts()
+                        .is_some_and(|(_, linked)| linked == slug.as_str())
+                })
+                .map(|(_, _, check)| check.clone());
         }
         shares
     }
@@ -4557,6 +4589,56 @@ impl Inner {
             tokio::select! {
                 _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
                 _ = self.shares_changed.notified() => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+
+    /// Asks GitHub about each shared folder's linked repository with this agent's account
+    /// (access, SAML single sign-on, IP allow list or conditional access, enterprise
+    /// boundary): at start, within [`TOOLCHAIN_POLL`] of a folder being linked or shared,
+    /// and again every [`GITHUB_CHECK_EVERY`]. Peers learn what changed with their shares,
+    /// so they see what to fix before sending it work (#1205).
+    async fn watch_github_policy(self: Arc<Self>) {
+        let (Some(policy), Some(path)) = (self.github_policy.clone(), self.repos_path.clone())
+        else {
+            return;
+        };
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            let repos = crate::github::RepoStore::load(&path)
+                .map(|store| store.repos)
+                .unwrap_or_default();
+            let shares = self.shares.lock().unwrap().shares.clone();
+            let now = Instant::now();
+            let due: Vec<(String, crate::github::Repo)> = {
+                let mut checks = self.repo_checks.lock().unwrap();
+                checks.retain(|name, _| shares.iter().any(|s| &s.name == name));
+                shares
+                    .iter()
+                    .filter_map(|share| {
+                        let repo = repos
+                            .iter()
+                            .find(|r| r.name == share.name && r.path == share.path)?;
+                        let fresh = checks.get(&share.name).is_some_and(|(slug, at, _)| {
+                            *slug == repo.slug && now.duration_since(*at) < GITHUB_CHECK_EVERY
+                        });
+                        (!fresh).then(|| (share.name.clone(), repo.clone()))
+                    })
+                    .collect()
+            };
+            let mut changed = false;
+            for (name, repo) in due {
+                let check = policy.check(&repo).await;
+                let entry = (repo.slug.clone(), Instant::now(), check.clone());
+                let before = self.repo_checks.lock().unwrap().insert(name, entry);
+                changed |= before.is_none_or(|(slug, _, old)| slug != repo.slug || old != check);
+            }
+            if changed {
+                self.send_shares();
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
         }

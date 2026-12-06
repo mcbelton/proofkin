@@ -142,7 +142,7 @@ the peer used the GitHub CLI's sign-in.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, and Node and Playwright's browsers for e2e checks
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin peers id --profile me                          # send your ticket to your peers
 proofkin peers allow <their-ticket> --profile me [--delegate]
@@ -847,7 +847,9 @@ Agents connect with [iroh](https://iroh.computer):
 - **Reachability:** agents behind home or office NAT connect directly using UDP hole
   punching; if that fails, traffic goes through public iroh relays over HTTPS (still
   end-to-end encrypted; the relay can't read it). Agents are found by endpoint id through
-  iroh's DNS address lookup, so nobody needs a public IP or open ports.
+  iroh's DNS address lookup, so nobody needs a public IP or open ports. A profile can name
+  self-hosted relays and lookup instead of n0's public ones
+  ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)).
 - **Allowlist (mutual):** an agent only opens ordinary peer connections to or from keys on
   its profile's allowlist (`<profile>\peers.json`). Unknown keys are refused
   (`! refused connection from <id>`). Both sides must allowlist each other.
@@ -1059,7 +1061,92 @@ IP connections only (no relays, no DNS lookup); exchange tickets from running ag
 (`/ticket`), since they contain the IP addresses. The allowlist works the same.
 
 Internet mode uses the public relay and DNS lookup services run by n0 (iroh's maintainers)
-for connection setup. They see endpoint ids and IP addresses, never message contents.
+for connection setup. They see endpoint ids and IP addresses, never message contents. To
+keep those on your own servers, run iroh's relay and lookup yourself and name them with
+`proofkin network set` ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)):
+the profile's agents then never contact n0's services.
+
+### Enterprise networks and GitHub policies
+
+Enterprise networks often don't allow endpoint ids and addresses to reach a third party,
+and enterprise GitHub adds refusals of its own. Proofkin handles both.
+
+**Self-hosted relays and lookup.** Run [`iroh-relay`](https://github.com/n0-computer/iroh/tree/main/iroh-relay)
+and [`iroh-dns-server`](https://github.com/n0-computer/iroh/tree/main/iroh-dns-server) on
+your network, then name them in each profile, on every machine:
+
+```powershell
+proofkin network set --profile alice --relay https://relay.corp.example `
+    --lookup https://dns.corp.example/pkarr --lookup-domain dns.corp.example
+proofkin network show --profile alice    # self-hosted: relays https://relay.corp.example; lookup ...
+proofkin network clear --profile alice   # back to n0's public relays and lookup
+```
+
+- `--relay` (repeatable) is a relay server's URL. Agents fall back to it when a direct
+  connection fails. With no relay, peers connect directly only.
+- `--lookup` is the lookup service's pkarr URL. Agents publish their addresses there (direct
+  addresses too, since the server is yours) and look peers up by endpoint id.
+- `--lookup-domain` is the lookup service's DNS domain. Peers are also looked up with DNS
+  queries for `_iroh.<id>.<domain>`. With no lookup at all, peers are reached at the
+  addresses in their tickets.
+- Once a profile names any of them, its agents use only those: no n0 relay, lookup server
+  or DNS name (`*.iroh.link`, `*.n0.computer`) is contacted. Without them, internet mode
+  works as before.
+- They apply in internet mode. `--network local` stays direct-only.
+- A digital worker without its own uses its owner's. Restart the agent to apply a change.
+- `proofkin join` uses the joining profile's settings, so run `proofkin network set` for it
+  first. `proofkin doctor --profile P` prints the `network services` line and checks that
+  the profile's relay is reachable.
+
+The test `lib::network::an_agent_with_self_hosted_relays_and_lookup_uses_them_and_never_n0s`
+gives an agent a fake relay, a fake lookup service and a DNS resolver that records every
+name. It dials a peer by endpoint id only, and checks that the relay and lookup were asked
+and that no n0 name was looked up.
+`lib::network::without_self_hosted_services_an_agent_looks_up_n0s_relays_and_lookup` checks
+that a profile without them still uses n0's services.
+`lib::network::self_hosted_services_must_be_web_urls_and_a_dns_domain` checks that a relay
+or lookup that isn't an http(s) URL, or a domain that isn't a DNS name, is refused (claim
+NET-10).
+
+**GitHub policies.** With `--profile`, `proofkin doctor` asks GitHub about each linked
+repository with the profile's account. Each result says in words what it found and what to
+do:
+
+| GitHub's answer | What doctor says to do |
+| --- | --- |
+| The account can push | Nothing (`OK`) |
+| SAML single sign-on: the token isn't authorized for the organization | Open GitHub's authorization link (from its `X-GitHub-SSO` answer), signed in as the account, and authorize the token |
+| IP allow list: this machine's address isn't on it | Run the agent on a network it allows (e.g. over the VPN), or ask an owner to add the address |
+| Conditional access: the identity provider refuses this address | Run the agent on a network the policy allows, or ask your identity administrators |
+| Enterprise boundary: an Enterprise Managed User (login `handle_shortcode`) and a repository outside its enterprise (a public one) | Link a repository inside the enterprise, or sign the profile in with an account that may contribute there |
+| Read access only, no access (404), or a token GitHub refuses (401) | Ask for write access, check the linked name, or sign in again |
+
+```text
+  MISS github shop (SAML single sign-on) GitHub refused: the acme organization requires SAML single sign-on, and this account's token isn't authorized for it. Open https://github.com/orgs/acme/sso?authorization_request=… signed in as the account, authorize the token, then try again
+```
+
+- **Peers.** A serving agent asks GitHub the same about its shared folders' linked
+  repositories, at start and every hour, and tells its peers. The boss's **Peers** list
+  shows a warning chip for each refused folder in those words.
+- **Pushes, pull requests and merges.** When GitHub refuses one for any of these policies,
+  the error says the same words instead of GitHub's raw answer. A push isn't retried, since
+  waiting doesn't help.
+
+The tests:
+
+- `lib::setup::doctor_says_sso_ip_allow_list_and_enterprise_boundary_refusals_of_linked_repositories`
+  and `lib::github_policy::repository_checks_say_sso_ip_allow_list_and_enterprise_boundary_refusals_in_words`
+  check doctor's words with fake GitHub answers.
+- `github::a_push_refused_for_sso_ip_allow_list_or_enterprise_boundary_says_what_to_do`
+  checks a push GitHub refuses.
+- `lib::github_policy::git_graphql_and_merge_refusals_are_said_in_words` checks merges and
+  API answers.
+- `ui::a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip` checks
+  the Peers list.
+
+The enterprise-boundary and conditional-access refusals are recognized by their wording
+("Enterprise Managed User", "outside … enterprise", "conditional access"). GitHub doesn't
+document an exact text for them.
 
 ### Add a worker on another machine
 
@@ -5285,7 +5372,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | --- | --- | --- |
 | `--name <NAME>` | required | Agent name shown to peers |
 | `--profile <NAME>` | `--name` | Profile whose identity, allowlist and provider accounts this agent uses |
-| `--network <MODE>` | `internet` | `internet` (relays, NAT traversal, lookup by id) or `local` (direct IPs only) |
+| `--network <MODE>` | `internet` | `internet` (relays, NAT traversal, lookup by id; n0's, or the profile's own set with `proofkin network set`) or `local` (direct IPs only) |
 | `--listen <ADDR>` | any port | UDP address to bind; required with `--network local` (use a concrete IP) |
 | `--peer <TICKET-OR-ID>` | none | Allowlisted peer to dial at startup; repeatable. Allowlisted peers are also dialed automatically |
 | `--providers <LIST>` | none | Comma-separated `copilot,claude,codex` to enable on this agent |
@@ -5313,7 +5400,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo link|list|sync|branches|pr|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -8063,7 +8150,7 @@ table covers install, sign-in and connection errors.
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
 | Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one; for a tunnel set up under **Settings** › **Remote access**, its check says the relay wedged the port and **Replace** (`proofkin ui tunnel replace --yes`) does all of that. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
-| Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP). On an isolated LAN use `--network local`. |
+| Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |

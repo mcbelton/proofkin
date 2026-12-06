@@ -272,6 +272,13 @@ impl GithubCredentials {
                 return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(refusal) = crate::github_policy::Refusal::of(&stderr) {
+                // An enterprise policy refusal doesn't pass by waiting: say what to do.
+                bail!(
+                    "git {} failed: {refusal}",
+                    args.first().copied().unwrap_or_default(),
+                );
+            }
             let Some(reason) = (!retry_delays.is_empty())
                 .then(|| push_retry_reason(&stderr))
                 .flatten()
@@ -837,7 +844,7 @@ impl GithubCredentials {
         if !out.status.success() {
             bail!(
                 "GitHub couldn't compare the signed work to the pull request's head: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
             );
         }
         let compared: serde_json::Value =
@@ -867,7 +874,7 @@ impl GithubCredentials {
         if !out.status.success() {
             bail!(
                 "GitHub couldn't compare the pull request's head to its base branch: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
             );
         }
         let compared: serde_json::Value =
@@ -950,7 +957,7 @@ impl GithubCredentials {
         if !out.status.success() {
             bail!(
                 "GitHub couldn't provide the pull request diff: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
             );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1229,7 +1236,7 @@ impl GithubCredentials {
         if !out.status.success() {
             bail!(
                 "opening the pull request failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
             );
         }
         sent.context("sending the pull request's description to the GitHub CLI")?;
@@ -1541,7 +1548,9 @@ pub(crate) struct MergeRefusal {
 
 impl MergeRefusal {
     pub(crate) fn new(said: impl Into<String>) -> Self {
-        Self { said: said.into() }
+        Self {
+            said: crate::github_policy::in_words(&said.into()),
+        }
     }
 
     /// Why GitHub refused, in a few words, when the refusal passes and the same merge may
@@ -1551,6 +1560,9 @@ impl MergeRefusal {
     /// repository doesn't allow, a conflict, a head that moved, or anything else.
     pub(crate) fn passes(&self) -> Option<&'static str> {
         let said = self.said.to_ascii_lowercase();
+        if crate::github_policy::Refusal::of(&self.said).is_some() {
+            return None;
+        }
         if said.contains("base branch was modified") {
             return Some("base branch was modified");
         }

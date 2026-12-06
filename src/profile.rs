@@ -429,6 +429,12 @@ pub struct ProfileConfig {
     /// GitHub account for repositories (clone, sync, push branches, open PRs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubAuth>,
+    /// Self-hosted relays and lookup its agents use instead of n0's (`proofkin network`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::network::NetworkServices::is_empty"
+    )]
+    pub network: crate::network::NetworkServices,
     /// Ask GitHub Copilot to review the pull requests this profile's plan steps open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_review: bool,
@@ -826,6 +832,27 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.keep_awake = mode;
         profile.write_config()
+    }
+
+    /// Sets the self-hosted relays and lookup its agents use (empty: n0's again).
+    pub fn set_network(&self, services: crate::network::NetworkServices) -> Result<()> {
+        services.validate()?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.network = services;
+        profile.write_config()
+    }
+
+    /// The relays and lookup its agents use: its own, or for a digital worker without
+    /// any, its owner's (it runs on its owner's machine and network).
+    pub fn network_services(&self) -> crate::network::NetworkServices {
+        if self.config.network.is_empty()
+            && self.config.owner.is_some()
+            && let Ok(owner) = self.account_profile()
+        {
+            return owner.config.network;
+        }
+        self.config.network.clone()
     }
 
     pub fn set_delegate_signoffs(&self, enabled: bool) -> Result<()> {
