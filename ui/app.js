@@ -1038,7 +1038,7 @@ function renderPeers() {
   }
   // This boss's name, once the page's state has it.
   const boss = state.me?.name;
-  for (const row of peerRows(state.peers)) {
+  for (const row of peerRows(state.peers, state.machineHistory, state.machineHistoryNow)) {
     // A machine's heading row, then the peers on it.
     if (!row.peer) {
       list.append(machineGroupRow(row));
@@ -1175,32 +1175,41 @@ function peerDetailsToggle(p, detailsId, open) {
 }
 
 /** The rows of the connected peers list: each peer as `{ peer }`, under a row for its machine
- * (see peerMachineGroups) once any peer reports one. */
-function peerRows(peers) {
-  if (!peers.some((p) => p.machine)) return peers.map((peer) => ({ peer }));
-  return peerMachineGroups(peers).flatMap((group) => [group, ...group.peers.map((peer) => ({ peer }))]);
+ * (see peerMachineGroups) once any peer reports one or reports less than this release (an
+ * older agent). `history` is the last hour of each machine by id, as of `nowMs`. */
+function peerRows(peers, history = {}, nowMs = 0) {
+  if (!peers.some((p) => p.machine || p.telemetry_note)) return peers.map((peer) => ({ peer }));
+  return peerMachineGroups(peers, history, nowMs)
+    .flatMap((group) => [group, ...group.peers.map((peer) => ({ peer }))]);
 }
 
 /** The peers by the machine they run on, in the order they are listed; those whose agents
  * (older ones) report no machine come last. Each machine says what it has left, its work out
- * of its budget and slots, and the floors or ceiling its agents' reports cross. */
-function peerMachineGroups(peers) {
+ * of its budget and slots, the floors or ceiling its agents' reports cross, its last hour as
+ * charts (from `history`, as of `nowMs`), what each check typically costs there, and which of
+ * its peers report less, with the release to upgrade to. */
+function peerMachineGroups(peers, history = {}, nowMs = 0) {
   const groups = new Map();
   for (const p of peers) {
     const id = p.machine?.id ?? "";
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(p);
   }
-  const known = [...groups].filter(([id]) => id).map(([id, members]) => machineGroup(id, members));
+  const known = [...groups].filter(([id]) => id)
+    .map(([id, members]) => machineGroup(id, members, history?.[id] ?? [], nowMs));
   const unknown = groups.get("");
   return unknown
-    ? [...known, { id: null, title: "Machine not reported", stats: [], warnings: [], peers: unknown }]
+    ? [...known, {
+      id: null, title: "Machine not reported", stats: [], warnings: [], charts: [],
+      costs: machineCosts(unknown), notes: machineNotes(unknown), peers: unknown,
+    }]
     : known;
 }
 
 /** One machine's heading: its short id, CPU, memory available out of total, the least disk
- * free, tasks out of its budget and checks out of its slots, and its warnings. */
-function machineGroup(id, peers) {
+ * free, tasks out of its budget and checks out of its slots, and its warnings; its `samples`
+ * of the last hour as charts, its checks' typical costs and its peers' upgrade notes. */
+function machineGroup(id, peers, samples = [], nowMs = 0) {
   const reports = peers.map((p) => p.machine);
   const m = reports.find((r) => r.resources) ?? reports[0];
   const r = m.resources;
@@ -1226,7 +1235,85 @@ function machineGroup(id, peers) {
     : `${m.checks_running} check${m.checks_running === 1 ? "" : "s"}`);
   if (m.checks_waiting) stats.push(`${m.checks_waiting} waiting for a check slot`);
   const warnings = [...new Set(reports.flatMap(machineWarnings))];
-  return { id, title: `Machine ${id.slice(0, 8)}`, stats, warnings, peers };
+  return {
+    id, title: `Machine ${id.slice(0, 8)}`, stats, warnings, charts: machineCharts(samples, nowMs),
+    costs: machineCosts(peers), notes: machineNotes(peers), peers,
+  };
+}
+
+/** A machine's last hour before `nowMs` as small charts of processor use, memory in use and
+ * the fullest disk's space in use, 30 columns of two minutes each holding the most of that in
+ * percent (null where no sample fell), each with its range in words. None without samples. */
+function machineCharts(samples, nowMs) {
+  const HOUR = 3_600_000;
+  const COLUMNS = 30;
+  const since = nowMs - HOUR;
+  const n = (value) => typeof value === "number";
+  const recent = (samples ?? []).filter((s) => n(s.at_ms) && s.at_ms >= since);
+  if (!recent.length) return [];
+  const percent = (used, total) => (total > 0 ? Math.floor((used * 100) / total) : null);
+  const uses = (s) => [
+    n(s.cpu_percent) ? Math.min(s.cpu_percent, 100) : null,
+    n(s.memory_total) && n(s.memory_available)
+      ? percent(Math.max(s.memory_total - s.memory_available, 0), s.memory_total) : null,
+    (s.disks ?? []).reduce((most, d) => {
+      const used = percent(Math.max(d.total - d.free, 0), d.total);
+      return used === null || (most !== null && most >= used) ? most : used;
+    }, null),
+  ];
+  const columns = [0, 1, 2].map(() => new Array(COLUMNS).fill(null));
+  for (const s of recent) {
+    const column = Math.min(Math.floor(((s.at_ms - since) * COLUMNS) / HOUR), COLUMNS - 1);
+    uses(s).forEach((value, i) => {
+      if (value !== null) columns[i][column] = Math.max(columns[i][column] ?? 0, value);
+    });
+  }
+  const range = (values, unit) => {
+    if (!values.length) return null;
+    const [least, most, last] = [Math.min(...values), Math.max(...values), values[values.length - 1]];
+    return least === most ? unit(last) : `${unit(least)}–${unit(most)}, now ${unit(last)}`;
+  };
+  const cpu = range(recent.map((s) => s.cpu_percent).filter(n), (v) => `${v}%`);
+  const memory = range(recent.map((s) => s.memory_available).filter(n), machineSize);
+  const free = recent.map((s) => (s.disks ?? []).map((d) => d.free))
+    .filter((frees) => frees.length).map((frees) => Math.min(...frees));
+  const disk = range(free, machineSize);
+  return [
+    cpu && { label: "CPU", columns: columns[0], said: cpu },
+    memory && { label: "Memory", columns: columns[1], said: `${memory} available` },
+    disk && { label: "Disk", columns: columns[2], said: `${disk} free` },
+  ].filter(Boolean);
+}
+
+/** A size in bytes in words: GiB to a tenth from 1 GiB up, else whole MiB. */
+function machineSize(bytes) {
+  return bytes >= 2 ** 30 ? machineGib(bytes) : `${Math.floor(bytes / 2 ** 20)} MiB`;
+}
+
+/** What each check typically costs each of `peers`, by folder, as the boss learned it from
+ * its runs (the median of the last 5 passing): "w1 in app: claims 14 min, 12 GiB peak
+ * memory, 40 min of processor time". */
+function machineCosts(peers) {
+  const lines = [];
+  for (const p of peers) {
+    const folders = new Map();
+    for (const cost of p.check_costs ?? []) {
+      const parts = [`${cost.check} ${spanText(cost.millis)}`];
+      if (typeof cost.peak_memory === "number") parts.push(`${machineSize(cost.peak_memory)} peak memory`);
+      if (typeof cost.cpu_millis === "number") parts.push(`${spanText(cost.cpu_millis)} of processor time`);
+      if (!folders.has(cost.folder)) folders.set(cost.folder, []);
+      folders.get(cost.folder).push(parts.join(", "));
+    }
+    for (const [folder, said] of folders) lines.push(`${p.name} in ${folder}: ${said.join("; ")}`);
+  }
+  return lines;
+}
+
+/** Each of `peers` on a release that reports less, with the release to upgrade to:
+ * "w2 (v0.53.0): history and check costs not reported: v0.54.0; upgrade to report them". */
+function machineNotes(peers) {
+  return peers.filter((p) => p.telemetry_note)
+    .map((p) => `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
 }
 
 /** The floors or ceiling one agent's machine report crosses, by its own limits or the
@@ -1263,11 +1350,31 @@ function machineWarnings(m) {
 }
 
 function machineGroupRow(group) {
+  const costs = group.costs ?? [];
+  const notes = group.notes ?? [];
   return el("li", { class: "machine-group" },
     el("h3", { class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null }),
     group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
     group.warnings.length ? el("span", { class: "machine-warnings" },
-      group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null);
+      group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null,
+    group.charts?.length ? el("div", { class: "machine-charts" }, group.charts.map(machineChart)) : null,
+    costs.length ? el("div", { class: "machine-costs" },
+      el("span", { class: "muted small", text: "Typical check costs (median of the last 5 passing runs):" }),
+      el("ul", { class: "machine-cost-list" }, costs.map((text) => el("li", { text })))) : null,
+    notes.length ? el("div", { class: "machine-notes" },
+      notes.map((text) => el("span", { class: "muted small", text }))) : null);
+}
+
+/** One of a machine's charts: its name, a bar for each two minutes of the last hour (a gap
+ * where no sample fell) and its range in words, which screen readers read instead. */
+function machineChart(chart) {
+  const said = `${chart.label} over the last hour: ${chart.said}`;
+  return el("span", { class: "machine-chart", role: "img", "aria-label": said, title: said },
+    el("span", { class: "chart-label", text: chart.label }),
+    el("span", { class: "chart-bars" }, chart.columns.map((value) => el("span", {
+      class: value === null ? "chart-bar empty" : `chart-bar h${Math.round((value * 8) / 100)}`,
+    }))),
+    el("span", { class: "chart-said", text: chart.said }));
 }
 
 /** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
@@ -9187,6 +9294,9 @@ function applyEvent(msg) {
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
     state.squads = msg.squads;
+    // The last hour of each machine, dated by the boss's clock at `now_ms`.
+    state.machineHistory = msg.machine_history ?? {};
+    state.machineHistoryNow = msg.now_ms ?? Date.now();
     renderPeers();
     renderSquads();
     renderWorkers();

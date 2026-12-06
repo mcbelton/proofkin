@@ -2519,6 +2519,7 @@ mod tests {
             fails_without_change: false,
             millis: 2100,
             output: "ok".into(),
+            cost: None,
         });
         e.git = Some(record);
         let e = e.sign("fixed", &key);

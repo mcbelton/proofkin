@@ -500,8 +500,16 @@ Each peer in `GET /api/state` has:
 | --- | --- |
 | `load` | `running` and `queued` tasks, its task `slots`, how many of those are `yours`, `waiting` (tasks waiting on `github`, the `owner` or a `team`, which don't hold a slot), and `paused` |
 | `machine` | The machine's random `id` (never a host name), `tasks_running`, `checks_running` and `checks_waiting`, for every agent sharing that Proofkin home |
+| `check_costs` | What each check typically costs it, by folder: `millis`, and `peak_memory` and `cpu_millis` where its platform measured them (the median of its last 5 passing runs) |
+| `telemetry_note` | For a peer on an older release, what it leaves out and the release to upgrade to |
 
-The web UI's **Peers** list and `/peers` show the same.
+The peers message also has `machine_history`: the last hour of each machine's samples, by
+machine `id`, oldest first, each dated by the boss's clock (`at_ms`).
+
+The web UI's **Peers** list and `/peers` show the same; `proofkin machines --profile boss`
+prints each machine's last hour as charts with its checks' typical costs (see
+[Machine telemetry](../README.md#machine-telemetry)). A check that takes most of a machine's
+memory shows there as its peak memory.
 
 - **Task slots** are per agent: a serving agent runs 2 tasks at a time and queues the rest.
   A folder can allow fewer editing tasks at once (`proofkin share tasks app 1 --profile

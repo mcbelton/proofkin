@@ -648,6 +648,42 @@ slot. Set `PROOFKIN_CHECK_SLOTS_QUICK_SECS` in each worker's environment to chan
 30-second cutoff; `0` makes every check command take a slot. To read a peer's load and
 its machine's, see [Slow work and overload](docs/troubleshooting.md#slow-work-and-overload).
 
+<a id="machine-telemetry"></a>**Machine telemetry.** While an agent that serves is
+connected, it samples its machine every 15 seconds: processor use, memory available, free
+space on its volumes (its Proofkin home's and its worktrees'), and the tasks and checks
+running there. It sends the samples to its peers every 30 seconds, and at once when a
+sample crosses one of its floors or its ceiling, either way. The boss keeps the last hour of
+each machine in memory (none of it is saved). Each check run also records what its
+processes cost, next to its time, in its evidence: their peak memory and processor time
+(`"cost": {"peak_memory": …, "cpu_millis": …}`). On Windows a job object measures them; on
+Linux the check's process group is read from `/proc` every half second. Where the platform
+can't measure them (macOS), the cost is left out. The cost isn't signed, so older releases
+still verify the evidence. From the saved runs the boss learns what each check typically
+costs each member in each folder: the median time, peak memory and processor time of its
+last 5 passing runs. In the web UI, each machine under **Connected peers** shows the last
+hour's CPU, memory in use and fullest disk as small charts (a bar for each two minutes, a
+gap where no sample came, and the range in words), its work, what each check typically
+costs there (*w1 in app: claims 14 min, 12 GiB peak memory, 40 min of processor time*),
+and each peer on an older release, with the release to upgrade to (*w2 (v0.53.0): history
+and check costs not reported: v0.54.0; upgrade to report them*; before v0.52.0,
+*resources not reported: v0.52.0*). `proofkin machines --profile P` prints the same from
+the running agent:
+
+```text
+Machine 01234567: w1, w2
+  Now: 8 processors, 35% busy over the last minute; memory: 20 GiB of 32 GiB available; …
+  Work: 2 of 4 tasks, 1 of 2 checks
+  Last hour (120 samples, oldest first, 2 min a column):
+    CPU    |▁▁▂▃▅▅▇█▆▃▂▁▁▁▁▂▂▃▃▃▄▄▅▄▃▂▂▂▃▃| 5%–100%, now 35%
+    Memory |▃▃▃▃▄▄▅▆▆▅▄▃▃▃▃▃▃▃▄▄▄▄▄▄▄▃▃▃▃▃| 8 GiB–24 GiB, now 20 GiB available
+    Disk   |▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃| 400 GiB free
+  Typical check costs (median of the last 5 passing runs):
+    w1 in app: claims 14 min, 12 GiB peak memory, 40 min of processor time
+```
+
+Like the machine report, telemetry carries numbers only: never paths, process names or
+host names.
+
 `proofkin profile delete --profile P` removes a profile: its identity key, stored
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
 runs in one agent at a time).
@@ -1089,6 +1125,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
 | `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it) |
+| `proofkin machines --profile P` | The connected peers' machines from the running agent: what each has now, its [last hour](#machine-telemetry) of CPU, memory and disk as charts, its work, what each check typically costs there, and peers on older releases with the release to upgrade to |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |

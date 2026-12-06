@@ -30,6 +30,12 @@ struct LimitsCommand {
     expires: u64,
 }
 
+/// A request for the connected peers' machines (`proofkin machines`), in a `.machines` file.
+#[derive(Deserialize, Serialize)]
+struct MachinesCommand {
+    expires: u64,
+}
+
 fn inbox(profile: &Profile) -> PathBuf {
     profile.dir.join("peer-control-requests")
 }
@@ -118,6 +124,17 @@ impl Agent {
         ask_running(profile, "limits", &command).await
     }
 
+    /// Asks the running profile for its connected peers' machines and the last hour of
+    /// each (`proofkin machines`).
+    pub async fn request_running_machines(
+        profile: &Profile,
+    ) -> Result<crate::telemetry::MachinesReport> {
+        let command = MachinesCommand {
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "machines", &command).await
+    }
+
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
         let agent = self.clone();
         tokio::spawn(async move {
@@ -135,7 +152,7 @@ impl Agent {
                 for entry in entries.flatten() {
                     let file = entry.path();
                     let kind = file.extension().and_then(|ext| ext.to_str());
-                    if kind != Some("request") && kind != Some("limits") {
+                    if !matches!(kind, Some("request" | "limits" | "machines")) {
                         continue;
                     }
                     let limits = kind == Some("limits");
@@ -144,6 +161,14 @@ impl Agent {
                         continue;
                     }
                     let Some(bytes) = bytes else { continue };
+                    if kind == Some("machines") {
+                        let fresh = serde_json::from_slice::<MachinesCommand>(&bytes)
+                            .is_ok_and(|c| crate::runs::unix_now() <= c.expires);
+                        if fresh {
+                            answer(&file, &Ok::<_, String>(agent.machines_report()));
+                        }
+                        continue;
+                    }
                     if limits {
                         let Some(command) = serde_json::from_slice::<LimitsCommand>(&bytes)
                             .ok()
