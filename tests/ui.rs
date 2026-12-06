@@ -9367,6 +9367,8 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             "agent-factory",
             "release",
             "develop-sdlc",
+            "review-docs",
+            "improve-docs",
         ]
     );
     let discover = &books["playbooks"][1]["outline"];
@@ -12408,6 +12410,12 @@ async fn the_page_follows_the_ux_guidelines() {
         "docs-open",
         "docs-dialog",
         "docs-frame",
+        "docs-review",
+        "docs-review-docs",
+        "docs-review-start",
+        "docs-findings",
+        "docs-findings-list",
+        "docs-improve",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
     }
@@ -12416,6 +12424,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "invite-copy-error",
         "invite-list-error",
         "docs-error",
+        "docs-review-error",
     ] {
         assert!(page.contains(&format!(r#"class="form-error" id="{id}" role="alert""#)));
     }
@@ -13665,6 +13674,160 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
 #[test]
 fn the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_reader.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A model's review of the documents (#1041): POST /api/documents answers whether the
+/// folder has review/ai-review.md and its findings (id, severity, the document and section,
+/// the suggestion, whether the product should change, the line the improve-docs playbook
+/// names it by, and the checks of its document), as text; the sandbox gets them as data,
+/// beside the documents. A folder without a review has no findings.
+#[tokio::test]
+async fn the_documents_view_answers_the_reviews_findings_with_their_documents() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    proofkin::spec::init(app.path(), "Wishlist", false).unwrap();
+    proofkin::design::init(app.path(), "Wishlist", false).unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::write(plain.path().join("README.md"), "# Notes\n").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    for (name, path) in [("app", app.path()), ("plain", plain.path())] {
+        shares
+            .add_with(name, path, Access::ReadOnly, Default::default(), false)
+            .unwrap();
+    }
+    let mut config = AgentConfig::new("solo", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "solo").unwrap(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let open = |body: &'static str| {
+        let host = host.clone();
+        async move {
+            request(
+                port,
+                "POST",
+                "/api/documents",
+                &host,
+                Some(token),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    let made = open(r#"{"share":"app"}"#).await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let answer = made.json();
+    assert_eq!(answer["review"], true);
+    assert!(
+        answer["documents"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("review/ai-review.md"))
+    );
+    let findings = answer["findings"].as_array().unwrap();
+    let summary: Vec<(&str, &str, &str)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f["id"].as_str().unwrap(),
+                f["severity"].as_str().unwrap(),
+                f["document"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("F1", "inconsistent", "design/architecture.md"),
+            ("F2", "unclear", "design/workflows.md"),
+            ("F3", "missing", "spec/SPEC.md"),
+        ]
+    );
+    let f1 = &findings[0];
+    assert_eq!(f1["place"], "Components");
+    assert_eq!(f1["product"], false);
+    assert_eq!(f1["checks"], serde_json::json!(["design:arch"]));
+    assert!(!f1["suggestion"].as_str().unwrap().is_empty());
+    assert!(
+        f1["named"]
+            .as_str()
+            .unwrap()
+            .starts_with("F1 (inconsistent, design/architecture.md › Components): "),
+        "{}",
+        f1["named"]
+    );
+    assert_eq!(findings[2]["product"], true);
+    assert_eq!(findings[2]["checks"], serde_json::json!(["spec:spec"]));
+
+    // In the sandbox they are data beside the documents, never markup.
+    let url = answer["url"].as_str().unwrap().to_owned();
+    let page = request(port, "GET", &url, &host, None, None).await;
+    assert_eq!(page.status, 200);
+    let data_start = page
+        .body
+        .find(r#"<script type="application/json" id="docs-data">"#)
+        .unwrap();
+    let data = &page.body[data_start..];
+    let data = &data[data.find('>').unwrap() + 1..data.find("</script>").unwrap()];
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(data["review"], "review/ai-review.md");
+    assert_eq!(data["findings"].as_array().unwrap().len(), 3);
+    assert_eq!(data["findings"][0]["id"], "F1");
+
+    // A folder without a review: nothing to pick.
+    let plain = open(r#"{"share":"plain"}"#).await;
+    assert_eq!(plain.status, 200, "{}", plain.body);
+    assert_eq!(plain.json()["review"], false);
+    assert_eq!(plain.json()["findings"], serde_json::json!([]));
+    agent.shutdown().await;
+}
+
+/// The review's findings show beside their documents in the sandboxed reader (how many in
+/// the tree, each with its severity, where it is, its suggestion and a way to its section;
+/// on the review itself all of them, each opening its document), and the page lists them to
+/// pick: Improve with none picked says so and opens nothing; the picked ones fill in the
+/// improve-docs playbook (in plan mode, named one by one, with the checks of their
+/// documents and the folder they came from); Review with a model fills in review-docs with
+/// the documents chosen. The cases (tests/docs_findings.test.cjs) run in node on the fake
+/// page with app.js's own playbook fill step.
+#[test]
+fn the_review_findings_show_beside_their_documents_and_the_picked_ones_fill_in_improve() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_findings.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()

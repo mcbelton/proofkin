@@ -2123,6 +2123,26 @@
       <p class="form-error" id="docs-error" role="alert"></p>
       <p class="muted small" id="docs-status" role="status"></p>
       <iframe id="docs-frame" class="docs-frame" title="Documents" sandbox="allow-scripts" allow="clipboard-write" referrerpolicy="no-referrer" hidden></iframe>
+      <section id="docs-review" class="docs-review" aria-labelledby="docs-review-h" hidden>
+        <div class="docs-review-row">
+          <h3 id="docs-review-h">Review with a model</h3>
+          <label class="field docs-review-pick"><span>Review</span>
+            <select id="docs-review-docs" aria-describedby="docs-review-hint"></select>
+          </label>
+          <button type="button" class="btn" id="docs-review-start">Review with a model…</button>
+        </div>
+        <p class="muted small" id="docs-review-hint">A peer's model reads the documents with the code and the spec, and writes review/ai-review.md: findings with their severity, where they are and a suggested change, and the diagrams checked against the code. Next you choose the peer and its folder.</p>
+        <fieldset class="docs-findings" id="docs-findings" aria-describedby="docs-findings-hint" hidden>
+          <legend>Findings of the review</legend>
+          <p class="muted small" id="docs-findings-hint">Pick the findings to apply. Improve asks for your approval first, then changes the documents, or the code where a finding says the product should change, and opens a pull request.</p>
+          <ul class="docs-findings-list" id="docs-findings-list"></ul>
+          <div class="dialog-actions">
+            <button type="button" class="btn small" id="docs-findings-all">Pick all</button>
+            <button type="button" class="btn primary" id="docs-improve">Improve…</button>
+          </div>
+        </fieldset>
+        <p class="form-error" id="docs-review-error" role="alert"></p>
+      </section>
     </div>
   </dialog>
 

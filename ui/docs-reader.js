@@ -336,11 +336,16 @@ const docsReader = (() => {
 
   // ---------- the reader ----------
 
-  /// Starts the reader in `root` with `data` ({ title, source, documents: [{ path, text }] }).
+  /// Starts the reader in `root` with `data` ({ title, source, documents: [{ path, text }],
+  /// review, findings: [{ id, title, severity, document, place, suggestion, product }] }).
   function start(root, data, { renderer = null } = {}) {
     const docs = (Array.isArray(data?.documents) ? data.documents : [])
       .filter((d) => d && typeof d.path === "string" && typeof d.text === "string");
     for (const doc of docs) doc.title = docTitle(doc);
+    // A model's review of the documents (#1041): its findings show beside their documents.
+    const review = typeof data?.review === "string" ? data.review : "review/ai-review.md";
+    const findings = (Array.isArray(data?.findings) ? data.findings : [])
+      .filter((f) => f && ["id", "title", "document", "place", "suggestion"].every((k) => typeof f[k] === "string"));
     let current = null;
     let shown = null;
     let generation = 0;
@@ -475,9 +480,44 @@ const docsReader = (() => {
 
     const article = h("main", { class: "reader-main", id: "doc", tabindex: "-1", "aria-labelledby": "doc-path" });
     const toc = h("nav", { class: "reader-toc", "aria-label": "On this page" });
+    const findingsBox = h("section", { class: "reader-findings", "aria-labelledby": "findings-head", hidden: true });
     const tree = h("nav", { class: "reader-tree", "aria-label": "Documents" }, docs.length
       ? list(rootFolder)
       : h("p", { class: "muted small", text: "There are no documents here." }));
+    for (const [path, b] of buttons) {
+      const n = (path === review ? findings : findings.filter((f) => f.document === path)).length;
+      if (n) b.append(h("span", { class: "doc-link-findings", text: `${n} review finding${n === 1 ? "" : "s"}` }));
+    }
+
+    /// The review's findings beside `doc`: those about it, or on the review itself, all of
+    /// them, each with a way to its section or its document.
+    function showFindings(doc) {
+      const own = doc.path === review ? findings : findings.filter((f) => f.document === doc.path);
+      findingsBox.hidden = !own.length;
+      if (!own.length) {
+        findingsBox.replaceChildren();
+        return;
+      }
+      const heading = (place) => {
+        const want = place.toLowerCase();
+        return want ? shown.outline.find((o) => o.text.toLowerCase().includes(want)) : null;
+      };
+      findingsBox.replaceChildren(
+        h("h2", { class: "side-head", id: "findings-head", text: `Review findings (${own.length})` }),
+        h("p", { class: "muted small", text: doc.path === review ? "Every finding of this review." : `From ${review}.` }),
+        h("ul", { class: "findings-list" }, ...own.map((f) => {
+          const target = doc.path === review ? docs.find((d) => d.path === f.document) : null;
+          const section = doc.path === review ? null : heading(f.place);
+          return h("li", { class: "finding", "data-severity": f.severity || "unrated" },
+            h("p", { class: "finding-head" },
+              h("span", { class: "finding-severity", text: f.severity || "unrated" }), " ",
+              h("strong", { text: `${f.id}: ` }), f.title),
+            h("p", { class: "muted small", text: `Where: ${f.place ? `${f.document} › ${f.place}` : f.document}${f.product ? " · the product should change" : ""}` }),
+            h("p", { class: "finding-suggestion", text: `Suggestion: ${f.suggestion}` }),
+            section ? h("button", { type: "button", class: "btn small", "aria-label": `Go to ${section.text} (${f.id})`, onclick: () => goTo(section.node) }, "Go to the section") : null,
+            target ? h("button", { type: "button", class: "btn small", "aria-label": `Open ${target.path} (${f.id})`, onclick: () => open(target) }, `Open ${target.path}`) : null);
+        })));
+    }
 
     function open(doc, { focus = true, find = "" } = {}) {
       current = doc;
@@ -495,6 +535,7 @@ const docsReader = (() => {
         ? h("ul", { class: "toc-list" }, ...entries.map((o) => h("li", { class: `toc-l${o.level - base + 1}` },
           h("button", { type: "button", class: "toc-link", onclick: () => goTo(o.node) }, o.text))))
         : h("p", { class: "muted small", text: "This document has no headings." }));
+      showFindings(doc);
       article.scrollTop = 0;
       const hit = find ? [...shown.root.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, td, th, pre, figcaption")]
         .find((n) => n.textContent.toLowerCase().includes(find.toLowerCase())) : null;
@@ -523,7 +564,7 @@ const docsReader = (() => {
           h("p", { class: "muted small", id: "doc-search-hint", text: "Enter opens the first match; Escape clears." }),
           count, results),
         tree),
-      article, toc, status, dialog);
+      article, h("div", { class: "reader-right" }, findingsBox, toc), status, dialog);
 
     const redraw = () => {
       applyTheme();

@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "DOCS-REVIEW-1041",
+      "area": "design",
+      "claim": "The built-in review-docs playbook (issue #1041) has a peer's model read the documents (one, several or the whole package) with the code and the spec, using the design-doc and code-review skills, and write review/ai-review.md. Each finding is a '### F<n>: title' with its severity (wrong, missing, inconsistent or unclear), where it is (document › section), what should change (the document or the product) and a suggested change; a Diagrams section checks each diagram against the code. The review:findings check (in the all group once the file exists) refuses a finding without these, an unknown severity, a finding about a document it didn't review (unless the document is missing) or a review that leaves a diagram unchecked. With a fake model, the review plan ends verified and its findings are listed.",
+      "tests": [
+        "lib::docs_review::a_review_lists_each_findings_severity_place_change_and_suggestion",
+        "lib::docs_review::the_findings_check_refuses_incomplete_findings_and_unchecked_diagrams",
+        "lib::playbooks::the_docs_review_playbooks_review_under_the_findings_check_and_improve_after_approval",
+        "agents::a_fake_models_review_lists_its_findings_and_the_picked_ones_make_an_improve_plan"
+      ]
+    },
+    {
+      "id": "DOCS-IMPROVE-1041",
+      "area": "design",
+      "claim": "The findings the owner picks make an improve-docs plan (issue #1041) that names them, and only them: an approval first, then a step that applies them to the documents, or to the code where a finding says the product should change, under the design and spec checks of the documents they touch, then a pull request. When the approval is rejected nothing changes: the improve step is skipped and the documents stay as they were; once approved, the picked findings are applied and the checks pass.",
+      "tests": [
+        "lib::docs_review::the_picked_findings_make_the_improve_plans_values_and_checks",
+        "agents::a_fake_models_review_lists_its_findings_and_the_picked_ones_make_an_improve_plan",
+        "agents::improving_the_documents_from_their_review_changes_nothing_without_the_approval"
+      ]
+    },
+    {
+      "id": "UI-DOCS-FINDINGS-1041",
+      "area": "ui",
+      "claim": "The Documents view (issue #1041) answers a package's review findings with its documents and gives them to the sandbox as inert data. In the sandbox each document shows its findings beside it (severity, place, suggestion, Go to the section) and the tree counts them. Under the view, Review with a model starts review-docs on all or one document, and the findings are checkboxes: Improve fills in improve-docs with the picked ones (none picked says so inline). Text is set with textContent, the controls work with the keyboard and keep focus visible.",
+      "tests": [
+        "ui::the_documents_view_answers_the_reviews_findings_with_their_documents",
+        "ui::the_review_findings_show_beside_their_documents_and_the_picked_ones_fill_in_improve",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    }
+  ]
+}

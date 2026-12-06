@@ -1817,6 +1817,20 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .docs-frame { flex: 1; min-height: 320px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
 .docs-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .docs-frame[hidden] { display: none; }
+.docs-review { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+.docs-review[hidden], .docs-findings[hidden] { display: none; }
+.docs-review h3 { margin: 0; font-size: 14px; flex: 1 1 100%; }
+.docs-review-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.docs-review-row .docs-review-pick { flex: 1 1 220px; min-width: 0; }
+.docs-review-row .docs-review-pick select { max-width: 100%; }
+.docs-review > p { margin: 0; }
+.docs-findings { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.docs-findings legend { font-weight: 600; padding: 0 4px; }
+.docs-findings > p { margin: 0 0 6px; }
+.docs-findings-list { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.docs-finding { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: baseline; }
+.docs-finding > p { grid-column: 2; margin: 0; overflow-wrap: anywhere; }
+.docs-finding input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); }
 .tabs [role="tab"] {
   border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer;

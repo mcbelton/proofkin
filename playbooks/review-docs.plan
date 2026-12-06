@@ -1,0 +1,15 @@
+// Review a folder's documents with a model: a peer's model reads the documents with the
+// code and the spec, and writes review/ai-review.md. Each finding has a severity (wrong,
+// missing, inconsistent with the code or another document, unclear), where it is, whether
+// the document or the product should change, and a suggested change; the diagrams are
+// checked against the code. The built-in review:findings check proves its form. The
+// findings then show beside their documents in the Documents view, where the owner picks
+// those to apply with the improve-docs playbook.
+// Vars: peer, folder (edit access), docs (the documents to review, joined by commas, or all)
+claim: DOCREV-1 Every finding of the review says how serious it is, where it is and what to change, about a document that was reviewed
+claim: DOCREV-2 Every reviewed diagram was checked against the code: a component or flow that doesn't exist, or one that is missing, is a finding
+review @{{peer}}:{{folder}} skill=design-doc,code-review verify=review:findings attempts=3 claims=DOCREV-1,DOCREV-2 Review these documents with the code and the spec: {{docs}} ("all" is every Markdown document in spec/, design/, review/ and docs/, and README.md; leave out review/ai-review.md). Read each one, the code it describes and spec/SPEC.md, and write review/ai-review.md, replacing any earlier review:
+  a title line; a line "Reviewed: " with the paths of the documents you read, joined by commas;
+  "## Findings", with one "### F1: what is wrong" heading per finding, numbered F1, F2, and under each the lines "- Severity: " (wrong, missing, inconsistent or unclear: inconsistent with the code or another document), "- Where: " (the document's path, then › and its section), "- Change: " (document, or product where the code should change instead) and "- Suggestion: " (the change to make);
+  and "## Diagrams", with a line per reviewed document that has Mermaid diagrams, naming its path: whether each component and flow exists in the code, and what the code has that a diagram is missing. Each mismatch is a finding too.
+  Change nothing else.

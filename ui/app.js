@@ -4487,6 +4487,16 @@ const PLAYBOOK_VAR_HELP = {
     list: "The knowledge topic holding the list proofkin release notes printed (save it with proofkin kb add)",
     approver: "Who accepts the release notes and the version",
   },
+  "review-docs": {
+    folder: "The peer's folder with the documents, the code and the spec",
+    docs: "What to review: all, or the documents' paths (for example design/architecture.md)",
+  },
+  "improve-docs": {
+    folder: "The peer's folder (shared with worktrees) with the documents: the pull request comes from it",
+    findings: "The findings to apply, as the Documents view filled them in",
+    checks: "The checks that must pass after the change (design:arch, spec:spec…)",
+    approver: "Who approves applying the findings: nothing changes before",
+  },
 };
 
 /// The playbook picker's step: "pick" (the list and what each does) or "fill" (who and where).
@@ -4583,6 +4593,31 @@ function openPlaybookPicker() {
   $("#playbook-dialog").returnValue = "";
   $("#playbook-dialog").showModal();
   $("#playbook-choices input:checked")?.focus();
+}
+
+/// Opens playbook `name`'s fill step with `preset` values (a select keeps its own when it
+/// has no such option), in plan mode; `before` runs first (it closes the opener's dialog).
+/// Answers what stopped it, or null.
+function openPlaybookFill(name, preset = {}, { before } = {}) {
+  if (!playbooks.some((x) => x.name === name)) {
+    return playbooks.length ? `There is no playbook ${name} here.` : "The playbooks are still loading; try again in a moment.";
+  }
+  before?.();
+  if (state.mode !== "plan") document.querySelector('[data-mode="plan"]')?.click();
+  playbookPicker.name = name;
+  renderPlaybookVars(name);
+  for (const [key, value] of Object.entries(preset)) {
+    const field = $(`#pb-var-${key}`);
+    if (!field || value == null) continue;
+    if (field instanceof HTMLSelectElement && ![...field.querySelectorAll("option")].some((o) => o.value === value)) continue;
+    field.value = value;
+    field.dispatchEvent(new Event("change"));
+  }
+  setPlaybookStep("fill");
+  $("#playbook-dialog").returnValue = "";
+  $("#playbook-dialog").showModal();
+  $("#playbook-vars").querySelector("select, input")?.focus();
+  return null;
 }
 
 /// The values playbook `name` needs: peers, their folders and checks, approvers, squads.
