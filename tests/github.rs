@@ -89,7 +89,9 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
     commit(&seed, "README.md", "app\n", "init");
     git(&seed, &["push", "-q", "origin", "main"]);
 
-    let profile = Profile::open_in(&tmp.path().join("home/profiles"), "alice").unwrap();
+    // The profile path can use an alias even though the linked clone's path is canonical.
+    let home = seed.join("..").join("home");
+    let profile = Profile::open_in(&home.join("profiles"), "alice").unwrap();
     let creds = GithubCredentials {
         user: "alice".into(),
         host: "github.com".into(),
@@ -111,7 +113,10 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
     .unwrap();
     assert_eq!((repo.name.as_str(), repo.branch.as_str()), ("app", "main"));
     assert!(
-        repo.path.starts_with(profile.repos_dir()),
+        repo.path
+            .canonicalize()
+            .unwrap()
+            .starts_with(profile.repos_dir().canonicalize().unwrap()),
         "cloned outside the profiles folder"
     );
     let share = shares.get("app").unwrap();
