@@ -965,8 +965,13 @@ the peer's card says how long it has waited (**upgrading to v0.53.0 when idle ·
 
 A busy peer may never be idle. Once its request has waited an hour, the boss **drains**
 it: no new squad, `#any` or fallback steps go to it, so its accepted work ends and it
-can upgrade. Steps named for it (`@worker`) and the work it already has go on. The card
-says **draining to upgrade to v0.53.0 · 2 steps left** (this boss's steps it still has),
+can upgrade. Steps named for it (`@worker`) and the work it already has go on. So does
+work that follows its own and only it can run: the pull request step for a branch it
+holds, and the step following its open pull request again (its CI-fix, conflict and review
+rounds). That step's card says **worker is draining to upgrade to v0.53.0, but takes this
+step: only it holds its branch**. A pull request another member can take over goes there
+instead. The peer's card says **draining to upgrade to v0.53.0 · 2 steps left** (this
+boss's steps it still has),
 the feed says so once, and a squad whose only members drain waits, saying why. The drain
 ends when the peer upgrades or its request ends. Change the time with
 `proofkin plans upgrade-drain <minutes> --profile boss`, or turn draining off with
@@ -2270,7 +2275,8 @@ with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss 
 each older peer that allows it once per announced version. The peer waits until it's idle
 to install exactly the boss's version and restart. A newer boss release replaces the one it
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
-fallback steps until it upgrades (see `proofkin plans upgrade-drain`).
+fallback steps until it upgrades, though it still takes the pull request and its rounds for
+a branch it holds (see `proofkin plans upgrade-drain`).
 
 #### Keeping the machine awake
 
