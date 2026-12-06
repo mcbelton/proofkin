@@ -1697,6 +1697,30 @@ head commit. If it can't merge, the step says why and waits for you. The boss tr
 ready head once; a later commit can be tried when it is ready. It comments on automatic
 merges and records them in the feed and audit log.
 
+**When GitHub refuses a merge** (#1132):
+
+- **Refusals that pass are tried again.** GitHub sometimes refuses a merge that works
+  moments later: "Base branch was modified" (main moved while GitHub was merging), a server
+  error or no answer, a secondary rate limit, or "not mergeable" while it is still
+  computing mergeability after main moved. The boss tries again after 10 s, 30 s and 60 s.
+  Before each try it checks the pull request as it did for the first (same head, CI green
+  on it, no open review thread, not a draft). If an earlier try merged it after all (its
+  answer was lost), the boss records that merge once and doesn't merge again.
+- **Other refusals aren't.** A required review or check, a merge method the repository
+  doesn't allow, a conflict or a head that moved: the merge is left to you at once.
+- **The note says when and what.** For example: *the boss left the merge to you: GitHub
+  refused the merge at 20:46 (base branch was modified; tried 4 times): …*, followed by
+  GitHub's last answer. The step then waits for a person, from that time.
+- **Try the merge again.** A step whose merge the boss left to you shows **Try the merge
+  again** on its card. Use it, `proofkin pr merge <number|url> --profile boss` (this needs
+  the boss's web UI running) or `POST /api/pr/merge` with `{"pr": "1115"}`: the boss checks
+  the pull request and merges it as it would have done itself, with the same audit record
+  and comment. You can still merge it on GitHub.
+- **One merge at a time per repository.** The boss's merges into one repository never
+  overlap, across its plans: the next starts once the one before it finished, and checks
+  its pull request again, waiting for GitHub to compute its mergeability against the new
+  main. With the merge queue this is the queue's order; with the queue off it still holds.
+
 With automatic merges on, the boss's **merge queue** merges ready pull requests one at a
 time per repository, each tested on the latest main. It is strict by default; change it with
 **Merge queue** in Settings (GitHub and the tracker) or with

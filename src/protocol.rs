@@ -910,6 +910,10 @@ pub struct Progress {
     /// repository, e.g. "2nd in the merge queue for acme/app, after #5". Set by the boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<String>,
+    /// For a ready pull request step: the boss left its merge to its owner, who may ask it to
+    /// try the merge again (#1132). Set by the boss.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_left: bool,
     /// When the boss received this text (Unix milliseconds, its clock): what the step does
     /// now has gone on since. Set by the boss (see [`crate::check_history::CheckHistory::time`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

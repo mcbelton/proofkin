@@ -71,12 +71,21 @@ if (args[0] === "pr") {
     const pinned = args.at(-1);
     assert.deepEqual(args, ["pr", "merge", "7", "--repo", "github.com/acme/app", "--merge", "--match-head-commit", pinned]);
     assert.equal(pullState(prior), "OPEN");
+    // `bossMergeRefusals` gives each try's answer (null merges); `bossMergeLostAnswer` merges
+    // but answers as if GitHub timed out.
+    const tries = prior.filter((call) => call.op === "MergeAttempt").length;
+    const refusal = state.bossMergeRefusals ? state.bossMergeRefusals[tries] ?? null
+      : state.bossMergeRefusal;
     record({ op: "MergeAttempt", variables: { head: pinned } });
-    if (pinned !== head() || state.bossMergeRefusal) {
-      fs.writeSync(2, state.bossMergeRefusal ?? "the head was modified");
+    if (pinned !== head() || refusal) {
+      fs.writeSync(2, refusal ?? "the head was modified");
       process.exit(1);
     }
     record({ op: "Merged", variables: { head: pinned } });
+    if (state.bossMergeLostAnswer) {
+      fs.writeSync(2, "HTTP 504: Gateway Timeout (https://api.github.com/graphql)");
+      process.exit(1);
+    }
     process.exit(0);
   }
   assert.equal(args[1], "create");
