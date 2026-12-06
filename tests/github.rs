@@ -679,6 +679,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
             .unwrap(),
         ),
         open_runs: Vec::new(),
+        hide_plan_details: false,
     };
     let tracker = proofkin::tracker::Tracker::connect(
         std::sync::Arc::new(proofkin::tracker::GhApi::new(creds.clone())),

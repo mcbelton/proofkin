@@ -1709,6 +1709,11 @@ on issue 15. The board needs the account's project scope:
         /// The GitHub Project's URL (or owner/number).
         #[arg(long)]
         project: Option<String>,
+        /// Whether a run's plan record on GitHub shows each step's instructions and the
+        /// plan's text (on, the default); off leaves its table and statuses. Kept when
+        /// not given.
+        #[arg(long, value_enum)]
+        plan_details: Option<Switch>,
         #[command(flatten)]
         tracker: TrackerArgs,
     },
@@ -5439,6 +5444,14 @@ fn print_tracker(info: &proofkin::tracker::TrackerInfo, waiting: &[proofkin::tra
         (None, Some(problem)) => println!("board: not updated: {problem}"),
         (None, None) => println!("board: none (add one with --project)"),
     }
+    println!(
+        "plan records: {}",
+        if info.hide_plan_details {
+            "table and statuses only (instructions and plan text kept off GitHub)"
+        } else {
+            "table, statuses, instructions and plan text"
+        }
+    );
     print_waiting(waiting);
 }
 
@@ -5482,10 +5495,18 @@ async fn run_tracker(command: TrackerCommand) -> Result<()> {
         TrackerCommand::Link {
             repo,
             project,
+            plan_details,
             tracker,
         } => {
             let (profile, slot) = tracker.open()?;
-            let tracker = tracker::link(&profile, slot, &repo, project.as_deref()).await?;
+            let tracker = tracker::link(
+                &profile,
+                slot,
+                &repo,
+                project.as_deref(),
+                plan_details.map(|switch| switch == Switch::On),
+            )
+            .await?;
             println!(
                 "profile '{}' tracks its {} on GitHub",
                 profile.name,
@@ -6588,8 +6609,11 @@ async fn run_runs(command: RunsCommand) -> Result<()> {
                 );
             }
             for run in runs {
+                let plan = proofkin::runs::plan_label(run.plan, run.resumes_plan)
+                    .map(|plan| format!("  {plan}"))
+                    .unwrap_or_default();
                 println!(
-                    "  {}  {} UTC  {}  {}/{} claims proven, {}/{} steps done",
+                    "  {}  {} UTC  {}  {}/{} claims proven, {}/{} steps done{plan}",
                     run.id,
                     utc(run.started_unix),
                     if run.passed { "PASS" } else { "FAIL" },
@@ -8998,11 +9022,17 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 // Terminal plans that don't use repository addressing keep
                                 // running untracked, as before.
                                 let tracking = if track_plan {
+                                    let info = proofkin::tracker::PlanInfo {
+                                        text: Some(text.clone()),
+                                        started: Some(started),
+                                        ..proofkin::tracker::PlanInfo::default()
+                                    };
                                     match proofkin::tracker::start(
                                         &profile,
                                         &plan,
                                         &run_id,
                                         agent.name(),
+                                        &info,
                                     )
                                     .await
                                     {

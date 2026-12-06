@@ -2132,6 +2132,7 @@ async fn a_plan_steps_task_and_a_task_with_the_profiles_changes_off_get_no_chang
     let refused = "create_entity (error): Work IQ's create_entity isn't offered to this task";
     let step = Origin {
         run: Some("20260101-090000-plan".into()),
+        plan: None,
         step: Some("draft".into()),
         task: Some(3),
     };

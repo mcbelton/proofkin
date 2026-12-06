@@ -68,12 +68,13 @@ function planFamilyNewest(plans, root) {
   return plans.get(planFamilyMembers(plans, root).at(-1));
 }
 
-/** A resume's title in its parent's card: how it started, and its plan. */
+/** A resume's title in its parent's card: how it started, its plan and the plan it resumes. */
 function planFamilyTitle(p) {
+  const plans = `plan ${p.id}${p.parent != null ? ` · resumes plan ${p.parent}` : ""}`;
   if (p.how === "automatic") {
-    return `Resumed automatically · try ${p.automatic.try_number} of ${p.automatic.tries} · plan ${p.id}`;
+    return `Resumed automatically · try ${p.automatic.try_number} of ${p.automatic.tries} · ${plans}`;
   }
-  return p.how === "manual" ? `Resumed manually · plan ${p.id}` : `Resumed · plan ${p.id}`;
+  return p.how === "manual" ? `Resumed manually · ${plans}` : `Resumed · ${plans}`;
 }
 
 /** Step `s` of plan `p` as its card shows it: "resumed" when it failed or was cancelled and

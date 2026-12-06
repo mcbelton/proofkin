@@ -677,6 +677,9 @@ pub struct Origin {
     /// The requester's evidence run (a plan run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// That run's plan ID on the requester's side (see [`crate::runs::RunRecord::plan`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
     /// The plan step it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,

@@ -84,6 +84,13 @@ pub struct RunRecord {
     /// New planning lessons saved for this run. Local only (not team evidence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lessons: Option<Vec<String>>,
+    /// The plan's ID in the web UI that ran it (the number on its card), never reused. Local
+    /// only: a team run that goes in signed evidence has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    /// The plan ID of the run this one resumes, when that run had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes_plan: Option<u64>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -118,6 +125,11 @@ pub struct RunSummary {
     pub resumes: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resumed_by: Vec<String>,
+    /// Its plan ID, and the plan ID of the run it resumes (see [`RunRecord::plan`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumes_plan: Option<u64>,
 }
 
 /// How resumes link a run (see [`crate::resume`]): the run it resumes and the runs that resume
@@ -220,6 +232,16 @@ pub(crate) fn step_outcome(state: &StepState, pull_request: bool) -> Option<Stri
         }
     }
     Some(status.to_owned())
+}
+
+/// A run's plan ID as `runs list` and its report say it, with the one of the run it resumes:
+/// "plan 7", "plan 7, resumes plan 3", or nothing when it has neither.
+pub fn plan_label(plan: Option<u64>, resumes_plan: Option<u64>) -> Option<String> {
+    let resumes = resumes_plan.map(|p| format!("resumes plan {p}"));
+    match (plan.map(|p| format!("plan {p}")), resumes) {
+        (Some(plan), Some(resumes)) => Some(format!("{plan}, {resumes}")),
+        (plan, resumes) => plan.or(resumes),
+    }
 }
 
 pub fn unix_now() -> u64 {
@@ -342,6 +364,8 @@ impl RunRecord {
             resumes: None,
             automatic_resume: None,
             lessons: None,
+            plan: None,
+            resumes_plan: None,
             steps: plan
                 .steps
                 .iter()
@@ -440,6 +464,8 @@ impl RunRecord {
             },
             resumes: self.resumes.clone(),
             resumed_by: Vec::new(),
+            plan: self.plan,
+            resumes_plan: self.resumes_plan,
         }
     }
 
@@ -790,16 +816,24 @@ impl RunRecord {
     pub fn render_markdown(&self) -> String {
         let mut md = format!("# Evidence run {}\n\n", self.id);
         md += &format!(
-            "- **Verdict: {}**\n- Run by {} (`{}`)\n- Started {} UTC, finished {} UTC\n\n",
+            "- **Verdict: {}**\n- Run by {} (`{}`)\n- Started {} UTC, finished {} UTC\n",
             self.verdict_line(),
             self.boss,
             short(&self.boss_id),
             utc(self.started_unix),
             utc(self.finished_unix)
         );
+        if let Some(plan) = self.plan {
+            md += &format!("- Plan {plan}\n");
+        }
+        md += "\n";
         if let Some(earlier) = &self.resumes {
+            let plan = self
+                .resumes_plan
+                .map(|p| format!(" (plan {p})"))
+                .unwrap_or_default();
             md += &format!(
-                "It resumes evidence run {earlier}: the steps that finished there are reused as they ended.\n\n"
+                "It resumes evidence run {earlier}{plan}: the steps that finished there are reused as they ended.\n\n"
             );
         }
         if let Some(automatic) = &self.automatic_resume {
@@ -1094,6 +1128,24 @@ impl RunRecord {
                 .collect();
         }
         Ok(runs)
+    }
+
+    /// The highest plan ID a saved run in `runs_dir` has (see [`Self::plan`]), reading only
+    /// that from each record.
+    pub fn highest_plan(runs_dir: &Path) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Planned {
+            #[serde(default)]
+            plan: Option<u64>,
+        }
+        std::fs::read_dir(runs_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let bytes = std::fs::read(entry.path().join("run.json")).ok()?;
+                serde_json::from_slice::<Planned>(&bytes).ok()?.plan
+            })
+            .max()
     }
 
     /// Each saved run's id, the run it resumes and its automatic try, reading only those from

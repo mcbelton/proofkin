@@ -30,6 +30,7 @@ Read what the boss already knows before you change anything.
 | `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load` and `machine`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
+| The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts. A record over GitHub's comment limit says what it left out; the run's folder has it all. |
 
 The API answers at the web UI's own address, with the link's token as a bearer. Print the
 link with `proofkin open --print --profile boss`, and use the part after `#t=`:
@@ -123,9 +124,12 @@ It never resumes on its own:
 ### How to tell
 
 - The feed says `resumed run <id> automatically: <step> stopped on <peer>: <why>; try 1 of
-  2` for an automatic resume, and `Resuming run <id>: 2 steps reused, 1 to run` for one you
-  started.
+  2` for an automatic resume, and `Resuming run <id> (plan 7) in plan 9: 2 steps reused, 1
+  to run` for one you started (plan 7 is the stopped run's plan ID, plan 9 the new one's).
 - After two tries: `run <id> needs the owner: <why>; 2 automatic resumes already tried`.
+- On a tracked run's issue, the 🔁 comment says `Plan 9 (run <new id>) of **boss** resumes
+  plan 7 (run <id>)` and links the new run's plan record, whose *Resumes* section says the
+  same.
 - The old run's card says **Resumed in run** with a link, and how the new run went (for
   example `pull request #12 merged`). The new run says **Resumed by run** on the old one's
   evidence run and links back.

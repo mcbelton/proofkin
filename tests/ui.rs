@@ -6615,6 +6615,163 @@ async fn resume_requests_arriving_at_once_start_one_run() {
     server.stopped().await.unwrap();
 }
 
+/// One plan ID everywhere: a plan's ID is never used again, even after Clear finished and a
+/// restart; each run record keeps its plan's ID, a resume's record and its feed line name both
+/// plans, and `proofkin runs list` and `runs show` say them.
+#[tokio::test]
+async fn plan_ids_are_kept_in_run_records_and_not_reused_after_clear_finished_and_a_restart() {
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text = "retro: off\nfirst approve @me First\nsecond after first approve @me Second";
+    let started = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    let first_plan = started["plan"].as_u64().unwrap();
+    let first = open_signoff(&page).await;
+    approve_signoff(&page, &first).await;
+    assert_ne!(open_signoff(&page).await, first);
+    let task = format!("/api/tasks/{}", started["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    let stopped = cancelled.json()["run"].as_str().unwrap().to_owned();
+
+    let resumed = page
+        .call(
+            "POST",
+            &format!("/api/runs/{stopped}/resume"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let resumed_plan = resumed.json()["plan"].as_u64().unwrap();
+    let next = resumed.json()["run"].as_str().unwrap().to_owned();
+    assert!(resumed_plan > first_plan);
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let runs = runs_listed(page.port, &page.token, 2).await;
+    let listed = |id: &str| runs.iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(listed(&stopped)["plan"], first_plan);
+    assert_eq!(listed(&next)["plan"], resumed_plan);
+    assert_eq!(listed(&next)["resumes_plan"], first_plan);
+    let record = RunRecord::load(&profile.runs_dir(), &stopped).unwrap();
+    assert_eq!((record.plan, record.resumes_plan), (Some(first_plan), None));
+    let record = RunRecord::load(&profile.runs_dir(), &next).unwrap();
+    assert_eq!(
+        (record.plan, record.resumes_plan),
+        (Some(resumed_plan), Some(first_plan))
+    );
+    let state = page.call("GET", "/api/state", None).await.json();
+    let said = format!("Resuming run {stopped} (plan {first_plan}) in plan {resumed_plan}: ");
+    assert!(
+        state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["text"].as_str().is_some_and(|t| t.starts_with(&said))),
+        "{}",
+        state["feed"]
+    );
+
+    // Clear finished lets every task go; the IDs given so far are still never used again.
+    let going = tokio::time::timeout(wait(), async {
+        while task_statuses(&page)
+            .await
+            .iter()
+            .any(|(_, status)| status == "running" || status == "waiting")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        going.is_ok(),
+        "tasks still going: {:?}",
+        task_statuses(&page).await
+    );
+    let highest = task_ids(&page).await.into_iter().max().unwrap();
+    let cleared = page.call("DELETE", "/api/tasks", None).await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(task_ids(&page).await, Vec::<u64>::new());
+    wait_kept(&profile.tasks_path(), "").await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    // Two agents of one profile never run at once: let this one's last save land.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let again = start_plan_on(&page, "only approve @me Again?").await;
+    let third_plan = again["plan"].as_u64().unwrap();
+    assert!(
+        third_plan > highest,
+        "plan {third_plan} after IDs up to {highest}"
+    );
+    approve_signoff(&page, &open_signoff(&page).await).await;
+    let runs = runs_listed(page.port, &page.token, 3).await;
+    let third = runs
+        .iter()
+        .find(|r| r["plan"] == third_plan)
+        .unwrap_or_else(|| panic!("no run of plan {third_plan}: {runs:?}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(["runs"])
+            .args(args)
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        assert!(out.status.success(), "{}", said(&out.stderr));
+        said(&out.stdout)
+    };
+    let list = cli(&["list"]);
+    let line = |id: &str| {
+        list.lines()
+            .find(|l| l.split_whitespace().next() == Some(id))
+            .unwrap_or_else(|| panic!("run {id} isn't listed: {list}"))
+            .to_owned()
+    };
+    assert!(
+        line(&stopped).ends_with(&format!("  plan {first_plan}")),
+        "{list}"
+    );
+    assert!(
+        line(&next).ends_with(&format!("  plan {resumed_plan}, resumes plan {first_plan}")),
+        "{list}"
+    );
+    assert!(
+        line(&third).ends_with(&format!("  plan {third_plan}")),
+        "{list}"
+    );
+    let shown = cli(&["show", &next]);
+    assert!(
+        shown.contains(&format!("\n- Plan {resumed_plan}\n")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "It resumes evidence run {stopped} (plan {first_plan}): "
+        )),
+        "{shown}"
+    );
+    let shown = cli(&["show", &third]);
+    assert!(
+        shown.contains(&format!("\n- Plan {third_plan}\n")),
+        "{shown}"
+    );
+}
+
 /// A run the boss resumed by itself is linked with its try (`automatic`: try 1 of 2), in
 /// GET /api/state and in GET /api/runs, which the page reads again as runs change; and once
 /// that run stops too, the next try is listed pending in both, due 20 minutes after it.
@@ -8095,6 +8252,7 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
         host: "github.com".into(),
         project: None,
         open_runs: Vec::new(),
+        hide_plan_details: false,
     }
     .save(&profile.tracker_path())
     .unwrap();
@@ -8926,6 +9084,7 @@ impl TrackerFixture {
                 host: "github.com".into(),
                 project: None,
                 open_runs: vec![number],
+                hide_plan_details: false,
             }
             .save(&slot.path(&self.profile))
             .unwrap();

@@ -1113,6 +1113,7 @@ impl Runner {
                 );
                 let origin = Origin {
                     run: Some(evaluation.id.clone()),
+                    plan: None,
                     step: Some(case.id.clone()),
                     task: None,
                 };

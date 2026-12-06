@@ -4851,8 +4851,15 @@ impl ReadyRun {
         let _awake = agent.plan_in_progress();
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
+        let info = crate::tracker::PlanInfo {
+            text: Some(self.text.clone()),
+            started: Some(started),
+            ..crate::tracker::PlanInfo::default()
+        };
         let tracking =
-            match crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name()).await {
+            match crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name(), &info)
+                .await
+            {
                 Ok(tracking) => tracking,
                 Err(e) => {
                     eprintln!("the run isn't tracked on GitHub: {e:#}");
@@ -4978,6 +4985,9 @@ impl RunCancellation {
 pub struct RunContext {
     /// Sent with each step, so its peer can tell (and show) whose work it is.
     pub run_id: Option<String>,
+    /// The plan's ID (see [`crate::runs::RunRecord::plan`]), sent with each step as well:
+    /// a pull request step's description names it.
+    pub plan: Option<u64>,
     /// The agents the work came down from, top first: no step runs on one of them, and
     /// team steps pass the chain on (with this agent added), so work never loops.
     pub chain: Vec<EndpointId>,
@@ -6979,6 +6989,7 @@ pub(crate) async fn run_plan_reporting(
                     }
                     let origin = Origin {
                         run: ctx.run_id.clone(),
+                        plan: ctx.plan,
                         step: Some(step.id.clone()),
                         task: None,
                     };
