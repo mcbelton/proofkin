@@ -161,6 +161,17 @@ if (args.at(-1) === "repos/acme/app/pulls/7") {
   if (state.diffSuffix) fs.writeSync(1, state.diffSuffix);
   process.exit(0);
 }
+if (args.at(-1).startsWith("repos/acme/app/compare/")) {
+  assert.ok(boss, "only the boss compares a ready head with its base");
+  assert.deepEqual(args.slice(0, 3), ["api", "--hostname", "github.com"]);
+  const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]main[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
+  assert.ok(match, args.join(" "));
+  const behind = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
+    `${match[1]}..main`], { encoding: "utf8" }).trim());
+  record({ op: "BossCompare", variables: { head: match[1], behind } });
+  console.log(JSON.stringify({ behind_by: behind }));
+  process.exit(0);
+}
 if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
   assert.ok(match, args.join(" "));

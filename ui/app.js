@@ -2390,6 +2390,10 @@ function taskNode(t, planGoing = false) {
     }
   }
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
+  // A ready pull request's turn in the boss's merge queue for its repository.
+  if (t.status === "running" && t.progress?.merge_queue) {
+    node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+  }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
   if (paused && t.plan && !t.for_peer) {
@@ -3470,6 +3474,45 @@ async function changeMergeSetting() {
   } finally {
     savingMerge = false;
     renderMergeSetting();
+  }
+}
+
+// With automatic merges: whether ready pull requests take turns per repository.
+let mergeQueueMode;
+let savingMergeQueue = false;
+
+function renderMergeQueueSetting() {
+  const button = $("#plan-merge-queue");
+  button.disabled = savingMergeQueue || mergeQueueMode === undefined;
+  button.textContent = savingMergeQueue ? "Saving…" : mergeQueueMode === undefined ? "Loading…"
+    : mergeQueueMode === "strict" ? "Turn off the merge queue" : "Turn on the merge queue";
+}
+
+async function loadMergeQueueSetting() {
+  try {
+    const { mode } = await api("/api/plans/merge-queue");
+    if (!savingMergeQueue) mergeQueueMode = mode;
+    $("#plan-merge-queue-error").textContent = "";
+  } catch (err) {
+    $("#plan-merge-queue-error").textContent = err.message;
+  }
+  renderMergeQueueSetting();
+}
+
+async function changeMergeQueueSetting() {
+  savingMergeQueue = true;
+  $("#plan-merge-queue-error").textContent = "";
+  renderMergeQueueSetting();
+  try {
+    const { mode } = await api("/api/plans/merge-queue", {
+      method: "PUT", body: JSON.stringify({ mode: mergeQueueMode === "strict" ? "off" : "strict" }),
+    });
+    mergeQueueMode = mode;
+  } catch (err) {
+    $("#plan-merge-queue-error").textContent = err.message;
+  } finally {
+    savingMergeQueue = false;
+    renderMergeQueueSetting();
   }
 }
 
@@ -7755,7 +7798,7 @@ async function loadState() {
   renderTasks();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -7917,6 +7960,7 @@ function applyEvent(msg) {
     loadRuns().catch((err) => toast(err.message, "error"));
     loadDelegateSetting();
     loadMergeSetting();
+    loadMergeQueueSetting();
     loadChecksSetting();
     loadUpgradeSettings();
   }
@@ -8199,6 +8243,7 @@ function init() {
   });
   $("#plan-delegate").addEventListener("click", changeDelegateSetting);
   $("#plan-merge").addEventListener("click", changeMergeSetting);
+  $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
   $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);

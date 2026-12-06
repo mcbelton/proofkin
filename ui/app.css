@@ -283,8 +283,11 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .facts-models { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.ui-hosts li { display: flex; align-items: center; gap: 8px; }
-.ui-hosts .mono { min-width: 0; overflow-wrap: anywhere; }
+/* Rows pairing wrapping text with an action: the text takes the rest, the action keeps its size
+   and wraps under the text in a narrow pane. */
+.ui-hosts li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ui-hosts li > span { flex: 1 1 12ch; min-width: 0; overflow-wrap: anywhere; }
+.ui-hosts li > .btn, .share-team > .btn { flex: none; }
 
 /* Connect other agents: addresses, the token and client setups to copy. */
 .connect-row { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) auto; gap: 6px; align-items: center; margin: 6px 0; }
@@ -318,6 +321,8 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
   border: 1px solid var(--border); background: var(--surface); color: var(--text);
   padding: 8px 14px; border-radius: var(--radius-sm); font: inherit; font-weight: 600; cursor: pointer;
   transition: background-color .15s ease, border-color .15s ease;
+  /* Never break a label inside a word, even in a container that wraps long values anywhere. */
+  overflow-wrap: normal;
 }
 .btn:hover { background: var(--surface-2); }
 .btn.small { padding: 4px 10px; font-size: 12.5px; align-self: flex-start; }
@@ -847,7 +852,7 @@ details.audit-note > .md {
   border-left: 2px solid var(--border); color: var(--text);
 }
 .share-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.share-list .small, .share-checks .mono { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.share-list .small:not(.btn), .share-checks .mono { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 fieldset.field { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-size: 13px; }
 .share-checks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
@@ -1278,6 +1283,7 @@ dialog h2 { font-size: 16px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .dialog-actions .btn.danger:first-child { margin-right: auto; }
 .share-team { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.share-team > span { flex: 1 1 12ch; min-width: 0; }
 /* Who writes a team plan: the options read as text, and what goes with the model's sits under it. */
 .team-by .check { font-weight: 400; }
 .team-sub { margin-left: 28px; }

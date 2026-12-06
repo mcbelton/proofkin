@@ -131,6 +131,12 @@ const SETTINGS = [
     value: ({ merge }) => (merge === undefined ? null : merge === "auto" ? "On" : "Off"),
   },
   {
+    id: "merge-queue", section: "github", name: "Merge queue",
+    what: "With automatic merges, merges ready pull requests one at a time per repository, in the order they became ready, each only once its CI ran on the latest main.",
+    words: "merge queue strict order main ci pull request pr 1093",
+    value: ({ mergeQueue }) => (mergeQueue === undefined ? null : mergeQueue === "strict" ? "Strict" : "Off"),
+  },
+  {
     id: "workiq", section: "workiq", name: "Work IQ",
     what: "The Microsoft 365 account for answers in chat and work context for plans, its daily budget, changes and where sign-off notices go.",
     words: "microsoft 365 m365 budget notices mail teams sign-off changes",
@@ -266,6 +272,7 @@ function settingsSnapshot() {
     autoResume: read(() => autoResumeEnabled),
     delegate: read(() => delegateSetting),
     merge: read(() => mergeMode),
+    mergeQueue: read(() => mergeQueueMode),
     checks: read(() => checksMode),
     github: read(() => github),
     tracker: read(() => tracker),

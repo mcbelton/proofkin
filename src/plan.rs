@@ -75,6 +75,7 @@ use crate::workiq::context::{
 };
 use crate::workiq::notice::{Notifier, SignOff};
 
+pub mod merge_queue;
 mod merges;
 
 /// Longest prerequisite result passed on to a dependent step.
@@ -7572,7 +7573,16 @@ pub(crate) async fn run_plan_reporting(
             }
         }
         let machine_waiting = machine_waits.values().any(MachineWait::waiting);
-        merges.start_ready(agent, ctx, plan, &states);
+        for id in merges.start_ready(agent, ctx, plan, &states) {
+            if let Some(StepState::Running {
+                progress: Some(progress),
+                ..
+            }) = states.get_mut(&id)
+            {
+                merges.show_note(&id, progress);
+                on_update(&id, &states[&id], None);
+            }
+        }
         if !ctx.resume.pulls.is_empty() {
             approvals.send_replace(merges::all_approved(plan, &states));
         }
@@ -7582,6 +7592,8 @@ pub(crate) async fn run_plan_reporting(
             () = interruption.wait() => break,
             Ok(()) = pause_changes.changed() => {}
             () = tokio::time::sleep(Duration::from_secs(1)), if waiting || machine_waiting => {}
+            // Queued pull requests watch for their turn.
+            () = tokio::time::sleep(merge_queue::POLL), if merges.queued() => {}
             joined = running.join_next(), if !running.is_empty() => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
@@ -7735,7 +7747,7 @@ pub(crate) async fn run_plan_reporting(
             }
             attempt = merges.jobs.join_next(), if !merges.jobs.is_empty() => {
                 if let Some(Ok(attempt)) = attempt
-                    && let Some(id) = merges.complete(ctx, &mut states, attempt)
+                    && let Some(id) = merges.complete(agent, ctx, &mut states, attempt)
                 {
                     on_update(&id, &states[&id], None);
                 }
@@ -7762,6 +7774,7 @@ pub(crate) async fn run_plan_reporting(
                             progress.text.push_str(note);
                         }
                     }
+                    merges.observe(&id, &progress);
                     merges.show_note(&id, &mut progress);
                     let state = StepState::Running {
                         peer: peer.clone(),
