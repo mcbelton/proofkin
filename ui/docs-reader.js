@@ -1,0 +1,547 @@
+// The Documents view's reader. It runs only in the documents sandbox: /preview/{cap}/, served
+// with crate::docs::DOCS_CSP, an opaque origin with no network. The page that opens it gets the
+// sandbox's address and the documents' paths, never their text. The reader draws the documents
+// of #docs-data with ui/markdown.js (markup in them stays text) and their Mermaid diagrams with
+// the vendored Mermaid (vendor/mermaid, run with securityLevel "strict"), whose SVG it cleans
+// again before showing it. It talks to nothing outside its frame: it sends no messages and
+// makes no requests.
+"use strict";
+
+const docsReader = (() => {
+  const NO_MERMAID = "Diagrams can't be drawn: this build has no Mermaid (see vendor/mermaid/VENDORED.md). Its Mermaid source is below.";
+
+  function h(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? "" : value);
+    }
+    for (const child of children.flat()) {
+      if (child !== null && child !== undefined && child !== false) node.append(child);
+    }
+    return node;
+  }
+
+  const message = (err) => String(err?.message ?? err ?? "unknown error").trim() || "unknown error";
+
+  // ---------- diagrams ----------
+
+  const KIND_NAMES = {
+    flowchart: "flowchart",
+    graph: "flowchart",
+    sequenceDiagram: "sequence diagram",
+    classDiagram: "class diagram",
+    erDiagram: "ER diagram",
+    stateDiagram: "state diagram",
+    "stateDiagram-v2": "state diagram",
+    C4Context: "C4 context diagram",
+    C4Container: "C4 container diagram",
+    C4Component: "C4 component diagram",
+    C4Dynamic: "C4 dynamic diagram",
+    C4Deployment: "C4 deployment diagram",
+  };
+
+  /// What a diagram's source says about it: its type (its first word), its title (front
+  /// matter's title:, accTitle: or a title line), its description (accDescr:), and whether it
+  /// is a use case diagram (a flowchart whose actors have the class actor).
+  function diagramInfo(source) {
+    const lines = source.replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    let title = null;
+    let description = null;
+    while (i < lines.length && !lines[i].trim()) i++;
+    if (lines[i]?.trim() === "---") {
+      for (i++; i < lines.length && lines[i].trim() !== "---"; i++) {
+        const m = lines[i].match(/^\s*title:\s*(.+?)\s*$/);
+        if (m) title = m[1].replace(/^(["'])(.*)\1$/, "$2");
+      }
+      i++;
+    }
+    let kind = "";
+    for (; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (!t || t.startsWith("%%")) continue;
+      kind = t.split(/\s+/)[0];
+      break;
+    }
+    for (const line of lines) {
+      const t = line.trim();
+      let m;
+      if (!title && (m = t.match(/^accTitle\s*:\s*(.+)$/))) title = m[1];
+      else if (!description && (m = t.match(/^accDescr\s*:\s*(.+)$/))) description = m[1];
+      else if (!title && (m = t.match(/^title\s+(.+)$/))) title = m[1];
+    }
+    const useCase = /^(flowchart|graph)$/.test(kind)
+      && /:::\s*actor\b|^\s*class\s+\S.*\sactor\s*;?\s*$/m.test(source);
+    const name = useCase ? "use case diagram" : KIND_NAMES[kind] ?? (kind ? `${kind} diagram` : "diagram");
+    return { kind, name, title, description, useCase };
+  }
+
+  // What a diagram's SVG may not hold: anything that runs, loads or submits, and animation
+  // that could set a link.
+  const BANNED = new Set(["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta",
+    "base", "form", "input", "button", "textarea", "select", "audio", "video", "img", "picture",
+    "source", "track", "set", "animate",
+    "animatemotion", "animatetransform", "handler", "listener"]);
+  const URL_ATTRS = new Set(["href", "xlink:href", "src", "action", "formaction", "data", "srcdoc",
+    "from", "to", "values", "by"]);
+
+  const attributeNames = (node) => (typeof node.getAttributeNames === "function"
+    ? node.getAttributeNames()
+    : [...(node.attributes ?? [])].map((a) => a.name));
+
+  function cleanAttributes(node) {
+    for (const name of attributeNames(node)) {
+      const lower = name.toLowerCase();
+      const value = String(node.getAttribute(name) ?? "").trim();
+      if (lower.startsWith("on") || (URL_ATTRS.has(lower) && !value.startsWith("#"))) node.removeAttribute(name);
+    }
+  }
+
+  /// Cleans a diagram's SVG in place: drops the elements in BANNED, event handler attributes
+  /// and every link that leaves the SVG (an href other than #id). Returns it.
+  function sanitizeSvg(svg) {
+    if (!svg || String(svg.localName).toLowerCase() !== "svg") throw new Error("the renderer didn't return an SVG");
+    const walk = (node) => {
+      cleanAttributes(node);
+      for (const child of [...node.children]) {
+        if (BANNED.has(String(child.localName).toLowerCase())) child.remove();
+        else walk(child);
+      }
+    };
+    walk(svg);
+    return svg;
+  }
+
+  function parseSvg(text) {
+    const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
+    const root = parsed.documentElement;
+    if (!root || root.localName !== "svg" || parsed.getElementsByTagName("parsererror").length) {
+      throw new Error("the diagram's SVG doesn't parse");
+    }
+    return document.importNode(root, true);
+  }
+
+  /// The renderer over Mermaid (window.mermaid), or null when this build has none:
+  /// render(source, theme) resolves to the diagram's SVG element, or rejects with Mermaid's
+  /// error.
+  function mermaidRenderer(mermaid) {
+    if (!mermaid || typeof mermaid.render !== "function" || typeof mermaid.initialize !== "function") return null;
+    let seq = 0;
+    return {
+      config(theme) {
+        return {
+          startOnLoad: false,
+          securityLevel: "strict",
+          htmlLabels: false,
+          flowchart: { htmlLabels: false },
+          theme: theme === "dark" ? "dark" : "default",
+        };
+      },
+      async render(source, theme) {
+        mermaid.initialize(this.config(theme));
+        const id = `docs-mermaid-${++seq}`;
+        try {
+          const { svg } = await mermaid.render(id, source);
+          return parseSvg(svg);
+        } finally {
+          // Mermaid leaves its scratch element behind when a diagram fails.
+          document.getElementById(`d${id}`)?.remove();
+        }
+      },
+    };
+  }
+
+  let figures = 0;
+
+  function diagramFigure(source, n, ui) {
+    const info = diagramInfo(source);
+    const id = `diagram-${++figures}`;
+    const title = info.title ?? `Diagram ${n}: ${info.name}`;
+    const caption = h("figcaption", { id: `${id}-title`, class: "diagram-title", text: title });
+    const kind = info.name[0].toUpperCase() + info.name.slice(1);
+    const desc = h("p", {
+      id: `${id}-desc`, class: "visually-hidden",
+      text: `${kind}${info.description ? `: ${info.description}` : ""}. Its Mermaid source follows.`,
+    });
+    const code = h("pre", { id: `${id}-source`, class: "diagram-source" }, h("code", { text: source }));
+    const details = h("details", { class: "diagram-source-box" }, h("summary", { text: "Mermaid source" }), code);
+    const canvas = h("div", {
+      class: "diagram-canvas", role: "img", "aria-labelledby": caption.id, "aria-describedby": `${desc.id} ${code.id}`,
+    });
+    const error = h("pre", { class: "diagram-error", hidden: true });
+    const d = { source, title, info, svg: null };
+    const large = h("button", {
+      type: "button", class: "btn small", "aria-describedby": caption.id, disabled: true,
+      onclick: (e) => ui.openLarge?.(d, e.currentTarget),
+    }, "Open large");
+    const copySvg = h("button", {
+      type: "button", class: "btn small", "aria-describedby": caption.id, disabled: true,
+      onclick: (e) => d.svg && copyText(serializeSvg(d.svg), "diagram as SVG", e.currentTarget, ui),
+    }, "Copy SVG");
+    const copySource = h("button", {
+      type: "button", class: "btn small", "aria-describedby": caption.id,
+      onclick: (e) => copyText(source, "diagram's Mermaid source", e.currentTarget, ui),
+    }, "Copy Mermaid source");
+    const actions = h("div", { class: "diagram-actions" }, large, copySvg, copySource);
+    const figure = h("figure", { class: "diagram", "data-kind": info.kind || "unknown" },
+      caption, canvas, desc, error, actions, details);
+    return Object.assign(d, { figure, canvas, error, details, buttons: { large, copySvg, copySource } });
+  }
+
+  /// Draws diagram `d` with `renderer`: its SVG, cleaned; or, when its source doesn't parse,
+  /// the error with the source open below it.
+  async function draw(d, renderer, theme) {
+    d.svg = null;
+    d.figure.classList.toggle("diagram-broken", false);
+    d.error.hidden = true;
+    d.canvas.hidden = false;
+    d.buttons.large.disabled = true;
+    d.buttons.copySvg.disabled = true;
+    if (!renderer) {
+      d.figure.classList.toggle("diagram-unavailable", true);
+      d.canvas.replaceChildren(h("p", { class: "diagram-note", text: NO_MERMAID }));
+      d.details.open = true;
+      return;
+    }
+    d.canvas.replaceChildren(h("p", { class: "diagram-note", text: "Drawing the diagram…" }));
+    try {
+      const svg = sanitizeSvg(await renderer.render(d.source, theme));
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("focusable", "false");
+      d.canvas.replaceChildren(svg);
+      d.svg = svg;
+      d.buttons.large.disabled = false;
+      d.buttons.copySvg.disabled = false;
+    } catch (err) {
+      d.figure.classList.toggle("diagram-broken", true);
+      d.canvas.replaceChildren();
+      d.canvas.hidden = true;
+      d.error.textContent = `This diagram doesn't parse: ${message(err)}`;
+      d.error.hidden = false;
+      d.details.open = true;
+    }
+  }
+
+  /// Draws `diagrams` one at a time (Mermaid draws one at once), while `still()` holds.
+  async function drawAll(diagrams, renderer, theme, still = () => true) {
+    for (const d of diagrams) {
+      if (!still()) return;
+      await draw(d, renderer, theme);
+    }
+  }
+
+  function serializeSvg(svg) {
+    const copy = svg.cloneNode(true);
+    copy.removeAttribute("aria-hidden");
+    copy.removeAttribute("focusable");
+    return new XMLSerializer().serializeToString(copy);
+  }
+
+  async function copyText(text, what, button, ui) {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      const area = h("textarea", { class: "copy-buffer", readonly: true, "aria-hidden": "true", tabindex: "-1" });
+      area.value = text;
+      document.body.append(area);
+      area.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      }
+      area.remove();
+      button?.focus();
+    }
+    ui.announce?.(copied ? `Copied the ${what}.` : `Couldn't copy the ${what}: open Mermaid source and copy it from there.`);
+  }
+
+  // ---------- documents ----------
+
+  function slug(text) {
+    return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
+  }
+
+  /// `text` (Markdown) as a document: its element, its outline (headings with ids), its
+  /// diagrams (a figure per ```mermaid block) and `drawn`, which resolves once they are drawn
+  /// with `renderer` (Mermaid; null when this build has none).
+  function renderDocument(text, { renderer = null, theme = "light", still, ui = {} } = {}) {
+    const outline = [];
+    const diagrams = [];
+    const root = renderMarkdown(text, {
+      outline,
+      fence: (lang, code) => {
+        if (lang.toLowerCase() !== "mermaid") return null;
+        const d = diagramFigure(code, diagrams.length + 1, ui);
+        diagrams.push(d);
+        return d.figure;
+      },
+    });
+    root.className = "md doc-body";
+    const used = new Map();
+    for (const entry of outline) {
+      const base = `h-${slug(entry.text)}`;
+      const n = (used.get(base) ?? 0) + 1;
+      used.set(base, n);
+      entry.id = n === 1 ? base : `${base}-${n}`;
+      entry.node.id = entry.id;
+    }
+    // A link would leave the sandbox, which can't open one: its address shows beside its text.
+    for (const a of root.querySelectorAll("a")) {
+      a.replaceWith(h("span", { class: "ext-link" }, a.textContent, " ",
+        h("span", { class: "ext-url", text: `<${a.getAttribute("href")}>` })));
+    }
+    const drawn = drawAll(diagrams, renderer, theme, still);
+    return { root, outline, diagrams, drawn };
+  }
+
+  const docTitle = (doc) => doc.text.match(/^#\s+(.+?)\s*#*\s*$/m)?.[1] ?? doc.path.split("/").pop();
+
+  function snippet(text, at, length) {
+    const start = Math.max(0, at - 40);
+    const end = Math.min(text.length, at + length + 60);
+    return `${start ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
+  }
+
+  /// The documents that hold `query` (any case), in their order, each with a snippet.
+  function search(docs, query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const found = [];
+    for (const doc of docs) {
+      const lower = doc.text.toLowerCase();
+      const at = lower.indexOf(q);
+      if (at < 0 && !doc.path.toLowerCase().includes(q)) continue;
+      let count = 0;
+      for (let i = lower.indexOf(q); i >= 0; i = lower.indexOf(q, i + q.length)) count++;
+      found.push({ doc, count, snippet: at < 0 ? "" : snippet(doc.text, at, q.length) });
+    }
+    return found;
+  }
+
+  function themeFromHash(hash) {
+    return /(?:^#|&)theme=(dark|light)(?:&|$)/.exec(hash ?? "")?.[1] ?? null;
+  }
+
+  // ---------- the reader ----------
+
+  /// Starts the reader in `root` with `data` ({ title, source, documents: [{ path, text }] }).
+  function start(root, data, { renderer = null } = {}) {
+    const docs = (Array.isArray(data?.documents) ? data.documents : [])
+      .filter((d) => d && typeof d.path === "string" && typeof d.text === "string");
+    for (const doc of docs) doc.title = docTitle(doc);
+    let current = null;
+    let shown = null;
+    let generation = 0;
+    const osDark = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
+    const theme = () => themeFromHash(typeof location === "object" ? location.hash : "") ?? (osDark?.matches ? "dark" : "light");
+    const applyTheme = () => { document.documentElement.dataset.theme = theme(); };
+    applyTheme();
+
+    const status = h("p", { class: "reader-status visually-hidden", role: "status" });
+    const announce = (text) => {
+      status.textContent = "";
+      status.textContent = text;
+    };
+
+    // The large view of a diagram.
+    const largeTitle = h("h2", { id: "diagram-large-title" });
+    const zoomValue = h("span", { class: "zoom-value", "aria-live": "polite" });
+    const stage = h("div", {
+      class: "diagram-stage", tabindex: "0", role: "img", "aria-labelledby": "diagram-large-title",
+      "aria-describedby": "diagram-large-source",
+    });
+    const largeSource = h("pre", { id: "diagram-large-source", class: "visually-hidden" });
+    let large = null;
+    let scale = 1;
+    let returnTo = null;
+    const zoom = (to) => {
+      scale = Math.min(4, Math.max(0.25, to));
+      const svg = stage.firstElementChild ?? stage.children?.[0];
+      const box = String(svg?.getAttribute("viewBox") ?? "").split(/[\s,]+/).map(Number);
+      if (svg && box.length === 4 && box.every(Number.isFinite)) {
+        svg.setAttribute("width", String(Math.round(box[2] * scale)));
+        svg.setAttribute("height", String(Math.round(box[3] * scale)));
+      }
+      zoomValue.textContent = `${Math.round(scale * 100)}%`;
+    };
+    const dialog = h("dialog", { class: "diagram-dialog", "aria-labelledby": "diagram-large-title" },
+      h("div", { class: "dialog-head" }, largeTitle,
+        h("div", { class: "zoom", role: "group", "aria-label": "Zoom" },
+          h("button", { type: "button", class: "btn small", "aria-keyshortcuts": "-", onclick: () => zoom(scale / 1.25) }, "Zoom out"),
+          zoomValue,
+          h("button", { type: "button", class: "btn small", "aria-keyshortcuts": "+", onclick: () => zoom(scale * 1.25) }, "Zoom in"),
+          h("button", { type: "button", class: "btn small", "aria-keyshortcuts": "0", onclick: () => zoom(1) }, "Actual size")),
+        h("div", { class: "dialog-actions" },
+          h("button", { type: "button", class: "btn small", onclick: (e) => large?.svg && copyText(serializeSvg(large.svg), "diagram as SVG", e.currentTarget, ui) }, "Copy SVG"),
+          h("button", { type: "button", class: "btn small", onclick: (e) => large && copyText(large.source, "diagram's Mermaid source", e.currentTarget, ui) }, "Copy Mermaid source"),
+          h("button", { type: "button", class: "btn small primary", onclick: () => dialog.close() }, "Close"))),
+      stage, largeSource,
+      h("p", { class: "muted small", text: "+ and − zoom in and out, 0 shows it at its actual size, Escape closes." }));
+    dialog.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.target?.localName === "input") return;
+      if (e.key === "+" || e.key === "=") zoom(scale * 1.25);
+      else if (e.key === "-" || e.key === "_") zoom(scale / 1.25);
+      else if (e.key === "0") zoom(1);
+      else return;
+      e.preventDefault();
+    });
+    dialog.addEventListener("close", () => {
+      stage.replaceChildren();
+      large = null;
+      if (returnTo?.isConnected) returnTo.focus();
+    });
+    const ui = {
+      announce,
+      openLarge(d, button) {
+        if (!d.svg) return;
+        large = d;
+        returnTo = button;
+        largeTitle.textContent = d.title;
+        largeSource.textContent = d.source;
+        const svg = d.svg.cloneNode(true);
+        svg.removeAttribute("style");
+        stage.replaceChildren(svg);
+        zoom(1);
+        dialog.showModal();
+        stage.focus();
+      },
+    };
+
+    // The documents' tree.
+    const buttons = new Map();
+    const docButton = (doc) => {
+      const name = doc.path.split("/").pop();
+      const b = h("button", { type: "button", class: "doc-link", "data-path": doc.path, onclick: () => open(doc) },
+        h("span", { class: "doc-link-title", text: doc.title }),
+        doc.title === name ? null : h("span", { class: "doc-link-file", text: name }));
+      buttons.set(doc.path, b);
+      return b;
+    };
+    const folder = () => ({ folders: new Map(), docs: [] });
+    const rootFolder = folder();
+    for (const doc of docs) {
+      let f = rootFolder;
+      for (const part of doc.path.split("/").slice(0, -1)) {
+        if (!f.folders.has(part)) f.folders.set(part, folder());
+        f = f.folders.get(part);
+      }
+      f.docs.push(doc);
+    }
+    const list = (f) => h("ul", { class: "tree-list" },
+      ...f.docs.map((doc) => h("li", {}, docButton(doc))),
+      ...[...f.folders].map(([name, sub]) => h("li", {},
+        h("details", { class: "tree-folder", open: true }, h("summary", { text: `${name}/` }), list(sub)))));
+
+    // Search.
+    const query = h("input", {
+      id: "doc-search", type: "search", spellcheck: "false", autocomplete: "off",
+      "aria-describedby": "doc-search-hint", "aria-controls": "doc-search-results",
+    });
+    const count = h("p", { class: "muted small", role: "status", id: "doc-search-count" });
+    const results = h("ul", { class: "search-results", id: "doc-search-results" });
+    let found = [];
+    const showResults = () => {
+      found = search(docs, query.value);
+      const q = query.value.trim();
+      count.textContent = !q ? "" : found.length === 1 ? "1 document matches" : found.length ? `${found.length} documents match` : "No document matches";
+      results.replaceChildren(...found.map((r) => h("li", {},
+        h("button", { type: "button", class: "search-result", onclick: () => open(r.doc, { find: q }) },
+          h("span", { class: "doc-link-title", text: r.doc.path }),
+          h("span", { class: "muted small", text: `${r.count} match${r.count === 1 ? "" : "es"}${r.snippet ? `: ${r.snippet}` : ""}` })))));
+    };
+    query.addEventListener("input", showResults);
+    query.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && found.length) {
+        e.preventDefault();
+        open(found[0].doc, { find: query.value.trim() });
+      } else if (e.key === "Escape" && query.value) {
+        e.preventDefault();
+        query.value = "";
+        showResults();
+      }
+    });
+
+    const article = h("main", { class: "reader-main", id: "doc", tabindex: "-1", "aria-labelledby": "doc-path" });
+    const toc = h("nav", { class: "reader-toc", "aria-label": "On this page" });
+    const tree = h("nav", { class: "reader-tree", "aria-label": "Documents" }, docs.length
+      ? list(rootFolder)
+      : h("p", { class: "muted small", text: "There are no documents here." }));
+
+    function open(doc, { focus = true, find = "" } = {}) {
+      current = doc;
+      const g = ++generation;
+      shown = renderDocument(doc.text, { renderer, theme: theme(), still: () => g === generation, ui });
+      article.replaceChildren(h("p", { class: "doc-path", id: "doc-path", text: doc.path }), shown.root);
+      for (const [path, b] of buttons) {
+        if (path === doc.path) b.setAttribute("aria-current", "page");
+        else b.removeAttribute("aria-current");
+      }
+      const levels = shown.outline.map((o) => o.level);
+      const base = levels.length ? Math.min(...levels) : 1;
+      const entries = shown.outline.filter((o) => o.level - base < 3);
+      toc.replaceChildren(h("h2", { class: "side-head", text: "On this page" }), entries.length
+        ? h("ul", { class: "toc-list" }, ...entries.map((o) => h("li", { class: `toc-l${o.level - base + 1}` },
+          h("button", { type: "button", class: "toc-link", onclick: () => goTo(o.node) }, o.text))))
+        : h("p", { class: "muted small", text: "This document has no headings." }));
+      article.scrollTop = 0;
+      const hit = find ? [...shown.root.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, td, th, pre, figcaption")]
+        .find((n) => n.textContent.toLowerCase().includes(find.toLowerCase())) : null;
+      if (hit) {
+        hit.classList.toggle("search-hit", true);
+        goTo(hit);
+      } else if (focus) article.focus();
+      return shown;
+    }
+
+    function goTo(node) {
+      node.setAttribute("tabindex", "-1");
+      node.scrollIntoView?.({ block: "start" });
+      node.focus();
+    }
+
+    // A button, not a link to #doc: the reader never changes its address (its #theme=).
+    root.replaceChildren(
+      h("button", { type: "button", class: "skip-link", onclick: () => article.focus() }, "Skip to the document"),
+      h("header", { class: "reader-head" },
+        h("p", { class: "reader-title", text: data?.title || "Documents" }),
+        h("p", { class: "muted small", text: `${data?.source ? `${data.source} · ` : ""}${docs.length} document${docs.length === 1 ? "" : "s"} · read only` })),
+      h("aside", { class: "reader-side" },
+        h("div", { class: "search", role: "search" },
+          h("label", { for: "doc-search", text: "Search the documents" }), query,
+          h("p", { class: "muted small", id: "doc-search-hint", text: "Enter opens the first match; Escape clears." }),
+          count, results),
+        tree),
+      article, toc, status, dialog);
+
+    const redraw = () => {
+      applyTheme();
+      if (!shown) return;
+      const g = ++generation;
+      shown.drawn = drawAll(shown.diagrams, renderer, theme(), () => g === generation);
+    };
+    if (typeof addEventListener === "function") addEventListener("hashchange", redraw);
+    osDark?.addEventListener?.("change", redraw);
+
+    if (docs.length) open(docs.find((d) => d.path === "README.md") ?? docs[0], { focus: false });
+    return { open, search: (q) => search(docs, q), get current() { return current; }, get shown() { return shown; }, ui };
+  }
+
+  if (typeof document !== "undefined" && document.getElementById?.("docs-data")) {
+    let data = null;
+    try {
+      data = JSON.parse(document.getElementById("docs-data").textContent);
+    } catch {
+      data = { documents: [] };
+    }
+    start(document.getElementById("docs-root"), data, { renderer: mermaidRenderer(globalThis.mermaid) });
+  }
+
+  return { diagramInfo, sanitizeSvg, mermaidRenderer, renderDocument, search, start, themeFromHash, NO_MERMAID };
+})();

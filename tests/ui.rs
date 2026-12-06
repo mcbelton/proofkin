@@ -11814,10 +11814,18 @@ async fn the_page_follows_the_ux_guidelines() {
         "invite-list",
         "invite-command",
         "invite-copy",
+        "docs-open",
+        "docs-dialog",
+        "docs-frame",
     ] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}");
     }
-    for id in ["invite-error", "invite-copy-error", "invite-list-error"] {
+    for id in [
+        "invite-error",
+        "invite-copy-error",
+        "invite-list-error",
+        "docs-error",
+    ] {
         assert!(page.contains(&format!(r#"class="form-error" id="{id}" role="alert""#)));
     }
     // Playbooks need explaining, so they're picked from cards, not a native dropdown.
@@ -11896,6 +11904,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/standin.js",
         "/settings.js",
         "/develop.js",
+        "/docs.js",
     ] {
         let url = format!("{script}?v={version}");
         assert!(
@@ -12784,6 +12793,268 @@ fn avatars_are_unique_per_key_and_shaped_by_kind() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the avatar tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Documents view (#1040) lists a shared design package's documents, README first,
+/// and serves them only inside the documents sandbox: an opaque origin (no
+/// allow-same-origin) with no network, under its own content security policy. The page
+/// that asked gets their paths, never their text; in the sandbox's page the text is inert
+/// JSON data, so markup in a document can't end its element. The reader's files come from
+/// /docs-sandbox/ under the same policy, and nothing else does.
+#[tokio::test]
+async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in_the_sandbox() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    proofkin::spec::init(app.path(), "Wishlist", false).unwrap();
+    proofkin::design::init(app.path(), "Wishlist", false).unwrap();
+    std::fs::write(
+        app.path().join("README.md"),
+        "# Wishlist\n\n</script><script>steal()</script><img src=x onerror=steal()>\n",
+    )
+    .unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    std::fs::write(empty.path().join("notes.txt"), "not a document").unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    for (name, path) in [("app", app.path()), ("empty", empty.path())] {
+        shares
+            .add_with(name, path, Access::ReadOnly, Default::default(), false)
+            .unwrap();
+    }
+    let mut config = AgentConfig::new("solo", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "solo").unwrap(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+
+    let share = r#"{"share":"app"}"#;
+    let anonymous = request(port, "POST", "/api/documents", &host, None, Some(share)).await;
+    assert_eq!(anonymous.status, 401, "opening documents needs the token");
+    let made = request(
+        port,
+        "POST",
+        "/api/documents",
+        &host,
+        Some(token),
+        Some(share),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let answer = made.json();
+    assert_eq!(answer["source"], "shared folder app");
+    let paths: Vec<&str> = answer["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(paths[0], "README.md", "{paths:?}");
+    assert_eq!(paths[1], "spec/SPEC.md", "{paths:?}");
+    for path in [
+        "design/architecture.md",
+        "design/workflows.md",
+        "design/threat-model.md",
+        "design/adr/ADR-0001-cursor-paging.md",
+        "review/leadership.md",
+    ] {
+        assert!(paths.contains(&path), "{path} in {paths:?}");
+    }
+    assert!(
+        !paths.iter().any(|p| p.starts_with("prototype/")),
+        "{paths:?}"
+    );
+    // Their text reaches only the sandbox.
+    assert!(!made.body.contains("steal()"), "{}", made.body);
+    assert!(!made.body.contains("Member"), "{}", made.body);
+
+    let url = answer["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with("/preview/") && url.ends_with('/'), "{url}");
+    let page = request(port, "GET", &url, &host, None, None).await;
+    assert_eq!(page.status, 200);
+    let policy = proofkin::docs::DOCS_CSP.to_ascii_lowercase();
+    let policy_of = |headers: &str| {
+        headers
+            .lines()
+            .find_map(|l| l.strip_prefix("content-security-policy: "))
+            .map(|p| p.trim().to_owned())
+    };
+    assert_eq!(
+        policy_of(&page.headers),
+        Some(policy.clone()),
+        "{}",
+        page.headers
+    );
+    for directive in [
+        "sandbox allow-scripts;",
+        "default-src 'none'",
+        "connect-src 'none'",
+        "form-action 'none'",
+        "frame-src 'none'",
+    ] {
+        assert!(page.headers.contains(directive), "{directive}");
+    }
+    assert!(!page.headers.contains("allow-same-origin"));
+    assert!(page.headers.contains("x-content-type-options: nosniff"));
+    // The documents are data, and the only scripts are the reader's.
+    assert!(
+        page.body
+            .contains(r#"<script type="application/json" id="docs-data">"#)
+    );
+    assert_eq!(page.body.matches("<script").count(), 4, "{}", page.body);
+    for script in ["markdown.js", "mermaid.min.js", "docs-reader.js"] {
+        assert!(
+            page.body.contains(&format!(
+                r#"<script src="/docs-sandbox/{script}" defer></script>"#
+            )),
+            "{script}"
+        );
+    }
+    assert!(!page.body.contains("<script>steal()"));
+    assert!(!page.body.contains("<img src=x"));
+    assert!(
+        page.body
+            .contains(r"\u003c/script\u003e\u003cscript\u003esteal()")
+    );
+    assert!(
+        page.body.contains("M[Member]:::actor"),
+        "Mermaid source as data"
+    );
+
+    for (file, kind) in [
+        ("docs-reader.js", "text/javascript"),
+        ("markdown.js", "text/javascript"),
+        ("mermaid.min.js", "text/javascript"),
+        ("docs-reader.css", "text/css"),
+    ] {
+        let served = request(
+            port,
+            "GET",
+            &format!("/docs-sandbox/{file}"),
+            &host,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(served.status, 200, "{file}");
+        assert_eq!(policy_of(&served.headers), Some(policy.clone()), "{file}");
+        assert!(
+            served.headers.contains(&format!("content-type: {kind}")),
+            "{file}"
+        );
+    }
+    let reader = request(
+        port,
+        "GET",
+        "/docs-sandbox/docs-reader.js",
+        &host,
+        None,
+        None,
+    )
+    .await;
+    assert!(reader.body.contains(r#"securityLevel: "strict""#));
+    for file in ["app.js", "..%2Fapp.js", "index.html"] {
+        let other = request(
+            port,
+            "GET",
+            &format!("/docs-sandbox/{file}"),
+            &host,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(other.status, 404, "{file}");
+    }
+
+    // The page shows the sandbox in a frame that is sandboxed as well.
+    let index = request(port, "GET", "/", &host, None, None).await.body;
+    let start = index.find(r#"<iframe id="docs-frame""#).expect("the frame");
+    let frame = &index[start..start + index[start..].find('>').unwrap()];
+    assert!(frame.contains(r#"sandbox="allow-scripts""#), "{frame}");
+    assert!(frame.contains(r#"referrerpolicy="no-referrer""#), "{frame}");
+    assert!(!frame.contains("allow-same-origin"), "{frame}");
+
+    // What it can't show, it says.
+    for (body, error) in [
+        (r#"{"share":"empty"}"#, proofkin::docs::NONE_HERE.to_owned()),
+        (
+            r#"{"share":"nope"}"#,
+            "this agent shares no folder 'nope'".to_owned(),
+        ),
+        (r#"{"run":"nope"}"#, "there is no run nope".to_owned()),
+        (r#"{"run":"../data"}"#, "invalid run".to_owned()),
+        (
+            "{}",
+            "give a run, a shared folder, or a linked repository with a branch or pull request"
+                .to_owned(),
+        ),
+    ] {
+        let refused = request(
+            port,
+            "POST",
+            "/api/documents",
+            &host,
+            Some(token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{body}: {}", refused.body);
+        assert_eq!(refused.json()["error"], error, "{body}");
+    }
+    let unlinked = request(
+        port,
+        "POST",
+        "/api/documents",
+        &host,
+        Some(token),
+        Some(r#"{"repo":"nope","pull":12}"#),
+    )
+    .await;
+    assert!(unlinked.status >= 400, "{}", unlinked.body);
+    agent.shutdown().await;
+}
+
+/// Each Mermaid block of a document becomes a diagram (title, a description and its source
+/// for screen readers, Open large, Copy SVG and Copy Mermaid source), and a block that
+/// doesn't parse shows its error and its source; Mermaid runs with securityLevel strict.
+/// Script in a document or a diagram can't reach the page or the network: markup stays
+/// text, links become text, the diagram's SVG loses scripts, handlers, frames and links
+/// out, and the reader's code has no request, message or other window to use. The cases
+/// (tests/docs_reader.test.cjs) run in node with a stub renderer, on the fake page.
+#[test]
+fn the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_reader.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

@@ -1782,6 +1782,17 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 /* Plugins & tools */
 dialog.tall { height: calc(100vh - 64px); overflow: hidden; }
 dialog.tall .dialog-body { height: 100%; max-height: none; }
+/* Documents view: the form in a row over the sandboxed reader, which takes the rest. */
+#docs-dialog { width: min(1280px, calc(100vw - 32px)); }
+.docs-body { min-height: 0; }
+.docs-body > p { margin: 0; }
+.docs-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; padding: 0; }
+.docs-form .field { flex: 1 1 200px; min-width: 0; }
+.docs-form .field select, .docs-form .field input { min-width: 0; max-width: 100%; }
+.docs-form .dialog-actions { flex: 0 0 auto; margin-left: auto; }
+.docs-frame { flex: 1; min-height: 320px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.docs-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.docs-frame[hidden] { display: none; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); }
 .tabs [role="tab"] {
   border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer;

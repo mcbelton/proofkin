@@ -277,7 +277,12 @@ fn first_word(value: &str) -> String {
 
 fn check_diagrams(doc: &Doc, file: &str, r: &mut Report) {
     for d in &doc.diagrams {
-        if !DIAGRAM_KINDS.contains(&d.kind.as_str()) {
+        if is_use_case_kind(&d.kind) {
+            r.problems.push(format!(
+                "{file}: a mermaid block starts with '{}'. {USE_CASE_HOW}",
+                d.kind
+            ));
+        } else if !DIAGRAM_KINDS.contains(&d.kind.as_str()) {
             r.problems.push(format!(
                 "{file}: a mermaid block starts with '{}', which isn't a Mermaid diagram type",
                 d.kind
@@ -294,8 +299,99 @@ fn check_diagrams(doc: &Doc, file: &str, r: &mut Report) {
         {
             r.problems
                 .push(format!("{file}: a {} diagram is empty", d.kind));
+        } else if d.kind == "flowchart" {
+            let actors = use_case_actors(d);
+            for actor in actors.iter().filter(|a| !linked(d, a)) {
+                r.problems.push(format!(
+                    "{file}: in a use case diagram, actor {actor} isn't linked to a use case \
+                     (draw a link from it to each use case it takes part in: {actor} --> uc1)"
+                ));
+            }
+            if actors.is_empty() && is_use_case_section(&d.section) {
+                r.problems.push(format!(
+                    "{file}: the flowchart under '{}' has no actors. {USE_CASE_HOW}",
+                    d.section
+                ));
+            }
+        } else if is_use_case_section(&d.section) {
+            r.problems.push(format!(
+                "{file}: the {} diagram under '{}' isn't a use case diagram. {USE_CASE_HOW}",
+                d.kind, d.section
+            ));
         }
     }
+}
+
+/// How to write a use case diagram, which Mermaid has no type for.
+const USE_CASE_HOW: &str = "Mermaid has no use case diagram: write one as a flowchart \
+     (flowchart LR) with each actor a node of class actor (M[Member]:::actor, or \
+     class M,A actor, styled with classDef actor), each use case a rounded node \
+     (uc1([Add an item])), and a link from each actor to the use cases it takes part in \
+     (M --> uc1)";
+
+/// A diagram type someone wrote for a use case diagram, which Mermaid doesn't have.
+fn is_use_case_kind(kind: &str) -> bool {
+    kind.to_lowercase()
+        .replace(['-', '_'], "")
+        .starts_with("usecase")
+}
+
+/// A heading for use case diagrams: "Use case diagram(s)", or "Use cases" alone (a
+/// workflow titled "Use case: …" may draw a sequence diagram).
+fn is_use_case_section(section: &str) -> bool {
+    let s = section.trim().replace('-', " ");
+    s.contains("use case diagram") || s == "use cases" || s == "use case"
+}
+
+static ACTOR_NODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"([A-Za-z0-9_][\w-]*)\s*",
+        r"(?:\[[^\]]*\]+|\(+[^)]*\)+|\{+[^}]*\}+|>[^\]]*\])?:::actor\b",
+    ))
+    .expect("valid regex")
+});
+static ACTOR_CLASS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^\s*class\s+([\w\s,-]+?)\s+actor\s*;?\s*$").expect("valid regex")
+});
+
+/// The actors of a flowchart drawn as a use case diagram: its nodes of class `actor`
+/// (`M[Member]:::actor` or `class M,A actor`). None: it isn't one.
+fn use_case_actors(d: &Diagram) -> BTreeSet<String> {
+    let mut actors = BTreeSet::new();
+    for line in &d.lines {
+        for c in ACTOR_NODE.captures_iter(line) {
+            actors.insert(c[1].to_owned());
+        }
+        if let Some(c) = ACTOR_CLASS.captures(line) {
+            actors.extend(
+                c[1].split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    actors
+}
+
+/// Node `id` is at an end of a link of flowchart `d`.
+fn linked(d: &Diagram, id: &str) -> bool {
+    d.lines.iter().any(|line| {
+        let t = line.trim();
+        let styling = ["class ", "classDef ", "style ", "linkStyle ", "click "]
+            .iter()
+            .any(|p| t.starts_with(p));
+        !styling
+            && ["--", "==", "-.", "~~~"]
+                .iter()
+                .any(|edge| t.contains(edge))
+            && t.match_indices(id).any(|(at, _)| {
+                let before = t[..at].chars().next_back();
+                let after = t[at + id.len()..].chars().next();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+    })
 }
 
 fn load_doc(dir: &Path, rel: &str, r: &mut Report) -> Option<Doc> {
@@ -403,7 +499,7 @@ pub fn check_arch(dir: &Path) -> Report {
     let mut r = Report::default();
     let adrs = load_adrs(dir, &mut r);
     let mut domain_model = false;
-    let (mut diagrams, mut workflows) = (0, 0);
+    let (mut diagrams, mut workflows, mut use_cases) = (0, 0, 0);
     if let Some(text) = read(dir, "design/architecture.md", &mut r) {
         let doc = parse_doc(&text);
         check_diagrams(&doc, "design/architecture.md", &mut r);
@@ -445,6 +541,7 @@ pub fn check_arch(dir: &Path) -> Report {
             );
         }
         diagrams += doc.diagrams.len();
+        use_cases += count_use_cases(&doc);
         domain_model |= doc
             .diagrams
             .iter()
@@ -475,17 +572,16 @@ pub fn check_arch(dir: &Path) -> Report {
                     .into(),
             );
         }
-        if !doc
-            .diagrams
-            .iter()
-            .any(|d| matches!(d.kind.as_str(), "stateDiagram" | "flowchart"))
-        {
+        if !doc.diagrams.iter().any(|d| {
+            d.kind == "stateDiagram" || (d.kind == "flowchart" && use_case_actors(d).is_empty())
+        }) {
             r.problems.push(
                 "design/workflows.md has no state or activity diagram (stateDiagram or flowchart)"
                     .into(),
             );
         }
         diagrams += doc.diagrams.len();
+        use_cases += count_use_cases(&doc);
         domain_model |= doc
             .diagrams
             .iter()
@@ -519,10 +615,18 @@ pub fn check_arch(dir: &Path) -> Report {
         );
     }
     r.notes.push(format!(
-        "{diagrams} diagrams ({workflows} sequence), {} ADRs",
+        "{diagrams} diagrams ({workflows} sequence, {use_cases} use case), {} ADRs",
         adrs.len()
     ));
     r
+}
+
+/// How many of `doc`'s diagrams are use case diagrams (flowcharts with actors).
+fn count_use_cases(doc: &Doc) -> usize {
+    doc.diagrams
+        .iter()
+        .filter(|d| d.kind == "flowchart" && !use_case_actors(d).is_empty())
+        .count()
 }
 
 // ---------- design:data ----------
@@ -1715,6 +1819,66 @@ mod tests {
             "sequenceDiagrams",
         );
         has(&check_arch(p), "isn't a Mermaid diagram type");
+    }
+
+    #[test]
+    fn design_checks_accept_a_use_case_diagram_drawn_as_a_flowchart_with_actors() {
+        let dir = package();
+        let p = dir.path();
+        let arch = check_arch(p);
+        assert!(arch.passed(), "{}", arch.text());
+        assert!(arch.text().contains("1 use case"), "{}", arch.text());
+        // Actors marked either way count; each needs a link to a use case.
+        edit(
+            p,
+            "design/workflows.md",
+            "  M --> uc2\n",
+            "  M --> uc2\n  O[Owner]\n  class O actor\n  O -.-> uc1\n  A[Admin]:::actor\n",
+        );
+        let r = check_arch(p);
+        has(&r, "actor A isn't linked to a use case");
+        assert!(
+            !r.problems
+                .iter()
+                .any(|p| p.contains("actor O") || p.contains("actor M")),
+            "{:#?}",
+            r.problems
+        );
+        // Mermaid's missing use case type, and another diagram under the heading, say how.
+        edit(
+            p,
+            "design/workflows.md",
+            "flowchart LR\n  M[",
+            "usecaseDiagram\n  M[",
+        );
+        has(
+            &check_arch(p),
+            "starts with 'usecaseDiagram'. Mermaid has no use case diagram: write one as a flowchart",
+        );
+        let dir = package();
+        let p = dir.path();
+        edit(
+            p,
+            "design/workflows.md",
+            "flowchart LR\n  M[Member]:::actor",
+            "sequenceDiagram\n  actor M as Member",
+        );
+        has(
+            &check_arch(p),
+            "the sequenceDiagram diagram under 'use case diagram' isn't a use case diagram",
+        );
+        let dir = package();
+        let p = dir.path();
+        edit(
+            p,
+            "design/workflows.md",
+            "  M[Member]:::actor\n",
+            "  M[Member]\n",
+        );
+        has(
+            &check_arch(p),
+            "the flowchart under 'use case diagram' has no actors. Mermaid has no use case",
+        );
     }
 
     #[test]
