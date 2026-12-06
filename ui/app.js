@@ -1021,42 +1021,48 @@ function renderPeers() {
         onclick: () => requestPeerUpgrade(p),
       }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
     ].filter(Boolean);
-    // A title line (its name and what it's doing), a meta line, then what it is, then actions.
+    // Compact: its name and what it's doing, then its version and status. What it is, its
+    // machine, hints and actions open with Details.
+    const open = peerDetailsOpen.has(p.id);
+    const detailsId = `peer-details-${p.id}`;
     list.append(el("li", { class: "peer" },
       avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: p.name, title: p.name }),
-          loadBadge(p)),
+          loadBadge(p),
+          peerDetailsToggle(p, detailsId, open)),
         el("span", { class: "peer-meta" },
-          p.version ? `Proofkin v${p.version} · ` : null,
-          el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` }),
+          p.version ? `Proofkin v${p.version}` : "Version not reported",
           p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
           p.availability?.service ? el("span", {
             title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
             text: " · restarts on its own",
           }) : null),
-        el("span", { class: "sub" },
-          p.capabilities.length
-            ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
-            : el("span", { class: "badge neutral", text: "no providers" })),
-        about ? el("span", { class: "peer-about", text: about }) : null,
-        p.role ? peerDescription(p) : null,
-        machineLine(p),
-        p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
-          ? "Upgrading when idle" : "Installing upgrade" }) : null,
-        p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
-          p.upgrade_requests
-            ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
-              boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
-                : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
-              el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
-              boss ? "." : ", with this boss's name for BOSS."]
-            : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
-          : null,
+        el("div", { class: "peer-details", id: detailsId, hidden: !open },
+          el("span", { class: "peer-id" }, "Endpoint id ",
+            el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
+          el("span", { class: "sub" },
+            p.capabilities.length
+              ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
+              : el("span", { class: "badge neutral", text: "no providers" })),
+          about ? el("span", { class: "peer-about", text: about }) : null,
+          p.role ? peerDescription(p) : null,
+          machineLine(p),
+          p.upgrade_status ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
+            ? "Upgrading when idle" : "Installing upgrade" }) : null,
+          p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
+            p.upgrade_requests
+              ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
+                boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
+                  : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
+                el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
+                boss ? "." : ", with this boss's name for BOSS."]
+              : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
+            : null,
+          actions.length ? el("div", { class: "peer-actions" }, actions) : null),
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
-          text: peerUpgradeErrors.get(p.id) }) : null,
-        actions.length ? el("div", { class: "peer-actions" }, actions) : null)));
+          text: peerUpgradeErrors.get(p.id) }) : null)));
   }
 
   const trust = $("#trust-list");
@@ -1106,6 +1112,27 @@ function renderPeers() {
   hideResolvedRefusals();
   renderTaskOptions();
   syncEditorModels();
+  if (typeof layoutCounts === "function") layoutCounts();
+}
+
+/** The connected peers whose cards show their details. */
+const peerDetailsOpen = new Set();
+
+/** Details on a compact peer card: shows or hides what it is, its machine, its hints and its
+ * actions; focus stays on it as the list redraws. */
+function peerDetailsToggle(p, detailsId, open) {
+  const id = `peer-details-toggle-${p.id}`;
+  return el("button", {
+    type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
+    "aria-controls": detailsId, "aria-label": `Details of ${p.name}`,
+    title: open ? "Hide its machine, checks, hints and actions" : "Show its machine, checks, hints and actions",
+    onclick: () => {
+      if (open) peerDetailsOpen.delete(p.id);
+      else peerDetailsOpen.add(p.id);
+      renderPeers();
+      document.getElementById(id)?.focus();
+    },
+  }, "Details");
 }
 
 /** The rows of the connected peers list: each peer as `{ peer }`, under a row for its machine
@@ -2544,6 +2571,7 @@ function renderTasks() {
   const focusedPick = taskClearFocused(list);
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
+  if (typeof layoutCounts === "function") layoutCounts();
   $("#clear-tasks-btn").hidden = !taskClearFinished(state.tasks).length;
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
@@ -7674,6 +7702,7 @@ async function startSession() {
 
 function init() {
   applyTheme();
+  initLayout();
   markdownBoxes();
   // @ and # suggest as a message is typed, in the box with its switch (ui/plan-suggest.js).
   planSuggestions()?.on($("#chat-input"), true, CHAT_SUGGEST_SOURCES, { prose: true });
