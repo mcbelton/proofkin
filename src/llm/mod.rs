@@ -182,6 +182,19 @@ pub struct LlmTask {
     /// workers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// A turn of the requester's lead session: the worker runs the model read-only in the
+    /// folder and passes its calls to the lead's tools back to the requester, which runs
+    /// them (see [`crate::protocol::Message::LeadCall`]). Older workers aren't sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<LeadTurn>,
+}
+
+/// What a worker learns of the lead session whose turn it runs: enough to name it in its
+/// audit, never the requester's token for its tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadTurn {
+    /// The session's title.
+    pub session: String,
 }
 
 /// A task's title: the first line of `text`, trimmed. It ends at the first sentence end
@@ -248,6 +261,7 @@ impl LlmTask {
             pull_request: None,
             record_pull_request_checks: false,
             agent: None,
+            lead: None,
         }
     }
 

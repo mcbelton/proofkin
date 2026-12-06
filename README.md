@@ -4835,11 +4835,15 @@ The pane above the text box has:
 - **Session**: **New session**, or one of the latest 20 sessions (title and time; one that
   waits for you says "needs your approval", and so does the tab). **Delete session…** asks
   first; the issues and plans it made stay.
-- **Lead**, for a new session: **Runs on** (**This agent**), **Provider** (those this agent
-  is signed in to; Codex is listed but can't be chosen, because its tasks can't use the lead
-  tools), **Model** and **Reasoning** as **Run task** lists them for This agent, and
-  **Folder**: a folder this agent shares that is linked to a repository, the tracker's
-  repository by default. An open session shows these in a line instead.
+- **Lead**, for a new session, in **Run task**'s order: **Provider** (those this agent is
+  signed in to, then those of the peers a lead may run on; Codex is listed but can't be
+  chosen, because its tasks can't use the lead tools), **Runs on** (**This agent** when it
+  runs that provider, then the peers that may run a lead with it, as **Run task**'s **Run
+  on** lists them; see **A lead on a peer** below), **Model** and **Reasoning** as **Run
+  task** lists them for where it runs, and **Folder**: a folder linked to a repository that
+  this agent shares or, on a peer, that the peer shares with this agent, the tracker's
+  repository by default. An open session shows these in a line instead, starting with where
+  it runs ("On worker · Claude · …").
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
   running plans and cancelling tasks. For an open session it is saved at once and applies
   from the lead's next turn.
@@ -4879,8 +4883,8 @@ the rest of it, with the same request checks as its other POST routes.
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/develop/sessions` | Lists the sessions, the latest changed first, with the limits. |
-| `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?}`, `mode` being `ask_first` (the default) or `on_its_own`. |
+| `GET /api/develop/sessions` | Lists the sessions, the latest changed first, with the limits and the peers a lead may run on (`peers`: each with its `name`, its `providers` and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
+| `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?}`, `mode` being `ask_first` (the default) or `on_its_own`, and `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent. |
 | `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it. |
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
@@ -4947,6 +4951,42 @@ the running turn's status as `turn`.
   - A message is at most 20,000 characters.
   - An answer is cut to 40,000 characters.
   - Each tool result kept with an answer is cut to 4,000 characters.
+
+### A lead on a peer
+
+A session's turns can run on a peer instead: choose the provider, then the peer under
+**Runs on**. It lists, as **Run task**'s **Run on** does, the connected peers you trust that
+serve the provider and aren't on standby, among those that run lead turns and let you run
+tasks in a folder linked to a repository (one they share with this agent). **Model** and
+**Reasoning** then list what that peer allows, as **Run task** lists them for it, and
+**Folder** those folders, with their repositories. The list follows the page: a peer that
+connects, leaves or changes what it offers is listed again. A peer with an older Proofkin
+isn't listed, and starting a session or a turn on one is refused with "… doesn't run lead
+turns: update it to a newer Proofkin". So is a peer that is offline or doesn't run the
+provider, and a folder it doesn't share with this agent or that isn't linked to a
+repository. If the only peers that serve a provider are on standby, Send says so. As the
+rest of the pane, these follow [docs/ux-guidelines.md](docs/ux-guidelines.md): each list has
+its label above it and works from the keyboard, the hint under them says where the lead
+reads and where its tool calls run, and the text keeps the theme's colors (WCAG AA in both
+themes).
+
+- **Where it reads**: the peer runs each turn as a task of this agent's, read-only, in its
+  own clone of the folder, as it runs any task you send it there (it brings the clone up to
+  its repository's latest commit first when it can; there is no checkout of the turn's
+  own), under its own allowlist rules.
+- **Its tools**: the same lead tools, but the peer's model reaches them through an MCP
+  server on the peer's own `127.0.0.1`, with a token of the peer's. That server passes each
+  call over the peer link to this agent, and this agent runs it under the session's rules:
+  changes wait for your approval here while the session asks first, the tool calls and the
+  turn's time keep to this agent's budgets, results are external content with secrets
+  redacted, and an ended turn's calls are refused. The turn's own token stays on this agent:
+  the peer gets the results only.
+- **Its answer**: the peer signs the turn's result as it signs a task's; an answer that
+  isn't signed isn't shown. If the peer goes offline during the turn, the turn ends as
+  failed and the session says so.
+- **Audit**: this agent's audit log records the turn as `Develop: lead session "…"`, saying
+  it ran on the peer with this agent's lead tools; the peer's records the task as for
+  `lead session "…"`, read-only.
 
 ### Safety
 

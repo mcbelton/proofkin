@@ -10,6 +10,11 @@
 const developState = {
   sessions: [],
   limits: null,
+  // The peers a lead's turns may run on (they run lead turns): their name, providers and the
+  // folders linked to a repository they share with this agent; and what the page knew of its
+  // peers when they were listed.
+  peers: [],
+  peersKey: "",
   settings: null,
   // The open session as the agent sends it (with its messages and running turn), or null:
   // a new session, started by the first message.
@@ -21,6 +26,8 @@ const developState = {
   seq: 0,
   picker: null,
   leadKey: "",
+  // The new session's lead as last drawn (developLead).
+  lead: null,
   deciding: null,
   cancelling: false,
   // A plan request's check, by request id: its result, or its error.
@@ -38,6 +45,8 @@ const developState = {
 const DEVELOP_TOOLS = { file_issue: "File an issue", run_plan: "Run a plan", cancel_task: "Cancel a task" };
 const DEVELOP_ENDED = { failed: "Failed", cancelled: "Cancelled", timed_out: "Timed out" };
 const DEVELOP_NO_CODEX = "a lead reads through the lead tools, which Codex tasks can't use here";
+const DEVELOP_HINT_HERE = "A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.";
+const developHintOn = (peer) => `A folder ${peer} shares with this agent that is linked to a repository. The lead runs on ${peer} and reads its clone of the folder, read-only, as a task there does; its tool calls run on this agent, which asks you first as the session says and keeps the session's budgets.`;
 
 // ---------- what the page shows, worked out ----------
 
@@ -50,9 +59,46 @@ function developFolders(repos, trackerRepo) {
   return { folders, preferred: preferred?.name ?? "" };
 }
 
-/** This agent's providers as a lead may use them: Codex can't (its tasks get no MCP servers). */
+/** Providers as a lead may use them: Codex can't (its tasks get no MCP servers). */
 function developProviders(providers) {
   return (providers ?? []).map((p) => ({ value: p, usable: p !== "codex", why: p === "codex" ? DEVELOP_NO_CODEX : "" }));
+}
+
+/** The lead's choices, as Run task lists them: the providers (this agent's, then those of the
+ * peers in `peers`, as the agent lists those a lead may run on), the one chosen (`provider`
+ * if it may lead, else the first that may); where it may run with it (`developTargets`),
+ * the one chosen (`where` if listed, else the first); and the folders there, linked to a
+ * repository, the tracker's first choice. `local`: this agent's providers; `known`: the
+ * page's peers. */
+function developLead({ provider, where, local, peers, known, repos, trackerRepo }) {
+  const names = [...(local ?? [])];
+  for (const p of peers ?? []) for (const name of p.providers ?? []) if (!names.includes(name)) names.push(name);
+  const providers = developProviders(names);
+  const chosen = providers.find((p) => p.usable && p.value === provider) ?? providers.find((p) => p.usable);
+  const targets = developTargets(chosen?.value ?? "", local, peers, known);
+  const target = targets.find((t) => t.value === where) ?? targets[0];
+  const peer = target && target.value !== "local" ? (peers ?? []).find((p) => p.name === target.value) : null;
+  const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.repo })) : repos;
+  return {
+    providers, provider: chosen?.value ?? "", targets, where: target?.value ?? "", peer: peer?.name ?? null,
+    ...developFolders(linked, trackerRepo),
+  };
+}
+
+/** Where a lead with `provider` may run, as Run task's Run on lists it: This agent when it
+ * runs the provider (`local`), then each peer of `peers` (those that run lead turns) that
+ * serves it, isn't on standby (as `known`, the page's peers, says) and shares with this agent
+ * a folder linked to a repository. */
+function developTargets(provider, local, peers, known) {
+  if (!provider) return [];
+  const targets = (local ?? []).includes(provider) ? [{ value: "local", text: "This agent" }] : [];
+  for (const p of peers ?? []) {
+    const standby = (known ?? []).find((k) => k.name === p.name)?.availability?.standby;
+    if ((p.providers ?? []).includes(provider) && !standby && (p.folders ?? []).some((f) => f.repo)) {
+      targets.push({ value: p.name, text: p.name });
+    }
+  }
+  return targets;
 }
 
 /** A tool call's result as JSON: the change's own result (a made change's, or one made on
@@ -123,13 +169,20 @@ function developPlanStatus(plan, tasks) {
   return "done";
 }
 
-/** Why the owner can't send to the lead now, in plain words; "" when they can. */
-function developBlocked({ session, folders, providers }) {
+/** Why the owner can't send to the lead now, in plain words; "" when they can. `where`: where
+ * the lead may run with the provider chosen ("" nowhere), `peer` if on a peer. */
+function developBlocked({ session, folders, providers, where = "local", peer = null }) {
   if (session?.turn) return "The lead is answering. Wait for its reply, or cancel the turn.";
   if (session?.waiting) return "The lead waits for your answer to its request: approve or reject it first.";
   if (session) return "";
   if (!providers.some((p) => p.usable)) {
     return "To start a session, sign this agent in to Copilot or Claude: a lead runs on one of them.";
+  }
+  if (!where) {
+    return "No agent can take a lead with this provider now: the peers that run it are on standby. Choose another provider.";
+  }
+  if (peer && !folders.length) {
+    return `To start a session on ${peer}, ask its owner to share a folder linked to a repository with this agent: the lead reads it there.`;
   }
   if (!folders.length) {
     return "To start a session, link a repository to a folder this agent shares (GitHub › Link repository): a lead reads its code.";
@@ -140,7 +193,7 @@ function developBlocked({ session, folders, providers }) {
 /** A session in a line: who leads it and what it reads. */
 function developSessionWords(session) {
   return [
-    `This agent · ${providerLabel(session.provider)}`,
+    `${session.peer ? `On ${session.peer}` : "This agent"} · ${providerLabel(session.provider)}`,
     session.model ?? "its default model",
     session.effort ? `${session.effort} reasoning` : null,
     `reads ${session.folder}`,
@@ -164,6 +217,7 @@ function developKeys(messages) {
 /** Loads the sessions, the budgets and the open session (at first, the latest one). */
 async function loadDevelop() {
   const seq = ++developState.seq;
+  developState.peersKey = developPeersKey();
   try {
     const [list, settings] = await Promise.all([api("/api/develop/sessions"), api("/api/develop/settings")]);
     const wanted = developState.chosen ? developState.open?.id : list.sessions[0]?.id;
@@ -172,6 +226,7 @@ async function loadDevelop() {
     if (seq !== developState.seq) return;
     developState.sessions = list.sessions;
     developState.limits = list.limits;
+    developState.peers = list.peers ?? [];
     developState.settings = settings;
     developState.chosen = true;
     developState.open = open;
@@ -263,23 +318,32 @@ function renderDevelopLead() {
   if (session) {
     developSetText(summary, developSessionWords(session));
   } else {
-    const providers = developProviders(state.me?.providers);
-    const { folders, preferred } = developFolders(github?.repos, tracker?.linked ? tracker.tracker?.repo : null);
-    const key = JSON.stringify([providers, folders, state.me?.model_lists?.listing ?? []]);
+    const where = $("#develop-where");
+    const lead = developLead({
+      provider: $("#develop-provider").value, where: where.value, local: state.me?.providers,
+      peers: developState.peers ?? [], known: state.peers, repos: github?.repos,
+      trackerRepo: tracker?.linked ? tracker.tracker?.repo : null,
+    });
+    developState.lead = lead;
+    developSetText($("#develop-lead-hint"), lead.peer ? developHintOn(lead.peer) : DEVELOP_HINT_HERE);
+    const agent = developAgents(lead.where)[0];
+    const key = JSON.stringify([lead, state.me?.model_lists?.listing ?? [], agent?.models?.[lead.provider] ?? null,
+      agent?.offers?.[lead.provider] ?? null]);
     if (key !== developState.leadKey) {
       developState.leadKey = key;
       const sel = $("#develop-provider");
-      const before = sel.value;
-      sel.replaceChildren(...providers.map((p) => el("option", { value: p.value, disabled: !p.usable, title: p.why || undefined },
+      sel.replaceChildren(...lead.providers.map((p) => el("option", { value: p.value, disabled: !p.usable, title: p.why || undefined },
         p.usable ? providerLabel(p.value) : `${providerLabel(p.value)} (${p.why})`)));
-      const pick = providers.find((p) => p.usable && p.value === before) ?? providers.find((p) => p.usable);
-      sel.value = pick?.value ?? "";
-      sel.disabled = !pick;
+      sel.value = lead.provider;
+      sel.disabled = !lead.provider;
+      where.replaceChildren(...lead.targets.map((t) => el("option", { value: t.value }, t.text)));
+      where.value = lead.where;
+      where.disabled = !lead.targets.length;
       const folder = $("#develop-folder");
       const was = folder.value;
-      folder.replaceChildren(...folders.map((f) => el("option", { value: f.name }, `${f.name} (${f.slug})`)));
-      folder.value = folders.some((f) => f.name === was) ? was : preferred;
-      folder.disabled = !folders.length;
+      folder.replaceChildren(...lead.folders.map((f) => el("option", { value: f.name }, `${f.name} (${f.slug})`)));
+      folder.value = lead.folders.some((f) => f.name === was) ? was : lead.preferred;
+      folder.disabled = !lead.folders.length;
       developRenderModels();
     }
   }
@@ -290,9 +354,21 @@ function renderDevelopLead() {
     : "");
 }
 
+/** The agent a lead runs on, as the page knows it, to list its models: this agent ("local")
+ * or a peer, by name; none when it runs nowhere. */
+function developAgents(where) {
+  if (where === "local") return state.me ? [state.me] : [];
+  return (state.peers ?? []).filter((p) => where && p.name === where);
+}
+
 function developRenderModels() {
   const provider = $("#develop-provider").value;
-  developState.picker?.render(state.me ? [state.me] : [], provider, true, Boolean(state.me?.model_lists?.listing?.includes(provider)));
+  const where = $("#develop-where").value;
+  // As Run task lists them for where it runs: on this agent, also a model named outside its
+  // offers, and the offers still being listed.
+  const local = where === "local";
+  developState.picker?.render(developAgents(where), provider, local,
+    local && Boolean(state.me?.model_lists?.listing?.includes(provider)));
 }
 
 /** Chips for the issues the session filed (to GitHub, with their state) and the plans it ran
@@ -559,9 +635,11 @@ async function developSend(text) {
   $("#develop-error").textContent = "";
   let session = developState.open;
   if (!session) {
+    const where = $("#develop-where").value;
     session = await api("/api/develop/sessions", {
       method: "POST",
       body: JSON.stringify({
+        ...(where && where !== "local" ? { peer: where } : {}),
         folder: $("#develop-folder").value,
         provider: $("#develop-provider").value,
         ...developState.picker.selected(),
@@ -728,12 +806,25 @@ function developComposer(developing) {
   mdPreview.boxOf(input).hidden = !developing;
   input.readOnly = composerBusy;
   if (!developing) return "";
-  // GitHub's linked folders and this agent's providers load on their own: the lead's choices follow.
-  if (!developState.open) renderDevelopLead();
-  const { folders } = developFolders(github?.repos, null);
-  const why = developBlocked({ session: developState.open, folders, providers: developProviders(state.me?.providers) });
+  // GitHub's linked folders, this agent's providers and the peers load on their own: the lead's
+  // choices follow, and a change in the peers lists again those a lead may run on.
+  if (!developState.open) {
+    const peers = developPeersKey();
+    if (developState.chosen && peers !== developState.peersKey) {
+      developState.peersKey = peers;
+      loadDevelop();
+    }
+    renderDevelopLead();
+  }
+  const why = developBlocked({ session: developState.open, ...(developState.lead ?? { folders: [], providers: [] }) });
   developSetText($("#develop-why"), why);
   return why;
+}
+
+/** What the page knows of its peers that may change where a lead may run. */
+function developPeersKey() {
+  return JSON.stringify((state.peers ?? []).map((p) =>
+    [p.name, p.capabilities ?? [], (p.shares ?? []).map((s) => [s.name, s.repo ?? null])]));
 }
 
 /** The tab was chosen: draws it with what the page knows now, and loads it if it never did. */
@@ -761,7 +852,12 @@ function initDevelop() {
   });
   $("#develop-delete").addEventListener("click", developDelete);
   $("#develop-cancel").addEventListener("click", developCancel);
-  $("#develop-provider").addEventListener("change", developRenderModels);
+  for (const id of ["#develop-provider", "#develop-where"]) {
+    $(id).addEventListener("change", () => {
+      renderDevelopLead();
+      if (typeof updateComposer === "function") updateComposer();
+    });
+  }
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
   }

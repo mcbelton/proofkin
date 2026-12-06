@@ -1,9 +1,11 @@
 //! Lead sessions: the owner's conversations with a lead model about a project (`develop` in
-//! the web UI). Each session is one folder this agent shares, with the provider, model and
-//! reasoning its turns use. A turn runs on this agent, reading a fresh checkout of the
-//! folder's default branch with the lead tools (see `ui/develop.rs`). It changes nothing in
-//! the checkout; its change tools (file an issue, run a plan, cancel a task) ask the owner
-//! first unless the session lets the lead act on its own (see [`Mode`] and [`Approval`]).
+//! the web UI). Each session is one folder this agent shares, or a peer that runs lead turns
+//! shares with it, with the provider, model and reasoning its turns use. A turn runs on this
+//! agent, reading a fresh checkout of the folder's default branch with the lead tools (see
+//! `ui/develop.rs`), or on the peer, reading its folder while this agent runs its tool calls.
+//! It changes nothing in the folder; its change tools (file an issue, run a plan, cancel a
+//! task) ask the owner first unless the session lets the lead act on its own (see [`Mode`]
+//! and [`Approval`]).
 //!
 //! Sessions are kept in the profile's `develop` folder, one owner-only JSON file each,
 //! written atomically under a lock: at most [`MAX_SESSIONS`] sessions of at most
@@ -55,6 +57,9 @@ pub struct Session {
     pub title: String,
     /// The folder (share) the lead reads.
     pub folder: String,
+    /// The peer whose folder it is, and which runs its turns, by name; none: this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
     pub provider: Provider,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -255,6 +260,8 @@ pub struct Summary {
     pub id: String,
     pub title: String,
     pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
     pub provider: Provider,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -277,6 +284,7 @@ impl Session {
             id: self.id.clone(),
             title: self.title.clone(),
             folder: self.folder.clone(),
+            peer: self.peer.clone(),
             provider: self.provider,
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -367,6 +375,7 @@ impl Session {
 pub struct NewSession {
     pub title: String,
     pub folder: String,
+    pub peer: Option<String>,
     pub provider: Provider,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -623,6 +632,7 @@ impl Sessions {
             id,
             title: title_of(&new.title),
             folder: new.folder,
+            peer: new.peer,
             provider: new.provider,
             model: new.model,
             effort: new.effort,
@@ -798,6 +808,7 @@ mod tests {
         NewSession {
             title: String::new(),
             folder: folder.to_owned(),
+            peer: None,
             provider: Provider::Copilot,
             model: None,
             effort: None,
@@ -928,6 +939,7 @@ mod tests {
             id: new_id(),
             title: "t".to_owned(),
             folder: "app".to_owned(),
+            peer: None,
             provider: Provider::Copilot,
             model: None,
             effort: None,

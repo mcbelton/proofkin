@@ -88,9 +88,9 @@ const sandbox = {
 vm.createContext(sandbox);
 vm.runInContext(`"use strict";\n${helpers.join("\n")}`, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
-const D = vm.runInContext(`({ developState, developFolders, developProviders, developResult, developMade,
-  developPlanStatus, developBlocked, developKeys, developComposer, developShow, developSend, developRunEdited,
-  onDevelopEvent, loadDevelop, initDevelop })`, sandbox);
+const D = vm.runInContext(`({ developState, developFolders, developProviders, developLead, developTargets, developResult,
+  developMade, developPlanStatus, developBlocked, developKeys, developComposer, developShow, developSend, developRunEdited,
+  developOpen, onDevelopEvent, loadDevelop, initDevelop })`, sandbox);
 const json = (value) => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -147,6 +147,43 @@ function helperCases() {
   const providers = D.developProviders(["copilot", "codex"]);
   assert.deepEqual(providers.map((p) => [p.value, p.usable]), [["copilot", true], ["codex", false]]);
   assert.match(providers[1].why, /lead tools/);
+
+  // Where a lead may run, as Run task lists it: This agent when it runs the provider, then
+  // each peer that runs lead turns and serves it, not on standby, sharing a folder linked to
+  // a repository; there, Folder lists those folders, the tracker's first.
+  const peers = [
+    { name: "worker", providers: ["claude", "copilot"], folders: [{ name: "docs", repo: "acme/docs" }, { name: "api", repo: "ACME/API" }] },
+    { name: "idle", providers: ["copilot"], folders: [{ name: "web", repo: "acme/web" }] },
+    { name: "plain", providers: ["copilot"], folders: [{ name: "notes" }] },
+  ];
+  const known = [{ name: "idle", availability: { standby: true } }, { name: "worker", availability: {} }];
+  const leadOn = (provider, where, local = ["copilot", "codex"]) => json(D.developLead({
+    provider, where, local, peers, known, repos: sandbox.github.repos, trackerRepo: "acme/api",
+  }));
+  const here = leadOn("", "");
+  assert.deepEqual(here.providers.map((p) => [p.value, p.usable]), [["copilot", true], ["codex", false], ["claude", true]]);
+  assert.equal(here.provider, "copilot", "the first that may lead");
+  assert.deepEqual(here.targets, [{ value: "local", text: "This agent" }, { value: "worker", text: "worker" }]);
+  assert.equal(here.where, "local");
+  assert.equal(here.peer, null);
+  assert.deepEqual(here.folders.map((f) => f.name), ["web", "api"]);
+  assert.equal(here.preferred, "api");
+  const there = leadOn("claude", "");
+  assert.deepEqual(there.targets, [{ value: "worker", text: "worker" }], "This agent doesn't run Claude");
+  assert.equal(there.where, "worker");
+  assert.equal(there.peer, "worker");
+  assert.deepEqual(there.folders, [{ name: "docs", slug: "acme/docs" }, { name: "api", slug: "ACME/API" }]);
+  assert.equal(there.preferred, "api");
+  assert.equal(leadOn("copilot", "worker").peer, "worker");
+  assert.equal(leadOn("copilot", "idle").where, "local", "a peer on standby isn't listed");
+  assert.equal(leadOn("copilot", "plain").where, "local", "nor one without a linked folder");
+  assert.equal(leadOn("codex", "").provider, "copilot", "Codex can't lead");
+  assert.deepEqual(json(D.developTargets("copilot", [], peers, [])),
+    [{ value: "worker", text: "worker" }, { value: "idle", text: "idle" }]);
+  assert.deepEqual(json(D.developTargets("", ["copilot"], peers, [])), []);
+  const nowhere = json(D.developLead({ provider: "copilot", where: "", local: [], peers: [peers[1]], known, repos: [] }));
+  assert.equal(nowhere.where, "");
+  assert.match(D.developBlocked({ session: null, ...nowhere }), /peers that run it are on standby/);
 
   // A change's result: one made on the lead's own is wrapped in {done, result}; one cut at
   // its size limit is read by its fields; a request for approval is a sentence.
@@ -588,12 +625,95 @@ function wiringCases() {
   assert.match(index, /value="ask_first" checked/);
 }
 
+async function peerCases() {
+  // Runs on, after Provider as in Run task, lists the peers that run lead turns with the
+  // provider chosen: for Copilot, This agent only; for Claude, worker too.
+  assert.ok(index.indexOf('for="develop-provider"') < index.indexOf('for="develop-where"'), "Provider, then Runs on");
+  const worker = {
+    name: "worker", capabilities: ["claude"], availability: {}, models: { claude: { default: "sonnet" } },
+    shares: [{ name: "docs", repo: "acme/docs" }, { name: "api", repo: "acme/api" }],
+  };
+  sandbox.state.peers = [worker];
+  const listed = (peers) => ({
+    "GET /api/develop/sessions": () => ({ body: { sessions: [], limits: { sessions: 20, messages: 200 }, peers } }),
+    "GET /api/develop/settings": () => ({ body: settings }),
+  });
+  const leadPeer = { name: "worker", providers: ["claude"], folders: [{ name: "docs", repo: "acme/docs" }, { name: "api", repo: "acme/api" }] };
+  routes = listed([leadPeer]);
+  await D.loadDevelop();
+  assert.ok(!$("#develop-lead").hidden);
+  const where = $("#develop-where");
+  const provider = $("#develop-provider");
+  const choices = (select) => select.querySelectorAll("option").map((o) => [o.value, o.textContent]);
+  assert.equal(provider.value, "copilot");
+  assert.deepEqual(choices(where), [["local", "This agent"]], "worker doesn't serve Copilot");
+  provider.value = "claude";
+  await fire(provider, "change");
+  assert.deepEqual(choices(where), [["local", "This agent"], ["worker", "worker"]]);
+  assert.equal(where.value, "local", "this agent stays the first choice");
+  assert.deepEqual(json(renders.at(-1)), json(["develop-", [sandbox.state.me], "claude", true, false]));
+
+  // On worker: Run task's Model and Reasoning for it, and the folders linked to a repository
+  // it shares with this agent, the tracker's first.
+  where.value = "worker";
+  await fire(where, "change");
+  assert.equal(provider.value, "claude", "the provider stays");
+  assert.deepEqual(json(renders.at(-1)), json(["develop-", [worker], "claude", false, false]));
+  assert.deepEqual(choices($("#develop-folder")), [["docs", "docs (acme/docs)"], ["api", "api (acme/api)"]]);
+  assert.equal($("#develop-folder").value, "api");
+  assert.match($("#develop-lead-hint").textContent, /linked to a repository\. The lead runs on worker and reads its clone of the folder, read-only.* tool calls run on this agent/);
+  assert.equal(D.developComposer(true), "");
+
+  // Its session is created there, and its line says where it runs.
+  routes = {
+    "POST /api/develop/sessions": () => ({ body: view({ id: "s9", peer: "worker", provider: "claude", messages: [] }) }),
+    "POST /api/develop/sessions/s9/messages": () => ({ body: view({ id: "s9", peer: "worker", provider: "claude" }) }),
+  };
+  requests.length = 0;
+  await D.developSend("What does api do?");
+  assert.deepEqual(requests[0].body, { peer: "worker", folder: "api", provider: "claude", model: "gpt-5.5", effort: "high", mode: D.developState.newMode });
+  assert.equal($("#develop-summary").textContent, "On worker · Claude · gpt-5.5 · high reasoning · reads api");
+
+  // A new session again: once worker is on standby, it isn't offered, as in Run task.
+  await D.developOpen(null);
+  assert.ok(!$("#develop-lead").hidden);
+  worker.availability = { standby: true };
+  assert.equal(D.developComposer(true), "");
+  assert.deepEqual(choices(where), [["local", "This agent"]]);
+  assert.match($("#develop-lead-hint").textContent, /^A folder this agent shares/);
+  worker.availability = {};
+
+  // A change in the page's peers lists again those a lead may run on: one that connects is
+  // offered once the agent lists it.
+  const helper = { name: "helper", capabilities: ["claude"], shares: [{ name: "api", repo: "acme/api" }] };
+  sandbox.state.peers = [worker, helper];
+  routes = listed([leadPeer, { name: "helper", providers: ["claude"], folders: [{ name: "api", repo: "acme/api" }] }]);
+  requests.length = 0;
+  D.developComposer(true);
+  for (let i = 0; i < 5; i++) await tick();
+  assert.ok(requests.some((r) => r.method === "GET" && r.path === "/api/develop/sessions"), "the peers are listed again");
+  assert.deepEqual(choices(where), [["local", "This agent"], ["worker", "worker"], ["helper", "helper"]]);
+  requests.length = 0;
+  D.developComposer(true);
+  await tick();
+  assert.equal(requests.length, 0, "nothing changed: no request");
+
+  // With no peer listed, This agent only, with its own choices.
+  routes = listed(undefined);
+  sandbox.state.peers = undefined;
+  D.developState.chosen = false;
+  await D.loadDevelop();
+  assert.deepEqual(choices(where), [["local", "This agent"]], "no peers listed: this agent only");
+  assert.deepEqual(provider.querySelectorAll("option").map((o) => o.value), ["copilot", "claude", "codex"]);
+  assert.match($("#develop-lead-hint").textContent, /^A folder this agent shares/);
+}
 (async () => {
   helperCases();
   await newSessionCases();
   await approvalCases();
   await planCases();
   await cancelTaskAndDeleteCases();
+  await peerCases();
   wiringCases();
   console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing and what it made");
 })().catch((err) => {
