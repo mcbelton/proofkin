@@ -58,9 +58,13 @@ Sign a profile in to providers:  proofkin auth --help";
 #[command(version, after_help = COMMANDS, args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Cli {
     /// Install the latest release (or VERSION) in place of this binary, checked against
-    /// the release's SHA256SUMS.
+    /// the release's SHA256SUMS and the attestation of who built it.
     #[arg(long, visible_alias = "update", exclusive = true, num_args = 0..=1, value_name = "VERSION")]
     upgrade: Option<Option<Version>>,
+    /// Install VERSION, a release older than this one published before releases were
+    /// attested, without checking who built it (still checked against its SHA256SUMS).
+    #[arg(long, exclusive = true, value_name = "VERSION")]
+    upgrade_unattested: Option<Version>,
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
@@ -2537,6 +2541,23 @@ enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Where this agent's upgrades, and the releases a boss asks it to install, come from: a
+    /// mirror's GitHub repository (owner/name) or https:// address, or `default` for
+    /// PROOFKIN_RELEASE_SOURCE, else the repository that built Proofkin. A mirror's archives
+    /// must carry the attestations of that repository's release workflow.
+    ReleaseSource {
+        /// owner/name, an https:// address, or `default`.
+        setting: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// The newest release a boss may ask this agent to install, or `off` (the default).
+    UpgradePin {
+        /// A version (X.Y.Z), or `off`.
+        setting: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Turn automatic resumes of plans stopped by the machine on or off.
     AutoResume {
         #[arg(value_enum)]
@@ -3976,7 +3997,11 @@ async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     proofkin::resources::hold_work_for_resources();
     if let Some(version) = cli.upgrade {
-        run_upgrade(version).await?;
+        run_upgrade(version, false).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(version) = cli.upgrade_unattested {
+        run_upgrade(Some(version), true).await?;
         return Ok(ExitCode::SUCCESS);
     }
     match cli.command {
@@ -4203,7 +4228,7 @@ fn release_api_base() -> Result<reqwest::Url> {
     Ok(api_base)
 }
 
-async fn run_upgrade(version: Option<Version>) -> Result<()> {
+async fn run_upgrade(version: Option<Version>, allow_unattested: bool) -> Result<()> {
     if let Some(refusal) = proofkin::upgrade::image_refusal() {
         bail!("{refusal}");
     }
@@ -4215,6 +4240,8 @@ async fn run_upgrade(version: Option<Version>) -> Result<()> {
     let api_base = release_api_base()?;
     let profiles_root = proofkin::profile::profiles_root().ok();
     let (token, token_env) = release_token_from_env();
+    let source = proofkin::upgrade::ReleaseSource::configured(None)?;
+    let trust = proofkin::upgrade::attestation::TrustRoot::sigstore();
     let upgrade = Upgrade {
         repo,
         target: env!("PROOFKIN_TARGET"),
@@ -4225,6 +4252,9 @@ async fn run_upgrade(version: Option<Version>) -> Result<()> {
         token_env,
         github_cli: &GhOnPath,
         profiles_root: profiles_root.as_deref(),
+        source: source.as_ref(),
+        trust: &trust,
+        allow_unattested,
     };
     println!("{}", upgrade.run(version, try_binary).await?);
     Ok(())
@@ -7159,6 +7189,42 @@ async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 profile.name
             );
         }
+        PlanCommand::ReleaseSource { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let source = match setting.trim() {
+                "default" => None,
+                source => Some(source.parse::<proofkin::upgrade::ReleaseSource>()?),
+            };
+            profile.set_release_source(source.as_ref())?;
+            match source {
+                Some(source) => println!(
+                    "'{}' finds releases at {source}; their archives must carry the attestations of Proofkin's release workflow.",
+                    profile.name
+                ),
+                None => println!(
+                    "'{}' finds releases at PROOFKIN_RELEASE_SOURCE when it is set, else in the repository that built Proofkin.",
+                    profile.name
+                ),
+            }
+        }
+        PlanCommand::UpgradePin { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let pin = match setting.trim() {
+                "off" => None,
+                version => Some(version.parse::<Version>()?),
+            };
+            profile.set_upgrade_pin(pin)?;
+            match pin {
+                Some(pin) => println!(
+                    "A boss can ask '{}' to install releases up to v{pin}, none newer.",
+                    profile.name
+                ),
+                None => println!(
+                    "A boss can ask '{}' to install any newer release.",
+                    profile.name
+                ),
+            }
+        }
         PlanCommand::AutoResume { setting, profile } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
@@ -9797,9 +9863,8 @@ async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.pause_profile = Some(profile.clone());
         config.upgrade_profile = Some(profile.clone());
         config.service = service;
-        config.updater =
-            proofkin::upgrade::ReleaseUpdater::current(profile.name.clone(), release_api_base()?)?
-                .map(|updater| Arc::new(updater) as Arc<dyn proofkin::upgrade::PeerUpdater>);
+        config.updater = proofkin::upgrade::ReleaseUpdater::current(&profile, release_api_base()?)?
+            .map(|updater| Arc::new(updater) as Arc<dyn proofkin::upgrade::PeerUpdater>);
         config.private_chat = args.ui;
         config.machine_home = Some(proofkin::profile::data_root()?);
         config.chat_context_profile = Some(profile.clone());
@@ -11298,6 +11363,10 @@ mod tests {
             &["--upgrade", "--ui"],
             &["--bridge", "some-bridge", "--upgrade"],
             &["--upgrade", "--update"],
+            &["--upgrade-unattested"],
+            &["--upgrade-unattested", "0.32.1", "doctor"],
+            &["--upgrade-unattested", "0.32.1", "--name", "boss"],
+            &["--upgrade", "--upgrade-unattested", "0.32.1"],
         ] {
             let args = [&["proofkin"], args].concat();
             assert!(Cli::try_parse_from(args).is_err());

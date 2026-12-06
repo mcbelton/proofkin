@@ -15,11 +15,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Json, Router};
 use chrono::{DateTime, Local};
+use data_encoding::{BASE64, HEXLOWER};
 use iroh::SecretKey;
 use iroh::endpoint::presets;
 use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
+use proofkin::upgrade::attestation::{TrustRoot, WORKFLOW};
 use proofkin::upgrade::{
-    GitHubCli, Installed, PeerUpdater, RestartCommand, Upgrade, Version, try_binary,
+    GitHubCli, Installed, PeerUpdater, ReleaseSource, RestartCommand, Upgrade, Version, try_binary,
 };
 use proofkin::{Access, Agent, AgentConfig, Network, Profile, TrustedPeer};
 use reqwest::Url;
@@ -51,6 +53,17 @@ const PEER_CURRENT: &str = "0.39.0";
 const PEER_UPGRADE: &str = "0.40.0";
 const PEER_NAMED: &str = "/repos/test/proofkin/releases/tags/v0.40.0";
 const PEER_NEW: &[u8] = b"proofkin 0.40.0";
+/// The latest release of a GitHub repository that mirrors REPO's releases.
+const MIRROR_LATEST: &str = "/repos/mirror/proofkin/releases/latest";
+/// The keys of the certificate authority and the transparency log these tests trust, and of
+/// one they don't.
+const AUTHORITY: [u8; 32] = [7; 32];
+const LOG: [u8; 32] = [8; 32];
+const UNTRUSTED: [u8; 32] = [9; 32];
+const AUTHORITY_NAME: &str = "test certificate authority";
+const IN_TOTO: &str = "application/vnd.in-toto+json";
+/// AlgorithmIdentifier for Ed25519, the key type of every key in these tests.
+const ED25519: &[u8] = b"\x30\x05\x06\x03\x2b\x65\x70";
 
 fn archive_name() -> String {
     let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
@@ -104,6 +117,245 @@ struct Release {
     /// The build's symbols archive, listed before `archive`.
     symbols: Option<Vec<u8>>,
     sums: Option<Vec<u8>>,
+    /// What its ATTESTATIONS.jsonl attests, if it has one.
+    provenance: Option<Provenance>,
+}
+
+/// Who an archive's attestation says built it, and the keys that sign it: by default REPO's
+/// release workflow, for the release's tag and archive, with the keys `test_trust` trusts.
+struct Provenance {
+    repo: &'static str,
+    workflow: &'static str,
+    /// The tag it was built for, if not the release's.
+    tag: Option<&'static str>,
+    /// The file it attests, if not the release's archive.
+    file: Option<Vec<u8>>,
+    authority: [u8; 32],
+    log: [u8; 32],
+    /// Its statement is signed with another key than its certificate's.
+    forged: bool,
+}
+
+impl Default for Provenance {
+    fn default() -> Self {
+        Self {
+            repo: REPO,
+            workflow: WORKFLOW,
+            tag: None,
+            file: None,
+            authority: AUTHORITY,
+            log: LOG,
+            forged: false,
+        }
+    }
+}
+
+impl Provenance {
+    /// The Sigstore bundle a GitHub artifact attestation of `release`'s archive is, as a
+    /// line of ATTESTATIONS.jsonl.
+    fn bundle(&self, release: &Release) -> Vec<u8> {
+        let tag = self.tag.unwrap_or(release.tag);
+        let file = self.file.as_deref().or(release.archive.as_deref());
+        let repository = format!("https://github.com/{}", self.repo);
+        let reference = format!("refs/tags/{tag}");
+        let signer = format!("{repository}/{}@{reference}", self.workflow);
+        let fulcio = |n: u8, text: &str| {
+            let mut oid = b"\x2b\x06\x01\x04\x01\x83\xbf\x30\x01".to_vec();
+            oid.push(n);
+            extension(&oid, false, &der(0x0c, text.as_bytes()))
+        };
+        let leaf_key = SecretKey::from_bytes(&[10; 32]);
+        let leaf = certificate(
+            &SecretKey::from_bytes(&self.authority),
+            &distinguished_name(AUTHORITY_NAME),
+            &leaf_key,
+            &sequence(&[]),
+            &[
+                extension(b"\x55\x1d\x0f", true, &der(0x03, &[0x07, 0x80])),
+                extension(
+                    b"\x55\x1d\x25",
+                    false,
+                    &sequence(&[&der(0x06, b"\x2b\x06\x01\x05\x05\x07\x03\x03")]),
+                ),
+                extension(
+                    b"\x55\x1d\x11",
+                    true,
+                    &sequence(&[&der(0x86, signer.as_bytes())]),
+                ),
+                fulcio(8, "https://token.actions.githubusercontent.com"),
+                fulcio(12, &repository),
+                fulcio(14, &reference),
+            ],
+        );
+        // One statement for every archive the workflow built, as release.yml attests them.
+        let statement = json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{
+                "name": "proofkin-another-target.tar.gz",
+                "digest": {"sha256": "ab".repeat(32)},
+            }, {
+                "name": archive_name(),
+                "digest": {"sha256": HEXLOWER.encode(&Sha256::digest(file.unwrap_or_default()))},
+            }],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {},
+        });
+        let payload = serde_json::to_vec(&statement).unwrap();
+        let mut signed =
+            format!("DSSEv1 {} {IN_TOTO} {} ", IN_TOTO.len(), payload.len()).into_bytes();
+        signed.extend_from_slice(&payload);
+        let statement_key = if self.forged {
+            SecretKey::from_bytes(&UNTRUSTED)
+        } else {
+            leaf_key
+        };
+        let signature = statement_key.sign(&signed).to_bytes();
+
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            BASE64.encode(&leaf)
+        );
+        let body = serde_json::to_vec(&json!({
+            "apiVersion": "0.0.1",
+            "kind": "dsse",
+            "spec": {
+                "payloadHash": {
+                    "algorithm": "sha256",
+                    "value": HEXLOWER.encode(&Sha256::digest(&payload)),
+                },
+                "signatures": [{
+                    "signature": BASE64.encode(&signature),
+                    "verifier": BASE64.encode(pem.as_bytes()),
+                }],
+            },
+        }))
+        .unwrap();
+        let log_key = SecretKey::from_bytes(&self.log);
+        let log_id = Sha256::digest(spki(&log_key));
+        let logged = chrono::Utc::now().timestamp();
+        let entry = format!(
+            r#"{{"body":"{}","integratedTime":{logged},"logID":"{}","logIndex":1}}"#,
+            BASE64.encode(&body),
+            HEXLOWER.encode(&log_id),
+        );
+        let promise = log_key.sign(entry.as_bytes()).to_bytes();
+        let bundle = json!({
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "verificationMaterial": {
+                "certificate": {"rawBytes": BASE64.encode(&leaf)},
+                "tlogEntries": [{
+                    "logIndex": "1",
+                    "logId": {"keyId": BASE64.encode(&log_id)},
+                    "kindVersion": {"kind": "dsse", "version": "0.0.1"},
+                    "integratedTime": logged.to_string(),
+                    "inclusionPromise": {"signedEntryTimestamp": BASE64.encode(&promise)},
+                    "canonicalizedBody": BASE64.encode(&body),
+                }],
+            },
+            "dsseEnvelope": {
+                "payload": BASE64.encode(&payload),
+                "payloadType": IN_TOTO,
+                "signatures": [{"sig": BASE64.encode(&signature)}],
+            },
+        });
+        let mut line = serde_json::to_vec(&bundle).unwrap();
+        line.push(b'\n');
+        line
+    }
+}
+
+/// The certificate authority and transparency log the attestations in these tests chain to.
+fn test_trust() -> TrustRoot {
+    let authority = SecretKey::from_bytes(&AUTHORITY);
+    let name = distinguished_name(AUTHORITY_NAME);
+    TrustRoot {
+        authorities: vec![certificate(&authority, &name, &authority, &name, &[])],
+        logs: vec![spki(&SecretKey::from_bytes(&LOG))],
+    }
+}
+
+/// One DER element.
+fn der(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut element = vec![tag];
+    if contents.len() < 0x80 {
+        element.push(contents.len() as u8);
+    } else {
+        let length: Vec<u8> = contents
+            .len()
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&byte| byte == 0)
+            .collect();
+        element.push(0x80 | length.len() as u8);
+        element.extend(length);
+    }
+    element.extend_from_slice(contents);
+    element
+}
+
+fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+    der(0x30, &parts.concat())
+}
+
+/// `key`'s DER SubjectPublicKeyInfo.
+fn spki(key: &SecretKey) -> Vec<u8> {
+    let mut bits = vec![0];
+    bits.extend_from_slice(key.public().as_bytes());
+    sequence(&[ED25519, &der(0x03, &bits)])
+}
+
+/// A certificate's name with just a common name.
+fn distinguished_name(common_name: &str) -> Vec<u8> {
+    let attribute = sequence(&[
+        &der(0x06, b"\x55\x04\x03"),
+        &der(0x0c, common_name.as_bytes()),
+    ]);
+    sequence(&[&der(0x31, &attribute)])
+}
+
+fn extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+    let flag = if critical {
+        der(0x01, &[0xff])
+    } else {
+        Vec::new()
+    };
+    sequence(&[&der(0x06, oid), &flag, &der(0x04, value)])
+}
+
+/// A DER certificate for `subject`'s key, valid for an hour either side of now, signed by
+/// `issuer`'s key.
+fn certificate(
+    issuer: &SecretKey,
+    issuer_name: &[u8],
+    subject: &SecretKey,
+    subject_name: &[u8],
+    extensions: &[Vec<u8>],
+) -> Vec<u8> {
+    let now = chrono::Utc::now().timestamp();
+    let time = |seconds| {
+        let time = DateTime::from_timestamp(seconds, 0).unwrap();
+        der(0x18, time.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+    };
+    let validity = sequence(&[&time(now - 3600), &time(now + 3600)]);
+    let extensions = if extensions.is_empty() {
+        Vec::new()
+    } else {
+        let list: Vec<&[u8]> = extensions.iter().map(Vec::as_slice).collect();
+        der(0xa3, &sequence(&list))
+    };
+    let tbs = sequence(&[
+        b"\xa0\x03\x02\x01\x02",
+        &der(0x02, &[1]),
+        ED25519,
+        issuer_name,
+        &validity,
+        subject_name,
+        &spki(subject),
+        &extensions,
+    ]);
+    let mut signature = vec![0];
+    signature.extend(issuer.sign(&tbs).to_bytes());
+    sequence(&[&tbs, ED25519, &der(0x03, &signature)])
 }
 
 fn rate_limit_headers(reset: Option<&'static str>) -> HeaderMap {
@@ -137,7 +389,13 @@ impl Release {
             archive: Some(archive),
             symbols: None,
             sums: Some(sums),
+            provenance: Some(Provenance::default()),
         }
+    }
+
+    /// The same release with an attestation of `provenance`, or none.
+    fn attested(self, provenance: Option<Provenance>) -> Self {
+        Self { provenance, ..self }
     }
 
     /// The same release with the build's symbols archive (its `proofkin.pdb`) too, as
@@ -221,6 +479,7 @@ struct GitHub {
     requests: Arc<Mutex<Vec<Request>>>,
     latest_finished: Notify,
     gh: FakeGh,
+    trust: TrustRoot,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -254,6 +513,7 @@ impl GitHub {
             requests,
             latest_finished: Notify::new(),
             gh: FakeGh::default(),
+            trust: test_trust(),
             task,
         }
     }
@@ -275,6 +535,9 @@ impl GitHub {
             token_env: "GH_TOKEN",
             github_cli: &self.gh,
             profiles_root: None,
+            source: None,
+            trust: &self.trust,
+            allow_unattested: false,
         }
     }
 
@@ -322,7 +585,7 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
             .map(|value| value.to_str().unwrap().to_owned()),
     });
     match uri.path() {
-        LATEST | NAMED | PEER_NAMED => {
+        LATEST | NAMED | PEER_NAMED | MIRROR_LATEST => {
             if uri.path() == LATEST
                 && let Some(gate) = &server.latest_gate
             {
@@ -360,6 +623,9 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
             if release.sums.is_some() {
                 asset("SHA256SUMS", "SHA256SUMS");
             }
+            if release.provenance.is_some() {
+                asset("ATTESTATIONS.jsonl", "ATTESTATIONS.jsonl");
+            }
             (
                 reply_headers,
                 Json(json!({"tag_name": release.tag, "assets": assets})),
@@ -383,7 +649,39 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
             let chunk = Ok::<_, Infallible>(server.release.sums.clone().unwrap());
             Body::from_stream(futures_util::stream::iter([chunk])).into_response()
         }
-        _ => StatusCode::NOT_FOUND.into_response(),
+        "/ATTESTATIONS.jsonl" => {
+            let release = &server.release;
+            release
+                .provenance
+                .as_ref()
+                .unwrap()
+                .bundle(release)
+                .into_response()
+        }
+        path => match path.strip_prefix("/mirror/") {
+            Some(path) => mirrored(&server.release, path),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    }
+}
+
+/// A mirror's address: `latest` holds the latest release's tag, and `<tag>/<file>` its files.
+fn mirrored(release: &Release, path: &str) -> Response {
+    if path == "latest" {
+        return format!("{}\n", release.tag).into_response();
+    }
+    let file = path
+        .strip_prefix(release.tag)
+        .and_then(|file| file.strip_prefix('/'));
+    let body = match file {
+        Some(name) if name == archive_name() => release.archive.clone(),
+        Some("SHA256SUMS") => release.sums.clone(),
+        Some("ATTESTATIONS.jsonl") => release.provenance.as_ref().map(|p| p.bundle(release)),
+        _ => None,
+    };
+    match body {
+        Some(body) => body.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -845,8 +1143,75 @@ async fn a_peer_upgrade_uses_the_github_cli_sign_in_and_both_feeds_say_so() {
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
     assert_eq!(updater.github.gh.asked(), 1);
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_boss_cant_move_an_agent_past_its_pinned_version() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    let cli = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(EXE);
+        command.env("PROOFKIN_HOME", home.path());
+        command.args(args).kill_on_drop(true);
+        command
+    };
+    let pin = async |setting: &str| {
+        let output = cli(&["plans", "upgrade-pin", setting, "--profile", "worker"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        pin("0.39.5").await.trim(),
+        "A boss can ask 'worker' to install releases up to v0.39.5, none newer."
+    );
+    assert_eq!(
+        pin("off").await.trim(),
+        "A boss can ask 'worker' to install any newer release."
+    );
+    assert_eq!(profile.reload().unwrap().config.upgrade_pin, None);
+    let output = cli(&["plans", "upgrade-pin", "latest", "--profile", "worker"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    pin("v0.39.5").await;
+    assert_eq!(
+        profile.reload().unwrap().config.upgrade_pin,
+        Some("0.39.5".parse::<Version>().unwrap())
+    );
+
+    let github = GitHub::start(Release::for_peer()).await;
+    let updater = release_updater(github, &profile, &exe, Vec::new());
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    let why = "this agent's owner pinned it to v0.39.5 or older, so it doesn't install v0.40.0";
+    peer_report(&boss, why).await;
+    peer_report(&worker, why).await;
+    assert!(updater.github.paths().is_empty());
+    assert_only_binary(&exe, OLD);
+    assert!(updater.spawned.lock().unwrap().is_empty());
+
+    // Up to the pin, and no further.
+    pin(PEER_UPGRADE).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    peer_report(&boss, "worker upgraded to v0.40.0").await;
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    assert_only_binary(&exe, PEER_NEW);
     worker.shutdown().await;
     boss.shutdown().await;
 }
@@ -1250,7 +1615,14 @@ async fn latest_release_check_admits_work_and_installs_and_restarts_only_when_id
     assert_only_binary(&exe, PEER_NEW);
     assert_eq!(
         updater.github.paths(),
-        [LATEST, PEER_NAMED, "/archive", "/download", "/SHA256SUMS"]
+        [
+            LATEST,
+            PEER_NAMED,
+            "/archive",
+            "/download",
+            "/SHA256SUMS",
+            "/ATTESTATIONS.jsonl"
+        ]
     );
     peer_report(&agent, "This agent is restarting on v0.40.0").await;
     agent.shutdown().await;
@@ -1313,7 +1685,14 @@ async fn idle_release_upgrade_failures_leave_the_binary_and_explain_why_in_the_f
                 ..Release::default()
             },
             "the new binary doesn't run here",
-            &[LATEST, PEER_NAMED, "/archive", "/download", "/SHA256SUMS"],
+            &[
+                LATEST,
+                PEER_NAMED,
+                "/archive",
+                "/download",
+                "/SHA256SUMS",
+                "/ATTESTATIONS.jsonl",
+            ],
         ),
     ];
     for (release, reason, paths) in cases {
@@ -1367,6 +1746,7 @@ async fn an_idle_release_install_uses_the_github_cli_sign_in_and_says_so() {
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
     assert_eq!(updater.github.gh.asked(), 2);
     agent.shutdown().await;
@@ -1394,6 +1774,7 @@ async fn latest_replaces_only_the_binary_after_verification() {
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
     assert!(
         github
@@ -1425,6 +1806,7 @@ async fn only_the_release_lookup_sends_the_token() {
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
     assert_only_binary(&exe, NEW);
 }
@@ -1516,6 +1898,344 @@ async fn missing_assets_are_reported_before_any_download() {
 }
 
 #[tokio::test]
+async fn an_archive_with_a_valid_attestation_installs() {
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default()).await;
+    let result = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, read_fake_version)
+        .await
+        .unwrap();
+    assert!(
+        result.starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_only_binary(&exe, NEW);
+    github.assert_requests(&[
+        (LATEST, None),
+        ("/archive", None),
+        ("/download", None),
+        ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
+    ]);
+}
+
+#[tokio::test]
+async fn a_missing_or_mismatched_attestation_is_refused() {
+    // Without an attestation, nothing is downloaded.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default().attested(None)).await;
+    let error = github
+        .upgrade(&exe, "0.0.1")
+        .run(None, unexpected_try)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "v0.0.2 has no attestation of who built it (ATTESTATIONS.jsonl), and only archives that \
+         test/proofkin's release workflow attests are installed; nothing was changed"
+    );
+    assert_eq!(github.paths(), [LATEST]);
+    assert_only_binary(&exe, OLD);
+
+    let not_built = "v0.0.2's attestation doesn't show that test/proofkin's release workflow \
+                     built it: ";
+    let release_workflow = format!("https://github.com/{REPO}/{WORKFLOW}@refs/tags/v0.0.2");
+    let cases = [
+        (
+            Provenance {
+                repo: "other/proofkin",
+                ..Provenance::default()
+            },
+            format!(
+                "{not_built}it was built from https://github.com/other/proofkin, not \
+                 https://github.com/{REPO}"
+            ),
+        ),
+        (
+            Provenance {
+                workflow: ".github/workflows/other.yml",
+                ..Provenance::default()
+            },
+            format!(
+                "{not_built}it was signed by https://github.com/{REPO}/.github/workflows/\
+                 other.yml@refs/tags/v0.0.2, not {release_workflow}"
+            ),
+        ),
+        (
+            Provenance {
+                authority: UNTRUSTED,
+                ..Provenance::default()
+            },
+            format!("{not_built}its certificate isn't from a trusted certificate authority"),
+        ),
+        (
+            Provenance {
+                log: UNTRUSTED,
+                ..Provenance::default()
+            },
+            format!(
+                "{not_built}no transparency log entry verifies: its transparency log isn't a \
+                 trusted one"
+            ),
+        ),
+        (
+            Provenance {
+                forged: true,
+                ..Provenance::default()
+            },
+            format!("{not_built}its statement's signature doesn't verify with its certificate"),
+        ),
+        (
+            Provenance {
+                tag: Some("v0.0.1"),
+                ..Provenance::default()
+            },
+            "v0.0.2's attestation is for v0.0.1, not v0.0.2".to_owned(),
+        ),
+        (
+            Provenance {
+                file: Some(b"another build".to_vec()),
+                ..Provenance::default()
+            },
+            format!(
+                "v0.0.2's attestation doesn't cover the {} downloaded",
+                archive_name()
+            ),
+        ),
+    ];
+    for (provenance, expected) in cases {
+        let (_dir, exe) = installed();
+        let github = GitHub::start(Release::default().attested(Some(provenance))).await;
+        let error = github
+            .upgrade(&exe, "0.0.1")
+            .run(None, unexpected_try)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{expected}; nothing was changed")
+        );
+        assert_eq!(
+            github.paths(),
+            [
+                LATEST,
+                "/archive",
+                "/download",
+                "/SHA256SUMS",
+                "/ATTESTATIONS.jsonl"
+            ]
+        );
+        assert_only_binary(&exe, OLD);
+    }
+
+    // An owner may install an older release published before releases were attested, when
+    // they say so, and nothing else.
+    let older: Version = "0.0.2".parse().unwrap();
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default().attested(None)).await;
+    let error = github
+        .upgrade(&exe, "0.0.3")
+        .run(Some(older), unexpected_try)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().ends_with(
+            "are installed (to install an older release published before releases were \
+             attested, run proofkin --upgrade-unattested 0.0.2); nothing was changed"
+        ),
+        "{error}"
+    );
+    let newer = Upgrade {
+        allow_unattested: true,
+        ..github.upgrade(&exe, "0.0.1")
+    };
+    let error = newer.run(Some(older), unexpected_try).await.unwrap_err();
+    assert!(
+        error.to_string().starts_with("v0.0.2 has no attestation"),
+        "{error}"
+    );
+    assert_eq!(github.paths(), [NAMED, NAMED]);
+    assert_only_binary(&exe, OLD);
+    let allowed = Upgrade {
+        allow_unattested: true,
+        ..github.upgrade(&exe, "0.0.3")
+    };
+    let result = allowed.run(Some(older), read_fake_version).await.unwrap();
+    assert!(
+        result.starts_with("Downgraded proofkin 0.0.3 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_only_binary(&exe, NEW);
+
+    // An attestation that doesn't verify is refused all the same.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default().attested(Some(Provenance {
+        forged: true,
+        ..Provenance::default()
+    })))
+    .await;
+    let allowed = Upgrade {
+        allow_unattested: true,
+        ..github.upgrade(&exe, "0.0.3")
+    };
+    let error = allowed.run(Some(older), unexpected_try).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("its statement's signature doesn't verify with its certificate"),
+        "{error}"
+    );
+    assert_only_binary(&exe, OLD);
+}
+
+#[tokio::test]
+async fn the_mirror_is_used_when_set() {
+    // A GitHub repository that mirrors the releases.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default()).await;
+    let mirror = ReleaseSource::GitHub("mirror/proofkin".into());
+    let upgrade = Upgrade {
+        source: Some(&mirror),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+    let result = upgrade.run(None, read_fake_version).await.unwrap();
+    assert!(
+        result.starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_only_binary(&exe, NEW);
+    assert_eq!(
+        github.paths(),
+        [
+            MIRROR_LATEST,
+            "/archive",
+            "/download",
+            "/SHA256SUMS",
+            "/ATTESTATIONS.jsonl"
+        ]
+    );
+
+    // An address that serves the releases' files gets no token.
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default()).await;
+    let address = ReleaseSource::Address(github.api.join("mirror/").unwrap());
+    let upgrade = Upgrade {
+        source: Some(&address),
+        token: Some(TOKEN),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+    assert_eq!(
+        upgrade.latest_release().await.unwrap(),
+        "0.0.2".parse::<Version>().unwrap()
+    );
+    let result = upgrade.run(None, read_fake_version).await.unwrap();
+    assert!(
+        result.starts_with("Upgraded proofkin 0.0.1 -> 0.0.2 ("),
+        "{result}"
+    );
+    assert_only_binary(&exe, NEW);
+    let archive = format!("/mirror/v0.0.2/{}", archive_name());
+    github.assert_requests(&[
+        ("/mirror/latest", None),
+        ("/mirror/latest", None),
+        (archive.as_str(), None),
+        ("/mirror/v0.0.2/SHA256SUMS", None),
+        ("/mirror/v0.0.2/ATTESTATIONS.jsonl", None),
+    ]);
+
+    // A mirror's archives must carry the attestation of REPO's release workflow.
+    for (release, expected) in [
+        (
+            Release::default().attested(Some(Provenance {
+                repo: "mirror/proofkin",
+                ..Provenance::default()
+            })),
+            "it was built from https://github.com/mirror/proofkin, not \
+             https://github.com/test/proofkin",
+        ),
+        (
+            Release::default().attested(None),
+            "v0.0.2 has no attestation of who built it",
+        ),
+    ] {
+        let (_dir, exe) = installed();
+        let github = GitHub::start(release).await;
+        let address = ReleaseSource::Address(github.api.join("mirror/").unwrap());
+        let upgrade = Upgrade {
+            source: Some(&address),
+            ..github.upgrade(&exe, "0.0.1")
+        };
+        let error = upgrade.run(None, unexpected_try).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_only_binary(&exe, OLD);
+    }
+
+    assert_eq!("mirror/proofkin".parse::<ReleaseSource>().unwrap(), mirror);
+    assert_eq!(
+        "https://releases.example.com/proofkin"
+            .parse::<ReleaseSource>()
+            .unwrap(),
+        ReleaseSource::Address(Url::parse("https://releases.example.com/proofkin/").unwrap())
+    );
+    for wrong in [
+        "http://releases.example.com/proofkin",
+        "https://user:secret@releases.example.com/",
+        "proofkin",
+        "../proofkin",
+        "mirror/proofkin/releases",
+    ] {
+        assert!(wrong.parse::<ReleaseSource>().is_err(), "{wrong}");
+    }
+
+    // An owner names an agent's mirror, and the default again.
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    let cli = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(EXE);
+        command.env("PROOFKIN_HOME", home.path());
+        command.args(args).kill_on_drop(true);
+        command
+    };
+    for (setting, saved) in [
+        ("mirror/proofkin", Some("mirror/proofkin")),
+        (
+            "https://releases.example.com/proofkin",
+            Some("https://releases.example.com/proofkin/"),
+        ),
+        ("default", None),
+    ] {
+        let output = cli(&["plans", "release-source", setting, "--profile", "worker"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config = profile.reload().unwrap().config;
+        assert_eq!(config.release_source.as_deref(), saved);
+    }
+    let output = cli(&[
+        "plans",
+        "release-source",
+        "http://releases.example.com/",
+        "--profile",
+        "worker",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("a release source's address must start with https://")
+    );
+    assert_eq!(profile.reload().unwrap().config.release_source, None);
+}
+
+#[tokio::test]
 async fn upgrade_picks_the_binary_archive_never_the_symbols_one() {
     // The release lists the symbols archive first, in its assets and in SHA256SUMS: the
     // upgrade downloads and checks the binary archive alone.
@@ -1536,6 +2256,7 @@ async fn upgrade_picks_the_binary_archive_never_the_symbols_one() {
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
 
     // Nor does the symbols archive stand in for a missing binary archive.
@@ -1695,6 +2416,7 @@ async fn a_used_up_limit_without_a_token_retries_once_with_the_github_cli_sign_i
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
     assert_eq!(github.gh.asked(), 1);
     assert_only_binary(&exe, NEW);
@@ -1767,6 +2489,7 @@ async fn the_github_cli_is_never_asked_with_a_token_or_a_lookup_that_works() {
         ("/archive", None),
         ("/download", None),
         ("/SHA256SUMS", None),
+        ("/ATTESTATIONS.jsonl", None),
     ]);
     assert_eq!(github.gh.asked(), 0);
     assert_only_binary(&exe, NEW);
@@ -2140,9 +2863,13 @@ fn cli_source_build_refuses_upgrade_and_alias_even_with_release_env_at_runtime()
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    for flag in ["--upgrade", "--update"] {
+    for args in [
+        &["--upgrade"][..],
+        &["--update"],
+        &["--upgrade-unattested", "0.0.1"],
+    ] {
         let mut command = std::process::Command::new(EXE);
-        command.arg(flag);
+        command.args(args);
         command.env("PROOFKIN_HOME", dir.path());
         command.envs([
             ("PROOFKIN_BRIDGE", "unused.js"),

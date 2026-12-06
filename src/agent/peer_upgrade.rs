@@ -522,6 +522,21 @@ impl Inner {
             }
     }
 
+    /// Fails, saying why, when this agent's owner pinned it to an older release than `version`
+    /// (`proofkin plans upgrade-pin`).
+    fn check_pin(&self, version: Version) -> Result<()> {
+        let Some(profile) = &self.upgrades.profile else {
+            return Ok(());
+        };
+        if let Some(pin) = profile.reload()?.config.upgrade_pin {
+            ensure!(
+                version <= pin,
+                "this agent's owner pinned it to v{pin} or older, so it doesn't install v{version}"
+            );
+        }
+        Ok(())
+    }
+
     fn request_peer_upgrade(self: &Arc<Self>, name_or_id: &str, now: bool) -> Result<()> {
         let peers = self.peers.lock().unwrap();
         let (&id, peer) = peers
@@ -858,6 +873,7 @@ impl Inner {
                 .context("invalid release version; expected X.Y.Z")?;
             let current = self.upgrades.version.parse::<Version>()?;
             ensure!(version > current, "v{version} is not newer than v{current}");
+            self.check_pin(version)?;
             let updater = self
                 .upgrades
                 .updater
@@ -1033,6 +1049,13 @@ impl Inner {
         if version <= current || !profile.reload()?.config.install_releases {
             return Ok(());
         }
+        if let Err(pinned) = self.check_pin(version) {
+            self.note_release(
+                false,
+                format!("Proofkin v{version} is available, but {pinned:#}"),
+            );
+            return Ok(());
+        }
 
         self.note_release(
             false,
@@ -1085,14 +1108,15 @@ impl Inner {
                 !deadline.expired(),
                 "this agent did not become idle within 6 hours"
             );
-            let (origin, now) = self
+            let (origin, now, version) = self
                 .upgrades
                 .pending
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|p| (p.origin.clone(), p.now))
+                .map(|p| (p.origin.clone(), p.now, p.version))
                 .context("the upgrade was withdrawn")?;
+            self.check_pin(version)?;
             match origin {
                 Origin::Peer(request) => ensure!(
                     self.allows_request(&request),

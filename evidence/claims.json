@@ -80,6 +80,21 @@
       ]
     },
     {
+      "id": "UPG-4",
+      "area": "install",
+      "claim": "Upgrades install only archives that the release repository's own release workflow built. release.yml attests every archive's build provenance with GitHub artifact attestations and publishes the bundle as ATTESTATIONS.jsonl, listed in SHA256SUMS. Before replacing the binary, the command line, peer upgrades and idle release installs verify that bundle offline against Sigstore's pinned keys: a Fulcio certificate chain, a Rekor transparency log entry, the statement's signature, the archive's SHA-256 among its subjects, and a certificate naming the release repository, .github/workflows/release.yml and the release's tag. A release without ATTESTATIONS.jsonl, or with one for another repository, workflow, tag or file, from another certificate authority or log, or with a signature that doesn't verify, is refused before anything changes. Only the command line's --upgrade-unattested VERSION installs a release older than the running one without an attestation, and it still verifies an attestation the release has. The owner (proofkin plans release-source) or the machine (PROOFKIN_RELEASE_SOURCE) can name a mirror, another GitHub repository or an https:// address serving latest and <tag>/<file>; upgrades, idle installs and the releases a boss asks peers to install then come from it, without sending a token to an address, and its archives must still carry the original repository's attestations. The owner can pin the highest version a boss may ask the agent to install (proofkin plans upgrade-pin); the agent refuses newer requests without downloading anything and both feeds give the reason.",
+      "tests": [
+        "upgrade::an_archive_with_a_valid_attestation_installs",
+        "upgrade::a_missing_or_mismatched_attestation_is_refused",
+        "upgrade::the_mirror_is_used_when_set",
+        "upgrade::a_boss_cant_move_an_agent_past_its_pinned_version",
+        "lib::upgrade::an_agent_finds_releases_at_the_mirror_its_owner_names",
+        "lib::upgrade::attestation::the_pinned_sigstore_keys_are_fulcios_certificate_chain_and_rekors_log",
+        "upgrade::cli_source_build_refuses_upgrade_and_alias_even_with_release_env_at_runtime",
+        "bin::upgrade_rejects_subcommands_and_agent_flags"
+      ]
+    },
+    {
       "id": "SERVICE-1",
       "area": "install",
       "claim": "The local owner can install, inspect, replace and remove a per-user sign-in entry on Windows, Linux or macOS for an existing profile. It uses the installed binary, saved start options and the installing shell's PATH ahead of any additional scheduler entries. On Windows the entry starts the supervisor through conhost --headless so no window opens. Ending the task stops the supervisor and agent, and status gives the command, with its saved start arguments, to reinstall an older entry. The supervisor waits for a running copy, bounds its log, backs off after failures, restarts immediately on exit 75 after an upgrade, and stops on a clean exit. Controllers can see that the peer restarts on its own and still use Offline as standby and Online to bring it back. Settings show whether this agent is supervised and how to set it up.",

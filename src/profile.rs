@@ -452,6 +452,14 @@ pub struct ProfileConfig {
     /// Install newer Proofkin releases when idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub install_releases: bool,
+    /// Where this agent's upgrades find releases instead of `PROOFKIN_RELEASE_SOURCE`, else
+    /// the repository that built it: a GitHub repository or an https:// address
+    /// (`proofkin plans release-source`, [`crate::upgrade::ReleaseSource`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_source: Option<String>,
+    /// The newest release a boss may ask this agent to install (`proofkin plans upgrade-pin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_pin: Option<crate::upgrade::Version>,
     /// Minutes a peer's upgrade request waits for an idle moment before this boss drains
     /// the peer (`proofkin plans upgrade-drain`, #1163): unset is an hour, 0 is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -873,6 +881,23 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.install_releases = enabled;
+        profile.write_config()
+    }
+
+    /// Where this agent's upgrades find releases; `None` goes back to
+    /// `PROOFKIN_RELEASE_SOURCE`, else the repository that built it.
+    pub fn set_release_source(&self, source: Option<&crate::upgrade::ReleaseSource>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.release_source = source.map(ToString::to_string);
+        profile.write_config()
+    }
+
+    /// The newest release a boss may ask this agent to install; `None` lifts the pin.
+    pub fn set_upgrade_pin(&self, pin: Option<crate::upgrade::Version>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.upgrade_pin = pin;
         profile.write_config()
     }
 
