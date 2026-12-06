@@ -33,6 +33,10 @@ struct Request<'a> {
     /// each SDK takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<&'a str>,
+    /// The context window (see [`crate::models::CONTEXTS`]); the bridge asks the SDK for
+    /// the model's larger one only where the SDK says it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<&'a str>,
     /// MCP servers by name, as `{type, command|url, ..., tools}`.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     mcp: serde_json::Map<String, serde_json::Value>,
@@ -55,6 +59,12 @@ struct Response {
     /// What the run used, as the SDK reported it (read leniently: see [`Usage::from_json`]).
     #[serde(default)]
     usage: Option<serde_json::Value>,
+    /// The context window the model ran on, in tokens, and the SDK's name for it, as the
+    /// SDK says (read leniently: see [`crate::models::ContextUsed::of`]).
+    #[serde(default)]
+    context_window: Option<serde_json::Value>,
+    #[serde(default)]
+    context_tier: Option<serde_json::Value>,
 }
 
 /// The feature of a bridge that checks MCP servers' argument rules before each call.
@@ -123,8 +133,16 @@ impl Bridge {
                     .and_then(|p| p.remove(&resp.id));
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(if resp.ok {
+                        let context = crate::models::ContextUsed::of(
+                            resp.context_tier
+                                .as_ref()
+                                .and_then(|t| t.as_str())
+                                .map(str::to_owned),
+                            resp.context_window.as_ref().and_then(|n| n.as_u64()),
+                        );
                         Ok(Ran::new(resp.text, resp.model)
                             .with_effort(resp.effort)
+                            .with_context(context)
                             .with_usage(resp.usage.as_ref().and_then(Usage::from_json)))
                     } else {
                         Err(resp.error)
@@ -198,6 +216,7 @@ impl Bridge {
             review_files,
             model: task.model.as_deref(),
             effort: task.effort.as_deref(),
+            context: task.context_window.as_deref(),
             mcp: mcp
                 .iter()
                 .map(|(name, server)| (name.clone(), server.to_json()))

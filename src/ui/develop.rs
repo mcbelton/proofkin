@@ -1006,7 +1006,7 @@ fn update_turn(s: &Shared, session: &str, turn: &str, change: impl FnOnce(&mut T
 /// How a turn ended.
 enum TurnEnd {
     /// Its model answered.
-    Ran(Ran),
+    Ran(Box<Ran>),
     Failed(anyhow::Error),
     /// It ran longer than a turn may (in minutes).
     TimedOut(u32),
@@ -1056,7 +1056,7 @@ async fn run_turn(
         });
         let end = tokio::select! {
             ran = tokio::time::timeout(limit, running) => match ran {
-                Ok(Ok(ran)) => TurnEnd::Ran(ran),
+                Ok(Ok(ran)) => TurnEnd::Ran(Box::new(ran)),
                 Ok(Err(e)) => TurnEnd::Failed(e),
                 Err(_) => TurnEnd::TimedOut(settings.turn_minutes),
             },
@@ -1181,13 +1181,13 @@ async fn run_peer_turn(
         PeerStop::TimedOut => TurnEnd::TimedOut(settings.turn_minutes),
         PeerStop::Delivered(result) => match &**result {
             // The signed summary after the answer names the model, which the message shows.
-            Ok(d) if d.ok && d.verified => TurnEnd::Ran(
+            Ok(d) if d.ok && d.verified => TurnEnd::Ran(Box::new(
                 Ran::new(
                     crate::factory::runner::answer_of(&d.output).to_string(),
                     d.model.clone(),
                 )
                 .with_usage(d.usage.clone()),
-            ),
+            )),
             Ok(d) if d.ok => TurnEnd::Failed(anyhow!(
                 "{}'s answer isn't signed by it, so it isn't shown",
                 peer.name

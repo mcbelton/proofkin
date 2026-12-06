@@ -72,6 +72,18 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     process.stdout.write(JSON.stringify({ id, ok: true, text: "used", usage }) + "\n");
     return;
   }
+  // The window asked for, answered on the one the SDK says the model ran on.
+  if (prompt === "context") {
+    const usage = { input_tokens: 10, output_tokens: 5, context_window: 1000000 };
+    const reply = { id, ok: true, text: message.context ?? "none", model, usage, context_window: 1000000 };
+    process.stdout.write(JSON.stringify(reply) + "\n");
+    return;
+  }
+  if (prompt === "bad context") {
+    const reply = { id, ok: true, text: "ran", model, context_window: "huge", context_tier: "<b>" };
+    process.stdout.write(JSON.stringify(reply) + "\n");
+    return;
+  }
   const delay = prompt === "slow" ? 200 : 0;
   setTimeout(() => {
     const reply = prompt === "fail"

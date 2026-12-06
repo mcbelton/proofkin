@@ -7,11 +7,11 @@ const planText = (() => {
   const AVAILABILITY = ["online", "pause", "offline"];
   // Words that start a part of a step line, so never its name.
   const KEYWORDS = new Set(["after", "approve", "team", "pr", "using", ...AVAILABILITY, "now"]);
-  const MODEL_HEADERS = ["model", "effort"];
+  const MODEL_HEADERS = ["model", "effort", "context"];
   // What the plan parser (src/plan.rs) takes: its header lines (`key: value`), the kinds a
   // step can be, and the step names it refuses. Its test the_plan_editor_knows_every_header_
   // option_and_step_kind_the_parser_takes checks these and OPTION_KEYS against the parser.
-  const HEADERS = ["claim", "tracker", "track", "project", "retro", "resume", "delegate", "checks", "model", "effort", "kind", "about", "wait"];
+  const HEADERS = ["claim", "tracker", "track", "project", "retro", "resume", "delegate", "checks", "model", "effort", "context", "kind", "about", "wait"];
   const STEP_KINDS = ["approve", "team", "pr", ...AVAILABILITY];
   const RESERVED = [...AVAILABILITY, "now"];
   // What kind of work a plan is (kind:, src/plan.rs Kind): the label and the issue type
@@ -60,6 +60,7 @@ const planText = (() => {
       checks: "where checks the pull request's CI also runs go: local, ci or auto (the faster)",
       model: "the model the plan's model steps run, unless a step names its own model=",
       effort: "how hard the plan's model steps reason, unless a step sets its own effort=",
+      context: "the context window of the plan's model steps (max or default), unless a step sets one",
       kind: "what kind of work the plan is: bug, feature, enhancement, docs or task",
       about: "the plan's description in Markdown: its first line is its summary",
       wait: "holds the plan until an issue (#N) closes as completed or a plan (plan N) is done",
@@ -69,7 +70,7 @@ const planText = (() => {
       mcp: "MCP servers of the folder the step's model may use",
       skill: "skills the step's model follows",
       skills: "the same as skill=: skills the step's model follows",
-      context: "knowledge topics put in the step's prompt (all: every topic)",
+      context: "knowledge topics for the step's prompt (all: every topic), or its context window (max or default)",
       claims: "the claims the step's checks or sign-off prove",
       claim: "the same as claims=: the claims the step's checks or sign-off prove",
       workiq: "searches Microsoft 365 with Work IQ first and puts what it finds before the task",
@@ -817,13 +818,15 @@ const planText = (() => {
       lines.find((line) => line.startsWith(`${key}:`))?.slice(key.length + 1).trim() ?? null]));
   }
 
-  /// The plan's model and effort (null when absent); a step's own text isn't a setting.
+  /// The plan's model, effort and context window (null when absent); a step's own text
+  /// isn't a setting.
   function modelsOf(text) {
     return modelsFrom(linesOf(text).filter((l) => MODEL_HEADERS.includes(l.kind)).map((l) => l.line.trim()));
   }
 
-  /// Set or remove either header without rewriting the rest of the plan. Omit a key to
-  /// leave it alone; null removes it. New headers go after track: and before the body.
+  /// Set or remove any of these headers without rewriting the rest of the plan. Omit a key
+  /// to leave it alone; null removes it. New headers go after track: and the model headers
+  /// before them, and before the body.
   function setModels(text, values) {
     for (const key of MODEL_HEADERS) {
       if (!(key in values)) continue;
@@ -836,7 +839,8 @@ const planText = (() => {
       } else if (value) {
         const body = lines.find((l) => l.kind === "claim" || l.kind === "step");
         const before = lines.filter((l) => !body || l.start < body.start);
-        const prior = before.filter((l) => l.kind === "tracker" || l.kind === "track" || (key === "effort" && l.kind === "model")).at(-1);
+        const earlier = MODEL_HEADERS.slice(0, MODEL_HEADERS.indexOf(key));
+        const prior = before.filter((l) => l.kind === "tracker" || l.kind === "track" || earlier.includes(l.kind)).at(-1);
         if (prior) {
           text = text.slice(0, prior.end) + `\n${key}: ${value}` + text.slice(prior.end);
         } else {
