@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-DESIGNER-1043",
+      "area": "ui",
+      "claim": "A plan is edited on its graph in the plan editor's Graph tab (ui/plan-designer.js, issue #1043): add a step of a chosen kind (model, squad, approval, pull request, team, Microsoft 365 or availability) or delete one; connect two steps (after) from the side panel's Runs after boxes, or by dragging from a step's handle as a shortcut, or remove the arrow; set what a step applies; and edit a step's options in a side panel: where it runs (@agent:folder, #squad or an approver), provider and model, effort, checks and attempts, timeout, issue, skills, context and its instructions in Markdown. The plan text stays the source of truth: each edit rewrites only the lines of the steps it changes, keeping comments and the other lines byte for byte, so text to graph to text comes back unchanged; editing the text draws the graph again. Edits that don't fit (a loop, a step after itself, a name taken, a target of the wrong kind) are refused, said inline, keeping what was typed. The plan check runs as you edit and its problems show on their nodes and in the panel. Undo and redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z and buttons) go back and forth through the edits; every action works from the keyboard (Enter edits a step, Escape goes back to it, Delete deletes it). Run plan and saving as a playbook work as before.",
+      "tests": [
+        "ui::each_graph_edit_rewrites_the_plan_text_and_keeps_its_comments",
+        "ui::a_plan_goes_from_text_to_graph_and_back_unchanged",
+        "ui::the_plan_designer_edits_steps_from_the_keyboard_with_undo_and_redo",
+        "ui::a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node",
+        "ui::the_plan_graph_is_keyboard_navigable_and_has_a_table_view",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    }
+  ]
+}

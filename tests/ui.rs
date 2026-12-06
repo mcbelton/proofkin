@@ -11787,6 +11787,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/tools.js",
         "/plan-text.js",
         "/plan-graph.js",
+        "/plan-designer.js",
         "/plan-colors.js",
         "/plan-suggest.js",
         "/plan-tree.js",
@@ -12076,6 +12077,105 @@ fn a_running_plans_statuses_show_on_its_graph_nodes() {
 #[test]
 fn the_plan_graph_is_keyboard_navigable_and_has_a_table_view() {
     plan_graph_cases("keys");
+}
+
+/// Runs one section of the workflow designer's cases (tests/plan_designer.test.cjs) in node,
+/// which loads ui/plan-text.js, ui/plan-graph.js and ui/plan-designer.js as the page does, on
+/// the small fake page of tests/fake-page.cjs, with `input` on its stdin; returns its output.
+fn plan_designer_cases(section: &str, input: &str) -> String {
+    use std::io::Write;
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_designer.test.cjs");
+    let mut child = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must be installed to run the plan designer's tests");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().last() == Some(&format!("ok: {section}")),
+        "{stdout}"
+    );
+    stdout.into_owned()
+}
+
+/// Each edit on the plan's graph rewrites its text as expected and keeps its comments and
+/// the lines it didn't change: a step of each kind added or deleted, two steps connected
+/// (after) or their arrow removed, what a step applies, and each option of the side panel
+/// (where it runs, provider, model, effort, checks and attempts, timeout, issue, skills,
+/// context, its Markdown instructions, its name); refused edits (a loop, a step after
+/// itself, a name taken) say why. The plan check's problems go on their steps, and undo and
+/// redo go back and forth through the edits.
+#[test]
+fn each_graph_edit_rewrites_the_plan_text_and_keeps_its_comments() {
+    plan_designer_cases("edits", "");
+}
+
+/// Every playbook's plan, and a plan with comments, blank lines, odd spacing and an unnamed
+/// step, goes from text to graph to text byte for byte unchanged; an arrow drawn and
+/// removed again gives the same graph.
+#[test]
+fn a_plan_goes_from_text_to_graph_and_back_unchanged() {
+    plan_designer_cases("roundtrip", "");
+}
+
+/// The designer from the keyboard: Enter on a step edits it in the side panel (each field
+/// labelled, errors under their field keeping what was typed, Escape back to the step);
+/// Add step adds one of the chosen kind after it; the panel's Runs after boxes draw and
+/// remove arrows, and dragging from a step's handle is a shortcut for them; Delete deletes
+/// a step and focus moves on; Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z (and the buttons) undo and
+/// redo; problems show on their nodes and in the panel; text typed draws it again.
+#[test]
+fn the_plan_designer_edits_steps_from_the_keyboard_with_undo_and_redo() {
+    plan_designer_cases("editor", "");
+}
+
+/// An edit on the graph that breaks a plan the check accepts (a step on a peer that isn't
+/// connected) gets the check's problem (POST /api/plans/check) on that step's node and in
+/// the side panel, not on the others.
+#[tokio::test]
+async fn a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let printed = plan_designer_cases("break", "");
+    let edit: Value = serde_json::from_str(printed.lines().next().unwrap()).unwrap();
+    let before = boss
+        .call(
+            "POST",
+            "/api/plans/check",
+            Some(json!({ "text": edit["before"] })),
+        )
+        .await;
+    assert_eq!(before.status, 200, "{}", before.body);
+    assert_eq!(before.json()["ok"], true, "{}", before.body);
+    let after = boss
+        .call(
+            "POST",
+            "/api/plans/check",
+            Some(json!({ "text": edit["after"] })),
+        )
+        .await;
+    assert_eq!(after.status, 200, "{}", after.body);
+    let after = after.json();
+    assert_eq!(after["ok"], false, "{after}");
+    plan_designer_cases(
+        "marks",
+        &json!({ "text": edit["after"], "check": after }).to_string(),
+    );
 }
 
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads

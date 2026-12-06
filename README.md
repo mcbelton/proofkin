@@ -1772,8 +1772,8 @@ over the report of an **Evidence run**.
   labeled **apply**, from the step whose work it builds on.
 - It reads left to right in columns: the steps in one column can run at once.
 - The editor's graph is drawn from the plan's text, and again as the text changes. The plan
-  check's problems are marked on their steps, red for an error and amber for a warning,
-  and Enter or a click on a step goes to its line in the **Text** view.
+  check's problems are marked on their steps, red for an error and amber for a warning.
+  You can edit the plan there too: see [Editing a plan on its graph](#editing-a-plan-on-its-graph).
 - A running plan's graph is live. Each step shows its status as its card does: waiting,
   running with what it is doing, paused (its peer is paused), done, failed, skipped,
   cancelled, or resumed, naming the plan that ran it again. Each links to its issue and pull
@@ -1794,6 +1794,46 @@ The page draws it as SVG in plain JavaScript (ui/plan-graph.js), with no library
 it draws from carry each step's `apply=`, checks and model, and `GET /api/runs/ID` gives a
 saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `checks`,
 `after`, `apply`, `status`, `activity` and `issue`.
+
+#### Editing a plan on its graph
+
+In the plan editor's **Graph** view you can edit the plan on its graph. The plan's text
+stays the source of truth: each edit rewrites only the lines of the steps it changes, and
+keeps your comments and the order of every other line. Typing in the **Text** view draws the
+graph again.
+
+- **Add a step**: choose its kind under **New step** (model, squad, approval, pull request,
+  team, Microsoft 365 or availability step) and press **Add step**. It goes after the plan's
+  last step and runs after the step you have chosen, if any. Until you say what it does, it
+  reads "What to do", and the plan check won't run it.
+- **Edit a step**: click it, or Tab to it and press Enter. The side panel shows its options:
+  its name, where it runs (`@agent:folder`, `#squad`, or for a sign-off `@me` or a
+  teammate), its provider and model, reasoning effort, checks (`verify=`) and how many
+  attempts, timeout, issue, skills, knowledge context, and its instructions in Markdown
+  (the first line goes on the step's line, the rest under it). A change is made when you
+  leave its field. If it doesn't fit, for example a target of the wrong kind, the error shows
+  under the field and what you typed stays. Escape goes back to the step on the graph.
+- **Connect steps**: in the panel, **Runs after** has a box for each step this one could run
+  after. Check one to draw an arrow, or uncheck it to remove the arrow. Dragging from a step's
+  round handle to another step is a shortcut that makes the second run after the first. A
+  loop or a step after itself is refused, and the editor says why.
+- **Builds on the work of** sets what the step applies (`apply=`). The step runs after that
+  step too, and its arrow is dashed.
+- **Delete a step**: **Delete step** in the toolbar or the panel, or Delete on a focused step.
+  Steps that ran after it or applied its work no longer do.
+- **Undo** and **Redo** (Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z) go back and forth through your
+  edits.
+- The plan check runs as you edit. Its problems show on their steps and in the panel.
+- **Show its line in the text** opens the **Text** view on the step's line.
+
+**Run plan**, and saving the plan as a playbook in the playbook dialog, work as before: both
+use the text.
+
+The designer is plain JavaScript (ui/plan-designer.js) built on the plan graph and the
+plan's text helpers (ui/plan-text.js). It follows the [UX guidelines](docs/ux-guidelines.md):
+text set with `textContent`, every action from the keyboard with visible focus, the chosen
+step marked by more than color, and AA contrast in the light and dark themes and Windows
+high contrast.
 
 #### Live status
 
@@ -6536,7 +6576,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds

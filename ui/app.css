@@ -1529,6 +1529,43 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg-table th, .pg-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 .pg-table thead th { color: var(--muted); font-weight: 600; }
 .pg-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* The workflow designer (ui/plan-designer.js): the graph, editable, with a side panel. */
+.pd { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.pd-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.pd-add { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pd-add label { font-size: 13px; font-weight: 600; }
+.pd-history { display: inline-flex; gap: 4px; margin-left: auto; }
+.pd-tools .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
+.pd-help { margin: 0; }
+.pd-error:empty { display: none; }
+.pd-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 12px; align-items: start; }
+.pd-graph { min-width: 0; }
+.pd-panel {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--surface); max-height: clamp(320px, 70vh, 900px); overflow-y: auto;
+}
+.pd-panel p { margin: 0; }
+.pd-h { font: 600 15px var(--mono); margin: 0; }
+.pd-h:focus { outline: none; }
+.pd-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; border: 0; padding: 0; margin: 0; }
+.pd-field > label, .pd-field > legend { font-size: 13px; font-weight: 600; padding: 0; }
+.pd-field .form-error:empty { display: none; }
+.pd-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.pd-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.pd-problems { margin: 0; padding-left: 18px; font-size: 13px; }
+.pd-problems .bad { color: var(--danger); }
+.pd-problems .warn { color: var(--text); }
+.pd-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.pg-node[data-selected="true"] .pg-box { stroke: var(--accent); stroke-width: 3; }
+.pg-node[data-selected="true"]:focus .pg-box { stroke: var(--focus); stroke-width: 4; }
+.pg-port { fill: var(--surface); stroke: var(--accent); stroke-width: 2; cursor: crosshair; }
+.pg-port:hover { fill: var(--accent); }
+.pg-linking { stroke: var(--accent); stroke-dasharray: 4 3; stroke-width: 2; pointer-events: none; }
+.pg-dot-port { background: var(--surface); border: 2px solid var(--accent); }
+@media (max-width: 900px) {
+  .pd-body { grid-template-columns: minmax(0, 1fr); }
+  .pd-panel { max-height: none; }
+}
 .run-graph h3 { font-size: 14px; margin: 12px 0 6px; }
 @media (prefers-reduced-motion: reduce) {
   .pg-node[data-status="running"] .pg-bar { animation: none; }
@@ -1543,6 +1580,10 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   .pg-edge-label rect { fill: Canvas; }
   .pg-link text { fill: LinkText; }
   .pg-dot { forced-color-adjust: none; background: CanvasText; }
+  .pg-node[data-selected="true"] .pg-box { stroke: Highlight; stroke-width: 3; }
+  .pg-port { fill: Canvas; stroke: CanvasText; }
+  .pg-linking { stroke: Highlight; }
+  .pd-panel { border-color: CanvasText; }
 }
 #plan-draft-status:empty,
 #plan-draft-list-error:empty { display: none; }
