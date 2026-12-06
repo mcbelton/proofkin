@@ -637,6 +637,9 @@ struct PeerListing {
     control_grants: HashSet<iroh::EndpointId>,
     /// What each control grant covers, for those that don't cover everything.
     control_scopes: HashMap<iroh::EndpointId, crate::protocol::ControlScope>,
+    /// When the usage file last changed, and the day it counts as today: the card shows
+    /// again what peers' tasks used of this agent's accounts when either does (#1212).
+    usage_stamp: (Option<std::time::SystemTime>, String),
 }
 
 impl PeerListing {
@@ -650,6 +653,23 @@ impl PeerListing {
             });
         }
     }
+}
+
+/// What a peer's tasks used of this agent's accounts today, this month and in the last 7
+/// days, and the caps its owner set on it (#1212).
+fn peer_usage_json(
+    requester: Option<&crate::peer_usage::Requester>,
+    today: chrono::NaiveDate,
+) -> Value {
+    let none = crate::peer_usage::Requester::default();
+    let requester = requester.unwrap_or(&none);
+    json!({
+        "today": requester.on(today).describe(),
+        "month": requester.month_to(today).describe(),
+        "week": requester.week_to(today).describe(),
+        "caps": requester.caps,
+        "caps_text": requester.caps.describe(),
+    })
 }
 
 struct Shared {
@@ -939,6 +959,12 @@ impl Shared {
                 .map(|p| (p.id, saved.control_scope(&p.id)))
                 .filter(|(_, scope)| !scope.is_all())
                 .collect(),
+            usage_stamp: (
+                std::fs::metadata(self.info.profile.peer_usage_path())
+                    .and_then(|meta| meta.modified())
+                    .ok(),
+                crate::peer_usage::day_key(crate::peer_usage::today()),
+            ),
         }
     }
 
@@ -1052,6 +1078,10 @@ impl Shared {
             })
             .collect();
         let allowlist = self.agent.trusted();
+        // What each peer's tasks used of this agent's accounts, and its caps (#1212).
+        let usage = crate::peer_usage::Ledger::load(&self.info.profile.peer_usage_path())
+            .unwrap_or_default();
+        let today = crate::peer_usage::today();
         let trusted: Vec<Value> = allowlist
             .peers
             .iter()
@@ -1062,6 +1092,7 @@ impl Shared {
                     "name": t.name,
                     "can_delegate": t.can_delegate,
                     "tasks_per_hour": t.tasks_per_hour,
+                    "usage": peer_usage_json(usage.requester(&t.id), today),
                     "access": t.access,
                     "shares": t.shares,
                     "m365": t.m365,
@@ -2192,6 +2223,10 @@ async fn start_inner(
                         ),
                     );
                 }
+                Event::UsageCapReached { text, .. } | Event::GithubRateLow { text } => {
+                    pump.system("warn", text);
+                }
+                Event::UsageSummary { text } => pump.system("info", text),
                 Event::UnusualDelegation { text, .. } => {
                     pump.system("warn", format!("Unusual delegation: {text}"));
                     // The Health card lists it.
@@ -2469,6 +2504,7 @@ async fn start_inner(
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
         .route("/api/trust/{id}/ignore", post(ignore_peer))
         .route("/api/trust/{id}/pause", put(change_peer_pause))
+        .route("/api/trust/{id}/caps", put(change_peer_caps))
         .route("/api/invites", get(invites::list).post(invites::create))
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
@@ -4965,6 +5001,37 @@ async fn change_peer_pause(
         .set_peer_paused(&shared.info.profile, &id, body.paused)
         .map_err(internal)?;
     Ok(Json(json!({ "paused": body.paused })))
+}
+
+/// Sets the caps on what a peer's tasks may use of this agent's accounts (#1212): they
+/// replace its caps and apply to its next task.
+async fn change_peer_caps(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(caps): Json<crate::peer_usage::Caps>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
+    let name = s
+        .agent
+        .trusted()
+        .get(&peer)
+        .map(|p| p.name.clone())
+        .ok_or_else(|| bad_request("that peer is not on the allowlist"))?;
+    crate::peer_usage::set_caps(&s.info.profile.peer_usage_path(), &peer, &name, caps)
+        .map_err(|error| internal(format!("could not save {name}'s caps: {error:#}")))?;
+    s.system(
+        "info",
+        if caps.is_empty() {
+            format!("{name}'s tasks may use your accounts without caps")
+        } else {
+            format!(
+                "Capped what {name}'s tasks may use of your accounts: {}",
+                caps.describe()
+            )
+        },
+    );
+    s.broadcast_peers();
+    Ok(Json(json!({ "name": name, "caps": caps })))
 }
 
 async fn upgrade_peers_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {

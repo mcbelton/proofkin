@@ -625,8 +625,9 @@ impl GhApi {
                 self.call_with_body(&args, &body).await?
             }
             None => {
-                args.extend(["--hostname", self.creds.host.as_str()]);
-                self.call_without_body(&args, CALL_TIMEOUT).await?
+                args.extend(["--hostname", self.creds.host.as_str(), "--include"]);
+                let out = self.call_without_body(&args, CALL_TIMEOUT).await?;
+                self.without_headers(out)
             }
         };
         let answer: Option<Value> = serde_json::from_slice(&out.stdout).ok();
@@ -701,11 +702,14 @@ impl GhApi {
         Ok(Reply::from_value(reply))
     }
 
+    /// Calls `gh api` with `body` as its input. GitHub's answer comes with its headers, so
+    /// the token's rate limit is noted (see [`crate::github::rate_limit`]); the output keeps
+    /// only the answer's body.
     async fn call_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
         let mut cmd = self.creds.gh_command();
         cmd.arg("api")
             .args(args)
-            .args(["--hostname", &self.creds.host, "--input", "-"])
+            .args(["--hostname", &self.creds.host, "--input", "-", "--include"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -716,10 +720,23 @@ impl GhApi {
                 .await
                 .context("sending the request to the GitHub CLI")?;
         }
-        tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
+        let out = tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
             .await
             .map_err(|_| anyhow!("GitHub didn't answer within {}s", CALL_TIMEOUT.as_secs()))?
-            .context("running the GitHub CLI (gh)")
+            .context("running the GitHub CLI (gh)")?;
+        Ok(self.without_headers(out))
+    }
+
+    /// Notes the token's rate limit from the headers `gh api --include` printed (see
+    /// [`crate::github::rate_limit`]), keeping only the answer's body in `out`.
+    fn without_headers(&self, mut out: std::process::Output) -> std::process::Output {
+        let (limit, answer) = crate::github::rate_limit::split(&out.stdout);
+        let headers = out.stdout.len() - answer.len();
+        if let Some(limit) = limit {
+            crate::github::rate_limit::note(&self.creds.host, &self.creds.user, limit);
+        }
+        out.stdout.drain(..headers);
+        out
     }
 }
 

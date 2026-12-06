@@ -15,7 +15,7 @@ use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
-    BranchUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull,
+    BranchUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull, rate_limit,
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
@@ -1383,9 +1383,11 @@ async fn try_merge(
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the step ended before the boss could merge"),
-        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait, strict) => checked?,
+        checked = creds.check_plan_merge(&host, &slug, &ask.branch, ready, wait, strict) => checked,
     };
-    let id = match checked {
+    // Its checks were slowed if the token's rate limit ran low: the feed says so (#1212).
+    agent.report_github_rate(&creds.host, &creds.user);
+    let id = match checked? {
         PlanMergeCheck::Ready(id) => id,
         PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
     };
@@ -1662,7 +1664,9 @@ impl MergeFor<'_> {
                                     bail!("{why}");
                                 }
                                 let every = merge_retry_wait(Duration::from_secs(5));
-                                tokio::time::sleep(every).await;
+                                let every = rate_limit::pace(&creds.host, &creds.user, every);
+                                self.agent.report_github_rate(&creds.host, &creds.user);
+                                tokio::time::sleep(every.min(UNATTENDED_RECHECK)).await;
                             }
                             UnattendedPull::Merged => bail!("the pull request was merged"),
                             UnattendedPull::Closed => bail!("the pull request was closed"),
@@ -1932,8 +1936,16 @@ pub(super) async fn watch_without_peer(
                 false,
             ),
         }
+        // Less often while the token's rate limit runs low; the feed says so (#1212).
+        let every = match profile.reload().ok().and_then(|p| p.github_account()) {
+            Some((gh_host, gh_user)) => {
+                agent.report_github_rate(&gh_host, &gh_user);
+                rate_limit::pace(&gh_host, &gh_user, Duration::from_secs(30))
+            }
+            None => Duration::from_secs(30),
+        };
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            () = tokio::time::sleep(every) => {}
             Ok(()) = pause_changes.changed() => {}
         }
     };

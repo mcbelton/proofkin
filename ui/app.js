@@ -1199,11 +1199,13 @@ function renderPeers() {
         t.github
           ? el("span", { class: "trust-github", title: "Its GitHub account: pull request steps ask it to review", text: `GitHub ${t.github}` })
           : null,
+        trustUsage(t),
         el("div", { class: "peer-actions" },
           el("button", {
             type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
             onclick: (e) => openGrantDialog(t, e.currentTarget),
           }, "Change…"),
+          t.can_delegate ? peerCapsButton(t) : null,
           t.connected ? null : peerPauseButton(t, false),
           el("button", {
             type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
@@ -1707,6 +1709,98 @@ function peerLimitsButton(peer) {
     title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
     onclick: () => openPeerLimits(peer, id),
   }, "Machine limits…");
+}
+
+/** What an allowlisted peer's tasks used of your model accounts today and this month, and
+ * the caps you set it (#1212); nothing for a peer that may not delegate and has neither. */
+function trustUsage(t) {
+  const u = t.usage;
+  if (!u || (!t.can_delegate && u.month === "no tasks" && u.caps_text === "none")) return null;
+  return el("span", {
+    class: "trust-usage",
+    title: "What its tasks used of your model accounts, as the providers reported it, and the time they took",
+  },
+  el("span", { text: `Used of your accounts today: ${u.today}` }),
+  el("span", { text: `This month: ${u.month}` }),
+  el("span", { text: `Caps: ${u.caps_text}` }));
+}
+
+/** The caps dialog's fields: the cap each sets, its input and its label. */
+const PEER_CAPS = [
+  ["tasks_per_day", "#peer-caps-tasks-day", "Tasks a day"],
+  ["tasks_per_month", "#peer-caps-tasks-month", "Tasks a month"],
+  ["tokens_per_day", "#peer-caps-tokens-day", "Tokens a day"],
+  ["tokens_per_month", "#peer-caps-tokens-month", "Tokens a month"],
+  ["requests_per_day", "#peer-caps-requests-day", "Premium requests a day"],
+  ["requests_per_month", "#peer-caps-requests-month", "Premium requests a month"],
+];
+
+/** The peer whose caps the dialog edits, and the button that opened it. */
+let peerCapsPeer = null;
+
+function peerCapsButton(t) {
+  const id = `peer-caps-${t.id}`;
+  return el("button", {
+    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${t.name}`,
+    title: "Cap the tasks, tokens and premium requests its tasks may use of your accounts each day and month",
+    onclick: () => openPeerCaps(t, id),
+  }, "Usage caps…");
+}
+
+/** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
+function openPeerCaps(t, opener) {
+  peerCapsPeer = { id: t.id, name: t.name, opener };
+  $("#peer-caps-h").textContent = `Usage caps for ${t.name}`;
+  $("#peer-caps-used").textContent = t.usage
+    ? `Its tasks used of your accounts today: ${t.usage.today}. This month: ${t.usage.month}.`
+    : "";
+  $("#peer-caps-error").textContent = "";
+  const caps = t.usage?.caps ?? {};
+  for (const [key, id] of PEER_CAPS) {
+    $(id).value = typeof caps[key] === "number" ? String(caps[key]) : "";
+    $(id).removeAttribute("aria-invalid");
+  }
+  $("#peer-caps-dialog").showModal();
+  $(PEER_CAPS[0][1]).focus();
+}
+
+/** Saves the caps as typed, each empty field no cap: they replace the peer's caps and apply
+ * to its next task. */
+async function submitPeerCaps(e) {
+  e.preventDefault();
+  const button = $("#peer-caps-submit");
+  const peer = peerCapsPeer;
+  if (button.disabled || !peer) return;
+  const dialog = $("#peer-caps-dialog");
+  const error = $("#peer-caps-error");
+  error.textContent = "";
+  for (const [, id] of PEER_CAPS) $(id).removeAttribute("aria-invalid");
+  const body = {};
+  for (const [key, id, label] of PEER_CAPS) {
+    const input = $(id);
+    const text = input.value.trim();
+    if (input.validity?.badInput || (text && !(/^\d+$/.test(text) && Number.isSafeInteger(Number(text))))) {
+      error.textContent = `${label}: enter a whole number, 0 or more, or leave it empty for no cap.`;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    if (text) body[key] = Number(text);
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    await api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) });
+    if (dialog.open) dialog.close();
+    toast(`Saved ${peer.name}'s usage caps`);
+  } catch (err) {
+    if (dialog.open) error.textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save caps";
+    if (dialog.open && focusLost()) button.focus();
+  }
 }
 
 /** A peer's folders whose checks can run on demand: those with checks of their own. */
@@ -10603,6 +10697,15 @@ function init() {
     const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
     if (opener && focusLost()) opener.focus();
   });
+  $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
+  $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
+  $("#peer-caps-dialog").addEventListener("close", () => {
+    const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
+    if (opener && focusLost()) opener.focus();
+  });
+  for (const [, id] of PEER_CAPS) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
   $("#checks-run-form").addEventListener("submit", submitChecksRun);
   $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
   $("#checks-run-share").addEventListener("change", renderChecksRunList);
@@ -10752,7 +10855,7 @@ function init() {
     "#share-tasks-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog", "#checks-run-dialog",
+    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
     "#standin-answer-dialog", "#graph-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
   initDevelop();

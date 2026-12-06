@@ -670,6 +670,24 @@ refusal shows in the dialog, keeping what was typed. Peers on older releases rep
 neither task slots, a queue nor ranges: their dialog shows only the other limits, as
 before.
 
+**Caps on what peers' tasks use of your accounts.** Besides the hourly limit
+(`--tasks-per-hour`), you can cap what each peer's tasks use of your model accounts per day
+and per month, in tasks, tokens and premium requests (`proofkin peers caps`, or **Usage
+caps…** on the allowlist). Past a cap, the peer's new tasks are refused with the reason and
+the feed tells you; `proofkin peers usage` shows what each peer used. See [What peers'
+tasks use of your accounts](#peer-usage).
+
+<a id="github-rate-limits"></a>**GitHub's rate limits.** The boss checks its plans' pull
+requests (their checks, reviews and merges) with its owner's GitHub token, and so does a
+worker the pull requests of the steps it runs, with its own. GitHub answers each call with
+what is left of the token's rate limit, and the agent reads it from the answer's headers
+(`gh api --include`). While less than a fifth of the token's GraphQL or REST limit is left,
+it checks pull requests less often, so that what is left lasts until the limit resets; once
+nothing is left, it waits for the reset (an hour at most). The feed says so, once until the
+limit resets, for example **GitHub's rate limit for alice's token is low: 800 of 5,000 left
+on its GraphQL API until it resets in 25 minutes; this agent checks pull requests less
+often until then**, and again if it runs out.
+
 **Disk hygiene.** While free space on the volume of a worker's worktrees is under its disk
 floor, the worker removes the build caches (`<folder>/<peer>/.cache/N`) of its idle
 numbered worktrees, the least recently used first and never one a task works in, until it
@@ -919,9 +937,55 @@ Agents connect with [iroh](https://iroh.computer):
   names, or drop it.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
   you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20, or 5 for
-  [another person's peer](#another-persons-peers)) per hour.
+  [another person's peer](#another-persons-peers)) per hour, within the
+  [caps](#peer-usage) you set it per day and per month.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
   allowlisted peer at startup and every 30 seconds, so the mesh reforms after restarts.
+
+<a id="peer-usage"></a>**What peers' tasks use of your accounts.** A peer that may delegate
+runs its tasks on your model accounts. Your agent records, per peer and day (this machine's
+calendar), the tasks it ran for it, their model use as the provider reported it (tokens read
+and written, GitHub Copilot premium requests, cost) and the time they took, in
+`<profile>\peer-usage.json`, keeping about three months. `proofkin peers usage --profile P`
+shows each peer's use today, this month and in the last 7 days, with its caps:
+
+```text
+profile 'alice': what peers' tasks used of its model accounts
+  bob  6f1c2a9e0b
+    today         3 tasks · 41,200 tokens in (30,000 cached), 2,050 tokens out, 3 premium requests · 6 minutes
+    this month    52 tasks · 690,000 tokens in (512,000 cached), 31,400 tokens out, 52 premium requests · 1 hour 40 minutes
+    last 7 days   12 tasks · 160,000 tokens in (118,000 cached), 8,100 tokens out, 12 premium requests · 25 minutes
+    caps          20 tasks a day, 5,000,000 tokens a month
+```
+
+In the web UI, each peer under **Settings > Peers and allowlist > Allowlist** says what its
+tasks used today and this month, and its caps. Every 7 days the feed sums up who used how
+much of your accounts in the week before, for example **In the last 7 days, peers' tasks
+used your accounts: bob: 12 tasks · 160,000 tokens in (118,000 cached), 8,100 tokens out, 12
+premium requests · 25 minutes; carol: 1 task · 40 seconds**. A week in which no peer ran a
+task has no summary.
+
+**Caps.** You can cap what a peer's tasks use per day and per month (this machine's
+calendar), in tasks, in tokens (read and written) and in GitHub Copilot premium requests:
+
+```sh
+proofkin peers caps bob --tasks-per-day 20 --tokens-per-month 5000000 --profile alice
+proofkin peers caps bob --profile alice         # show bob's caps
+proofkin peers caps bob --off --profile alice   # remove them
+```
+
+The options are `--tasks-per-day`, `--tasks-per-month`, `--tokens-per-day`,
+`--tokens-per-month`, `--requests-per-day` and `--requests-per-month`. The caps you give
+replace the peer's caps, and a cap of 0 refuses all its tasks. In the web UI, **Usage caps…**
+on a peer in the allowlist sets the same caps, each empty field no cap. A running agent
+applies them to the peer's next task. Tasks still running count toward the task caps;
+tokens and premium requests count once a task finishes, so tasks already running when a
+peer reaches a cap on them may still go past it. At a cap, your agent refuses the peer's new
+tasks before they run, saying why, for example **alice refused the task: bob reached its cap
+of 20 tasks a day on alice's accounts; its tasks are taken again tomorrow**, and tells you in
+the feed, once per cap and day or month: **bob reached the cap of 20 tasks a day you set on
+its use of your accounts: its tasks are refused until tomorrow**. Refused tasks count for
+nothing, and other peers' tasks still run.
 
 A dropped connection doesn't fail tasks at once. If a connection is replaced (for example
 both peers dialed each other at once) or comes back after a drop, running tasks carry on
@@ -1126,6 +1190,8 @@ with `/ticket`.
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
 | `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) an allowlisted peer's GitHub account without changing its rights. A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
+| `proofkin peers usage --profile P` | Show what each peer's tasks used of P's model accounts today, this month and in the last 7 days (tasks, tokens, premium requests, cost and time), with its caps ([usage and caps](#peer-usage)) |
+| `proofkin peers caps <name-or-id> [--tasks-per-day N] [--tasks-per-month N] [--tokens-per-day N] [--tokens-per-month N] [--requests-per-day N] [--requests-per-month N] [--off] --profile P` | Show a peer's caps, set them (they replace its caps; 0 refuses all its tasks) or remove them with `--off`. A running agent applies them to the peer's next task; past a cap, its new tasks are refused and you are told |
 | `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
 | `proofkin peers revoke <name-or-id> --profile P` | Drop a peer at once and tell it: its key is ignored from then on, its connections close, and its owner's feed says P dropped it |
 | `proofkin peers rotate-key [--grace 24h] --profile P` | Replace P's identity key: each allowlisted peer moves its trust, with its grants, to the new key, and the old key works there until the grace period ends ([Rotating and revoking keys](#rotating-and-revoking-keys)) |
@@ -5780,7 +5846,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests opened and updated by this profile's plan steps |
 
-Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|remove`,
+Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|usage|caps|remove`,
 `proofkin invite`, `proofkin join`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
@@ -5876,7 +5942,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   connected), or remove one; changes are saved to the profile's `peers.json` and take
   effect at once (removed peers are disconnected). Peers on the allowlist may connect and
   chat; one that may also run tasks on this agent's accounts says **Runs tasks here**, with
-  its access, hourly limit and folders.
+  its access, hourly limit and folders. One that may run tasks, or ran some, also says what
+  its tasks used of this agent's accounts today and this month, and its caps; **Usage
+  caps…** on one that may run tasks sets them (see [What peers' tasks use of your
+  accounts](#peer-usage)).
 
   The feed reports a refused connection from an unknown peer once when it first tries
   after each agent start, then at most once an hour with a count of the retries. Choose
@@ -8616,6 +8685,8 @@ table covers install, sign-in and connection errors.
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
+| `reached its cap of N tasks a day on <worker>'s accounts` | The worker's owner capped what your tasks may use of its accounts (tasks, tokens or premium requests, per day or month). Wait until the day or month the message names, or ask the owner to raise the cap (`proofkin peers caps <you> ...`). |
+| `GitHub's rate limit for <user>'s token is low` (or `ran out`) | The agent checks pull requests less often until the limit resets, then as before; nothing needs doing. If it happens often, fewer plans with pull requests at once, or another account for some of them, lower the calls ([GitHub's rate limits](#github-rate-limits)). |
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |
 | `the agent's runtime recovered: the stall lasted 1 min 36 s of awake time` | The agent runs its tasks again after the stall above; nothing needs restarting. A stall is still a bug: report it with both lines, and if it happens again, [get a stack](#getting-a-stack-from-a-hung-agent) while it lasts. |
 | `the owner's agent closed this digital worker's input 30 s ago, and it hasn't stopped since: ending it` | In a digital worker's `agent.log`: its owner's agent stopped or ended, and the worker was stuck while it stopped, so it ended itself rather than run on without its owner ([Run by its owner](#digital-workers)). Its owner's agent starts it again when it next starts, if it starts with it. If this keeps happening, report it with the lines before it. |
