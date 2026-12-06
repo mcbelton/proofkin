@@ -1234,6 +1234,8 @@ rustfmt-x86_64-unknown-linux-gnu
             team_approval: false,
             pull_requests: false,
             pull_request_approval: false,
+            pull_request_checks: Vec::new(),
+            ci_checks: Vec::new(),
         }
     }
 
